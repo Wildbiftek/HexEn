@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>A toast in the doorway · HexEn Photo Finish</title>
+<style>
+* { box-sizing:border-box }
+:root { --gold:#ffd36a; --muted:#b0bbc7; --line:#303943; background:#0b0f14; color:#f2f5f8; font:16px/1.45 system-ui,sans-serif }
+body { margin:0 }
+main { width:min(95%,1440px, max(900px,calc((100svh - 273px)*1.6))); margin:auto; padding:18px 0 24px }
+header,.tools,.switch { display:flex; align-items:center }
+header,.tools { justify-content:space-between; gap:12px }
+header { margin-bottom:14px }
+nav { display:flex; gap:6px; margin:0 0 16px; border-bottom:1px solid var(--line) }
+nav a { text-decoration:none; color:var(--muted); font-weight:600; padding:8px 16px 11px; border-bottom:3px solid transparent; margin-bottom:-1px }
+nav a[aria-current] { border-color:var(--gold); color:var(--gold) }
+nav a:focus-visible { outline:2px solid var(--gold); outline-offset:-2px }
+a { color:inherit; text-underline-offset:.21em }
+a:hover { color:var(--gold) }
+.brand { text-decoration:none; font-weight:850; font-size:20px; font-style:italic }
+.brand:before { content:""; display:inline-block; width:21px; height:15px; transform:skew(-23deg); background:repeating-linear-gradient(90deg,var(--gold) 0 4px,transparent 4px 7px); margin-right:8px }
+.brand span { font:700 11px ui-monospace,monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--gold); margin-left:10px }
+.back { font-size:14px; color:var(--muted) }
+h1 { font-size:clamp(21px,2vw,30px); line-height:1.15; margin:0 0 4px; letter-spacing:-.03em }
+p { margin:0; color:var(--muted); font-size:14px }
+#compare { margin:14px 0 0; background:#0b0f14 }
+#compare:fullscreen { display:flex; flex-direction:column; justify-content:center; align-items:center; gap:8px; background:#07090c }
+#compare:fullscreen .stage { width:min(100vw, calc((100dvh - 90px)*1.6)) }
+#compare:fullscreen .tools { width:min(96vw,1080px) }
+.stage { --cut:50%; width:100%; aspect-ratio:8 / 5; position:relative; isolation:isolate; overflow:hidden; border-radius:8px; background:#171d24; user-select:none; -webkit-user-select:none; cursor:ew-resize; touch-action:pan-y }
+.stage img, .layer { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+.layer { overflow:hidden }
+.paired img { width:200%; max-width:none }
+.paired #after img { left:-100% }
+#before { clip-path:inset(0 calc(100% - var(--cut)) 0 0) }
+#rail { position:absolute; pointer-events:none; inset:0 auto 0 var(--cut); width:2px; transform:translateX(-50%); background:var(--gold); box-shadow:0 0 3px #0009 }
+#grip { position:absolute; left:clamp(21px,var(--cut),calc(100% - 21px)); top:50%; transform:translate(-50%,-50%); width:42px; height:42px; border-radius:50%; background:var(--gold); box-shadow:0 2px 12px #0007; display:grid; place-items:center; pointer-events:none }
+#reveal { position:absolute; margin:0; inset:0; z-index:2; width:100%; height:100%; opacity:0; pointer-events:none; direction:ltr }
+.stage:focus-within { outline:3px solid var(--gold); outline-offset:3px }
+.tag { position:absolute; padding:6px 11px; top:13px; background:#0a0e14dc; border-radius:5px; font-weight:650; font-size:13px; pointer-events:none }
+.left { left:13px }
+.right { right:13px; color:var(--gold) }
+.stage[aria-busy=true] > :not(#loading) { visibility:hidden }
+#loading { position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:1em }
+#loading[hidden], [hidden] { display:none }
+.tools { padding:12px 0; flex-wrap:wrap }
+.switch { gap:4px; border:1px solid var(--line); padding:3px; border-radius:9px }
+button { background:transparent; color:#e7edf4; font:600 14px system-ui,sans-serif; padding:9px 14px; border:0; border-radius:6px; cursor:pointer }
+button:hover { background:#252d35 }
+button:focus-visible { outline:2px solid var(--gold) }
+button[aria-pressed=true] { background:var(--gold); color:#101419 }
+#expand { border:1px solid var(--line) }
+.help { color:var(--muted); font-size:13px }
+footer { padding:13px 0 0; border-top:1px solid var(--line); color:var(--muted); font-size:13px }
+footer strong { color:#f1f4f7 }
+footer div { margin-bottom:7px }
+@media(max-width:780px) {
+ main { width:94%; padding-top:12px }
+ nav { gap:0 }
+ nav a { flex:1; font-size:13px; padding:10px 0; text-align:center; white-space:nowrap }
+ .help { order:3; flex-basis:100%; text-align:center }
+ .tools { gap:8px }
+ #compare:fullscreen .help { display:none }
+ button { font-size:13px; padding:10px 9px }
+ .tag { font-size:12px; top:8px; padding:4px 8px }
+ .left { left:8px } .right { right:8px }
+ .brand span { font-size:10px; margin-left:5px }
+ .back { font-size:12px }
+}
+@media(max-width:360px) { button { padding-inline:6px } .brand span { display:none } }
+</style>
+</head>
+<body>
+<main>
+<header><a class="brand" href="https://github.com/Wildbiftek/HexEn">HexEn<span>Photo finish</span></a>
+<a class="back" href="https://github.com/Wildbiftek/HexEn#photo-finish">Back to GitHub ↗</a></header>
+<nav aria-label="Comparison scenes">
+<a href="#doorway">Doorway</a>
+<a href="#courtyard">Courtyard</a>
+<a href="#hans-capon">Hans Capon</a>
+</nav>
+<h1 aria-live="polite">A toast in the doorway</h1>
+<p>Kingdom Come: Deliverance II · 2880 × 1800 · HexEn 1× 640</p>
+<section id="compare" aria-label="Before and after comparison">
+<div class="stage" aria-busy="true">
+<div class="layer" id="after"><img alt="" draggable="false"></div>
+<div class="layer" id="before"><img alt="" draggable="false"></div>
+<span class="tag left">Original</span><span class="tag right">HexEn</span>
+<div id="rail"></div>
+<div id="grip"><svg width="28" height="18" viewBox="0 0 28 18" aria-hidden="true"><path d="M10 3 4 9l6 6m8-12 6 6-6 6" fill="none" stroke="#131820" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+<input type="range" min="0" max="100" value="50" step="0.1" id="reveal" aria-label="Original image visible on the left" aria-describedby="help">
+<div id="loading" role="status">Loading both frames…</div>
+</div>
+<div class="tools">
+<div class="switch" role="group" aria-label="Comparison view">
+<button data-at="100">Original</button><button data-at="50">Split</button><button data-at="0">HexEn</button>
+</div>
+<span class="help" id="help">Drag the divider or use ← and →. Home shows HexEn, End shows the original.</span>
+<button id="expand" hidden>Fullscreen</button>
+</div>
+</section>
+<footer>
+<div><strong>Look closely</strong> · <span id="detail"></span></div>
+Game imagery from <a href="https://store.steampowered.com/app/1771300/Kingdom_Come_Deliverance_II/">Kingdom Come: Deliverance II</a>, developed by Warhorse Studios and published by Deep Silver. Rights belong to the respective owners. The imagery is excluded from HexEn’s MIT license and portable ZIP.
+</footer>
+<noscript><p>Enable JavaScript to use the slider, or <a href="https://github.com/Wildbiftek/HexEn#photo-finish">view the static comparison</a>.</p></noscript>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const stage = document.querySelector('.stage');
+const range = byId('reveal');
+const choices = document.querySelectorAll('[data-at]');
+function show(value) {
+  range.value = value;
+  const cut = range.valueAsNumber;
+  stage.style.setProperty('--cut', cut + '%');
+  range.setAttribute('aria-valuetext', Math.round(cut) + '% original, ' + Math.round(100-cut) + '% HexEn');
+  document.querySelector('.left').hidden = stage.clientWidth * cut / 100 < 108;
+  document.querySelector('.right').hidden = stage.clientWidth * (100-cut) / 100 < 94;
+  byId('rail').hidden = cut === 0 || cut === 100;
+  for (const btn of choices) btn.setAttribute('aria-pressed', Number(btn.dataset.at) === cut);
+}
+for (const btn of choices) btn.onclick = () => show(btn.dataset.at);
+range.oninput = () => show(range.value);
+range.onkeydown = e => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  e.preventDefault();
+  show(range.valueAsNumber + (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 10 : 1));
+};
+function drag(e) {
+  if (stage.getAttribute('aria-busy') === 'true') return;
+  const rect = stage.getBoundingClientRect();
+  show((e.clientX - rect.left) * 100 / rect.width);
+}
+stage.onpointerdown = e => {
+  if (!e.isPrimary || e.button !== 0) return;
+  e.preventDefault();
+  range.focus({preventScroll:true});
+  stage.setPointerCapture(e.pointerId);
+  drag(e);
+};
+stage.onpointermove = e => { if (stage.hasPointerCapture(e.pointerId)) drag(e); };
+stage.onpointerup = e => { if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId); };
+window.addEventListener('resize', () => show(range.value));
+const box = byId('compare'), expand = byId('expand');
+if (document.fullscreenEnabled && box.requestFullscreen) {
+  expand.hidden = false;
+  expand.onclick = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await box.requestFullscreen();
+    } catch { expand.hidden = true; }
+  };
+  document.onfullscreenchange = () => { expand.textContent = document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen'; };
+}
+const scenes = {
+  doorway: {
+    title: 'A toast in the doorway',
+    alt: 'Two villagers drinking in a sunlit doorway',
+    detail: 'Watch the dappled light across the plaster and the folds in the white shirt.',
+    original: 'docs/images/original.png', enhanced: 'docs/images/enhanced.png'
+  },
+  courtyard: {
+    title: 'Inn courtyard',
+    alt: 'The shaded inn courtyard with a sunlit field beyond the fence',
+    detail: 'Compare the ground beneath the roof with the field beyond the fence. Across the frame, the darkest pixels average about 33 before and 36 after, while the brightest average 228 before and 215 after (original luma below 60 and above 210, respectively, on a 0–255 scale).',
+    pair: 'docs/images/kcd2-courtyard.png'
+  },
+  'hans-capon': {
+    title: 'Hans Capon',
+    alt: 'Hans Capon seated at a table in patchy sunlight',
+    detail: 'Slide across the shaded cheek, the edge of the sleeve and the grain of the table. Follow the boundary between hair and grass to see how the lighting tracks a fine edge.',
+    pair: 'docs/images/kcd2-hans-capon.png'
+  }
+};
+const links = document.querySelectorAll('nav a');
+const loading = byId('loading');
+let generation = 0;
+async function selectScene() {
+  const id = ++generation;
+  const active = [...links].find(link => link.hash === location.hash) || links[0];
+  const scene = scenes[active.hash.slice(1)];
+  for (const link of links) {
+    if (link === active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  document.title = scene.title + ' · HexEn Photo Finish';
+  document.querySelector('h1').textContent = scene.title;
+  byId('detail').textContent = scene.detail;
+  stage.setAttribute('aria-busy', 'true');
+  loading.hidden = false;
+  loading.textContent = 'Loading ' + scene.title + '…';
+  document.querySelector('.tools').hidden = false;
+  show(50);
+  const before = document.querySelector('#before img');
+  const after = document.querySelector('#after img');
+  before.alt = scene.alt + ', original';
+  after.alt = scene.alt + ', enhanced by HexEn';
+  before.src = scene.pair || scene.original;
+  after.src = scene.pair || scene.enhanced;
+  try {
+    await Promise.all([before.decode(), after.decode()]);
+    if (id !== generation) return;
+    const width = scene.pair ? 5760 : 2880;
+    if ([before,after].some(img => img.naturalWidth !== width || img.naturalHeight !== 1800))
+      throw Error('Unexpected comparison dimensions');
+    stage.classList.toggle('paired', Boolean(scene.pair));
+    loading.hidden = true;
+    stage.setAttribute('aria-busy','false');
+  } catch {
+    if (id !== generation) return;
+    loading.textContent = 'Unable to load both views. Reload or choose a different scene.';
+    document.querySelector('.tools').hidden = true;
+  }
+}
+window.addEventListener('hashchange',selectScene);
+selectScene();
+</script>
+</body>
+</html>
