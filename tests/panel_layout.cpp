@@ -681,6 +681,22 @@ int wmain(int argc,wchar_t** argv) {
     hooks.get_deadline=[] {return 0;}; hooks.set_deadline=[](int){};
     hooks.get_enabled=[] {return false;}; hooks.get_native=[] {return true;};
     hooks.get_strength=[] {return 80;}; hooks.get_boost=[] {return 1.35f;};
+    int hdr_mode_val = 0;
+    hooks.get_hdr_mode=[&] {return hdr_mode_val;};
+    hooks.cycle_hdr_mode=[&] {hdr_mode_val = (hdr_mode_val + 1) % 3;};
+    {
+        overlay_extras::AppProfileEntry ap;
+        ap.hdr_mode = 1;
+        auto ap_j = ap.to_json();
+        assert(ap_j["hdr_mode"] == "on");
+        auto ap_rt = overlay_extras::AppProfileEntry::from_json(ap_j);
+        assert(ap_rt.hdr_mode == 1);
+        ap.hdr_mode = 2;
+        assert(overlay_extras::AppProfileEntry::from_json(ap.to_json()).hdr_mode == 2);
+        ap.hdr_mode = 0;
+        assert(overlay_extras::AppProfileEntry::from_json(ap.to_json()).hdr_mode == 0);
+        assert(overlay_extras::AppProfileEntry::from_json(nlohmann::json{{"hdr_mode", 1}}).hdr_mode == 1);
+    }
     bool single=false;
     hooks.get_sync=[&] {return single;};
     hooks.get_family=[&] {return single ? 1 : 0;};
@@ -738,10 +754,17 @@ int wmain(int argc,wchar_t** argv) {
         assert(p.find_sync_checkbox_rect(same) && EqualRect(&sync,&same));
         assert(p.panel_height()==height && height<=542);
         if (std::string(name)=="Image") {
-            RECT wb{}, sb{}, pw{};
+            RECT hb{}, wb{}, sb{}, pw{};
+            assert(p.find_button("HDR", hb));
             assert(p.find_button("White point", wb));
             assert(p.find_button("Surface lock", sb));
             assert(p.find_button("Paper white", pw));
+            const auto sig0 = p.debug_paint_signature();
+            click("HDR"); assert(hdr_mode_val == 1);
+            assert(p.debug_paint_signature() != sig0);
+            click("HDR"); assert(hdr_mode_val == 2);
+            click("HDR"); assert(hdr_mode_val == 0);
+            assert(p.debug_paint_signature() == sig0);
         }
         if (std::string(name)=="Fovea") {
             click("1x 320");

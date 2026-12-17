@@ -33,6 +33,7 @@
 
 #include "returnal_fast_pool.hpp"
 #include "overlay_post_view.hpp"
+#include "hdr_pipeline.hpp"
 #include "local_motion.hpp"
 #include "pan_recovery.hpp"
 #include "foveated_nr.hpp"
@@ -526,6 +527,96 @@ public:
         pool.parallel_for([&](int band, int bands) {
             downsample_proxy_band(src_bgra, src_pitch, dst_p1.data(), band, bands);
             e2.downsample_proxy_band(src_bgra, src_pitch, dst_p2.data(), band, bands);
+        });
+    }
+
+    // 16-bit scRGB FP16 (RGBA16F) perceptual proxy downsampler for HDR capture.
+    // Averages 4 linear scRGB samples per grid cell, then compresses via soft-knee perceptual transfer
+    // so DLSS 5 ViT/Swin and JBU see clean [0, 1] RGB with preserved HDR highlight gradients.
+    void downsample_proxy_band_rgba16f(const uint8_t* src_f16, int src_pitch,
+                                       float* dst_proxy, float inv_white_scale,
+                                       int band, int bands) const {
+        const int* x0_arr = gx_off0_.data();
+        const int* x1_arr = gx_off1_.data();
+        const int* y0_arr = gy_y0_.data();
+        const int* y1_arr = gy_y1_.data();
+        const int y0 = (grid_h_ * band) / bands;
+        const int y1 = (grid_h_ * (band + 1)) / bands;
+        const float iw = std::max(1e-4f, inv_white_scale);
+        const float16x4_t v_q25 = vdup_n_f16((__fp16)0.25f);
+        const float16x8_t v_iw  = vdupq_n_f16((__fp16)iw);
+        for (int y = y0; y < y1; ++y) {
+            const __fp16* r0 = reinterpret_cast<const __fp16*>(src_f16 + size_t(y0_arr[y]) * size_t(src_pitch));
+            const __fp16* r1 = reinterpret_cast<const __fp16*>(src_f16 + size_t(y1_arr[y]) * size_t(src_pitch));
+            float* dst = dst_proxy + size_t(y) * size_t(grid_w_) * 3;
+            int x = 0;
+#if defined(__aarch64__)
+            for (; x + 8 <= grid_w_; x += 8) {
+                alignas(16) __fp16 avg8[32];
+                for (int k = 0; k < 8; ++k) {
+                    // gx_off0_[x] == pack_x0_[fx] * 4 == exact __fp16 element offset of RGBA16F pixel!
+                    const int o0 = x0_arr[x + k];
+                    const int o1 = x1_arr[x + k];
+                    const float16x4_t s = vmul_f16(
+                        vadd_f16(vadd_f16(vld1_f16(r0 + o0), vld1_f16(r0 + o1)),
+                                 vadd_f16(vld1_f16(r1 + o0), vld1_f16(r1 + o1))),
+                        v_q25);
+                    vst1_f16(avg8 + k * 4, s);
+                }
+                const float16x8x4_t q = vld4q_f16(avg8);
+                const float16x8_t pr = hexen_hdr::scrgb_to_perceptual_01_f16(q.val[0], v_iw);
+                const float16x8_t pg = hexen_hdr::scrgb_to_perceptual_01_f16(q.val[1], v_iw);
+                const float16x8_t pb = hexen_hdr::scrgb_to_perceptual_01_f16(q.val[2], v_iw);
+                const float32x4x3_t lo = {{
+                    vcvt_f32_f16(vget_low_f16(pr)),
+                    vcvt_f32_f16(vget_low_f16(pg)),
+                    vcvt_f32_f16(vget_low_f16(pb)),
+                }};
+                const float32x4x3_t hi = {{
+                    vcvt_f32_f16(vget_high_f16(pr)),
+                    vcvt_f32_f16(vget_high_f16(pg)),
+                    vcvt_f32_f16(vget_high_f16(pb)),
+                }};
+                vst3q_f32(dst + (x + 0) * 3, lo);
+                vst3q_f32(dst + (x + 4) * 3, hi);
+            }
+#endif
+            for (; x < grid_w_; ++x) {
+                const int o0 = x0_arr[x], o1 = x1_arr[x];
+                const float lr = 0.25f * (float(r0[o0 + 0]) + float(r0[o1 + 0]) + float(r1[o0 + 0]) + float(r1[o1 + 0]));
+                const float lg = 0.25f * (float(r0[o0 + 1]) + float(r0[o1 + 1]) + float(r1[o0 + 1]) + float(r1[o1 + 1]));
+                const float lb = 0.25f * (float(r0[o0 + 2]) + float(r0[o1 + 2]) + float(r1[o0 + 2]) + float(r1[o1 + 2]));
+                dst[x * 3 + 0] = hexen_hdr::scrgb_to_perceptual_01(lr, iw);
+                dst[x * 3 + 1] = hexen_hdr::scrgb_to_perceptual_01(lg, iw);
+                dst[x * 3 + 2] = hexen_hdr::scrgb_to_perceptual_01(lb, iw);
+            }
+        }
+    }
+
+    void downsample_proxy_rgba16f(const uint8_t* src_f16, int src_pitch,
+                                  std::vector<float>& dst_proxy, float inv_white_scale,
+                                  returnal_fast::ThreadPool& pool) const {
+        if (dst_proxy.size() != size_t(grid_h_) * grid_w_ * 3) {
+            dst_proxy.resize(size_t(grid_h_) * grid_w_ * 3);
+        }
+        pool.parallel_for([&](int band, int bands) {
+            downsample_proxy_band_rgba16f(src_f16, src_pitch, dst_proxy.data(), inv_white_scale, band, bands);
+        });
+    }
+
+    void downsample_proxy_pair_rgba16f(const uint8_t* src_f16, int src_pitch,
+                                       std::vector<float>& dst_p1,
+                                       const UniversalTeacherEngine& e2,
+                                       std::vector<float>& dst_p2,
+                                       float inv_white_scale,
+                                       returnal_fast::ThreadPool& pool) const {
+        const size_t n1 = size_t(grid_h_) * grid_w_ * 3;
+        const size_t n2 = size_t(e2.grid_h_) * e2.grid_w_ * 3;
+        if (dst_p1.size() != n1) dst_p1.resize(n1);
+        if (dst_p2.size() != n2) dst_p2.resize(n2);
+        pool.parallel_for([&](int band, int bands) {
+            downsample_proxy_band_rgba16f(src_f16, src_pitch, dst_p1.data(), inv_white_scale, band, bands);
+            e2.downsample_proxy_band_rgba16f(src_f16, src_pitch, dst_p2.data(), inv_white_scale, band, bands);
         });
     }
 
@@ -1140,6 +1231,41 @@ public:
         compose_arrays(edit_grid.data(), edit_proxy.data(), src_bgra, src_pitch, dst_bgra, dst_pitch,
                        strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view, motion,
                        sub_dx, sub_dy);
+    }
+
+    void compose_edit_rgba16f(const std::vector<float>& edit_grid, const std::vector<float>& edit_proxy,
+                              const uint8_t* src_f16, int src_pitch,
+                              uint8_t* dst_f16, int dst_pitch,
+                              float strength_scale, float boost, bool edge_aware_jbu,
+                              int shift_dx, int shift_dy,
+                              hexen_hdr::HdrSurfaceParams hdr,
+                              returnal_fast::ThreadPool& pool, int split_x = 0,
+                              const overlay_extras::OverlayPostView* post_view = nullptr,
+                              bool accept_edit = true, const LocalMotion* motion = nullptr,
+                              float sub_dx = 0.0f, float sub_dy = 0.0f) const {
+        if (!accept_edit) {
+            pool.parallel_for([&](int band, int bands) {
+                for (int y = src_h_ * band / bands; y < src_h_ * (band + 1) / bands; ++y) {
+                    overlay_extras::OverlayPostView::copy_raw_opaque_span_rgba16f(
+                        src_f16 + size_t(y) * size_t(src_pitch),
+                        dst_f16 + size_t(y) * size_t(dst_pitch), 0, src_w_);
+                }
+            });
+            return;
+        }
+        compose_arrays_rgba16f(edit_grid.data(), edit_proxy.data(), src_f16, src_pitch, dst_f16, dst_pitch,
+                               strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, hdr, pool, split_x,
+                               post_view, motion, sub_dx, sub_dy);
+    }
+
+    void compose_slot_rgba16f(const Slot& S, const uint8_t* src_f16, int src_pitch,
+                              uint8_t* dst_f16, int dst_pitch,
+                              float strength_scale, float boost, bool edge_aware_jbu,
+                              hexen_hdr::HdrSurfaceParams hdr,
+                              returnal_fast::ThreadPool& pool, int split_x = 0,
+                              const overlay_extras::OverlayPostView* post_view = nullptr) const {
+        compose_arrays_rgba16f(S.edit_grid.data(), S.proxy.data(), src_f16, src_pitch, dst_f16, dst_pitch,
+                               strength_scale, boost, edge_aware_jbu, 0, 0, hdr, pool, split_x, post_view);
     }
 
     // Slot-explicit front end (Pure-Hexagon: tiny ~0.3 ms lift only; Hybrid: b00..b02 + down0)
@@ -2267,6 +2393,596 @@ public:
             }
 #if defined(__aarch64__)
             __builtin_arm_dmb(15); // dmb sy: drain ARM64 write-combining stores before D3D11 Unmap + CopyResource
+#endif
+        });
+    }
+
+    // 16-bit scRGB FP16 (RGBA16F) Rolling-2-Row NEON Compositor:
+    //   - Preserves uncapped HDR specular highlights (1,000-10,000+ nits) and negative Rec.2020 WCG primaries.
+    //   - 0-ULP identity when neural delta is zero.
+    //   - Shares rolling-2-row FP16 cache, Surface Lock, Fast Bilinear / Native 4-tap RGB-JBU, LocalMotion,
+    //     sub-cell pan, ImageTuning, Split Wipe, Neural Loupe, X-Ray, and HUD Guard.
+    void compose_arrays_rgba16f(const float* edit_ptr, const float* proxy_ptr,
+                                const uint8_t* src_f16, int src_pitch,
+                                uint8_t* dst_f16, int dst_pitch,
+                                float strength_scale, float boost, bool edge_aware_jbu,
+                                int shift_dx, int shift_dy,
+                                hexen_hdr::HdrSurfaceParams hdr,
+                                returnal_fast::ThreadPool& pool, int split_x = 0,
+                                const overlay_extras::OverlayPostView* post_view = nullptr,
+                                const LocalMotion* motion = nullptr,
+                                float sub_dx = 0.0f, float sub_dy = 0.0f) const {
+        const bool tuned = post_view && post_view->image.active();
+        const size_t row_pitch = size_t(grid_w_) * 4 + 32;
+        if (tuned) tuned_rows_.resize(size_t(pool.size()) * row_pitch);
+        // strength_scale arrives in SDR [0..255] units (255 == 100%); edit_grid is in perceptual [0..1] units.
+        const float edit_gain = (strength_scale * (1.0f / 255.0f)) * boost;
+        const float ws = std::max(0.5f, hdr.sdr_white_scale);
+        const float iws = 1.0f / ws;
+        const int pad_w = (src_w_ + 7) & ~7;
+        const bool pv_full = (post_view != nullptr && post_view->needs_full_row_enhance());
+        const bool pv_post = (post_view != nullptr && post_view->has_post_pass());
+        const int raw_end = !pv_full && split_x > 0 && split_x < src_w_ ? split_x : 0;
+        const bool clip_loupe = post_view && post_view->split_mode == 5 &&
+                                post_view->xray_mode == 0 && !post_view->hud_guard;
+        const int x_enh_end = clip_loupe
+            ? std::min(src_w_, (std::clamp(post_view->cursor_x + post_view->loupe_half + 1, 0, src_w_) + 7) & ~7)
+            : src_w_;
+        const int x_enh_start = clip_loupe
+            ? (std::clamp(post_view->cursor_x - post_view->loupe_half, 0, src_w_) & ~7)
+            : (raw_end & ~7);
+
+        auto copy_raw_prefix = [raw_end](const uint8_t* sp, uint8_t* dp) {
+            if (raw_end <= 0) return;
+            overlay_extras::OverlayPostView::copy_raw_opaque_span_rgba16f(sp, dp, 0, raw_end);
+        };
+        auto paint_split_line = [raw_end, ws, this](const uint8_t* sp, uint8_t* dp) {
+            if (raw_end <= 0) return;
+            const int x0 = raw_end & ~7;
+            if (x0 < raw_end) overlay_extras::OverlayPostView::copy_raw_opaque_span_rgba16f(sp, dp, x0, raw_end);
+            if (raw_end - 1 >= 0) overlay_extras::OverlayPostView::write_rgba16f_pixel(dp, raw_end - 1, 0.007f * ws, 0.009f * ws, 0.015f * ws);
+            if (raw_end < src_w_) overlay_extras::OverlayPostView::write_rgba16f_pixel(dp, raw_end,     0.085f * ws, 0.700f * ws, 1.000f * ws);
+        };
+
+        const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
+        const bool use_jbu = edge_aware_jbu || (surf_lock == 2);
+        const bool use_fast_host = fast_host_pipeline_;
+        if (use_fast_host) {
+            const size_t n_bands = size_t(std::max(1, pool.size()));
+            if (compose_scratches_.size() < n_bands) compose_scratches_.resize(n_bands);
+            for (size_t b = 0; b < n_bands; ++b) {
+                if (!use_jbu) compose_scratches_[b].ensure_fast(pad_w);
+                else compose_scratches_[b].ensure_native(pad_w);
+            }
+        }
+
+        const bool use_sub_x = !foveated_grid_ && (std::fabs(sub_dx) >= 1e-4f);
+        const bool use_sub_y = !foveated_grid_ && (std::fabs(sub_dy) >= 1e-4f);
+        if (use_sub_x) {
+            init_axis(grid_w_, src_w_, float(off_x_) - (float(shift_dx) + sub_dx), float(fit_w_),
+                      xsh_lo_, xsh_hi_, xsh_frac_);
+            xsh_frac0_.resize(src_w_);
+            xsh_frac_h_.assign(size_t(pad_w), (__fp16)0.0f);
+            xsh_frac0_h_.assign(size_t(pad_w), (__fp16)1.0f);
+            for (int x = 0; x < src_w_; ++x) {
+                const float f = xsh_frac_[x];
+                xsh_frac0_[x] = 1.0f - f;
+                xsh_frac_h_[x] = (__fp16)f;
+                xsh_frac0_h_[x] = (__fp16)(1.0f - f);
+            }
+        }
+        if (use_sub_y) {
+            init_axis(grid_h_, src_h_, float(off_y_) - (float(shift_dy) + sub_dy), float(fit_h_),
+                      ysh_lo_, ysh_hi_, ysh_frac_);
+        }
+        const int* xlo_p = use_sub_x ? xsh_lo_.data() : xnat_lo_.data();
+        const int* xhi_p = use_sub_x ? xsh_hi_.data() : xnat_hi_.data();
+        const float* xfr_p = use_sub_x ? xsh_frac_.data() : xnat_frac_.data();
+        const float* xfr0_p = use_sub_x ? xsh_frac0_.data() : xnat_frac0_.data();
+        const __fp16* xfrh_p = use_sub_x ? xsh_frac_h_.data() : xnat_frac_h_.data();
+        const __fp16* xfr0h_p = use_sub_x ? xsh_frac0_h_.data() : xnat_frac0_h_.data();
+        const int* ylo_p = use_sub_y ? ysh_lo_.data() : ynat_lo_.data();
+        const int* yhi_p = use_sub_y ? ysh_hi_.data() : ynat_hi_.data();
+        const float* yfr_p = use_sub_y ? ysh_frac_.data() : ynat_frac_.data();
+        const int eff_dx = use_sub_x ? 0 : shift_dx;
+        const int eff_dy = use_sub_y ? 0 : shift_dy;
+
+        if (use_fast_host) {
+            if (use_jbu) prepare_native_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
+            else prepare_compose_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
+        }
+
+        pool.parallel_for([&](int band, int bands) {
+            int y0 = (src_h_ * band) / bands;
+            int y1 = (src_h_ * (band + 1)) / bands;
+            if (clip_loupe) {
+                auto raw_row = [&](int y) {
+                    post_view->apply_row_rgba16f(y, src_w_, src_f16 + size_t(y) * size_t(src_pitch),
+                                                 dst_f16 + size_t(y) * size_t(dst_pitch), split_x, ws);
+                };
+                const int hh = overlay_extras::SpeedHex::height(post_view->loupe_half);
+                while (y0 < y1 && y0 < post_view->cursor_y - hh) raw_row(y0++);
+                while (y0 < y1 && y1 - 1 > post_view->cursor_y + hh) raw_row(--y1);
+            }
+            if (y0 >= y1) return;
+            auto edit_row = [&](int gy, const float* proxy) -> const float* {
+                if (!tuned) return motion ? motion->row(edit_ptr, gy, grid_w_ * 3, false)
+                                          : edit_ptr + size_t(gy) * grid_w_ * 3;
+                float* dst = tuned_rows_.data() + size_t(band) * row_pitch;
+                tune_row(edit_ptr, proxy, motion, gy, post_view->image, dst);
+                return dst;
+            };
+
+            const float16x8_t v_ws  = vdupq_n_f16((__fp16)ws);
+            const float16x8_t v_iws = vdupq_n_f16((__fp16)iws);
+            const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+            const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
+            const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
+            const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
+
+            if (!use_jbu) {
+                std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
+                __fp16 *h_pb_ptr, *h_pg_ptr, *h_pr_ptr, *h_eb_ptr, *h_eg_ptr, *h_er_ptr;
+                if (use_fast_host) {
+                    ComposeBandScratch& bs = compose_scratches_[size_t(band)];
+                    h_pb_ptr = bs.h_pb.data(); h_pg_ptr = bs.h_pg.data(); h_pr_ptr = bs.h_pr.data();
+                    h_eb_ptr = bs.h_eb.data(); h_eg_ptr = bs.h_eg.data(); h_er_ptr = bs.h_er.data();
+                } else {
+                    const size_t n2 = size_t(2) * size_t(pad_w);
+                    local_pb.resize(n2); local_pg.resize(n2); local_pr.resize(n2);
+                    local_eb.resize(n2); local_eg.resize(n2); local_er.resize(n2);
+                    h_pb_ptr = local_pb.data(); h_pg_ptr = local_pg.data(); h_pr_ptr = local_pr.data();
+                    h_eb_ptr = local_eb.data(); h_eg_ptr = local_eg.data(); h_er_ptr = local_er.data();
+                }
+                int cached_gy[2] = {-1, -1};
+
+                auto fill_hrow = [&](int slot, int gy) {
+                    cached_gy[slot] = gy;
+                    const float* prow = motion ? motion->row(proxy_ptr, gy, grid_w_ * 3, true) : proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* erow = edit_row(gy, prow);
+                    __fp16* dpb = h_pb_ptr + size_t(slot) * pad_w;
+                    __fp16* dpg = h_pg_ptr + size_t(slot) * pad_w;
+                    __fp16* dpr = h_pr_ptr + size_t(slot) * pad_w;
+                    __fp16* deb = h_eb_ptr + size_t(slot) * pad_w;
+                    __fp16* deg = h_eg_ptr + size_t(slot) * pad_w;
+                    __fp16* der = h_er_ptr + size_t(slot) * pad_w;
+                    const int max_g = grid_w_ - 1;
+                    if (use_fast_host) {
+                        const float32x4_t v_255_f = vdupq_n_f32(255.0f);
+                        const float32x4_t v_eg_f  = vdupq_n_f32(edit_gain);
+                        int x = x_enh_start;
+                        for (; x + 4 <= x_enh_end; x += 4) {
+                            const auto& group = compose_columns_[x / 4];
+                            const float32x4_t vfx  = vld1q_f32(xfr_p + x);
+                            const float32x4_t vfx0 = vld1q_f32(xfr0_p + x);
+                            if (group.offset >= 0) {
+                                auto lerp = [&](float32x4_t rgb, float32x4_t scale) {
+                                    const auto table = vreinterpretq_u8_f32(rgb);
+                                    const auto a = vreinterpretq_f32_u8(vqtbl1q_u8(table, group.lo));
+                                    const auto b = vreinterpretq_f32_u8(vqtbl1q_u8(table, group.hi));
+                                    return vcvt_f16_f32(vmulq_f32(vaddq_f32(vmulq_f32(a, vfx0), vmulq_f32(b, vfx)), scale));
+                                };
+                                const auto p = vld3q_f32(prow + group.offset);
+                                const auto e = vld3q_f32(erow + group.offset);
+                                vst1_f16(dpr + x, lerp(p.val[0], v_255_f));
+                                vst1_f16(dpg + x, lerp(p.val[1], v_255_f));
+                                vst1_f16(dpb + x, lerp(p.val[2], v_255_f));
+                                vst1_f16(der + x, lerp(e.val[0], v_eg_f));
+                                vst1_f16(deg + x, lerp(e.val[1], v_eg_f));
+                                vst1_f16(deb + x, lerp(e.val[2], v_eg_f));
+                            } else {
+                                float plr[4], phr[4], plg[4], phg[4], plb[4], phb[4];
+                                float elr[4], ehr[4], elg[4], ehg[4], elb[4], ehb[4];
+                                for (int i = 0; i < 4; ++i) {
+                                    const int xl = std::clamp(xlo_p[x + i] - eff_dx, 0, max_g);
+                                    const int xh = std::clamp(xhi_p[x + i] - eff_dx, 0, max_g);
+                                    plr[i] = prow[xl * 3 + 0]; phr[i] = prow[xh * 3 + 0];
+                                    plg[i] = prow[xl * 3 + 1]; phg[i] = prow[xh * 3 + 1];
+                                    plb[i] = prow[xl * 3 + 2]; phb[i] = prow[xh * 3 + 2];
+                                    elr[i] = erow[xl * 3 + 0]; ehr[i] = erow[xh * 3 + 0];
+                                    elg[i] = erow[xl * 3 + 1]; ehg[i] = erow[xh * 3 + 1];
+                                    elb[i] = erow[xl * 3 + 2]; ehb[i] = erow[xh * 3 + 2];
+                                }
+                                auto lerp4_g = [&](const float* a, const float* b, float32x4_t vsc) {
+                                    return vcvt_f16_f32(vmulq_f32(vaddq_f32(vmulq_f32(vld1q_f32(a), vfx0),
+                                                                            vmulq_f32(vld1q_f32(b), vfx)), vsc));
+                                };
+                                vst1_f16(dpr + x, lerp4_g(plr, phr, v_255_f));
+                                vst1_f16(dpg + x, lerp4_g(plg, phg, v_255_f));
+                                vst1_f16(dpb + x, lerp4_g(plb, phb, v_255_f));
+                                vst1_f16(der + x, lerp4_g(elr, ehr, v_eg_f));
+                                vst1_f16(deg + x, lerp4_g(elg, ehg, v_eg_f));
+                                vst1_f16(deb + x, lerp4_g(elb, ehb, v_eg_f));
+                            }
+                        }
+                        for (; x < x_enh_end; ++x) {
+                            const int xl = std::clamp(xlo_p[x] - eff_dx, 0, max_g);
+                            const int xh = std::clamp(xhi_p[x] - eff_dx, 0, max_g);
+                            const float fx = xfr_p[x], fx0 = xfr0_p[x];
+                            dpr[x] = (__fp16)((prow[xl * 3 + 0] * fx0 + prow[xh * 3 + 0] * fx) * 255.0f);
+                            dpg[x] = (__fp16)((prow[xl * 3 + 1] * fx0 + prow[xh * 3 + 1] * fx) * 255.0f);
+                            dpb[x] = (__fp16)((prow[xl * 3 + 2] * fx0 + prow[xh * 3 + 2] * fx) * 255.0f);
+                            der[x] = (__fp16)((erow[xl * 3 + 0] * fx0 + erow[xh * 3 + 0] * fx) * edit_gain);
+                            deg[x] = (__fp16)((erow[xl * 3 + 1] * fx0 + erow[xh * 3 + 1] * fx) * edit_gain);
+                            deb[x] = (__fp16)((erow[xl * 3 + 2] * fx0 + erow[xh * 3 + 2] * fx) * edit_gain);
+                        }
+                        return;
+                    }
+                    for (int x = x_enh_start; x < x_enh_end; ++x) {
+                        const int xl = std::clamp(xlo_p[x] - eff_dx, 0, max_g);
+                        const int xh = std::clamp(xhi_p[x] - eff_dx, 0, max_g);
+                        const float fx = xfr_p[x], fx0 = 1.0f - fx;
+                        dpr[x] = (__fp16)((prow[xl * 3 + 0] * fx0 + prow[xh * 3 + 0] * fx) * 255.0f);
+                        dpg[x] = (__fp16)((prow[xl * 3 + 1] * fx0 + prow[xh * 3 + 1] * fx) * 255.0f);
+                        dpb[x] = (__fp16)((prow[xl * 3 + 2] * fx0 + prow[xh * 3 + 2] * fx) * 255.0f);
+                        der[x] = (__fp16)((erow[xl * 3 + 0] * fx0 + erow[xh * 3 + 0] * fx) * edit_gain);
+                        deg[x] = (__fp16)((erow[xl * 3 + 1] * fx0 + erow[xh * 3 + 1] * fx) * edit_gain);
+                        deb[x] = (__fp16)((erow[xl * 3 + 2] * fx0 + erow[xh * 3 + 2] * fx) * edit_gain);
+                    }
+                };
+
+                const float dead_f = 16.0f;
+                const float k_f = 0.0028f;
+                const float16x8_t v_dead  = vdupq_n_f16((__fp16)dead_f);
+                const float16x8_t v_sqrtk = vdupq_n_f16((__fp16)0.052915026f);
+                const float16x8_t v_255   = vdupq_n_f16((__fp16)255.0f);
+
+                for (int y = y0; y < y1; ++y) {
+                    const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
+                    const int yh = std::clamp(yhi_p[y] - eff_dy, 0, grid_h_ - 1);
+                    int s_lo = 0, s_hi = 1;
+                    if (yl == yh) {
+                        if (cached_gy[0] == yl) { s_lo = s_hi = 0; }
+                        else if (cached_gy[1] == yl) { s_lo = s_hi = 1; }
+                        else { fill_hrow(0, yl); s_lo = s_hi = 0; }
+                    } else {
+                        s_lo = (cached_gy[0] == yl) ? 0 : (cached_gy[1] == yl ? 1 : -1);
+                        s_hi = (cached_gy[0] == yh) ? 0 : (cached_gy[1] == yh ? 1 : -1);
+                        if (s_lo < 0) { s_lo = (s_hi == 0) ? 1 : 0; fill_hrow(s_lo, yl); }
+                        if (s_hi < 0) { s_hi = 1 - s_lo; fill_hrow(s_hi, yh); }
+                    }
+                    const float16x8_t v_fy  = vdupq_n_f16((__fp16)yfr_p[y]);
+                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - yfr_p[y]));
+                    const __fp16 *pb0 = h_pb_ptr + size_t(s_lo) * pad_w, *pb1 = h_pb_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *pg0 = h_pg_ptr + size_t(s_lo) * pad_w, *pg1 = h_pg_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *pr0 = h_pr_ptr + size_t(s_lo) * pad_w, *pr1 = h_pr_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *eb0 = h_eb_ptr + size_t(s_lo) * pad_w, *eb1 = h_eb_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *eg0 = h_eg_ptr + size_t(s_lo) * pad_w, *eg1 = h_eg_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *er0 = h_er_ptr + size_t(s_lo) * pad_w, *er1 = h_er_ptr + size_t(s_hi) * pad_w;
+                    const uint8_t* sp = src_f16 + size_t(y) * size_t(src_pitch);
+                    uint8_t* dp = dst_f16 + size_t(y) * size_t(dst_pitch);
+                    const __fp16* spf = reinterpret_cast<const __fp16*>(sp);
+                    __fp16* dpf = reinterpret_cast<__fp16*>(dp);
+
+                    if (raw_end > 0) copy_raw_prefix(sp, dp);
+
+                    int x = x_enh_start;
+#if defined(__aarch64__)
+                    for (; x + 8 <= x_enh_end; x += 8) {
+                        float16x8x4_t px = vld4q_f16(spf + x * 4);
+                        const float16x8_t pr01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[0], v_iws);
+                        const float16x8_t pg01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[1], v_iws);
+                        const float16x8_t pb01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[2], v_iws);
+                        const float16x8_t sr = vmulq_f16(pr01, v_255);
+                        const float16x8_t sg = vmulq_f16(pg01, v_255);
+                        const float16x8_t sb = vmulq_f16(pb01, v_255);
+
+                        const float16x8_t pr = vfmaq_f16(vmulq_f16(vld1q_f16(pr0 + x), v_fy0), vld1q_f16(pr1 + x), v_fy);
+                        const float16x8_t pg = vfmaq_f16(vmulq_f16(vld1q_f16(pg0 + x), v_fy0), vld1q_f16(pg1 + x), v_fy);
+                        const float16x8_t pb = vfmaq_f16(vmulq_f16(vld1q_f16(pb0 + x), v_fy0), vld1q_f16(pb1 + x), v_fy);
+
+                        const float16x8_t d = vmaxq_f16(vsubq_f16(vaddq_f16(vaddq_f16(vabdq_f16(sb, pb), vabdq_f16(sg, pg)),
+                                                                            vabdq_f16(sr, pr)), v_dead), v_zero);
+                        const float16x8_t ds = vmulq_f16(d, v_sqrtk);
+                        const float16x8_t c = fast_rcp_f16(vfmaq_f16(v_one, ds, ds));
+
+                        float16x8_t er = vfmaq_f16(vmulq_f16(vld1q_f16(er0 + x), v_fy0), vld1q_f16(er1 + x), v_fy);
+                        float16x8_t eg = vfmaq_f16(vmulq_f16(vld1q_f16(eg0 + x), v_fy0), vld1q_f16(eg1 + x), v_fy);
+                        float16x8_t eb = vfmaq_f16(vmulq_f16(vld1q_f16(eb0 + x), v_fy0), vld1q_f16(eb1 + x), v_fy);
+                        if (surf_lock > 0) {
+                            const float16x8_t c_chr = (surf_lock == 1)
+                                ? vminq_f16(v_one, vmulq_f16(c, vdupq_n_f16((__fp16)1.35f)))
+                                : c;
+                            const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                            er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                        }
+                        float16x8_t out_r, out_g, out_b;
+                        hexen_hdr::apply_edit_scrgb_f16(px.val[0], px.val[1], px.val[2],
+                                                        pr01, pg01, pb01,
+                                                        vmulq_f16(er, c), vmulq_f16(eg, c), vmulq_f16(eb, c),
+                                                        v_ws, v_iws, out_r, out_g, out_b);
+                        px.val[0] = out_r; px.val[1] = out_g; px.val[2] = out_b; px.val[3] = v_one;
+                        vst4q_f16(dpf + x * 4, px);
+                    }
+#endif
+                    const float fy = yfr_p[y], fy0 = 1.0f - fy;
+                    for (; x < x_enh_end; ++x) {
+                        const int o = x * 4;
+                        const float Lr = float(spf[o + 0]), Lg = float(spf[o + 1]), Lb = float(spf[o + 2]);
+                        const float pr01 = hexen_hdr::scrgb_to_perceptual_01(Lr, iws);
+                        const float pg01 = hexen_hdr::scrgb_to_perceptual_01(Lg, iws);
+                        const float pb01 = hexen_hdr::scrgb_to_perceptual_01(Lb, iws);
+                        const float sr = pr01 * 255.0f, sg = pg01 * 255.0f, sb = pb01 * 255.0f;
+                        const float pr = float(pr0[x]) * fy0 + float(pr1[x]) * fy;
+                        const float pg = float(pg0[x]) * fy0 + float(pg1[x]) * fy;
+                        const float pb = float(pb0[x]) * fy0 + float(pb1[x]) * fy;
+                        const float d = std::max(0.0f, std::fabs(sb - pb) + std::fabs(sg - pg) + std::fabs(sr - pr) - dead_f);
+                        const float c = 1.0f / (1.0f + d * d * k_f);
+                        float er = float(er0[x]) * fy0 + float(er1[x]) * fy;
+                        float eg = float(eg0[x]) * fy0 + float(eg1[x]) * fy;
+                        float eb = float(eb0[x]) * fy0 + float(eb1[x]) * fy;
+                        if (surf_lock > 0) {
+                            const float c_chr = (surf_lock == 1) ? std::min(1.0f, c * 1.35f) : c;
+                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                            eb = ey + (eb - ey) * c_chr;
+                            eg = ey + (eg - ey) * c_chr;
+                            er = ey + (er - ey) * c_chr;
+                        }
+                        float out_r, out_g, out_b;
+                        hexen_hdr::apply_edit_scrgb_scalar(Lr, Lg, Lb, pr01, pg01, pb01,
+                                                           er * c, eg * c, eb * c, ws, iws, out_r, out_g, out_b);
+                        dpf[o + 0] = (__fp16)out_r;
+                        dpf[o + 1] = (__fp16)out_g;
+                        dpf[o + 2] = (__fp16)out_b;
+                        dpf[o + 3] = (__fp16)1.0f;
+                    }
+                    if (raw_end > 0) paint_split_line(sp, dp);
+                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws);
+                }
+            } else {
+                ComposeBandScratch::CornerRow local_cr[2];
+                ComposeBandScratch::CornerRow* cr = nullptr;
+                if (use_fast_host) {
+                    cr = compose_scratches_[size_t(band)].cr;
+                    cr[0].gy = -1;
+                    cr[1].gy = -1;
+                } else {
+                    local_cr[0].ensure(pad_w);
+                    local_cr[1].ensure(pad_w);
+                    cr = local_cr;
+                }
+
+                constexpr float kProxyScale = 7.416198487f; // sqrt(55)
+                auto fill_crow = [&](int slot, int gy) {
+                    cr[slot].gy = gy;
+                    const float* prow = motion ? motion->row(proxy_ptr, gy, grid_w_ * 3, true) : proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* erow = edit_row(gy, prow);
+                    const int max_g = grid_w_ - 1;
+                    __fp16* lr = cr[slot].lr.data(); __fp16* lg = cr[slot].lg.data(); __fp16* lb = cr[slot].lb.data();
+                    __fp16* hr = cr[slot].hr.data(); __fp16* hg = cr[slot].hg.data(); __fp16* hb = cr[slot].hb.data();
+                    __fp16* elr = cr[slot].elr.data(); __fp16* elg = cr[slot].elg.data(); __fp16* elb = cr[slot].elb.data();
+                    __fp16* ehr = cr[slot].ehr.data(); __fp16* ehg = cr[slot].ehg.data(); __fp16* ehb = cr[slot].ehb.data();
+                    if (use_fast_host) {
+                        int x = x_enh_start;
+                        for (; x + 8 <= x_enh_end; x += 8) {
+                            const auto& group = compose_columns_[x / 8];
+                            if (group.offset >= 0) {
+                                auto gather = [&](const float* row, float scale,
+                                                  __fp16* r0, __fp16* r1, __fp16* g0, __fp16* g1,
+                                                  __fp16* b0, __fp16* b1) {
+                                    const auto low = vld3q_f32(row + group.offset);
+                                    const auto high = group.wide ? vld3q_f32(row + group.offset + 12) : low;
+                                    auto expand = [&](int channel, __fp16* l, __fp16* h) {
+                                        auto half = [&](float32x4_t v) { return vcvt_f16_f32(vmulq_n_f32(v, scale)); };
+                                        const auto a = half(low.val[channel]);
+                                        const auto b = group.wide ? half(high.val[channel]) : a;
+                                        const auto table = vreinterpretq_u8_f16(vcombine_f16(a, b));
+                                        vst1q_f16(l + x, vreinterpretq_f16_u8(vqtbl1q_u8(table, group.lo)));
+                                        vst1q_f16(h + x, vreinterpretq_f16_u8(vqtbl1q_u8(table, group.hi)));
+                                    };
+                                    expand(0, r0, r1);
+                                    expand(1, g0, g1);
+                                    expand(2, b0, b1);
+                                };
+                                gather(prow, kProxyScale, lr, hr, lg, hg, lb, hb);
+                                gather(erow, edit_gain, elr, ehr, elg, ehg, elb, ehb);
+                            } else {
+                                for (int i = 0; i < 8; ++i) {
+                                    const int xi = x + i;
+                                    const int xl = std::clamp(xlo_p[xi] - eff_dx, 0, max_g);
+                                    const int xh = std::clamp(xhi_p[xi] - eff_dx, 0, max_g);
+                                    lr[xi] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
+                                    lg[xi] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
+                                    lb[xi] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
+                                    hr[xi] = (__fp16)(prow[xh * 3 + 0] * kProxyScale);
+                                    hg[xi] = (__fp16)(prow[xh * 3 + 1] * kProxyScale);
+                                    hb[xi] = (__fp16)(prow[xh * 3 + 2] * kProxyScale);
+                                    elr[xi] = (__fp16)(erow[xl * 3 + 0] * edit_gain);
+                                    elg[xi] = (__fp16)(erow[xl * 3 + 1] * edit_gain);
+                                    elb[xi] = (__fp16)(erow[xl * 3 + 2] * edit_gain);
+                                    ehr[xi] = (__fp16)(erow[xh * 3 + 0] * edit_gain);
+                                    ehg[xi] = (__fp16)(erow[xh * 3 + 1] * edit_gain);
+                                    ehb[xi] = (__fp16)(erow[xh * 3 + 2] * edit_gain);
+                                }
+                            }
+                        }
+                        for (; x < x_enh_end; ++x) {
+                            const int xl = std::clamp(xlo_p[x] - eff_dx, 0, max_g);
+                            const int xh = std::clamp(xhi_p[x] - eff_dx, 0, max_g);
+                            lr[x] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
+                            lg[x] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
+                            lb[x] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
+                            hr[x] = (__fp16)(prow[xh * 3 + 0] * kProxyScale);
+                            hg[x] = (__fp16)(prow[xh * 3 + 1] * kProxyScale);
+                            hb[x] = (__fp16)(prow[xh * 3 + 2] * kProxyScale);
+                            elr[x] = (__fp16)(erow[xl * 3 + 0] * edit_gain);
+                            elg[x] = (__fp16)(erow[xl * 3 + 1] * edit_gain);
+                            elb[x] = (__fp16)(erow[xl * 3 + 2] * edit_gain);
+                            ehr[x] = (__fp16)(erow[xh * 3 + 0] * edit_gain);
+                            ehg[x] = (__fp16)(erow[xh * 3 + 1] * edit_gain);
+                            ehb[x] = (__fp16)(erow[xh * 3 + 2] * edit_gain);
+                        }
+                        return;
+                    }
+                    for (int x = x_enh_start; x < x_enh_end; ++x) {
+                        const int xl = std::clamp(xlo_p[x] - eff_dx, 0, max_g);
+                        const int xh = std::clamp(xhi_p[x] - eff_dx, 0, max_g);
+                        lr[x] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
+                        lg[x] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
+                        lb[x] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
+                        hr[x] = (__fp16)(prow[xh * 3 + 0] * kProxyScale);
+                        hg[x] = (__fp16)(prow[xh * 3 + 1] * kProxyScale);
+                        hb[x] = (__fp16)(prow[xh * 3 + 2] * kProxyScale);
+                        elr[x] = (__fp16)(erow[xl * 3 + 0] * edit_gain);
+                        elg[x] = (__fp16)(erow[xl * 3 + 1] * edit_gain);
+                        elb[x] = (__fp16)(erow[xl * 3 + 2] * edit_gain);
+                        ehr[x] = (__fp16)(erow[xh * 3 + 0] * edit_gain);
+                        ehg[x] = (__fp16)(erow[xh * 3 + 1] * edit_gain);
+                        ehb[x] = (__fp16)(erow[xh * 3 + 2] * edit_gain);
+                    }
+                };
+
+                const __fp16* fx_ptr = xfrh_p;
+                const __fp16* fx0_ptr = xfr0h_p;
+                const float16x8_t v_kproxy = vdupq_n_f16((__fp16)kProxyScale);
+                const float16x8_t v_c35 = vdupq_n_f16((__fp16)3.5f);
+                const float16x8_t v_eps = vdupq_n_f16((__fp16)1e-4f);
+
+                for (int y = y0; y < y1; ++y) {
+                    const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
+                    const int yh = std::clamp(yhi_p[y] - eff_dy, 0, grid_h_ - 1);
+                    int s_lo = 0, s_hi = 1;
+                    if (yl == yh) {
+                        if (cr[0].gy == yl) { s_lo = s_hi = 0; }
+                        else if (cr[1].gy == yl) { s_lo = s_hi = 1; }
+                        else { fill_crow(0, yl); s_lo = s_hi = 0; }
+                    } else {
+                        s_lo = (cr[0].gy == yl) ? 0 : (cr[1].gy == yl ? 1 : -1);
+                        s_hi = (cr[0].gy == yh) ? 0 : (cr[1].gy == yh ? 1 : -1);
+                        if (s_lo < 0) { s_lo = (s_hi == 0) ? 1 : 0; fill_crow(s_lo, yl); }
+                        if (s_hi < 0) { s_hi = 1 - s_lo; fill_crow(s_hi, yh); }
+                    }
+                    const ComposeBandScratch::CornerRow& c0 = cr[s_lo];
+                    const ComposeBandScratch::CornerRow& c1 = cr[s_hi];
+                    const float16x8_t v_fy  = vdupq_n_f16((__fp16)yfr_p[y]);
+                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - yfr_p[y]));
+                    const uint8_t* sp = src_f16 + size_t(y) * size_t(src_pitch);
+                    uint8_t* dp = dst_f16 + size_t(y) * size_t(dst_pitch);
+                    const __fp16* spf = reinterpret_cast<const __fp16*>(sp);
+                    __fp16* dpf = reinterpret_cast<__fp16*>(dp);
+
+                    if (raw_end > 0) copy_raw_prefix(sp, dp);
+
+                    int x = x_enh_start;
+#if defined(__aarch64__)
+                    for (; x + 8 <= x_enh_end; x += 8) {
+                        float16x8x4_t px = vld4q_f16(spf + x * 4);
+                        const float16x8_t pr01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[0], v_iws);
+                        const float16x8_t pg01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[1], v_iws);
+                        const float16x8_t pb01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[2], v_iws);
+                        const float16x8_t srs = vmulq_f16(pr01, v_kproxy);
+                        const float16x8_t sgs = vmulq_f16(pg01, v_kproxy);
+                        const float16x8_t sbs = vmulq_f16(pb01, v_kproxy);
+
+                        const float16x8_t v_fx  = vld1q_f16(fx_ptr + x);
+                        const float16x8_t v_fx0 = vld1q_f16(fx0_ptr + x);
+
+                        auto range8 = [&](const __fp16* pb, const __fp16* pg, const __fp16* pr) {
+                            const float16x8_t db = vsubq_f16(sbs, vld1q_f16(pb + x));
+                            const float16x8_t dg = vsubq_f16(sgs, vld1q_f16(pg + x));
+                            const float16x8_t dr = vsubq_f16(srs, vld1q_f16(pr + x));
+                            const float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(v_one, db, db), dg, dg), dr, dr);
+                            return fast_rcp_f16(denom);
+                        };
+                        const float16x8_t r00 = range8(c0.lb.data(), c0.lg.data(), c0.lr.data());
+                        const float16x8_t r01 = range8(c0.hb.data(), c0.hg.data(), c0.hr.data());
+                        const float16x8_t r10 = range8(c1.lb.data(), c1.lg.data(), c1.lr.data());
+                        const float16x8_t r11 = range8(c1.hb.data(), c1.hg.data(), c1.hr.data());
+                        const float16x8_t w00 = vmulq_f16(vmulq_f16(v_fy0, v_fx0), r00);
+                        const float16x8_t w01 = vmulq_f16(vmulq_f16(v_fy0, v_fx),  r01);
+                        const float16x8_t w10 = vmulq_f16(vmulq_f16(v_fy,  v_fx0), r10);
+                        const float16x8_t w11 = vmulq_f16(vmulq_f16(v_fy,  v_fx),  r11);
+
+                        const float16x8_t wsum = vaddq_f16(vaddq_f16(w00, w01), vaddq_f16(w10, w11));
+                        float16x8_t conf = vminq_f16(v_one, vmulq_f16(wsum, v_c35));
+                        auto accum8 = [&](const __fp16* e0l, const __fp16* e0h,
+                                          const __fp16* e1l, const __fp16* e1h) {
+                            float16x8_t acc = vmulq_f16(vld1q_f16(e0l + x), w00);
+                            acc = vfmaq_f16(acc, vld1q_f16(e0h + x), w01);
+                            acc = vfmaq_f16(acc, vld1q_f16(e1l + x), w10);
+                            return vfmaq_f16(acc, vld1q_f16(e1h + x), w11);
+                        };
+                        float16x8_t dpr, dpg, dpb;
+                        if (surf_lock > 0) {
+                            const float16x8_t r_best = vmaxq_f16(vmaxq_f16(r00, r01), vmaxq_f16(r10, r11));
+                            const float16x8_t r_att  = (surf_lock >= 2) ? vmulq_f16(r_best, r_best) : r_best;
+                            conf = vmulq_f16(conf, r_att);
+                            const float16x8_t norm = fast_rcp_f16(vaddq_f16(wsum, v_eps));
+                            float16x8_t er = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), norm);
+                            float16x8_t eg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), norm);
+                            float16x8_t eb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), norm);
+                            const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                            er = vfmaq_f16(ey, vsubq_f16(er, ey), conf);
+                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), conf);
+                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), conf);
+                            dpr = vmulq_f16(er, conf);
+                            dpg = vmulq_f16(eg, conf);
+                            dpb = vmulq_f16(eb, conf);
+                        } else {
+                            const float16x8_t invw = vmulq_f16(conf, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
+                            dpr = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), invw);
+                            dpg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), invw);
+                            dpb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), invw);
+                        }
+                        float16x8_t out_r, out_g, out_b;
+                        hexen_hdr::apply_edit_scrgb_f16(px.val[0], px.val[1], px.val[2],
+                                                        pr01, pg01, pb01, dpr, dpg, dpb,
+                                                        v_ws, v_iws, out_r, out_g, out_b);
+                        px.val[0] = out_r; px.val[1] = out_g; px.val[2] = out_b; px.val[3] = v_one;
+                        vst4q_f16(dpf + x * 4, px);
+                    }
+#endif
+                    const float fy = yfr_p[y], fy0 = 1.0f - fy;
+                    for (; x < x_enh_end; ++x) {
+                        const int o = x * 4;
+                        const float Lr = float(spf[o + 0]), Lg = float(spf[o + 1]), Lb = float(spf[o + 2]);
+                        const float pr01 = hexen_hdr::scrgb_to_perceptual_01(Lr, iws);
+                        const float pg01 = hexen_hdr::scrgb_to_perceptual_01(Lg, iws);
+                        const float pb01 = hexen_hdr::scrgb_to_perceptual_01(Lb, iws);
+                        const float srs = pr01 * kProxyScale, sgs = pg01 * kProxyScale, sbs = pb01 * kProxyScale;
+                        const float fx = xfr_p[x], fx0 = 1.0f - fx;
+                        auto rf = [&](float pb, float pg, float pr) {
+                            const float db = sbs - pb, dg = sgs - pg, dr = srs - pr;
+                            return 1.0f / (1.0f + db * db + dg * dg + dr * dr);
+                        };
+                        const float r00 = rf(float(c0.lb[x]), float(c0.lg[x]), float(c0.lr[x]));
+                        const float r01 = rf(float(c0.hb[x]), float(c0.hg[x]), float(c0.hr[x]));
+                        const float r10 = rf(float(c1.lb[x]), float(c1.lg[x]), float(c1.lr[x]));
+                        const float r11 = rf(float(c1.hb[x]), float(c1.hg[x]), float(c1.hr[x]));
+                        const float w00 = fy0 * fx0 * r00;
+                        const float w01 = fy0 * fx  * r01;
+                        const float w10 = fy  * fx0 * r10;
+                        const float w11 = fy  * fx  * r11;
+                        const float wsum = w00 + w01 + w10 + w11;
+                        float conf = std::min(1.0f, wsum * 3.5f);
+                        const float norm = 1.0f / (wsum + 1e-6f);
+                        float er = (float(c0.elr[x])*w00 + float(c0.ehr[x])*w01 + float(c1.elr[x])*w10 + float(c1.ehr[x])*w11) * norm;
+                        float eg = (float(c0.elg[x])*w00 + float(c0.ehg[x])*w01 + float(c1.elg[x])*w10 + float(c1.ehg[x])*w11) * norm;
+                        float eb = (float(c0.elb[x])*w00 + float(c0.ehb[x])*w01 + float(c1.elb[x])*w10 + float(c1.ehb[x])*w11) * norm;
+                        if (surf_lock > 0) {
+                            const float r_best = std::max({r00, r01, r10, r11});
+                            conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
+                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                            er = ey + (er - ey) * conf;
+                            eg = ey + (eg - ey) * conf;
+                            eb = ey + (eb - ey) * conf;
+                        }
+                        float out_r, out_g, out_b;
+                        hexen_hdr::apply_edit_scrgb_scalar(Lr, Lg, Lb, pr01, pg01, pb01,
+                                                           er * conf, eg * conf, eb * conf, ws, iws, out_r, out_g, out_b);
+                        dpf[o + 0] = (__fp16)out_r;
+                        dpf[o + 1] = (__fp16)out_g;
+                        dpf[o + 2] = (__fp16)out_b;
+                        dpf[o + 3] = (__fp16)1.0f;
+                    }
+                    if (raw_end > 0) paint_split_line(sp, dp);
+                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws);
+                }
+            }
+#if defined(__aarch64__)
+            __builtin_arm_dmb(15);
 #endif
         });
     }

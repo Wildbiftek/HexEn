@@ -171,6 +171,7 @@ SOURCES = [
     NATIVE_DIR / "panel_strips.hpp",
     ROOT / "docs" / "images" / "hexen_logo_wordmark.png",
     NATIVE_DIR / "overlay_post_view.hpp",
+    NATIVE_DIR / "hdr_pipeline.hpp",
     NATIVE_DIR / "foveated_nr.hpp",
     NATIVE_DIR / "overlay_extras.hpp",
     NATIVE_DIR / "overlay_tray.hpp",
@@ -692,6 +693,10 @@ def main() -> int:
                     help="DLSS 5 conditioning lane 12 structure scaling (0.50..1.35; default: 1.00)")
     ap.add_argument("--nr-style", type=float, default=None,
                     help="Experimental DLSS 5 conditioning lane 10 style offset (-0.08..0.08; default: 0.00)")
+    ap.add_argument("--hdr", choices=("auto", "on", "off"), default=None,
+                    help="True 16-bit scRGB HDR pipeline: auto (tracks Windows Use HDR live), on (force 16-bit scRGB), or off (8-bit SDR)")
+    ap.add_argument("--hdr-white-nits", type=float, default=None,
+                    help="Override Windows SDR content brightness in HDR mode (80..480 nits; default: tracks Windows slider)")
     ap.add_argument("--temporal", type=float, default=0.30, help="Motion-gated temporal EMA 0.0..0.85 (default: 0.30)")
     ap.add_argument("--passes", type=int, default=None, help="Neural passes 1..4 (default: 2 for teacher2x, 1 otherwise)")
     ap.add_argument("--threads", type=int, default=None, help="ARM64 worker threads (game-friendly defaults: 4 teacher_pure, 6 teacher_fast, 8 teacher_512/v8/v7, 10 teacher)")
@@ -817,6 +822,10 @@ def main() -> int:
         cmd += ["--nr-structure", str(args.nr_structure)]
     if args.nr_style is not None:
         cmd += ["--nr-style", str(args.nr_style)]
+    if args.hdr is not None:
+        cmd += ["--hdr", args.hdr]
+    if args.hdr_white_nits is not None:
+        cmd += ["--hdr-white-nits", str(args.hdr_white_nits)]
 
     if args.self_test is not None:
         out_json = Path(args.self_test).resolve()

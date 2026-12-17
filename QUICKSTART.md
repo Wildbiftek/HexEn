@@ -225,10 +225,11 @@ Press **Insert** and open **Image**. Enable **Split** and drag a slider while wa
 | Color | 100% | Color shifts from enhancement. Try 0% to retain only brightness changes. |
 | Detail | 100% | Fine brightness changes. Reduce it if edges shimmer. |
 | Highlight guard | 0% | Reduces positive edits near white. Increase it for bright snow or clouds. HUD Guard is separate. |
+| HDR | Auto | True 16-bit scRGB HDR (`Auto` / `ON` / `OFF`, hotkey **Ctrl+Alt+R**). In **Auto**, tracks Windows 11 **Use HDR** (`Win+Alt+B`) and **SDR content brightness** live per-monitor without misclassifying Windows 11 ACM SDR/WCG. |
 | Surface lock | Balanced | Async anti-detachment edge lock (`Off` / `Balanced` / `Strict`). Suppresses silhouette halos during motion without dulling static scenes. |
 | White point | Off | Exposure/paper-white normalization (`Off` / `Auto` / `75%–135%`). Prevents dark-scene washout and bright-sky saturation clipping. |
 
-Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 to 100%. **Surface lock** (`--surface-lock off|balanced|strict`) and **White point** (`--white-point auto|<0.60..1.60>`) tune Async detachment and exposure balance ([details and benchmarks](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md)). **Store A** keeps these values in memory. Change the sliders, then click **Swap A/B** to compare the two sets. **Reset tuning** restores the defaults. Strength, Boost, the model and capture route stay as selected. Preferences save on release. Pin a game's settings to restore its tuning when it becomes active.
+Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 to 100%. **HDR** (`--hdr auto|on|off`, `--hdr-white-nits <80..480>`, **Ctrl+Alt+R**) keeps `1,000–10,000` nit specular highlights and Rec.2020 wide-gamut primaries intact through end-to-end 16-bit `R16G16B16A16_FLOAT` (`scRGB`) capture, ARM64 FP16 NEON composition, and DirectComposition presentation. **Surface lock** (`--surface-lock off|balanced|strict`) and **White point** (`--white-point auto|<0.60..1.60>`) tune Async detachment and exposure balance ([details and benchmarks](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md)). **Store A** keeps these values in memory. Change the sliders, then click **Swap A/B** to compare the two sets. **Reset tuning** restores the defaults. Strength, Boost, the model and capture route stay as selected. Preferences save on release. Pin a game's settings to restore its tuning when it becomes active.
 
 **Compact** keeps the effect switch, Sync, preset arrows, Strength, Local motion, Split, History and Capture in a 284×246 panel. Click the preset name to open the ladder. Hover over the capture button for status or click it for recovery. Start directly with `.\HexEn.ps1 --compact-panel`. The separate 244×28 pill still expands with **+**.
 
@@ -360,6 +361,7 @@ After restarting, match the tested settings and press **Ctrl+Alt+A** to enable A
 | **`Ctrl+Alt+P`** | Save lossless matched **`_raw` / `_enhanced` / `_split` PNG trio** (`results\snapshots\`) |
 | **`Ctrl+Alt+H`** | Toggle **Highlight / White HUD Text Protection** |
 | **`Ctrl+Alt+A`** | Toggle **Auto-Cadence Preset Governor** |
+| **`Ctrl+Alt+R`** | Cycle **True 16-bit scRGB HDR** (`Auto` tracks Windows HDR live → `ON` → `OFF`) |
 | **`Ctrl+Alt+S`** | Switch between Sync and Async. Local motion needs Async. First-pass 2× foveation works in either mode. |
 | **`Ctrl+Alt+F8`** | Toggle the full-screen effect. In r9, fold **Lens** or hide the panel as well for idle bypass |
 | **`Ctrl+Alt+F9` / `F10`** | Strength `-10%` / `+10%` *(saved in `overlay_prefs.json`)* |

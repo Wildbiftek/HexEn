@@ -582,7 +582,27 @@ struct AppProfileEntry {
     int surface_lock = 1;      // 0=Off, 1=Balanced, 2=Strict
     int white_point_mode = 0;  // 0=Off, 1=Auto, 2=Manual
     int white_point_pct = 100; // 70..150
+    int hdr_mode = 0;          // 0=Auto (tracks Windows HDR), 1=ON (16-bit scRGB), 2=OFF (8-bit SDR)
     bool auto_preset = false;
+
+    static const char* hdr_mode_str(int m) {
+        if (m == 1) return "on";
+        if (m == 2) return "off";
+        return "auto";
+    }
+
+    static int parse_hdr_mode_json(const Json& j) {
+        auto it = j.find("hdr_mode");
+        if (it == j.end()) return 0;
+        if (it->is_number_integer()) return std::clamp(it->get<int>(), 0, 2);
+        if (it->is_string()) {
+            std::string s = it->get<std::string>();
+            for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (s == "on" || s == "1" || s == "true" || s == "hdr") return 1;
+            if (s == "off" || s == "0" || s == "false" || s == "sdr") return 2;
+        }
+        return 0;
+    }
 
     Json to_json() const {
         return Json{
@@ -600,6 +620,7 @@ struct AppProfileEntry {
             {"surface_lock", surface_lock},
             {"white_point_mode", white_point_mode},
             {"white_point_pct", white_point_pct},
+            {"hdr_mode", hdr_mode_str(hdr_mode)},
             {"neural_history", history.to_json()},
             {"image", image_json(image)},
             {"foveation", foveation_json(foveation)},
@@ -625,6 +646,7 @@ struct AppProfileEntry {
         e.surface_lock = std::clamp(j.value("surface_lock", 1), 0, 2);
         e.white_point_mode = std::clamp(j.value("white_point_mode", 0), 0, 2);
         e.white_point_pct = std::clamp(j.value("white_point_pct", 100), 70, 150);
+        e.hdr_mode = parse_hdr_mode_json(j);
         e.history = HistoryPreferences::read(j);
         e.auto_preset = j.value("auto_preset", false);
         return e;

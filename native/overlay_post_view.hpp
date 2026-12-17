@@ -294,6 +294,229 @@ struct OverlayPostView {
             d32[eff_split_x] = 0xFF52DAFFu;
         }
     }
+
+    // ========================================================================
+    // 16-bit scRGB FP16 (RGBA16F) Post-Compose Visual Effects
+    // ========================================================================
+
+    static inline void write_rgba16f_pixel(uint8_t* dp, int x, float r, float g, float b) {
+        __fp16* p = reinterpret_cast<__fp16*>(dp) + size_t(x) * 4;
+        p[0] = (__fp16)r;
+        p[1] = (__fp16)g;
+        p[2] = (__fp16)b;
+        p[3] = (__fp16)1.0f;
+    }
+
+    static inline void copy_raw_opaque_span_rgba16f(const uint8_t* sp, uint8_t* dp, int x0, int x1) {
+        if (x0 >= x1) return;
+        const uint64_t* s64 = reinterpret_cast<const uint64_t*>(sp);
+        uint64_t* d64 = reinterpret_cast<uint64_t*>(dp);
+        constexpr uint64_t kRgbMask   = 0x0000FFFFFFFFFFFFull;
+        constexpr uint64_t kAlphaOne  = 0x3C00000000000000ull; // __fp16(1.0f) == 0x3C00 in channel 3
+        int x = x0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint64x2_t v_mask = vdupq_n_u64(kRgbMask);
+        const uint64x2_t v_aone = vdupq_n_u64(kAlphaOne);
+        for (; x + 2 <= x1; x += 2) {
+            vst1q_u64(d64 + x, vorrq_u64(vandq_u64(vld1q_u64(s64 + x), v_mask), v_aone));
+        }
+#endif
+        for (; x < x1; ++x) d64[x] = (s64[x] & kRgbMask) | kAlphaOne;
+    }
+
+    static inline void apply_hud_guard_row_rgba16f(int w, const uint8_t* sp, uint8_t* dp, float sdr_white_scale) {
+        const float inv_w = 1.0f / std::max(0.5f, sdr_white_scale);
+        const __fp16* sf = reinterpret_cast<const __fp16*>(sp);
+        __fp16* df = reinterpret_cast<__fp16*>(dp);
+        int x = 0;
+#if defined(__aarch64__)
+        const float16x8_t v_zero  = vdupq_n_f16((__fp16)0.0f);
+        const float16x8_t v_one   = vdupq_n_f16((__fp16)1.0f);
+        const float16x8_t v_inv_w = vdupq_n_f16((__fp16)inv_w);
+        const float16x8_t v_060   = vdupq_n_f16((__fp16)0.60f);
+        const float16x8_t v_inv35 = vdupq_n_f16((__fp16)(1.0f / 0.35f));
+        const float16x8_t v_025   = vdupq_n_f16((__fp16)0.25f);
+        const float16x8_t v_inv20 = vdupq_n_f16((__fp16)(1.0f / 0.20f));
+        const float16x8_t v_085   = vdupq_n_f16((__fp16)0.85f);
+        const float16x8_t v_inv15 = vdupq_n_f16((__fp16)(1.0f / 0.15f));
+        const float16x8_t v_088   = vdupq_n_f16((__fp16)0.88f);
+        for (; x + 8 <= w; x += 8) {
+            const float16x8x4_t s = vld4q_f16(sf + x * 4);
+            const float16x8_t mx = vmulq_f16(vmaxq_f16(vmaxq_f16(s.val[0], s.val[1]), s.val[2]), v_inv_w);
+            // Fast skip: if all 8 pixels are below 0.60x SDR paper white, leave 3D pixels bit-exact untouched.
+            if (float(vmaxvq_f16(mx)) <= 0.60f) continue;
+            const float16x8_t mn = vmaxq_f16(vmulq_f16(vminq_f16(vminq_f16(s.val[0], s.val[1]), s.val[2]), v_inv_w), v_zero);
+            const float16x8_t sat = vmaxq_f16(vsubq_f16(mx, mn), v_zero);
+            const float16x8_t wb = vminq_f16(vmaxq_f16(vmulq_f16(vsubq_f16(mx, v_060), v_inv35), v_zero), v_one);
+            const float16x8_t wn = vminq_f16(vmaxq_f16(vmulq_f16(vsubq_f16(v_025, sat), v_inv20), v_zero), v_one);
+            const float16x8_t wp = vminq_f16(vmaxq_f16(vmulq_f16(vsubq_f16(mx, v_085), v_inv15), v_zero), v_one);
+            const float16x8_t prot = vmaxq_f16(vmulq_f16(wb, wn), wp);
+            const float16x8_t keep = vfmsq_f16(v_one, prot, v_088);
+            float16x8x4_t d = vld4q_f16(df + x * 4);
+            d.val[0] = vfmaq_f16(s.val[0], vsubq_f16(d.val[0], s.val[0]), keep);
+            d.val[1] = vfmaq_f16(s.val[1], vsubq_f16(d.val[1], s.val[1]), keep);
+            d.val[2] = vfmaq_f16(s.val[2], vsubq_f16(d.val[2], s.val[2]), keep);
+            d.val[3] = v_one;
+            vst4q_f16(df + x * 4, d);
+        }
+#endif
+        for (; x < w; ++x) {
+            const int o = x * 4;
+            const float sr = float(sf[o + 0]), sg = float(sf[o + 1]), sb = float(sf[o + 2]);
+            const float mx = std::max({sr, sg, sb}) * inv_w;
+            if (mx <= 0.60f) continue;
+            const float mn = std::max(0.0f, std::min({sr, sg, sb}) * inv_w);
+            const float sat = std::max(0.0f, mx - mn);
+            const float wb = std::clamp((mx - 0.60f) / 0.35f, 0.0f, 1.0f);
+            const float wn = std::clamp((0.25f - sat) / 0.20f, 0.0f, 1.0f);
+            const float wp = std::clamp((mx - 0.85f) / 0.15f, 0.0f, 1.0f);
+            const float prot = std::max(wb * wn, wp);
+            const float keep = 1.0f - 0.88f * prot;
+            df[o + 0] = (__fp16)(sr + (float(df[o + 0]) - sr) * keep);
+            df[o + 1] = (__fp16)(sg + (float(df[o + 1]) - sg) * keep);
+            df[o + 2] = (__fp16)(sb + (float(df[o + 2]) - sb) * keep);
+            df[o + 3] = (__fp16)1.0f;
+        }
+    }
+
+    static inline void render_xray_span_rgba16f(int mode, const uint8_t* sp, uint8_t* dp,
+                                                int x0, int x1, float sdr_white_scale) {
+        if (x0 >= x1 || mode <= 0) return;
+        const float ws = std::max(0.5f, sdr_white_scale);
+        const float iws = 1.0f / ws;
+        const __fp16* sf = reinterpret_cast<const __fp16*>(sp);
+        __fp16* df = reinterpret_cast<__fp16*>(dp);
+        int x = x0;
+        if (mode == 1) {
+#if defined(__aarch64__)
+            const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
+            const float16x8_t v_one  = vdupq_n_f16((__fp16)1.0f);
+            const float16x8_t v_mid  = vdupq_n_f16((__fp16)0.214f);
+            const float16x8_t v_4    = vdupq_n_f16((__fp16)4.0f);
+            const float16x8_t v_ws   = vdupq_n_f16((__fp16)ws);
+            const float16x8_t v_iws  = vdupq_n_f16((__fp16)iws);
+            const float16x8_t v_cap  = vdupq_n_f16((__fp16)1.5f);
+            for (; x + 8 <= x1; x += 8) {
+                const float16x8x4_t s = vld4q_f16(sf + x * 4);
+                float16x8x4_t d = vld4q_f16(df + x * 4);
+                for (int c = 0; c < 3; ++c) {
+                    const float16x8_t diff = vmulq_f16(vsubq_f16(d.val[c], s.val[c]), v_iws);
+                    const float16x8_t v = vminq_f16(vmaxq_f16(vfmaq_f16(v_mid, diff, v_4), v_zero), v_cap);
+                    d.val[c] = vmulq_f16(v, v_ws);
+                }
+                d.val[3] = v_one;
+                vst4q_f16(df + x * 4, d);
+            }
+#endif
+            for (; x < x1; ++x) {
+                const int o = x * 4;
+                for (int c = 0; c < 3; ++c) {
+                    const float diff = (float(df[o + c]) - float(sf[o + c])) * iws;
+                    df[o + c] = (__fp16)(std::clamp(0.214f + diff * 4.0f, 0.0f, 1.5f) * ws);
+                }
+                df[o + 3] = (__fp16)1.0f;
+            }
+            return;
+        }
+#if defined(__aarch64__)
+        const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
+        const float16x8_t v_one  = vdupq_n_f16((__fp16)1.0f);
+        const float16x8_t v_ws   = vdupq_n_f16((__fp16)ws);
+        const float16x8_t v_iws  = vdupq_n_f16((__fp16)iws);
+        const float16x8_t v_008  = vdupq_n_f16((__fp16)0.08f);
+        const float16x8_t v_040  = vdupq_n_f16((__fp16)0.40f);
+        const float16x8_t v_lr   = vdupq_n_f16((__fp16)0.2126f);
+        const float16x8_t v_lg   = vdupq_n_f16((__fp16)0.7152f);
+        const float16x8_t v_lb   = vdupq_n_f16((__fp16)0.0722f);
+        const float16x8_t v_025  = vdupq_n_f16((__fp16)0.25f);
+        const float16x8_t v_050  = vdupq_n_f16((__fp16)0.50f);
+        const float16x8_t v_8    = vdupq_n_f16((__fp16)8.0f);
+        const float16x8_t v_aor  = vdupq_n_f16((__fp16)0.03f);
+        const float16x8_t v_aog  = vdupq_n_f16((__fp16)0.55f);
+        const float16x8_t v_bng  = vdupq_n_f16((__fp16)0.45f);
+        const float16x8_t v_bnb  = vdupq_n_f16((__fp16)0.04f);
+        for (; x + 8 <= x1; x += 8) {
+            const float16x8x4_t s = vld4q_f16(sf + x * 4);
+            float16x8x4_t d = vld4q_f16(df + x * 4);
+            const float16x8_t lum = vmulq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(s.val[0], v_lr), s.val[1], v_lg), s.val[2], v_lb), v_iws);
+            const float16x8_t base = vminq_f16(vmaxq_f16(vmulq_f16(lum, v_008), v_zero), v_040);
+            const float16x8_t dl = vmulq_f16(
+                vfmaq_f16(vfmaq_f16(vmulq_f16(vsubq_f16(d.val[0], s.val[0]), v_025),
+                                    vsubq_f16(d.val[1], s.val[1]), v_050),
+                          vsubq_f16(d.val[2], s.val[2]), v_025),
+                v_iws);
+            const float16x8_t ao = vminq_f16(vmaxq_f16(vmulq_f16(vnegq_f16(dl), v_8), v_zero), v_one);
+            const float16x8_t bn = vminq_f16(vmaxq_f16(vmulq_f16(dl, v_8), v_zero), v_one);
+            d.val[0] = vmulq_f16(vfmaq_f16(vfmaq_f16(base, ao, v_aor), bn, v_one), v_ws);
+            d.val[1] = vmulq_f16(vfmaq_f16(vfmaq_f16(base, ao, v_aog), bn, v_bng), v_ws);
+            d.val[2] = vmulq_f16(vfmaq_f16(vfmaq_f16(base, ao, v_one), bn, v_bnb), v_ws);
+            d.val[3] = v_one;
+            vst4q_f16(df + x * 4, d);
+        }
+#endif
+        for (; x < x1; ++x) {
+            const int o = x * 4;
+            const float sr = float(sf[o + 0]), sg = float(sf[o + 1]), sb = float(sf[o + 2]);
+            const float dr = float(df[o + 0]), dg = float(df[o + 1]), db = float(df[o + 2]);
+            const float base = std::clamp(0.08f * (0.2126f * sr + 0.7152f * sg + 0.0722f * sb) * iws, 0.0f, 0.40f);
+            const float dl = (0.25f * (dr - sr) + 0.50f * (dg - sg) + 0.25f * (db - sb)) * iws;
+            const float ao = std::clamp((-dl) * 8.0f, 0.0f, 1.0f);
+            const float bn = std::clamp(dl * 8.0f, 0.0f, 1.0f);
+            df[o + 0] = (__fp16)((base + ao * 0.03f + bn * 1.00f) * ws);
+            df[o + 1] = (__fp16)((base + ao * 0.55f + bn * 0.45f) * ws);
+            df[o + 2] = (__fp16)((base + ao * 1.00f + bn * 0.04f) * ws);
+            df[o + 3] = (__fp16)1.0f;
+        }
+    }
+
+    void apply_row_rgba16f(int y, int w, const uint8_t* sp, uint8_t* dp,
+                           int eff_split_x, float sdr_white_scale) const {
+        const float ws = std::max(0.5f, sdr_white_scale);
+        if (hud_guard) {
+            apply_hud_guard_row_rgba16f(w, sp, dp, ws);
+        }
+        const float cyan_r = 0.085f * ws, cyan_g = 0.700f * ws, cyan_b = 1.000f * ws;
+        const float dark_r = 0.007f * ws, dark_g = 0.009f * ws, dark_b = 0.015f * ws;
+        if (split_mode == 5) {
+            const int dy = y - cursor_y;
+            const auto mask = SpeedHex::row(cursor_x, dy, loupe_half);
+            const int left = std::clamp(mask.left, 0, w);
+            const int end  = std::clamp(mask.right + 1, 0, w);
+            if (xray_mode == 0) {
+                if (left >= end) copy_raw_opaque_span_rgba16f(sp, dp, 0, w);
+                else {
+                    copy_raw_opaque_span_rgba16f(sp, dp, 0, left);
+                    copy_raw_opaque_span_rgba16f(sp, dp, end, w);
+                }
+            } else if (left < end) {
+                render_xray_span_rgba16f(xray_mode, sp, dp, left, end, ws);
+            }
+            auto contour = [&](int r, float cr, float cg, float cb) {
+                const auto edge = SpeedHex::row(cursor_x, dy, r);
+                if (edge.right < edge.left) return;
+                if (std::abs(dy) == SpeedHex::height(r)) {
+                    const int x0 = std::clamp(edge.left, 0, w);
+                    const int x1 = std::clamp(edge.right + 1, 0, w);
+                    for (int px = x0; px < x1; ++px) write_rgba16f_pixel(dp, px, cr, cg, cb);
+                } else {
+                    if (edge.left  >= 0 && edge.left  < w) write_rgba16f_pixel(dp, edge.left,  cr, cg, cb);
+                    if (edge.right >= 0 && edge.right < w) write_rgba16f_pixel(dp, edge.right, cr, cg, cb);
+                }
+            };
+            contour(loupe_half + 2, cyan_r, cyan_g, cyan_b);
+            contour(loupe_half,     dark_r, dark_g, dark_b);
+            return;
+        }
+        const bool has_split = (eff_split_x > 0 && eff_split_x < w);
+        if (xray_mode > 0) {
+            render_xray_span_rgba16f(xray_mode, sp, dp, has_split ? eff_split_x : 0, w, ws);
+        }
+        if (has_split) {
+            copy_raw_opaque_span_rgba16f(sp, dp, 0, eff_split_x);
+            if (eff_split_x - 1 >= 0) write_rgba16f_pixel(dp, eff_split_x - 1, dark_r, dark_g, dark_b);
+            write_rgba16f_pixel(dp, eff_split_x, cyan_r, cyan_g, cyan_b);
+        }
+    }
 };
 
 }  // namespace overlay_extras

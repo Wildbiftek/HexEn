@@ -33,7 +33,7 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <d3d11.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <dcomp.h>
 #include <roapi.h>
 #include <winstring.h>
@@ -60,6 +60,8 @@
 #include "json.hpp"
 using Json = nlohmann::json;
 
+#define HEXEN_HDR_WIN32_QUERY 1
+#include "hdr_pipeline.hpp"
 #include "returnal_fast_pool.hpp"
 #include "universal_v7_engine.hpp"
 #include "universal_v8_engine.hpp"
@@ -132,6 +134,7 @@ enum HotkeyId : int {
     HK_HUD_GUARD = 18,
     HK_AUTO_PRESET = 19,
     HK_XRAY_CYCLE = 20,
+    HK_HDR_CYCLE = 21,
 };
 
 double now_ms() {
@@ -1680,7 +1683,7 @@ struct AnyStudentEngine {
     // Diagnostic views are applied only to the display buffer, after snapshotting.
     using Inputs = std::array<std::vector<float>,2>;
     void inspect_foveation(foveated::Settings s,uint8_t* dst,int pitch,returnal_fast::ThreadPool& pool,
-                           const Inputs* published=nullptr) {
+                           const Inputs* published=nullptr,const hexen_hdr::HdrSurfaceParams* hdr=nullptr) {
         if (foveated_preset<0 || (!s.preview && !s.outline)) return;
         const auto& first=focus_plan.first;
         const auto& second=focus_plan.second;
@@ -1700,14 +1703,28 @@ struct AnyStudentEngine {
                 for (int y=h*band/bands; y<h*(band+1)/bands; ++y) {
                     const int gy=e.off_y()+y*e.fit_h()/h;
                     const float* src=proxy.data()+3*(gy*e.grid_w()+e.off_x());
-                    auto* line=reinterpret_cast<uint32_t*>(dst+size_t(y)*pitch);
-                    auto channel=[](float v){return uint32_t(std::clamp(v*255.f+.5f,0.f,255.f));};
-                    int start=0;
-                    for (int i=0;i<e.fit_w();++i,src+=3) {
-                        const int end=((i+1)*w+e.fit_w()-1)/e.fit_w();
-                        std::fill(line+start,line+end,0xff000000u|(channel(src[0])<<16)|
-                                  (channel(src[1])<<8)|channel(src[2]));
-                        start=end;
+                    if (hdr) {
+                        uint8_t* line = dst + size_t(y) * size_t(pitch);
+                        const float ws = hdr->sdr_white_scale;
+                        int start=0;
+                        for (int i=0;i<e.fit_w();++i,src+=3) {
+                            const int end=((i+1)*w+e.fit_w()-1)/e.fit_w();
+                            const float r = hexen_hdr::perceptual_s_inv(std::clamp(src[0],0.f,1.f)) * ws;
+                            const float g = hexen_hdr::perceptual_s_inv(std::clamp(src[1],0.f,1.f)) * ws;
+                            const float b = hexen_hdr::perceptual_s_inv(std::clamp(src[2],0.f,1.f)) * ws;
+                            for (int x=start;x<end;++x) overlay_extras::OverlayPostView::write_rgba16f_pixel(line,x,r,g,b);
+                            start=end;
+                        }
+                    } else {
+                        auto* line=reinterpret_cast<uint32_t*>(dst+size_t(y)*pitch);
+                        auto channel=[](float v){return uint32_t(std::clamp(v*255.f+.5f,0.f,255.f));};
+                        int start=0;
+                        for (int i=0;i<e.fit_w();++i,src+=3) {
+                            const int end=((i+1)*w+e.fit_w()-1)/e.fit_w();
+                            std::fill(line+start,line+end,0xff000000u|(channel(src[0])<<16)|
+                                      (channel(src[1])<<8)|channel(src[2]));
+                            start=end;
+                        }
                     }
                 }
             });
@@ -1729,12 +1746,18 @@ struct AnyStudentEngine {
         const bool two=(s.outline&2) && second.warped();
         const RECT a=rect(first);
         auto draw=[&](RECT r,uint32_t ink,bool overlap) {
+            const float ws = hdr ? hdr->sdr_white_scale : 1.0f;
+            const float ir = hexen_hdr::perceptual_s_inv(float((ink >> 16) & 0xFFu) / 255.0f) * ws;
+            const float ig = hexen_hdr::perceptual_s_inv(float((ink >> 8) & 0xFFu) / 255.0f) * ws;
+            const float ib = hexen_hdr::perceptual_s_inv(float(ink & 0xFFu) / 255.0f) * ws;
             for (int y=r.top;y<=r.bottom;++y) {
-                auto* line=reinterpret_cast<uint32_t*>(dst+size_t(y)*pitch);
+                uint8_t* raw_line = dst + size_t(y) * size_t(pitch);
+                auto* line=reinterpret_cast<uint32_t*>(raw_line);
                 auto pixel=[&](int x) {
                     if (overlap && ((x+y)/7)%2 && x>=a.left && x<=a.right && y>=a.top && y<=a.bottom &&
                         (x==a.left || x==a.right || y==a.top || y==a.bottom)) return;
-                    line[x]=ink;
+                    if (hdr) overlay_extras::OverlayPostView::write_rgba16f_pixel(raw_line,x,ir,ig,ib);
+                    else line[x]=ink;
                 };
                 if (y==r.top || y==r.bottom) for (int x=r.left;x<=r.right;++x) pixel(x);
                 else { pixel(r.left); pixel(r.right); }
@@ -1836,7 +1859,8 @@ struct AnyStudentEngine {
                               const uint8_t* src_bgra, int w, int h, int pitch,
                               returnal_fast::ThreadPool& pool,
                               double& pack_ms, double& qnn_ms, double& dec_ms,
-                              std::atomic<uint64_t>& npu_calls) {
+                              std::atomic<uint64_t>& npu_calls,
+                              const hexen_hdr::HdrSurfaceParams* hdr = nullptr) {
         pack_ms = 0.0; qnn_ms = 0.0; dec_ms = 0.0;
         const int RW = pr.ref_w;
         const int RH = pr.ref_h;
@@ -1851,7 +1875,8 @@ struct AnyStudentEngine {
         const int afh = ref4k_canvas->fit_h();
 
         const double tds0 = now_ms();
-        ref4k_canvas->downsample_proxy(src_bgra, pitch, ref4k_proxy0_, pool);
+        if (hdr) ref4k_canvas->downsample_proxy_rgba16f(src_bgra, pitch, ref4k_proxy0_, hdr->inv_white_scale, pool);
+        else ref4k_canvas->downsample_proxy(src_bgra, pitch, ref4k_proxy0_, pool);
         pack_ms += now_ms() - tds0;
 
         auto& eg = *unified_engines[size_t(pr.global_idx)];
@@ -2086,7 +2111,8 @@ struct AnyStudentEngine {
                                double* out_bridge_lift2_ms = nullptr,
                                double* out_pack1_ms = nullptr,
                                bool legacy_bridge = false, bool allow_reuse = false,
-                               const FramePower* power = nullptr) {
+                               const FramePower* power = nullptr,
+                               const hexen_hdr::HdrSurfaceParams* hdr = nullptr) {
         const int pidx = std::clamp(preset_idx, 0, int(hex.unified_presets.size()) - 1);
         const auto& pr = working(pidx);
         if (pr.is_tile_ref && pr.global_idx >= 0 && pr.tile_idx >= 0) {
@@ -2095,7 +2121,7 @@ struct AnyStudentEngine {
             if (out_bridge_ms) *out_bridge_ms = 0.0;
             if (out_bridge_interp_ms) *out_bridge_interp_ms = 0.0;
             if (out_bridge_lift2_ms) *out_bridge_lift2_ms = 0.0;
-            return run_tiled_4k_ref_sync(pr, src_bgra, w, h, pitch, pool, pack_ms, qnn_ms, dec_ms, npu_calls);
+            return run_tiled_4k_ref_sync(pr, src_bgra, w, h, pitch, pool, pack_ms, qnn_ms, dec_ms, npu_calls, hdr);
         }
         auto& e1 = *unified_engines[size_t(pr.pass1_idx)];
         e1.configure(w, h);
@@ -2121,10 +2147,15 @@ struct AnyStudentEngine {
         reused_sync_first_only = false;
         int cur_wp_milli = 1000;
         if (can_reuse) {
-            if (mixed)
-                e1.downsample_proxy_pair(src_bgra, pitch, u_delta1, e2, u_next_hi, pool);
-            else
-                e1.downsample_proxy(src_bgra, pitch, u_delta1, pool);
+            if (hdr) {
+                if (mixed) e1.downsample_proxy_pair_rgba16f(src_bgra, pitch, u_delta1, e2, u_next_hi, hdr->inv_white_scale, pool);
+                else e1.downsample_proxy_rgba16f(src_bgra, pitch, u_delta1, hdr->inv_white_scale, pool);
+            } else {
+                if (mixed)
+                    e1.downsample_proxy_pair(src_bgra, pitch, u_delta1, e2, u_next_hi, pool);
+                else
+                    e1.downsample_proxy(src_bgra, pitch, u_delta1, pool);
+            }
             const float wp_s = sync_wp_tracker.evaluate(
                 u_delta1.data(), e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                 sync_wp_cfg, front_start);
@@ -2193,7 +2224,8 @@ struct AnyStudentEngine {
             }
         } else {
             if (power) power->activate(hex, pr);
-            e1.downsample_proxy(src_bgra, pitch, S1.proxy, pool);
+            if (hdr) e1.downsample_proxy_rgba16f(src_bgra, pitch, S1.proxy, hdr->inv_white_scale, pool);
+            else e1.downsample_proxy(src_bgra, pitch, S1.proxy, pool);
             const float wp_s = sync_wp_tracker.evaluate(
                 S1.proxy.data(), e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                 sync_wp_cfg, front_start);
@@ -2252,6 +2284,7 @@ struct AnyStudentEngine {
             e1.decode_raw_delta_grid(S1, out1, u_delta1, pool);
             if (same_pair) u_proxy_hi.swap(S1.proxy);
             else if (can_reuse) u_proxy_hi.swap(u_next_hi);
+            else if (hdr) e2.downsample_proxy_rgba16f(src_bgra, pitch, u_proxy_hi, hdr->inv_white_scale, pool);
             else e2.downsample_proxy(src_bgra, pitch, u_proxy_hi, pool);
             e2.apply_delta_and_lift_pass2(S2, u_delta1,
                                           e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
@@ -2288,12 +2321,17 @@ struct AnyStudentEngine {
                               uint8_t* dst_bgra, int dst_pitch,
                               float strength, float boost, bool use_native,
                               returnal_fast::ThreadPool& pool, double& comp_ms, int split_x = 0,
-                              const overlay_extras::OverlayPostView* post_view = nullptr) {
+                              const overlay_extras::OverlayPostView* post_view = nullptr,
+                              const hexen_hdr::HdrSurfaceParams* hdr = nullptr) {
         auto& eo = (out_gidx == -2 && ref4k_canvas)
             ? *ref4k_canvas
             : *unified_engines[size_t(out_gidx)];
         const double t0 = now_ms();
-        eo.compose_slot(eo.slot(0), src_bgra, pitch, dst_bgra, dst_pitch, strength, boost, use_native, pool, split_x, post_view);
+        if (hdr) {
+            eo.compose_slot_rgba16f(eo.slot(0), src_bgra, pitch, dst_bgra, dst_pitch, strength, boost, use_native, *hdr, pool, split_x, post_view);
+        } else {
+            eo.compose_slot(eo.slot(0), src_bgra, pitch, dst_bgra, dst_pitch, strength, boost, use_native, pool, split_x, post_view);
+        }
         comp_ms = now_ms() - t0;
     }
 
@@ -2490,6 +2528,7 @@ struct WgcCapture {
     EventRegistrationToken token{}, closed_token{};
     bool subscribed = false, watching_close = false;
     bool border_disabled = false;
+    bool is_hdr_f16 = false;
     ABI::Windows::Graphics::SizeInt32 pool_size{};
 
     void attach_device(ID3D11Device* device) {
@@ -2522,7 +2561,7 @@ struct WgcCapture {
         pool_size = {};
     }
 
-    void start_target(HWND target_hwnd, HMONITOR target_monitor, bool system_only=false) {
+    void start_target(HWND target_hwnd, HMONITOR target_monitor, bool system_only=false, bool want_hdr=false) {
         stop();
         auto interop = activate_winrt<IGraphicsCaptureItemInterop>(L"Windows.Graphics.Capture.GraphicsCaptureItem");
         if (target_monitor) {
@@ -2538,10 +2577,23 @@ struct WgcCapture {
         }
         auto factory = activate_winrt<Capture::IDirect3D11CaptureFramePoolStatics2>(
             L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
-        hr_check(factory->CreateFreeThreaded(
-                     winrt_device.Get(), DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-                     2, pool_size, pool.GetAddressOf()),
-                 "CreateFreeThreaded");
+        is_hdr_f16 = false;
+        if (want_hdr) {
+            const HRESULT hr_f16 = factory->CreateFreeThreaded(
+                winrt_device.Get(), DirectX::DirectXPixelFormat_R16G16B16A16Float,
+                2, pool_size, pool.GetAddressOf());
+            if (SUCCEEDED(hr_f16) && pool) {
+                is_hdr_f16 = true;
+            } else {
+                pool.Reset();
+            }
+        }
+        if (!pool) {
+            hr_check(factory->CreateFreeThreaded(
+                         winrt_device.Get(), DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                         2, pool_size, pool.GetAddressOf()),
+                     "CreateFreeThreaded");
+        }
         signal.Attach(new FrameSignal);
         watching_close = SUCCEEDED(item->add_Closed(signal.Get(), &closed_token));
         hr_check(pool->add_FrameArrived(signal.Get(), &token), "add_FrameArrived");
@@ -2567,9 +2619,10 @@ struct WgcCapture {
     void recreate_if_resized(ABI::Windows::Graphics::SizeInt32 content_size) {
         if (content_size.Width < 16 || content_size.Height < 16) return;
         if (content_size.Width == pool_size.Width && content_size.Height == pool_size.Height) return;
-        hr_check(pool->Recreate(winrt_device.Get(), DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-                                2, content_size),
-                 "pool->Recreate");
+        const auto fmt = is_hdr_f16
+            ? DirectX::DirectXPixelFormat_R16G16B16A16Float
+            : DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
+        hr_check(pool->Recreate(winrt_device.Get(), fmt, 2, content_size), "pool->Recreate");
         pool_size = content_size;
     }
 
@@ -2631,7 +2684,7 @@ struct DesktopDupCapture {
         height = 0;
     }
 
-    void start_for_monitor(ID3D11Device* device, HMONITOR target_mon) {
+    void start_for_monitor(ID3D11Device* device, HMONITOR target_mon, bool want_hdr = false) {
         stop();
         // Bind worker thread to the active input desktop (fixes E_ACCESSDENIED after UAC/fullscreen switches)
         if (HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_READ)) {
@@ -2662,8 +2715,17 @@ struct DesktopDupCapture {
         HRESULT dhr = E_FAIL;
         ComPtr<IDXGIOutput5> out5;
         if (SUCCEEDED(matched.As(&out5))) {
-            const DXGI_FORMAT fmts[1] = {DXGI_FORMAT_B8G8R8A8_UNORM};
-            dhr = out5->DuplicateOutput1(device, 0, 1, fmts, dup.GetAddressOf());
+            if (want_hdr) {
+                const DXGI_FORMAT fmts[3] = {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                };
+                dhr = out5->DuplicateOutput1(device, 0, 3, fmts, dup.GetAddressOf());
+            } else {
+                const DXGI_FORMAT fmts[1] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+                dhr = out5->DuplicateOutput1(device, 0, 1, fmts, dup.GetAddressOf());
+            }
         }
         if (FAILED(dhr) || !dup) {
             ComPtr<IDXGIOutput1> out1;
@@ -3022,6 +3084,17 @@ struct OverlayState {
     std::atomic<double> fallback_gop{0.0};
     std::atomic<bool> live_is_dxgi{false};
     std::atomic<bool> live_zero_copy_ion{false};
+    // True 16-bit scRGB HDR state (Windows-setting-sensitive in Auto, optionally togglable via UI / Ctrl+Alt+R / CLI)
+    std::atomic<int> hdr_mode{0};           // 0=Auto, 1=ON, 2=OFF
+    std::atomic<bool> os_hdr_enabled{false};
+    std::atomic<bool> os_hdr_supported{false};
+    std::atomic<bool> live_hdr_active{false};
+    std::atomic<int> os_sdr_white_nits{240};
+    std::atomic<int> os_max_nits{1000};
+    float hdr_white_nits_override = 0.0f;   // >0 overrides Windows SDRWhiteLevel
+    HMONITOR last_hdr_monitor = nullptr;
+    double last_hdr_poll_ms = 0.0;
+    bool hdr_override_cli = false;          // CLI --hdr does not get clobbered by saved prefs
     std::atomic<int> panel_pos_x{24};
     std::atomic<int> panel_pos_y{24};
     bool use_prefs = true;
@@ -3237,6 +3310,7 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.surface_lock = std::clamp(st.surface_lock.load(std::memory_order_relaxed), 0, 2);
     e.white_point_mode = std::clamp(st.white_point_mode.load(std::memory_order_relaxed), 0, 2);
     e.white_point_pct = std::clamp(st.white_point_pct.load(std::memory_order_relaxed), 70, 150);
+    e.hdr_mode = std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2);
     e.history = st.history;
     e.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(st.lock);
@@ -3268,6 +3342,7 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     st.surface_lock.store(std::clamp(prof.surface_lock, 0, 2), std::memory_order_release);
     st.white_point_mode.store(std::clamp(prof.white_point_mode, 0, 2), std::memory_order_release);
     st.white_point_pct.store(std::clamp(prof.white_point_pct, 70, 150), std::memory_order_release);
+    if (!st.hdr_override_cli) st.hdr_mode.store(std::clamp(prof.hdr_mode, 0, 2), std::memory_order_release);
     st.restore_history(prof.history);
     st.auto_preset.store(prof.auto_preset, std::memory_order_release);
     int new_fam = prev_fam;
@@ -3351,6 +3426,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"surface_lock", st.surface_lock.load(std::memory_order_relaxed)},
             {"white_point_mode", st.white_point_mode.load(std::memory_order_relaxed)},
             {"white_point_pct", st.white_point_pct.load(std::memory_order_relaxed)},
+            {"hdr_mode", hexen_hdr::hdr_mode_key(static_cast<hexen_hdr::HdrMode>(std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2)))},
             {"neural_history", st.history.to_json()},
             {"auto_preset", st.auto_preset.load(std::memory_order_relaxed)},
             {"app_profiles", profiles_j},
@@ -3358,6 +3434,46 @@ void save_overlay_prefs(OverlayState& st) {
         std::ofstream f(st.prefs_path);
         if (f) f << j.dump(2) << "\n";
     } catch (...) {}
+}
+
+void refresh_os_hdr_state(OverlayState& st, HMONITOR hmon, bool quiet = false) {
+    const auto info = hexen_hdr::query_monitor_hdr_info(hmon);
+    if (!info.queried_ok) return;
+    const int new_nits = std::clamp(int(std::lround(info.sdr_white_nits)), 80, 480);
+    const int new_max = std::clamp(int(std::lround(info.max_luminance_nits)), 80, 10000);
+    const bool prev_en = st.os_hdr_enabled.exchange(info.hdr_enabled, std::memory_order_acq_rel);
+    const int prev_nits = st.os_sdr_white_nits.exchange(new_nits, std::memory_order_acq_rel);
+    st.os_hdr_supported.store(info.hdr_supported, std::memory_order_relaxed);
+    st.os_max_nits.store(new_max, std::memory_order_relaxed);
+    st.last_hdr_monitor = hmon;
+    st.last_hdr_poll_ms = now_ms();
+    if (prev_en != info.hdr_enabled || prev_nits != new_nits) {
+        st.notify_worker();
+        if (!quiet && st.hdr_mode.load(std::memory_order_relaxed) == int(hexen_hdr::HdrMode::Auto)) {
+            if (prev_en != info.hdr_enabled) {
+                st.set_toast(info.hdr_enabled
+                    ? ("Windows HDR ON -> 16-bit scRGB (" + std::to_string(new_nits) + " nits)")
+                    : "Windows HDR OFF -> 8-bit SDR");
+            }
+        }
+        if (st.panel_ptr) st.panel_ptr->repaint();
+    }
+}
+
+std::string hdr_mode_toast_text(const OverlayState& st) {
+    const int hm = std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2);
+    const int nits = st.hdr_white_nits_override > 0.0f
+        ? int(std::lround(st.hdr_white_nits_override))
+        : st.os_sdr_white_nits.load(std::memory_order_relaxed);
+    if (hm == int(hexen_hdr::HdrMode::On)) {
+        return "HDR: Forced ON (16-bit scRGB, " + std::to_string(nits) + " nits)";
+    }
+    if (hm == int(hexen_hdr::HdrMode::Off)) {
+        return "HDR: Forced OFF (8-bit SDR)";
+    }
+    return st.os_hdr_enabled.load(std::memory_order_relaxed)
+        ? ("HDR: Auto (Windows HDR ON, " + std::to_string(nits) + " nits)")
+        : "HDR: Auto (Windows HDR OFF -> SDR)";
 }
 
 void sync_active_app_profile(OverlayState& st, bool mon_mode, HWND target, bool force_check = false) {
@@ -3815,6 +3931,10 @@ void sync_overlay_window(OverlayState& st) {
         HMONITOR display = mon_mode ? mon : MonitorFromWindow(target,MONITOR_DEFAULTTONEAREST);
         if (st.tracked_display && st.tracked_display != display) st.invalidate_capture();
         st.tracked_display = display;
+        const double t_hdr = now_ms();
+        if (display != st.last_hdr_monitor || st.last_hdr_poll_ms <= 0.0 || (t_hdr - st.last_hdr_poll_ms) >= 1500.0) {
+            refresh_os_hdr_state(st, display, st.last_hdr_poll_ms <= 0.0);
+        }
     }
     const bool screen=st.enabled.load(std::memory_order_acquire);
     if(screen && st.panel_ptr) st.panel_ptr->fold_for_effect();
@@ -4009,10 +4129,14 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DISPLAYCHANGE:
-            // Display resolution/mode changed (e.g. game switched monitor resolution):
-            // re-sync overlay bounds and trigger clean capture re-attachment!
+            // Display resolution/mode or HDR toggle (Win+Alt+B) changed:
+            // refresh OS HDR state, re-sync overlay bounds, and trigger clean capture re-attachment!
+            refresh_os_hdr_state(*st, st->tracked_display);
             st->invalidate_capture();
             sync_overlay_window(*st);
+            return 0;
+        case WM_SETTINGCHANGE:
+            refresh_os_hdr_state(*st, st->tracked_display);
             return 0;
         case WM_HOTKEY: {
             switch (int(wp)) {
@@ -4227,6 +4351,16 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     static constexpr const char* kXToast[3] = {"X-Ray View: OFF", "X-Ray: 4x Relighting Delta", "X-Ray: AO Cyan / Bounce Heatmap"};
                     st->set_toast(kXToast[nx]);
                     log_status(*st, "Cycled Neural X-Ray View (Ctrl+Alt+D)");
+                    break;
+                }
+                case HK_HDR_CYCLE: {
+                    const int nxt = (st->hdr_mode.load(std::memory_order_relaxed) + 1) % 3;
+                    st->hdr_mode.store(nxt, std::memory_order_release);
+                    refresh_os_hdr_state(*st, st->tracked_display, true);
+                    save_overlay_prefs(*st);
+                    st->notify_worker();
+                    st->set_toast(hdr_mode_toast_text(*st));
+                    log_status(*st, "Cycled HDR Mode (Ctrl+Alt+R)");
                     break;
                 }
                 default:
@@ -5870,6 +6004,10 @@ struct SessionTelemetry {
                 {"surface_lock", st.surface_lock.load(std::memory_order_relaxed)},
                 {"white_point_mode", st.white_point_mode.load(std::memory_order_relaxed)},
                 {"white_point_pct", st.white_point_pct.load(std::memory_order_relaxed)},
+                {"hdr_mode", hexen_hdr::hdr_mode_key(static_cast<hexen_hdr::HdrMode>(std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2)))},
+                {"hdr_active", st.live_hdr_active.load(std::memory_order_relaxed)},
+                {"os_hdr_enabled", st.os_hdr_enabled.load(std::memory_order_relaxed)},
+                {"sdr_white_nits", st.hdr_white_nits_override > 0.0f ? int(std::lround(st.hdr_white_nits_override)) : st.os_sdr_white_nits.load(std::memory_order_relaxed)},
                 {"pass1_slipstream", st.pass1_slipstream.load(std::memory_order_relaxed)},
                 {"nr_tone", st.nr_tone},
                 {"nr_structure", st.nr_structure},
@@ -6122,14 +6260,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         bool prev_auto_preset_state = st.auto_preset.load(std::memory_order_relaxed);
         auto launch_snapshot_trio = [&](const uint8_t* raw_p, int raw_pitch,
                                         const uint8_t* enh_p, int enh_pitch,
-                                        int w, int h, const std::string& ptag) {
+                                        int w, int h, const std::string& ptag,
+                                        bool src_is_hdr = false, float inv_white_scale = 1.0f / 3.0f) {
             if (st.snapshot_busy.exchange(true, std::memory_order_acq_rel)) return;
             const int tight = w * 4;
             std::vector<uint8_t> raw_copy(size_t(h) * size_t(tight));
             std::vector<uint8_t> enh_copy(size_t(h) * size_t(tight));
-            for (int y = 0; y < h; ++y) {
-                std::memcpy(raw_copy.data() + size_t(y) * size_t(tight), raw_p + size_t(y) * size_t(raw_pitch), size_t(tight));
-                std::memcpy(enh_copy.data() + size_t(y) * size_t(tight), enh_p + size_t(y) * size_t(enh_pitch), size_t(tight));
+            if (src_is_hdr) {
+                hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(raw_p, raw_pitch, raw_copy.data(), tight, w, h, inv_white_scale);
+                hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(enh_p, enh_pitch, enh_copy.data(), tight, w, h, inv_white_scale);
+            } else {
+                for (int y = 0; y < h; ++y) {
+                    std::memcpy(raw_copy.data() + size_t(y) * size_t(tight), raw_p + size_t(y) * size_t(raw_pitch), size_t(tight));
+                    std::memcpy(enh_copy.data() + size_t(y) * size_t(tight), enh_p + size_t(y) * size_t(enh_pitch), size_t(tight));
+                }
             }
             SYSTEMTIME lt{};
             GetLocalTime(&lt);
@@ -6232,6 +6376,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
         std::vector<uint8_t> dst_bgra;
         std::vector<uint8_t> pass_bgra;
+        std::vector<uint8_t> conv_rgba16f_buf;
+        std::vector<uint8_t> conv_bgra8_buf;
+        std::vector<uint8_t> lens_bgra_scratch;
         const DXGI_PRESENT_PARAMETERS present_params{};
         int consecutive_recoveries = 0;
         double last_fse_warn_ms = 0.0;
@@ -6269,8 +6416,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 ComPtr<IDXGISwapChain1> swapchain;
                 ComPtr<ID3D11Texture2D> staging;
                 int cur_w = 0, cur_h = 0;
+                bool swapchain_is_hdr = false;
+                bool swapchain_want_hdr = false;
+                DXGI_FORMAT staging_fmt = DXGI_FORMAT_UNKNOWN;
                 uint64_t attached_gen = 0;
                 int attached_cap_mode = -1;
+                bool attached_want_hdr = false;
                 bool active_is_dxgi = false;
                 bool wgc_monitor_fallback = false;
                 bool wgc_received_frame = false;
@@ -6294,6 +6445,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     int w = 0, h = 0, preset = -1, family = -1, strength = -1, boost_idx = -1, split_x = -1, passes = -1;
                     int split_mode = 0, xray_mode = 0, cursor_qx = -1, cursor_qy = -1;
                     int surface_lock = 1, wp_mode = 0, wp_pct = 100;
+                    int hdr_white_nits = 240;
+                    bool hdr_active = false;
                     bool native = false, sync = false, hud_guard = false, local_motion = false;
                     overlay_extras::ImageTuning image{};
                     foveated::Settings foveation{};
@@ -6303,6 +6456,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
                                passes == o.passes && sync == o.sync && history_command==o.history_command &&
                                wp_mode == o.wp_mode && (wp_mode != 2 || wp_pct == o.wp_pct) &&
+                               hdr_active == o.hdr_active && (!hdr_active || hdr_white_nits == o.hdr_white_nits) &&
                                foveation.same_geometry(o.foveation);
                     }
                     bool operator==(const FrameConfigKey& o) const {
@@ -6381,58 +6535,111 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     std::fflush(stderr);
                 };
 
-                auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h) {
-                    if (w == cur_w && h == cur_h && swapchain && staging) return;
-                    if (cur_w > 0 && (w != cur_w || h != cur_h)) {
+                auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h, bool want_hdr, DXGI_FORMAT src_fmt) {
+                    if (src_fmt == DXGI_FORMAT_UNKNOWN) src_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    const bool sc_mode_changed = !swapchain || (want_hdr != swapchain_want_hdr);
+                    const bool size_changed = (w != cur_w || h != cur_h);
+                    const bool stg_changed = !staging || size_changed || (staging_fmt != src_fmt);
+                    if (!sc_mode_changed && !size_changed && !stg_changed) return;
+                    if (cur_w > 0 && size_changed) {
                         st.resize_events.fetch_add(1);
                     }
                     cur_w = w;
                     cur_h = h;
-                    // Allocate 2 extra zeroed transparent rows (w x (h+2)): DirectComposition composites 1:1 clipped
-                    // to ov_hwnd (w x h) while Height = h+2 permanently disqualifies full-screen DWM MPO/Independent-Flip
-                    // promotion (which conflicts with WDA_EXCLUDEFROMCAPTURE) and lets UpdateSubresource use pDstBox=nullptr!
-                    dst_bgra.assign(size_t(w) * size_t(h + 2) * 4, 0);
                     model->engine.configure(w, h);
                     last_sync_out_gidx = -1;
 
-                    staging.Reset();
-                    has_valid_staging = false;
-                    D3D11_TEXTURE2D_DESC sd{};
-                    sd.Width = UINT(w);
-                    sd.Height = UINT(h);
-                    sd.MipLevels = 1;
-                    sd.ArraySize = 1;
-                    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    sd.SampleDesc.Count = 1;
-                    sd.Usage = D3D11_USAGE_STAGING;
-                    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                    hr_check(device->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()), "Create staging texture");
+                    if (stg_changed) {
+                        staging.Reset();
+                        has_valid_staging = false;
+                        D3D11_TEXTURE2D_DESC sd{};
+                        sd.Width = UINT(w);
+                        sd.Height = UINT(h);
+                        sd.MipLevels = 1;
+                        sd.ArraySize = 1;
+                        sd.Format = src_fmt;
+                        sd.SampleDesc.Count = 1;
+                        sd.Usage = D3D11_USAGE_STAGING;
+                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        hr_check(device->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()), "Create staging texture");
+                        staging_fmt = src_fmt;
+                    }
 
-                    if (!swapchain) {
+                    auto create_comp_swapchain = [&](DXGI_FORMAT fmt, bool set_scrgb) -> bool {
+                        ComPtr<IDXGISwapChain1> sc_try;
                         DXGI_SWAP_CHAIN_DESC1 scd{};
                         scd.Width = UINT(w);
                         scd.Height = UINT(h + 2);
-                        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        scd.Format = fmt;
                         scd.SampleDesc.Count = 1;
                         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
                         scd.BufferCount = 3;
                         scd.Scaling = DXGI_SCALING_STRETCH;
                         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
                         scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-                        hr_check(factory->CreateSwapChainForComposition(device.Get(), &scd, nullptr,
-                                                                        swapchain.GetAddressOf()),
-                                 "CreateSwapChainForComposition");
-                        hr_check(dcomp_dev->CreateTargetForHwnd(ov_hwnd, TRUE, dcomp_target.GetAddressOf()),
-                                 "CreateTargetForHwnd");
-                        hr_check(dcomp_dev->CreateVisual(dcomp_visual.GetAddressOf()), "CreateVisual");
+                        if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &scd, nullptr, sc_try.GetAddressOf())) || !sc_try) {
+                            return false;
+                        }
+                        if (set_scrgb) {
+                            ComPtr<IDXGISwapChain3> sc3;
+                            UINT cs_sup = 0;
+                            if (FAILED(sc_try.As(&sc3)) || !sc3 ||
+                                FAILED(sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &cs_sup)) ||
+                                (cs_sup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0 ||
+                                FAILED(sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
+                                return false;
+                            }
+                        }
+                        swapchain = sc_try;
+                        return true;
+                    };
+
+                    if (sc_mode_changed) {
+                        if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                        swapchain.Reset();
+                        bool actual_hdr = false;
+                        if (want_hdr && create_comp_swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
+                            actual_hdr = true;
+                        } else {
+                            if (want_hdr && !quiet_logs) {
+                                std::fprintf(stderr, "[overlay] HDR scRGB swapchain unavailable on adapter; falling back to BGRA8 SDR.\n");
+                                std::fflush(stderr);
+                            }
+                            if (!create_comp_swapchain(DXGI_FORMAT_B8G8R8A8_UNORM, false)) {
+                                throw std::runtime_error("CreateSwapChainForComposition failed");
+                            }
+                            actual_hdr = false;
+                        }
+                        swapchain_is_hdr = actual_hdr;
+                        swapchain_want_hdr = want_hdr;
+                        st.live_hdr_active.store(actual_hdr, std::memory_order_relaxed);
+                        if (!dcomp_target) {
+                            hr_check(dcomp_dev->CreateTargetForHwnd(ov_hwnd, TRUE, dcomp_target.GetAddressOf()),
+                                     "CreateTargetForHwnd");
+                        }
+                        if (!dcomp_visual) {
+                            hr_check(dcomp_dev->CreateVisual(dcomp_visual.GetAddressOf()), "CreateVisual");
+                            hr_check(dcomp_target->SetRoot(dcomp_visual.Get()), "SetRoot");
+                        }
                         hr_check(dcomp_visual->SetContent(swapchain.Get()), "SetContent");
-                        hr_check(dcomp_target->SetRoot(dcomp_visual.Get()), "SetRoot");
                         hr_check(dcomp_dev->Commit(), "DComp Commit");
-                    } else {
-                        hr_check(swapchain->ResizeBuffers(3, UINT(w), UINT(h + 2), DXGI_FORMAT_B8G8R8A8_UNORM, 0),
+                        if (!quiet_logs) {
+                            std::fprintf(stderr, "[overlay] DirectComposition swapchain ready: %dx%d %s\n",
+                                         w, h, actual_hdr ? "RGBA16F scRGB HDR (G10_NONE_P709)" : "BGRA8 SDR");
+                            std::fflush(stderr);
+                        }
+                    } else if (size_changed) {
+                        const DXGI_FORMAT sc_fmt = swapchain_is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+                        hr_check(swapchain->ResizeBuffers(3, UINT(w), UINT(h + 2), sc_fmt, 0),
                                  "ResizeBuffers");
                         hr_check(dcomp_dev->Commit(), "DComp Commit resize");
                     }
+
+                    // Allocate 2 extra zeroed transparent rows (w x (h+2)): DirectComposition composites 1:1 clipped
+                    // to ov_hwnd (w x h) while Height = h+2 permanently disqualifies full-screen DWM MPO/Independent-Flip
+                    // promotion (which conflicts with WDA_EXCLUDEFROMCAPTURE) and lets UpdateSubresource use pDstBox=nullptr!
+                    const size_t bpp = swapchain_is_hdr ? 8u : 4u;
+                    dst_bgra.assign(size_t(w) * size_t(h + 2) * bpp, 0);
                 };
 
                 while (!st.stop.load(std::memory_order_acquire)) {
@@ -6641,8 +6848,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int policy=st.wgc_policy.load();
                     const bool fast_window=hexen::fast_capture(policy,st.sync_mode.load(),
                         st.monitor_mode.load(),want_cap_mode==int(CaptureBackend::Dxgi));
+                    const auto cur_hdr_mode = static_cast<hexen_hdr::HdrMode>(
+                        std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2));
+                    const bool want_hdr = !using_test_synth &&
+                        ((cur_hdr_mode == hexen_hdr::HdrMode::On) ||
+                         (cur_hdr_mode == hexen_hdr::HdrMode::Auto && st.os_hdr_enabled.load(std::memory_order_relaxed)));
                     if (!using_test_synth && (gen != attached_gen || want_cap_mode != attached_cap_mode ||
-                                              fast_window!=wgc.fast_interval)) {
+                                              fast_window!=wgc.fast_interval || want_hdr != attached_want_hdr)) {
                         reset_stats(now_ms());
                         wgc.fast_interval=fast_window;
                         st.wgc_interval.store(-1);
@@ -6680,7 +6892,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             MONITORINFO mi{sizeof(mi)};
                             if (!resolved_mon || !GetMonitorInfoW(resolved_mon,&mi))
                                 throw std::runtime_error("Monitor WGC: target display unavailable");
-                            wgc.start_target(nullptr, resolved_mon);
+                            wgc.start_target(nullptr, resolved_mon, false, want_hdr);
                             mon_desktop_rect = mi.rcMonitor;
                             wgc_monitor_fallback = !mon_mode;
                             st.wgc_using_monitor_fallback.store(!mon_mode);
@@ -6688,12 +6900,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const CaptureBackend backend = CaptureBackend(want_cap_mode);
                         try {
                             if (backend == CaptureBackend::Dxgi) {
-                                dxgi_dup.start_for_monitor(device.Get(), resolved_mon);
+                                dxgi_dup.start_for_monitor(device.Get(), resolved_mon, want_hdr);
                                 active_is_dxgi = true;
                                 mon_desktop_rect = dxgi_dup.desktop_rect;
                                 if (!quiet_logs) {
-                                    std::fprintf(stderr, "[overlay] Capture attached: DXGI Desktop Duplication (%dx%d)\n",
-                                                 dxgi_dup.width, dxgi_dup.height);
+                                    std::fprintf(stderr, "[overlay] Capture attached: DXGI Desktop Duplication (%dx%d%s)\n",
+                                                 dxgi_dup.width, dxgi_dup.height, want_hdr ? ", HDR" : "");
                                     std::fflush(stderr);
                                 }
                             } else if (mon_mode) {
@@ -6701,11 +6913,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             } else {
                                 try {
                                     try {
-                                        wgc.start_target(tgt_hwnd, nullptr);
+                                        wgc.start_target(tgt_hwnd, nullptr, false, want_hdr);
                                     } catch (const std::exception&) {
                                         if (!fast_window || wgc.initial_interval==wgc.actual_interval) throw;
                                         // Retry the same window at system timing before considering monitor capture.
-                                        wgc.start_target(tgt_hwnd, nullptr, true);
+                                        wgc.start_target(tgt_hwnd, nullptr, true, want_hdr);
                                     }
                                     st.wgc_interval.store(wgc.actual_interval);
                                 } catch (const std::exception& e) {
@@ -6725,6 +6937,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             attached_gen = gen;
                             attached_cap_mode = want_cap_mode;
+                            attached_want_hdr = want_hdr;
                             st.capture_denied.store(false, std::memory_order_relaxed);
                             last_frame_ms = now_ms();
                             prev_src_sig.clear();
@@ -6777,6 +6990,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             st.white_point_mode.load(std::memory_order_relaxed) != prev_cfg_key.wp_mode ||
                             (st.white_point_mode.load(std::memory_order_relaxed) == 2 &&
                              st.white_point_pct.load(std::memory_order_relaxed) != prev_cfg_key.wp_pct) ||
+                            swapchain_is_hdr != prev_cfg_key.hdr_active ||
+                            (swapchain_is_hdr &&
+                             (st.hdr_white_nits_override > 0.0f
+                                ? int(std::lround(st.hdr_white_nits_override))
+                                : st.os_sdr_white_nits.load(std::memory_order_relaxed)) != prev_cfg_key.hdr_white_nits) ||
                             (!lens_only && (st.strength_pct.load(std::memory_order_relaxed) != prev_cfg_key.strength ||
                                             st.boost_idx.load(std::memory_order_relaxed) != prev_cfg_key.boost_idx)) ||
                             st.native_mode.load(std::memory_order_relaxed) != prev_cfg_key.native) {
@@ -6918,7 +7136,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         MONITORINFO mi{sizeof(mi)};
                                         if (!resolved_mon || !GetMonitorInfoW(resolved_mon, &mi))
                                             throw std::runtime_error("WGC fallback: display unavailable");
-                                        wgc.start_target(nullptr, resolved_mon);
+                                        wgc.start_target(nullptr, resolved_mon, false, want_hdr);
                                         st.wgc_interval.store(-1);
                                         mon_desktop_rect = mi.rcMonitor;
                                         wgc_monitor_fallback = true;
@@ -7070,8 +7288,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             cw = std::clamp(tr.width, 16, std::max(16, avail_w - cx));
                             ch = std::clamp(tr.height, 16, std::max(16, avail_h - cy));
 
-                            if (cw != cur_w || ch != cur_h) pipe.flush();
-                            ensure_swapchain_and_staging(ov_hwnd, cw, ch);
+                            if (cw != cur_w || ch != cur_h || want_hdr != swapchain_want_hdr) pipe.flush();
+                            ensure_swapchain_and_staging(ov_hwnd, cw, ch, want_hdr, td.Format);
                             last_known_w = cw;
                             last_known_h = ch;
                             if (gen != st.target_generation.load()) {
@@ -7114,6 +7332,39 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         src_ptr = static_cast<const uint8_t*>(mapped.pData);
                         src_pitch = int(mapped.RowPitch);
+                    }
+
+                    const bool frame_is_hdr = !using_test_synth && swapchain_is_hdr;
+                    const float eff_white_nits = (st.hdr_white_nits_override > 0.0f)
+                        ? st.hdr_white_nits_override
+                        : float(st.os_sdr_white_nits.load(std::memory_order_relaxed));
+                    const auto hdr_params = hexen_hdr::HdrSurfaceParams::from_nits(eff_white_nits);
+                    const int eff_white_nits_i = int(std::lround(hdr_params.sdr_white_nits));
+                    if (!using_test_synth) {
+                        if (frame_is_hdr) {
+                            if (staging_fmt == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                                const int cp = cw * 8;
+                                conv_rgba16f_buf.resize(size_t(ch) * size_t(cp));
+                                hexen_hdr::convert_r10g10b10a2_pq_to_rgba16f_scrgb_neon(
+                                    src_ptr, src_pitch, conv_rgba16f_buf.data(), cp, cw, ch);
+                                src_ptr = conv_rgba16f_buf.data();
+                                src_pitch = cp;
+                            } else if (staging_fmt != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                                const int cp = cw * 8;
+                                conv_rgba16f_buf.resize(size_t(ch) * size_t(cp));
+                                hexen_hdr::convert_bgra8_srgb_to_rgba16f_scrgb_neon(
+                                    src_ptr, src_pitch, conv_rgba16f_buf.data(), cp, cw, ch, hdr_params.sdr_white_scale);
+                                src_ptr = conv_rgba16f_buf.data();
+                                src_pitch = cp;
+                            }
+                        } else if (staging_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                            const int cp = cw * 4;
+                            conv_bgra8_buf.resize(size_t(ch) * size_t(cp));
+                            hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(
+                                src_ptr, src_pitch, conv_bgra8_buf.data(), cp, cw, ch, hdr_params.inv_white_scale);
+                            src_ptr = conv_bgra8_buf.data();
+                            src_pitch = cp;
+                        }
                     }
 
                     auto record_stages=[&](double upload_at,double end,double composition,double age) {
@@ -7182,7 +7433,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             : hex.graph_name;
 
                     double pack_ms = 0.0, qnn_ms = 0.0, dec_ms = 0.0, comp_ms = 0.0;
-                    const int dst_pitch = cw * 4;
+                    const int dst_pitch = cw * (frame_is_hdr ? 8 : 4);
 
                     // Still-Frame Quiescence Gate: sample an 8x8-strided RGB grid (<0.04 ms @ 2880x1800) so static
                     // desktop/game scenes freeze cleanly at 0 flips & 0% NPU while absorbing +-1..3 LSB DWM 10->8 bit dither.
@@ -7193,6 +7444,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         (split_mode_cur >= 4 ? (cur_client_x / 2) : -1),
                         (split_mode_cur == 5 ? (cur_client_y / 2) : -1),
                         pv.surface_lock, wp_mode_cur, wp_pct_cur,
+                        eff_white_nits_i, frame_is_hdr,
                         use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open,
                         neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()
                     };
@@ -7237,13 +7489,27 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         pixels_unchanged = true;
                     } else if (fast_host && !latch_still_mode && prev_src_sig.size() == sig_bytes &&
                                cur_cfg_key.same_infer_cfg(prev_cfg_key)) {
-                        overlay_extras::scan_strided_bgra_signature_neon(
-                            src_ptr, src_pitch, cw, ch, sig_step_x, sig_step_y,
-                            cur_src_sig.data(), prev_src_sig.data(), true,
-                            sig_changed_samples, sig_max_diff);
+                        if (frame_is_hdr) {
+                            hexen_hdr::scan_strided_rgba16f_signature_u8_neon(
+                                src_ptr, src_pitch, cw, ch, sig_step_x, sig_step_y,
+                                hdr_params.inv_white_scale,
+                                cur_src_sig.data(), prev_src_sig.data(), true,
+                                sig_changed_samples, sig_max_diff);
+                        } else {
+                            overlay_extras::scan_strided_bgra_signature_neon(
+                                src_ptr, src_pitch, cw, ch, sig_step_x, sig_step_y,
+                                cur_src_sig.data(), prev_src_sig.data(), true,
+                                sig_changed_samples, sig_max_diff);
+                        }
                         pixels_unchanged = (sig_changed_samples == 0);
                     } else {
-                        {
+                        if (frame_is_hdr) {
+                            size_t dummy_ch = 0; int dummy_md = 0;
+                            hexen_hdr::scan_strided_rgba16f_signature_u8_neon(
+                                src_ptr, src_pitch, cw, ch, sig_step_x, sig_step_y,
+                                hdr_params.inv_white_scale,
+                                cur_src_sig.data(), nullptr, false, dummy_ch, dummy_md);
+                        } else {
                             uint8_t* sp_out = cur_src_sig.data();
                             for (int y = 0; y < ch; y += sig_step_y) {
                                 const uint8_t* row = src_ptr + size_t(y) * size_t(src_pitch);
@@ -7326,7 +7592,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     auto publish_lens=[&] {
                         if(!lens_open || !tr.valid || gen!=st.target_generation.load() || st.enabled.load()) return;
                         const int count=hex.is_unified ? (engine.working(dispatched_preset).is_2x ? 2 : 1) : passes;
-                        st.lens_feed.publish(dst_bgra,cw,ch,tr.screen_x,tr.screen_y,count,boost);
+                        if (frame_is_hdr) {
+                            lens_bgra_scratch.resize(size_t(ch) * size_t(cw) * 4u);
+                            hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(
+                                dst_bgra.data(), dst_pitch, lens_bgra_scratch.data(), cw * 4, cw, ch, hdr_params.inv_white_scale);
+                            st.lens_feed.publish(lens_bgra_scratch,cw,ch,tr.screen_x,tr.screen_y,count,boost);
+                        } else {
+                            st.lens_feed.publish(dst_bgra,cw,ch,tr.screen_x,tr.screen_y,count,boost);
+                        }
                     };
                     const bool reuse_sync_edit = !is_async_path && hex.is_unified &&
                         view_only_recompose && last_sync_out_gidx != -1;
@@ -7358,7 +7631,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             mixed_res_2x = (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx);
                             if (!quiescent_drain_only) {
                                 const double t0 = now_ms();
-                                if (fast_host && mixed_res_2x) {
+                                if (frame_is_hdr) {
+                                    if (fast_host && mixed_res_2x) {
+                                        engine.unified_engines[size_t(pr.pass1_idx)]->downsample_proxy_pair_rgba16f(
+                                            src_ptr, src_pitch, pipe.disp_proxy_scratch,
+                                            *engine.unified_engines[size_t(pr.pass2_idx)], pipe.disp_proxy2_scratch,
+                                            hdr_params.inv_white_scale, pool);
+                                    } else {
+                                        engine.unified_engines[size_t(pr.pass1_idx)]->downsample_proxy_rgba16f(
+                                            src_ptr, src_pitch, pipe.disp_proxy_scratch, hdr_params.inv_white_scale, pool);
+                                        if (mixed_res_2x) {
+                                            engine.unified_engines[size_t(pr.pass2_idx)]->downsample_proxy_rgba16f(
+                                                src_ptr, src_pitch, pipe.disp_proxy2_scratch, hdr_params.inv_white_scale, pool);
+                                        } else {
+                                            pipe.disp_proxy2_scratch.clear();
+                                        }
+                                    }
+                                } else if (fast_host && mixed_res_2x) {
                                     engine.unified_engines[size_t(pr.pass1_idx)]->downsample_proxy_pair(
                                         src_ptr, src_pitch, pipe.disp_proxy_scratch,
                                         *engine.unified_engines[size_t(pr.pass2_idx)], pipe.disp_proxy2_scratch, pool);
@@ -7382,7 +7671,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (!quiescent_drain_only) {
                                 const double t0 = now_ms();
-                                engine.teacher->downsample_proxy(src_ptr, src_pitch, pipe.disp_proxy_scratch, pool);
+                                if (frame_is_hdr) engine.teacher->downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.disp_proxy_scratch, hdr_params.inv_white_scale, pool);
+                                else engine.teacher->downsample_proxy(src_ptr, src_pitch, pipe.disp_proxy_scratch, pool);
                                 if (!can_nocopy_cur_proxy) {
                                     pipe.cur_proxy_copy = pipe.disp_proxy_scratch;
                                 }
@@ -7500,7 +7790,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         // Rare timeout fallback: re-downsample private proxy safely (pending_proxy was swapped).
                                         auto& comp_eng = *engine.unified_engines[size_t(disp_gidx)];
                                         if (disp_gidx == out_gidx_for_cur) {
-                                            comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                                            if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
+                                            else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
                                             aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
                                                 pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
                                         } else if (st.temporal_reprojection || local_motion) {
@@ -7694,16 +7985,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (!shift_precomputed && (!hex.is_unified || disp_gidx == out_gidx_for_cur)) {
                             // View-only and drain frames can skip the producer's downsample.
                             // The last copied proxy may predate the zero-copy handoff.
-                            if (quiescent_drain_only)
-                                comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                            if (quiescent_drain_only) {
+                                if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
+                                else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                            }
                             aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
                                 pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
                         } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
-                        comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
-                                              dst_bgra.data(), dst_pitch,
-                                              aligned.accept ? (strength * aligned.weight) : strength,
-                                              boost, use_native, aligned.dx, aligned.dy, pool, split_x,
-                                              pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                        if (frame_is_hdr) {
+                            comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                          dst_bgra.data(), dst_pitch,
+                                                          aligned.accept ? (strength * aligned.weight) : strength,
+                                                          boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, split_x,
+                                                          pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                        } else {
+                            comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                  dst_bgra.data(), dst_pitch,
+                                                  aligned.accept ? (strength * aligned.weight) : strength,
+                                                  boost, use_native, aligned.dx, aligned.dy, pool, split_x,
+                                                  pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                        }
                         if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
                             if (split_mode_cur > 0) {
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
@@ -7712,14 +8013,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 clean_pv.surface_lock = pv.surface_lock;
                                 clean_pv.image = pv.image;
                                 clean_pv.xray_mode = xray_mode_cur;
-                                comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
-                                                      snap_enh.data(), dst_pitch,
-                                                      strength, boost, use_native, aligned.dx, aligned.dy, pool, 0,
-                                                      clean_pv.has_post_pass() || clean_pv.image.active() || clean_pv.surface_lock > 0 ? &clean_pv : nullptr,
-                                                      aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
-                                launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag);
+                                const auto* cpv = (clean_pv.has_post_pass() || clean_pv.image.active() || clean_pv.surface_lock > 0) ? &clean_pv : nullptr;
+                                if (frame_is_hdr) {
+                                    comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                                  snap_enh.data(), dst_pitch,
+                                                                  strength, boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, 0,
+                                                                  cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                } else {
+                                    comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                          snap_enh.data(), dst_pitch,
+                                                          strength, boost, use_native, aligned.dx, aligned.dy, pool, 0,
+                                                          cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                }
+                                launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                     frame_is_hdr, hdr_params.inv_white_scale);
                             } else {
-                                launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
+                                launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                     frame_is_hdr, hdr_params.inv_white_scale);
                             }
                         }
                         if (st.capture_first_post_resume_bgra.load(std::memory_order_acquire) &&
@@ -7737,7 +8047,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             st.resume_snap_dst_bgra = dst_bgra;
                         }
-                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.disp_inputs);
+                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.disp_inputs,frame_is_hdr?&hdr_params:nullptr);
                         const double t4 = now_ms();
 
                         pack_ms = ds_ms + front_ms;
@@ -7754,11 +8064,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             for (int y = 0; y < ch; y += sy_step) {
                                 const uint8_t* sr = src_ptr + size_t(y) * size_t(src_pitch);
                                 const uint8_t* dr = dst_bgra.data() + size_t(y) * size_t(dst_pitch);
-                                for (int x = 0; x < cw; x += sx_step) {
-                                    acc += std::abs(int(dr[x * 4 + 0]) - int(sr[x * 4 + 0])) +
-                                           std::abs(int(dr[x * 4 + 1]) - int(sr[x * 4 + 1])) +
-                                           std::abs(int(dr[x * 4 + 2]) - int(sr[x * 4 + 2]));
-                                    cnt += 3;
+                                if (frame_is_hdr) {
+                                    const __fp16* sf = reinterpret_cast<const __fp16*>(sr);
+                                    const __fp16* df = reinterpret_cast<const __fp16*>(dr);
+                                    for (int x = 0; x < cw; x += sx_step) {
+                                        for (int c = 0; c < 3; ++c) {
+                                            const double ps = hexen_hdr::scrgb_to_perceptual_01(float(sf[x * 4 + c]), hdr_params.inv_white_scale);
+                                            const double pd = hexen_hdr::scrgb_to_perceptual_01(float(df[x * 4 + c]), hdr_params.inv_white_scale);
+                                            acc += std::fabs(pd - ps) * 255.0;
+                                        }
+                                        cnt += 3;
+                                    }
+                                } else {
+                                    for (int x = 0; x < cw; x += sx_step) {
+                                        acc += std::abs(int(dr[x * 4 + 0]) - int(sr[x * 4 + 0])) +
+                                               std::abs(int(dr[x * 4 + 1]) - int(sr[x * 4 + 1])) +
+                                               std::abs(int(dr[x * 4 + 2]) - int(sr[x * 4 + 2]));
+                                        cnt += 3;
+                                    }
                                 }
                             }
                             if (cnt > 0) mean_abs_delta = acc / double(cnt);
@@ -7960,7 +8283,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
                                 pack_ms, qnn_ms, dec_ms, st.npu_calls,
                                 nullptr, nullptr, nullptr, nullptr,
-                                st.legacy_bridge.load(std::memory_order_relaxed), true, &votes);
+                                st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
+                                frame_is_hdr ? &hdr_params : nullptr);
                             st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
                             if (qnn_ms > 0) idle_timer.reset();
                             else note_npu_idle();
@@ -7975,7 +8299,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         engine.compose_unified_sync(out_gidx, src_ptr, src_pitch,
                                                     dst_bgra.data(), dst_pitch,
-                                                    strength, boost, use_native, pool, comp_ms, split_x, pv_ptr);
+                                                    strength, boost, use_native, pool, comp_ms, split_x, pv_ptr,
+                                                    frame_is_hdr ? &hdr_params : nullptr);
                         if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
                             if (split_mode_cur > 0) {
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
@@ -7987,20 +8312,33 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 engine.compose_unified_sync(out_gidx, src_ptr, src_pitch,
                                                             snap_enh.data(), dst_pitch,
                                                             strength, boost, use_native, pool, dummy_cm, 0,
-                                                            clean_pv.has_post_pass() || clean_pv.image.active() ? &clean_pv : nullptr);
-                                launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag);
+                                                            clean_pv.has_post_pass() || clean_pv.image.active() ? &clean_pv : nullptr,
+                                                            frame_is_hdr ? &hdr_params : nullptr);
+                                launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                     frame_is_hdr, hdr_params.inv_white_scale);
                             } else {
-                                launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
+                                launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                     frame_is_hdr, hdr_params.inv_white_scale);
                             }
                         }
-                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool);
+                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,nullptr,frame_is_hdr?&hdr_params:nullptr);
                     } else for (int p = 0; p < passes; ++p) {
                         const uint8_t* cur_src = (p == 0) ? src_ptr : pass_bgra.data();
                         const int cur_pitch = (p == 0) ? src_pitch : dst_pitch;
                         const bool is_last_pass = (p + 1 == passes);
 
                         const double t0 = now_ms();
-                        engine.pack_bgra_any(cur_src, cw, ch, cur_pitch, hex.packed_ptr(), hex.s2d_ptr(), pool);
+                        if (frame_is_hdr && engine.teacher) {
+                            engine.teacher->configure(cw, ch);
+                            engine.teacher->downsample_proxy_rgba16f(cur_src, cur_pitch, engine.teacher->slot(0).proxy, hdr_params.inv_white_scale, pool);
+                            engine.teacher->run_front_core(engine.teacher->slot(0), hex.packed_ptr(), pool);
+                        } else if (frame_is_hdr) {
+                            conv_bgra8_buf.resize(size_t(ch) * size_t(cw) * 4u);
+                            hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(cur_src, cur_pitch, conv_bgra8_buf.data(), cw * 4, cw, ch, hdr_params.inv_white_scale);
+                            engine.pack_bgra_any(conv_bgra8_buf.data(), cw, ch, cw * 4, hex.packed_ptr(), hex.s2d_ptr(), pool);
+                        } else {
+                            engine.pack_bgra_any(cur_src, cw, ch, cur_pitch, hex.packed_ptr(), hex.s2d_ptr(), pool);
+                        }
                         const double t1 = now_ms();
                         hex.execute();
                         st.npu_calls.fetch_add(1, std::memory_order_relaxed);
@@ -8008,7 +8346,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         engine.decode_and_stabilize(hex.out_ptr(), hex.out_scale, hex.out_zp,
                                                     hex.s2d_ptr(), p == 0 ? temporal : 0.0f, pool);
                         const double t3 = now_ms();
-                        if (use_native) {
+                        if (frame_is_hdr && engine.teacher) {
+                            engine.teacher->compose_slot_rgba16f(engine.teacher->slot(0), cur_src, cur_pitch,
+                                                                 dst_bgra.data(), dst_pitch, strength, boost, use_native,
+                                                                 hdr_params, pool, is_last_pass ? split_x : 0,
+                                                                 is_last_pass ? pv_ptr : nullptr);
+                        } else if (frame_is_hdr) {
+                            lens_bgra_scratch.resize(size_t(ch) * size_t(cw) * 4u);
+                            if (use_native) engine.compose_native_full(conv_bgra8_buf.data(), cw * 4, lens_bgra_scratch.data(), cw * 4, strength, boost, pool, is_last_pass ? split_x : 0, is_last_pass ? pv_ptr : nullptr);
+                            else engine.compose_fast(conv_bgra8_buf.data(), cw * 4, lens_bgra_scratch.data(), cw * 4, strength, boost, pool, is_last_pass ? split_x : 0, is_last_pass ? pv_ptr : nullptr);
+                            hexen_hdr::convert_bgra8_srgb_to_rgba16f_scrgb_neon(lens_bgra_scratch.data(), cw * 4, dst_bgra.data(), dst_pitch, cw, ch, hdr_params.sdr_white_scale);
+                        } else if (use_native) {
                             engine.compose_native_full(cur_src, cur_pitch, dst_bgra.data(), dst_pitch,
                                                        strength, boost, pool, is_last_pass ? split_x : 0,
                                                        is_last_pass ? pv_ptr : nullptr);
@@ -8027,7 +8375,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (!is_last_pass) {
                             pass_bgra = dst_bgra;
                         } else if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
-                            launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
+                            launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                 frame_is_hdr, hdr_params.inv_white_scale);
                         }
                     }
 
@@ -8040,11 +8389,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         for (int y = 0; y < ch; y += sy_step) {
                             const uint8_t* sr = src_ptr + size_t(y) * size_t(src_pitch);
                             const uint8_t* dr = dst_bgra.data() + size_t(y) * size_t(dst_pitch);
-                            for (int x = 0; x < cw; x += sx_step) {
-                                acc += std::abs(int(dr[x * 4 + 0]) - int(sr[x * 4 + 0])) +
-                                       std::abs(int(dr[x * 4 + 1]) - int(sr[x * 4 + 1])) +
-                                       std::abs(int(dr[x * 4 + 2]) - int(sr[x * 4 + 2]));
-                                cnt += 3;
+                            if (frame_is_hdr) {
+                                const __fp16* sf = reinterpret_cast<const __fp16*>(sr);
+                                const __fp16* df = reinterpret_cast<const __fp16*>(dr);
+                                for (int x = 0; x < cw; x += sx_step) {
+                                    for (int c = 0; c < 3; ++c) {
+                                        const double ps = hexen_hdr::scrgb_to_perceptual_01(float(sf[x * 4 + c]), hdr_params.inv_white_scale);
+                                        const double pd = hexen_hdr::scrgb_to_perceptual_01(float(df[x * 4 + c]), hdr_params.inv_white_scale);
+                                        acc += std::fabs(pd - ps) * 255.0;
+                                    }
+                                    cnt += 3;
+                                }
+                            } else {
+                                for (int x = 0; x < cw; x += sx_step) {
+                                    acc += std::abs(int(dr[x * 4 + 0]) - int(sr[x * 4 + 0])) +
+                                           std::abs(int(dr[x * 4 + 1]) - int(sr[x * 4 + 1])) +
+                                           std::abs(int(dr[x * 4 + 2]) - int(sr[x * 4 + 2]));
+                                    cnt += 3;
+                                }
                             }
                         }
                         if (cnt > 0) mean_abs_delta = acc / double(cnt);
@@ -8627,7 +8989,8 @@ int run_verify_sync_async(const fs::path& hexagon_dir, const fs::path& out_json,
 }
 
 int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int threads, int passes,
-                  bool sync_mode, int deadline_hz, bool temporal_reprojection, bool local_motion, bool early_refresh, int policy, const fs::path& session_log) {
+                  bool sync_mode, int deadline_hz, bool temporal_reprojection, bool local_motion, bool early_refresh, int policy, const fs::path& session_log,
+                  int hdr_mode = 0, float hdr_white_nits_override = 0.0f) {
     SelfTestScene scene;
     WNDCLASSEXW tc{};
     tc.cbSize = sizeof(tc);
@@ -8667,6 +9030,10 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     st.early_refresh=early_refresh;
     st.wgc_policy=policy;
     st.session_log_path=session_log;
+    st.hdr_mode.store(std::clamp(hdr_mode, 0, 2));
+    st.hdr_white_nits_override = hdr_white_nits_override;
+    st.hdr_override_cli = (hdr_mode != 0);
+    refresh_os_hdr_state(st, get_monitor_by_index(0), true);
     st.target_hwnd = test_hwnd;
     st.monitor_mode.store(false);
 
@@ -9569,6 +9936,11 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         {"local_motion", local_motion},
         {"temporal_reprojection", temporal_reprojection},
         {"zero_copy_ion", zero_copy_ion_ok},
+        {"hdr_mode", hexen_hdr::hdr_mode_key(static_cast<hexen_hdr::HdrMode>(std::clamp(st.hdr_mode.load(), 0, 2)))},
+        {"hdr_active", st.live_hdr_active.load()},
+        {"os_hdr_enabled", st.os_hdr_enabled.load()},
+        {"os_hdr_supported", st.os_hdr_supported.load()},
+        {"sdr_white_nits", st.hdr_white_nits_override > 0.0f ? int(std::lround(st.hdr_white_nits_override)) : st.os_sdr_white_nits.load()},
         {"split_ab_wipe_ok", split_wipe_ok},
         {"sync_async_2x_parity_ok", sync_async_2x_parity_ok},
         {"on_input_desktop", on_input_desk},
@@ -14176,6 +14548,9 @@ int wmain(int argc, wchar_t** argv) {
     int white_point_mode = 0;
     int white_point_pct = 100;
     bool has_wp_arg = false;
+    int hdr_mode = 0;
+    bool has_hdr_arg = false;
+    float hdr_white_nits_override = 0.0f;
     float nr_tone = 1.0f, nr_structure = 1.0f, nr_style = 0.0f;
     bool thermal_guard = true;
     bool partition_cut_abort = true;
@@ -14426,6 +14801,19 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 has_wp_arg = true;
             }
+            else if (arg == L"--hdr") {
+                const std::string hm = to_lower_ascii(utf8_from_wide(need()));
+                if (hm == "auto") hdr_mode = int(hexen_hdr::HdrMode::Auto);
+                else if (hm == "on" || hm == "1" || hm == "true" || hm == "hdr") hdr_mode = int(hexen_hdr::HdrMode::On);
+                else if (hm == "off" || hm == "0" || hm == "false" || hm == "sdr") hdr_mode = int(hexen_hdr::HdrMode::Off);
+                else throw std::runtime_error("Invalid --hdr (use auto, on, or off)");
+                has_hdr_arg = true;
+            }
+            else if (arg == L"--hdr-white-nits") {
+                const float n = std::stof(need());
+                if (n < 80.0f || n > 480.0f) throw std::runtime_error("--hdr-white-nits must be 80..480");
+                hdr_white_nits_override = n;
+            }
             else if (arg == L"--nr-tone") nr_tone = std::clamp(std::stof(need()), 0.50f, 1.35f);
             else if (arg == L"--nr-structure") nr_structure = std::clamp(std::stof(need()), 0.50f, 1.35f);
             else if (arg == L"--nr-style") nr_style = std::clamp(std::stof(need()), -0.08f, 0.08f);
@@ -14598,7 +14986,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (selftest) {
             return run_self_test(hexagon_dir, selftest_out, threads, passes, sync_mode, deadline_hz,
-                                 temporal_reprojection, local_motion, early_refresh,wgc_policy<0 ? 1 : wgc_policy,session_log_path);
+                                 temporal_reprojection, local_motion, early_refresh,wgc_policy<0 ? 1 : wgc_policy,session_log_path,
+                                 hdr_mode, hdr_white_nits_override);
         }
 
         if (!monitor_mode && !target_hwnd && !active_mode && title_match.empty()) {
@@ -14685,6 +15074,9 @@ int wmain(int argc, wchar_t** argv) {
                         white_point_mode = std::clamp(pj.value("white_point_mode", white_point_mode), 0, 2);
                         white_point_pct = std::clamp(pj.value("white_point_pct", white_point_pct), 70, 150);
                     }
+                    if (!has_hdr_arg && pj.contains("hdr_mode")) {
+                        hdr_mode = overlay_extras::AppProfileEntry::parse_hdr_mode_json(pj);
+                    }
                     if (!has_auto_arg) auto_preset = pj.value("auto_preset", auto_preset);
                     if (init_preset.empty()) init_preset = pj.value("preset_id", std::string(""));
                 }
@@ -14714,6 +15106,9 @@ int wmain(int argc, wchar_t** argv) {
         st.white_point_mode.store(std::clamp(white_point_mode, 0, 2));
         st.white_point_pct.store(std::clamp(white_point_pct, 70, 150));
         st.live_wp_pct.store(white_point_mode == 2 ? std::clamp(white_point_pct, 70, 150) : 100);
+        st.hdr_mode.store(std::clamp(hdr_mode, 0, 2));
+        st.hdr_white_nits_override = hdr_white_nits_override;
+        st.hdr_override_cli = has_hdr_arg;
         st.nr_tone = nr_tone;
         st.nr_structure = nr_structure;
         st.nr_style = nr_style;
@@ -14969,6 +15364,16 @@ int wmain(int argc, wchar_t** argv) {
                 st.live_wp_pct.store(clamped, std::memory_order_relaxed);
                 st.notify_worker();
             };
+            hooks.get_hdr_mode = [&st]() { return st.hdr_mode.load(std::memory_order_relaxed); };
+            hooks.cycle_hdr_mode = [&st]() {
+                const int nxt = (st.hdr_mode.load(std::memory_order_relaxed) + 1) % 3;
+                st.hdr_mode.store(nxt, std::memory_order_release);
+                refresh_os_hdr_state(st, st.tracked_display, true);
+                save_overlay_prefs(st);
+                st.notify_worker();
+                st.set_toast(hdr_mode_toast_text(st));
+                log_status(st, "Cycled HDR Mode (UI)");
+            };
             hooks.reset_image_extras = [&st]() {
                 st.white_point_mode.store(0, std::memory_order_release);
                 st.white_point_pct.store(100, std::memory_order_release);
@@ -15099,6 +15504,11 @@ int wmain(int argc, wchar_t** argv) {
                 t.thermal_state = st.thermal_state.load(std::memory_order_relaxed);
                 t.effective_share_cpu = st.compute_effective_share_cpu();
                 t.effective_white_point_pct = st.live_wp_pct.load(std::memory_order_relaxed);
+                t.hdr_active = st.live_hdr_active.load(std::memory_order_relaxed);
+                t.os_hdr_enabled = st.os_hdr_enabled.load(std::memory_order_relaxed);
+                t.sdr_white_nits = st.hdr_white_nits_override > 0.0f
+                    ? int(std::lround(st.hdr_white_nits_override))
+                    : st.os_sdr_white_nits.load(std::memory_order_relaxed);
                     t.foveated_preset = st.foveated_preset.load();
                     t.width=st.focus_width;
                     t.height=st.focus_height;
@@ -15210,6 +15620,11 @@ int wmain(int argc, wchar_t** argv) {
         bind_key(HK_HUD_GUARD, mods, 'H');
         bind_key(HK_AUTO_PRESET, mods, 'A');
         bind_key(HK_XRAY_CYCLE, mods, 'D');
+        bind_key(HK_HDR_CYCLE, mods, 'R');
+
+        refresh_os_hdr_state(st, monitor_mode ? st.target_monitor
+                                              : (target_hwnd ? MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST) : get_monitor_by_index(0)),
+                             true);
 
         SetTimer(ov_hwnd, TIMER_TRACK_ID, 16, nullptr);
         st.cur_track_timer_ms.store(16, std::memory_order_relaxed);
@@ -15238,6 +15653,7 @@ int wmain(int argc, wchar_t** argv) {
                      "         Ctrl+Alt+N          : Collapse / Expand Corner Mini-Pill (244x28)\n"
                      "         Ctrl+Alt+H          : Toggle Highlight / White HUD Text Protection Guard\n"
                      "         Ctrl+Alt+A          : Toggle Auto-Cadence Preset Governor\n"
+                     "         Ctrl+Alt+R          : Cycle True 16-bit scRGB HDR (Auto / ON / OFF)\n"
                      "         Ctrl+Alt+S          : Live toggle SYNC 0-lag <-> ASYNC\n"
                      "         Ctrl+Alt+F8         : Toggle ON / Bypass (0%% NPU)\n"
                      "         Ctrl+Alt+F9 / F10   : Strength -10%% / +10%%\n"
@@ -15326,7 +15742,7 @@ int wmain(int argc, wchar_t** argv) {
         g_winevent_state.store(nullptr, std::memory_order_release);
         KillTimer(ov_hwnd, TIMER_TRACK_ID);
         KillTimer(ov_hwnd, TIMER_EXIT_ID);
-        for (int id = HK_TOGGLE; id <= HK_XRAY_CYCLE; ++id) UnregisterHotKey(ov_hwnd, id);
+        for (int id = HK_TOGGLE; id <= HK_HDR_CYCLE; ++id) UnregisterHotKey(ov_hwnd, id);
         st.panel_ptr = nullptr;
         control_panel.destroy();
         DestroyWindow(ov_hwnd);

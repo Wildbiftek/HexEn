@@ -81,6 +81,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Keep the most-used controls on screen | **Compact** in the panel header or `--compact-panel` |
 | Collapse to the status pill and return | **Ctrl+Alt+N** |
 | Tune the neural edit or compare settings | **Image** → **Store A** and **Swap A/B** |
+| Cycle 16-bit scRGB HDR (Auto / ON / OFF) | **Ctrl+Alt+R** or **Image** → **HDR** |
 | Spend more of the neural samples near the center | **Sync** → **1× 448** → **Fovea** → **Foveated NR** |
 | Track a moving subject between neural updates | **Async** → **B · 2× 512** → **Fovea** → **First pass · Balanced** + **Local motion** |
 | Recover a missing picture | **Capture** or the tray menu → **Retry capture** |
@@ -88,7 +89,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
 | Check why startup failed | `.\Check-System.cmd --live` |
 
-**Image** adjusts lighting, color, fine detail, highlight protection, **Surface lock** (`Off` / `Balanced` / `Strict`), and **White point** / **Paper white** exposure anchoring (`Off` / `Auto` / `75–135%`) independently. [Try the controls](QUICKSTART.md#tuning-the-picture) with Split on, or see the [Visual Quality & Async Stability report](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) for live Hexagon V81 pan, moving-silhouette, and exposure benchmarks. For a panel that only appears after Alt+Tab, see the [Skyrim and DX11 checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
+**Image** adjusts lighting, color, fine detail, highlight protection, **16-bit scRGB HDR** (`HDR: Auto` / `ON` / `OFF`, tracking Windows 11 **Use HDR** & SDR white level), **Surface lock** (`Off` / `Balanced` / `Strict`), and **White point** / **Paper white** exposure anchoring (`Off` / `Auto` / `75–135%`) independently. [Try the controls](QUICKSTART.md#tuning-the-picture) with Split on, or see the [Visual Quality & Async Stability report](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) for live Hexagon V81 pan, moving-silhouette, and exposure benchmarks. For a panel that only appears after Alt+Tab, see the [Skyrim and DX11 checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 
 **Fast pans and hard cuts.** Try [Async alignment](docs/ATTENTION_AND_TEMPORAL.md#async-scene-changes-and-correction-age). When the scene changes, HexEn can show the unmodified frame while the new correction catches up.
 

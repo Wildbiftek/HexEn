@@ -83,6 +83,9 @@ struct PanelTelemetry {
     int thermal_state = 0; // 0=Cool, 1=Warm, 2=Hot
     bool effective_share_cpu = false;
     int effective_white_point_pct = 100;
+    bool hdr_active = false;
+    bool os_hdr_enabled = false;
+    int sdr_white_nits = 240;
     std::string toast_text;
 };
 
@@ -161,6 +164,8 @@ struct PanelHooks {
     std::function<std::pair<int,int>()> get_white_point;
     std::function<void()> cycle_white_point;
     std::function<void(int)> set_white_point_pct;
+    std::function<int()> get_hdr_mode;
+    std::function<void()> cycle_hdr_mode;
     std::function<void()> reset_image_extras;
     std::function<int()> get_xray;
     std::function<void()> cycle_xray;
@@ -518,6 +523,7 @@ private:
         CycleSplit,
         ToggleAuto,
         ToggleHudGuard,
+        CycleHdr,
         CycleWhitePoint,
         CycleSurfaceLock,
         ToggleLocalMotion, ShareCpu,
@@ -711,8 +717,9 @@ private:
                 y+=28;
             }
             y+=5;
-            cell(BtnKind::CycleWhitePoint,"White point",0,2,0,25);
-            cell(BtnKind::CycleSurfaceLock,"Surface lock",1,2,0,25);
+            cell(BtnKind::CycleHdr,"HDR",0,3,0,25);
+            cell(BtnKind::CycleWhitePoint,"White point",1,3,0,25);
+            cell(BtnKind::CycleSurfaceLock,"Surface lock",2,3,0,25);
             y+=29;
             cell(BtnKind::CycleBoost,"Boost",0,3,0,25);
             cell(BtnKind::ToggleNative,"Filter",1,3,0,25);
@@ -1082,6 +1089,9 @@ private:
                 if (hooks_.get_hud_guard && hooks_.set_hud_guard)
                     hooks_.set_hud_guard(!hooks_.get_hud_guard());
                 break;
+            case BtnKind::CycleHdr:
+                if (hooks_.cycle_hdr_mode) hooks_.cycle_hdr_mode();
+                break;
             case BtnKind::CycleWhitePoint:
                 if (hooks_.cycle_white_point) hooks_.cycle_white_point();
                 break;
@@ -1271,8 +1281,11 @@ private:
         if (!mini_mode_) {
             const int sl = hooks_.get_surface_lock ? hooks_.get_surface_lock() : 1;
             const auto wp = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
+            const int hm = hooks_.get_hdr_mode ? hooks_.get_hdr_mode() : 0;
             signature += "|sl" + std::to_string(sl) + "|wp" + std::to_string(wp.first) + "." +
-                         std::to_string(wp.second) + "." + std::to_string(tel.effective_white_point_pct);
+                         std::to_string(wp.second) + "." + std::to_string(tel.effective_white_point_pct) +
+                         "|hdr" + std::to_string(hm) + "." + std::to_string(int(tel.hdr_active)) + "." +
+                         std::to_string(int(tel.os_hdr_enabled)) + "." + std::to_string(tel.sdr_white_nits);
         }
         if (!mini_mode_ && hooks_.get_share_cpu && hooks_.get_share_cpu()) signature += "|share";
         if (!mini_mode_ && hooks_.get_local_motion)
@@ -1469,9 +1482,9 @@ private:
                 cur_p>=0 && cur_p<int(presets_.size()) ?
                     presets_[lens_preset(presets_,cur_p)].short_label.c_str() : "Preview");
             else if (!is_on) std::snprintf(stats,sizeof(stats),"Effect paused    /    %s",is_sync?"Sync":"Async");
-            else if (tel.fps<.05) std::snprintf(stats,sizeof(stats),"Idle    /    %s",tel.capture_status.c_str());
-            else std::snprintf(stats,sizeof(stats),"%s     Overlay %.0f FPS     NPU %.1f ms     Dispatch %.1f ms",
-                               tiled || is_sync?"Sync":"Async",tel.fps,tel.npu_ms,tel.total_ms);
+            else if (tel.fps<.05) std::snprintf(stats,sizeof(stats),"Idle    /    %s%s",tel.capture_status.c_str(),tel.hdr_active?"  HDR":"");
+            else std::snprintf(stats,sizeof(stats),"%s%s   Overlay %.0f FPS   NPU %.1f ms   Disp %.1f ms",
+                               tiled || is_sync?"Sync":"Async",tel.hdr_active?" HDR":"",tel.fps,tel.npu_ms,tel.total_ms);
             keycap(dc,{12,68+grip_h,panel_w_-12,91+grip_h},RGB(5,16,21),0,true);
             text({16,68+grip_h,panel_w_-16,91+grip_h},to_wide(tel.toast_text.empty()?stats:tel.toast_text),
                  font_body_,tel.toast_text.empty()?RGB(147,238,187):RGB(255,201,115),DT_CENTER);
@@ -1723,7 +1736,9 @@ private:
                 if (!pair_available(cur_p,focus,b.param)) fg=RGB(118,132,150);
             } else if (b.kind==BtnKind::Capture && compact_) {
                 label=hooks_.get_history && !hooks_.history_lab ?
-                    (tel.capture_denied ? "Capture issue" : tel.is_dxgi ? "DXGI capture" : "WGC capture") :
+                    (tel.capture_denied ? "Capture issue" :
+                     tel.is_dxgi ? (tel.hdr_active ? "DXGI HDR" : "DXGI capture")
+                                 : (tel.hdr_active ? "WGC HDR"  : "WGC capture")) :
                     tel.toast_text.empty()?tel.capture_status:tel.toast_text;
             } else if (b.kind==BtnKind::CurrentPreset) {
                 label=compact_ ? (cur_f>=0 && cur_f<int(families_.size()) ?
@@ -1804,6 +1819,23 @@ private:
                     bg = RGB(30, 82, 118);
                     bd = RGB(102, 206, 255);
                     fg = RGB(255, 255, 255);
+                }
+            } else if (b.kind == BtnKind::CycleHdr) {
+                const int hm = hooks_.get_hdr_mode ? std::clamp(hooks_.get_hdr_mode(), 0, 2) : 0;
+                if (hm == 1) {
+                    label = "HDR: ON";
+                    bg = RGB(84, 58, 20);
+                    bd = RGB(248, 196, 86);
+                    fg = RGB(255, 255, 255);
+                } else if (hm == 2) {
+                    label = "HDR: OFF";
+                } else {
+                    label = tel.hdr_active ? "HDR: Auto*" : "HDR: Auto";
+                    if (tel.hdr_active) {
+                        bg = RGB(24, 86, 76);
+                        bd = RGB(104, 232, 196);
+                        fg = RGB(255, 255, 255);
+                    }
                 }
             } else if (b.kind == BtnKind::CycleWhitePoint) {
                 const auto wp_cur = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
@@ -1926,6 +1958,7 @@ private:
             const bool bold_sel = (b.kind == BtnKind::Preset && b.param == cur_p) ||
                                   (b.kind == BtnKind::Family && b.param == cur_f);
             const bool compact_btn = (b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
+                                      b.kind == BtnKind::CycleHdr || b.kind == BtnKind::CycleWhitePoint || b.kind == BtnKind::CycleSurfaceLock ||
                                       b.kind == BtnKind::CycleXray || b.kind == BtnKind::SnapPng ||
                                       b.kind == BtnKind::InputHistory || b.kind == BtnKind::PinApp);
             SelectObject(dc, display?font_display_:bold_sel ? font_bold_ : (compact_btn ? font_small_ : font_body_));
@@ -2020,6 +2053,11 @@ private:
                 case BtnKind::CycleSplit: footer=L"Cycle comparisons, cursor wipe and loupe"; break;
                 case BtnKind::ToggleNative: footer=L"Switch between RGB-JBU and bilinear filtering"; break;
                 case BtnKind::ToggleHudGuard: footer=L"Protect bright interface text from the neural edit"; break;
+                case BtnKind::CycleHdr:
+                    footer = to_wide("16-bit scRGB HDR (Ctrl+Alt+R): " +
+                        std::string(tel.os_hdr_enabled ? "Win HDR ON" : "Win HDR OFF") +
+                        "  /  " + std::to_string(tel.sdr_white_nits) + " nits");
+                    break;
                 case BtnKind::CycleWhitePoint: footer=L"Exposure anchor for DLSS 5: Off, Auto damped, or Manual"; break;
                 case BtnKind::CycleSurfaceLock: footer=L"Anti-detachment edge and chroma lock in Async mode"; break;
                 case BtnKind::Preset:

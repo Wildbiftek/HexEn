@@ -128,7 +128,7 @@ class TestPresetAStripsAndPolicies(unittest.TestCase):
 
     def test_converter_dlbc_policy_keeps_320_disabled(self) -> None:
         src = (ROOT / "scripts" / "convert_dlss5_weights.py").read_text(encoding="utf-8")
-        self.assertIn('dlbc_on = (rk not in ("288", "320"))', src)
+        self.assertIn('dlbc_on = (not is_v73) and (rk not in ("288", "320"))', src)
 
     def test_async_same_res_2x_uses_untouched_local_p1_not_s1_proxy(self) -> None:
         src = (ROOT / "native" / "universal_hexagon_overlay.cpp").read_text(encoding="utf-8")
