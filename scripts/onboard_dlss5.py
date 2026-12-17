@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import warn_if_insufficient
+from nrprobe.dependency_check import detect_host_htp_arch, warn_if_insufficient
 from scripts import attention_modes
 from nrprobe.dlss5_extractor import DLSS5FormatError, StaticPEReader, load_dlss5_view
 
@@ -53,7 +53,14 @@ def discover_existing_bundles() -> list[Path]:
 
     models_dir = ROOT / "models"
     if models_dir.is_dir():
-        for name in ("dlss5_presetb_unified", "dlss5_preseta_unified", "dlss5_presetb_4k_ref", "dlss5_preseta_4k_ref"):
+        for name in (
+            "dlss5_presetb_unified_v73",
+            "dlss5_preseta_unified_v73",
+            "dlss5_presetb_unified",
+            "dlss5_preseta_unified",
+            "dlss5_presetb_4k_ref",
+            "dlss5_preseta_4k_ref",
+        ):
             _add(models_dir / name)
         for d in sorted(models_dir.iterdir()):
             if d.is_dir():
@@ -186,14 +193,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-launch", action="store_true", help="Exit after conversion without launching the overlay.")
     args = ap.parse_args(argv)
 
+    host_arch = detect_host_htp_arch()
     print("=== HexEn — Bring Your Own DLSS 5 Weights Onboarding ===", flush=True)
     print("HexEn ships zero proprietary NVIDIA weights. Your local nvngx_dlssnr.dll is parsed", flush=True)
     print("strictly as static PE32+ data (never executed) and compiled into models/.\n", flush=True)
+    if host_arch == "v73" or args.htp_arch == "v73":
+        print(
+            "[HexEn] Snapdragon X (Hexagon V73, 45 TOPS) Community Preview active:\n"
+            "        DLBC auto-disabled, VTCM auto-clamped, and playable Async 1x_384 default selected.\n",
+            flush=True,
+        )
 
     if not args.skip_dep_check:
         dep_res = warn_if_insufficient(mode="convert", qnn_sdk=args.qnn_sdk)
         if any(r.status == "error" for r in dep_res):
-            print("\n[HexEn] Please resolve the [ERROR] dependency item(s) above before compiling for Hexagon V81.", file=sys.stderr)
+            from scripts.check_dependencies import emit_failure_telemetry
+            err_keys = ", ".join(r.key for r in dep_res if r.status == "error")
+            emit_failure_telemetry(
+                "onboard_dep_check",
+                f"Preflight dependency check blocked conversion ({err_keys})",
+                exit_code=1,
+                qnn_sdk=args.qnn_sdk,
+            )
+            print(f"\n[HexEn] Please resolve the [ERROR] dependency item(s) above before compiling for Hexagon {host_arch.upper()}.", file=sys.stderr)
             return 1
 
     weights_path = args.weights
@@ -284,22 +306,32 @@ def main(argv: list[str] | None = None) -> int:
         if args.skip_bench:
             cmd.append("--skip-bench")
         print(f"\n[HexEn] Converting {ptag} (profile={prof}) -> {out_dir.relative_to(ROOT)}...", flush=True)
-        if args.tray_import:
-            # A failed conversion must never expose a half-written model to the tray.
-            out_dir.parent.mkdir(parents=True,exist_ok=True)
-            if out_dir.exists():
-                return 4
-            with tempfile.TemporaryDirectory(dir=ROOT,prefix="hexen-import-") as work:
-                staged=Path(work)/"model"
-                cmd[cmd.index("--output")+1]=str(staged)
-                subprocess.run(cmd,check=True,cwd=str(ROOT))
-                if not all((staged/f).is_file() for f in ("session.json","unified_manifest.json","context/context.bin")):
-                    print("The compiler did not produce a complete real-time model.",file=sys.stderr)
-                    return 1
-                # On Windows rename fails if another importer already created the destination.
-                staged.rename(out_dir)
-        else:
-            subprocess.run(cmd, check=True, cwd=str(ROOT))
+        try:
+            if args.tray_import:
+                # A failed conversion must never expose a half-written model to the tray.
+                out_dir.parent.mkdir(parents=True,exist_ok=True)
+                if out_dir.exists():
+                    return 4
+                with tempfile.TemporaryDirectory(dir=ROOT,prefix="hexen-import-") as work:
+                    staged=Path(work)/"model"
+                    cmd[cmd.index("--output")+1]=str(staged)
+                    subprocess.run(cmd,check=True,cwd=str(ROOT))
+                    if not all((staged/f).is_file() for f in ("session.json","unified_manifest.json","context/context.bin")):
+                        print("The compiler did not produce a complete real-time model.",file=sys.stderr)
+                        return 1
+                    # On Windows rename fails if another importer already created the destination.
+                    staged.rename(out_dir)
+            else:
+                subprocess.run(cmd, check=True, cwd=str(ROOT))
+        except subprocess.CalledProcessError as exc:
+            from scripts.check_dependencies import emit_failure_telemetry
+            emit_failure_telemetry(
+                "onboard_convert",
+                f"Weight onboarding failed for {ptag} (profile={prof}, target={args.htp_arch})",
+                exit_code=exc.returncode,
+                qnn_sdk=args.qnn_sdk,
+            )
+            return 1
         built_dirs.append(out_dir)
 
     print("\n=== HexEn Onboarding Complete ===", flush=True)
@@ -321,8 +353,9 @@ def main(argv: list[str] | None = None) -> int:
         launch_cmd = [
             sys.executable, "-m", "scripts.run_universal_overlay",
             "--model-dir", str(primary),
-            "--sync", "--threads", "8",
         ]
+        if host_arch != "v73":
+            launch_cmd.extend(["--sync", "--threads", "8"])
         if args.attention != "stock":
             launch_cmd.extend(["--attention", args.attention])
         return subprocess.run(launch_cmd, cwd=str(ROOT)).returncode

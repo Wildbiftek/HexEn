@@ -850,6 +850,8 @@ int wmain(int argc, wchar_t** argv) {
             std::string name;
             std::vector<std::string> stage_names;
             std::unique_ptr<QnnPartition> part;
+            Qnn_Tensor_t* ext_in_tensor = nullptr;
+            Qnn_Tensor_t* ext_out_tensor = nullptr;
             uint8_t* in_ptr = nullptr;
             size_t in_size = 0;
             uint8_t* out_ptr = nullptr;
@@ -960,11 +962,8 @@ int wmain(int argc, wchar_t** argv) {
             live.push_back(std::move(lg));
         }
 
-        // Bind logical partitioned graphs over zero-copy FastRPC ION shared memory.
+        // Bind logical partitioned graphs over zero-copy FastRPC ION shared memory (or RAW fallback if ION unavailable).
         for (auto& lp : logical_parts) {
-            if (!use_ion) {
-                throw std::runtime_error("Partitioned graph '" + lp->name + "' requires zero-copy FastRPC ION");
-            }
             if (by_name.count(lp->name)) continue;
             uint64_t total_spill = 0;
             for (const auto& sn : lp->stage_names) {
@@ -980,7 +979,16 @@ int wmain(int argc, wchar_t** argv) {
                 throw std::runtime_error("Invalid partition external boundaries for " + lp->name);
             }
             lp->part->retrieve(rt.api, context);
-            lp->part->bind(ion_mgr, first->q_in[0], last->q_out[0]);
+            lp->ext_in_tensor = &first->q_in[0];
+            lp->ext_out_tensor = &last->q_out[0];
+            if (use_ion && first->q_in[0].v1.memType == QNN_TENSORMEMTYPE_MEMHANDLE &&
+                last->q_out[0].v1.memType == QNN_TENSORMEMTYPE_MEMHANDLE) {
+                lp->part->bind(ion_mgr, first->q_in[0], last->q_out[0]);
+            } else {
+                std::cerr << "  [htp] WARNING: Zero-copy ION unavailable; binding partitioned graph '"
+                          << lp->name << "' with RAW FastRPC buffers.\n";
+                lp->part->bind_raw();
+            }
             lp->in_ptr = first->in_ptrs[0];
             lp->in_size = first->in_sizes[0];
             lp->out_ptr = last->out_ptrs[0];
@@ -994,7 +1002,7 @@ int wmain(int argc, wchar_t** argv) {
         auto exec_named = [&](const std::string& name, const char* tag) {
             auto it_p = logical_by_name.find(name);
             if (it_p != logical_by_name.end() && it_p->second->in_ptr != nullptr) {
-                qcheck(it_p->second->part->execute(rt.api), tag);
+                qcheck(it_p->second->part->execute(rt.api, it_p->second->ext_in_tensor, it_p->second->ext_out_tensor), tag);
                 return;
             }
             auto it_g = by_name.find(name);
@@ -1133,14 +1141,14 @@ int wmain(int argc, wchar_t** argv) {
                 lp->in_ptr[k] = uint8_t((k * 131u) & 0xFFu);
             }
             for (int w = 0; w < 10; ++w) {
-                qcheck(lp->part->execute(rt.api), ("warmup:" + lp->name).c_str());
+                qcheck(lp->part->execute(rt.api, lp->ext_in_tensor, lp->ext_out_tensor), ("warmup:" + lp->name).c_str());
             }
             std::vector<double> times;
             times.reserve(size_t(runs));
             const auto begin_epoch_ms = epoch_ms();
             for (int r = 0; r < runs; ++r) {
                 const double t0 = now_ms();
-                qcheck(lp->part->execute(rt.api), ("exec:" + lp->name).c_str());
+                qcheck(lp->part->execute(rt.api, lp->ext_in_tensor, lp->ext_out_tensor), ("exec:" + lp->name).c_str());
                 times.push_back(now_ms() - t0);
             }
             const auto end_epoch_ms = epoch_ms();
@@ -1215,6 +1223,16 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
+        qnn_dep_check::DiagnosticContext dctx;
+        dctx.stage = (argc >= 3 && std::wstring(argv[2]) == L"--compile-multi") ? "qnn_compile" : "qnn_bench";
+        dctx.error_text = e.what();
+        if (argc >= 2) {
+            const fs::path hp(argv[1]);
+            dctx.bundle_name = hp.filename().string();
+        }
+        const std::string card = qnn_dep_check::write_community_diagnostic_files({}, dctx);
+        std::cerr << "\n[HexEn] Saved sanitized diagnostic card -> results\\diagnostics\\hexen_community_report.md\n"
+                  << card << std::flush;
         return 1;
     }
 }

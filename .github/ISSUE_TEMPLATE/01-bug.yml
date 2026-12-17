@@ -32,10 +32,19 @@ body:
     id: device
     attributes:
       label: Snapdragon model and Windows build
-      description: Include the processor SKU if known. Omit serial numbers and device names.
-      placeholder: "X2 Elite Extreme, Windows 11 ARM64 build …"
+      description: Include the processor SKU if known (Snapdragon X2 V81 or Snapdragon X V73). Omit serial numbers and device names.
+      placeholder: "X2 Elite Extreme (V81) or Snapdragon X Elite X1E80100 (V73), Windows 11 ARM64 build …"
     validations:
       required: true
+  - type: textarea
+    id: telemetry
+    attributes:
+      label: Succinct HexEn diagnostic card (optional)
+      description: Paste the sanitized card from Tray -> Copy diagnostic report, Check-System.cmd --forum, or results/diagnostics/hexen_community_report.md (zero personal paths).
+      placeholder: |
+        ```text
+        HexEn Diagnostic | ...
+        ```
   - type: input
     id: versions
     attributes:

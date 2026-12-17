@@ -126,6 +126,11 @@ if ($CleanArgs.Length -gt 0) {
         & $Py @PyPrefix -m scripts.check_dependencies @Rest
         exit $LASTEXITCODE
     }
+    if ($Cmd0 -eq "--forum" -or $Cmd0 -eq "--diag" -or $Cmd0 -eq "diag") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.check_dependencies --forum @Rest
+        exit $LASTEXITCODE
+    }
     if ($Cmd0 -eq "--qnn-session") {
         $Rest = @($CleanArgs | Select-Object -Skip 1)
         & $Py @PyPrefix -m scripts.benchmark_sustained_session --qnn-session @Rest
@@ -214,13 +219,13 @@ foreach ($f in $SkipOnboardFlags) {
 }
 
 if (-not $HasBundle -and -not $HasSkipOnboard) {
-    Write-Host "[HexEn] No compiled DLSS 5 Hexagon V81 bundle found yet — starting BYO onboarding wizard..." -ForegroundColor Cyan
+    Write-Host "[HexEn] No compiled DLSS 5 Hexagon bundle found yet — starting BYO onboarding wizard..." -ForegroundColor Cyan
     & $Py @PyPrefix -m scripts.onboard_dlss5 --launch
     exit $LASTEXITCODE
 }
 
 if ($CleanArgs.Length -eq 0) {
-    & $Py @PyPrefix -m scripts.run_universal_overlay --threads 8
+    & $Py @PyPrefix -m scripts.run_universal_overlay
 } else {
     & $Py @PyPrefix -m scripts.run_universal_overlay @CleanArgs
 }

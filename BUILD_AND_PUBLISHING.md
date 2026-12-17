@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r10 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r10) includes [Neural history](docs/NEURAL_HISTORY.md), the taskbar-parkable panel, the default 7-stage zero-spill Preset A 640×360 partition (`--partition-a640`), and [Dragonfly V81 profiling and graph linting](docs/DRAGONFLY_V81_STUDY.md) in the prebuilt overlay and bencher.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r11 Highbeam](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r11) adds **True 16-bit scRGB HDR** (`HDR: Auto / ON / OFF`, `Ctrl+Alt+R`), end-to-end **Snapdragon X (`Hexagon V73`) Community Preview** with sanitized GitHub/forum diagnostic telemetry (`Tray → Copy diagnostic report`, `Check-System.cmd --forum`), partitioned Studio 4K (`49.7 ms` Preset B `960` / `76.4 ms` Preset A `640`), and [Async Surface Lock, White Point & PRISM pacing](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) in the prebuilt overlay and bencher.
 
 ---
 

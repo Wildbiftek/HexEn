@@ -11,7 +11,7 @@
 class HexEnTray {
 public:
     enum Action { Panel = 1, Toggle, Mini, Previous, Next, Import, Exit, Reveal, Imported,
-                  Compact, Retry, LockGame, Monitor, AutoCapture, WindowsCapture, Duplication };
+                  Compact, Retry, LockGame, Monitor, AutoCapture, WindowsCapture, Duplication, DiagReport };
     std::function<std::wstring()> capture_summary;
     HexEnTray() = default;
     HexEnTray(const HexEnTray&) = delete;
@@ -166,6 +166,7 @@ private:
         }
         AppendMenuW(m,MF_STRING|(import_ ? MF_GRAYED : 0),Import,
                     import_ ? L"Import in progress..." : L"Import weights...");
+        AppendMenuW(m,MF_STRING,DiagReport,L"Copy diagnostic report (GitHub/forums)");
         AppendMenuW(m,MF_SEPARATOR,0,nullptr);
         AppendMenuW(m,MF_STRING,Exit,L"Exit HexEn\tCtrl+Alt+F12");
         if (pt.x==-1 && pt.y==-1) GetCursorPos(&pt);
@@ -174,7 +175,7 @@ private:
                                    pt.x,pt.y,window_,nullptr);
         DestroyMenu(m);
         PostMessageW(window_,WM_NULL,0,0);
-        if ((id>=Panel && id<=Exit) || (id>=Compact && id<=Duplication)) send_(static_cast<Action>(id));
+        if ((id>=Panel && id<=Exit) || (id>=Compact && id<=DiagReport)) send_(static_cast<Action>(id));
         else Shell_NotifyIconW(NIM_SETFOCUS,&data_);
     }
     static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

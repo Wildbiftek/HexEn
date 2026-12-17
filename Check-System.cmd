@@ -6,6 +6,10 @@ set "HEXEN_ARGS=%*"
 if defined HEXEN_ARGS (
     echo %HEXEN_ARGS% | find /i "--json" >nul
     if not errorlevel 1 exit /b %HEXEN_RC%
+    echo %HEXEN_ARGS% | find /i "--forum" >nul
+    if not errorlevel 1 exit /b %HEXEN_RC%
+    echo %HEXEN_ARGS% | find /i "--community-report" >nul
+    if not errorlevel 1 exit /b %HEXEN_RC%
 )
 echo %CMDCMDLINE% | find /i "/c" >nul
 if not errorlevel 1 (

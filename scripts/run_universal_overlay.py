@@ -44,7 +44,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import matches_portable_build, resolve_runtime_sdk, sdk_htp_environment, warn_if_insufficient
+from nrprobe.dependency_check import (
+    detect_host_htp_arch,
+    matches_portable_build,
+    resolve_runtime_sdk,
+    sdk_htp_environment,
+    warn_if_insufficient,
+)
 from scripts import attention_modes
 
 
@@ -203,11 +209,17 @@ def resolve_default_bundle(model_key: str) -> Path:
 
     if model_key == "unified":
         models_dir = ROOT / "models"
-        ordered = [
+        ordered = []
+        if detect_host_htp_arch() == "v73":
+            ordered.extend([
+                models_dir / "dlss5_presetb_unified_v73",
+                models_dir / "dlss5_preseta_unified_v73",
+            ])
+        ordered.extend([
             models_dir / "dlss5_presetb_unified",
             MODEL_CONFIGS["unified"],
             models_dir / "dlss5_preseta_unified",
-        ]
+        ])
         if models_dir.is_dir():
             ordered.extend(sorted(d for d in models_dir.iterdir() if d.is_dir()
                                   and not d.name.endswith(("_narrow", "_clipped"))))
@@ -501,15 +513,25 @@ def _start_tray(cmd: list[str], env: dict | None) -> int:
                 log.unlink(missing_ok=True)
                 return 0
             print(status[-1600:] or "Tray process exited during startup.", file=sys.stderr)
+            try:
+                from scripts.check_dependencies import emit_failure_telemetry
+                emit_failure_telemetry("tray_startup", status[-800:] or "Tray process exited during startup.", exit_code=code)
+            except Exception:
+                pass
             return code or 1
         if "[tray] waiting for weights" in status:
             print("[HexEn] Click the X in the notification area to import your weights.")
             return 0
-        if "[overlay] Hexagon V81 ready:" in status:
+        if re.search(r"\[overlay\] Hexagon V\d+ ready:", status):
             print("[HexEn] Tray ready. Click the icon for controls. Ctrl+Alt+F8 toggles enhancement.")
             return 0
         if time.monotonic() >= deadline:
             print(f"[HexEn] Tray startup still pending (PID {child.pid}). Check {log}", file=sys.stderr)
+            try:
+                from scripts.check_dependencies import emit_failure_telemetry
+                emit_failure_telemetry("tray_startup_timeout", status[-800:] or "Tray startup timed out after 30s.", exit_code=1)
+            except Exception:
+                pass
             return 1
         time.sleep(0.12)
 
@@ -529,7 +551,8 @@ def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool | None, energy_log:
                 print(f"[HexEn] {exc}", file=sys.stderr)
                 return 1
         else:
-            print("[HexEn] Using the QAIRT SDK V81 runtime for this launch only.", flush=True)
+            arch_lbl = detect_host_htp_arch().upper()
+            print(f"[HexEn] Using the QAIRT SDK {arch_lbl} runtime for this launch only.", flush=True)
     elif sdk_htp is False and os.environ.get("ADSP_LIBRARY_PATH"):
         env = os.environ.copy()
         env.pop("ADSP_LIBRARY_PATH", None)
@@ -562,6 +585,16 @@ def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool | None, energy_log:
             flag = " --sdk-htp" if env and env.get("ADSP_LIBRARY_PATH") else ""
             print(f"[HexEn] Access violation. Run Check-System.cmd --live{flag} to test HTP startup "
                   "without loading a model or starting capture.", file=sys.stderr)
+        try:
+            from scripts.check_dependencies import emit_failure_telemetry
+            emit_failure_telemetry(
+                "overlay_run",
+                f"Overlay exited with code {code} (0x{u32:08X})",
+                exit_code=code,
+                bundle_dir=bundle if bundle and bundle.exists() else None,
+            )
+        except Exception:
+            pass
     return code
 
 
@@ -758,18 +791,29 @@ def main() -> int:
         except (ValueError, OSError, KeyError) as exc:
             ap.error(str(exc))
     if not args.skip_dep_check:
-        warn_if_insufficient(mode="overlay", bundle_dir=cfg_dir)
+        dep_res = warn_if_insufficient(mode="overlay", bundle_dir=cfg_dir)
+        arch_err = next((r for r in dep_res if r.key == "bundle_htp_arch" and r.status == "error"), None)
+        if arch_err is not None:
+            from scripts.check_dependencies import emit_failure_telemetry
+            emit_failure_telemetry("overlay_preflight", arch_err.detail, exit_code=1, bundle_dir=cfg_dir)
+            return 1
 
     exe = build_overlay(force=args.rebuild)
     if args.build_only:
         return 0
 
     passes = args.passes if args.passes is not None else (2 if args.model == "teacher2x" else 1)
-    threads = args.threads if args.threads is not None else DEFAULT_THREADS.get(args.model, 8)
+    if args.threads is not None:
+        threads = args.threads
+    else:
+        default_thr = DEFAULT_THREADS.get(args.model, 8)
+        n_cpus = os.cpu_count() or 8
+        threads = max(2, min(default_thr, n_cpus - 4)) if n_cpus <= 12 else default_thr
 
     if not (cfg_dir / "context" / "context.bin").exists():
+        arch_lbl = detect_host_htp_arch().upper()
         print(
-            "\n[HexEn] No compiled DLSS 5 Hexagon V81 bundle found yet.\n"
+            f"\n[HexEn] No compiled DLSS 5 Hexagon {arch_lbl} bundle found yet.\n"
             "        HexEn ships zero proprietary NVIDIA weights. Onboard your own local nvngx_dlssnr.dll in one step:\n"
             "          1) Interactive file picker : .\\HexEn.ps1 --onboard   (or: python -m scripts.onboard_dlss5)\n"
             "          2) Direct CLI conversion   : python -m scripts.convert_dlss5_weights --weights \"C:\\path\\to\\nvngx_dlssnr.dll\"\n"
@@ -837,7 +881,7 @@ def main() -> int:
                 ap.error("Use a different file for the self-test and session reports")
             cmd += ["--session-log", str(args.session_log)]
         cmd += ["--passes", str(passes), "--self-test", str(out_json)]
-        print(f"[self-test] Running live Hexagon V81 + DWM verification ({args.model.upper()}, passes={passes}, sync={args.sync}, threads={threads}) -> {out_json}", flush=True)
+        print(f"[self-test] Running live Hexagon {detect_host_htp_arch().upper()} + DWM verification ({args.model.upper()}, passes={passes}, sync={args.sync}, threads={threads}) -> {out_json}", flush=True)
         return _run_overlay(cmd, cfg_dir, args.sdk_htp)
 
     # Resolve target selection

@@ -43,6 +43,8 @@ URL_PYPI_NUMPY = "https://pypi.org/project/numpy/"
 URL_PYPI_PILLOW = "https://pypi.org/project/Pillow/"
 URL_PYPI_SCIPY = "https://pypi.org/project/scipy/"
 URL_PYPI_ORT_QNN = "https://pypi.org/project/onnxruntime-qnn/"
+URL_HEXEN_BYO_GUIDE = "https://github.com/Wildbiftek/HexEn/blob/main/docs/BYO_DLSS5_GUIDE.md"
+URL_HEXEN_ISSUES = "https://github.com/Wildbiftek/HexEn/issues"
 
 # Registry device class GUIDs (zero-WMI fast driver inspection, works inside sandboxes)
 GUID_DISPLAY_CLASS = "{4d36e968-e325-11ce-bfc1-08002be10318}"
@@ -251,10 +253,55 @@ def resolve_runtime_sdk(qnn_sdk=None, bundle_dir=None) -> tuple[Path | None, str
     return _discover_qairt_sdk_info(qnn_sdk)
 
 
-def detect_host_htp_arch(overrides: dict[str, str | None] | None = None) -> str:
-    """Detect whether the host has Hexagon V81 (Snapdragon X2) or V73 (Snapdragon X1) stubs.
+def is_snapdragon_x_v73_cpu_name(cpu_name: str | None) -> bool:
+    """Identify 1st-gen Snapdragon X (X1E / X1P / X1-26-100 -> Hexagon V73) from ProcessorNameString."""
+    low = (cpu_name or "").strip().lower()
+    if not low or "x2" in low:
+        return False
+    if any(tok in low for tok in ("x1e", "x1p", "x1-", "x126")):
+        return True
+    if "snapdragon" in low and (
+        " x elite" in low or " x plus" in low or " xplus" in low or " x " in low or low.endswith(" x")
+    ):
+        return True
+    return False
 
-    Defaults to 'v81' when neither DriverStore stub is present (preserving clean-CI expectations).
+
+def _query_cpu_brand_string() -> str:
+    if os.name != "nt":
+        return platform.processor() or ""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            val = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+            if val:
+                return val
+    except OSError:
+        pass
+    return platform.processor() or ""
+
+
+def detect_host_soc_info(overrides: dict[str, str | None] | None = None) -> dict[str, Any]:
+    """Return sanitized host CPU/SoC brand, logical core count, and Windows ARM64 metadata."""
+    ov = overrides or {}
+    cpu_name = str(ov["cpu_name"]).strip() if "cpu_name" in ov and ov["cpu_name"] is not None else _query_cpu_brand_string()
+    arm_win = is_arm_windows() if "is_arm_windows" not in ov else (str(ov["is_arm_windows"]).lower() == "true")
+    os_ver_str = ov.get("windows_os") if "windows_os" in ov else ".".join(str(x) for x in _get_windows_rtl_version())
+    logical_cpus = int(ov["logical_cpus"]) if "logical_cpus" in ov and ov["logical_cpus"] else (os.cpu_count() or 0)
+    return {
+        "cpu_name": cpu_name or "unknown",
+        "logical_cpus": logical_cpus,
+        "is_arm_windows": arm_win,
+        "windows_os": str(os_ver_str or "unknown"),
+    }
+
+
+def detect_host_htp_arch(overrides: dict[str, str | None] | None = None) -> str:
+    """Detect whether the host has Hexagon V81 (Snapdragon X2) or V73 (Snapdragon X1).
+
+    Checks explicit override, Windows DriverStore stubs, then Snapdragon X1 CPU brand fallback.
+    Defaults to 'v81' when neither DriverStore stub nor X1 CPU brand is present (clean-CI safe).
     """
     ov = overrides or {}
     if "htp_arch" in ov and ov["htp_arch"]:
@@ -262,6 +309,8 @@ def detect_host_htp_arch(overrides: dict[str, str | None] | None = None) -> str:
         if val in ("v73", "73"):
             return "v73"
         return "v81"
+    if "cpu_name" in ov and ov["cpu_name"]:
+        return "v73" if is_snapdragon_x_v73_cpu_name(ov["cpu_name"]) else "v81"
     ds = _driver_store_root()
     if ds.is_dir():
         has_v81 = any(ds.glob("qcnspmcdm*/HTP/QnnHtpV81StubDrv.dll"))
@@ -270,6 +319,8 @@ def detect_host_htp_arch(overrides: dict[str, str | None] | None = None) -> str:
         has_v73 = any(ds.glob("qcnspmcdm*/HTP/QnnHtpV73StubDrv.dll"))
         if has_v73:
             return "v73"
+    if is_snapdragon_x_v73_cpu_name(_query_cpu_brand_string()):
+        return "v73"
     return "v81"
 
 
@@ -630,6 +681,13 @@ def check_all_dependencies(
         ))
     else:
         has_prepare = sdk_lib_dir is None or (sdk_lib_dir / "QnnHtpPrepare.dll").is_file()
+        v73_skel_dir = (sdk_lib_dir.parent.parent / "lib" / "hexagon-v73" / "unsigned") if sdk_lib_dir is not None else None
+        missing_v73_skel = (
+            is_v73
+            and sdk_lib_dir is not None
+            and "qairt_sdk" not in ov
+            and not ((v73_skel_dir / "libQnnHtpV73Skel.so").is_file() and (v73_skel_dir / "libqnnhtpv73.cat").is_file())
+        )
         if mode == "convert" and not has_prepare and "qairt_sdk" not in ov:
             results.append(CheckResult(
                 key="qairt_sdk",
@@ -642,6 +700,18 @@ def check_all_dependencies(
                 remedy="Install the full Qualcomm AI Runtime SDK (QAIRT 2.53.0+) containing QnnHtpPrepare.dll.",
                 remedy_url=URL_QAIRT_SDK,
             ))
+        elif missing_v73_skel:
+            results.append(CheckResult(
+                key="qairt_sdk",
+                label="Qualcomm AI Runtime SDK (QAIRT / QNN HTP)",
+                status="warn",
+                detected=f"{sdk_ver_str} (missing V73 skel/cat)",
+                minimum=fmt_ver(min_sdk),
+                recommended=f"{fmt_ver(rec_sdk)} (with hexagon-v73/unsigned)",
+                detail="Snapdragon X (Hexagon V73) host detected, but lib/hexagon-v73/unsigned/{libQnnHtpV73Skel.so,libqnnhtpv73.cat} was not found.",
+                remedy="Install the complete Qualcomm AI Runtime SDK (QAIRT 2.53.0+) including hexagon-v73 Windows catalog.",
+                remedy_url=URL_QAIRT_SDK,
+            ))
         else:
             results.append(CheckResult(
                 key="qairt_sdk",
@@ -650,7 +720,43 @@ def check_all_dependencies(
                 detected=str(sdk_ver_str),
                 minimum=fmt_ver(min_sdk),
                 recommended=f"{fmt_ver(rec_sdk)} (2.53.0.261127+)",
-                detail="QAIRT 2.53.0+ runtime & Hexagon V81 HTP compiler verified.",
+                detail=f"QAIRT 2.53.0+ runtime & Hexagon {'V73 (Snapdragon X)' if is_v73 else 'V81'} HTP compiler verified.",
+            ))
+
+    # Optional Bundle HTP Architecture Match Check (only emitted when bundle_dir explicitly mismatches real host arch)
+    if bundle_dir is not None:
+        bdir = Path(bundle_dir)
+        bundle_arch = ""
+        for fname in ("unified_manifest.json", "session.json"):
+            fp = bdir / fname
+            if fp.is_file():
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    bundle_arch = str(data.get("target_htp_arch") or "").strip().lower()
+                    if bundle_arch:
+                        break
+                except Exception:
+                    pass
+        real_arch_known = (
+            ("htp_arch" in ov and bool(ov["htp_arch"]))
+            or ("cpu_name" in ov and bool(ov["cpu_name"]))
+            or bool(stub_versions)
+            or is_snapdragon_x_v73_cpu_name(_query_cpu_brand_string())
+        )
+        if bundle_arch in ("v73", "v81") and real_arch_known and bundle_arch != host_arch:
+            results.append(CheckResult(
+                key="bundle_htp_arch",
+                label="Compiled Model HTP Architecture Match",
+                status="error" if mode == "overlay" else "warn",
+                detected=f"bundle={bundle_arch.upper()} vs host={host_arch.upper()}",
+                minimum=host_arch.upper(),
+                recommended=host_arch.upper(),
+                detail=(
+                    f"Bundle '{bdir.name}' was compiled for Hexagon {bundle_arch.upper()}, "
+                    f"which cannot run on this Hexagon {host_arch.upper()} NPU."
+                ),
+                remedy="Re-import your local nvngx_dlssnr.dll on this PC (Onboard-DLSS5.cmd or Tray -> Import weights...) to build a native bundle.",
+                remedy_url=URL_HEXEN_BYO_GUIDE,
             ))
 
     # 7. Native ARM64 Clang++ Toolchain (checked when building or in full/convert/overlay modes if exe needs build)
@@ -870,7 +976,9 @@ def format_warnings(results: list[CheckResult], *, verbose: bool = False) -> str
     lines: list[str] = []
     issues = [r for r in results if r.status != "ok"]
     if verbose:
-        lines.append("=== HexEn (DLSS 5 Hexagon V81) Dependency, Driver, & Runtime Audit ===")
+        is_v73_hdr = any("V73" in r.label for r in results)
+        hdr_arch = "Hexagon V73 — Snapdragon X Community Preview" if is_v73_hdr else "Hexagon V81"
+        lines.append(f"=== HexEn (DLSS 5 {hdr_arch}) Dependency, Driver, & Runtime Audit ===")
         for r in results:
             tag = {"ok": "OK  ", "warn": "WARN", "error": "ERR "}.get(r.status, r.status.upper())
             lines.append(f"[{tag}] {r.label}: {r.detected} (min {r.minimum}, rec {r.recommended})")

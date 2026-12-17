@@ -475,7 +475,9 @@ struct HexagonSession {
     bool state_flip = false;
     std::string graph_name;
     std::string unified_preset_tag = "preset-b";
+    std::string bundle_target_arch;
     uint32_t detected_htp_arch = 81u;
+    qnn_dep_check::HtpPlatformCaps htp_caps{};
     std::atomic<uint64_t> aborted_partition_runs{0};
     std::atomic<uint64_t> aborted_partition_stages_saved{0};
     double load_ms = 0.0;
@@ -526,13 +528,34 @@ public:
         api = load_htp_api(sdk);
         qcheck(api.backendCreate(nullptr, nullptr, &backend), "backendCreate");
         {
-            const auto caps = qnn_dep_check::query_htp_platform_caps(api);
+            htp_caps = qnn_dep_check::query_htp_platform_caps(api);
             const uint32_t ds_arch = qnn_dep_check::detect_driverstore_htp_arch();
-            detected_htp_arch = (caps.queried && caps.arch > 0u) ? caps.arch : (ds_arch > 0u ? ds_arch : 81u);
+            const uint32_t eff_arch = qnn_dep_check::detect_effective_host_htp_arch();
+            detected_htp_arch = (htp_caps.queried && htp_caps.arch > 0u)
+                ? htp_caps.arch : (eff_arch > 0u ? eff_arch : 81u);
             if (detected_htp_arch == 73u) {
                 std::fprintf(stderr,
                              "[htp-v73] Snapdragon X (Hexagon V73 Community Preview) active (vtcm=%u MiB, dlbc=%d).\n",
-                             caps.queried ? caps.vtcm_mb : 8u, caps.queried ? int(caps.dlbc_support) : 0);
+                             htp_caps.queried ? htp_caps.vtcm_mb : 8u, htp_caps.queried ? int(htp_caps.dlbc_support) : 0);
+            }
+            bundle_target_arch = qnn_dep_check::to_lower_copy(cfg.value("target_htp_arch", std::string("")));
+            if (bundle_target_arch.empty() && fs::exists(hexagon_dir / "unified_manifest.json")) {
+                try {
+                    const Json um_peek = read_json(hexagon_dir / "unified_manifest.json");
+                    bundle_target_arch = qnn_dep_check::to_lower_copy(um_peek.value("target_htp_arch", std::string("")));
+                } catch (...) {}
+            }
+            if ((htp_caps.queried || ds_arch > 0u) && !bundle_target_arch.empty()) {
+                const bool mismatch =
+                    (bundle_target_arch == "v81" && detected_htp_arch == 73u) ||
+                    (bundle_target_arch == "v73" && detected_htp_arch == 81u);
+                if (mismatch) {
+                    throw std::runtime_error(
+                        "Bundle architecture mismatch: '" + hexagon_dir.filename().string() +
+                        "' was compiled for Hexagon " + (bundle_target_arch == "v73" ? "V73 (Snapdragon X)" : "V81 (Snapdragon X2)") +
+                        ", but this PC has Hexagon V" + std::to_string(detected_htp_arch) +
+                        ". Re-import your weights on this PC (Onboard-DLSS5.cmd or Tray -> Import weights...).");
+                }
             }
         }
 
@@ -755,9 +778,15 @@ public:
             }
             for (auto& slot : unified_graphs) {
                 if (!slot.partition) continue;
-                if (!slot.ion_in_u16 || !slot.ion_out_u16)
-                    throw std::runtime_error("Partitioned 640 requires registered ION input and output");
-                slot.partition->bind(ion_mgr,slot.q_in,slot.q_out);
+                if (slot.ion_in_u16 && slot.ion_out_u16) {
+                    slot.partition->bind(ion_mgr, slot.q_in, slot.q_out);
+                } else {
+                    std::fprintf(stderr,
+                                 "[htp] WARNING: Zero-copy ION unavailable; binding partitioned graph '%s' with RAW FastRPC buffers.\n",
+                                 slot.name.c_str());
+                    std::fflush(stderr);
+                    slot.partition->bind_raw();
+                }
             }
             qnn_dep_check::audit_runtime_once(sdk / "QnnHtp.dll", zero_copy_ion_active);
             load_ms = now_ms() - t0;
@@ -999,6 +1028,11 @@ public:
     }
     const char* model_label() const {
         if (is_unified) {
+            if (detected_htp_arch == 73u) {
+                return (unified_preset_tag == "preset-a")
+                    ? "DLSS 5 preset-a Unified 1x+2x Hexagon V73 Ladder (145.8M)"
+                    : "DLSS 5 preset-b Unified 1x+2x Hexagon V73 Ladder (114.1M)";
+            }
             return (unified_preset_tag == "preset-a")
                 ? "DLSS 5 preset-a Unified 1x+2x Hexagon V81 Ladder (145.8M)"
                 : "DLSS 5 preset-b Unified 1x+2x Hexagon V81 Ladder (114.1M)";
@@ -1030,7 +1064,7 @@ public:
         bool aborted = false;
         size_t stages_ran = 0;
         const auto rc = slot.partition
-            ? slot.partition->execute_abortable(api, std::forward<AbortPred>(should_abort), &aborted, &stages_ran)
+            ? slot.partition->execute_abortable(api, std::forward<AbortPred>(should_abort), &aborted, &stages_ran, &tin, &tout)
             : api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr);
         if (measured_graph_us) {
             const double us = (now_ms() - start_ms) * 1000.0;
@@ -3195,6 +3229,8 @@ struct OverlayState {
     std::mutex sample_lock;
     std::vector<FrameSample> samples;
     std::string worker_error;
+    std::atomic<uint32_t> detected_htp_arch{81u};
+    std::string bundle_target_arch;
     std::string last_attach_error;
     std::atomic<bool> capture_denied{false};
     std::atomic<uint64_t> presented_generation{0}, capture_retries{0};
@@ -3560,7 +3596,9 @@ void load_presets_metadata(const fs::path& dir,
     out_presets.clear();
     out_sel_idx = 0;
     out_model_title = dir.filename().string();
-    out_header_title = "HexEn · Hexagon V81";
+    const bool is_v73_host = (qnn_dep_check::detect_effective_host_htp_arch() == 73u);
+    const char* arch_paren = is_v73_host ? " (V73)" : " (V81)";
+    out_header_title = is_v73_host ? "HexEn · Hexagon V73" : "HexEn · Hexagon V81";
     if (!fs::exists(dir / "unified_manifest.json")) return;
     const Json um = read_json(dir / "unified_manifest.json");
     const std::string ptag = um.value("preset",
@@ -3568,13 +3606,13 @@ void load_presets_metadata(const fs::path& dir,
     const bool is_ref4k = (um.value("profile", std::string("")) == "ref4k") ||
                           (to_lower_ascii(dir.filename().string()).find("4k_ref") != std::string::npos);
     if (is_ref4k) {
-        out_header_title = (ptag == "preset-a")
-            ? "HexEn · DLSS 5 Preset A 4K Ref (V81)"
-            : "HexEn · DLSS 5 Preset B 4K Ref (V81)";
+        out_header_title = std::string((ptag == "preset-a")
+            ? "HexEn · DLSS 5 Preset A 4K Ref"
+            : "HexEn · DLSS 5 Preset B 4K Ref") + arch_paren;
     } else {
-        out_header_title = (ptag == "preset-a")
-            ? "HexEn · DLSS 5 Preset A (V81)"
-            : "HexEn · DLSS 5 Preset B (V81)";
+        out_header_title = std::string((ptag == "preset-a")
+            ? "HexEn · DLSS 5 Preset A"
+            : "HexEn · DLSS 5 Preset B") + arch_paren;
     }
     const auto attention = um.value("attention", std::string("stock"));
     if (attention == "clipped" || attention == "narrow") out_header_title += " / " + attention;
@@ -3593,7 +3631,6 @@ void load_presets_metadata(const fs::path& dir,
     // When no explicit preset is requested on a real-time bundle:
     //   - Snapdragon X2 (V81, 80 TOPS): dramatic playable two-pass 2x_320_384 on Preset B (~14.8 ms / ~67 Hz Async) & 1x_384 on Preset A.
     //   - Snapdragon X1 (V73, 45 TOPS Community Preview): smooth 60 Hz playable 1x_384 on Preset B (~15-17 ms) & 1x_320 on Preset A.
-    const bool is_v73_host = (qnn_dep_check::detect_driverstore_htp_arch() == 73u);
     const bool prefer_playable_default = want_preset_id.empty() && !is_ref4k;
     int playable_default_idx = -1;
     auto is_redundant_ui_preset = [&](const std::string& pid) -> bool {
@@ -3720,8 +3757,11 @@ void discover_model_families(const fs::path& initial_dir,
         return int(out_families.size()) - 1;
     };
 
-    const int have_presetb_unified = try_add(fs::path("models") / "dlss5_presetb_unified", "Preset B");
-    const int have_preseta_unified = try_add(fs::path("models") / "dlss5_preseta_unified", "Preset A");
+    const bool is_v73_host = (qnn_dep_check::detect_effective_host_htp_arch() == 73u);
+    int have_presetb_unified = is_v73_host ? try_add(fs::path("models") / "dlss5_presetb_unified_v73", "Preset B") : -1;
+    if (have_presetb_unified < 0) have_presetb_unified = try_add(fs::path("models") / "dlss5_presetb_unified", "Preset B");
+    int have_preseta_unified = is_v73_host ? try_add(fs::path("models") / "dlss5_preseta_unified_v73", "Preset A") : -1;
+    if (have_preseta_unified < 0) have_preseta_unified = try_add(fs::path("models") / "dlss5_preseta_unified", "Preset A");
     const int have_presetb_4k_ref = try_add(fs::path("models") / "dlss5_presetb_4k_ref", "Preset B 4K");
     const int have_preseta_4k_ref = try_add(fs::path("models") / "dlss5_preseta_4k_ref", "Preset A 4K");
     if (have_presetb_unified < 0) try_add(fs::path("results") / "teacher_hexagon_v35" / "v35_unified_ladder", "Preset B");
@@ -6232,6 +6272,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 0, 0);
         st.neural_family.store(!model->hex.is_unified ? -1 : model->hex.unified_preset_tag=="preset-a"?0:1);
         st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
+        st.detected_htp_arch.store(model->hex.detected_htp_arch, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> g(st.lock);
+            st.bundle_target_arch = model->hex.bundle_target_arch;
+        }
+        if (model->hex.detected_htp_arch == 73u && !quiet_logs) {
+            st.set_toast("Snapdragon X (V73 Preview) · Tray -> Copy diagnostic", 4200.0);
+        }
         if (model->hex.is_unified && st.num_presets.load(std::memory_order_relaxed) == 0) {
             st.num_presets.store(int(model->hex.unified_presets.size()), std::memory_order_release);
             st.active_preset_idx.store(model->hex.default_preset_idx, std::memory_order_release);
@@ -6330,7 +6378,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             }
             if (hex.zero_copy_ion_active) extra += " + Zero-Copy ION";
             std::fprintf(stderr,
-                         "[overlay] Hexagon V81 ready: graph=\"%s\" (%s, out_ch=%d%s) loaded in %.1f ms | ARM64 threads=%d (BELOW_NORMAL)\n",
+                         "[overlay] Hexagon V%u ready: graph=\"%s\" (%s, out_ch=%d%s) loaded in %.1f ms | ARM64 threads=%d (BELOW_NORMAL)\n",
+                         hex.detected_htp_arch,
                          hex.graph_name.c_str(),
                          hex.model_label(),
                          hex.out_ch,
@@ -8274,7 +8323,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (!reuse_sync_edit) {
                             const auto votes = frame_power(st, false);
                             if (is_4k_tile) {
-                                st.set_toast("Computing " + hex.unified_presets[size_t(pidx)].short_label + " on Hexagon V81...");
+                                st.set_toast("Computing " + hex.unified_presets[size_t(pidx)].short_label +
+                                             " on Hexagon V" + std::to_string(hex.detected_htp_arch) + "...");
                                 if (st.panel_ptr) st.panel_ptr->repaint();
                             }
                             engine.recurrence.at=t_frame0;
@@ -14405,10 +14455,18 @@ static fs::path tray_root() {
 static fs::path tray_default_bundle() {
     const auto root=tray_root();
     fs::current_path(root);
+    const bool is_v73 = (qnn_dep_check::detect_effective_host_htp_arch() == 73u);
     fs::path bundle;
-    for (auto relative : {L"models/dlss5_presetb_unified", L"models/dlss5_preseta_unified",
-                          L"results/teacher_hexagon_v35/v35_unified_ladder",
-                          L"results/teacher_hexagon_v35_preseta/v35_preseta_unified_ladder"}) {
+    std::vector<const wchar_t*> candidates;
+    if (is_v73) {
+        candidates.push_back(L"models/dlss5_presetb_unified_v73");
+        candidates.push_back(L"models/dlss5_preseta_unified_v73");
+    }
+    candidates.push_back(L"models/dlss5_presetb_unified");
+    candidates.push_back(L"models/dlss5_preseta_unified");
+    candidates.push_back(L"results/teacher_hexagon_v35/v35_unified_ladder");
+    candidates.push_back(L"results/teacher_hexagon_v35_preseta/v35_preseta_unified_ladder");
+    for (auto relative : candidates) {
         auto candidate = root/relative;
         if (fs::is_regular_file(candidate/"context/context.bin") &&
             fs::is_regular_file(candidate/"unified_manifest.json") && fs::is_regular_file(candidate/"session.json")) {
@@ -14419,7 +14477,6 @@ static fs::path tray_default_bundle() {
     if (bundle.empty()) return {};
     if (!GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH",nullptr,0)) {
         const auto& sdk = qnn_dep_check::resolve_qnn_sdk_dir();
-        const bool is_v73 = (qnn_dep_check::detect_driverstore_htp_arch() == 73u);
         const auto dir = sdk.parent_path() / (is_v73 ? "hexagon-v73" : "hexagon-v81") / "unsigned";
         const wchar_t* skel = is_v73 ? L"libQnnHtpV73Skel.so" : L"libQnnHtpV81Skel.so";
         const wchar_t* cat = is_v73 ? L"libqnnhtpv73.cat" : L"libqnnhtpv81.cat";
@@ -14431,6 +14488,55 @@ static fs::path tray_default_bundle() {
         }
     }
     return bundle;
+}
+
+static std::wstring wide_from_utf8(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), nullptr, 0);
+    std::wstring out(size_t(std::max(0, n)), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), out.data(), n);
+    return out;
+}
+
+static void handle_native_diagnostic_popup(const fs::path& root,
+                                           const qnn_dep_check::DiagnosticContext& dctx,
+                                           bool show_gui_dialog,
+                                           bool is_error) {
+    fs::path md_path;
+    const std::string card = qnn_dep_check::write_community_diagnostic_files(root, dctx, &md_path);
+    const uint32_t arch = dctx.runtime_htp_arch > 0u ? dctx.runtime_htp_arch : qnn_dep_check::detect_effective_host_htp_arch();
+    const auto diag = is_error
+        ? qnn_dep_check::classify_hexen_error(dctx.stage, dctx.error_text, arch, dctx.bundle_arch)
+        : qnn_dep_check::ErrorDiagnosis{"ok", "Diagnostic card saved.", ""};
+
+    std::fprintf(stderr,
+                 "\n[HexEn] %s\n%s%sSaved diagnostic report -> results\\diagnostics\\hexen_community_report.md\n"
+                 "--- Copy-pasteable GitHub / Forum Diagnostic Card (zero personal paths) ---\n%s",
+                 is_error ? ("WARNING: " + diag.summary).c_str() : "Diagnostic report ready.",
+                 is_error ? ("        Remedy: " + diag.remedy + "\n").c_str() : "",
+                 (arch == 73u ? "        Note  : Snapdragon X (Hexagon V73) is a Community Preview — sharing this card helps fix issues fast!\n" : ""),
+                 card.c_str());
+    std::fflush(stderr);
+
+    if (show_gui_dialog) {
+        if (is_error) {
+            std::string body = diag.summary + "\n\nRemedy:\n" + diag.remedy +
+                "\n\nSaved sanitized telemetry to:\nresults\\diagnostics\\hexen_community_report.md" +
+                "\n\nCopy the succinct diagnostic card to your clipboard now to paste on GitHub Issues or forums?";
+            if (MessageBoxW(nullptr, wide_from_utf8(body).c_str(),
+                            L"HexEn — Warning & Diagnostic Telemetry",
+                            MB_YESNO | MB_ICONWARNING) == IDYES) {
+                qnn_dep_check::copy_utf8_to_clipboard(nullptr, card);
+            }
+        } else {
+            const bool copied = qnn_dep_check::copy_utf8_to_clipboard(nullptr, card);
+            std::string body = (copied ? "Copied succinct HexEn diagnostic card to clipboard!\n\n"
+                                       : "Saved succinct HexEn diagnostic card!\n\n") +
+                std::string("File: results\\diagnostics\\hexen_community_report.md\n"
+                            "Paste directly into GitHub Issues or forums (zero personal paths).");
+            MessageBoxW(nullptr, wide_from_utf8(body).c_str(), L"HexEn Diagnostic Report", MB_OK | MB_ICONINFORMATION);
+        }
+    }
 }
 
 // A clean installation has no model to open yet. Keep a minimal tray
@@ -14446,7 +14552,11 @@ static fs::path tray_first_run() {
     fs::path ready;
     tray.start(paused,[&](HexEnTray::Action action) {
         if (action==HexEnTray::Exit) done=true;
-        else if (action==HexEnTray::Imported) {
+        else if (action==HexEnTray::DiagReport) {
+            qnn_dep_check::DiagnosticContext dctx;
+            dctx.stage = "tray_setup";
+            handle_native_diagnostic_popup(tray_root(), dctx, true, false);
+        } else if (action==HexEnTray::Imported) {
             ready=tray_default_bundle();
             done=!ready.empty();
             if (!done) MessageBoxW(nullptr,L"Import a real-time Preset A or B to start enhancement.",
@@ -14576,13 +14686,19 @@ int wmain(int argc, wchar_t** argv) {
     bool has_boost_arg = false;
     float temporal = 0.30f;
     int passes = 1;
-    int threads = 12;
+    int threads = std::clamp(int(std::thread::hardware_concurrency()) / 2, 2, 8);
+    bool explicit_threads = false;
+    bool diag_report_only = false;
+    fs::path diag_report_out;
 
     try {
         if (argc == 2 && std::wstring_view(argv[1]) == L"--check-tray") {
             // Exercise the double-click path without opening UI, capturing or changing preferences.
             auto dir = tray_default_bundle();
-            if (dir.empty()) throw std::runtime_error("Import weights from the tray to create a real-time model.");
+            if (dir.empty()) {
+                std::fprintf(stderr, "[overlay] Fatal: Import weights from the tray to create a real-time model.\n");
+                return 1;
+            }
             OverlayState probe;
             auto worker = std::make_unique<WorkerModel>(dir, probe, 0, 0);
             std::cout << Json{{"model",dir.filename().string()},
@@ -14848,7 +14964,11 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--boost") { boost = std::clamp(std::stof(need()), 0.25f, 3.0f); has_boost_arg = true; }
             else if (arg == L"--temporal") temporal = std::clamp(std::stof(need()), 0.0f, 0.85f);
             else if (arg == L"--passes") passes = std::clamp(std::stoi(need()), 1, 4);
-            else if (arg == L"--threads") threads = std::clamp(std::stoi(need()), 2, 16);
+            else if (arg == L"--threads") { threads = std::clamp(std::stoi(need()), 2, 16); explicit_threads = true; }
+            else if (arg == L"--diag-report") {
+                diag_report_only = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') diag_report_out = need();
+            }
             else if (arg == L"--self-test") {
                 selftest = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') selftest_out = need();
@@ -14884,6 +15004,24 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        if (diag_report_only) {
+            qnn_dep_check::DiagnosticContext dctx;
+            dctx.stage = "cli_diag";
+            if (!hexagon_dir.empty()) {
+                dctx.bundle_name = hexagon_dir.filename().string();
+                if (fs::exists(hexagon_dir / "unified_manifest.json")) {
+                    try {
+                        const Json um = read_json(hexagon_dir / "unified_manifest.json");
+                        dctx.bundle_preset = um.value("preset", std::string(""));
+                        dctx.bundle_arch = um.value("target_htp_arch", std::string(""));
+                    } catch (...) {}
+                }
+            }
+            const std::string card = qnn_dep_check::write_community_diagnostic_files(
+                tray_root(), dctx, nullptr, diag_report_out);
+            std::cout << card;
+            return 0;
+        }
         for(const auto& c:neural::startup) c.validate();
         if (tray_mode && hexagon_dir.empty()) {
             if (argc == 1) FreeConsole();
@@ -14892,7 +15030,9 @@ int wmain(int argc, wchar_t** argv) {
                 hexagon_dir=tray_first_run();
                 if (hexagon_dir.empty()) return 0;
             }
-            threads = 8;
+            if (!explicit_threads) {
+                threads = std::clamp(int(std::thread::hardware_concurrency()) / 2, 2, 6);
+            }
         }
         if (hexagon_dir.empty()) {
             throw std::runtime_error("Required: --config <hexagon_worker_dir>");
@@ -15570,6 +15710,35 @@ int wmain(int argc, wchar_t** argv) {
                     case HexEnTray::Import:
                         st.tray.import_weights(tray_root());
                         return;
+                    case HexEnTray::DiagReport: {
+                        qnn_dep_check::DiagnosticContext dctx;
+                        dctx.stage = "tray_runtime";
+                        dctx.runtime_htp_arch = st.detected_htp_arch.load(std::memory_order_relaxed);
+                        dctx.zero_copy_ion_known = true;
+                        dctx.zero_copy_ion_active = st.live_zero_copy_ion.load(std::memory_order_relaxed);
+                        {
+                            std::lock_guard<std::mutex> g(st.lock);
+                            dctx.bundle_name = st.model_title;
+                            dctx.bundle_arch = st.bundle_target_arch;
+                            const int pi = st.live_preset();
+                            if (pi >= 0 && pi < int(st.presets.size())) dctx.bundle_preset = st.presets[size_t(pi)].id;
+                        }
+                        char pbuf[160]{};
+                        std::snprintf(pbuf, sizeof(pbuf), "%s | hdr=%s | %.1f fps | npu=%.2f ms",
+                                      st.sync_mode.load() ? "SYNC" : "ASYNC",
+                                      st.live_hdr_active.load() ? "ON" : "OFF",
+                                      st.live_fps.load(), st.live_npu_ms.load());
+                        dctx.perf_summary = pbuf;
+                        const bool show_box = !(st.panel_ptr && st.panel_ptr->is_visible());
+                        if (!show_box) {
+                            const std::string card = qnn_dep_check::write_community_diagnostic_files(tray_root(), dctx);
+                            qnn_dep_check::copy_utf8_to_clipboard(st.panel_ptr ? st.panel_ptr->hwnd() : nullptr, card);
+                            st.set_toast("Copied diagnostic report to clipboard", 3200.0);
+                        } else {
+                            handle_native_diagnostic_popup(tray_root(), dctx, true, false);
+                        }
+                        return;
+                    }
                     case HexEnTray::Imported:
                         MessageBoxW(nullptr,L"Your new weights are ready. Exit HexEn and reopen the tray to refresh the model list.",
                                     L"HexEn",MB_ICONINFORMATION);
@@ -15639,8 +15808,9 @@ int wmain(int argc, wchar_t** argv) {
                            : ("Waiting for window matching \"" + title_match + "\"..."));
         const char* cap_label = (capture_backend == CaptureBackend::Dxgi) ? "dxgi"
                               : (capture_backend == CaptureBackend::Wgc) ? "wgc" : "auto (WGC, monitor retry for windows)";
+        const uint32_t banner_arch = qnn_dep_check::detect_effective_host_htp_arch();
         std::fprintf(stderr,
-                     "=== HexEn: Hexagon Neural Visual Enhancer (CPU + Hexagon V81 Overlay) ===\n"
+                     "=== HexEn: Hexagon Neural Visual Enhancer (CPU + Hexagon V%u Overlay) ===\n"
                      "Target : %s\n"
                      "Capture: %s | Mode: %s%s\n"
                      "Hotkeys: Insert / Ctrl+Alt+M : Show/Hide 1x+2x & Family Control Panel\n"
@@ -15661,6 +15831,7 @@ int wmain(int argc, wchar_t** argv) {
                      "         Ctrl+Alt+F6         : Lock onto current foreground window\n"
                      "         Ctrl+Alt+F11        : Cycle boost (1.00x / 1.35x / 1.75x / 0.75x)\n"
                      "         Ctrl+Alt+F12        : Exit cleanly\n",
+                     banner_arch > 0u ? banner_arch : 81u,
                      target_desc.c_str(), cap_label,
                      sync_mode ? "SYNC 0-lag" : "ASYNC pan-aligned",
                      force_borderless ? " | --force-borderless" : "");
@@ -15746,17 +15917,25 @@ int wmain(int argc, wchar_t** argv) {
         st.panel_ptr = nullptr;
         control_panel.destroy();
         DestroyWindow(ov_hwnd);
-        if (argc == 1 && !st.worker_error.empty()) {
-            std::string message = "Enhancement stopped.\n\n" + st.worker_error;
-            if (st.worker_error.find("QNN=14001") != std::string::npos)
-                message += "\n\nCheck the QAIRT V81 runtime and its Windows catalog. "
-                           "If you set ADSP_LIBRARY_PATH, check that it matches the selected SDK.";
-            message += "\n\nFor diagnostics run .\\HexEn.ps1 --check --live from the game desktop.";
-            MessageBoxA(nullptr, message.c_str(), "HexEn", MB_ICONERROR | MB_OK);
+        if (!st.worker_error.empty()) {
+            qnn_dep_check::DiagnosticContext dctx;
+            dctx.stage = "overlay_worker";
+            dctx.error_text = st.worker_error;
+            dctx.runtime_htp_arch = st.detected_htp_arch.load(std::memory_order_relaxed);
+            dctx.bundle_name = hexagon_dir.filename().string();
+            {
+                std::lock_guard<std::mutex> g(st.lock);
+                dctx.bundle_arch = st.bundle_target_arch;
+            }
+            handle_native_diagnostic_popup(tray_root(), dctx, tray_mode && !selftest, true);
         }
         return st.worker_error.empty() ? 0 : 1;
     } catch (const std::exception& ex) {
-        if (argc == 1) MessageBoxA(nullptr,ex.what(),"HexEn",MB_ICONERROR|MB_OK);
+        qnn_dep_check::DiagnosticContext dctx;
+        dctx.stage = "overlay_startup";
+        dctx.error_text = ex.what();
+        if (!hexagon_dir.empty()) dctx.bundle_name = hexagon_dir.filename().string();
+        handle_native_diagnostic_popup(tray_root(), dctx, tray_mode && !selftest, true);
         std::fprintf(stderr, "[overlay] Fatal: %s\n", ex.what());
         return 1;
     }

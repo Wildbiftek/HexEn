@@ -22,10 +22,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from datetime import datetime, timezone
 from nrprobe.dependency_check import (
     CheckResult,
+    URL_HEXEN_ISSUES,
+    URL_QAIRT_SDK,
     check_all_dependencies,
     detect_host_htp_arch,
+    detect_host_soc_info,
     format_warnings,
     resolve_runtime_sdk,
     sdk_htp_environment,
@@ -33,8 +37,164 @@ from nrprobe.dependency_check import (
 
 
 def _sanitize_text(s: str) -> str:
-    """Strip any local user-profile path segments before exporting community reports."""
-    return re.sub(r"[A-Za-z]:\\Users\\[^\\/\s\"']+", r"<USER_HOME>", str(s))
+    """Strip any local user-profile path segments and personal account/host names before exporting community reports."""
+    out = re.sub(r"[A-Za-z]:[/\\]Users[/\\][^\\/\s\"'(),;]+", r"<USER_HOME>", str(s), flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9_])/Users/[^/\s\"'(),;]+", r"<USER_HOME>", out, flags=re.IGNORECASE)
+    generic = {
+        "user", "admin", "administrator", "arm64", "windows", "system",
+        "snapdragon", "hexagon", "qualcomm", "desktop", "laptop", "hexen",
+    }
+    for env_k, repl in (("USERNAME", "<USER>"), ("COMPUTERNAME", "<HOST>")):
+        val = (os.environ.get(env_k) or "").strip()
+        if len(val) >= 3 and val.lower() not in generic:
+            out = re.sub(re.escape(val), repl, out, flags=re.IGNORECASE)
+    return out
+
+
+def classify_failure(
+    stage: str,
+    error_text: str,
+    *,
+    exit_code: int | None = None,
+    htp_arch: str = "v81",
+    bundle_arch: str | None = None,
+) -> dict[str, str]:
+    """Classify runtime/compile failures into a concise human summary and actionable remedy."""
+    low = f"{stage} {error_text}".lower()
+    if exit_code is not None:
+        u32 = exit_code & 0xFFFFFFFF
+        low += f" 0x{u32:08x}"
+    ba = (bundle_arch or "").strip().lower()
+    is_v73 = (htp_arch == "v73")
+    arch_str = "V73" if is_v73 else "V81"
+
+    if "architecture mismatch" in low or (ba == "v81" and is_v73) or (ba == "v73" and not is_v73):
+        return {
+            "category": "arch_mismatch",
+            "summary": (
+                f"Model bundle targets Hexagon {ba.upper() or ('V81' if is_v73 else 'V73')}, "
+                f"which does not match this Hexagon {arch_str} NPU."
+            ),
+            "remedy": f"Re-import your local nvngx_dlssnr.dll on this PC (Onboard-DLSS5.cmd or Tray -> Import weights...) for native {arch_str}.",
+        }
+    if any(tok in low for tok in ("qnn=14001", "0x36b1", "skel", "libqnnhtp", "transport")):
+        return {
+            "category": "qnn_skel_catalog",
+            "summary": f"QAIRT Hexagon {arch_str} skeleton/stub mismatch or unsigned Windows catalog rejected.",
+            "remedy": f"Update Qualcomm NPU driver (Windows Update / OEM / Software Center) and ensure full QAIRT 2.53+ (lib/hexagon-{'v73' if is_v73 else 'v81'}/unsigned). Run Check-System.cmd --live --forum.",
+        }
+    if any(tok in low for tok in ("qairt runtime missing", "qnnhtp.dll", "qnnsystem.dll", "qnnhtpprepare")):
+        return {
+            "category": "qairt_sdk_missing",
+            "summary": "Qualcomm AI Runtime SDK (QAIRT) libraries are missing or QAIRT_SDK_ROOT is not set.",
+            "remedy": f"Install QAIRT 2.53.0+ from {URL_QAIRT_SDK} and set QAIRT_SDK_ROOT.",
+        }
+    if any(tok in low for tok in ("devicecreate", "backendcreate", "qnn=1002", "opensessionforpriority", "0x80000406", "0xc0000005")):
+        return {
+            "category": "qnn_device_open",
+            "summary": f"Hexagon {arch_str} NPU device failed to open or faulted inside the driver.",
+            "remedy": "Run Check-System.cmd --live --forum on the unlocked desktop and update the Qualcomm Hexagon NPU driver.",
+        }
+    if any(tok in low for tok in ("vtcm", "qnn=1005", "graphfinalize", "graphcreate")):
+        return {
+            "category": "qnn_vtcm_resource",
+            "summary": f"Hexagon {arch_str} graph compilation or VTCM allocation failed.",
+            "remedy": (
+                "Retry with a 4 MiB VTCM budget: python -m scripts.onboard_dlss5 --vtcm-mb 4 --profile fast"
+                if is_v73 else "Update QAIRT to 2.53.0+ and retry onboarding."
+            ),
+        }
+    if any(tok in low for tok in ("contextcreatefrombinary", "systemcontextgetbinaryinfo")):
+        return {
+            "category": "qnn_context_binary",
+            "summary": f"Compiled context.bin is incompatible with this Hexagon {arch_str} driver or QAIRT SDK.",
+            "remedy": "Re-run Onboard-DLSS5.cmd on this PC to rebuild context.bin for the installed QAIRT SDK.",
+        }
+    if any(tok in low for tok in ("0x80070005", "wgc", "desktopdup", "swapchain", "dcomp", "present1")):
+        return {
+            "category": "capture_or_display",
+            "summary": "Screen capture or DirectComposition overlay failed (exclusive fullscreen or capture permission).",
+            "remedy": "Switch the game to Borderless Windowed mode on the unlocked desktop and verify capture permissions.",
+        }
+    clean = _sanitize_text(error_text).replace("\r", " ").replace("\n", " ").strip()
+    return {
+        "category": "general_runtime",
+        "summary": clean[:140] if clean else f"HexEn stopped during {stage}.",
+        "remedy": "Run Check-System.cmd --live --forum and paste the succinct card below to GitHub Issues or forums.",
+    }
+
+
+def format_succinct_forum_snippet(report: dict) -> str:
+    """Render a compact 10-14 line fenced Markdown diagnostic card for GitHub Issues / forums (zero personal paths)."""
+    arch = str(report.get("detected_htp_arch") or "v81").lower()
+    is_v73 = (arch == "v73")
+    soc = report.get("soc") or {}
+    cpu_name = _sanitize_text(soc.get("cpu_name") or "unknown")
+    cpus = soc.get("logical_cpus") or 0
+    arm_tag = "ARM64" if soc.get("is_arm_windows", True) else "non-ARM64"
+    os_ver = _sanitize_text(soc.get("windows_os") or "unknown")
+    by_key = {c.get("key"): c for c in (report.get("checks") or []) if isinstance(c, dict)}
+
+    npu_det = _sanitize_text((by_key.get("hexagon_npu_driver") or {}).get("detected") or "unknown")
+    stub_det = _sanitize_text((by_key.get("npu_qnn_stub") or {}).get("detected") or "unknown")
+    ion_st = (by_key.get("fastrpc_ion") or {}).get("status") or "unknown"
+    gpu_det = _sanitize_text((by_key.get("adreno_gpu_driver") or {}).get("detected") or "unknown")
+    sdk_det = _sanitize_text((by_key.get("qairt_sdk") or {}).get("detected") or "unknown")
+    htp_live = by_key.get("htp_live")
+
+    bundles = report.get("installed_bundles") or []
+    if bundles:
+        b0 = bundles[0]
+        b_desc = f"{b0.get('name')} ({b0.get('preset')}, target={b0.get('target_htp_arch', 'v81')}, {len(b0.get('graphs') or [])} graphs)"
+        bm = b0.get("bench_median_ms") or {}
+        if bm:
+            top_ms = ", ".join(f"{k}={v:.1f}ms" for k, v in list(bm.items())[:3])
+            b_desc += f" [{top_ms}]"
+    else:
+        b_desc = "none installed"
+
+    utc_now = str(report.get("utc_iso") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"))
+    fail = report.get("failure")
+    stage = _sanitize_text((fail or {}).get("stage") or "check")
+    status_tag = f"[{fail.get('category', 'error')}]" if fail else ("[OK]" if report.get("all_ok") else "[WARN]")
+
+    lines = [
+        "```text",
+        f"HexEn Diagnostic | {utc_now} | {stage} {status_tag}",
+        f"SoC / CPU : {cpu_name} ({arm_tag}, {cpus} threads)",
+        f"HTP Arch  : {'Hexagon V73 (Snapdragon X Preview)' if is_v73 else 'Hexagon V81 (Snapdragon X2)'}",
+        f"OS        : Windows {os_ver} ({arm_tag})",
+        f"Drivers   : NPU {npu_det} | Stub {stub_det} | ION={ion_st}",
+        f"Display   : Adreno {gpu_det}",
+        f"QAIRT SDK : {sdk_det}" + (f" | Live HTP={htp_live.get('status')}({htp_live.get('detected')})" if htp_live else ""),
+        f"Models    : {_sanitize_text(b_desc)}",
+    ]
+    if fail:
+        err_s = _sanitize_text(fail.get("error") or "").replace("\r", " ").replace("\n", " ").strip()
+        if len(err_s) > 155:
+            err_s = err_s[:152] + "..."
+        ec = fail.get("exit_code")
+        ec_tag = f" (exit {ec} / 0x{ec & 0xFFFFFFFF:08X})" if isinstance(ec, int) and ec != 0 else ""
+        lines.append(f"Error     : {err_s}{ec_tag}")
+        lines.append(f"Summary   : {_sanitize_text(fail.get('summary') or '')}")
+        lines.append(f"Remedy    : {_sanitize_text(fail.get('remedy') or '')}")
+    elif not report.get("all_ok"):
+        bad = [f"{c.get('key')}={c.get('status')}" for c in (report.get("checks") or []) if c.get("status") != "ok"]
+        if bad:
+            lines.append("Flags     : " + ", ".join(bad[:6]))
+    lines.append(f"Report to : {URL_HEXEN_ISSUES}")
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+def _copy_text_windows_clipboard(text: str) -> bool:
+    if os.name != "nt" or not text:
+        return False
+    try:
+        res = subprocess.run(["clip.exe"], input=text.encode("utf-8"), check=False, timeout=5)
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def build_community_report(
@@ -42,9 +202,13 @@ def build_community_report(
     *,
     htp_arch: str | None = None,
     models_root: Path | None = None,
+    failure: dict | None = None,
+    overrides: dict[str, str | None] | None = None,
 ) -> dict:
     """Build a zero-personal-path diagnostic payload suitable for GitHub issues/discussions (incl. Snapdragon X1 V73)."""
-    arch = htp_arch or detect_host_htp_arch()
+    arch = htp_arch or detect_host_htp_arch(overrides)
+    soc = detect_host_soc_info(overrides)
+    soc["cpu_name"] = _sanitize_text(soc["cpu_name"])
     models_dir = models_root or (ROOT / "models")
     bundles = []
     if models_dir.is_dir():
@@ -97,16 +261,98 @@ def build_community_report(
                 d[k] = _sanitize_text(d[k])
         clean_checks.append(d)
 
-    return {
+    clean_failure = None
+    if failure:
+        clean_failure = {
+            k: (_sanitize_text(v) if isinstance(v, str) else v)
+            for k, v in failure.items()
+        }
+
+    report: dict = {
         "schema": "hexen_community_report_v1",
+        "utc_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
         "detected_htp_arch": arch,
         "community_preview": arch == "v73",
-        "all_ok": all(r.status == "ok" for r in results),
-        "has_errors": any(r.status == "error" for r in results),
+        "soc": soc,
+        "all_ok": all(r.status == "ok" for r in results) and clean_failure is None,
+        "has_errors": any(r.status == "error" for r in results) or clean_failure is not None,
         "has_warnings": any(r.status == "warn" for r in results),
         "checks": clean_checks,
         "installed_bundles": bundles,
     }
+    if clean_failure is not None:
+        report["failure"] = clean_failure
+    report["forum_markdown"] = format_succinct_forum_snippet(report)
+    return report
+
+
+def emit_failure_telemetry(
+    stage: str,
+    error_text: str,
+    *,
+    exit_code: int | None = None,
+    bundle_dir: Path | None = None,
+    qnn_sdk: str | Path | None = None,
+    models_root: Path | None = None,
+    diag_dir: Path | None = None,
+    overrides: dict[str, str | None] | None = None,
+    stream=None,
+) -> tuple[str, Path | None]:
+    """Gracefully warn, save sanitized .md/.json reports, and print a succinct GitHub/forum diagnostic card."""
+    out = sys.stderr if stream is None else stream
+    arch = detect_host_htp_arch(overrides)
+    bundle_arch = None
+    if bundle_dir is not None:
+        for fname in ("unified_manifest.json", "session.json"):
+            fp = Path(bundle_dir) / fname
+            if fp.is_file():
+                try:
+                    bundle_arch = str(json.loads(fp.read_text(encoding="utf-8")).get("target_htp_arch") or "").strip().lower() or None
+                    if bundle_arch:
+                        break
+                except Exception:
+                    pass
+    diag = classify_failure(stage, error_text, exit_code=exit_code, htp_arch=arch, bundle_arch=bundle_arch)
+    try:
+        checks = check_all_dependencies(mode="overlay", qnn_sdk=qnn_sdk, bundle_dir=bundle_dir, overrides=overrides)
+    except Exception:
+        checks = []
+    failure_obj = {
+        "stage": stage,
+        "exit_code": exit_code,
+        "error": _sanitize_text(error_text),
+        **diag,
+    }
+    report = build_community_report(
+        checks, htp_arch=arch, models_root=models_root, failure=failure_obj, overrides=overrides
+    )
+    snippet = report["forum_markdown"]
+
+    saved_md: Path | None = None
+    target_dir = diag_dir or (ROOT / "results" / "diagnostics")
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        md_p = target_dir / "hexen_community_report.md"
+        js_p = target_dir / "hexen_community_report.json"
+        md_p.write_text("# HexEn Community Diagnostic Card (Sanitized — Zero Personal Paths)\n\n" + snippet, encoding="utf-8")
+        js_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        saved_md = md_p
+    except OSError:
+        saved_md = None
+
+    print(f"\n[HexEn] WARNING: {diag['summary']}", file=out)
+    print(f"        Remedy : {diag['remedy']}", file=out)
+    if arch == "v73":
+        print("        Note   : Snapdragon X (Hexagon V73) is a Community Preview — sharing the card below helps fix issues fast!", file=out)
+    if saved_md is not None:
+        try:
+            rel_s = str(saved_md.relative_to(ROOT))
+        except ValueError:
+            rel_s = saved_md.name
+        print(f"        Saved  : {rel_s}", file=out)
+    print("--- Copy-pasteable GitHub / Forum Diagnostic Card (zero personal paths) ---", file=out)
+    print(snippet, end="", file=out, flush=True)
+    return snippet, saved_md
 
 
 def _probe_results(code: int, output: str) -> list[CheckResult]:
@@ -196,7 +442,8 @@ def live_checks(qnn_sdk=None, bundle_dir=None, sdk_htp=None) -> list[CheckResult
                              cwd=ROOT, env=env, capture_output=True, timeout=30)
         checks = _probe_results(run.returncode, run.stderr.decode("utf-8", errors="replace"))
         if selected_sdk:
-            checks[0].detail += " Selected the SDK V81 library for this check."
+            arch_lbl = detect_host_htp_arch().upper()
+            checks[0].detail += f" Selected the SDK {arch_lbl} library for this check."
         elif checks[0].status == "error" and checks[0].detected == "deviceCreate":
             checks[0].remedy = ("Compare with Check-System.cmd --live --sdk-htp using the SDK catalog. "
                                 "If it passes, start HexEn.cmd --sdk-htp --sync --threads 8.")
@@ -224,6 +471,16 @@ def main() -> int:
         const="-",
         default=None,
         help="Emit a sanitized zero-personal-path JSON hardware/bundle report for community feedback (optional output path).",
+    )
+    ap.add_argument(
+        "--forum",
+        action="store_true",
+        help="Print a succinct copy-pasteable Markdown diagnostic card for GitHub Issues or forums (and save under results/diagnostics/).",
+    )
+    ap.add_argument(
+        "--copy",
+        action="store_true",
+        help="With --forum, also copy the diagnostic card to the Windows clipboard.",
     )
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--sdk-htp", dest="sdk_htp", action="store_true", help="Require the SDK V81 library and Windows catalog")
@@ -263,8 +520,24 @@ def main() -> int:
     if args.live:
         results.extend(live_checks(args.qnn_sdk, args.bundle_dir, args.sdk_htp))
 
-    if args.community_report is not None:
-        report = build_community_report(results, htp_arch=detect_host_htp_arch(overrides))
+    if args.forum:
+        report = build_community_report(results, htp_arch=detect_host_htp_arch(overrides), overrides=overrides)
+        snippet = report["forum_markdown"]
+        try:
+            diag_dir = ROOT / "results" / "diagnostics"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            (diag_dir / "hexen_community_report.md").write_text(
+                "# HexEn Community Diagnostic Card (Sanitized — Zero Personal Paths)\n\n" + snippet,
+                encoding="utf-8",
+            )
+            (diag_dir / "hexen_community_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        print(snippet, end="")
+        if args.copy and _copy_text_windows_clipboard(snippet):
+            print("[check] Copied succinct diagnostic card to clipboard.", file=sys.stderr)
+    elif args.community_report is not None:
+        report = build_community_report(results, htp_arch=detect_host_htp_arch(overrides), overrides=overrides)
         rendered = json.dumps(report, indent=2)
         if args.community_report == "-":
             print(rendered)

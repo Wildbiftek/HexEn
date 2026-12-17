@@ -49,9 +49,12 @@ Always run commands from the repository or portable root directory using `.\.ven
 ### 3.1 Environment & Driver Audit (Machine-Readable JSON)
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.check_dependencies --json
-# Or check a specific mode ("full" | "convert" | "overlay") or emit a sanitized zero-personal-path community report:
+# Or check a specific mode ("full" | "convert" | "overlay"), emit JSON, or print a succinct GitHub/forum card:
 .\.venv\Scripts\python.exe -m scripts.check_dependencies --mode convert --json
 .\.venv\Scripts\python.exe -m scripts.check_dependencies --community-report
+.\.venv\Scripts\python.exe -m scripts.check_dependencies --forum --copy
+# Standalone native diagnostic card (zero Python required):
+.\bin\universal_hexagon_overlay.exe --diag-report results\diagnostics\hexen_community_report.md
 ```
 - **Exit codes & JSON schema**: `0` = all required checks OK/warn, `1` = one or more `[ERROR]` items (`2` with `--strict` on warnings). `--json` emits `{"all_ok": bool, "has_errors": bool, "has_warnings": bool, "checks": [{"key", "status", "detected", "minimum", "recommended", "detail", "remedy", "remedy_url"}, ...]}`.
 - **Prebuilt binaries**: If `bin\universal_hexagon_overlay.exe` and `bin\teacher_v35_unified_bench.exe` are present (portable layout), `llvm-mingw` `clang++` and Windows SDK WGC headers are **not** required unless rebuilding `native/*.cpp`.

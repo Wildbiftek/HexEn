@@ -66,7 +66,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import detect_host_htp_arch, matches_portable_build, warn_if_insufficient
+from nrprobe.dependency_check import (
+    detect_host_htp_arch,
+    matches_portable_build,
+    sdk_htp_environment,
+    warn_if_insufficient,
+)
 from nrprobe.dlss5_extractor import (
     decode_dlss5_from_view,
     load_calibration_frames,
@@ -966,7 +971,22 @@ def main() -> None:
                 exe = ensure_unified_compiler(sdk_lib_dir)
                 print(f"[compile] Compiling {len(cur_res)} logical grids (target={target_arch})...", flush=True)
                 env = {**os.environ, "QAIRT_SDK_ROOT": str(sdk_lib_dir.resolve())}
-                subprocess.run([str(exe), str(staged), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
+                if not is_offline_cross and not os.environ.get("ADSP_LIBRARY_PATH"):
+                    try:
+                        env = sdk_htp_environment(sdk_lib_dir, arch=target_arch)
+                    except OSError:
+                        pass
+                try:
+                    subprocess.run([str(exe), str(staged), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
+                except subprocess.CalledProcessError as exc:
+                    from scripts.check_dependencies import emit_failure_telemetry
+                    emit_failure_telemetry(
+                        "convert_compile",
+                        f"QNN multi-graph compiler failed for {resolved_p} (target={target_arch})",
+                        exit_code=exc.returncode,
+                        qnn_sdk=sdk_lib_dir,
+                    )
+                    raise SystemExit(1) from None
                 if not (staged / "context/context.bin").stat().st_size:
                     raise RuntimeError("Compiler returned an empty context")
                 if is_offline_cross:
@@ -977,8 +997,25 @@ def main() -> None:
                     )
                 elif not args.skip_bench:
                     print("[bench] Benchmarking 1x graphs and 2x chains...", flush=True)
-                    subprocess.run([str(exe), str(staged), "--bench-multi", str(args.bench_runs)],
-                                   check=True, cwd=str(ROOT), env=env)
+                    try:
+                        subprocess.run([str(exe), str(staged), "--bench-multi", str(args.bench_runs)],
+                                       check=True, cwd=str(ROOT), env=env)
+                    except subprocess.CalledProcessError as exc:
+                        from scripts.check_dependencies import emit_failure_telemetry
+                        emit_failure_telemetry(
+                            "convert_bench_warn" if target_arch == "v73" else "convert_bench",
+                            f"Post-compile Hexagon {target_arch.upper()} benchmark failed",
+                            exit_code=exc.returncode,
+                            qnn_sdk=sdk_lib_dir,
+                        )
+                        if target_arch == "v73":
+                            print(
+                                "[bench] WARNING: Keeping compiled Snapdragon X (V73) context.bin despite benchmark error.",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        else:
+                            raise SystemExit(1) from None
         built_outputs.append(out_dir)
 
     print("\n=== Conversion Complete! ===", flush=True)

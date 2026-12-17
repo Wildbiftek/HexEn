@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Windows 11 on Arm &nbsp; · &nbsp; Snapdragon X2 Elite &amp; Elite Extreme &nbsp; · &nbsp; Hexagon V81</strong>
+  <strong>Windows 11 on Arm &nbsp; · &nbsp; Snapdragon X2 (Hexagon V81) &amp; Snapdragon X Preview (Hexagon V73)</strong>
 </p>
 
 <p align="center">
@@ -23,10 +23,10 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r10 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r10) adds [Neural history](docs/NEURAL_HISTORY.md), a taskbar-parkable panel, a **79 ms zero-spill** partitioned Preset A 640×360 default (`--partition-a640`, `+34.8%` vs monolith), and [Dragonfly V81 hardware profiling](docs/DRAGONFLY_V81_STUDY.md). Your existing models keep racing, and fresh Preset A imports pick up the faster 448 and 640 graphs automatically.
+**New on the starting grid** · [Portable r11 Highbeam](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r11) brings **True 16-bit scRGB HDR** (`HDR: Auto / ON / OFF`, `Ctrl+Alt+R`, live Windows 11 HDR & `SDRWhiteLevel` tracking), end-to-end **Snapdragon X (`Hexagon V73`) Community Preview** with sanitized 1-click GitHub/forum diagnostic cards (`Tray → Copy diagnostic report`, `Check-System.cmd --forum`), **49.7 ms** Preset B 4K `960` & **76.4 ms** Preset A 4K `640` Studio partitions, and [Async Surface Lock, White Point & PRISM pacing](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md). Your existing `r8–r10` models keep racing without reconversion.
 
 > [!IMPORTANT]
-> **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
+> **Before you download** · Windows 11 ARM64 on **Snapdragon X2 Elite / Elite Extreme** (Hexagon V81) or **Snapdragon X / X Plus / X Elite** (Hexagon V73 Community Preview), updated Hexagon NPU and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
 >
 > **Bring your own weights.** You'll need a local `nvngx_dlssnr.dll` you're authorized to obtain, convert and use. HexEn reads it as data. [Import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) · [Setup and SHA-256 check](QUICKSTART.md#check-the-download)
 >
@@ -88,6 +88,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Stop HexEn entirely | **Ctrl+Alt+F12** |
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
 | Check why startup failed | `.\Check-System.cmd --live` |
+| Copy succinct diagnostic card (GitHub / forums) | Tray → **Copy diagnostic report** or `.\Check-System.cmd --forum` |
 
 **Image** adjusts lighting, color, fine detail, highlight protection, **16-bit scRGB HDR** (`HDR: Auto` / `ON` / `OFF`, tracking Windows 11 **Use HDR** & SDR white level), **Surface lock** (`Off` / `Balanced` / `Strict`), and **White point** / **Paper white** exposure anchoring (`Off` / `Auto` / `75–135%`) independently. [Try the controls](QUICKSTART.md#tuning-the-picture) with Split on, or see the [Visual Quality & Async Stability report](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) for live Hexagon V81 pan, moving-silhouette, and exposure benchmarks. For a panel that only appears after Alt+Tab, see the [Skyrim and DX11 checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 
