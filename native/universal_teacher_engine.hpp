@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -71,7 +72,6 @@ public:
 
     struct Slot {
         std::vector<float> proxy;        // grid_h * grid_w * 3 ([0, 1])
-        std::vector<float> neural;       // grid_h * grid_w * 3 (neural output [0, 1] for history feedback)
         std::vector<__fp16> adapter;     // field_h * field_w * 32 (hybrid only)
         std::vector<__fp16> skip0;       // (field_h/2) * (field_w/2) * 32 (hybrid only)
         std::vector<uint16_t> npu_in;    // core_h*core_w*64 (hybrid) or field_h*field_w*32 (pure)
@@ -82,18 +82,24 @@ public:
     explicit UniversalTeacherEngine(const std::filesystem::path& model_dir)
         : UniversalTeacherEngine(model_dir / "cpu_front_back_weights.bin", true) {}
 
-    UniversalTeacherEngine(const std::filesystem::path& weights_file, bool /*direct_file*/) {
+    // Unified inference has one producer per graph. Async composition reads a
+    // PublishedEffect, and neural history owns its own previous-frame storage.
+    struct UnifiedIO { bool registered_input, registered_output; };
+    UniversalTeacherEngine(const std::filesystem::path& weights_file, bool /*direct_file*/,
+                           std::optional<UnifiedIO> io = std::nullopt)
+        : slots_(io ? 1 : 2) {
         load_weights(weights_file.string());
         noise_ = precompute_noise(field_h_, field_w_, 3108u);
-        for (int i = 0; i < 2; ++i) {
-            slots_[i].proxy.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
-            slots_[i].neural.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
-            slots_[i].edit_grid.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
-            slots_[i].npu_in.assign(in_elems(), 0);
-            slots_[i].npu_out.assign(out_elems(), 0);
+        for (auto& s : slots_) {
+            s.proxy.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+            s.edit_grid.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+            // Registration is per direction. A partially registered graph
+            // still needs the ordinary client buffer for the other direction.
+            if (!io || !io->registered_input) s.npu_in.assign(in_elems(), 0);
+            if (!io || !io->registered_output) s.npu_out.assign(out_elems(), 0);
             if (!is_pure_) {
-                slots_[i].adapter.resize(size_t(field_h_) * field_w_ * 32);
-                slots_[i].skip0.resize(size_t(field_h_ / 2) * (field_w_ / 2) * 32);
+                s.adapter.resize(size_t(field_h_) * field_w_ * 32);
+                s.skip0.resize(size_t(field_h_ / 2) * (field_w_ / 2) * 32);
             }
         }
         if (!is_pure_) {
@@ -110,7 +116,7 @@ public:
 
     // Lightweight compositor-only canvas (used by 3840x2160 4K Global-Anchored Overlapped-Tile Reference mode)
     struct CompositorCanvasTag {};
-    UniversalTeacherEngine(CompositorCanvasTag, int grid_w, int grid_h) {
+    UniversalTeacherEngine(CompositorCanvasTag, int grid_w, int grid_h) : slots_(1) {
         is_pure_ = true;
         grid_w_ = grid_w;
         grid_h_ = grid_h;
@@ -248,8 +254,8 @@ public:
     size_t in_elems() const { return is_pure_ ? size_t(field_h_) * field_w_ * 32 : size_t(core_h_) * core_w_ * 64; }
     size_t out_elems() const { return is_pure_ ? size_t(field_h_) * field_w_ * 4 : size_t(core_h_) * core_w_ * 64; }
 
-    Slot& slot(int idx) { return slots_[idx & 1]; }
-    const Slot& slot(int idx) const { return slots_[idx & 1]; }
+    Slot& slot(int idx) { return slots_.at(idx & 1); }
+    const Slot& slot(int idx) const { return slots_.at(idx & 1); }
 
     void set_temporal_reprojection(bool v) { temporal_reprojection_ = v; }
     void set_temporal_sigmoid_skip(bool v) { temporal_sigmoid_skip_ = v; }
@@ -258,6 +264,19 @@ public:
     bool fast_host_pipeline() const { return fast_host_pipeline_; }
     void set_fast_npu_lift(bool v) { fast_npu_lift_ = v; }
     bool fast_npu_lift() const { return fast_npu_lift_; }
+    void set_white_point_scale(float w) { white_point_scale_ = std::clamp(w, 0.70f, 1.50f); }
+    float white_point_scale() const { return white_point_scale_; }
+    int white_point_milli() const { return int(std::lround(white_point_scale_ * 1000.0f)); }
+    bool has_custom_white_point() const { return std::fabs(white_point_scale_ - 1.0f) >= 1e-4f; }
+    void set_nr_conditioning(float style, float tone, float structure) {
+        nr_style_ = std::clamp(style, -0.08f, 0.08f);
+        nr_tone_ = std::clamp(tone, 0.50f, 1.35f);
+        nr_structure_ = std::clamp(structure, 0.50f, 1.35f);
+    }
+    bool has_custom_conditioning() const {
+        return std::fabs(nr_style_) >= 1e-4f || std::fabs(nr_tone_ - 1.0f) >= 1e-4f ||
+               std::fabs(nr_structure_ - 1.0f) >= 1e-4f;
+    }
     void reset_sigmoid_skip_stats() const {
         sig_skip_eligible_groups_.store(0, std::memory_order_relaxed);
         sig_skip_total_groups_.store(0, std::memory_order_relaxed);
@@ -546,11 +565,15 @@ public:
         }
         const float sc025 = 0.25f * W_.out_scale;
         const float zp = float(W_.out_zp);
+        const bool custom_wp = has_custom_white_point();
+        const float wp = white_point_scale_;
+        const float inv_wp = 1.0f / wp;
         pool.parallel_for([&](int band, int bands) {
             const int r0 = (grid_h_ * band) / bands;
             const int r1 = (grid_h_ * (band + 1)) / bands;
             const float32x4_t v_zp = vdupq_n_f32(zp), v_sc025 = vdupq_n_f32(sc025);
             const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_wp = vdupq_n_f32(wp), v_inv_wp = vdupq_n_f32(inv_wp);
             for (int r = r0; r < r1; ++r) {
                 const uint16_t* qrow = src_npu_u16 + (size_t(r) * field_w_) * 4;
                 const float* prx = proxy_ptr + (size_t(r) * grid_w_) * 3;
@@ -563,11 +586,16 @@ public:
                     };
                     auto half4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2) {
                         float32x4x3_t p = vld3q_f32(prx + (c + off) * 3);
-                        float32x4x3_t d = {{
-                            vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[0], deq4(q0)), v_zero), v_one), p.val[0]),
-                            vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[1], deq4(q1)), v_zero), v_one), p.val[1]),
-                            vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[2], deq4(q2)), v_zero), v_one), p.val[2]),
-                        }};
+                        float32x4x3_t d;
+                        if (custom_wp) {
+                            d.val[0] = white_point_edit_f32(p.val[0], p.val[0], deq4(q0), v_wp, v_inv_wp);
+                            d.val[1] = white_point_edit_f32(p.val[1], p.val[1], deq4(q1), v_wp, v_inv_wp);
+                            d.val[2] = white_point_edit_f32(p.val[2], p.val[2], deq4(q2), v_wp, v_inv_wp);
+                        } else {
+                            d.val[0] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[0], deq4(q0)), v_zero), v_one), p.val[0]);
+                            d.val[1] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[1], deq4(q1)), v_zero), v_one), p.val[1]);
+                            d.val[2] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[2], deq4(q2)), v_zero), v_one), p.val[2]);
+                        }
                         // Same-grid pass 2 consumes the clamped sum immediately.
                         // Keep the original FP32 subtract/add rounding, even near black.
                         if constexpr (apply_to_proxy) {
@@ -584,9 +612,15 @@ public:
                     const float h1 = (float(qrow[c * 4 + 1]) - zp) * sc025;
                     const float h2 = (float(qrow[c * 4 + 2]) - zp) * sc025;
                     const float pr = prx[c * 3 + 0], pg = prx[c * 3 + 1], pb = prx[c * 3 + 2];
-                    dst[c * 3 + 0] = std::clamp(pr + h0, 0.0f, 1.0f) - pr;
-                    dst[c * 3 + 1] = std::clamp(pg + h1, 0.0f, 1.0f) - pg;
-                    dst[c * 3 + 2] = std::clamp(pb + h2, 0.0f, 1.0f) - pb;
+                    if (custom_wp) {
+                        dst[c * 3 + 0] = white_point_edit_scalar(pr, pr, h0, wp, inv_wp);
+                        dst[c * 3 + 1] = white_point_edit_scalar(pg, pg, h1, wp, inv_wp);
+                        dst[c * 3 + 2] = white_point_edit_scalar(pb, pb, h2, wp, inv_wp);
+                    } else {
+                        dst[c * 3 + 0] = std::clamp(pr + h0, 0.0f, 1.0f) - pr;
+                        dst[c * 3 + 1] = std::clamp(pg + h1, 0.0f, 1.0f) - pg;
+                        dst[c * 3 + 2] = std::clamp(pb + h2, 0.0f, 1.0f) - pb;
+                    }
                     if constexpr (apply_to_proxy) {
                         for (int k = 0; k < 3; ++k)
                             dst[c * 3 + k] = std::clamp(prx[c * 3 + k] + dst[c * 3 + k], 0.0f, 1.0f);
@@ -862,19 +896,26 @@ public:
     // This is independent of filtering the producer's previous neural output.
     bool align_display(const std::vector<float>& edit_proxy, ProxyView current,
                        int& dx, int& dy, bool local = false, pan::Mode policy=pan::Mode::Off,
-                       bool* recovered=nullptr, float* weight=nullptr) const {
+                       bool* recovered=nullptr, float* weight=nullptr,
+                       float* out_sub_dx=nullptr, float* out_sub_dy=nullptr) const {
         if (weight) *weight=1.f;
         if (recovered) *recovered=false;
+        if (out_sub_dx) *out_sub_dx=0.f;
+        if (out_sub_dy) *out_sub_dy=0.f;
         dx = dy = 0;
         const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
         if (edit_proxy.size() != need || current.size() != need) return !local && !temporal_reprojection_;
-        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_, local ? policy : pan::Mode::Off, recovered, weight);
+        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_,
+                                   local ? policy : pan::Mode::Off, recovered, weight, out_sub_dx, out_sub_dy);
     }
 
     // Return false on a hard cut. Match previous RGB to current RGB.
     bool estimate_shift_data(const float* edit_proxy, const float* cur_proxy,
                              int& out_dx, int& out_dy, bool history,
-                             pan::Mode policy=pan::Mode::Off, bool* recovered=nullptr, float* weight=nullptr) const {
+                             pan::Mode policy=pan::Mode::Off, bool* recovered=nullptr, float* weight=nullptr,
+                             float* out_sub_dx=nullptr, float* out_sub_dy=nullptr) const {
+        if (out_sub_dx) *out_sub_dx = 0.f;
+        if (out_sub_dy) *out_sub_dy = 0.f;
 
         const int y_beg = grid_h_ / 8, y_end = grid_h_ - grid_h_ / 8;
         const int x_beg = grid_w_ / 8, x_end = grid_w_ - grid_w_ / 8;
@@ -1042,6 +1083,29 @@ public:
                 out_dx = bx;
                 out_dy = by;
             }
+            // Single-pass global sub-cell parabolic refinement (<0.005 ms): tracks smooth
+            // camera pans at ~1 screen-pixel precision without valley-hop jitter.
+            if ((out_sub_dx || out_sub_dy) && !foveated_grid_ && best < 0.14f) {
+                const float c0 = (out_dx == bx && out_dy == by && (out_dx || out_dy)) ? best : sad2d(out_dx, out_dy);
+                if (out_sub_dx) {
+                    const float cl = sad2d(out_dx - 1, out_dy);
+                    const float cr = sad2d(out_dx + 1, out_dy);
+                    const float curv = cl + cr - 2.0f * c0;
+                    if (cl >= c0 && cr >= c0 && curv >= 0.004f) {
+                        const float sx = std::clamp(0.5f * (cl - cr) / curv, -0.48f, 0.48f);
+                        *out_sub_dx = (std::fabs(sx) >= 0.05f) ? sx : 0.0f;
+                    }
+                }
+                if (out_sub_dy) {
+                    const float cu = sad2d(out_dx, out_dy - 1);
+                    const float cd = sad2d(out_dx, out_dy + 1);
+                    const float curv = cu + cd - 2.0f * c0;
+                    if (cu >= c0 && cd >= c0 && curv >= 0.004f) {
+                        const float sy = std::clamp(0.5f * (cu - cd) / curv, -0.48f, 0.48f);
+                        *out_sub_dy = (std::fabs(sy) >= 0.05f) ? sy : 0.0f;
+                    }
+                }
+            }
             // Even the best match differs substantially across the image.
             // Suppress stale edits on hard cuts, including coincidentally
             // similar pixels that would otherwise pass the local gate.
@@ -1062,7 +1126,8 @@ public:
                       int shift_dx, int shift_dy,
                       returnal_fast::ThreadPool& pool, int split_x = 0,
                       const overlay_extras::OverlayPostView* post_view = nullptr,
-                      bool accept_edit = true, const LocalMotion* motion = nullptr) const {
+                      bool accept_edit = true, const LocalMotion* motion = nullptr,
+                      float sub_dx = 0.0f, float sub_dy = 0.0f) const {
         if (!accept_edit) {
             // No old-scene pixels, including in the loupe or comparison snapshot.
             const int bytes = src_w_ * 4;
@@ -1073,7 +1138,8 @@ public:
             return;
         }
         compose_arrays(edit_grid.data(), edit_proxy.data(), src_bgra, src_pitch, dst_bgra, dst_pitch,
-                       strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view, motion);
+                       strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view, motion,
+                       sub_dx, sub_dy);
     }
 
     // Slot-explicit front end (Pure-Hexagon: tiny ~0.3 ms lift only; Hybrid: b00..b02 + down0)
@@ -1106,6 +1172,12 @@ public:
             // Pure-Hexagon front end: reflect_pad + clean reset lanes (no unwarped ghost history!) + 16->32 lift + U16 quant
             const float inv_sc = 1.0f / W_.in_scale;
             const float zp = float(W_.in_zp);
+            const bool custom_wp = has_custom_white_point();
+            const float inv_wp = 1.0f / white_point_scale_;
+            const bool custom_cond = has_custom_conditioning();
+            const __fp16 k_style = (__fp16)nr_style_;
+            const __fp16 k_tone = (__fp16)nr_tone_;
+            const __fp16 k_struct = (__fp16)nr_structure_;
             if (fast_npu_lift_ && (field_w_ % 4 == 0)) {
                 // Candidate E6: Register-direct 4-pixel x 8-channel pure-Hexagon 16->32 lift + U16 quantizer.
                 // Zero stack round-trip (no f16[64*16]/x32[64*32]), zero register spills (<=16 NEON regs),
@@ -1116,8 +1188,17 @@ public:
                     const int y1 = (field_h_ * (band + 1)) / bands;
                     const float32x4_t visc = vdupq_n_f32(inv_sc), vzp = vdupq_n_f32(zp);
                     const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
+                    const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
+                    const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
                     const float16x8_t vzero_h = vdupq_n_f16((__fp16)0.0f);
+                    const float16x8_t v_style_h = vdupq_n_f16(k_style);
+                    const float16x8_t v_tone_h = vdupq_n_f16(k_tone);
+                    const float16x8_t v_struct_h = vdupq_n_f16(k_struct);
 
+                    auto norm_center = [&](float32x4_t v) {
+                        if (custom_wp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
+                        return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
+                    };
                     auto quant_store8 = [&](uint16_t* dst, float16x8_t h8) {
                         vst1q_u16(dst, hexen::quantize_lift(h8, visc, vzp));
                     };
@@ -1132,17 +1213,20 @@ public:
                             float16x4_t vcr, vcg, vcb;
                             if (x + 4 <= grid_w_) {
                                 const float32x4x3_t prgb = vld3q_f32(prow + x * 3);
-                                vcr = vcvt_f16_f32(vmulq_f32(vsubq_f32(prgb.val[0], v_half), v_0125));
-                                vcg = vcvt_f16_f32(vmulq_f32(vsubq_f32(prgb.val[1], v_half), v_0125));
-                                vcb = vcvt_f16_f32(vmulq_f32(vsubq_f32(prgb.val[2], v_half), v_0125));
+                                vcr = norm_center(prgb.val[0]);
+                                vcg = norm_center(prgb.val[1]);
+                                vcb = norm_center(prgb.val[2]);
                             } else {
                                 __fp16 cr4[4], cg4[4], cb4[4];
                                 for (int i = 0; i < 4; ++i) {
                                     const int rx = reflect_index(x + i, grid_w_);
                                     const float* rp = prow + rx * 3;
-                                    cr4[i] = (__fp16)((rp[0] - 0.5f) * 0.125f);
-                                    cg4[i] = (__fp16)((rp[1] - 0.5f) * 0.125f);
-                                    cb4[i] = (__fp16)((rp[2] - 0.5f) * 0.125f);
+                                    const float r0 = custom_wp ? std::clamp(rp[0] * inv_wp, 0.0f, 1.0f) : rp[0];
+                                    const float g0 = custom_wp ? std::clamp(rp[1] * inv_wp, 0.0f, 1.0f) : rp[1];
+                                    const float b0 = custom_wp ? std::clamp(rp[2] * inv_wp, 0.0f, 1.0f) : rp[2];
+                                    cr4[i] = (__fp16)((r0 - 0.5f) * 0.125f);
+                                    cg4[i] = (__fp16)((g0 - 0.5f) * 0.125f);
+                                    cb4[i] = (__fp16)((b0 - 0.5f) * 0.125f);
                                 }
                                 vcr = vld1_f16(cr4);
                                 vcg = vld1_f16(cg4);
@@ -1158,10 +1242,7 @@ public:
                                     hp=reflected;
                                 } else hp+=x*3;
                                 const auto rgb=vld3q_f32(hp);
-                                auto center=[&](float32x4_t v) {
-                                    return vcvt_f16_f32(vmulq_f32(vsubq_f32(v,v_half),v_0125));
-                                };
-                                hr=center(rgb.val[0]); hg=center(rgb.val[1]); hb=center(rgb.val[2]);
+                                hr=norm_center(rgb.val[0]); hg=norm_center(rgb.val[1]); hb=norm_center(rgb.val[2]);
                             }
                             uint16_t* q0 = qrow + (x + 0) * 32;
                             uint16_t* q1 = qrow + (x + 1) * 32;
@@ -1191,17 +1272,29 @@ public:
                                     c0 = vsubq_f16(c0, b); c1 = vsubq_f16(c1, b); \
                                     c2 = vsubq_f16(c2, b); c3 = vsubq_f16(c3, b); \
                                 } while (0)
+                                #define LIFT4_SCALED(ROW, SV) do { \
+                                    b = vld1q_f16(wk + (ROW) * 32); \
+                                    c0 = vfmaq_f16(c0, b, (SV)); c1 = vfmaq_f16(c1, b, (SV)); \
+                                    c2 = vfmaq_f16(c2, b, (SV)); c3 = vfmaq_f16(c3, b, (SV)); \
+                                } while (0)
                                 LIFT4_FMA(1, vn1); LIFT4_FMA(2, vn2);
                                 LIFT4_ADD(3);
                                 LIFT4_FMA(4, vcr); LIFT4_FMA(5, vcg); LIFT4_FMA(6, vcb);
                                 LIFT4_FMA(7, hr); LIFT4_FMA(8, hg); LIFT4_FMA(9, hb);
-                                // k=10 is exact 0.0f
-                                LIFT4_ADD(11); LIFT4_ADD(12);
+                                if (custom_cond) {
+                                    LIFT4_SCALED(10, v_style_h);
+                                    LIFT4_SCALED(11, v_tone_h);
+                                    LIFT4_SCALED(12, v_struct_h);
+                                } else {
+                                    // k=10 is exact 0.0f
+                                    LIFT4_ADD(11); LIFT4_ADD(12);
+                                }
                                 LIFT4_SUB(13); LIFT4_SUB(14);
                                 // k=15 is exact 0.0f
                                 #undef LIFT4_FMA
                                 #undef LIFT4_ADD
                                 #undef LIFT4_SUB
+                                #undef LIFT4_SCALED
                                 quant_store8(q0 + K * 8, c0);
                                 quant_store8(q1 + K * 8, c1);
                                 quant_store8(q2 + K * 8, c2);
@@ -1231,16 +1324,22 @@ public:
                             const float* rp = proxy_ptr + pix_off;
                             fp[0] = np[0]; fp[1] = np[1]; fp[2] = np[2];
                             fp[3] = (__fp16)1.0f;
-                            const __fp16 cr = (__fp16)((rp[0] - 0.5f) * 0.125f);
-                            const __fp16 cg = (__fp16)((rp[1] - 0.5f) * 0.125f);
-                            const __fp16 cb = (__fp16)((rp[2] - 0.5f) * 0.125f);
+                            const float r0 = custom_wp ? std::clamp(rp[0] * inv_wp, 0.0f, 1.0f) : rp[0];
+                            const float g0 = custom_wp ? std::clamp(rp[1] * inv_wp, 0.0f, 1.0f) : rp[1];
+                            const float b0 = custom_wp ? std::clamp(rp[2] * inv_wp, 0.0f, 1.0f) : rp[2];
+                            const __fp16 cr = (__fp16)((r0 - 0.5f) * 0.125f);
+                            const __fp16 cg = (__fp16)((g0 - 0.5f) * 0.125f);
+                            const __fp16 cb = (__fp16)((b0 - 0.5f) * 0.125f);
                             fp[4] = cr; fp[5] = cg; fp[6] = cb;
                             if constexpr(Conditioned) {
                                 const auto* hp=history+3*(size_t(ry)*grid_w_+rx);
-                                for(int j=0;j<3;++j) fp[7+j]=__fp16((hp[j]-.5f)*.125f);
+                                for(int j=0;j<3;++j) {
+                                    const float hv = custom_wp ? std::clamp(hp[j] * inv_wp, 0.0f, 1.0f) : hp[j];
+                                    fp[7+j]=__fp16((hv-.5f)*.125f);
+                                }
                             } else { fp[7] = cr; fp[8] = cg; fp[9] = cb; }
-                            fp[10] = (__fp16)0.0f;
-                            fp[11] = (__fp16)1.0f; fp[12] = (__fp16)1.0f;
+                            fp[10] = k_style;
+                            fp[11] = k_tone; fp[12] = k_struct;
                             fp[13] = (__fp16)-1.0f; fp[14] = (__fp16)-1.0f;
                             fp[15] = (__fp16)0.0f;
                         }
@@ -1554,7 +1653,8 @@ public:
                         int shift_dx, int shift_dy,
                         returnal_fast::ThreadPool& pool, int split_x = 0,
                         const overlay_extras::OverlayPostView* post_view = nullptr,
-                        const LocalMotion* motion = nullptr) const {
+                        const LocalMotion* motion = nullptr,
+                        float sub_dx = 0.0f, float sub_dy = 0.0f) const {
         const bool tuned = post_view && post_view->image.active();
         const size_t row_pitch = size_t(grid_w_)*4 + 32;
         if (tuned) tuned_rows_.resize(size_t(pool.size())*row_pitch);
@@ -1597,21 +1697,54 @@ public:
             if (raw_end < src_w_)      d32[raw_end]     = 0xFF52DAFFu;
         };
 
+        const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
+        const bool use_jbu = edge_aware_jbu || (surf_lock == 2);
         const bool use_fast_host = fast_host_pipeline_;
         if (use_fast_host) {
             const size_t n_bands = size_t(std::max(1, pool.size()));
             if (compose_scratches_.size() < n_bands) compose_scratches_.resize(n_bands);
             for (size_t b = 0; b < n_bands; ++b) {
-                if (!edge_aware_jbu) compose_scratches_[b].ensure_fast(pad_w);
+                if (!use_jbu) compose_scratches_[b].ensure_fast(pad_w);
                 else compose_scratches_[b].ensure_native(pad_w);
             }
         }
 
+        const bool use_sub_x = !foveated_grid_ && (std::fabs(sub_dx) >= 1e-4f);
+        const bool use_sub_y = !foveated_grid_ && (std::fabs(sub_dy) >= 1e-4f);
+        if (use_sub_x) {
+            init_axis(grid_w_, src_w_, float(off_x_) - (float(shift_dx) + sub_dx), float(fit_w_),
+                      xsh_lo_, xsh_hi_, xsh_frac_);
+            xsh_frac0_.resize(src_w_);
+            xsh_frac_h_.assign(size_t(pad_w), (__fp16)0.0f);
+            xsh_frac0_h_.assign(size_t(pad_w), (__fp16)1.0f);
+            for (int x = 0; x < src_w_; ++x) {
+                const float f = xsh_frac_[x];
+                xsh_frac0_[x] = 1.0f - f;
+                xsh_frac_h_[x] = (__fp16)f;
+                xsh_frac0_h_[x] = (__fp16)(1.0f - f);
+            }
+        }
+        if (use_sub_y) {
+            init_axis(grid_h_, src_h_, float(off_y_) - (float(shift_dy) + sub_dy), float(fit_h_),
+                      ysh_lo_, ysh_hi_, ysh_frac_);
+        }
+        const int* xlo_p = use_sub_x ? xsh_lo_.data() : xnat_lo_.data();
+        const int* xhi_p = use_sub_x ? xsh_hi_.data() : xnat_hi_.data();
+        const float* xfr_p = use_sub_x ? xsh_frac_.data() : xnat_frac_.data();
+        const float* xfr0_p = use_sub_x ? xsh_frac0_.data() : xnat_frac0_.data();
+        const __fp16* xfrh_p = use_sub_x ? xsh_frac_h_.data() : xnat_frac_h_.data();
+        const __fp16* xfr0h_p = use_sub_x ? xsh_frac0_h_.data() : xnat_frac0_h_.data();
+        const int* ylo_p = use_sub_y ? ysh_lo_.data() : ynat_lo_.data();
+        const int* yhi_p = use_sub_y ? ysh_hi_.data() : ynat_hi_.data();
+        const float* yfr_p = use_sub_y ? ysh_frac_.data() : ynat_frac_.data();
+        const int eff_dx = use_sub_x ? 0 : shift_dx;
+        const int eff_dy = use_sub_y ? 0 : shift_dy;
+
         // Horizontal source indices are identical for every row and band.
         // Build once per frame, including motion and clamped edge replication.
         if (use_fast_host) {
-            if (edge_aware_jbu) prepare_native_columns(shift_dx, x_enh_start, x_enh_end);
-            else prepare_compose_columns(shift_dx, x_enh_start, x_enh_end);
+            if (use_jbu) prepare_native_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
+            else prepare_compose_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
         }
 
         pool.parallel_for([&](int band, int bands) {
@@ -1635,7 +1768,7 @@ public:
                 return dst;
             };
 
-            if (!edge_aware_jbu) {
+            if (!use_jbu) {
                 std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
                 __fp16 *h_pb_ptr, *h_pg_ptr, *h_pr_ptr, *h_eb_ptr, *h_eg_ptr, *h_er_ptr;
                 if (use_fast_host) {
@@ -1662,10 +1795,10 @@ public:
                     __fp16* deg = h_eg_ptr + size_t(slot) * pad_w;
                     __fp16* der = h_er_ptr + size_t(slot) * pad_w;
                     if (use_fast_host) {
-                        const int* xl_arr = xnat_lo_.data();
-                        const int* xh_arr = xnat_hi_.data();
-                        const float* fx_arr = xnat_frac_.data();
-                        const float* fx0_arr = xnat_frac0_.data();
+                        const int* xl_arr = xlo_p;
+                        const int* xh_arr = xhi_p;
+                        const float* fx_arr = xfr_p;
+                        const float* fx0_arr = xfr0_p;
                         const int max_g = grid_w_ - 1;
                         const float32x4_t v_255_f = vdupq_n_f32(255.0f);
                         const float32x4_t v_gain_f = vdupq_n_f32(gain);
@@ -1694,8 +1827,8 @@ public:
                                 float plr[4], phr[4], plg[4], phg[4], plb[4], phb[4];
                                 float elr[4], ehr[4], elg[4], ehg[4], elb[4], ehb[4];
                                 for (int i = 0; i < 4; ++i) {
-                                    const int xl = std::clamp(xl_arr[x + i] - shift_dx, 0, max_g);
-                                    const int xh = std::clamp(xh_arr[x + i] - shift_dx, 0, max_g);
+                                    const int xl = std::clamp(xl_arr[x + i] - eff_dx, 0, max_g);
+                                    const int xh = std::clamp(xh_arr[x + i] - eff_dx, 0, max_g);
                                     plr[i] = prow[xl * 3 + 0]; phr[i] = prow[xh * 3 + 0];
                                     plg[i] = prow[xl * 3 + 1]; phg[i] = prow[xh * 3 + 1];
                                     plb[i] = prow[xl * 3 + 2]; phb[i] = prow[xh * 3 + 2];
@@ -1716,8 +1849,8 @@ public:
                             }
                         }
                         for (; x < x_enh_end; ++x) {
-                            const int xl = std::clamp(xl_arr[x] - shift_dx, 0, max_g);
-                            const int xh = std::clamp(xh_arr[x] - shift_dx, 0, max_g);
+                            const int xl = std::clamp(xl_arr[x] - eff_dx, 0, max_g);
+                            const int xh = std::clamp(xh_arr[x] - eff_dx, 0, max_g);
                             const float fx = fx_arr[x], fx0 = fx0_arr[x];
                             dpr[x] = (__fp16)((prow[xl * 3 + 0] * fx0 + prow[xh * 3 + 0] * fx) * 255.0f);
                             dpg[x] = (__fp16)((prow[xl * 3 + 1] * fx0 + prow[xh * 3 + 1] * fx) * 255.0f);
@@ -1729,9 +1862,9 @@ public:
                         return;
                     }
                     for (int x = x_enh_start; x < x_enh_end; ++x) {
-                        const int xl = std::clamp(xnat_lo_[x] - shift_dx, 0, grid_w_ - 1);
-                        const int xh = std::clamp(xnat_hi_[x] - shift_dx, 0, grid_w_ - 1);
-                        const float fx = xnat_frac_[x], fx0 = 1.0f - fx;
+                        const int xl = std::clamp(xlo_p[x] - eff_dx, 0, grid_w_ - 1);
+                        const int xh = std::clamp(xhi_p[x] - eff_dx, 0, grid_w_ - 1);
+                        const float fx = xfr_p[x], fx0 = 1.0f - fx;
                         dpr[x] = (__fp16)((prow[xl * 3 + 0] * fx0 + prow[xh * 3 + 0] * fx) * 255.0f);
                         dpg[x] = (__fp16)((prow[xl * 3 + 1] * fx0 + prow[xh * 3 + 1] * fx) * 255.0f);
                         dpb[x] = (__fp16)((prow[xl * 3 + 2] * fx0 + prow[xh * 3 + 2] * fx) * 255.0f);
@@ -1761,12 +1894,17 @@ public:
                 const uint8x8_t v_alpha = vdup_n_u8(255);
                 const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
                 const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
-                const float16x8_t v_dead = vdupq_n_f16((__fp16)16.0f);
-                const float16x8_t v_sqrtk = vdupq_n_f16((__fp16)0.052915026f); // sqrt(0.0028)
+                const float dead_f = 16.0f;
+                const float k_f = 0.0028f;
+                const float sqrtk_f = 0.052915026f;
+                const float16x8_t v_dead = vdupq_n_f16((__fp16)dead_f);
+                const float16x8_t v_sqrtk = vdupq_n_f16((__fp16)sqrtk_f);
+                const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
+                const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
 
                 for (int y = y0; y < y1; ++y) {
-                    const int yl = std::clamp(ynat_lo_[y] - shift_dy, 0, grid_h_ - 1);
-                    const int yh = std::clamp(ynat_hi_[y] - shift_dy, 0, grid_h_ - 1);
+                    const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
+                    const int yh = std::clamp(yhi_p[y] - eff_dy, 0, grid_h_ - 1);
                     int s_lo = 0, s_hi = 1;
                     if (use_fast_host) {
                         if (yl == yh) {
@@ -1783,8 +1921,8 @@ public:
                         ensure_hrow_legacy(0, yl);
                         ensure_hrow_legacy(1, yh);
                     }
-                    const float16x8_t v_fy = vdupq_n_f16((__fp16)ynat_frac_[y]);
-                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - ynat_frac_[y]));
+                    const float16x8_t v_fy = vdupq_n_f16((__fp16)yfr_p[y]);
+                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - yfr_p[y]));
                     const __fp16 *pb0 = h_pb_ptr + size_t(s_lo) * pad_w, *pb1 = h_pb_ptr + size_t(s_hi) * pad_w;
                     const __fp16 *pg0 = h_pg_ptr + size_t(s_lo) * pad_w, *pg1 = h_pg_ptr + size_t(s_hi) * pad_w;
                     const __fp16 *pr0 = h_pr_ptr + size_t(s_lo) * pad_w, *pr1 = h_pr_ptr + size_t(s_hi) * pad_w;
@@ -1816,24 +1954,46 @@ public:
                         float16x8_t eg = vfmaq_f16(vmulq_f16(vld1q_f16(eg0 + x), v_fy0), vld1q_f16(eg1 + x), v_fy);
                         float16x8_t er = vfmaq_f16(vmulq_f16(vld1q_f16(er0 + x), v_fy0), vld1q_f16(er1 + x), v_fy);
 
+                        if (surf_lock > 0) {
+                            // Deadzoned Chroma Detachment Lock: Balanced preserves full chroma on
+                            // attached pixels (c >= 0.74) while crushing fringes on detached edges.
+                            const float16x8_t c_chr = (surf_lock == 1)
+                                ? vminq_f16(v_one, vmulq_f16(c, vdupq_n_f16((__fp16)1.35f)))
+                                : c;
+                            float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                            er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                        }
+
                         px.val[0] = add_edit_u8(px.val[0], eb, c);
                         px.val[1] = add_edit_u8(px.val[1], eg, c);
                         px.val[2] = add_edit_u8(px.val[2], er, c);
                         px.val[3] = v_alpha;
                         vst4_u8(dp + x * 4, px);
                     }
-                    const float fy = ynat_frac_[y], fy0 = 1.0f - fy;
+                    const float fy = yfr_p[y], fy0 = 1.0f - fy;
                     for (; x < x_enh_end; ++x) {
                         const int i = x * 4;
                         const float sb = float(sp[i + 0]), sg = float(sp[i + 1]), sr = float(sp[i + 2]);
                         const float pb = float(pb0[x]) * fy0 + float(pb1[x]) * fy;
                         const float pg = float(pg0[x]) * fy0 + float(pg1[x]) * fy;
                         const float pr = float(pr0[x]) * fy0 + float(pr1[x]) * fy;
-                        const float d = std::max(0.0f, std::fabs(sb - pb) + std::fabs(sg - pg) + std::fabs(sr - pr) - 16.0f);
-                        const float c = 1.0f / (1.0f + d * d * 0.0028f);
-                        dp[i + 0] = add_edit_scalar(sb, (float(eb0[x]) * fy0 + float(eb1[x]) * fy) * c);
-                        dp[i + 1] = add_edit_scalar(sg, (float(eg0[x]) * fy0 + float(eg1[x]) * fy) * c);
-                        dp[i + 2] = add_edit_scalar(sr, (float(er0[x]) * fy0 + float(er1[x]) * fy) * c);
+                        const float d = std::max(0.0f, std::fabs(sb - pb) + std::fabs(sg - pg) + std::fabs(sr - pr) - dead_f);
+                        const float c = 1.0f / (1.0f + d * d * k_f);
+                        float eb = float(eb0[x]) * fy0 + float(eb1[x]) * fy;
+                        float eg = float(eg0[x]) * fy0 + float(eg1[x]) * fy;
+                        float er = float(er0[x]) * fy0 + float(er1[x]) * fy;
+                        if (surf_lock > 0) {
+                            const float c_chr = (surf_lock == 1) ? std::min(1.0f, c * 1.35f) : c;
+                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                            eb = ey + (eb - ey) * c_chr;
+                            eg = ey + (eg - ey) * c_chr;
+                            er = ey + (er - ey) * c_chr;
+                        }
+                        dp[i + 0] = add_edit_scalar(sb, eb * c);
+                        dp[i + 1] = add_edit_scalar(sg, eg * c);
+                        dp[i + 2] = add_edit_scalar(sr, er * c);
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
@@ -1858,8 +2018,8 @@ public:
                     const float* erow = edit_row(gy,prow);
                     constexpr float kProxyScale = 7.416198487f; // 255 * sqrt(55/65025) = sqrt(55)
                     if (use_fast_host) {
-                        const int* xl_arr = xnat_lo_.data();
-                        const int* xh_arr = xnat_hi_.data();
+                        const int* xl_arr = xlo_p;
+                        const int* xh_arr = xhi_p;
                         const int max_g = grid_w_ - 1;
                         __fp16* lr = cr[slot].lr.data(); __fp16* lg = cr[slot].lg.data(); __fp16* lb = cr[slot].lb.data();
                         __fp16* hr = cr[slot].hr.data(); __fp16* hg = cr[slot].hg.data(); __fp16* hb = cr[slot].hb.data();
@@ -1893,8 +2053,8 @@ public:
                             } else {
                                 for (int i = 0; i < 8; ++i) {
                                     const int xi = x + i;
-                                    const int xl = std::clamp(xl_arr[xi] - shift_dx, 0, max_g);
-                                    const int xh = std::clamp(xh_arr[xi] - shift_dx, 0, max_g);
+                                    const int xl = std::clamp(xl_arr[xi] - eff_dx, 0, max_g);
+                                    const int xh = std::clamp(xh_arr[xi] - eff_dx, 0, max_g);
                                     lr[xi] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
                                     lg[xi] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
                                     lb[xi] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
@@ -1911,8 +2071,8 @@ public:
                             }
                         }
                         for (; x < x_enh_end; ++x) {
-                            const int xl = std::clamp(xl_arr[x] - shift_dx, 0, max_g);
-                            const int xh = std::clamp(xh_arr[x] - shift_dx, 0, max_g);
+                            const int xl = std::clamp(xl_arr[x] - eff_dx, 0, max_g);
+                            const int xh = std::clamp(xh_arr[x] - eff_dx, 0, max_g);
                             lr[x] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
                             lg[x] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
                             lb[x] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
@@ -1929,8 +2089,8 @@ public:
                         return;
                     }
                     for (int x = x_enh_start; x < x_enh_end; ++x) {
-                        const int xl = std::clamp(xnat_lo_[x] - shift_dx, 0, grid_w_ - 1);
-                        const int xh = std::clamp(xnat_hi_[x] - shift_dx, 0, grid_w_ - 1);
+                        const int xl = std::clamp(xlo_p[x] - eff_dx, 0, grid_w_ - 1);
+                        const int xh = std::clamp(xhi_p[x] - eff_dx, 0, grid_w_ - 1);
                         cr[slot].lr[x] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
                         cr[slot].lg[x] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
                         cr[slot].lb[x] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
@@ -1962,17 +2122,19 @@ public:
                     fill_crow(slot, gy);
                 };
 
-                const __fp16* fx_ptr = xnat_frac_h_.data();
-                const __fp16* fx0_ptr = xnat_frac0_h_.data();
+                const __fp16* fx_ptr = xfrh_p;
+                const __fp16* fx0_ptr = xfr0h_p;
                 const uint8x8_t v_alpha = vdup_n_u8(255);
                 const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
                 const float16x8_t v_sqrtkj = vdupq_n_f16((__fp16)0.02908872f);
                 const float16x8_t v_c35 = vdupq_n_f16((__fp16)3.5f);
                 const float16x8_t v_eps = vdupq_n_f16((__fp16)1e-4f);
+                const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
+                const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
 
                 for (int y = y0; y < y1; ++y) {
-                    const int yl = std::clamp(ynat_lo_[y] - shift_dy, 0, grid_h_ - 1);
-                    const int yh = std::clamp(ynat_hi_[y] - shift_dy, 0, grid_h_ - 1);
+                    const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
+                    const int yh = std::clamp(yhi_p[y] - eff_dy, 0, grid_h_ - 1);
                     int s_lo = 0, s_hi = 1;
                     if (use_fast_host) {
                         if (yl == yh) {
@@ -1991,8 +2153,8 @@ public:
                     }
                     const ComposeBandScratch::CornerRow& c0 = cr[s_lo];
                     const ComposeBandScratch::CornerRow& c1 = cr[s_hi];
-                    const float16x8_t v_fy = vdupq_n_f16((__fp16)ynat_frac_[y]);
-                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - ynat_frac_[y]));
+                    const float16x8_t v_fy = vdupq_n_f16((__fp16)yfr_p[y]);
+                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - yfr_p[y]));
                     const uint8_t* sp = src_bgra + size_t(y) * src_pitch;
                     uint8_t* dp = dst_bgra + size_t(y) * dst_pitch;
 
@@ -2011,55 +2173,92 @@ public:
                         float16x8_t v_fx = vld1q_f16(fx_ptr + x);
                         float16x8_t v_fx0 = vld1q_f16(fx0_ptr + x);
 
-                        auto tap8 = [&](const __fp16* pb, const __fp16* pg, const __fp16* pr, float16x8_t spw) {
+                        auto range8 = [&](const __fp16* pb, const __fp16* pg, const __fp16* pr) {
                             float16x8_t db = vsubq_f16(sbs, vld1q_f16(pb + x));
                             float16x8_t dg = vsubq_f16(sgs, vld1q_f16(pg + x));
                             float16x8_t dr = vsubq_f16(srs, vld1q_f16(pr + x));
                             float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(v_one, db, db), dg, dg), dr, dr);
-                            return vmulq_f16(spw, fast_rcp_f16(denom));
+                            return fast_rcp_f16(denom);
                         };
-                        float16x8_t w00 = tap8(c0.lb.data(), c0.lg.data(), c0.lr.data(), vmulq_f16(v_fy0, v_fx0));
-                        float16x8_t w01 = tap8(c0.hb.data(), c0.hg.data(), c0.hr.data(), vmulq_f16(v_fy0, v_fx));
-                        float16x8_t w10 = tap8(c1.lb.data(), c1.lg.data(), c1.lr.data(), vmulq_f16(v_fy,  v_fx0));
-                        float16x8_t w11 = tap8(c1.hb.data(), c1.hg.data(), c1.hr.data(), vmulq_f16(v_fy,  v_fx));
+                        float16x8_t r00 = range8(c0.lb.data(), c0.lg.data(), c0.lr.data());
+                        float16x8_t r01 = range8(c0.hb.data(), c0.hg.data(), c0.hr.data());
+                        float16x8_t r10 = range8(c1.lb.data(), c1.lg.data(), c1.lr.data());
+                        float16x8_t r11 = range8(c1.hb.data(), c1.hg.data(), c1.hr.data());
+                        float16x8_t w00 = vmulq_f16(vmulq_f16(v_fy0, v_fx0), r00);
+                        float16x8_t w01 = vmulq_f16(vmulq_f16(v_fy0, v_fx),  r01);
+                        float16x8_t w10 = vmulq_f16(vmulq_f16(v_fy,  v_fx0), r10);
+                        float16x8_t w11 = vmulq_f16(vmulq_f16(v_fy,  v_fx),  r11);
 
                         float16x8_t wsum = vaddq_f16(vaddq_f16(w00, w01), vaddq_f16(w10, w11));
                         float16x8_t conf = vminq_f16(v_one, vmulq_f16(wsum, v_c35));
-                        float16x8_t invw = vmulq_f16(conf, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
-
-                        auto blend8 = [&](uint8x8_t s, const __fp16* e0l, const __fp16* e0h,
+                        auto accum8 = [&](const __fp16* e0l, const __fp16* e0h,
                                           const __fp16* e1l, const __fp16* e1h) {
                             float16x8_t acc = vmulq_f16(vld1q_f16(e0l + x), w00);
                             acc = vfmaq_f16(acc, vld1q_f16(e0h + x), w01);
                             acc = vfmaq_f16(acc, vld1q_f16(e1l + x), w10);
-                            acc = vfmaq_f16(acc, vld1q_f16(e1h + x), w11);
-                            return add_edit_u8(s, acc, invw);
+                            return vfmaq_f16(acc, vld1q_f16(e1h + x), w11);
                         };
-                        px.val[0] = blend8(px.val[0], c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data());
-                        px.val[1] = blend8(px.val[1], c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data());
-                        px.val[2] = blend8(px.val[2], c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data());
+                        if (surf_lock > 0) {
+                            // Surface Lock: gate by best-matching corner affinity r_best so 4 mismatched
+                            // taps never falsely pass conf=1.0, and attenuate chroma by conf^2.
+                            float16x8_t r_best = vmaxq_f16(vmaxq_f16(r00, r01), vmaxq_f16(r10, r11));
+                            float16x8_t r_att = (surf_lock >= 2) ? vmulq_f16(r_best, r_best) : r_best;
+                            conf = vmulq_f16(conf, r_att);
+                            float16x8_t norm = fast_rcp_f16(vaddq_f16(wsum, v_eps));
+                            float16x8_t eb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), norm);
+                            float16x8_t eg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), norm);
+                            float16x8_t er = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), norm);
+                            float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), conf);
+                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), conf);
+                            er = vfmaq_f16(ey, vsubq_f16(er, ey), conf);
+                            px.val[0] = add_edit_u8(px.val[0], eb, conf);
+                            px.val[1] = add_edit_u8(px.val[1], eg, conf);
+                            px.val[2] = add_edit_u8(px.val[2], er, conf);
+                        } else {
+                            float16x8_t invw = vmulq_f16(conf, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
+                            px.val[0] = add_edit_u8(px.val[0], accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), invw);
+                            px.val[1] = add_edit_u8(px.val[1], accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), invw);
+                            px.val[2] = add_edit_u8(px.val[2], accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), invw);
+                        }
                         px.val[3] = v_alpha;
                         vst4_u8(dp + x * 4, px);
                     }
-                    const float fy = ynat_frac_[y], fy0 = 1.0f - fy;
+                    const float fy = yfr_p[y], fy0 = 1.0f - fy;
                     for (; x < x_enh_end; ++x) {
                         const int i = x * 4;
                         const float sb = float(sp[i + 0]), sg = float(sp[i + 1]), sr = float(sp[i + 2]);
                         const float sbs = sb * 0.02908872f, sgs = sg * 0.02908872f, srs = sr * 0.02908872f;
-                        const float fx = xnat_frac_[x], fx0 = 1.0f - fx;
-                        auto rw = [&](float pb, float pg, float pr, float spw) {
+                        const float fx = xfr_p[x], fx0 = 1.0f - fx;
+                        auto rf = [&](float pb, float pg, float pr) {
                             const float db = sbs - pb, dg = sgs - pg, dr = srs - pr;
-                            return spw / (1.0f + db * db + dg * dg + dr * dr);
+                            return 1.0f / (1.0f + db * db + dg * dg + dr * dr);
                         };
-                        const float w00 = rw(float(c0.lb[x]), float(c0.lg[x]), float(c0.lr[x]), fy0 * fx0);
-                        const float w01 = rw(float(c0.hb[x]), float(c0.hg[x]), float(c0.hr[x]), fy0 * fx);
-                        const float w10 = rw(float(c1.lb[x]), float(c1.lg[x]), float(c1.lr[x]), fy  * fx0);
-                        const float w11 = rw(float(c1.hb[x]), float(c1.hg[x]), float(c1.hr[x]), fy  * fx);
+                        const float r00 = rf(float(c0.lb[x]), float(c0.lg[x]), float(c0.lr[x]));
+                        const float r01 = rf(float(c0.hb[x]), float(c0.hg[x]), float(c0.hr[x]));
+                        const float r10 = rf(float(c1.lb[x]), float(c1.lg[x]), float(c1.lr[x]));
+                        const float r11 = rf(float(c1.hb[x]), float(c1.hg[x]), float(c1.hr[x]));
+                        const float w00 = fy0 * fx0 * r00;
+                        const float w01 = fy0 * fx  * r01;
+                        const float w10 = fy  * fx0 * r10;
+                        const float w11 = fy  * fx  * r11;
                         const float wsum = w00 + w01 + w10 + w11;
-                        const float invw = std::min(1.0f, wsum * 3.5f) / (wsum + 1e-6f);
-                        dp[i + 0] = add_edit_scalar(sb, (float(c0.elb[x])*w00 + float(c0.ehb[x])*w01 + float(c1.elb[x])*w10 + float(c1.ehb[x])*w11)*invw);
-                        dp[i + 1] = add_edit_scalar(sg, (float(c0.elg[x])*w00 + float(c0.ehg[x])*w01 + float(c1.elg[x])*w10 + float(c1.ehg[x])*w11)*invw);
-                        dp[i + 2] = add_edit_scalar(sr, (float(c0.elr[x])*w00 + float(c0.ehr[x])*w01 + float(c1.elr[x])*w10 + float(c1.ehr[x])*w11)*invw);
+                        float conf = std::min(1.0f, wsum * 3.5f);
+                        const float norm = 1.0f / (wsum + 1e-6f);
+                        float eb = (float(c0.elb[x])*w00 + float(c0.ehb[x])*w01 + float(c1.elb[x])*w10 + float(c1.ehb[x])*w11) * norm;
+                        float eg = (float(c0.elg[x])*w00 + float(c0.ehg[x])*w01 + float(c1.elg[x])*w10 + float(c1.ehg[x])*w11) * norm;
+                        float er = (float(c0.elr[x])*w00 + float(c0.ehr[x])*w01 + float(c1.elr[x])*w10 + float(c1.ehr[x])*w11) * norm;
+                        if (surf_lock > 0) {
+                            const float r_best = std::max({r00, r01, r10, r11});
+                            conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
+                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                            eb = ey + (eb - ey) * conf;
+                            eg = ey + (eg - ey) * conf;
+                            er = ey + (er - ey) * conf;
+                        }
+                        dp[i + 0] = add_edit_scalar(sb, eb * conf);
+                        dp[i + 1] = add_edit_scalar(sg, eg * conf);
+                        dp[i + 2] = add_edit_scalar(sr, er * conf);
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
@@ -2089,6 +2288,76 @@ private:
     static inline float32x4_t fast_rcp_f32(float32x4_t d) {
         float32x4_t e = vrecpeq_f32(d);
         return vmulq_f32(e, vrecpsq_f32(d, e));
+    }
+
+    // White-point scaled signed edit with monotonic C^1 highlight shoulder:
+    // - Dark scenes (wp <= 1): preserves 1:1 scene exposure while preventing black-level washout.
+    // - High-key scenes (wp > 1): preserves full wp scaling on negative contact-AO/structure edits,
+    //   rolls positive lift down to 0 by baseline pb >= 0.75 so bright highlights never blow out
+    //   even under 1.35x-1.75x boost, and soft-knees above 0.75 toward 0.96 ceiling.
+    static inline float32x4_t white_point_edit_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
+                                                   float32x4_t v_wp, float32x4_t v_inv_wp) {
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t v_eps = vdupq_n_f32(1e-6f);
+        const float wp_s = vgetq_lane_f32(v_wp, 0);
+        const bool hi_wp = (wp_s > 1.001f);
+        const float32x4_t v_knee = vdupq_n_f32(hi_wp ? 0.75f : 0.85f);
+        const float32x4_t v_ceil = vdupq_n_f32(hi_wp ? 0.96f : 1.0f);
+        const float32x4_t pn = vminq_f32(vmaxq_f32(vmulq_f32(pa, v_inv_wp), v_zero), v_one);
+        const float32x4_t xn = vminq_f32(vmaxq_f32(vaddq_f32(pn, h025), v_zero), v_one);
+        const float32x4_t d_raw = vsubq_f32(xn, pn);
+        float32x4_t eff_gain = v_wp;
+        float32x4_t hi_t = v_zero;
+        if (hi_wp) {
+            hi_t = vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(pb, vdupq_n_f32(0.25f)), 2.0f), v_zero), v_one);
+            const float32x4_t pos_gain = vmulq_f32(v_wp, vsubq_f32(v_one, hi_t));
+            eff_gain = vbslq_f32(vcgtq_f32(d_raw, v_zero), pos_gain, v_wp);
+        }
+        const float32x4_t d_scene = vmulq_f32(d_raw, eff_gain);
+        float32x4_t cand = vaddq_f32(pa, d_scene);
+        if (hi_wp) {
+            const float32x4_t pos_net = vmaxq_f32(v_zero, vsubq_f32(cand, pb));
+            cand = vbslq_f32(vcgtq_f32(cand, pb), vfmaq_f32(pb, pos_net, vsubq_f32(v_one, hi_t)), cand);
+        }
+        const float32x4_t base_k = vmaxq_f32(hi_wp ? pb : pa, v_knee);
+        const float32x4_t hr = vmaxq_f32(v_zero, vsubq_f32(v_ceil, base_k));
+        const float32x4_t ex = vmaxq_f32(v_zero, vsubq_f32(cand, base_k));
+        const float32x4_t soft = vaddq_f32(base_k, vmulq_f32(vmulq_f32(hr, ex), fast_rcp_f32(vaddq_f32(vaddq_f32(hr, ex), v_eps))));
+        const uint32x4_t pos_cond = hi_wp ? vcgtq_f32(cand, pb) : vcgtq_f32(d_scene, v_zero);
+        const uint32x4_t use_soft = vandq_u32(pos_cond, vcgtq_f32(cand, v_knee));
+        const float32x4_t clamped = vminq_f32(vmaxq_f32(cand, v_zero), v_one);
+        return vsubq_f32(vbslq_f32(use_soft, soft, clamped), pb);
+    }
+
+    static inline float white_point_edit_scalar(float pa, float pb, float h025, float wp, float inv_wp) {
+        const bool hi_wp = (wp > 1.001f);
+        const float knee = hi_wp ? 0.75f : 0.85f;
+        const float ceil_v = hi_wp ? 0.96f : 1.0f;
+        const float pn = std::clamp(pa * inv_wp, 0.0f, 1.0f);
+        const float xn = std::clamp(pn + h025, 0.0f, 1.0f);
+        const float d_raw = xn - pn;
+        float eff_gain = wp;
+        float hi_t = 0.0f;
+        if (hi_wp) {
+            hi_t = std::clamp((pb - 0.25f) * 2.0f, 0.0f, 1.0f);
+            if (d_raw > 0.0f) eff_gain = wp * (1.0f - hi_t);
+        }
+        const float d_scene = d_raw * eff_gain;
+        float cand = pa + d_scene;
+        if (hi_wp && cand > pb) {
+            cand = pb + (cand - pb) * (1.0f - hi_t);
+        }
+        float out;
+        if ((hi_wp ? (cand > pb) : (d_scene > 0.0f)) && cand > knee) {
+            const float base_k = std::max(hi_wp ? pb : pa, knee);
+            const float hr = std::max(0.0f, ceil_v - base_k);
+            const float ex = std::max(0.0f, cand - base_k);
+            out = base_k + (hr * ex) / (hr + ex + 1e-6f);
+        } else {
+            out = std::clamp(cand, 0.0f, 1.0f);
+        }
+        return out - pb;
     }
 
     static inline float32x4_t fast_sigmoid_f32(float32x4_t x) {
@@ -2142,6 +2411,9 @@ private:
         const float sc = W_.out_scale;
         const float sc025 = 0.25f * sc;
         const float zp = float(W_.out_zp);
+        const bool custom_wp = has_custom_white_point();
+        const float wp = white_point_scale_;
+        const float inv_wp = 1.0f / wp;
 #ifdef HEXEN_FIDELITY
         trace_alpha.assign(size_t(grid_h_)*grid_w_,0.f);
         trace_history=use_temp;
@@ -2153,6 +2425,8 @@ private:
             const float32x4_t v_zp = vdupq_n_f32(zp);
             const float32x4_t v_sc025 = vdupq_n_f32(sc025);
             const float32x4_t v_sc = vdupq_n_f32(sc);
+            const float32x4_t v_wp = vdupq_n_f32(wp);
+            const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
             const float32x4_t v_zero = vdupq_n_f32(0.0f);
             const float32x4_t v_one = vdupq_n_f32(1.0f);
             const float32x4_t v_35 = vdupq_n_f32(35.0f);
@@ -2182,9 +2456,16 @@ private:
                     auto proc4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2, uint16x4_t q3) {
                         float32x4x3_t pa = vld3q_f32(padd + (c + off) * 3);
                         float32x4x3_t pb = (add_proxy_ptr == base_proxy_ptr) ? pa : vld3q_f32(pbas + (c + off) * 3);
-                        float32x4_t er = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0, v_sc025)), v_zero), v_one), pb.val[0]);
-                        float32x4_t eg = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1, v_sc025)), v_zero), v_one), pb.val[1]);
-                        float32x4_t eb = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[2], deq4(q2, v_sc025)), v_zero), v_one), pb.val[2]);
+                        float32x4_t er, eg, eb;
+                        if (custom_wp) {
+                            er = white_point_edit_f32(pa.val[0], pb.val[0], deq4(q0, v_sc025), v_wp, v_inv_wp);
+                            eg = white_point_edit_f32(pa.val[1], pb.val[1], deq4(q1, v_sc025), v_wp, v_inv_wp);
+                            eb = white_point_edit_f32(pa.val[2], pb.val[2], deq4(q2, v_sc025), v_wp, v_inv_wp);
+                        } else {
+                            er = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0, v_sc025)), v_zero), v_one), pb.val[0]);
+                            eg = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1, v_sc025)), v_zero), v_one), pb.val[1]);
+                            eb = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[2], deq4(q2, v_sc025)), v_zero), v_one), pb.val[2]);
+                        }
                         const int sx = Warp ? c + off - dx : c + off;
                         if (valid_row && (!Warp || (sx > -4 && sx < grid_w_))) {
                             float32x4x3_t pp, pe;
@@ -2245,9 +2526,16 @@ private:
                     const float h2 = (float(qrow[c * 4 + 2]) - zp) * sc025;
                     const float h3 = (float(qrow[c * 4 + 3]) - zp) * sc;
                     const float p0r = pbas[c * 3 + 0], p0g = pbas[c * 3 + 1], p0b = pbas[c * 3 + 2];
-                    float er = std::clamp(padd[c * 3 + 0] + h0, 0.0f, 1.0f) - p0r;
-                    float eg = std::clamp(padd[c * 3 + 1] + h1, 0.0f, 1.0f) - p0g;
-                    float eb = std::clamp(padd[c * 3 + 2] + h2, 0.0f, 1.0f) - p0b;
+                    float er, eg, eb;
+                    if (custom_wp) {
+                        er = white_point_edit_scalar(padd[c * 3 + 0], p0r, h0, wp, inv_wp);
+                        eg = white_point_edit_scalar(padd[c * 3 + 1], p0g, h1, wp, inv_wp);
+                        eb = white_point_edit_scalar(padd[c * 3 + 2], p0b, h2, wp, inv_wp);
+                    } else {
+                        er = std::clamp(padd[c * 3 + 0] + h0, 0.0f, 1.0f) - p0r;
+                        eg = std::clamp(padd[c * 3 + 1] + h1, 0.0f, 1.0f) - p0g;
+                        eb = std::clamp(padd[c * 3 + 2] + h2, 0.0f, 1.0f) - p0b;
+                    }
                     const int sx = Warp ? c - dx : c;
                     if (valid_row && (!Warp || (sx >= 0 && sx < grid_w_))) {
                         const float md = std::fabs(p0r - pprx[sx * 3 + 0]) + std::fabs(p0g - pprx[sx * 3 + 1]) + std::fabs(p0b - pprx[sx * 3 + 2]);
@@ -2869,7 +3157,7 @@ private:
     bool is_pure_ = false;
     int grid_w_ = 640, grid_h_ = 360, field_w_ = 640, field_h_ = 384, core_h_ = 96, core_w_ = 160;
     CpuWeights W_{};
-    Slot slots_[2];
+    std::vector<Slot> slots_;
     std::vector<__fp16> noise_;
     std::vector<__fp16> buf_half_a_, buf_half_b_;
     std::vector<__fp16> buf_y_, buf_q_, buf_k_, buf_v_;
@@ -2912,6 +3200,10 @@ private:
     bool temporal_sigmoid_skip_ = true;
     bool fast_host_pipeline_ = true;
     bool fast_npu_lift_ = true;
+    float white_point_scale_ = 1.0f;
+    float nr_style_ = 0.0f;
+    float nr_tone_ = 1.0f;
+    float nr_structure_ = 1.0f;
     mutable std::atomic<uint64_t> sig_skip_eligible_groups_{0};
     mutable std::atomic<uint64_t> sig_skip_total_groups_{0};
 
@@ -2922,6 +3214,9 @@ private:
     std::vector<int> ynat_lo_, ynat_hi_, xnat_lo_, xnat_hi_;
     std::vector<float> ynat_frac_, xnat_frac_, xnat_frac0_;
     std::vector<__fp16> xnat_frac_h_, xnat_frac0_h_;
+    mutable std::vector<int> ysh_lo_, ysh_hi_, xsh_lo_, xsh_hi_;
+    mutable std::vector<float> ysh_frac_, xsh_frac_, xsh_frac0_;
+    mutable std::vector<__fp16> xsh_frac_h_, xsh_frac0_h_;
 
     // A four-pixel group usually spans <=4 consecutive grid columns, so
     // two byte shuffles per channel can gather both neighbours from one LD3.
@@ -2932,15 +3227,15 @@ private:
     };
     mutable std::vector<ComposeColumns> compose_columns_;
 
-    void prepare_compose_columns(int dx, int first, int end) const {
+    void prepare_compose_columns(const int* xlo_axis, const int* xhi_axis, int dx, int first, int end) const {
         if (compose_columns_.size() < size_t(end / 4)) compose_columns_.resize(end / 4);
         // Each lane selects the four bytes of one float. Replicate
         // 4 * relative_column into each byte, then add the byte index.
         const uint8x16_t bytes = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
         for (int x = first; x + 4 <= end; x += 4) {
             auto& group = compose_columns_[x / 4];
-            const int base = std::clamp(xnat_lo_[x] - dx, 0, grid_w_ - 4);
-            const int last = std::clamp(xnat_hi_[x + 3] - dx, 0, grid_w_ - 1);
+            const int base = std::clamp(xlo_axis[x] - dx, 0, grid_w_ - 4);
+            const int last = std::clamp(xhi_axis[x + 3] - dx, 0, grid_w_ - 1);
             if (last - base >= 4) { // Wide gathers use the scalar fallback.
                 group.offset = -1;
                 continue;
@@ -2951,21 +3246,21 @@ private:
                 rel = vminq_s32(vmaxq_s32(rel, vdupq_n_s32(0)), vdupq_n_s32(3));
                 return vaddq_u8(bytes, vreinterpretq_u8_s32(vmulq_n_s32(rel, 0x04040404)));
             };
-            group.lo = indices(xnat_lo_.data());
-            group.hi = indices(xnat_hi_.data());
+            group.lo = indices(xlo_axis);
+            group.hi = indices(xhi_axis);
         }
     }
 
     // Expand FP16 neighbours eight pixels at a time. Each lane needs the
     // two little-endian bytes at 2*column and 2*column+1. For severe
     // downscaling the eight pixels may span more than one table.
-    void prepare_native_columns(int dx, int first, int end) const {
+    void prepare_native_columns(const int* xlo_axis, const int* xhi_axis, int dx, int first, int end) const {
         if (compose_columns_.size() < size_t(end / 8)) compose_columns_.resize(end / 8);
         const uint8x16_t bytes = {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1};
         for (int x = first; x + 8 <= end; x += 8) {
             auto& group = compose_columns_[x / 8];
-            const int left = std::clamp(xnat_lo_[x] - dx, 0, grid_w_ - 1);
-            const int last = std::clamp(xnat_hi_[x+7] - dx, 0, grid_w_ - 1);
+            const int left = std::clamp(xlo_axis[x] - dx, 0, grid_w_ - 1);
+            const int last = std::clamp(xhi_axis[x+7] - dx, 0, grid_w_ - 1);
             if (last-left >= 8) {
                 group.offset = -1;
                 continue;
@@ -2982,8 +3277,8 @@ private:
                 rel = vminq_s16(vmaxq_s16(rel,vdupq_n_s16(0)),vdupq_n_s16(width-1));
                 return vaddq_u8(bytes,vreinterpretq_u8_s16(vmulq_n_s16(rel,0x0202)));
             };
-            group.lo = indices(xnat_lo_.data());
-            group.hi = indices(xnat_hi_.data());
+            group.lo = indices(xlo_axis);
+            group.hi = indices(xhi_axis);
         }
     }
 

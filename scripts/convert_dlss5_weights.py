@@ -66,7 +66,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import matches_portable_build, warn_if_insufficient
+from nrprobe.dependency_check import detect_host_htp_arch, matches_portable_build, warn_if_insufficient
 from nrprobe.dlss5_extractor import (
     decode_dlss5_from_view,
     load_calibration_frames,
@@ -74,6 +74,7 @@ from nrprobe.dlss5_extractor import (
 )
 from scripts import export_teacher_tiers as tiers
 from scripts import attention_modes
+from scripts import dragonfly_v81
 from scripts import export_teacher_v35_exact as v35
 from scripts import export_teacher_v35_preseta as v35a
 
@@ -393,6 +394,10 @@ def export_unified_bundle(
     attention: str = "stock",
     tuned_strips: bool = True,
     partition_a640: bool = True,
+    partition_b960: bool = True,
+    htp_arch: str = "auto",
+    vtcm_mb: int | None = None,
+    finalize_order: str = "ascending",
 ) -> dict:
     """Export all requested resolution graphs + unified_manifest.json + session.json (preset-a or preset-b)."""
     if out_dir.exists() and any(out_dir.iterdir()):
@@ -444,6 +449,18 @@ def export_unified_bundle(
         f"(mode={calib_mode}, synth={synth_n}, margin={eff_margin*100:.1f}%)",
         flush=True,
     )
+
+    host_arch = detect_host_htp_arch()
+    target_arch = host_arch if htp_arch == "auto" else htp_arch.lower()
+    is_v73 = (target_arch == "v73")
+    eff_vtcm_mb = int(vtcm_mb) if vtcm_mb is not None else 8
+    hw_target = dragonfly_v81.get_target_spec(target_arch, vtcm_mb=eff_vtcm_mb)
+    if is_v73:
+        print(
+            f"[convert] Snapdragon X / Hexagon V73 target active (vtcm={eff_vtcm_mb} MiB, dlbc=off, "
+            f"offline_cross={host_arch != target_arch})",
+            flush=True,
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     graphs_root = out_dir / "graphs"
@@ -536,7 +553,7 @@ def export_unified_bundle(
         ranges = pad_ranges_margin(ranges_raw, eff_margin)
 
         gdir = graphs_root / gname
-        short_320 = pb_short_320 and not is_preseta and rk == "320" and wbits_vit == 4
+        short_320 = pb_short_320 and not is_preseta and rk == "320"
         if is_preseta:
             pa_kwargs: dict = {}
             if fw >= 640:
@@ -590,29 +607,62 @@ def export_unified_bundle(
             and is_preseta
             and rk == "640"
             and tuned_strips
-            and profile_name == "unified"
-            and not include_4k_tiled
             and attention == "stock"
-            and wbits_vit == 4
-            and eff_wbits_512 == 8
+        )
+        use_b960_partition = (
+            partition_b960
+            and (not is_preseta)
+            and fw >= 960
+            and tuned_strips
+            and attention == "stock"
         )
         if use_a640_partition:
             partition_names, part_specs, node_count, schedule = attention_modes.partition_preseta_a640(
                 gdir, graphs_root, gname
             )
-        elif (tuned_strips and profile_name == "unified" and not include_4k_tiled
-                and attention == "stock" and wbits_vit == 4 and eff_wbits_512 == 8
-                and (key == "a512" or key in attention_modes.STOCK_SCHEDULES)):
+        elif use_b960_partition:
+            partition_names, part_specs, node_count, schedule = attention_modes.partition_presetb_highres(
+                gdir, graphs_root, gname,
+                cuts=attention_modes.B960_O3EDGES_CUTS,
+                core_opt_level=2,
+                schedule_name=f"partition-b{rk}-o3edges",
+            )
+        elif (tuned_strips
+                and (key == "a512" or key in attention_modes.STOCK_SCHEDULES)
+                and not (key == "a640" and attention != "stock")):
             node_count, schedule = attention_modes.tune_stock_graph(gdir, key)
         if attention != "stock":
             node_count = attention_modes.apply_graph(gdir, resolved_preset, attention, graph_opt_level)
+
+        # Pre-compile Dragonfly V81/V73 architectural lint gate on every physical emitted graph.
+        peak_colive_mib = 0.0
+        if partition_names:
+            for spec in part_specs:
+                if is_v73:
+                    spec["graph_options"]["dlbc"] = False
+                pdir = out_dir / spec["graph"]
+                p_ns, p_ts = attention_modes.load_graph(pdir)
+                lrep = dragonfly_v81.lint_graph(
+                    p_ns, p_ts, opt_level=int(spec["graph_options"]["opt_level"]), is_monolith_a640=False, target=hw_target
+                )
+                if not lrep["ok"]:
+                    raise RuntimeError(f"V81 lint failed for {spec['name']}: {lrep['findings']}")
+                peak_colive_mib = max(peak_colive_mib, float(lrep["peak_colive_mib"]))
+        else:
+            g_ns, g_ts = attention_modes.load_graph(gdir)
+            lrep = dragonfly_v81.lint_graph(
+                g_ns, g_ts, opt_level=int(graph_opt_level), is_monolith_a640=(is_preseta and rk == "640"), target=hw_target
+            )
+            if not lrep["ok"]:
+                raise RuntimeError(f"V81 lint failed for {gname}: {lrep['findings']}")
+            peak_colive_mib = float(lrep["peak_colive_mib"])
 
         wbin_rel = f"weights_{gname}.bin"
         tiers.write_weight_pack_v2(
             out_dir / wbin_rel, "pure", W, H, fw, fh, lvls[1][0], lvls[1][1],
             ws_eq, in_enc, out_enc,
         )
-        dlbc_on = (rk not in ("288", "320"))
+        dlbc_on = (not is_v73) and (rk not in ("288", "320"))
         if partition_names:
             session_graphs.extend(part_specs)
         else:
@@ -639,6 +689,8 @@ def export_unified_bundle(
             **({"partition_graphs": partition_names} if partition_names else {}),
             **({"schedule": schedule} if schedule else {}),
             **({"full_res_strip_rows": 2} if short_320 else {}),
+            "v81_lint_ok": True,
+            "v81_peak_colive_mib": round(peak_colive_mib, 3),
             "nodes": node_count,
             "params_m": round(b.param_count / 1e6, 2),
             "gop": round(2.0 * b.mac_count / 1e9, 2),
@@ -660,13 +712,39 @@ def export_unified_bundle(
     def_g = next((g for g in manifest_graphs if g["res_key"] == def_rk), manifest_graphs[0])
     shutil.copy2(out_dir / def_g["weights_file"], out_dir / "cpu_front_back_weights.bin")
 
+    if finalize_order == "highres-first":
+        # Keep UI manifest order ascending while finalizing highest-resolution graphs first in context.bin
+        # (preserving stage p0..pN order within any partitioned logical graph).
+        def _graph_res_width(spec: dict) -> int:
+            nm = spec.get("name", "")
+            parts = nm.split("_")
+            if len(parts) >= 2 and parts[1].isdigit():
+                return RES_SPECS.get(parts[1], (0, 0, 0, 0))[0]
+            return 0
+
+        grouped: list[tuple[int, list[dict]]] = []
+        for spec in session_graphs:
+            w_key = _graph_res_width(spec)
+            if grouped and grouped[-1][0] == w_key:
+                grouped[-1][1].append(spec)
+            else:
+                grouped.append((w_key, [spec]))
+        grouped.sort(key=lambda item: -item[0])
+        session_graphs = [s for _, items in grouped for s in items]
+
+    ctx_opts: dict = {"weight_sharing": False}
+    if target_arch != host_arch:
+        ctx_opts["offline_htp_arch"] = 73 if is_v73 else 81
+
     session = {
         "format": "dlss5_hexagon_unified_v1",
         "preset": resolved_preset,
+        "target_htp_arch": target_arch,
+        "finalize_order": finalize_order,
         "share_mode": "same_name",
-        "context_options": {"weight_sharing": False},
+        "context_options": ctx_opts,
         "graph_options": {
-            "vtcm_mb": 8,
+            "vtcm_mb": eff_vtcm_mb,
             "opt_level": 3,
             "rpc_polling_us": 1000,
             "dcvs_burst": True,
@@ -687,6 +765,8 @@ def export_unified_bundle(
         "format": "dlss5_hexagon_unified_v1",
         "preset": resolved_preset,
         "profile": profile_name,
+        "target_htp_arch": target_arch,
+        "finalize_order": finalize_order,
         "attention": attention,
         "wbits_vit": wbits_vit,
         "wbits_512": eff_wbits_512,
@@ -717,7 +797,12 @@ def main() -> None:
     ap.add_argument(
         "--partition-a640", action=argparse.BooleanOptionalAction, default=True,
         help="Partition unified stock Preset A 640x360 into 7 zero-copy ION stages with O=3 boundary + O=2 interior "
-             "(~79 ms, 0 MiB spill, 2.7x faster compile; use --no-partition-a640 for monolithic O=2).",
+             "(~76-79 ms, 0 MiB spill, 2.7x faster compile; use --no-partition-a640 for monolithic O=2).",
+    )
+    ap.add_argument(
+        "--partition-b960", action=argparse.BooleanOptionalAction, default=True,
+        help="Partition high-res Preset B >=960x540 (ref4k) into 5 zero-copy ION stages with O=3 boundary + O=2 core "
+             "(49.7 ms vs 91.4 ms monolith, -45.6%% / 1.84x faster, bit-exact U16; use --no-partition-b960 for monolithic O=2).",
     )
     ap.add_argument(
         "--weights", "-w", type=Path, required=True,
@@ -781,6 +866,24 @@ def main() -> None:
         help="Compile context.bin on Hexagon V81 but skip post-compile live latency benchmark.",
     )
     ap.add_argument("--bench-runs", type=int, default=25, help="Benchmark iterations per graph/chain.")
+    ap.add_argument(
+        "--htp-arch",
+        choices=["auto", "v81", "v73"],
+        default="auto",
+        help="Target Hexagon HTP arch: auto (detect host V81/V73), v81 (Snapdragon X2), or v73 (Snapdragon X1 Community Preview).",
+    )
+    ap.add_argument(
+        "--vtcm-mb",
+        choices=["auto", "4", "8"],
+        default="auto",
+        help="VTCM size budget in MiB (auto=8 MiB with runtime auto-clamp on 4 MiB X1 SKUs).",
+    )
+    ap.add_argument(
+        "--finalize-order",
+        choices=["ascending", "highres-first"],
+        default="ascending",
+        help="Graph finalization order inside context.bin (ascending default; highres-first prioritizes 640/512 throughput).",
+    )
     ap.add_argument("--skip-dep-check", action="store_true", help="Skip startup driver, QAIRT runtime, & dependency version audit.")
     args = ap.parse_args()
 
@@ -800,9 +903,15 @@ def main() -> None:
     alpha_vit = 0.0 if wbits_vit == 4 else prof["alpha_vit"]
 
     sdk_lib_dir = discover_qnn_sdk(args.qnn_sdk)
+    host_arch = detect_host_htp_arch()
+    target_arch = host_arch if args.htp_arch == "auto" else args.htp_arch
+    is_offline_cross = (target_arch != host_arch)
+    vtcm_override = None if args.vtcm_mb == "auto" else int(args.vtcm_mb)
     presets_to_run = ["preset-b", "preset-a"] if args.preset == "both" else [args.preset]
     built_outputs: list[Path] = []
     suffix = "4k_ref" if args.profile == "ref4k" else "unified"
+    if is_offline_cross:
+        suffix += f"_{target_arch}"
     if args.pb_short_320 is False:
         suffix += "_legacy320"
     suffix += attention_modes.suffix(args.attention)
@@ -848,16 +957,25 @@ def main() -> None:
                 pb_short_320=args.pb_short_320 is not False,
                 attention=args.attention, tuned_strips=args.tuned_strips,
                 partition_a640=args.partition_a640,
+                partition_b960=args.partition_b960,
+                htp_arch=target_arch, vtcm_mb=vtcm_override,
+                finalize_order=args.finalize_order,
             )
 
             if not args.export_only:
                 exe = ensure_unified_compiler(sdk_lib_dir)
-                print(f"[compile] Compiling {len(cur_res)} logical grids...", flush=True)
+                print(f"[compile] Compiling {len(cur_res)} logical grids (target={target_arch})...", flush=True)
                 env = {**os.environ, "QAIRT_SDK_ROOT": str(sdk_lib_dir.resolve())}
                 subprocess.run([str(exe), str(staged), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
                 if not (staged / "context/context.bin").stat().st_size:
                     raise RuntimeError("Compiler returned an empty context")
-                if not args.skip_bench:
+                if is_offline_cross:
+                    print(
+                        f"[compile] Offline {target_arch.upper()} context.bin compiled and inspected cleanly; "
+                        f"skipping live --bench-multi on {host_arch.upper()} host.",
+                        flush=True,
+                    )
+                elif not args.skip_bench:
                     print("[bench] Benchmarking 1x graphs and 2x chains...", flush=True)
                     subprocess.run([str(exe), str(staged), "--bench-multi", str(args.bench_runs)],
                                    check=True, cwd=str(ROOT), env=env)

@@ -88,6 +88,11 @@ def check_git_candidates(root: Path) -> None:
         return [name.decode("utf-8") for name in raw.split(b"\0") if name]
 
     for rel in names("ls-files", "--cached", "--others", "--exclude-standard"):
+        if rel.lower() == "handoff.md":
+            raise RuntimeError(
+                f"Unarchived root handoff file '{rel}' found. Back it up transactionally into results/handoffs/ first: "
+                r".\.venv\Scripts\python.exe -m scripts.handoff_report --backup-root"
+            )
         path = root / rel
         if path.is_symlink():
             raise RuntimeError(f"Linked Git entry: {rel}")

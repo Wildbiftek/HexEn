@@ -6,12 +6,44 @@
 #include <cstdio>
 #include <cwchar>
 #include <vector>
+#include <atomic>
+#include <thread>
+
+// Optional x64 workload for Windows on Arm. Workers touch only their own
+// state and sleep between bursts. Always stop them on error or window close.
+struct GameLoad {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    void start() {
+        for (unsigned i=0;i<12;++i) workers.emplace_back([this,i] {
+            volatile unsigned checksum=i+1;
+            LARGE_INTEGER freq{}, t0{}, t1{};
+            QueryPerformanceFrequency(&freq);
+            while (!stop.load(std::memory_order_relaxed)) {
+                QueryPerformanceCounter(&t0);
+                do {
+                    unsigned n=checksum;
+                    for (int j=0;j<4096;++j) n=(n^(n>>11))*1664525u+1013904223u;
+                    checksum=n;
+                    QueryPerformanceCounter(&t1);
+                } while (t1.QuadPart-t0.QuadPart < freq.QuadPart/200 && !stop.load(std::memory_order_relaxed));
+                Sleep(2+i%3);
+            }
+        });
+    }
+    ~GameLoad() {
+        stop=true;
+        for(auto& t:workers) t.join();
+    }
+};
 using Microsoft::WRL::ComPtr;
 
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     const bool pacing = std::wcscmp(argv[1], L"pacing") == 0;
-    const bool scroll = std::wcscmp(argv[1], L"scroll") == 0;
+    const bool mixed = std::wcscmp(argv[1], L"repeats")==0;
+    const bool busy = mixed || std::wcscmp(argv[1], L"busy")==0;
+    const bool scroll = busy || std::wcscmp(argv[1], L"scroll") == 0;
     const bool flip = scroll || pacing || std::wcscmp(argv[1], L"flip") == 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const int w=scroll ? 2880 : 960, h=scroll ? 1800 : 540;
@@ -62,10 +94,16 @@ int wmain(int argc, wchar_t** argv) {
     ShowWindow(target, SW_SHOWNOACTIVATE);
     std::printf("%llu\n", (unsigned long long)(uintptr_t)target);
     std::fflush(stdout);
+    GameLoad load;
+    if (busy) load.start();
+    LARGE_INTEGER freq{},stamp{};
+    QueryPerformanceFrequency(&freq);
+    std::vector<LONGLONG> starts;
+    starts.reserve(20000);
     const auto start = GetTickCount64();
     unsigned frame = 0;
     MSG msg{};
-    while (IsWindow(target) && GetTickCount64()-start < 30000) {
+    while (IsWindow(target) && GetTickCount64()-start < (busy ? 120000 : 30000)) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!IsWindow(target)) break;
         // A slow triangle wave gives the idle detector real, low-contrast changes.
@@ -82,12 +120,21 @@ int wmain(int argc, wchar_t** argv) {
         }
         const float color[4]{.12f, .16f + phase*.006f, .29f + phase*.005f, 1.f};
         if (scroll) {
-            const UINT x=(frame++*6)%1024;
+            // Submit a visually identical frame after every three moves.
+            const UINT x=((mixed ? frame-frame/4 : frame)*6)%1024;
+            ++frame;
             const D3D11_BOX box{x,0,0,x+UINT(w),UINT(h),1};
             ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&box);
         } else ctx->ClearRenderTargetView(view.Get(), color);
         if (FAILED(chain->Present(slow ? 4 : 1,0))) return 6;
+        if (busy) {
+            QueryPerformanceCounter(&stamp);
+            starts.push_back(stamp.QuadPart);
+        }
     }
     if (IsWindow(target)) DestroyWindow(target);
+    if (busy) {
+        for (auto tick:starts) std::printf("%.6f\n",double(tick)/freq.QuadPart);
+    }
     return 0;
 }

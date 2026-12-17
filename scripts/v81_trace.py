@@ -99,7 +99,7 @@ def _classify_role(source, qnn_op_type):
         return "input_output"
     if re.search(r"_(qr1|qt1|qr2)$", source):
         return "q_pack"
-    if re.search(r"_(kr1|kt1|kr2)$", source):
+    if re.search(r"_(kr1|kt1|kr2|k[01]_(?:Reshape|Transpose))$", source):
         return "k_pack"
     if re.search(r"_(vr1|vt1|vr2)$", source):
         return "v_pack"
@@ -149,6 +149,11 @@ def _stall_breakdown(occupancy, ticks):
     )
 
 
+def width_proxy(dims):
+    """Logical width heuristic, not a physical tile split counter."""
+    return isinstance(dims,list) and len(dims)==4 and dims[2]>8 and dims[2]%32!=0
+
+
 def aggregate(blob,graph):
     header=blob[:4096]
     match=re.search(rb'"model_id"\s*:\s*"([^"]+)"',header)
@@ -168,6 +173,7 @@ def aggregate(blob,graph):
     crouton_roles=defaultdict(lambda: defaultdict(Counter))
     hvx_pieces=defaultdict(lambda: dict(pieces=0,work=0,path=0,subrow_split=False,dims=Counter()))
     count=0
+    width_work=0
     for r in rows(blob,"htp_op_instances"):
         count+=1
         lane=lanes[r["tid"]]
@@ -197,8 +203,9 @@ def aggregate(blob,graph):
             dims=r.get("dims")
             if isinstance(dims,list) and len(dims)==4:
                 wrec["dims"][str(dims)]+=1
-                if dims[2]>8 and dims[2]%32!=0:
+                if width_proxy(dims):
                     wrec["subrow_split"]=True
+                    width_work+=length
         k=(source,r["qnn_op_type"],op,lane)
         g=groups[k]
         g["instances"]+=1
@@ -246,6 +253,8 @@ def aggregate(blob,graph):
         hvx_waves=dict(
             weighted_wave_efficiency=(weighted_wave/total_hvx_work) if total_hvx_work else 1.0,
             total_hvx_work_cycles=total_hvx_work,
+            # Keep the original group-level flag for historical reports.
+            width_proxy_work_pct=100*width_work/total_hvx_work if total_hvx_work else None,
             subrow_split_work_cycles=subrow_work,
             subrow_split_work_pct=(100*subrow_work/total_hvx_work) if total_hvx_work else 0.0,
             worst_wave_ops=low_wave[:12],
@@ -304,7 +313,7 @@ def norm_changes(before, after):
     return sorted(changes, key=lambda row: -abs(row["path_delta"] or 0))
 
 
-def trace_report(paths,output,labels=None):
+def trace_report(paths,output,labels=None,*,overlap_by_key=None):
     """Generate a local comparison. Multiple implementations can correspond to each source op."""
     import html
     import os
@@ -332,6 +341,11 @@ def trace_report(paths,output,labels=None):
         stalls=df.get("stall_breakdown") or _stall_breakdown(occupancy,ticks)
         roles=df.get("crouton_roles") or {}
         waves=df.get("hvx_waves") or {}
+        if overlap_by_key is not None:
+            audit=overlap_by_key[summary["key"]]
+            q.require(audit["timeline"]==ticks and audit["binary"]==report["identity"]["binary"],
+                      "Unmatched overlap report")
+            waves=dict(waves,width_proxy_work_pct=audit["width_proxy_pct"])
         def _tax(role_names):
             return sum(roles.get(rn,{}).get(im,{}).get("path",0)
                        for rn in role_names for im in ("force_crouton","force_flat","transpose_2d"))
@@ -348,13 +362,17 @@ def trace_report(paths,output,labels=None):
                   DMA_pct=sum(100*v/ticks for k,v in occupancy.items() if "DMA" in k),
                   DMA_only_pct=stalls["DMA_only_pct"],
                   wave_eff_pct=100*waves.get("weighted_wave_efficiency",1.0),
-                  subrow_split_pct=waves.get("subrow_split_work_pct",0.0),
+                  subrow_split_pct=waves.get("subrow_split_work_pct"),
+                  width_proxy_pct=waves.get("width_proxy_work_pct"),
                   qk_layout_tax_pct=100*_tax(("k_pack","qk_matmul"))/ticks,
                   pv_layout_tax_pct=100*_tax(("v_pack","pv_matmul"))/ticks,
                   file=os.path.relpath(p/"optrace/decoded_qnn_htp_analysis_summary.html",output.parent).replace(os.sep,"/"))
         for typ in ("L2Norm","MatMul","Transpose"):
             row=next((r for r in summary["source_types"] if r["op"]==typ),None)
             data[typ+"_path_pct"]=None if not row else row["percent_dominant_path_cycles_htp_0"]
+        if overlap_by_key is not None:
+            for field in ("HVX_during_HMX","HVX_outside_HMX","eight_during_HMX_pct"):
+                data[field]=audit[field]
         metrics.append(data)
         dragonfly_runs.append(dict(
             label=label,
@@ -433,23 +451,24 @@ def trace_report(paths,output,labels=None):
             cyc=sum(run["roles"].get(rn,{}).get(impl_name,{}).get("path",0) for rn in role_names)
             return 100.0*cyc/max(run["ticks"],1)
         specs=[
-            ("Q·Kᵀ layout tax %", lambda r: r["qk_tax"]),
-            ("P·V Crouton bounce tax %", lambda r: r["pv_tax"]),
+            ("Q·Kᵀ layout share %", lambda r: r["qk_tax"]),
+            ("P·V layout share %", lambda r: r["pv_tax"]),
             ("Q·Kᵀ Transpose.2D path %", lambda r: role_impl_pct(r,("k_pack","qk_matmul"),"transpose_2d")),
             ("P·V ForceFormat_Flat path %", lambda r: role_impl_pct(r,("v_pack","pv_matmul"),"force_flat")),
             ("P·V ForceFormat_Crouton path %", lambda r: role_impl_pct(r,("v_pack","pv_matmul"),"force_crouton")),
-            ("HVX-only stall %", lambda r: r["stalls"]["HVX_only_pct"]),
-            ("HMX-only stall %", lambda r: r["stalls"]["HMX_only_pct"]),
+            ("HVX-only time %", lambda r: r["stalls"]["HVX_only_pct"]),
+            ("HMX-only time %", lambda r: r["stalls"]["HMX_only_pct"]),
             ("HVX+HMX overlap %", lambda r: r["stalls"]["HVX_HMX_overlap_pct"]),
-            ("DMA-only stall %", lambda r: r["stalls"]["DMA_only_pct"]),
+            ("DMA-only time %", lambda r: r["stalls"]["DMA_only_pct"]),
             ("8-HVX wave efficiency %", lambda r: 100.0*r["waves"].get("weighted_wave_efficiency",1.0)),
-            ("Sub-row Crouton split work %", lambda r: r["waves"].get("subrow_split_work_pct",0.0)),
+            ("Width proxy, grouped work %", lambda r: r["waves"].get("subrow_split_work_pct",0.0)),
+            ("Width proxy, individual work %", lambda r: r["waves"].get("width_proxy_work_pct")),
         ]
         rows=[]
         for title,fn in specs:
             rows.append("<tr><th>"+text(title)+"</th>"+"".join("<td>"+number(fn(r))+"</td>" for r in dragonfly_runs)+"</tr>")
         return ('<h2>Dragonfly V81 hardware breakdown</h2>'
-                '<p>Separates Q·Kᵀ vs P·V Crouton/Flat/Transpose.2D dominant-path taxes, HVX/HMX/DMA execution overlap, '
+                '<p>Separates Q·Kᵀ vs P·V Crouton/Flat/Transpose.2D dominant-path shares, HVX/HMX/DMA execution overlap, '
                 'and 8-HVX wave packing efficiency from the decoded QHAS timeline.</p>'
                 '<section><table><tr><th>Hardware Metric</th>'+links+'</tr>'+"".join(rows)+'</table></section>')
     options="".join(f'<option value="{i}">{text(d["label"])}</option>' for i,d in enumerate(metrics))

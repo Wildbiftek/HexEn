@@ -12,6 +12,56 @@ static void check(bool ok, const char *msg) {
         throw std::runtime_error(msg);
 }
 
+static void check_pool_transitions() {
+    for(int n : {1,2,4,8,12}) {
+        returnal_fast::ThreadPool pool(n);
+        std::atomic<int> hits[12]{};
+        for(int i=0;i<12;++i) hits[i]=0;
+        std::atomic<int> active{0}, peak{0};
+        for(int k=0;k<512;++k) {
+            const bool share=(k%5)!=0;
+            pool.set_share_cpu(share);
+            pool.parallel_for([&](int i,int count) {
+                check(count==n && i>=0 && i<count,"bad cooperative band");
+                ++hits[i];
+                int used=++active;
+                int old=peak.load();
+                if(share) while(old<used && !peak.compare_exchange_weak(old,used)) {}
+                if((i+k)%9==0) std::this_thread::yield();
+                --active;
+            });
+            check(!active.load() && peak.load()<=4,"worker budget");
+            if(k%7==0) {
+                pool.launch_async_workers([&](int i,int count) {
+                    check(count==std::max(n-1,1),"async width");
+                    ++hits[i];
+                });
+                pool.wait_async();
+            }
+        }
+        for(int i=0;i<n;++i)
+            check(hits[i]==512+(i<std::max(n-1,1)?74:0),"missing or duplicate pool work");
+    }
+}
+
+static void check_slots(const char* fixture) {
+    for (int mask = 0; mask < 4; ++mask) {
+        const Engine::UnifiedIO io{bool(mask & 1), bool(mask & 2)};
+        auto e = std::make_unique<Engine>(fixture, true, io);
+        const auto& s = e->slot(0);
+        check(s.proxy.size() == 8*8*3 && s.edit_grid.size() == s.proxy.size(), "grid allocation");
+        check(s.npu_in.size() == (io.registered_input ? 0 : 8*8*32), "input fallback");
+        check(s.npu_out.size() == (io.registered_output ? 0 : 8*8*4), "output fallback");
+        bool single = false;
+        try { (void)e->slot(1); } catch (const std::out_of_range&) { single = true; }
+        check(single, "unexpected second unified slot");
+    }
+    auto legacy = std::make_unique<Engine>(fixture, true);
+    check(legacy->slot(1).npu_in.size() == legacy->in_elems() &&
+          legacy->slot(1).npu_out.size() == legacy->out_elems() &&
+          &legacy->slot(0) != &legacy->slot(1), "missing legacy fallback");
+}
+
 static void check_hex_loupe() {
     using overlay_extras::SpeedHex;
     // The upper shoulder extends toward the right, the lower one to the left.
@@ -538,6 +588,275 @@ static void local_motion_detail() {
         std::copy_n(&ref[j*stride+3*(i%8)],3,&ref[j*stride+3*i]);
     move_tile(4,0);
     check(!field.build(ref,edit,cur,w,h,0,0,pool),"ambiguous repeating texture accepted");
+
+    // Sub-pixel (0,0) residual refinement: a smooth texture shifted by +0.35 proxy px
+    // should recover a non-zero fractional residual around (0,0) instead of snapping to 0.
+    {
+        std::vector<float> sref(stride*h), scur(stride*h);
+        auto sample_pattern = [](float fx, float fy, int k) {
+            return 0.5f + 0.25f * std::sin(fx * 0.65f + float(k) * 1.1f)
+                        + 0.20f * std::cos(fy * 0.55f - float(k) * 0.7f);
+        };
+        for (int j=0; j<h; ++j)
+            for (int i=0; i<w; ++i)
+                for (int k=0; k<3; ++k) {
+                    sref[j*stride + 3*i + k] = sample_pattern(float(i), float(j), k);
+                    scur[j*stride + 3*i + k] = sample_pattern(float(i) + 0.35f, float(j) - 0.25f, k);
+                }
+        float rx = 0.f, ry = 0.f;
+        const int off = 32*stride + 48*3;
+        const bool ok = universal_teacher::LocalMotion::match_residual(
+            sref.data() + off, scur.data() + off, stride, 0, 0, rx, ry);
+        check(ok && rx > 0.15f && rx < 0.50f && ry < -0.10f && ry > -0.50f,
+              "sub-pixel (0,0) residual refinement failed");
+    }
+
+    // 3x3 neighbor consensus: a periodic center tile surrounded by unique moving tiles
+    // shifting coherently by (+4, 0) should be rescued while an isolated periodic tile is rejected.
+    {
+        std::vector<float> cref(stride*h), ccur(stride*h), cedit(stride*h, 0.2f);
+        std::mt19937 crng(12345);
+        for (size_t i=0; i<cref.size(); ++i) cref[i] = float(crng() % 256) / 255.f;
+        // Make tile (3,2) -> x=[48..63], y=[32..47] (plus its +-9 halo) horizontally periodic (period 4)
+        for (int j=32; j<48; ++j) {
+            for (int i=48-8; i<64+9; ++i) {
+                const int src_i = 48 + (((i - 48) % 4 + 4) % 4);
+                std::copy_n(&cref[j*stride + 3*src_i], 3, &cref[j*stride + 3*i]);
+            }
+        }
+        ccur = cref;
+        // Shift a 3x3 neighborhood of tiles (x=[32..79], y=[16..63]) coherently by (+2, 0).
+        // On the period-4 center tile, (+2,0), (-2,0), (+6,0), (-6,0) tie -> Pass 1 ambiguous, Pass 2 rescues!
+        for (int j=16; j<64; ++j)
+            for (int i=32; i<80; ++i)
+                std::copy_n(&cref[j*stride + 3*(i+2)], 3, &ccur[j*stride + 3*i]);
+        // Center tile alone is ambiguous in Pass 1:
+        float rx=0, ry=0;
+        check(!universal_teacher::LocalMotion::match_residual(
+            cref.data() + 32*stride + 48*3, ccur.data() + 32*stride + 48*3, stride, 0, 0, rx, ry),
+            "center periodic tile should be ambiguous alone");
+        // With coherent 3x3 neighbors, Pass 2 rescues it (all 9 tiles matched):
+        check(field.build(cref, cedit, ccur, w, h, 0, 0, pool) && field.blocks() >= 9,
+              "3x3 neighbor consensus failed to rescue coherent moving tile");
+    }
+}
+
+static void surface_lock_and_white_point_checks() {
+    // 1. LastNpuInput wp_milli invalidation
+    {
+        overlay_extras::LastNpuInput key{2, 42, 1000};
+        std::vector<float> p(64 * 3, 0.4f);
+        check(key.matches(2, 42, p, p, 1000), "wp_milli exact match");
+        check(!key.matches(2, 42, p, p, 1150), "wp_milli change must miss cache");
+    }
+
+    // 2. Surface Lock (Off=0 bit-exact, Balanced=1, Strict=2): odd width exercises NEON + scalar tail!
+    {
+        constexpr int w = 83, h = 45, pitch = w * 4;
+        Engine e(Engine::CompositorCanvasTag{}, w, h);
+        e.configure(w, h);
+        returnal_fast::ThreadPool pool(4);
+        auto& s = e.slot(0);
+        std::vector<uint8_t> src(size_t(pitch) * h, 255);
+        std::vector<uint8_t> out_null(src.size()), out_off(src.size()), out_bal(src.size()), out_str(src.size());
+        std::vector<uint8_t> out_jbu_off(src.size()), out_jbu_bal(src.size()), out_legacy(src.size());
+
+        // Left half: attached surface (src == proxy == 120). Right half: partially detached (src == 120, proxy == 138,
+        // L1=54) with strong colorful neural edit (+0.28 R, -0.05 G, -0.22 B) where standard Bilinear leaks ~25 LSB fringe.
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const int pi = y * pitch + x * 4;
+                src[pi + 0] = 120; src[pi + 1] = 120; src[pi + 2] = 120; src[pi + 3] = 255;
+                const int gi = (y * w + x) * 3;
+                const float pv_c = (x < w / 2) ? (120.f / 255.f) : (138.f / 255.f);
+                s.proxy[gi + 0] = pv_c; s.proxy[gi + 1] = pv_c; s.proxy[gi + 2] = pv_c;
+                s.edit_grid[gi + 0] = 0.28f; s.edit_grid[gi + 1] = -0.05f; s.edit_grid[gi + 2] = -0.22f;
+            }
+        }
+        overlay_extras::OverlayPostView pv_off{}; pv_off.surface_lock = 0;
+        overlay_extras::OverlayPostView pv_bal{}; pv_bal.surface_lock = 1;
+        overlay_extras::OverlayPostView pv_str{}; pv_str.surface_lock = 2;
+
+        // Neutral surface_lock=0 bit-exact vs nullptr on both Bilinear and JBU
+        for (bool jbu : {false, true}) {
+            e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_null.data(), pitch, 255.f, 1.f, jbu, 0, 0, pool, 0, nullptr);
+            e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_off.data(), pitch, 255.f, 1.f, jbu, 0, 0, pool, 0, &pv_off);
+            check(out_null == out_off, "surface_lock=0 not bit-exact with nullptr");
+        }
+
+        // Fast Bilinear Balanced vs Off
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_off.data(), pitch, 255.f, 1.f, false, 0, 0, pool, 0, &pv_off);
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_bal.data(), pitch, 255.f, 1.f, false, 0, 0, pool, 0, &pv_bal);
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_str.data(), pitch, 255.f, 1.f, false, 0, 0, pool, 0, &pv_str);
+        // Fast vs legacy host pipeline parity on Balanced & Strict
+        e.set_fast_host_pipeline(false);
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_legacy.data(), pitch, 255.f, 1.f, false, 0, 0, pool, 0, &pv_bal);
+        check(out_legacy == out_bal, "Surface Lock Balanced fast/legacy mismatch");
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_legacy.data(), pitch, 255.f, 1.f, false, 0, 0, pool, 0, &pv_str);
+        check(out_legacy == out_str, "Surface Lock Strict fast/legacy mismatch");
+        e.set_fast_host_pipeline(true);
+
+        // Attached interior pixel (x=10, y=20) must preserve exact edit
+        const int att_i = 20 * pitch + 10 * 4;
+        for (int c = 0; c < 3; ++c) {
+            check(std::abs(int(out_bal[att_i + c]) - int(out_off[att_i + c])) <= 1, "Balanced altered attached pixel");
+            check(std::abs(int(out_str[att_i + c]) - int(out_off[att_i + c])) <= 1, "Strict altered attached pixel");
+        }
+        // Detached pixel (both NEON x=60 and scalar tail x=82) must cut chroma fringe > 2.5x!
+        for (int dx_px : {60, 82}) {
+            const int det_i = 20 * pitch + dx_px * 4;
+            const int chroma_off = std::abs(int(out_off[det_i + 2]) - int(out_off[det_i + 0]));
+            const int chroma_bal = std::abs(int(out_bal[det_i + 2]) - int(out_bal[det_i + 0]));
+            check(chroma_off > 4 && chroma_bal * 5 <= chroma_off * 2,
+                  "Balanced Chroma Detachment Lock did not reduce detached fringe >= 2.5x");
+        }
+
+        // JBU 4-corner mismatch ghost fix: proxy=180 vs src=120 -> r_best ~= 1/(1 + 3*(60*sqrt(55)/255)^2) ~= 0.098
+        // Under surface_lock=0, wsum*3.5 ~= 0.34, wait -> make proxy=155 vs src=120:
+        // d = 35/255 = 0.137 -> 3*55*d^2 = 3.11 -> r=0.243 -> wsum*3.5=0.85 -> nearly full ghost under Off!
+        for (int y = 0; y < h; ++y) {
+            for (int x = w / 2; x < w; ++x) {
+                const int gi = (y * w + x) * 3;
+                s.proxy[gi + 0] = 155.f / 255.f; s.proxy[gi + 1] = 155.f / 255.f; s.proxy[gi + 2] = 155.f / 255.f;
+            }
+        }
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_jbu_off.data(), pitch, 255.f, 1.f, true, 0, 0, pool, 0, &pv_off);
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_jbu_bal.data(), pitch, 255.f, 1.f, true, 0, 0, pool, 0, &pv_bal);
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_str.data(), pitch, 255.f, 1.f, true, 0, 0, pool, 0, &pv_str);
+        for (int dx_px : {60, 82}) {
+            const int det_i = 20 * pitch + dx_px * 4;
+            const int err_off = std::abs(int(out_jbu_off[det_i + 2]) - 120) + std::abs(int(out_jbu_off[det_i + 0]) - 120);
+            const int err_bal = std::abs(int(out_jbu_bal[det_i + 2]) - 120) + std::abs(int(out_jbu_bal[det_i + 0]) - 120);
+            const int err_str = std::abs(int(out_str[det_i + 2]) - 120) + std::abs(int(out_str[det_i + 0]) - 120);
+            check(err_off > 40 && err_bal * 3 < err_off && err_str * 8 < err_off,
+                  "JBU 4-corner mismatch ghost was not suppressed by Surface Lock");
+        }
+    }
+
+    // 3. White-point decode parity (NEON vs scalar tail on odd width) + monotonic highlight shoulder + W=1.0 exactness
+    {
+        constexpr int w = 35, h = 9;
+        Engine e(Engine::CompositorCanvasTag{}, w, h);
+        returnal_fast::ThreadPool pool(2);
+        std::vector<uint16_t> raw(w * h * 4);
+        std::vector<float> proxy(w * h * 3), d_wp1(w * h * 3), d_wp125(w * h * 3), d_wp080(w * h * 3);
+        for (int i = 0; i < w * h; ++i) {
+            const float v = float(i) / float(w * h - 1);
+            proxy[i * 3 + 0] = v;
+            proxy[i * 3 + 1] = std::min(1.f, v * 0.9f);
+            proxy[i * 3 + 2] = std::min(1.f, v * 0.8f);
+            // Positive head delta on all channels
+            raw[i * 4 + 0] = uint16_t(e.out_zp() + 4);
+            raw[i * 4 + 1] = uint16_t(e.out_zp() + 4);
+            raw[i * 4 + 2] = uint16_t(e.out_zp() + 4);
+            raw[i * 4 + 3] = uint16_t(e.out_zp());
+        }
+        e.set_white_point_scale(1.0f);
+        check(!e.has_custom_white_point() && e.white_point_milli() == 1000, "default white point");
+        e.decode_raw_delta_grid_ptr(proxy.data(), raw.data(), d_wp1, pool);
+        e.set_white_point_scale(1.25f);
+        check(e.has_custom_white_point() && e.white_point_milli() == 1250, "custom white point 1.25");
+        e.decode_raw_delta_grid_ptr(proxy.data(), raw.data(), d_wp125, pool);
+        e.set_white_point_scale(0.80f);
+        e.decode_raw_delta_grid_ptr(proxy.data(), raw.data(), d_wp080, pool);
+        // Check bounded [0,1] outputs and monotonic shoulder above 0.85
+        for (int i = 0; i < w * h; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const float p = proxy[i * 3 + c];
+                const float out125 = p + d_wp125[i * 3 + c];
+                const float out080 = p + d_wp080[i * 3 + c];
+                check(out125 >= 0.f && out125 <= 1.0001f && out080 >= 0.f && out080 <= 1.0001f,
+                      "white-point decoded output out of [0,1]");
+                if (p >= 0.86f && d_wp1[i * 3 + c] > 0.f) {
+                    check(d_wp125[i * 3 + c] >= 0.f && out125 <= 1.0f,
+                          "white-point highlight shoulder violated sign or ceiling");
+                }
+            }
+        }
+        e.set_white_point_scale(1.0f);
+        e.set_nr_conditioning(0.5f, 2.0f, 0.1f); // verify clamping
+        check(e.has_custom_conditioning(), "custom conditioning active");
+        e.set_nr_conditioning(0.0f, 1.0f, 1.0f);
+        check(!e.has_custom_conditioning(), "neutral conditioning inactive");
+        // Verify positive highlight roll-off: at p >= 0.90, wp=1.25 must not push brighter than wp=1.0
+        for (int i = 0; i < w * h; ++i) {
+            const float p = proxy[i * 3 + 0];
+            if (p >= 0.90f && d_wp1[i * 3 + 0] > 0.001f) {
+                check(d_wp125[i * 3 + 0] <= d_wp1[i * 3 + 0] + 1e-4f,
+                      "white-point > 1.0 positive lift roll-off failed on highlights");
+            }
+        }
+    }
+
+    // 4. Single-pass global sub-cell alignment (sub_dx, sub_dy) + compose_edit fast/legacy parity
+    {
+        constexpr int w = 384, h = 256, gw = 96, gh = 64, pitch = w * 4;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        e.configure(w, h);
+        e.set_temporal_reprojection(true);
+        returnal_fast::ThreadPool pool(4);
+        auto& s = e.slot(0);
+        auto pat = [](float fx, float fy, int c) {
+            return std::clamp(0.5f + 0.18f * std::sin(fx * 0.45f + float(c)) + 0.15f * std::cos(fy * 0.35f - float(c)), 0.f, 1.f);
+        };
+        std::vector<float> cur_proxy(gw * gh * 3);
+        std::vector<uint8_t> src(size_t(pitch) * h, 255), out_fast(src.size()), out_leg(src.size()), out_zero(src.size());
+        for (int y = 0; y < gh; ++y)
+            for (int x = 0; x < gw; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    s.proxy[(y * gw + x) * 3 + c] = pat(float(x), float(y), c);
+                    cur_proxy[(y * gw + x) * 3 + c] = pat(float(x) - 0.35f, float(y) + 0.25f, c);
+                    s.edit_grid[(y * gw + x) * 3 + c] = 0.15f * std::sin(float(x) * 0.55f + float(c));
+                }
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c)
+                    src[y * pitch + x * 4 + (2 - c)] = uint8_t(std::lround(pat(float(x) / 4.f - 0.35f, float(y) / 4.f + 0.25f, c) * 255.f));
+        int dx = 99, dy = 99;
+        float sub_dx = 0.f, sub_dy = 0.f;
+        e.align_display(s.proxy, cur_proxy, dx, dy, false, pan::Mode::Off, nullptr, nullptr, &sub_dx, &sub_dy);
+        check(dx == 0 && dy == 0 && sub_dx > 0.15f && sub_dx < 0.49f && sub_dy < -0.10f && sub_dy > -0.49f,
+              "align_display parabolic sub-cell shift failed");
+        overlay_extras::OverlayPostView pv{}; pv.surface_lock = 1;
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_fast.data(), pitch, 255.f, 1.f, false, dx, dy, pool, 0, &pv, true, nullptr, sub_dx, sub_dy);
+        e.set_fast_host_pipeline(false);
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_leg.data(), pitch, 255.f, 1.f, false, dx, dy, pool, 0, &pv, true, nullptr, sub_dx, sub_dy);
+        e.set_fast_host_pipeline(true);
+        check(out_fast == out_leg, "sub-cell compose_edit fast/legacy parity failed");
+        e.compose_edit(s.edit_grid, s.proxy, src.data(), pitch, out_zero.data(), pitch, 255.f, 1.f, false, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f);
+        check(out_fast != out_zero, "sub-cell shift had no effect");
+    }
+}
+
+static void surface_lock_benchmark() {
+    constexpr int w = 2880, h = 1800, gw = 384, gh = 224;
+    Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+    e.configure(w, h);
+    auto& s = e.slot(0);
+    std::mt19937 rng(2026);
+    std::vector<uint8_t> src(size_t(w) * h * 4), dst(src.size());
+    for (auto& v : src) v = uint8_t(rng());
+    for (auto& v : s.proxy) v = (rng() % 256) / 255.f;
+    for (auto& v : s.edit_grid) v = (int(rng() % 201) - 100) / 1000.f;
+    for (bool share : {true, false}) {
+        returnal_fast::ThreadPool pool(8);
+        pool.set_share_cpu(share);
+        for (int sl : {0, 1, 2}) {
+            overlay_extras::OverlayPostView pv{};
+            pv.surface_lock = sl;
+            const auto* ptr = (sl > 0) ? &pv : nullptr;
+            std::vector<double> ms;
+            for (int i = -20; i < 160; ++i) {
+                auto t0 = Clock::now();
+                e.compose_edit(s.edit_grid, s.proxy, src.data(), w * 4, dst.data(), w * 4,
+                               255.f, 1.35f, false, 0, 0, pool, 0, ptr);
+                if (i >= 0) ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            }
+            std::sort(ms.begin(), ms.end());
+            printf("share_cpu=%d surface_lock=%d p50=%.4f p95=%.4f ms\n",
+                   int(share), sl, ms[ms.size() / 2], ms[ms.size() * 95 / 100]);
+        }
+    }
 }
 
 static void local_motion_check(bool timing) {
@@ -590,6 +909,10 @@ static void local_motion_check(bool timing) {
 int main(int argc, char **argv) {
 
     try {
+        if (argc == 3 && std::string(argv[1]) == "--slots") {
+            check_slots(argv[2]);
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--motion") {
             motion_benchmark();
             return 0;
@@ -598,8 +921,14 @@ int main(int argc, char **argv) {
             local_motion_check(true);
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--surface-lock-bench") {
+            surface_lock_benchmark();
+            return 0;
+        }
+        check_pool_transitions();
         check_hex_loupe();
         image_controls();
+        surface_lock_and_white_point_checks();
         if (argc==2 && std::string(argv[1])=="--image") {
             image_benchmark();
             return 0;

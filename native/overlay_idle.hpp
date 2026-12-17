@@ -27,10 +27,11 @@ enum class DeadlineState { Burst, Duty, Fallback, Idle, Unavailable };
 struct LastNpuInput {
     int preset = -1;
     uint64_t execution = 0;
+    int wp_milli = 1000;
 
     bool matches(int next, uint64_t current, const std::vector<float>& previous,
-                 const std::vector<float>& input) const {
-        return preset >= 0 && preset == next && execution == current &&
+                 const std::vector<float>& input, int cur_wp_milli = 1000) const {
+        return preset >= 0 && preset == next && execution == current && wp_milli == cur_wp_milli &&
                !input.empty() && previous.size() == input.size() &&
                std::memcmp(previous.data(), input.data(), input.size() * sizeof(float)) == 0;
     }

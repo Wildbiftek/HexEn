@@ -24,14 +24,36 @@ public:
 class LocalMotion {
     static constexpr int tile = 16;
     struct Strip { int matches = 0; };
+    struct TileVec {
+        float rx = 0.f;
+        float ry = 0.f;
+        float base = 0.f;
+        uint8_t state = 0; // 0=static/skip, 1=matched, 2=ambiguous_moving
+    };
     std::vector<Strip> strips_;
+    std::vector<TileVec> grid_;
     std::vector<float> proxy_, edit_;
     int blocks_ = 0;
+
+    static float sample_tile_cost(const float* ref, const float* cur, int stride, int x, int y) {
+        const int offsets[] = {2*stride+6, 5*stride+27, 10*stride+6, 13*stride+27};
+        const float* p = ref + y*stride + 3*x;
+        auto a=vdupq_n_f32(0), b=a, c=a;
+        for (int i=0; i<4; ++i) {
+            const float* f=p+offsets[i];
+            const float* s=cur+offsets[i];
+            a=vaddq_f32(a,vabdq_f32(vld1q_f32(f),vld1q_f32(s)));
+            b=vaddq_f32(b,vabdq_f32(vld1q_f32(f+4),vld1q_f32(s+4)));
+            c=vaddq_f32(c,vabdq_f32(vld1q_f32(f+8),vld1q_f32(s+8)));
+        }
+        return vaddvq_f32(vaddq_f32(vaddq_f32(a,b),c));
+    }
 
     // Search residual motion at staggered locations across the block. Each
     // sample row covers four consecutive RGB pixels with three vector loads.
     static bool match(const float* ref, const float* cur, int stride,
-                      int gx, int gy, float& rx, float& ry) {
+                      int gx, int gy, float& rx, float& ry, float* out_base = nullptr,
+                      bool allow_zero_subpx = true) {
         float32x4_t samples[12];
         const int offsets[] = {2*stride+6, 5*stride+27, 10*stride+6, 13*stride+27};
         for (int i=0; i<4; ++i)
@@ -49,13 +71,15 @@ class LocalMotion {
             return vaddvq_f32(vaddq_f32(vaddq_f32(a,b),c));
         };
         const float base=cost(0,0);
+        if (out_base) *out_base = base;
         if (base < 48*0.014f) return false;
         int bx=0, by=0;
         const float limit=std::min(48*0.045f,base*0.60f);
-        float best=base, second=base;
+        float best=base, second=base, other_best=1e9f;
         auto test = [&](int x,int y) {
             if (std::abs(x)>8 || std::abs(y)>8 || (x==bx && y==by)) return;
             const float v=cost(x,y);
+            if (x || y) other_best=std::min(other_best,v);
             if (v<best) { second=best; best=v; bx=x; by=y; }
             else second=std::min(second,v);
         };
@@ -82,21 +106,36 @@ class LocalMotion {
                 }
             }
         }
-        // A second equally plausible location (e.g. the next fence post)
-        // can carry a different neural edit even when its colors match.
-        if ((!bx && !by) || best >= limit || second < best+0.012f) return false;
-        // Reject flat/ambiguous matches. Refine each peak to a fraction of
-        // a proxy pixel. One extra cell of padding is reserved for this step.
-        auto refine = [&](float left,float right) {
+        auto refine_curv = [&](float left,float right,float min_curv) {
             float curvature=left+right-2*best;
-            if (best<0.001f || left<best || right<best || curvature<0.02f) return 0.f;
+            if (best<0.001f || left<best || right<best || curvature<min_curv) return 0.f;
             return std::clamp(0.5f*(left-right)/curvature,-0.5f,0.5f);
         };
+        // Sub-pixel residual refinement around (0,0): eliminates the half-cell
+        // detachment snap when independently moving/foreground objects cross +-0.5 cells.
+        if (!bx && !by) {
+            if (!allow_zero_subpx || base >= 48*0.075f || other_best < base + 0.012f) return false;
+            const float l=cost(-1,0), r=cost(1,0);
+            const float u=cost(0,-1), d=cost(0,1);
+            if (std::min({l,r,u,d}) < base) return false;
+            if (!((l > base && r > base) || (u > base && d > base))) return false;
+            const float rx0 = refine_curv(l, r, 0.015f);
+            const float ry0 = refine_curv(u, d, 0.015f);
+            if (rx0*rx0 + ry0*ry0 < 0.01f) return false;
+            rx = rx0;
+            ry = ry0;
+            return true;
+        }
+        // A second equally plausible location (e.g. the next fence post)
+        // can carry a different neural edit even when its colors match.
+        if (best >= limit || second < best+0.012f) return false;
+        // Reject flat/ambiguous matches. Refine each peak to a fraction of
+        // a proxy pixel. One extra cell of padding is reserved for this step.
         const float l=cost(bx-1,by), r=cost(bx+1,by);
         const float u=cost(bx,by-1), d=cost(bx,by+1);
         if (std::min({l,r,u,d}) < best + 0.012f) return false;
-        rx=float(bx)+refine(l,r);
-        ry=float(by)+refine(u,d);
+        rx=float(bx)+refine_curv(l,r,0.02f);
+        ry=float(by)+refine_curv(u,d,0.02f);
         return true;
     }
 
@@ -164,21 +203,99 @@ public:
         blocks_=0;
         if (w<48 || h<48 || ref.size()!=size_t(w)*h*3 || delta.size()!=ref.size() ||
             cur.size()!=ref.size()) return false;
-        const int stride=3*w, count=(h+tile-1)/tile;
-        strips_.assign(count,{});
+        const int stride=3*w, rows=(h+tile-1)/tile, cols=(w+tile-1)/tile;
+        strips_.assign(rows,{});
+        grid_.assign(size_t(rows)*size_t(cols),{});
         proxy_.resize(ref.size());
         edit_.resize(ref.size());
+        // Pass 1: per-tile sub-pixel residual matching across the interior tile grid.
         pool.parallel_for([&](int band,int bands) {
-            for (int s=band;s<count;s+=bands) {
+            for (int s=band;s<rows;s+=bands) {
                 const int y=s*tile;
                 if (y<9 || y+tile+9>h || y+gy<0 || y+gy+tile>h) continue;
                 const int start=y*stride;
-                for (int x=tile;x+tile+9<=w;x+=tile) {
+                for (int tx=1; tx*tile+tile+9<=w; ++tx) {
+                    const int x=tx*tile;
                     if (x+gx<0 || x+gx+tile>w) continue;
                     const int i=start+x*3;
                     const auto* target=cur.data()+((y+gy)*stride+3*(x+gx));
-                    float rx,ry;
-                    if (!match(ref.data()+i,target,stride,gx,gy,rx,ry)) continue;
+                    float rx=0.f, ry=0.f, base=0.f;
+                    auto& cell = grid_[size_t(s)*size_t(cols)+size_t(tx)];
+                    if (match(ref.data()+i,target,stride,gx,gy,rx,ry,&base,(gx != 0 || gy != 0))) {
+                        cell = {rx, ry, base, 1};
+                    } else if (base >= 48*0.014f) {
+                        cell = {0.f, 0.f, base, 2};
+                    }
+                }
+            }
+        });
+        // Pass 2: rescue ambiguous moving tiles using 3x3 valid-neighbor consensus
+        // (eliminating single-tile on/off patch popping on periodic textures), then warp.
+        pool.parallel_for([&](int band,int bands) {
+            for (int s=band;s<rows;s+=bands) {
+                const int y=s*tile;
+                if (y<9 || y+tile+9>h || y+gy<0 || y+gy+tile>h) continue;
+                const int start=y*stride;
+                for (int tx=1; tx*tile+tile+9<=w; ++tx) {
+                    const int x=tx*tile;
+                    if (x+gx<0 || x+gx+tile>w) continue;
+                    const TileVec tv = grid_[size_t(s)*size_t(cols)+size_t(tx)];
+                    if (tv.state == 0) continue;
+                    const int i=start+x*3;
+                    const auto* target=cur.data()+((y+gy)*stride+3*(x+gx));
+                    float rx = tv.rx, ry = tv.ry;
+                    bool use_tile = (tv.state == 1);
+                    if (tv.state == 2) {
+                        float nrx[8], nry[8];
+                        int ncnt = 0;
+                        for (int dy=-1; dy<=1; ++dy) {
+                            const int ns = s + dy;
+                            if (ns < 0 || ns >= rows) continue;
+                            for (int dx=-1; dx<=1; ++dx) {
+                                if (!dx && !dy) continue;
+                                const int ntx = tx + dx;
+                                if (ntx < 0 || ntx >= cols) continue;
+                                const TileVec& nb = grid_[size_t(ns)*size_t(cols)+size_t(ntx)];
+                                if (nb.state == 1 && ncnt < 8) {
+                                    nrx[ncnt] = nb.rx;
+                                    nry[ncnt] = nb.ry;
+                                    ++ncnt;
+                                }
+                            }
+                        }
+                        if (ncnt >= 2) {
+                            int best_cluster = 0;
+                            float best_cx = 0.f, best_cy = 0.f;
+                            for (int a=0; a<ncnt; ++a) {
+                                int cnt = 0;
+                                float sx = 0.f, sy = 0.f;
+                                for (int b=0; b<ncnt; ++b) {
+                                    if (std::fabs(nrx[b] - nrx[a]) + std::fabs(nry[b] - nry[a]) <= 1.25f) {
+                                        sx += nrx[b];
+                                        sy += nry[b];
+                                        ++cnt;
+                                    }
+                                }
+                                if (cnt > best_cluster) {
+                                    best_cluster = cnt;
+                                    best_cx = sx / float(cnt);
+                                    best_cy = sy / float(cnt);
+                                }
+                            }
+                            if (best_cluster >= 2 && std::fabs(best_cx) <= 8.f && std::fabs(best_cy) <= 8.f &&
+                                (best_cx*best_cx + best_cy*best_cy) >= 0.01f) {
+                                const int ix = std::clamp(int(std::lround(best_cx)), -8, 8);
+                                const int iy = std::clamp(int(std::lround(best_cy)), -8, 8);
+                                const float c_nb = sample_tile_cost(ref.data()+i, target, stride, ix, iy);
+                                if (c_nb < std::min(48*0.048f, tv.base*0.72f)) {
+                                    rx = best_cx;
+                                    ry = best_cy;
+                                    use_tile = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!use_tile) continue;
                     if (strips_[s].matches++ == 0) {
                         std::memcpy(proxy_.data()+start,ref.data()+start,tile*stride*sizeof(float));
                         std::memcpy(edit_.data()+start,delta.data()+start,tile*stride*sizeof(float));

@@ -20,8 +20,11 @@ def summarize(rows, expected_calls, warmup, count):
                 hashes=[r["out_fnv64"] for r in rows])
 
 
-def run(home,frames,exe,env,root,warmup,count,reverse,focus=None):
+def run(home,frames,exe,env,root,warmup,count,reverse,focus=None,*,preset_id=None):
     presets=q.read(home/"unified_manifest.json")["presets"]
+    if preset_id:
+        presets=[p for p in presets if p["id"]==preset_id]
+        q.require(len(presets)==1,"Missing or duplicate requested preset")
     if focus:
         presets=[p for p in presets if focus in (p["pass1"],p.get("pass2"))]
         q.require(bool(presets),"Requested grid absent from preset list")

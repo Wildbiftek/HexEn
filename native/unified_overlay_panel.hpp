@@ -43,6 +43,7 @@ struct LadderPreset {
     float tile_overlap = 0.25f;
     int hf_radius = 48;
     foveated::Grid grid{};
+    bool ui_hidden = false;
 };
 
 struct ModelFamilyTab {
@@ -78,6 +79,10 @@ struct PanelTelemetry {
     int ac = -1, battery = -1;
     std::string current_app_exe;
     bool current_app_pinned = false;
+    std::string arch_badge;
+    int thermal_state = 0; // 0=Cool, 1=Warm, 2=Hot
+    bool effective_share_cpu = false;
+    int effective_white_point_pct = 100;
     std::string toast_text;
 };
 
@@ -141,6 +146,8 @@ struct PanelHooks {
     std::function<bool()> get_auto_preset;
     std::function<bool()> calibrated;
     std::function<void(bool)> set_auto_preset;
+    std::function<bool()> get_share_cpu;
+    std::function<void(bool)> set_share_cpu;
     std::function<bool()> get_local_motion;
     bool history_lab=false;
     std::function<std::pair<int,int>()> get_history;
@@ -149,6 +156,12 @@ struct PanelHooks {
     std::function<void(bool)> set_local_motion;
     std::function<bool()> get_hud_guard;
     std::function<void(bool)> set_hud_guard;
+    std::function<int()> get_surface_lock;
+    std::function<void()> cycle_surface_lock;
+    std::function<std::pair<int,int>()> get_white_point;
+    std::function<void()> cycle_white_point;
+    std::function<void(int)> set_white_point_pct;
+    std::function<void()> reset_image_extras;
     std::function<int()> get_xray;
     std::function<void()> cycle_xray;
     std::function<void()> trigger_snapshot;
@@ -505,7 +518,9 @@ private:
         CycleSplit,
         ToggleAuto,
         ToggleHudGuard,
-        ToggleLocalMotion,
+        CycleWhitePoint,
+        CycleSurfaceLock,
+        ToggleLocalMotion, ShareCpu,
         CycleXray,
         SnapPng,
         PinApp,
@@ -619,7 +634,10 @@ private:
         y=168;
         auto motion=[&]() {
             if (hooks_.get_local_motion && hooks_.set_local_motion) {
-                add(BtnKind::ToggleLocalMotion,"Local motion",0,inner_w);
+                if (page_==BtnKind::Tools && hooks_.get_share_cpu && hooks_.set_share_cpu) {
+                    cell(BtnKind::ToggleLocalMotion,"Local motion",0,2);
+                    cell(BtnKind::ShareCpu,"Share CPU",1,2);
+                } else add(BtnKind::ToggleLocalMotion,"Local motion",0,inner_w);
                 y+=32;
             }
         };
@@ -629,16 +647,24 @@ private:
             // so preset stepping and persisted choices keep their original order.
             const wchar_t* titles[]={L"Single pass",L"Two passes  /  same grid",
                                     L"Two passes  /  mixed grids",L"Tiled stills"};
+            bool has_same_2x = false;
+            for (const auto& p : presets_) {
+                if (!p.ui_hidden && !p.is_tile_ref && p.is_2x && (p.pass2_idx < 0 || p.pass1_idx == p.pass2_idx)) {
+                    has_same_2x = true;
+                    break;
+                }
+            }
             for (int group=0;group<4;++group) {
                 std::vector<int> ids;
                 for(int i=0;i<int(presets_.size());++i) {
                     const auto& p=presets_[i];
+                    if (p.ui_hidden) continue;
                     const int type=p.is_tile_ref ? 3 : !p.is_2x ? 0 :
                         (p.pass2_idx<0 || p.pass1_idx==p.pass2_idx) ? 1 : 2;
                     if(type==group) ids.push_back(i);
                 }
                 if (ids.empty()) continue;
-                heading(titles[group]);
+                heading((group == 2 && !has_same_2x) ? L"Two passes" : titles[group]);
                 const int cols=std::min(group==0?5:group==2?4:3,int(ids.size()));
                 for(int k=0;k<int(ids.size());++k) {
                     const int n=std::min(cols,int(ids.size())-k/cols*cols);
@@ -678,20 +704,24 @@ private:
         }
         case BtnKind::Image: {
             heading(L"Neural correction");
-            const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard"};
-            for(int i=0;i<5;++i) {
-                add(BtnKind::Slider,labels[i],0,inner_w,i,29);
-                y+=33;
+            const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard","Paper white"};
+            const int params[]={0,1,2,3,4,9};
+            for(int i=0;i<6;++i) {
+                add(BtnKind::Slider,labels[i],0,inner_w,params[i],25);
+                y+=28;
             }
-            y+=10;
-            cell(BtnKind::CycleBoost,"Boost",0,3);
-            cell(BtnKind::ToggleNative,"Filter",1,3);
-            cell(BtnKind::ToggleHudGuard,"HUD",2,3);
-            y+=33;
-            cell(BtnKind::StoreImage,"Store A",0,3);
-            cell(BtnKind::RestoreImage,"Swap A/B",1,3);
-            cell(BtnKind::ResetImage,"Reset tuning",2,3);
-            y+=33;
+            y+=5;
+            cell(BtnKind::CycleWhitePoint,"White point",0,2,0,25);
+            cell(BtnKind::CycleSurfaceLock,"Surface lock",1,2,0,25);
+            y+=29;
+            cell(BtnKind::CycleBoost,"Boost",0,3,0,25);
+            cell(BtnKind::ToggleNative,"Filter",1,3,0,25);
+            cell(BtnKind::ToggleHudGuard,"HUD",2,3,0,25);
+            y+=29;
+            cell(BtnKind::StoreImage,"Store A",0,3,0,25);
+            cell(BtnKind::RestoreImage,"Swap A/B",1,3,0,25);
+            cell(BtnKind::ResetImage,"Reset tuning",2,3,0,25);
+            y+=28;
             break;
         }
         case BtnKind::Fovea: {
@@ -906,8 +936,14 @@ private:
                 return;
             case BtnKind::StepPreset:
                 if (hooks_.set_preset && hooks_.get_preset && !presets_.empty()) {
-                    int n=int(presets_.size());
-                    hooks_.set_preset((hooks_.get_preset()+b.param+n)%n);
+                    const int n = int(presets_.size());
+                    const int cur = hooks_.get_preset();
+                    int nxt = (cur + b.param + n) % n;
+                    for (int step = 0; step < n; ++step) {
+                        if (!presets_[size_t(nxt)].ui_hidden) break;
+                        nxt = (nxt + (b.param >= 0 ? 1 : -1) + n) % n;
+                    }
+                    hooks_.set_preset(nxt);
                 }
                 break;
             case BtnKind::CurrentPreset:
@@ -936,7 +972,7 @@ private:
                 if (hooks_.capture) hooks_.capture(HexEnTray::Action(b.param));
                 break;
             case BtnKind::Slider:
-                if (b.param>=5 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
+                if (b.param>=5 && b.param<=8 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
                 drag_=idx;
                 SetCapture(hwnd_);
                 return;
@@ -979,12 +1015,17 @@ private:
             case BtnKind::RestoreImage:
             case BtnKind::ResetImage:
                 if (hooks_.set_image && hooks_.get_image) {
-                    if (b.kind==BtnKind::ResetImage) hooks_.set_image({});
-                    else if (have_stored_image_) {
+                    if (b.kind==BtnKind::ResetImage) {
+                        hooks_.set_image({});
+                        if (hooks_.reset_image_extras) hooks_.reset_image_extras();
+                    } else if (have_stored_image_) {
                         auto old=hooks_.get_image();
                         hooks_.set_image(stored_image_);
                         stored_image_=old;
                     }
+                    if (hooks_.save_settings) hooks_.save_settings();
+                } else if (b.kind==BtnKind::ResetImage && hooks_.reset_image_extras) {
+                    hooks_.reset_image_extras();
                     if (hooks_.save_settings) hooks_.save_settings();
                 }
                 break;
@@ -1031,12 +1072,21 @@ private:
                 if (hooks_.get_auto_preset && hooks_.set_auto_preset)
                     hooks_.set_auto_preset(!hooks_.get_auto_preset());
                 break;
+            case BtnKind::ShareCpu:
+                if (hooks_.get_share_cpu && hooks_.set_share_cpu) hooks_.set_share_cpu(!hooks_.get_share_cpu());
+                break;
             case BtnKind::ToggleLocalMotion:
                 if (hooks_.get_local_motion && hooks_.set_local_motion) hooks_.set_local_motion(!hooks_.get_local_motion());
                 break;
             case BtnKind::ToggleHudGuard:
                 if (hooks_.get_hud_guard && hooks_.set_hud_guard)
                     hooks_.set_hud_guard(!hooks_.get_hud_guard());
+                break;
+            case BtnKind::CycleWhitePoint:
+                if (hooks_.cycle_white_point) hooks_.cycle_white_point();
+                break;
+            case BtnKind::CycleSurfaceLock:
+                if (hooks_.cycle_surface_lock) hooks_.cycle_surface_lock();
                 break;
             case BtnKind::CycleXray:
                 if (hooks_.cycle_xray) hooks_.cycle_xray();
@@ -1052,14 +1102,16 @@ private:
     }
 
     static int slider_max(int param,foveated::Settings s) {
+        if (param==9) return 135;
         if (param>=7) return foveated::Settings::limit(param==7?s.width:s.height);
         if (param>=5) return 75;
         return param==0 || param==4 ? 100 : 150;
     }
     static int slider_min(int param,int hi) {
+        if (param==9) return 75;
         return param>=7 ? -hi : param>=5 ? 20 : param==0 ? 10 : 0;
     }
-    int track_left(const Button& b) const { return b.rc.left + (b.param>=5 ? 58 : compact_ ? 66 : 112); }
+    int track_left(const Button& b) const { return b.rc.left + ((b.param>=5 && b.param<=8) ? 58 : compact_ ? 66 : 112); }
     void update_drag(int x) {
         if (drag_<0 || drag_>=int(buttons_.size())) return;
         const auto& b=buttons_[size_t(drag_)];
@@ -1071,17 +1123,19 @@ private:
         if (drag_>=0 || i<0 || i>=int(buttons_.size())) return;
         const auto& b=buttons_[i];
         if (b.kind!=BtnKind::Slider) return;
-        if (b.param>=5 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
-        constexpr int defaults[]={100,100,100,100,0,60,60,0,0};
+        if (b.param>=5 && b.param<=8 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
+        constexpr int defaults[]={100,100,100,100,0,60,60,0,0,100};
         apply_slider(b,defaults[b.param]);
-        if (b.param>=5 && hooks_.set_foveation) hooks_.set_foveation(pending_focus_);
+        if (b.param>=5 && b.param<=8 && hooks_.set_foveation) hooks_.set_foveation(pending_focus_);
         if (hooks_.save_settings) hooks_.save_settings();
     }
     void apply_slider(const Button& b,int value) {
         if (!b.param) {
             if (hooks_.preview_strength) hooks_.preview_strength(value);
             else if (hooks_.set_strength) hooks_.set_strength(value);
-        } else if (b.param>=5) {
+        } else if (b.param==9) {
+            if (hooks_.set_white_point_pct) hooks_.set_white_point_pct(value);
+        } else if (b.param>=5 && b.param<=8) {
             if (b.param==5) pending_focus_.width=value;
             if (b.param==6) pending_focus_.height=value;
             if (b.param==7) pending_focus_.x=value;
@@ -1101,7 +1155,7 @@ private:
         if (drag_<0) return;
         // Publish the new sampling tables once, on release, to avoid clearing
         // the temporal history on every mouse move.
-        if (drag_<int(buttons_.size()) && buttons_[drag_].param>=5 && hooks_.set_foveation)
+        if (drag_<int(buttons_.size()) && buttons_[drag_].param>=5 && buttons_[drag_].param<=8 && hooks_.set_foveation)
             hooks_.set_foveation(pending_focus_);
         cancel_drag();
         if (hooks_.save_settings) hooks_.save_settings();
@@ -1206,13 +1260,21 @@ private:
         if (page_==BtnKind::Tools && !compact_ && !mini_mode_)
             signature+="|"+std::to_string(int(tel.fresh_hz+.5))+"|"+std::to_string(int(tel.suppressed_pct*10+.5))+
                 "|"+std::to_string(tel.width)+"x"+std::to_string(tel.height)+
-                "|"+std::to_string(int(tel.sustained_tops*100+.5));
+                "|"+std::to_string(int(tel.sustained_tops*100+.5))+
+                "|"+tel.arch_badge+"|t"+std::to_string(tel.thermal_state)+"|es"+std::to_string(int(tel.effective_share_cpu));
         if (page_==BtnKind::Capture && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (hooks_.get_image && !mini_mode_) {
             auto t=hooks_.get_image();
             signature += "|" + std::to_string(t.lighting) + "|" + std::to_string(t.color) +
                          "|" + std::to_string(t.detail) + "|" + std::to_string(t.highlights);
         }
+        if (!mini_mode_) {
+            const int sl = hooks_.get_surface_lock ? hooks_.get_surface_lock() : 1;
+            const auto wp = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
+            signature += "|sl" + std::to_string(sl) + "|wp" + std::to_string(wp.first) + "." +
+                         std::to_string(wp.second) + "." + std::to_string(tel.effective_white_point_pct);
+        }
+        if (!mini_mode_ && hooks_.get_share_cpu && hooks_.get_share_cpu()) signature += "|share";
         if (!mini_mode_ && hooks_.get_local_motion)
             signature += hooks_.get_local_motion() ? "|local" : "|global";
         if (!mini_mode_ && hooks_.get_deadline)
@@ -1258,7 +1320,7 @@ private:
         const bool history_available=!tiled && history.first>=0 && !tel.family_switching;
         const bool history_on=history_available && history.first>0 && history.second>0;
         auto focus=hooks_.get_foveation ? hooks_.get_foveation() : foveated::Settings{};
-        if (page_==BtnKind::Fovea && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5)
+        if (page_==BtnKind::Fovea && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5 && buttons_[drag_].param<=8)
             focus=pending_focus_;
         capture_width_=tel.width;
         capture_height_=tel.height;
@@ -1470,10 +1532,14 @@ private:
                     number("%.2f TOPS/W",tel.sustained_tops/tel.npu_watts) : "--",green);
                 std::string supply=tel.ac<0?"Power":tel.ac?"AC":"Battery";
                 if(tel.battery>=0) supply+=" "+std::to_string(tel.battery)+"%";
-                reading(1,3,L"Power",supply,green);
+                if(tel.thermal_state==1) supply+="  Warm";
+                else if(tel.thermal_state>=2) supply+="  Hot 45Hz";
+                reading(1,3,L"Power",supply,tel.thermal_state>=2?RGB(255,190,118):green);
                 reading(0,4,L"Source",std::to_string(tel.width)+" x "+std::to_string(tel.height),white);
                 std::string route=tel.is_dxgi?"DXGI":"WGC";
-                reading(1,4,L"Capture",route+(tel.zero_copy_ion?"   ION":""),white);
+                if(!tel.arch_badge.empty()) route+="  "+tel.arch_badge;
+                else if(tel.zero_copy_ion) route+="   ION";
+                reading(1,4,L"Capture",route,white);
             }
             if(page_==BtnKind::Capture) {
                 const char* timing[]={"System uses the Windows update interval.",
@@ -1525,8 +1591,8 @@ private:
             const bool motion_button = b.kind == BtnKind::ToggleLocalMotion;
             const bool focus_check=b.kind==BtnKind::Foveation;
             const bool history_check=b.kind==BtnKind::InputHistory && b.param==history_toggle && !hooks_.history_lab;
-            const bool checkbox = history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
-            const bool checked = history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
+            const bool checkbox = b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checked = b.kind==BtnKind::ShareCpu ? hooks_.get_share_cpu() : history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
                 motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
@@ -1567,8 +1633,10 @@ private:
                 RECT rc=b.rc;
                 rc.bottom-=3;
                 text(rc,to_wide(label),current?font_bold_:font_body_,current?accent:hov?RGB(242,247,255):muted,DT_CENTER);
+                const int surf_lock_v = hooks_.get_surface_lock ? hooks_.get_surface_lock() : 1;
+                const auto wp_v = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
                 const bool marked=(b.kind==BtnKind::Fovea && focus.enabled) ||
-                    (b.kind==BtnKind::Image && hooks_.get_image && hooks_.get_image().active()) ||
+                    (b.kind==BtnKind::Image && ((hooks_.get_image && hooks_.get_image().active()) || wp_v.first != 0 || surf_lock_v != 1)) ||
                     (b.kind==BtnKind::Capture && tel.capture_denied);
                 if (marked && !current)
                     bar({rc.right-6,rc.top+4,rc.right-2,rc.top+8},b.kind==BtnKind::Capture?RGB(253,159,98):accent);
@@ -1578,7 +1646,10 @@ private:
                 if(b.param==5) label="Width";
                 if(b.param==6) label="Height";
                 const auto t=hooks_.get_image ? hooks_.get_image() : overlay_extras::ImageTuning{};
-                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights,focus.width,focus.height,focus.x,focus.y};
+                const auto wp_s=hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
+                const int wp_disp = (wp_s.first == 1) ? std::clamp(tel.effective_white_point_pct, 75, 135)
+                                                      : std::clamp(wp_s.second, 75, 135);
+                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights,focus.width,focus.height,focus.x,focus.y,wp_disp};
                 const int v=values[b.param], maxval=slider_max(b.param,focus), minval=slider_min(b.param,maxval);
                 const int left=track_left(b), right=b.rc.right-48, cy=(b.rc.top+b.rc.bottom)/2;
                 const int x=left+MulDiv(v-minval,right-left,maxval-minval);
@@ -1586,8 +1657,8 @@ private:
                 fill_round(dc,b.rc,5,active?RGB(32,48,65):RGB(22,31,44),RGB(53,69,89));
                 fill_round(dc,{left,cy-2,right,cy+2},2,RGB(68,83,101),RGB(68,83,101));
                 if (x>left) fill_round(dc,{left,cy-2,x,cy+2},2,RGB(94,184,242),RGB(94,184,242));
-                if (maxval==150) {
-                    int tick=left+MulDiv(100,right-left,150);
+                if (maxval==150 || b.param==9) {
+                    int tick=left+MulDiv(100-minval,right-left,maxval-minval);
                     fill_round(dc,{tick-1,cy-5,tick+1,cy+5},1,RGB(135,210,184),RGB(135,210,184));
                 }
                 keycap(dc,{x-6,cy-8,x+7,cy+8},RGB(112,140,170),RGB(220,242,255));
@@ -1734,6 +1805,34 @@ private:
                     bd = RGB(102, 206, 255);
                     fg = RGB(255, 255, 255);
                 }
+            } else if (b.kind == BtnKind::CycleWhitePoint) {
+                const auto wp_cur = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
+                if (wp_cur.first == 1) {
+                    label = "WP: Auto (" + std::to_string(tel.effective_white_point_pct) + "%)";
+                    bg = RGB(24, 84, 74);
+                    bd = RGB(96, 224, 186);
+                    fg = RGB(255, 255, 255);
+                } else if (wp_cur.first == 2) {
+                    label = "WP: " + std::to_string(wp_cur.second) + "%";
+                    bg = RGB(74, 58, 24);
+                    bd = RGB(236, 184, 84);
+                    fg = RGB(255, 255, 255);
+                } else {
+                    label = "WP: Off";
+                }
+            } else if (b.kind == BtnKind::CycleSurfaceLock) {
+                const int sl = hooks_.get_surface_lock ? std::clamp(hooks_.get_surface_lock(), 0, 2) : 1;
+                static constexpr const char* kLockLbl[3] = {"Lock: Off", "Lock: Balanced", "Lock: Strict"};
+                label = kLockLbl[sl];
+                if (sl == 1) {
+                    bg = RGB(22, 66, 84);
+                    bd = RGB(70, 189, 222);
+                    fg = RGB(240, 250, 255);
+                } else if (sl == 2) {
+                    bg = RGB(26, 86, 98);
+                    bd = RGB(110, 232, 255);
+                    fg = RGB(255, 255, 255);
+                }
             } else if (b.kind == BtnKind::CycleXray) {
                 static constexpr const char* kXrayLbl[3] = {"X-Ray: OFF", "X-Ray: Dlt", "X-Ray: Heat"};
                 const int xm = std::clamp(xray_m, 0, 2);
@@ -1801,6 +1900,8 @@ private:
                 SetTextColor(dc, fg);
                 RECT rcb{cb.right + 6, b.rc.top, b.rc.right - 4, b.rc.bottom};
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
+                if (b.kind == BtnKind::ShareCpu)
+                    caption = tel.effective_share_cpu && !checked ? L"Share CPU (Auto)" : L"Share CPU";
                 if (focus_check) caption=L"Foveated NR";
                 std::wstring history_label;
                 if(history_check) {
@@ -1911,6 +2012,7 @@ private:
                     L"Sync waits for the correction before display"; break;
                 case BtnKind::ToggleAuto: footer=L"Auto chooses a preset. Picking one turns Auto off."; break;
                 case BtnKind::CurrentPreset: footer=L"Open the preset list"; break;
+                case BtnKind::ShareCpu: footer=L"Up to four display workers. Try Async in busy games."; break;
                 case BtnKind::ToggleLocalMotion: footer=L"Align the last correction in Async"; break;
                 case BtnKind::Tools: footer=L"Neural history, motion, timing and power"; break;
                 case BtnKind::Models: footer=L"Switch the active model"; break;
@@ -1918,6 +2020,8 @@ private:
                 case BtnKind::CycleSplit: footer=L"Cycle comparisons, cursor wipe and loupe"; break;
                 case BtnKind::ToggleNative: footer=L"Switch between RGB-JBU and bilinear filtering"; break;
                 case BtnKind::ToggleHudGuard: footer=L"Protect bright interface text from the neural edit"; break;
+                case BtnKind::CycleWhitePoint: footer=L"Exposure anchor for DLSS 5: Off, Auto damped, or Manual"; break;
+                case BtnKind::CycleSurfaceLock: footer=L"Anti-detachment edge and chroma lock in Async mode"; break;
                 case BtnKind::Preset:
                     if(!presets_[b.param].label.empty()) footer=to_wide(presets_[b.param].label);
                     break;

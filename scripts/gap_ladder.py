@@ -1,4 +1,4 @@
-"""Materialize a private full ladder with one selected, exactly partitioned A640 graph."""
+"""Materialize a private full ladder with one selected, exactly partitioned 640 graph."""
 import argparse
 from pathlib import Path
 import shutil
@@ -6,6 +6,9 @@ import tempfile
 
 from scripts import fidelity_control as c, fidelity_cliff as cliff, gap_graphs as g
 from scripts.fidelity_control import q
+
+
+B640_CUTS = {"b640-wide": ["b00_end","b29_end","b30_end"], "b640-exit": ["b29_end","b30_end"]}
 
 
 def spill(home):
@@ -49,12 +52,22 @@ def prepare(base,source,d,mode,replacements=None):
     q.require(len(names)>1 and cfg["graph_options"]==part_cfg["graph_options"],"Invalid partition profile")
     armed,=[i for i in cfg["graphs"] if i["name"]=="g_640"]
     stages_meta=contract.get("stages",{})
+    preset_b = meta["preset"] == "preset-b"
+    if preset_b:
+        ends = B640_CUTS.get(mode, [])
+        q.require(ends and contract["meta"]["mode"]==mode[5:] and
+                  contract["meta"]["target"]=="b640" and names==[f"part{i}" for i in range(len(ends))] and
+                  [stages_meta[n]["last"] for n in names]==ends,
+                  "Unexpected Preset B cut")
     for item in part_cfg["graphs"]:
         opts=item.get("graph_options",{})
         stage_nodes=stages_meta.get(item["name"],{}).get("nodes",0)
         q.require(opts.get("dlbc")==armed["graph_options"].get("dlbc") and opts.get("opt_level") in (2,3),
                   "Changed compiler flags")
-        if stage_nodes>=2500:
+        if preset_b:
+            q.require(opts==armed["graph_options"] and opts["opt_level"]==3 and 0<stage_nodes<8000,
+                      "Expected B640 O3 with the original flags")
+        elif stage_nodes>=2500:
             q.require(opts.get("opt_level")==2,"Oversized partition stage must stay at O=2")
     slot.update(partition_graphs=names,schedule="partition-"+mode,
                 nodes=sum(s["nodes"] for s in contract["stages"].values()))
@@ -85,9 +98,15 @@ def prepare(base,source,d,mode,replacements=None):
 
 
 def build(mode,replacements=None,source_dir=None):
-    base=cliff.control("a-full")
+    q.require(mode and mode.replace("_","").replace("-","").isalnum(), "Invalid ladder name")
+    q.require(mode not in B640_CUTS or source_dir is not None, "Missing B640 source")
+    base=c.bundle("b") if mode in B640_CUTS else cliff.control("a-full")
     source=Path(source_dir) if source_dir else g.path(360,mode)
     q.require(base and source,"Need a full stock control and isolated candidate")
+    if mode in B640_CUTS:
+        info=q.read(source/"contract.json")["meta"]
+        q.require(c.ready(source,c.key(info)) and info["mode"]==mode[5:] and info["target"]=="b640",
+                  "Expected a verified B640 boundary candidate")
     budget=q.read(base/"compile.json")["compiled_htp"]["g_640"]["spill_fill_buffer_bytes"]
     q.require(spill(source)<=budget,"Sum of partition spill allocations exceeds stock")
     exe,env,lib=c.tools()
@@ -117,5 +136,13 @@ def build(mode,replacements=None,source_dir=None):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode")
+    p.add_argument("--source-dir",type=Path,help="Isolated B640 partition candidate under the private results tree")
     args=p.parse_args()
-    print(build(args.mode).name)
+    if args.mode in B640_CUTS:
+        if not args.source_dir or not args.source_dir.resolve().is_relative_to(c.HOME.resolve()):
+            p.error("B640 requires its private --source-dir")
+        args.source_dir=args.source_dir.resolve()
+    elif args.source_dir:
+        p.error("--source-dir is reserved for B640")
+    with c.device():
+        print(build(args.mode,source_dir=args.source_dir).name)

@@ -175,7 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-dialog", action="store_true", help="Skip Windows file picker dialog and prompt in console instead.")
     ap.add_argument("--attention", choices=attention_modes.MODES, default="stock",
                     help="Global attention arithmetic for all requested bundles.")
-    ap.add_argument("--skip-bench", action="store_true", help="Skip post-compile Hexagon V81 benchmark.")
+    ap.add_argument("--htp-arch", choices=["auto", "v81", "v73"], default="auto",
+                    help="Target Hexagon HTP architecture (auto detects Snapdragon X2 V81 or X1 V73).")
+    ap.add_argument("--vtcm-mb", choices=["auto", "4", "8"], default="auto",
+                    help="Optional VTCM size budget in MiB (auto=8 MiB with live runtime clamp).")
+    ap.add_argument("--skip-bench", action="store_true", help="Skip post-compile Hexagon benchmark.")
     ap.add_argument("--skip-dep-check", action="store_true", help="Skip driver/SDK dependency check.")
     ap.add_argument("--launch", action="store_true", help="Automatically launch the HexEn overlay once conversion completes.")
     ap.add_argument("--tray-import", action="store_true", help="Import missing real-time models from the tray")
@@ -273,6 +277,10 @@ def main(argv: list[str] | None = None) -> int:
             cmd += ["--calib-dir", str(args.calib_dir)]
         if args.qnn_sdk:
             cmd += ["--qnn-sdk", args.qnn_sdk]
+        if args.htp_arch != "auto":
+            cmd += ["--htp-arch", args.htp_arch]
+        if args.vtcm_mb != "auto":
+            cmd += ["--vtcm-mb", args.vtcm_mb]
         if args.skip_bench:
             cmd.append("--skip-bench")
         print(f"\n[HexEn] Converting {ptag} (profile={prof}) -> {out_dir.relative_to(ROOT)}...", flush=True)

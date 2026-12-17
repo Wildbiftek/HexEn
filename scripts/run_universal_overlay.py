@@ -577,13 +577,18 @@ def main() -> int:
                      help="Use the system HTP runtime, ignoring a parent ADSP_LIBRARY_PATH for this launch")
     ap.set_defaults(sdk_htp=None)
     ap.add_argument("--model", choices=list(MODEL_CONFIGS.keys()), default="unified",
-                    help="Model on Hexagon V81: 'unified' (Preset-B 1x+2x ladder), 'unified_preseta' (Preset-A 71-blk 1x+2x ladder), V3.5 singles, V3, V2, Hybrid, or v8/v7/v6")
+                    metavar="{unified,unified_preseta,unified_4k,unified_preseta_4k}",
+                    help="Model on Hexagon V81: 'unified' (Preset B 1x+2x ladder, default), 'unified_preseta' (Preset A), 'unified_4k', or 'unified_preseta_4k'")
     ap.add_argument("--config", "--model-dir", dest="config", type=Path, default=None,
                     help="Custom Hexagon model or user-converted DLSS 5 bundle directory (overrides --model)")
     ap.add_argument("--attention", choices=attention_modes.MODES,
                     help="Select a compiled global attention variant for this launch (default: stock).")
     ap.add_argument("--preset", type=str, default=None,
-                    help="Initial ladder preset for unified bundles (e.g. 1x_320, 1x_384, 1x_512, 1x_640, 2x_320_384, 2x_384, 2x_384_512, 2x_512, 2x_384_640)")
+                    help="Initial ladder preset for unified bundles (e.g. 1x_320, 1x_384, 1x_448, 1x_512, 1x_640, 2x_320_384, 2x_384_512, 2x_384_640)")
+    ap.add_argument("--all-models", action="store_true",
+                    help="Include experimental/lab model directories in the UI Models picker")
+    ap.add_argument("--all-presets", action="store_true",
+                    help="Show all raw manifest presets in the UI Presets tab, including redundant same-grid rungs")
     ap.add_argument("--hide-menu", action="store_true",
                     help="Start with the interactive 1x/2x control panel hidden (press Insert or Ctrl+Alt+M anytime to toggle)")
     panel_size = ap.add_mutually_exclusive_group()
@@ -635,7 +640,9 @@ def main() -> int:
     ap.add_argument("--split", choices=["off", "50", "25", "75", "cursor", "loupe"], default=None,
                     help="Initial Split-Screen / Cursor comparison view (off, 50, 25, 75, cursor, loupe; or press Ctrl+Alt+C live)")
     ap.add_argument("--hud-guard", action=argparse.BooleanOptionalAction, default=None,
-                    help="Highlight / bright white HUD text protection roll-off (Ctrl+Alt+H live; default: off)")
+                    help="Highlight / bright white HUD text protection roll-off (Ctrl+Alt+H live; default: on)")
+    ap.add_argument("--thermal-guard", action=argparse.BooleanOptionalAction, default=None,
+                    help="Thermally aware SoC & Hexagon V81 Duty-Cycle/cadence guard (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
                     help="Auto-Cadence preset governor stepping within the active 1x/2x ladder (Ctrl+Alt+A live; default: off)")
     ap.add_argument("--xray", choices=["off", "delta", "heatmap"], default=None,
@@ -645,9 +652,13 @@ def main() -> int:
     ap.add_argument("--no-prefs", action="store_true",
                     help="Disable loading/saving persistent UI preferences (overlay_prefs.json)")
     ap.add_argument("--strength", type=int, default=None, help="Initial effect strength 10..100 (default: saved pref or 100)")
-    ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.0)")
+    ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.35)")
     ap.add_argument("--wgc-interval", choices=("auto","system","1","adaptive","eco"),
                     help="Window WGC timing. auto requests 1 ms in Async, system uses Windows timing, 1 forces the request in both modes. Adaptive limits sustained high rates on battery, Eco also on AC.")
+    ap.add_argument("--settle-repeats", action="store_true",
+                    help="Restore the previous Async wait after a repeated capture for this launch")
+    ap.add_argument("--share-cpu", action=argparse.BooleanOptionalAction, default=None,
+                    help="Share CPU time with a busy game using up to four cooperative display workers")
     ap.add_argument("--early-refresh", action=argparse.BooleanOptionalAction, default=None,
                     help="Experimental Async WGC refresh during slow capture gaps. May increase correction age.")
     timing = ap.add_mutually_exclusive_group()
@@ -666,9 +677,21 @@ def main() -> int:
     ap.add_argument("--neural-motion", choices=["same","global","local"])
     ap.add_argument("--neural-sampler", choices=["linear","catmull"])
     ap.add_argument("--local-motion", action=argparse.BooleanOptionalAction, default=None,
-                    help="Align independently moving regions on the Async display path (default off)")
-    ap.add_argument("--temporal-reprojection", action="store_true",
-                    help="Align previous neural edits during confident camera pans (experimental)")
+                    help="Align independently moving regions on the Async display path (default: on)")
+    ap.add_argument("--surface-lock", choices=["off", "balanced", "strict"], default=None,
+                    help="Async anti-detachment edge and chroma lock (off, balanced, strict; default: balanced)")
+    ap.add_argument("--white-point", type=str, default=None,
+                    help="DLSS 5 exposure anchor / paper white (off, auto, or manual percent 70..150; default: off)")
+    ap.add_argument("--temporal-reprojection", action=argparse.BooleanOptionalAction, default=None,
+                    help="Align previous neural edits during confident camera pans (default: on)")
+    ap.add_argument("--pass1-slipstream", action=argparse.BooleanOptionalAction, default=None,
+                    help="Experimental Pass-1 slipstream reuse in mixed 2x Async (default: off for steady 2-pass)")
+    ap.add_argument("--nr-tone", type=float, default=None,
+                    help="DLSS 5 conditioning lane 11 tone scaling (0.50..1.35; default: 1.00)")
+    ap.add_argument("--nr-structure", type=float, default=None,
+                    help="DLSS 5 conditioning lane 12 structure scaling (0.50..1.35; default: 1.00)")
+    ap.add_argument("--nr-style", type=float, default=None,
+                    help="Experimental DLSS 5 conditioning lane 10 style offset (-0.08..0.08; default: 0.00)")
     ap.add_argument("--temporal", type=float, default=0.30, help="Motion-gated temporal EMA 0.0..0.85 (default: 0.30)")
     ap.add_argument("--passes", type=int, default=None, help="Neural passes 1..4 (default: 2 for teacher2x, 1 otherwise)")
     ap.add_argument("--threads", type=int, default=None, help="ARM64 worker threads (game-friendly defaults: 4 teacher_pure, 6 teacher_fast, 8 teacher_512/v8/v7, 10 teacher)")
@@ -760,6 +783,10 @@ def main() -> int:
         cmd.append("--no-npu-deadline")
     if args.wgc_interval is not None:
         cmd += ["--wgc-interval", args.wgc_interval]
+    if args.settle_repeats:
+        cmd.append("--settle-repeats")
+    if args.share_cpu is not None:
+        cmd.append("--share-cpu" if args.share_cpu else "--no-share-cpu")
     if args.early_refresh is not None:
         cmd.append("--early-refresh" if args.early_refresh else "--no-early-refresh")
     if args.predict_cadence:
@@ -776,8 +803,20 @@ def main() -> int:
             cmd.extend(["--neural-"+flag,str(value)])
     if args.local_motion is not None:
         cmd.append("--local-motion" if args.local_motion else "--no-local-motion")
-    if args.temporal_reprojection:
-        cmd.append("--temporal-reprojection")
+    if args.surface_lock is not None:
+        cmd += ["--surface-lock", args.surface_lock]
+    if args.white_point is not None:
+        cmd += ["--white-point", args.white_point]
+    if args.temporal_reprojection is not None:
+        cmd.append("--temporal-reprojection" if args.temporal_reprojection else "--no-temporal-reprojection")
+    if args.pass1_slipstream is not None:
+        cmd.append("--pass1-slipstream" if args.pass1_slipstream else "--no-pass1-slipstream")
+    if args.nr_tone is not None:
+        cmd += ["--nr-tone", str(args.nr_tone)]
+    if args.nr_structure is not None:
+        cmd += ["--nr-structure", str(args.nr_structure)]
+    if args.nr_style is not None:
+        cmd += ["--nr-style", str(args.nr_style)]
 
     if args.self_test is not None:
         out_json = Path(args.self_test).resolve()
@@ -920,6 +959,12 @@ def main() -> int:
         cmd += ["--split", args.split]
     if args.hud_guard is not None:
         cmd.append("--hud-guard" if args.hud_guard else "--no-hud-guard")
+    if args.thermal_guard is not None:
+        cmd.append("--thermal-guard" if args.thermal_guard else "--no-thermal-guard")
+    if args.all_models:
+        cmd.append("--all-models")
+    if args.all_presets:
+        cmd.append("--all-presets")
     if args.auto_preset is not None:
         cmd.append("--auto-preset" if args.auto_preset else "--no-auto-preset")
     if args.xray:

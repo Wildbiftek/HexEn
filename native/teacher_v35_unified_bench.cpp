@@ -585,18 +585,36 @@ int wmain(int argc, wchar_t** argv) {
             std::vector<const QnnContext_Config_t*> c_ptrs;
             build_context_configs(copts, false, c_htp, c_cfgs, c_ptrs);
 
+            uint32_t offline_arch = copts.value("offline_htp_arch", 0u);
+            if (offline_arch == 0u && copts.value("offline_v81_device", false)) {
+                offline_arch = uint32_t(QNN_HTP_DEVICE_ARCH_V81);
+            }
+            const auto live_caps = (offline_arch == 0u) ? qnn_dep_check::query_htp_platform_caps(rt.api)
+                                                        : qnn_dep_check::HtpPlatformCaps{};
+            const uint32_t ds_arch = qnn_dep_check::detect_driverstore_htp_arch();
+            const uint32_t effective_arch = offline_arch ? offline_arch
+                : (live_caps.queried && live_caps.arch > 0 ? live_caps.arch : ds_arch);
+            if (offline_arch > 0u) {
+                std::cout << "[htp-compile] Offline target Hexagon arch=V" << offline_arch << "\n" << std::flush;
+            } else if (live_caps.queried) {
+                std::cout << "[htp-compile] Live Hexagon arch=V" << live_caps.arch
+                          << " vtcm=" << live_caps.vtcm_mb << "MB dlbc=" << (live_caps.dlbc_support ? 1 : 0)
+                          << " soc=" << live_caps.soc_model << "\n" << std::flush;
+            }
+
             Qnn_DeviceHandle_t device = nullptr;
-            if (copts.value("offline_v81_device", false)) {
+            if (offline_arch > 0u) {
                 QnnHtpDevice_CustomConfig_t dc = {};
                 dc.option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
                 dc.arch.deviceId = 0;
-                dc.arch.arch = QNN_HTP_DEVICE_ARCH_V81;
+                dc.arch.arch = static_cast<QnnHtpDevice_Arch_t>(offline_arch);
                 QnnDevice_Config_t dcfg = QNN_DEVICE_CONFIG_INIT;
                 dcfg.option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
                 dcfg.customConfig = &dc;
                 const QnnDevice_Config_t* dptrs[2] = {&dcfg, nullptr};
                 if (rt.api.deviceCreate) {
-                    qcheck(rt.api.deviceCreate(nullptr, dptrs, &device), "deviceCreate(offline_v81)");
+                    const std::string tag = "deviceCreate(offline_v" + std::to_string(offline_arch) + ")";
+                    qcheck(rt.api.deviceCreate(nullptr, dptrs, &device), tag.c_str());
                 }
             }
             Qnn_ContextHandle_t context = nullptr;
@@ -624,6 +642,17 @@ int wmain(int argc, wchar_t** argv) {
                 if (gitem.contains("graph_options")) {
                     for (auto& [k, v] : gitem["graph_options"].items()) opts[k] = v;
                 }
+                // Auto-adapt V79+/V81-only features on V73 / lower-VTCM Snapdragon X1 SKUs.
+                if (opts.value("dlbc", false) &&
+                    ((effective_arch > 0u && effective_arch < 79u) || (live_caps.queried && !live_caps.dlbc_support))) {
+                    std::cout << "  [htp-caps] Disabling DLBC on Hexagon V" << effective_arch << " for '" << gname << "'\n" << std::flush;
+                    opts["dlbc"] = false;
+                }
+                if (live_caps.queried && live_caps.vtcm_mb > 0u && opts.value("vtcm_mb", 8u) > live_caps.vtcm_mb) {
+                    std::cout << "  [htp-caps] Clamping vtcm_mb " << opts.value("vtcm_mb", 8u)
+                              << " -> " << live_caps.vtcm_mb << " MB for '" << gname << "'\n" << std::flush;
+                    opts["vtcm_mb"] = live_caps.vtcm_mb;
+                }
 
                 TensorPack pack;
                 pack.load(folder, true, shared_dir);
@@ -635,7 +664,24 @@ int wmain(int argc, wchar_t** argv) {
 
                 Qnn_GraphHandle_t graph = nullptr;
                 const double t0 = now_ms();
-                qcheck(rt.api.graphCreate(context, gname.c_str(), g_ptrs.data(), &graph), ("graphCreate:" + gname).c_str());
+                Qnn_ErrorHandle_t gc_rc = rt.api.graphCreate(context, gname.c_str(), g_ptrs.data(), &graph);
+                if (gc_rc != QNN_SUCCESS && opts.value("dlbc", false)) {
+                    std::cerr << "  [htp-fallback] graphCreate(" << gname << ") returned " << gc_rc
+                              << " with dlbc=true; retrying with dlbc=false...\n";
+                    opts["dlbc"] = false;
+                    htp_cfgs.clear(); g_cfgs.clear(); g_ptrs.clear();
+                    build_graph_configs(opts, htp_cfgs, g_cfgs, g_ptrs);
+                    gc_rc = rt.api.graphCreate(context, gname.c_str(), g_ptrs.data(), &graph);
+                }
+                if (gc_rc != QNN_SUCCESS && opts.value("vtcm_mb", 8u) > 4u) {
+                    std::cerr << "  [htp-fallback] graphCreate(" << gname << ") returned " << gc_rc
+                              << " with vtcm_mb=" << opts.value("vtcm_mb", 8u) << "; retrying with vtcm_mb=4...\n";
+                    opts["vtcm_mb"] = 4u;
+                    htp_cfgs.clear(); g_cfgs.clear(); g_ptrs.clear();
+                    build_graph_configs(opts, htp_cfgs, g_cfgs, g_ptrs);
+                    gc_rc = rt.api.graphCreate(context, gname.c_str(), g_ptrs.data(), &graph);
+                }
+                qcheck(gc_rc, ("graphCreate:" + gname).c_str());
 
                 std::vector<Qnn_Tensor_t> resolved(pack.ts.size());
                 for (size_t i = 0; i < pack.ts.size(); ++i) {
@@ -776,6 +822,16 @@ int wmain(int argc, wchar_t** argv) {
                 {"total_compile_ms", t_ser1 - t_all0},
                 {"serialize_ms", t_ser1 - t_ser0},
                 {"binary_bytes", w},
+                {"effective_htp_arch", effective_arch},
+                {"offline_htp_arch", offline_arch},
+                {"live_platform_caps", {
+                    {"queried", live_caps.queried},
+                    {"arch", live_caps.arch},
+                    {"vtcm_mb", live_caps.vtcm_mb},
+                    {"dlbc_support", live_caps.dlbc_support},
+                    {"signed_pd", live_caps.signed_pd},
+                    {"soc_model", live_caps.soc_model},
+                }},
                 {"share_mode", share_mode},
                 {"context_options", copts},
                 {"graphs", per_graph_compile},
@@ -815,7 +871,8 @@ int wmain(int argc, wchar_t** argv) {
                         for (const auto& sn : gm["partition_graphs"]) {
                             lp->stage_names.push_back(sn.get<std::string>());
                         }
-                        lp->part = std::make_unique<QnnPartition>(lp->stage_names);
+                        const std::string sched = gm.value("schedule", std::string{});
+                        lp->part = std::make_unique<QnnPartition>(lp->stage_names, sched);
                         part_inspect_ptrs.push_back(lp->part.get());
                         logical_by_name[lp->name] = lp.get();
                         logical_parts.push_back(std::move(lp));

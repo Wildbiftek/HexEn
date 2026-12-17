@@ -1,16 +1,18 @@
 """Dragonfly-inspired Hexagon V81 analytical cost model, wave ranker, and K0-K6 floor model.
 
-Independently authored for HexEn based on published Hexagon V81 HVX/HMX/UDMA architectural
-constraints (2 KiB Crouton geometry, 8-HVX thread waves, 16-bit 2D-UDMA row-stride ceiling,
-:deep HMX packets at K>=64, and VTCM raw+crouton co-residency).
+Source-guided heuristics for the local QNN configuration. Tile geometry follows
+Dragonfly. Packet costs, shuffle counts and overlap are analytical assumptions.
+See docs/DRAGONFLY_V81_STUDY.md for the target differences and measurements.
 """
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -20,18 +22,152 @@ from scripts import tune_npu_strips as q
 
 ROOT = q.ROOT
 VTCM_BYTES = 8 * 1024 * 1024
+VTCM_RESERVE_BYTES = 256 * 1024
 HVX_THREADS = 8
+HVX_BESIDE_HMX = 7
 HVX_VEC_BYTES = 128
 CROUTON_BYTES = 2048
 UDMA_2D_MAX_STRIDE = 65535
 
 
+@dataclass(frozen=True)
+class V81TargetSpec:
+    """Dragonfly-inspired Hexagon V81 target specification (modeled on target.mojo)."""
+
+    arch: int = 81
+    vtcm_bytes: int = VTCM_BYTES
+    vtcm_reserve_bytes: int = VTCM_RESERVE_BYTES
+    hvx_workers: int = HVX_THREADS
+    hvx_beside_hmx: int = HVX_BESIDE_HMX
+    hvx_vec_bytes: int = HVX_VEC_BYTES
+    crouton_tile_bytes: int = CROUTON_BYTES
+    hmx_deep_k: int = 64
+    udma_max_stride: int = UDMA_2D_MAX_STRIDE
+    o3_safe_nodes: int = 6000
+    max_graph_nodes: int = 8000
+
+    @property
+    def usable_vtcm_bytes(self) -> int:
+        return self.vtcm_bytes - self.vtcm_reserve_bytes
+
+
+V81_TARGET = V81TargetSpec()
+V73_TARGET = V81TargetSpec(
+    arch=73,
+    vtcm_bytes=VTCM_BYTES,
+    vtcm_reserve_bytes=VTCM_RESERVE_BYTES,
+    hvx_workers=4,
+    hvx_beside_hmx=3,
+    hvx_vec_bytes=HVX_VEC_BYTES,
+    crouton_tile_bytes=CROUTON_BYTES,
+    hmx_deep_k=64,
+    udma_max_stride=UDMA_2D_MAX_STRIDE,
+    o3_safe_nodes=6000,
+    max_graph_nodes=8000,
+)
+_BLOCK_PREFIX_RE = re.compile(r"^([bm]\d+)")
+
+
+def get_target_spec(arch: str | int = "v81", *, vtcm_mb: int | None = None) -> V81TargetSpec:
+    """Return Dragonfly target spec for Hexagon V81 (X2) or V73 (X1 Community Preview)."""
+    key = str(arch).strip().lower()
+    base = V73_TARGET if key in ("v73", "73") else V81_TARGET
+    if vtcm_mb is None or vtcm_mb * 1024 * 1024 == base.vtcm_bytes:
+        return base
+    return V81TargetSpec(
+        arch=base.arch,
+        vtcm_bytes=int(vtcm_mb) * 1024 * 1024,
+        vtcm_reserve_bytes=base.vtcm_reserve_bytes,
+        hvx_workers=base.hvx_workers,
+        hvx_beside_hmx=base.hvx_beside_hmx,
+        hvx_vec_bytes=base.hvx_vec_bytes,
+        crouton_tile_bytes=base.crouton_tile_bytes,
+        hmx_deep_k=base.hmx_deep_k,
+        udma_max_stride=base.udma_max_stride,
+        o3_safe_nodes=base.o3_safe_nodes,
+        max_graph_nodes=base.max_graph_nodes,
+    )
+
+
+def audit_partition_ion_footprint(
+    stage_dirs: list[Path],
+    *,
+    target: V81TargetSpec = V81_TARGET,
+) -> dict:
+    """Mirror QnnPartition::bind() consumer-lifetime (dims, dtype) ION slot reuse across stages."""
+    stages = []
+    for sd in stage_dirs:
+        ns, ts = q.load_graph(sd)
+        liv = analyze_vtcm_liveness(ns, ts, target=target)
+        ins = [t for t in ts if t[1] == "1"]
+        outs = [t for t in ts if t[1] == "2"]
+        stages.append({
+            "name": Path(sd).name,
+            "nodes": len(ns),
+            "peak_colive_mib": liv["peak_colive_mib"],
+            "over_vtcm_mib": liv["over_vtcm_mib"],
+            "inputs": ins,
+            "outputs": outs,
+        })
+    last_consumer: dict[str, int] = {}
+    for si in range(1, len(stages)):
+        for t in stages[si]["inputs"]:
+            last_consumer[t[0]] = si
+
+    logical_edge_bytes = 0
+    allocated_ion_bytes = 0
+    reused_ion_slots = 0
+    ion_pool: list[dict] = []
+    n_stages = len(stages)
+    for si, st in enumerate(stages):
+        if si + 1 == n_stages:
+            continue
+        for t in st["outputs"]:
+            name = t[0]
+            if name not in last_consumer or last_consumer[name] <= si:
+                continue
+            bits = int(t[2])
+            dims = _tensor_shape(t)
+            nbytes = _tensor_bytes(t)
+            logical_edge_bytes += nbytes
+            reused = False
+            for slot in ion_pool:
+                if slot["busy_until"] < si and slot["bits"] == bits and slot["dims"] == dims:
+                    slot["busy_until"] = last_consumer[name]
+                    reused_ion_slots += 1
+                    reused = True
+                    break
+            if not reused:
+                allocated_ion_bytes += nbytes
+                ion_pool.append({"dims": dims, "bits": bits, "bytes": nbytes, "busy_until": last_consumer[name]})
+
+    return {
+        "stage_count": n_stages,
+        "logical_edge_bytes": logical_edge_bytes,
+        "logical_edge_mib": round(logical_edge_bytes / (1024 * 1024), 3),
+        "allocated_ion_bytes": allocated_ion_bytes,
+        "allocated_ion_mib": round(allocated_ion_bytes / (1024 * 1024), 3),
+        "saved_ion_bytes": max(0, logical_edge_bytes - allocated_ion_bytes),
+        "saved_ion_mib": round(max(0, logical_edge_bytes - allocated_ion_bytes) / (1024 * 1024), 3),
+        "reused_ion_slots": reused_ion_slots,
+        "stages": [
+            {
+                "name": s["name"],
+                "nodes": s["nodes"],
+                "peak_colive_mib": s["peak_colive_mib"],
+                "over_vtcm_mib": s["over_vtcm_mib"],
+            }
+            for s in stages
+        ],
+    }
+
+
 def crouton_tile_shape(dtype_bits: int) -> dict:
-    """Return 2 KiB Crouton geometry and HVX shuffle pass count for U8 or U16."""
+    """Return 2 KiB Crouton geometry and assumed HVX shuffle pass count for U8 or U16."""
     if dtype_bits == 16:
         return {
             "dtype_bits": 16,
-            "tile_shape": (8, 32, 2),
+            "tile_shape": (16, 32, 2),
             "logical_mn": (32, 32),
             "bytes": CROUTON_BYTES,
             "shuffle_passes": 1,
@@ -39,7 +175,7 @@ def crouton_tile_shape(dtype_bits: int) -> dict:
     if dtype_bits == 8:
         return {
             "dtype_bits": 8,
-            "tile_shape": (8, 8, 32),
+            "tile_shape": (16, 32, 4),
             "logical_mn": (64, 32),
             "bytes": CROUTON_BYTES,
             "shuffle_passes": 2,
@@ -72,9 +208,227 @@ def _params_map(node: dict) -> dict:
     return {p["name"]: p.get("values", p.get("value")) for p in node.get("params", [])}
 
 
-def score_graph(nodes: list[dict], tensors: list[list[str]]) -> dict:
+def crouton_d32_bytes(dims: tuple[int, ...], bits: int) -> int:
+    """Physical 2 KiB Crouton D32 footprint for rank-4/rank-3 activations."""
+    if not dims or bits not in (8, 16):
+        return (math.prod(dims) * max(bits, 8) + 7) // 8 if dims else 0
+    elem_bytes = bits // 8
+    raw = math.prod(dims) * elem_bytes
+    if len(dims) == 4:
+        b, h, w, c = dims
+        # Crouton aligns spatial rows/cols to 8/32 and depth to 32 channels (2 KiB atoms).
+        c_pad = math.ceil(max(c, 1) / 32) * 32
+        hw_pad = math.ceil(max(h * w, 1) / 64) * 64
+        return max(raw, b * hw_pad * c_pad * elem_bytes)
+    return max(raw, math.ceil(raw / CROUTON_BYTES) * CROUTON_BYTES)
+
+
+def _block_prefix(name: str) -> str:
+    m = _BLOCK_PREFIX_RE.match(name or "")
+    return m.group(1) if m else "other"
+
+
+def analyze_vtcm_liveness(
+    nodes: list[dict],
+    tensors: list[list[str]],
+    target: V81TargetSpec = V81_TARGET,
+) -> dict:
+    """Compute exact topological [first_def, last_use] co-live VTCM working-set profile.
+
+    Modeled on Dragonfly's conv_vtcm.mojo / matmul_smem_alloc.mojo / mha.mojo liveness
+    budgeter: evaluates simultaneous activation + Crouton + long-skip residency at every
+    op index against `target.usable_vtcm_bytes` (7.75 MiB on Hexagon V81).
+    """
+    n_ops = len(nodes)
+    if n_ops == 0:
+        return {
+            "usable_vtcm_bytes": target.usable_vtcm_bytes,
+            "usable_vtcm_mib": round(target.usable_vtcm_bytes / (1024 * 1024), 3),
+            "peak_raw_bytes": 0,
+            "peak_raw_mib": 0.0,
+            "peak_colive_bytes": 0,
+            "peak_colive_mib": 0.0,
+            "peak_op_index": 0,
+            "peak_op_name": "",
+            "over_vtcm_budget_bytes": 0,
+            "over_vtcm_mib": 0.0,
+            "over_vtcm_op_count": 0,
+            "over_vtcm_op_fraction": 0.0,
+            "block_peak_mib": {},
+            "long_live_skips": [],
+        }
+
+    first_def: dict[int, int] = {}
+    last_use: dict[int, int] = {}
+    matrix_tids: set[int] = set()
+    for idx, op in enumerate(nodes):
+        is_mat = op["type"] in ("MatMul", "Conv2d", "DepthwiseConv2d")
+        for tid in op["inputs"]:
+            if tensors[tid][1] == "3":
+                continue
+            if tensors[tid][1] == "1":
+                first_def.setdefault(tid, 0)
+            else:
+                first_def.setdefault(tid, idx)
+            last_use[tid] = idx
+            if is_mat:
+                matrix_tids.add(tid)
+        for tid in op["outputs"]:
+            if tensors[tid][1] == "3":
+                continue
+            first_def.setdefault(tid, idx)
+            last_use[tid] = max(last_use.get(tid, idx), idx)
+            if tensors[tid][1] == "2":
+                last_use[tid] = n_ops - 1
+            if is_mat:
+                matrix_tids.add(tid)
+
+    raw_delta = [0] * (n_ops + 1)
+    eff_delta = [0] * (n_ops + 1)
+    long_live_skips: list[dict] = []
+
+    for tid, start in first_def.items():
+        t = tensors[tid]
+        if t[1] == "3":
+            continue
+        end = last_use.get(tid, start)
+        dims = _tensor_shape(t)
+        bits = int(t[2])
+        raw_b = _tensor_bytes(t)
+        # Matrix ops materialize Crouton D32 physical layout alongside raw/staging edges.
+        eff_b = crouton_d32_bytes(dims, bits) if tid in matrix_tids else raw_b
+        raw_delta[start] += raw_b
+        raw_delta[min(end + 1, n_ops)] -= raw_b
+        eff_delta[start] += eff_b
+        eff_delta[min(end + 1, n_ops)] -= eff_b
+        span = end - start
+        if span >= 50:
+            long_live_skips.append({
+                "name": t[0],
+                "bits": bits,
+                "bytes": raw_b,
+                "first_def": start,
+                "last_use": end,
+                "span": span,
+            })
+
+    long_live_skips.sort(key=lambda x: (-x["bytes"], -x["span"]))
+
+    cur_raw = 0
+    cur_eff = 0
+    peak_raw = 0
+    peak_eff = 0
+    peak_idx = 0
+    over_count = 0
+    usable = target.usable_vtcm_bytes
+    block_peak: dict[str, int] = {}
+
+    for idx, op in enumerate(nodes):
+        cur_raw += raw_delta[idx]
+        cur_eff += eff_delta[idx]
+        if cur_raw > peak_raw:
+            peak_raw = cur_raw
+        if cur_eff > peak_eff:
+            peak_eff = cur_eff
+            peak_idx = idx
+        if cur_eff > usable:
+            over_count += 1
+        blk = _block_prefix(op["name"])
+        if cur_eff > block_peak.get(blk, 0):
+            block_peak[blk] = cur_eff
+
+    over_bytes = max(0, peak_eff - usable)
+    return {
+        "usable_vtcm_bytes": usable,
+        "usable_vtcm_mib": round(usable / (1024 * 1024), 3),
+        "peak_raw_bytes": peak_raw,
+        "peak_raw_mib": round(peak_raw / (1024 * 1024), 3),
+        "peak_colive_bytes": peak_eff,
+        "peak_colive_mib": round(peak_eff / (1024 * 1024), 3),
+        "peak_op_index": peak_idx,
+        "peak_op_name": nodes[peak_idx]["name"],
+        "over_vtcm_budget_bytes": over_bytes,
+        "over_vtcm_mib": round(over_bytes / (1024 * 1024), 3),
+        "over_vtcm_op_count": over_count,
+        "over_vtcm_op_fraction": round(over_count / max(n_ops, 1), 4),
+        "block_peak_mib": {k: round(v / (1024 * 1024), 3) for k, v in sorted(block_peak.items())},
+        "long_live_skips": long_live_skips[:12],
+    }
+
+
+def recommend_partition_plan(
+    nodes: list[dict],
+    tensors: list[list[str]],
+    *,
+    opt_level: int = 3,
+    target: V81TargetSpec = V81_TARGET,
+    o3_max_stage_nodes: int = 2500,
+) -> dict:
+    """Recommend monolithic O=3 vs heterogeneous O=3/O=2 or boundary-isolated stages."""
+    liveness = analyze_vtcm_liveness(nodes, tensors, target=target)
+    in_dims = _tensor_shape(tensors[0]) if tensors else ()
+    spatial_w = in_dims[2] if len(in_dims) == 4 else 0
+    spatial_h = in_dims[1] if len(in_dims) == 4 else 0
+    is_preseta = any(op["name"].startswith("b70_") for op in nodes)
+
+    # Collect block index extents for cut recommendations.
+    block_counts: dict[str, int] = defaultdict(int)
+    for op in nodes:
+        blk = _block_prefix(op["name"])
+        if blk.startswith("b"):
+            block_counts[blk] += 1
+    max_blk = max((int(k[1:]) for k in block_counts if k[1:].isdigit()), default=0)
+
+    if len(nodes) > target.o3_safe_nodes or opt_level < 3:
+        # Deep / high-node graph (e.g., Preset A 640): isolate <2500-node high-res edges at O=3,
+        # keep deep interior stage at O=2 to avoid HTP O=3 compile cliff while eliminating boundary spill.
+        if is_preseta and max_blk >= 70:
+            cuts = [0, 4, 8, 61, 65, 69]
+        else:
+            cuts = [0, max(1, max_blk - 1)] if max_blk >= 2 else []
+        strategy = "heterogeneous_o3_edges_o2_core"
+        rationale = (
+            f"{len(nodes)} nodes exceeds O=3 safe budget ({target.o3_safe_nodes}) or uses O={opt_level}; "
+            f"peak co-live VTCM is {liveness['peak_colive_mib']:.2f} MiB vs {liveness['usable_vtcm_mib']:.2f} MiB usable. "
+            f"Partition high-res boundary stages (<{o3_max_stage_nodes} nodes) at O=3 and keep deep core at O=2."
+        )
+    elif spatial_w >= 640 and liveness["peak_colive_mib"] > 16.0 and max_blk >= 30:
+        cuts = [0, max_blk - 1]
+        strategy = "boundary_isolation_o3"
+        rationale = (
+            f"High-resolution {spatial_w}x{spatial_h} graph fits O=3 node budget ({len(nodes)}) but reaches "
+            f"{liveness['peak_colive_mib']:.2f} MiB peak co-live VTCM; optional 3-stage boundary isolation "
+            f"(cuts={tuple(cuts)}) cuts spill without dropping O=3."
+        )
+    else:
+        cuts = []
+        strategy = "monolithic_o3"
+        rationale = (
+            f"Graph ({len(nodes)} nodes, peak co-live {liveness['peak_colive_mib']:.2f} MiB) fits within "
+            f"monolithic O=3 compile and VTCM guidelines; partitioning overhead is unnecessary."
+        )
+
+    return {
+        "strategy": strategy,
+        "recommended_cuts": cuts,
+        "o3_max_stage_nodes": o3_max_stage_nodes,
+        "nodes": len(nodes),
+        "spatial": [spatial_w, spatial_h],
+        "peak_colive_mib": liveness["peak_colive_mib"],
+        "over_vtcm_mib": liveness["over_vtcm_mib"],
+        "rationale": rationale,
+    }
+
+
+def score_graph(
+    nodes: list[dict],
+    tensors: list[list[str]],
+    *,
+    target: V81TargetSpec = V81_TARGET,
+) -> dict:
     """Compute Dragonfly V81 architectural diagnostics and analytical cost proxy."""
     n_ops = max(len(nodes), 1)
+    liveness = analyze_vtcm_liveness(nodes, tensors, target=target)
     first_def: dict[int, int] = {}
     last_use: dict[int, int] = {}
     for idx, op in enumerate(nodes):
@@ -221,8 +575,9 @@ def score_graph(nodes: list[dict], tensors: list[list[str]]) -> dict:
             tiles_b = math.ceil((batch * k_dim * n_dim * elem_bytes) / CROUTON_BYTES)
             shuff = cinfo["shuffle_passes"]
 
-            if trans_b:
-                # QNN HTP transpose_in1=True triggers ForceFormat_Flat + Transpose.2D + ForceFormat_Crouton
+            # Moving K's transpose into the source does not remove the score
+            # product or prove that QNN has eliminated its layout work.
+            if trans_b or op["name"].endswith("_sc"):
                 layout_bounce_units += 0.0042 * (tiles_a + 3.2 * tiles_b) * (1.0 + 0.35 * (shuff - 1))
                 strip_count += 1
                 block = op["name"].split("_")[0]
@@ -232,7 +587,7 @@ def score_graph(nodes: list[dict], tensors: list[list[str]]) -> dict:
                 strip_wave_effs.append((batch, we))
                 wave_penalty_units += (1.0 - we) * batch * 0.006 * elem_bytes
             else:
-                # transpose_in1=False (P*V or pre-transposed K) avoids the flat transpose bounce
+                # P*V has lower measured format cost in the sampled controls.
                 layout_bounce_units += 0.0011 * (tiles_b) * (1.0 + 0.35 * (shuff - 1))
 
             # Unsigned zero-point row-sum compensation cost (Q has zp!=0, Softmax P has zp==0)
@@ -257,6 +612,18 @@ def score_graph(nodes: list[dict], tensors: list[list[str]]) -> dict:
 
     udma_stride_units = (udma_overflow_bytes / (1024 * 1024)) * 0.045
     skip_spill_units = (skip_spill_bytes / (1024 * 1024)) * 0.14
+    colive_spill_units = (
+        liveness["over_vtcm_mib"] * (2.8 + 8.0 * liveness["over_vtcm_op_fraction"])
+    )
+    rank5_transposes = 0
+    for op in nodes:
+        if op["type"] != "Transpose":
+            continue
+        in_r = max((len(_tensor_shape(tensors[i])) for i in op["inputs"]), default=0)
+        out_r = max((len(_tensor_shape(tensors[i])) for i in op["outputs"]), default=0)
+        if max(in_r, out_r) >= 5:
+            rank5_transposes += 1
+    rank5_transpose_units = rank5_transposes * 1200.0
     mean_strip_wave_eff = (
         sum(w * e for w, e in strip_wave_effs) / max(sum(w for w, _ in strip_wave_effs), 1)
         if strip_wave_effs else 1.0
@@ -267,12 +634,29 @@ def score_graph(nodes: list[dict], tensors: list[list[str]]) -> dict:
         + zp_bias_units
         + wave_penalty_units
         + vtcm_spill_units
+        + colive_spill_units
+        + rank5_transpose_units
         + udma_stride_units
         + skip_spill_units
     )
 
     return {
         "nodes": len(nodes),
+        "target_spec": {
+            "arch": target.arch,
+            "usable_vtcm_mib": round(target.usable_vtcm_bytes / (1024 * 1024), 3),
+            "hvx_workers": target.hvx_workers,
+            "hvx_beside_hmx": target.hvx_beside_hmx,
+        },
+        "liveness": {
+            "peak_raw_mib": liveness["peak_raw_mib"],
+            "peak_colive_mib": liveness["peak_colive_mib"],
+            "over_vtcm_mib": liveness["over_vtcm_mib"],
+            "over_vtcm_op_count": liveness["over_vtcm_op_count"],
+            "over_vtcm_op_fraction": liveness["over_vtcm_op_fraction"],
+            "peak_op_name": liveness["peak_op_name"],
+        },
+        "rank5_transposes": rank5_transposes,
         "udma_stride_overflows": {
             "count": len(udma_overflows),
             "bytes": udma_overflow_bytes,
@@ -300,11 +684,29 @@ def score_graph(nodes: list[dict], tensors: list[list[str]]) -> dict:
             "zp_bias": round(zp_bias_units, 4),
             "wave_penalty": round(wave_penalty_units, 4),
             "vtcm_spill": round(vtcm_spill_units, 4),
+            "colive_spill": round(colive_spill_units, 4),
+            "rank5_transpose": round(rank5_transpose_units, 4),
             "udma_stride": round(udma_stride_units, 4),
             "skip_spill": round(skip_spill_units, 4),
         },
         "composite_score": round(composite, 4),
     }
+
+
+def score_schedule(
+    nodes: list[dict],
+    tensors: list[list[str]],
+    *,
+    opt_level: int = 3,
+    target: V81TargetSpec = V81_TARGET,
+) -> dict:
+    """Score a candidate schedule including O=3 node-cliff guard and co-live VTCM pressure."""
+    rep = score_graph(nodes, tensors, target=target)
+    cliff = 5000.0 if (opt_level >= 3 and len(nodes) > target.o3_safe_nodes) else 0.0
+    rep["opt_level"] = opt_level
+    rep["components"]["o3_cliff"] = cliff
+    rep["composite_score"] = round(rep["composite_score"] + cliff, 4)
+    return rep
 
 
 def _score_row_partition(rows: list[int], win_w: int, dtype_bits: int, max_win: int = 384) -> dict:
@@ -453,45 +855,42 @@ def probe_mojo_toolchain() -> dict:
         "wsl_installed": wsl_installed,
         "wsl_status": wsl_status_text,
         "mojo_on_host": mojo_bin,
-        "can_compile_dragonfly_mojo": bool(mojo_bin or wsl_installed),
+        "can_compile_dragonfly_mojo": None if mojo_bin or wsl_installed else False,
         "reproducible_wsl_compile_note": (
-            "Requires WSL2 Ubuntu + Modular MAX/Mojo SDK + Hexagon SDK toolchain; "
-            "signed Windows Secured-Core NPU still requires QNN HTP signed skels for live execution."
+            "A host compiler or WSL alone does not verify Hexagon code generation. "
+            "Verify the matching Dragonfly compiler plugin and SDK with an offline build."
         ),
     }
 
 
 def _crouton_pack_u16(mat: np.ndarray) -> np.ndarray:
-    """Pack [32, 32] uint16 tile into Hexagon V81 [8, 4, 8, 2] / 2 KiB Crouton layout."""
-    if mat.shape != (32, 32):
-        raise ValueError("Expected (32, 32) tile")
-    # Logical (32 rows, 32 cols) -> (4 row-groups of 8, 8 row-in-group, 16 col-pairs, 2)
-    return mat.reshape(4, 8, 16, 2).transpose(0, 2, 1, 3).copy()
+    """Spatial-major D32 atom, 16 pairs of rows with interleaved uint16 lanes."""
+    if mat.shape[-2:] != (32, 32) or mat.dtype != np.uint16:
+        raise ValueError("Expected 32 by 32 uint16 tiles")
+    return mat.reshape(*mat.shape[:-2], 16, 2, 32).swapaxes(-2, -1).copy()
 
 
 def _crouton_unpack_u16(tile: np.ndarray) -> np.ndarray:
-    return tile.transpose(0, 2, 1, 3).reshape(32, 32).copy()
+    if tile.shape[-3:] != (16, 32, 2) or tile.dtype != np.uint16:
+        raise ValueError("Expected spatial-major uint16 tiles")
+    return tile.swapaxes(-2, -1).reshape(*tile.shape[:-3], 32, 32)
 
 
 def _crouton_transpose_u16_butterfly(tile: np.ndarray) -> np.ndarray:
-    """Dragonfly-style in-Crouton transpose on a packed [32, 32] U16 tile (3-pass butterfly)."""
-    # Unpack-free index permutation equivalent to Dragonfly vdealh/vshuffh + vror passes
-    a = _crouton_unpack_u16(tile)
-    # 3-stage power-of-2 recursive 2x2 / 4x4 / 8x8 / 16x16 block transpose
-    b = a.reshape(2, 16, 2, 16).transpose(2, 1, 0, 3).reshape(32, 32)
-    b = b.reshape(2, 2, 8, 2, 2, 8).transpose(0, 4, 2, 3, 1, 5).reshape(32, 32)
-    b = b.reshape(4, 2, 4, 4, 2, 4).transpose(0, 4, 2, 3, 1, 5).reshape(32, 32)
-    b = b.reshape(8, 2, 2, 8, 2, 2).transpose(0, 4, 2, 3, 1, 5).reshape(32, 32)
-    b = b.reshape(16, 2, 16, 2).transpose(0, 3, 2, 1).reshape(32, 32)
-    return _crouton_pack_u16(b)
+    """Host permutation oracle. This does not simulate HVX instructions or latency."""
+    if tile.shape[-3:] != (16, 32, 2) or tile.dtype != np.uint16:
+        raise ValueError("Expected spatial-major uint16 tiles")
+    pairs = tile.reshape(*tile.shape[:-3], 16, 16, 2, 2)
+    return pairs.swapaxes(-4, -3).swapaxes(-2, -1).reshape(tile.shape)
 
 
 def k0_k6_reference(q_f32: np.ndarray, k_f32: np.ndarray, v_f32: np.ndarray,
                     bias_f32: np.ndarray, eps: float = 1e-6) -> dict:
     """NumPy host reference for K0-K6 fused 64x32 window attention + in-Crouton K^T check."""
     # Inputs: [1, 8*R, 8*C, 32], bias: [1, 1, 64, 64]
-    _, h, w, d = q_f32.shape
-    if h % 8 != 0 or w % 8 != 0 or d != 32:
+    batch, h, w, d = q_f32.shape
+    if (batch != 1 or k_f32.shape != q_f32.shape or v_f32.shape != q_f32.shape
+            or min(h,w) <= 0 or h % 8 != 0 or w % 8 != 0 or d != 32):
         raise ValueError("Expected [1, 8R, 8C, 32]")
     # K1: Per-pixel L2Norm along C=32
     qn = q_f32 / np.maximum(np.linalg.norm(q_f32, axis=-1, keepdims=True), np.float32(eps))
@@ -505,10 +904,10 @@ def k0_k6_reference(q_f32: np.ndarray, k_f32: np.ndarray, v_f32: np.ndarray,
     qw, kw, vw = pack(qn), pack(kn), pack(v_f32)
 
     # K3: Verify in-Crouton 32x32 butterfly transpose exactness on quantized U16 K sub-tiles
-    k_u16 = np.clip(np.rint(kw[0, :32, :] * 16384.0 + 32768.0), 0, 65535).astype(np.uint16)
+    k_u16 = np.clip(np.rint(kw.reshape(-1,32,32) * 16384.0 + 32768.0), 0, 65535).astype(np.uint16)
     ct_tile = _crouton_pack_u16(k_u16)
     ct_t = _crouton_unpack_u16(_crouton_transpose_u16_butterfly(ct_tile))
-    k3_exact = bool(np.array_equal(ct_t, k_u16.T))
+    k3_exact = bool(np.array_equal(ct_t, k_u16.swapaxes(-2,-1)))
 
     # K4: Q * K^T + bias -> Softmax
     scores = np.matmul(qw, np.swapaxes(kw, -1, -2))
@@ -535,6 +934,7 @@ def k0_k6_cycle_floor(dtype_bits: int, windows: int = 1) -> dict:
     Assumes 8 HVX threads executing in parallel alongside 1 HMX matrix unit in VTCM,
     with K^T transposed in-Crouton (zero ForceFormat_Flat bounce) and Softmax staying in Crouton.
     """
+    q.require(windows > 0, "Positive window count required")
     cinfo = crouton_tile_shape(dtype_bits)
     shuff = cinfo["shuffle_passes"]
     # Per-window tile counts for 64x32 Q/K/V and 64x64 scores/probs
@@ -569,6 +969,10 @@ def k0_k6_cycle_floor(dtype_bits: int, windows: int = 1) -> dict:
         "windows": windows,
         "hvx_work_per_window_cycles": hvx_work_per_win,
         "hmx_per_window_cycles": hmx_cycles_per_win,
+        # Sensitivity only: reserve one HVX worker-cycle per active HMX
+        # cycle, as in the AIC200 scheduling budget. Neither is a QNN timing.
+        "seven_beside_hmx_cycles": max(fused_timeline_floor,
+            math.ceil((windows * hvx_work_per_win + total_hmx_wall) / HVX_THREADS)),
         "fused_timeline_floor_cycles": fused_timeline_floor,
         "fused_cycles_per_window_wall": round(fused_timeline_floor / max(windows, 1), 2),
         "breakdown_hvx_per_win": {
@@ -611,9 +1015,10 @@ def lint_graph(
     *,
     opt_level: int = 3,
     is_monolith_a640: bool = False,
+    target: V81TargetSpec = V81_TARGET,
 ) -> dict:
-    """Pre-compile Hexagon V81 architectural lint checks before invoking graphFinalize."""
-    score = score_graph(nodes, tensors)
+    """Pre-compile Hexagon V81/V73 architectural lint checks before invoking graphFinalize."""
+    score = score_graph(nodes, tensors, target=target)
     findings: list[dict] = []
 
     # 1. Rank-5+ Transpose prohibition (-66.1% generic HVX scalar/gather fallback on V81)
@@ -628,7 +1033,7 @@ def lint_graph(
                 "code": "ERR_RANK5_TRANSPOSE",
                 "severity": "error",
                 "op": op["name"],
-                "detail": f"Rank-{rank} Transpose triggers a generic HVX fallback (~66% slower on V81); keep Transpose <= 4D.",
+                "detail": f"Rank-{rank} Transpose is excluded by the B512 packing regression. Use at most four axes.",
             })
 
     # 2. Monolithic A640 O=3 compile cliff prohibition
@@ -694,6 +1099,8 @@ def lint_graph(
         "ok": error_count == 0,
         "opt_level": opt_level,
         "nodes": len(nodes),
+        "peak_colive_mib": score["liveness"]["peak_colive_mib"],
+        "over_vtcm_mib": score["liveness"]["over_vtcm_mib"],
         "error_count": error_count,
         "warn_count": warn_count,
         "findings": findings,
@@ -701,7 +1108,14 @@ def lint_graph(
     }
 
 
-def lint_path(target: Path, *, opt_level: int | None = None) -> dict:
+def lint_path(
+    target: Path,
+    *,
+    opt_level: int | None = None,
+    include_liveness: bool = False,
+    include_partition: bool = False,
+    hw_target: V81TargetSpec = V81_TARGET,
+) -> dict:
     """Lint either one graph directory (graph.json) or an entire bundle directory (session.json)."""
     target = Path(target)
     if (target / "session.json").is_file():
@@ -718,33 +1132,77 @@ def lint_path(target: Path, *, opt_level: int | None = None) -> dict:
             eff_opt = int(opt_level if opt_level is not None else entry.get("graph_options", {}).get("opt_level", default_opt))
             ns, ts = q.load_graph(gpath)
             is_mono = (preset == "preset-a" and gname == "g_640")
-            rep = lint_graph(ns, ts, opt_level=eff_opt, is_monolith_a640=is_mono)
+            rep = lint_graph(ns, ts, opt_level=eff_opt, is_monolith_a640=is_mono, target=hw_target)
+            if include_liveness:
+                rep["liveness_detail"] = analyze_vtcm_liveness(ns, ts, target=hw_target)
+            if include_partition:
+                rep["partition_recommendation"] = recommend_partition_plan(ns, ts, opt_level=eff_opt, target=hw_target)
             results[gname] = rep
             ok = ok and rep["ok"]
-        return {"ok": ok, "target": target.name, "graphs": results}
+        return {"ok": ok, "target": target.name, "arch": hw_target.arch, "graphs": results}
     ns, ts = q.load_graph(target)
     eff_opt = 3 if opt_level is None else int(opt_level)
-    return lint_graph(ns, ts, opt_level=eff_opt)
+    rep = lint_graph(ns, ts, opt_level=eff_opt, target=hw_target)
+    if include_liveness:
+        rep["liveness_detail"] = analyze_vtcm_liveness(ns, ts, target=hw_target)
+    if include_partition:
+        rep["partition_recommendation"] = recommend_partition_plan(ns, ts, opt_level=eff_opt, target=hw_target)
+    return rep
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--graph", type=Path, help="Inspect one HexEn graph directory (containing graph.json)")
-    ap.add_argument("--lint", type=Path, help="Run pre-compile V81 lint checks on one graph dir or a bundle dir")
+    ap.add_argument("--bundle", type=Path, help="Target a HexEn bundle directory (containing session.json)")
+    ap.add_argument("--arch", choices=["v81", "v73"], default="v81", help="Target Hexagon architecture spec (v81 or v73)")
+    ap.add_argument("--vtcm-mb", type=int, default=None, help="Optional VTCM size override in MiB (e.g. 4 or 8)")
+    ap.add_argument("--lint", nargs="?", const="__BUNDLE__", default=None,
+                    help="Run pre-compile V81/V73 lint checks on a graph/bundle path (or --bundle)")
+    ap.add_argument("--audit-partition", type=Path, default=None,
+                    help="Audit cross-stage consumer-lifetime ION pooling and VTCM liveness for a partitioned bundle")
+    ap.add_argument("--liveness", action="store_true", help="Include co-live topological VTCM liveness profile")
+    ap.add_argument("--recommend-partition", action="store_true",
+                    help="Include heterogeneous O=3/O=2 stage-partition recommendation")
     ap.add_argument("--opt-level", type=int, choices=[1, 2, 3], default=None, help="Override HTP opt_level for --lint")
     ap.add_argument("--strict", action="store_true", help="Treat lint warnings as errors (non-zero exit)")
     ap.add_argument("--probe-mojo", action="store_true", help="Report local WSL/Mojo toolchain availability")
     args = ap.parse_args()
+    hw_target = get_target_spec(args.arch, vtcm_mb=args.vtcm_mb)
     if args.probe_mojo:
         print(json.dumps(probe_mojo_toolchain(), indent=2))
+    if args.audit_partition is not None:
+        bdir = Path(args.audit_partition)
+        um = q.read(bdir / "unified_manifest.json")
+        out = {}
+        for g in um.get("graphs", []):
+            pnames = g.get("partition_graphs")
+            if pnames:
+                out[g["name"]] = audit_partition_ion_footprint([bdir / "graphs" / pn for pn in pnames], target=hw_target)
+        print(json.dumps({"bundle": bdir.name, "arch": hw_target.arch, "partitions": out}, indent=2))
     if args.graph:
         ns, ts = q.load_graph(args.graph)
-        print(json.dumps({
-            "score": score_graph(ns, ts),
+        out = {
+            "score": score_graph(ns, ts, target=hw_target),
             "wave_plan": wave_strip_plan(ns, ts),
-        }, indent=2))
-    if args.lint:
-        report = lint_path(args.lint, opt_level=args.opt_level)
+        }
+        if args.liveness:
+            out["liveness"] = analyze_vtcm_liveness(ns, ts, target=hw_target)
+        if args.recommend_partition:
+            out["partition_recommendation"] = recommend_partition_plan(
+                ns, ts, opt_level=3 if args.opt_level is None else args.opt_level, target=hw_target
+            )
+        print(json.dumps(out, indent=2))
+    if args.lint is not None:
+        lint_target = args.bundle if args.lint == "__BUNDLE__" else Path(args.lint)
+        if lint_target is None:
+            ap.error("--lint requires a path or --bundle <dir>")
+        report = lint_path(
+            lint_target,
+            opt_level=args.opt_level,
+            include_liveness=args.liveness,
+            include_partition=args.recommend_partition,
+            hw_target=hw_target,
+        )
         print(json.dumps(report, indent=2))
         has_warns = (
             any(r["warn_count"] > 0 for r in report["graphs"].values())
@@ -752,6 +1210,15 @@ def main() -> None:
         )
         if not report["ok"] or (args.strict and has_warns):
             raise SystemExit(1)
+    elif args.bundle and (args.liveness or args.recommend_partition):
+        report = lint_path(
+            args.bundle,
+            opt_level=args.opt_level,
+            include_liveness=args.liveness,
+            include_partition=args.recommend_partition,
+            hw_target=hw_target,
+        )
+        print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

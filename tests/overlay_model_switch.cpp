@@ -271,6 +271,10 @@ static void check_display_controls(const fs::path& root) {
     hooks.set_preset=[&](int p) { preset=p; };
     hooks.save_settings=[&] { ++saves; save_overlay_prefs(state); };
     hooks.capture=[&](HexEnTray::Action action) { command=action; };
+    hooks.get_local_motion=[&] { return state.local_motion.load(); };
+    hooks.set_local_motion=[&](bool v) { state.local_motion=v; };
+    hooks.get_share_cpu=[&] { return state.share_cpu.load(); };
+    hooks.set_share_cpu=[&](bool v) { state.share_cpu=v; save_overlay_prefs(state); };
     hooks.set_wgc_policy=[&](int value) {
         state.wgc_policy=value;
         state.saved_wgc_policy=value;
@@ -290,7 +294,9 @@ static void check_display_controls(const fs::path& root) {
         SendMessageW(panel.hwnd(),WM_LBUTTONUP,0,pt);
     };
     click("Compact");
-    require_switch(state.compact_panel && panel.panel_width()==284 && panel.panel_height()==224,"compact dimensions");
+    require_switch(state.compact_panel && panel.panel_width()==284 && panel.panel_height()==246,"compact dimensions");
+    require_switch(find("Expand").bottom + 26 <= find("Effect").top &&
+                   find("Capture").bottom < panel.panel_height(), "compact grip or footer overlaps");
     click("<");
     require_switch(preset==1,"previous preset did not wrap");
     click(">");
@@ -329,6 +335,13 @@ static void check_display_controls(const fs::path& root) {
     apply_app_profile(state,"next.exe",overlay_extras::AppProfileEntry{});
     SendMessageW(panel.hwnd(),WM_LBUTTONUP,0,MAKELPARAM(r.right,r.top));
     require_switch(state.image.load()==T{},"old drag overwritten new profile");
+    click("Tools");
+    require_switch(find("Local motion").right<find("Share CPU").left, "CPU control overlaps");
+    click("Share CPU");
+    require_switch(state.share_cpu && !state.local_motion && read_json(state.prefs_path).at("share_cpu")==true,
+                   "CPU policy persistence");
+    click("Share CPU");
+    require_switch(!state.share_cpu, "CPU policy reset");
     click("Capture"); click("Retry capture");
     require_switch(command==HexEnTray::Retry,"retry command");
     click("System");
@@ -441,7 +454,12 @@ static void check_capture_timing() {
                    a["correction_age_max_ms"]==17, "suppression or timing attribution");
     tel.record_present(S_OK,true,2,18,13,1,2,4);
     tel.record_present(S_OK,true,2,34,13,1,2,4);
+    const double ticks[]={.100,.110,.120,.145,.205};
+    for(size_t i=0;i<5;++i) tel.presents.at(i).t_s=ticks[i];
     auto b = tel.summarize_range(0,10);
+    require_switch(b["overlay_gap_samples"]==3 && b["overlay_gaps_over_25ms"]==2 &&
+                   b["overlay_gaps_over_50ms"]==1, "gaps must skip occlusion");
+    require_switch(tel.summarize_range(.14,.15)["overlay_gap_samples"]==0,"window boundary gap");
     require_switch(b["fresh_corrections"]==2 && b["source_age_samples"]==3,
                    "suppressed edit consumed new sequence or counted twice");
     tel.begin(true);

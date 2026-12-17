@@ -173,9 +173,15 @@ Neither Mojo nor `hexagon-mlir` would have bypassed the core numerical and syste
 
 **Bottom line**: Today on retail Windows 11 ARM64, **C++17 (`<arm_neon.h>`) + algebraically shaped QNN HTP `2.53.0` on the signed OS CDSP driver was the right production stack**. If Qualcomm and Modular later enable **signed custom Mojo/MLIR kernel dispatch on Windows ARM64 CDSP**, the ideal HexEn v2 hybrid is keeping HMX dense/ViT blocks as-is while replacing the high-res `C=32` Swin strips and `U16 cubic_silu` FFN epilogues with a single VTCM-resident FlashWindow kernel.
 
+### 4. December 17 Postscript — Signed QHAS Optrace & Modular Dragonfly Cross-Check
+Following our study of Modular's Dragonfly Hexagon architecture notes, `scripts/v81_trace.py` unlocked per-resource HMX, HVX, and DMA timeline analysis on retail signed Windows 11 CDSP (QHAS Schema 1 Optrace) — directly answering our earlier wish for per-operator hardware counters. The traces revealed two concrete V81 micro-architectural realities: an asymmetric **`4.70×` `P·V` vs `Q·Kᵀ` Crouton layout tax** and **`2.47 / 8` HVX worker under-occupancy** in `C=64/128` interior Swin strips. Applying Dragonfly's compiler-boundary insight via our zero-copy ION 7-stage heterogeneous `O=3` boundary + `O=2` interior `QnnPartition` (`--partition-a640`) dropped `Preset A 640×360` from **`122.48 → 78.70 ms`** with **`0.00 MiB` spill** and byte-identical `2880×1800` output ([`DRAGONFLY_V81_STUDY.md`](DRAGONFLY_V81_STUDY.md)).
+
 ---
 
 ### Related Documentation
 - **[`HEXEN_PROJECT_BRIEF.md`](HEXEN_PROJECT_BRIEF.md)** — Official HexEn project brief, hardware/software requirements, and optimization summary.
 - **[`HEXAGON_V81_X2EE_DLSS5_SOTA.md`](HEXAGON_V81_X2EE_DLSS5_SOTA.md)** — Full State-of-the-Art Hexagon V81, QAIRT `2.53.0`, FastRPC ION, NEON, and DirectComposition engineering playbook.
+- **[`DRAGONFLY_V81_STUDY.md`](DRAGONFLY_V81_STUDY.md)** — Signed QHAS Optrace V81 study, analytical graph linter, and 7-stage zero-spill `A640` partition.
+- **[`GAME_PACING.md`](GAME_PACING.md)** — PRISM emulation `Share CPU`, `ThermalPacingGovernor`, and `-117 MiB` player memory reduction.
+- **[`VISUAL_QUALITY_AND_ASYNC_STABILITY.md`](VISUAL_QUALITY_AND_ASYNC_STABILITY.md)** — Async sub-cell pan alignment, deadzoned `Surface Lock`, and `White Point / Paper White` benchmarks.
 - **[`../README.md`](../README.md)** — Project home, live silicon benchmarks, quickstart, and overlay hotkeys.

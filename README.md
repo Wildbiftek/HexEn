@@ -64,7 +64,7 @@ Still frames show changes to lighting and detail. For motion, FPS, frame times a
 
 1. **Check the machine.** Extract the portable folder and run **Check-System.cmd**. You'll need Windows 11 ARM64, a supported Snapdragon X2 system, Python 3.11+ and the Qualcomm QAIRT SDK. We tested with QAIRT 2.53. The portable build includes the native binaries. [Source builds](BUILD_AND_PUBLISHING.md) also need LLVM-MinGW.
 2. **Run HexEn-Tray.cmd.** Choose **Yes** when HexEn offers to import. If both presets are available, press **Enter** for **Preset B**. Leave the setup window open while the NPU models compile. This is the long part. Coffee is a reasonable dependency.
-3. **Start paused, then compare.** Put your game in borderless windowed mode. Click the X or press **Insert** for controls. Start at **B · 1× · 384** and press **Ctrl+Alt+F8** to toggle enhancement. Try Split or Loupe before turning up the strength.
+3. **Launch and compare.** Put your game in borderless windowed mode and start **HexEn.exe** or **HexEn.cmd**. The control panel opens with full-screen enhancement immediately enabled in **Async** mode (**Preset B · 2× 320 → 384**, **1.35× Boost**, **Local motion ON**, **Surface lock: Balanced**, **HUD Guard ON**), with single-pass sub-cell pan alignment, automatic **PRISM x64/x86** contention relief, and **Thermal SoC Guard**. Use **Insert** to hide the panel while playing, **Ctrl+Alt+F8** for instant Bypass, or **Ctrl+Alt+C** for Split/Loupe. (Use **HexEn-Tray.cmd** if you prefer quiet tray-only startup with the effect paused.)
 
 If you dismissed setup, look under the **^** beside the clock. **Import weights...** is always in the X's right-click menu. If you've added a second preset to a running overlay, exit and reopen the tray to refresh the model list.
 
@@ -88,11 +88,11 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
 | Check why startup failed | `.\Check-System.cmd --live` |
 
-**Image** adjusts lighting, color, fine detail and highlight protection independently. [Try the controls](QUICKSTART.md#tuning-the-picture) with Split on. For a panel that only appears after Alt+Tab, see the [Skyrim and DX11 checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
+**Image** adjusts lighting, color, fine detail, highlight protection, **Surface lock** (`Off` / `Balanced` / `Strict`), and **White point** / **Paper white** exposure anchoring (`Off` / `Auto` / `75–135%`) independently. [Try the controls](QUICKSTART.md#tuning-the-picture) with Split on, or see the [Visual Quality & Async Stability report](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) for live Hexagon V81 pan, moving-silhouette, and exposure benchmarks. For a panel that only appears after Alt+Tab, see the [Skyrim and DX11 checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 
 **Fast pans and hard cuts.** Try [Async alignment](docs/ATTENTION_AND_TEMPORAL.md#async-scene-changes-and-correction-age). When the scene changes, HexEn can show the unmodified frame while the new correction catches up.
 
-**Moving characters and foreground objects.** Press **Insert**, expand the panel with **+** if needed, clear **Sync** and check **Tools → [Local motion compensation](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async)**. It starts off and remembers your selection.
+**Moving characters and foreground objects.** Async **Tools → [Local motion compensation](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async)** is now enabled by default alongside guarded pan recovery, automatic **PRISM x64/x86** cooperative CPU sharing, and thermally aware Hexagon V81 Duty-Cycle/cadence protection.
 
 **Two-pass bonus.** In uncapped Async with local motion or reprojection enabled, HexEn can wait briefly for a newer frame after repeated scene changes. In a [60 Hz B512 replay with frequent cuts](docs/ATTENTION_AND_TEMPORAL.md#two-pass-correction-age), that brought the age of the displayed correction at the 95th percentile down from **68.10 to 51.61 ms**. On a steady pan the automatic setting left timing almost unchanged.
 
@@ -112,17 +112,17 @@ Press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pi
 
 **Start with B384. Try B512 in Sync for a sharper pass.** At 60 Hz you've got 16.67 ms per frame. B384 leaves about 8 ms for capture, blending and presentation. B512 leaves just under 3 ms. Preset A spends more time on a deeper model. The grid sets the neural input size. Your game keeps its display resolution.
 
-**Time trials** on Snapdragon X2 Elite Extreme. These are median single-pass NPU times from the [latest B run](docs/NPU_STRIP_TUNING.md#centered-b512-production-validation) and the [separate A run](docs/NPU_STRIP_TUNING.md#complete-ladder-results-on-x2-elite-extreme). Game rendering and Windows presentation take additional time.
+**Time trials** on Snapdragon X2 Elite Extreme. These are median single-pass NPU times from the [latest B run](docs/NPU_STRIP_TUNING.md#centered-b512-production-validation) and the [r10 partitioned A run](docs/DRAGONFLY_V81_STUDY.md) (Preset A 640 × 360 runs as a default 7-stage heterogeneous `O=3+O=2` zero-spill partition). Game rendering and Windows presentation take additional time.
 
 | Neural grid | Preset B | Preset A |
 | --- | ---: | ---: |
-| 320 × 192 | 6.26 ms | 20.80 ms |
-| 384 × 224 | **8.65 ms** | 29.04 ms |
-| 448 × 256 | 10.45 ms | 37.13 ms |
-| 512 × 288 | **13.87 ms** | 47.23 ms |
-| 640 × 360 | 21.41 ms | 122.42 ms |
+| 320 × 192 | 6.28 ms | 20.69 ms |
+| 384 × 224 | **8.67 ms** | 28.90 ms |
+| 448 × 256 | 10.45 ms | 35.29 ms |
+| 512 × 288 | **13.87 ms** | 46.91 ms |
+| 640 × 360 | 21.38 ms | **78.70 ms** |
 
-**Lap charts unlocked.** [Open the timing guide](docs/PERFORMANCE.md) for every 1× and 2× preset. Download the [offline dashboard](docs/PERFORMANCE.html) and open it in a browser to replay the player history, inspect the schedule changes and see which modes beat 30 ms. Open the r9 panel with **Effect** off and take the [inspection glass](QUICKSTART.md#dockable-lens-and-ticker) for a spin. Two neural passes, 1.75× Boost. Tap **Lens** for 1×, 3× or off. Drag the glass free, then double-click to dock it. Hit **Effect** to put your own tune on the big screen. The scrolling pit board keeps score below.
+**Lap charts unlocked.** [Open the timing guide](docs/PERFORMANCE.md) for every 1× and 2× preset. Download the [offline dashboard](docs/PERFORMANCE.html) and open it in a browser to replay the player history, inspect the schedule changes and see which modes beat 30 ms. Open the r10 panel with **Effect** off and take the [inspection glass](QUICKSTART.md#dockable-lens-and-ticker) for a spin. Two neural passes, 1.75× Boost. Tap **Lens** for 1×, 3× or off. Drag the glass free, then double-click to dock it. Hit **Effect** to put your own tune on the big screen. The scrolling pit board keeps score below.
 
 **Photo finish.** We mixed two-row and five-row strips in the B512 decoder. The centered layout beat the previous layout in all six rounds, **14.033 → 13.874 ms** at 1×. All 240 rendered frames matched byte for byte. Fresh stock Preset B unified imports get it automatically. Already built yours? See [how to validate, upgrade or roll back](docs/NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder).
 

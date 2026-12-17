@@ -33,7 +33,10 @@ def source(height):
 def segment(ns,ts,cuts):
     """Derive every live cut edge, including long skips. Keep exactly one producer."""
     where={op["name"]:i for i,op in enumerate(ns)}
-    stops=[where[f"b{b:02}_end"]+1 for b in cuts]+[len(ns)]
+    # Named boundaries allow cuts after both consumers of a wide activation.
+    names=[b if isinstance(b,str) else f"b{b:02}_end" for b in cuts]
+    q.require(len(where)==len(ns) and all(n in where for n in names), "Ambiguous or missing boundary")
+    stops=[where[n]+1 for n in names]+[len(ns)]
     q.require(all(a<b for a,b in zip([0]+stops,stops)),"Empty or unordered partition")
     avail={i for i,t in enumerate(ts) if t[1] in ("1","3")}
     for n in ns:

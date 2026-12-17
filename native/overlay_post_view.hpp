@@ -57,6 +57,7 @@ struct OverlayPostView {
     int loupe_half = 180; // horizontal radius of the logo aperture
     int xray_mode = 0;    // 0=Off, 1=Signed Relighting Delta (4x), 2=AO Cyan / Bounce Amber Heatmap
     bool hud_guard = false;
+    int surface_lock = 0; // 0=Off (bit-exact neutral default), 1=Balanced (Async chroma+surface lock), 2=Strict (4-tap JBU corner lock)
 
     bool needs_full_row_enhance() const {
         return hud_guard || (xray_mode != 0) || (split_mode == 5);

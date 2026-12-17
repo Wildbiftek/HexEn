@@ -220,7 +220,7 @@ if (-not $HasBundle -and -not $HasSkipOnboard) {
 }
 
 if ($CleanArgs.Length -eq 0) {
-    & $Py @PyPrefix -m scripts.run_universal_overlay --sync --threads 8
+    & $Py @PyPrefix -m scripts.run_universal_overlay --threads 8
 } else {
     & $Py @PyPrefix -m scripts.run_universal_overlay @CleanArgs
 }

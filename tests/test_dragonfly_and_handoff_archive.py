@@ -1,0 +1,412 @@
+"""Unit tests for Dragonfly V81 liveness/partition abstractions, profile gates, and transactional handoff archival."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from scripts import convert_dlss5_weights as conv
+from scripts import dragonfly_v81 as df
+from scripts import handoff_report as hr
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_chain_graph(
+    *,
+    num_ops: int = 80,
+    h: int = 224,
+    w: int = 384,
+    c: int = 32,
+    bits: int = 16,
+    add_long_skip: bool = False,
+    add_rank5_transpose: bool = False,
+    prefix: str = "b00",
+):
+    nodes, ts = [], []
+
+    def add_t(name, role, t_bits, dims):
+        ts.append([name, role, str(t_bits), "0", "0.05", "128", str(len(dims)), *map(str, dims), "-"])
+        return len(ts) - 1
+
+    x = add_t("b0_in", "1", bits, (1, h, w, c))
+    first_x = x
+    for i in range(num_ops):
+        if i == num_ops - 1 and add_long_skip:
+            out = add_t(f"{prefix}_add_{i}", "2", bits, (1, h, w, c))
+            nodes.append({"name": f"{prefix}_add_{i}", "type": "ElementWiseAdd", "inputs": [x, first_x], "outputs": [out], "params": []})
+            x = out
+            continue
+        if i == 2 and add_rank5_transpose:
+            r5 = add_t(f"{prefix}_r5", "0", bits, (1, 8, h // 8, w, c))
+            nodes.append({"name": f"{prefix}_r5", "type": "Reshape", "inputs": [x], "outputs": [r5], "params": []})
+            t5 = add_t(f"{prefix}_t5", "0", bits, (1, h // 8, 8, w, c))
+            nodes.append({
+                "name": f"{prefix}_t5",
+                "type": "Transpose",
+                "inputs": [r5],
+                "outputs": [t5],
+                "params": [{"name": "perm", "values": [0, 2, 1, 3, 4], "shape": [5], "kind": "tensor_u32"}],
+            })
+            r4 = add_t(f"{prefix}_r4", "0", bits, (1, h, w, c))
+            nodes.append({"name": f"{prefix}_r4", "type": "Reshape", "inputs": [t5], "outputs": [r4], "params": []})
+            x = r4
+            continue
+        role = "2" if i == num_ops - 1 else "0"
+        out = add_t(f"{prefix}_op_{i}", role, bits, (1, h, w, c))
+        nodes.append({"name": f"{prefix}_op_{i}", "type": "Convert", "inputs": [x], "outputs": [out], "params": []})
+        x = out
+    return nodes, ts
+
+
+class TestDragonflyV81Abstractions(unittest.TestCase):
+    def test_target_spec_defaults(self):
+        spec = df.V81_TARGET
+        self.assertEqual(spec.arch, 81)
+        self.assertEqual(spec.vtcm_bytes, 8 * 1024 * 1024)
+        self.assertEqual(spec.usable_vtcm_bytes, 8 * 1024 * 1024 - 256 * 1024)
+        self.assertEqual(spec.hvx_workers, 8)
+        self.assertEqual(spec.hvx_beside_hmx, 7)
+
+    def test_vtcm_liveness_detects_long_skip_and_colive_growth(self):
+        ns_base, ts_base = _make_chain_graph(num_ops=70, h=288, w=512, c=32, bits=16, add_long_skip=False)
+        ns_skip, ts_skip = _make_chain_graph(num_ops=70, h=288, w=512, c=32, bits=16, add_long_skip=True)
+        liv_base = df.analyze_vtcm_liveness(ns_base, ts_base)
+        liv_skip = df.analyze_vtcm_liveness(ns_skip, ts_skip)
+        self.assertGreater(liv_skip["peak_raw_bytes"], liv_base["peak_raw_bytes"])
+        self.assertGreaterEqual(len(liv_skip["long_live_skips"]), 1)
+        self.assertEqual(liv_skip["long_live_skips"][0]["name"], "b0_in")
+
+    def test_score_schedule_penalizes_rank5_transpose_and_o3_cliff(self):
+        ns_clean, ts_clean = _make_chain_graph(num_ops=12, h=128, w=128, c=32, bits=8, add_rank5_transpose=False)
+        ns_r5, ts_r5 = _make_chain_graph(num_ops=12, h=128, w=128, c=32, bits=8, add_rank5_transpose=True)
+        sc_clean = df.score_schedule(ns_clean, ts_clean, opt_level=3)
+        sc_r5 = df.score_schedule(ns_r5, ts_r5, opt_level=3)
+        self.assertEqual(sc_clean["rank5_transposes"], 0)
+        self.assertEqual(sc_r5["rank5_transposes"], 1)
+        self.assertGreater(sc_r5["composite_score"], sc_clean["composite_score"] + 1000.0)
+
+    def test_partition_recommender_monolithic_vs_heterogeneous(self):
+        ns_small, ts_small = _make_chain_graph(num_ops=20, h=224, w=384, c=32, bits=8)
+        rec_small = df.recommend_partition_plan(ns_small, ts_small, opt_level=3)
+        self.assertEqual(rec_small["strategy"], "monolithic_o3")
+        self.assertEqual(rec_small["recommended_cuts"], [])
+
+        ns_big, ts_big = _make_chain_graph(num_ops=20, h=360, w=640, c=32, bits=16, prefix="b70")
+        rec_o2 = df.recommend_partition_plan(ns_big, ts_big, opt_level=2)
+        self.assertEqual(rec_o2["strategy"], "heterogeneous_o3_edges_o2_core")
+        self.assertEqual(rec_o2["recommended_cuts"], [0, 4, 8, 61, 65, 69])
+
+    def test_convert_dlss5_weights_unlocks_all_profiles_and_v81_lint(self):
+        src = Path(conv.__file__).read_text(encoding="utf-8")
+        # Ensure tuned_strips and partition_preseta_a640 are no longer gated solely to unified/W4.
+        self.assertNotIn('profile_name == "unified" and not include_4k_tiled', src)
+        self.assertIn("dragonfly_v81.lint_graph(", src)
+        self.assertIn('"v81_lint_ok": True', src)
+        self.assertIn('"v81_peak_colive_mib"', src)
+        self.assertIn("--finalize-order", src)
+        self.assertIn("--htp-arch", src)
+
+    def test_v73_target_spec_and_partition_ion_footprint_audit(self):
+        v73 = df.get_target_spec("v73", vtcm_mb=4)
+        self.assertEqual(v73.arch, 73)
+        self.assertEqual(v73.hvx_workers, 4)
+        self.assertEqual(v73.hvx_beside_hmx, 3)
+        self.assertEqual(v73.vtcm_bytes, 4 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage_specs = [
+                ("p0", [("b0_in", "1", (1, 360, 640, 32)), ("e0", "2", (1, 180, 320, 64))]),
+                ("p1", [("e0", "1", (1, 180, 320, 64)), ("e1", "2", (1, 90, 160, 128))]),
+                ("p2", [("e1", "1", (1, 90, 160, 128)), ("e2", "2", (1, 90, 160, 128))]),
+                ("p3", [("e2", "1", (1, 90, 160, 128)), ("e3", "2", (1, 180, 320, 64))]),
+                ("p4", [("e3", "1", (1, 180, 320, 64)), ("b70_end", "2", (1, 360, 640, 4))]),
+            ]
+            dirs = []
+            for sname, tlist in stage_specs:
+                sd = root / sname
+                sd.mkdir()
+                lines = [f"{nm} {role} 16 0 0.05 128 4 {' '.join(map(str, dims))} -\n" for nm, role, dims in tlist]
+                (sd / "tensors.txt").write_text("".join(lines), encoding="utf-8")
+                (sd / "graph.json").write_text(json.dumps([
+                    {"name": f"{sname}_op", "type": "Convert", "inputs": [0], "outputs": [1], "params": []}
+                ]), encoding="utf-8")
+                dirs.append(sd)
+            audit = df.audit_partition_ion_footprint(dirs)
+            self.assertEqual(audit["stage_count"], 5)
+            self.assertEqual(audit["reused_ion_slots"], 1)
+            self.assertGreater(audit["saved_ion_bytes"], 0)
+            self.assertEqual(audit["logical_edge_bytes"] - audit["allocated_ion_bytes"], audit["saved_ion_bytes"])
+
+
+class TestTransactionalHandoffArchival(unittest.TestCase):
+    def test_ingest_backup_root_dedup_and_tamper_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            archive_dir = fake_root / "results" / "handoffs"
+            fake_root.mkdir(parents=True, exist_ok=True)
+
+            # 1. Create a stray root handoff.md and transactionally back it up.
+            root_handoff = fake_root / "handoff.md"
+            payload1 = "# External Agent Handoff\n\nWork completed on pacing.\n"
+            root_handoff.write_text(payload1, encoding="utf-8")
+
+            backed = hr.backup_root_handoff(root=fake_root, archive_dir=archive_dir, agent="codex")
+            self.assertEqual(len(backed), 1)
+            self.assertEqual(backed[0]["tag"], "v0001")
+            self.assertTrue(backed[0]["source_removed"])
+            self.assertFalse(root_handoff.exists())
+            self.assertTrue((archive_dir / "LATEST.md").is_file())
+            self.assertEqual((archive_dir / "LATEST.md").read_text(encoding="utf-8"), payload1)
+
+            # 2. Re-ingesting identical bytes deduplicates cleanly without creating v0002.
+            dup_src = fake_root / "dup.md"
+            dup_src.write_text(payload1, encoding="utf-8")
+            e_dup = hr.ingest_handoff_file(dup_src, archive_dir=archive_dir, agent="codex", root=fake_root)
+            self.assertTrue(e_dup["deduplicated"])
+            self.assertEqual(e_dup["tag"], "v0001")
+
+            # 3. New content archives monotonically as v0002 without overwriting v0001.
+            src2 = fake_root / "handoff_v2.md"
+            payload2 = "# Session 2 Handoff\n\nElastic Sync verified.\n"
+            src2.write_text(payload2, encoding="utf-8")
+            e2 = hr.ingest_handoff_file(src2, archive_dir=archive_dir, agent="antigravity", note="step2", root=fake_root)
+            self.assertFalse(e2["deduplicated"])
+            self.assertEqual(e2["tag"], "v0002")
+            self.assertEqual((archive_dir / "LATEST.md").read_text(encoding="utf-8"), payload2)
+            self.assertTrue((archive_dir / backed[0]["md_file"]).is_file())
+
+            # 4. Cryptographic verification passes on clean archive.
+            ver_ok = hr.verify_archive(archive_dir)
+            self.assertTrue(ver_ok["ok"], ver_ok)
+            self.assertEqual(ver_ok["count"], 2)
+            self.assertEqual(ver_ok["latest_version"], 2)
+
+            # 5. Tampering with v0001 is detected immediately by verify_archive.
+            v1_path = archive_dir / backed[0]["md_file"]
+            v1_path.write_text(payload1 + "\ntampered\n", encoding="utf-8")
+            ver_bad = hr.verify_archive(archive_dir)
+            self.assertFalse(ver_bad["ok"])
+            self.assertTrue(any("SHA-256 mismatch" in err for err in ver_bad["errors"]))
+
+
+class TestNativeIonPoolingAndElasticSync(unittest.TestCase):
+    def test_native_cpp_unit_suite(self):
+        """Compile and execute a standalone ARM64 C++ unit test for QnnPartition ION slot reuse, ElasticSyncController, and NEON signature scan."""
+        from scripts.run_universal_overlay import _discover_compiler, _discover_qnn_include
+
+        cxx = _discover_compiler()
+        inc_qnn = _discover_qnn_include()
+        if not cxx.is_file() or not (inc_qnn / "QnnInterface.h").is_file():
+            self.skipTest("ARM64 clang++ or QAIRT SDK headers unavailable")
+
+        cpp_code = r'''
+#include <windows.h>
+#include <QnnInterface.h>
+#include <QnnMem.h>
+#include <arm_neon.h>
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// Mock minimal IonSharedManager to test QnnPartition liveness ION slot pooling without live NPU context.
+namespace qnn_ion_shm {
+class IonSharedManager {
+public:
+    size_t alloc_calls = 0;
+    size_t total_bytes = 0;
+    void* register_tensor(Qnn_Tensor_t& tensor, const uint32_t*, uint32_t, Qnn_DataType_t, size_t byte_size) {
+        ++alloc_calls;
+        total_bytes += byte_size;
+        tensor.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+        tensor.v1.memHandle = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t(0x1000u + alloc_calls));
+        return reinterpret_cast<void*>(uintptr_t(0x2000u + alloc_calls));
+    }
+};
+} // namespace qnn_ion_shm
+
+#include "qnn_partition.hpp"
+#include "overlay_extras.hpp"
+
+static Qnn_Tensor_t make_t(const char* name, uint32_t id, uint32_t h, uint32_t w, uint32_t c, Qnn_DataType_t dt) {
+    static std::vector<std::array<uint32_t,4>> dim_store;
+    dim_store.reserve(128);
+    dim_store.push_back({1, h, w, c});
+    Qnn_Tensor_t t = QNN_TENSOR_INIT;
+    t.version = QNN_TENSOR_VERSION_1;
+    t.v1.name = name;
+    t.v1.id = id;
+    t.v1.dataType = dt;
+    t.v1.rank = 4;
+    t.v1.dimensions = dim_store.back().data();
+    t.v1.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+    t.v1.quantizeParams.scaleOffsetEncoding.scale = 0.01f;
+    t.v1.quantizeParams.scaleOffsetEncoding.offset = -128;
+    t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    t.v1.memHandle = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t(0xBEEFu));
+    return t;
+}
+
+int main() {
+    // 1. Test QnnPartition (dims, dtype) liveness-interval ION slot reuse on a symmetric 5-stage U-Net:
+    //    p0: in -> e0 (184x320x64)
+    //    p1: e0 -> e1 (92x160x128)
+    //    p2: e1 -> e2 (92x160x128)  [e0 is DEAD before p2 runs -> wait: e0 is 184x320x64, e1 is last used AT p2!]
+    //    p3: e2 -> e3 (184x320x64)  [e0 was last used at p1 < p3 => e3 REUSES e0's ION handle!]
+    //    p4: e3 -> out              [e1 was last used at p2 < p3 => if p3 produced 92x160x128 it would reuse e1!]
+    {
+        QnnPartition part({"p0", "p1", "p2", "p3", "p4"}, "partition-test-unet");
+        auto tin  = make_t("b0_in", 1, 360, 640, 32, QNN_DATATYPE_UFIXED_POINT_16);
+        auto e0   = make_t("e0",    2, 184, 320, 64, QNN_DATATYPE_UFIXED_POINT_16);
+        auto e1   = make_t("e1",    3,  92, 160,128, QNN_DATATYPE_UFIXED_POINT_16);
+        auto e2   = make_t("e2",    4,  92, 160,128, QNN_DATATYPE_UFIXED_POINT_16);
+        auto e3   = make_t("e3",    5, 184, 320, 64, QNN_DATATYPE_UFIXED_POINT_16);
+        auto tout = make_t("b70_out",6, 360, 640, 4, QNN_DATATYPE_UFIXED_POINT_16);
+
+        Qnn_Tensor_t p0_in[1]={tin}, p0_out[1]={e0};
+        Qnn_Tensor_t p1_in[1]={e0},  p1_out[1]={e1};
+        Qnn_Tensor_t p2_in[1]={e1},  p2_out[1]={e2};
+        Qnn_Tensor_t p3_in[1]={e2},  p3_out[1]={e3};
+        Qnn_Tensor_t p4_in[1]={e3},  p4_out[1]={tout};
+
+        part.inspect("p0", p0_in, 1, p0_out, 1);
+        part.inspect("p1", p1_in, 1, p1_out, 1);
+        part.inspect("p2", p2_in, 1, p2_out, 1);
+        part.inspect("p3", p3_in, 1, p3_out, 1);
+        part.inspect("p4", p4_in, 1, p4_out, 1);
+
+        qnn_ion_shm::IonSharedManager ion;
+        part.bind(ion, tin, tout);
+        // e0 (stage 0->1), e1 (stage 1->2), e2 (stage 2->3: cannot reuse e1 because e1 busy_until==2==si),
+        // e3 (stage 3->4: CAN reuse e0 because e0 busy_until==1 < 3!).
+        assert(part.reused_ion_slots() == 1);
+        assert(ion.alloc_calls == 3);
+        assert(part.allocated_ion_bytes() < part.logical_edge_bytes());
+        assert(part.stage_count() == 5);
+
+        // 1b. Test stage-granular cooperative abort in QnnPartition::execute_abortable.
+        static size_t s_exec_calls = 0;
+        s_exec_calls = 0;
+        QNN_INTERFACE_VER_TYPE mock_api{};
+        mock_api.graphExecute = [](Qnn_GraphHandle_t, const Qnn_Tensor_t*, uint32_t,
+                                   Qnn_Tensor_t*, uint32_t, Qnn_ProfileHandle_t, Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
+            ++s_exec_calls;
+            return QNN_SUCCESS;
+        };
+        bool aborted = false;
+        size_t ran = 0;
+        const auto rc_abort = part.execute_abortable(mock_api, []() { return s_exec_calls >= 2; }, &aborted, &ran);
+        assert(rc_abort == QNN_SUCCESS);
+        assert(aborted == true);
+        assert(ran == 2);
+        assert(s_exec_calls == 2);
+
+        s_exec_calls = 0;
+        const auto rc_full = part.execute(mock_api);
+        assert(rc_full == QNN_SUCCESS);
+        assert(s_exec_calls == 5);
+    }
+
+    // 2. Test ElasticSyncController budgeting, miss cooldown, and Hot thermal disablement.
+    {
+        overlay_extras::ElasticSyncController ec;
+        double t = 100.0;
+        for (int i = 0; i < 6; ++i) { ec.observe_capture(t); t += 16.67; }
+        for (int i = 0; i < 3; ++i) ec.observe_work(0, 8.6, 1.2);
+        const double w_cool = ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0);
+        assert(w_cool >= 9.0 && w_cool <= 12.2);
+        // Busy producer, Hot thermal, or active Hz cap must return 0.
+        assert(ec.compute_micro_deadline_ms(true, false, overlay_extras::ThermalState::Cool, 0.0) == 0.0);
+        assert(ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Hot, 0.0) == 0.0);
+        assert(ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 45.0) == 0.0);
+        // A single miss engages the hardened 90-frame anti-oscillation cooldown immediately.
+        ec.observe_wait_result(false);
+        assert(ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0) == 0.0);
+        assert(ec.cooldown_frames == 90);
+    }
+
+    // 3. Test scan_strided_bgra_signature_neon exact parity vs scalar across odd & 2880x1800 widths.
+    for (int cw : {31, 320, 1280}) {
+        const int ch = 64, pitch = cw * 4, sx = 8, sy = 8;
+        const size_t nx = size_t((cw + sx - 1) / sx), ny = size_t((ch + sy - 1) / sy);
+        std::vector<uint8_t> img1(size_t(ch) * pitch), img2(size_t(ch) * pitch);
+        for (size_t i = 0; i < img1.size(); ++i) {
+            img1[i] = uint8_t((i * 37u + 11u) & 255u);
+            img2[i] = img1[i];
+        }
+        // Perturb a few samples: <=3 (ignored) and >3 (counted).
+        img2[(0 * pitch) + (0 * 4) + 1] = uint8_t(int(img1[1]) ^ 2);
+        img2[(8 * pitch) + (16 * 4) + 2] = uint8_t((int(img1[(8 * pitch) + (16 * 4) + 2]) + 17) & 255);
+        img2[(24 * pitch) + ((cw - 1 - ((cw - 1) % 8)) * 4) + 0] = uint8_t((int(img1[(24 * pitch) + ((cw - 1 - ((cw - 1) % 8)) * 4) + 0]) + 40) & 255);
+
+        std::vector<uint8_t> sig1(nx * ny * 3), sig2(nx * ny * 3);
+        size_t chg = 0; int mxd = 0;
+        overlay_extras::scan_strided_bgra_signature_neon(img1.data(), pitch, cw, ch, sx, sy, sig1.data(), nullptr, false, chg, mxd);
+        overlay_extras::scan_strided_bgra_signature_neon(img2.data(), pitch, cw, ch, sx, sy, sig2.data(), sig1.data(), true, chg, mxd);
+
+        // Scalar oracle
+        size_t ref_chg = 0; int ref_max = 0;
+        for (size_t i = 0; i < sig1.size(); i += 3) {
+            int d0 = std::abs(int(sig2[i]) - int(sig1[i]));
+            int d1 = std::abs(int(sig2[i+1]) - int(sig1[i+1]));
+            int d2 = std::abs(int(sig2[i+2]) - int(sig1[i+2]));
+            int dm = std::max({d0, d1, d2});
+            if (dm > ref_max) ref_max = dm;
+            if (dm > 3) ++ref_chg;
+        }
+        assert(chg == ref_chg);
+        assert(mxd == ref_max);
+    }
+
+    // 4. Test warp_pass1_delta_confidence_neon exact shift & disocclusion zeroing.
+    {
+        const int gw = 32, gh = 16;
+        std::vector<float> ap(gw * gh * 3, 0.5f), ad(gw * gh * 3, 0.25f), cp(gw * gh * 3, 0.5f), out(gw * gh * 3, -1.0f);
+        const float conf = overlay_extras::warp_pass1_delta_confidence_neon(ap.data(), ad.data(), cp.data(), out.data(), gw, gh, 2, 1);
+        assert(conf > 0.85f && conf < 1.0f);
+        // Exposed left border x=0,1 must be zeroed.
+        assert(out[0] == 0.0f && out[3] == 0.0f);
+        // Interior pixel (y=2, x=4) has full confidence => 0.25f.
+        assert(std::fabs(out[(2 * gw + 4) * 3] - 0.25f) < 1e-5f);
+    }
+
+    std::printf("NATIVE_CPP_UNIT_PASS\n");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "test_native_dragonfly.cpp"
+            exe = Path(td) / "test_native_dragonfly.exe"
+            src.write_text(cpp_code, encoding="utf-8")
+            cmd = [
+                str(cxx),
+                "-std=c++17",
+                "-O2",
+                "-static",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-I", str(ROOT / "native"),
+                "-I", str(ROOT / "native" / "third_party"),
+                "-I", str(inc_qnn),
+                str(src),
+                "-o", str(exe),
+                "-lgdi32", "-luser32", "-lole32", "-lwindowscodecs", "-lpdh", "-lpsapi",
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(comp.returncode, 0, f"Compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stderr}\n{run.stdout}")
+            self.assertIn("NATIVE_CPP_UNIT_PASS", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

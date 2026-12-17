@@ -11,12 +11,12 @@ Keep the original file, calibration images, exported tensors and compiled bundle
 The importer checks which resources the file contains. In the versions tested, `310.8.0` contained Preset A (`WEIGHTS_HT`, 71 blocks) and `310.9.16.0` contained both A and Preset B (`WEIGHTS_CC_SMALL_FP8`, 31 blocks). If both are present, choose either or both. After conversion you can switch installed models in the **Insert** panel.
 
 ## Prerequisites
-- **Hardware**: Snapdragon X2 Elite / X2 Elite Extreme (Hexagon V81 NPU, Windows 11 ARM64)
+- **Hardware**: Snapdragon X2 Elite / X2 Elite Extreme (**Hexagon V81**, 80 TOPS, primary verified target) or **Snapdragon X (1st-Gen X1 Elite / X1 Plus, Hexagon V73, 45 TOPS — Community Preview)** on Windows 11 ARM64.
 - **Qualcomm QAIRT / QNN SDK** (`2.53.0.261127` recommended; `2.51.40+` supported) — set `QAIRT_SDK_ROOT` (or pass `--qnn-sdk`, or place under `tooling/sdk/qairt/<version>`)
 - **Python 3.11 or newer** (3.12+ recommended) with `numpy`, `Pillow` and `scipy`
 - **Your own `nvngx_dlssnr.dll`** (or a `.zip` containing it, or an already-extracted `preset-a` / `preset-b` directory)
 
-> **Preflight Version Check**: Both `convert_dlss5_weights` and `run_universal_overlay` automatically audit your Windows 11 ARM64 build, Hexagon V81 NPU & Adreno drivers, FastRPC ION runtime, QAIRT SDK, ARM64 compiler, and Python packages at startup (warning with direct download links if anything is outdated). You can also run `python -m scripts.check_dependencies` anytime.
+> **Preflight Version Check & Community Report**: Both `convert_dlss5_weights` and `run_universal_overlay` automatically detect your Hexagon arch (`V81` on X2 vs `V73` on X1) and audit your Windows 11 ARM64 build, Hexagon NPU & Adreno drivers, FastRPC ION runtime, QAIRT SDK, ARM64 compiler, and Python packages at startup (warning with direct download links if anything is outdated). Run `python -m scripts.check_dependencies` anytime, or `python -m scripts.check_dependencies --community-report` to generate a sanitized, zero-personal-path JSON report for GitHub issues (especially helpful for Snapdragon X1 `V73` community testers).
 
 > **How import works.** `nrprobe/dlss5_extractor.py` reads the DLL's PE32+ resource section as data without loading or executing the DLL. Its layout checks cannot authenticate a download. See [safe setup and private reporting](../SECURITY.md).
 
@@ -63,7 +63,7 @@ python -m scripts.convert_dlss5_weights `
 ```
 
 ### Option B — DLSS 5 `preset-a` (Deeper 71-Block / `145.76M`-Param `WEIGHTS_HT` — Full 5-Res Parity)
-Uses our Hexagon V81 `preset-a` optimizations: **flicker-free `ALL-71 U16` activations (`W8A16` on `C=512..32` + `W4A16-MSE` on the `100.7M` `C=1024` ViT, `Sigmoid+Mul`, `10%` range margin)** to eliminate 71-block `U8` quantization-staircase flicker (`16.4×` lower `±1 LSB` dither jump), `M4_bprep_win1` channel-wide window packing on `C>=256` (`12,844 → 6,332–7,248` QNN nodes), 71-block Split-Alpha SmoothQuant `D_k`, full-res `m70` `sc_in` folding, per-head `Q/K` equilibration, `ENABLE_DLBC` on `384..640`, per-graph `O=2` + VTCM-resident strips on `g_640` (`15.4×` less DDR spill than `O=1`), and 16-frame 3D-lit zero-copyright calibration with exact per-head `V_h` convex-hull bounds.
+Uses our Hexagon V81 `preset-a` optimizations: **flicker-free `ALL-71 U16` activations (`W8A16` on `C=512..32` + `W4A16-MSE` on the `100.7M` `C=1024` ViT, `Sigmoid+Mul`, `10%` range margin)** to eliminate 71-block `U8` quantization-staircase flicker (`16.4×` lower `±1 LSB` dither jump), `M4_bprep_win1` channel-wide window packing on `C>=256` (`12,844 → 6,332–7,248` QNN nodes), 71-block Split-Alpha SmoothQuant `D_k`, full-res `m70` `sc_in` folding, per-head `Q/K` equilibration, `ENABLE_DLBC` on `384..640`, `e2d4` outer Swin strips on `g_448` (`35.29 ms`), `d4merge16` on `g_512` (`46.91 ms`), **default 7-stage heterogeneous `O=3` boundary + `O=2` interior `QnnPartition` on `g_640` (`--partition-a640`, `78.70 ms`, `0.00 MiB` spill, `2.7×` faster compile; pass `--no-partition-a640` for monolithic `O=2`)**, and 16-frame 3D-lit zero-copyright calibration with exact per-head `V_h` convex-hull bounds.
 
 ```powershell
 # Default: Full 5-resolution Preset-A parity ladder (320/384/448/512/640 -> all 12 live 1x + 2x presets):
@@ -90,7 +90,7 @@ python -m scripts.convert_dlss5_weights `
 ```
 
 ### Option C — Studio `4K` (`3840×2160`) Still-Image Reference (`--profile ref4k`)
-Builds dedicated studio-grade `4K` UHD reference bundles (**Preset B 4K**: `W8-HQ` `512/640/960` monolithic + `1x_4k_ref` `2.31 s` / `2x_4k_ref` `4.63 s`; **Preset A 4K**: `ALL-71 U16 + W8A16` `384/512/640` monolithic + `1x_4k_ref` `7.07–8.05 s` / `2x_4k_ref` `16.12 s`) using Global-Anchored Overlapped-Tile synthesis (`Smooth_R(E_global) + (E_tile - Smooth_R(E_tile))` + 2D Hann feathering) for seamless 1:1 `4K` pixel-pitch relighting on still images and paused games:
+Builds dedicated studio-grade `4K` UHD reference bundles (**Preset B 4K**: `W8-HQ` `512/640/960` with default 5-stage `O=3+O=2` `QnnPartition` on `g_960` cutting tile time **`91.42 → 49.73 ms` (`1.84×`, `3.88 MiB` spill, 100% bit-exact)** → `1x_4k_ref` `~1.27 s` / `2x_4k_ref` `~2.54 s`; **Preset A 4K**: `ALL-71 U16 + W8A16` `384/512/640` with default 7-stage `O=3+O=2` `QnnPartition` on `g_640` cutting tile time **`123.55 → 76.44 ms` (`1.62×`, `0.00 MiB` spill, 100% bit-exact)** → `1x_4k_ref` `~3.82 s` / `2x_4k_ref` `~7.64 s`) using Global-Anchored Overlapped-Tile synthesis (`Smooth_R(E_global) + (E_tile - Smooth_R(E_tile))` + 2D Hann feathering) for seamless 1:1 `4K` pixel-pitch relighting on still images and paused games:
 
 ```powershell
 # Build BOTH Preset B 4K and Preset A 4K Reference bundles into models\dlss5_preset{b,a}_4k_ref:
@@ -112,6 +112,10 @@ python -m scripts.convert_dlss5_weights `
 - `--output <dir>`: Defaults to `models\dlss5_preset{b,a}_unified` (or `models\dlss5_preset{b,a}_4k_ref` for `--profile ref4k`) when omitted.
 - `--calib-dir "C:\path\to\screenshots"`: Mixes up to 8 of your own PNG/JPG game screenshots with the built-in zero-copyright procedural HDR/3D calibration suite for game-specific quantization tuning.
 - `--resolutions 320,384,512`: Pick any custom subset of `{288, 320, 384, 448, 512, 640, 960, 1280}`.
+- `--htp-arch auto|v81|v73`: Target Hexagon NPU architecture (`auto` detects `v81` on Snapdragon X2 or `v73` on Snapdragon X1). On `v73`, `ENABLE_DLBC` is automatically disabled while retaining `W4-MSE` ViT (`BW_AXIS_SCALE_OFFSET`, verified via offline QAIRT `2.53.0` `arch=73` compilation) and the live overlay defaults to 45-TOPS-friendly `1x_384` (Preset B) / `1x_320` (Preset A). You can also cross-compile an offline V73 bundle on an X2 host (`--htp-arch v73 --profile fast`).
+- `--vtcm-mb auto|4|8`: Override requested VTCM size in MiB (`auto` uses `8` MiB with live runtime clamping & `4` MiB fallback retry if a driver/SKU exposes less VTCM).
+- `--partition-a640` / `--no-partition-a640` and `--partition-b960` / `--no-partition-b960`: Enable (default) or disable heterogeneous `O=3` boundary + `O=2` interior `QnnPartition` graphs on Preset A `g_640` (`123.55 → 76.44 ms` in 4K / `78.70 ms` in unified) and Preset B `g_960` (`91.42 → 49.73 ms`, `1.84×`, bit-exact).
+- `--finalize-order ascending|highres-first`: Controls graph finalization order inside `context.bin` (`ascending` default; `highres-first` finalizes widest grids first while preserving UI preset order).
 - `--wbits-512 4`: Optional `preset-a` flag to quantize `C=512` dense convs to `W4-MSE` (`-12.4 MB` per graph; default `8` for peak PSNR and speed).
 - `--qnn-sdk "C:\Qualcomm\AIStack\QAIRT\2.53.0.261127"`: Explicitly specify the QAIRT SDK path if not in `QAIRT_SDK_ROOT` / `tooling/sdk/qairt`.
 - `--extract-stages`: Also save extracted `manifest.json` + `model/stage-*.bin` files inside `<output>\extracted_<preset>`.
@@ -121,10 +125,10 @@ python -m scripts.convert_dlss5_weights `
 ## Step 2: Launch the Real-Time Unified `1× + 2×` Overlay
 
 ```powershell
-# Easiest: 1-click launcher (auto-discovers your compiled models\ bundles and starts whole-screen --sync):
+# Easiest: 1-click launcher (starts playable whole-screen Async 2x_320_384 @ 1.35x Boost with Surface Lock Balanced & auto PRISM/Thermal guards; use --tray to start paused):
 .\HexEn.ps1
 
-# Or directly via Python (auto-discovers models\dlss5_presetb_unified):
+# Or directly via Python (explicit 0-lag Sync lockstep on auto-discovered models\dlss5_presetb_unified):
 python -m scripts.run_universal_overlay --sync --threads 8
 
 # Or launch a specific bundle explicitly:

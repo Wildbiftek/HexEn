@@ -77,10 +77,10 @@ def gate(arms,budget,used):
                 partition_spill=used,rejected=reasons)
 
 
-def paired(base,trial,parts,frames,root,run_count=24,rounds=4):
+def paired(base,trial,parts,frames,root,run_count=24,rounds=4,*,player_inputs=None):
     exe=replay.binary()
     env=c.tools()[1]
-    inputs,ref=replay.inputs(360,frames)
+    inputs,ref=player_inputs if player_inputs is not None else replay.inputs(360,frames)
     homes={"control":base,"trial":trial}
     samples={k:[] for k in homes}
     with tempfile.TemporaryDirectory(dir=root) as tmp:

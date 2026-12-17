@@ -6,22 +6,34 @@ only repo-relative paths (zero personal user-profile paths) as Markdown or JSON.
 
 Usage:
   python -m scripts.handoff_report
-  python -m scripts.handoff_report --markdown --out results\\HANDOFF_R10_IMPLEMENTER.md
+  python -m scripts.handoff_report --archive --agent antigravity --note "Summary of session"
+  python -m scripts.handoff_report --backup-root
+  python -m scripts.handoff_report --ingest path\\to\\handoff.md --agent codex
+  python -m scripts.handoff_report --list
+  python -m scripts.handoff_report --verify-archive
   python -m scripts.handoff_report --json
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+HANDOFF_ARCHIVE_DIR = ROOT / "results" / "handoffs"
+INDEX_SCHEMA_VERSION = 1
 
 
 def _git_info() -> dict:
@@ -237,18 +249,409 @@ def render_markdown(state: dict) -> str:
     return "\n".join(lines)
 
 
+def _git_short_sha(root: Path = ROOT) -> str:
+    if not (root / ".git").exists() or not shutil.which("git"):
+        return "nogit"
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short=7", "HEAD"], cwd=root, text=True
+        ).strip() or "nogit"
+    except Exception:
+        return "nogit"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> str:
+    """Write bytes transactionally: temp file -> flush + fsync -> SHA-256 readback -> os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    expected = _sha256_bytes(data)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        actual = _sha256_bytes(tmp.read_bytes())
+        if actual != expected:
+            raise IOError(f"Atomic write checksum mismatch for {path.name}: {actual} != {expected}")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return expected
+
+
+@contextmanager
+def _archive_lock(archive_dir: Path, timeout_s: float = 15.0):
+    """Acquire an exclusive lockfile inside `archive_dir` to serialize concurrent agents."""
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = archive_dir / ".archive.lock"
+    deadline = time.monotonic() + timeout_s
+    fd = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"pid={os.getpid()} utc={datetime.now(timezone.utc).isoformat()}\n".encode("utf-8"))
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            # Recover stale lockfile older than 120 seconds.
+            try:
+                if time.time() - lock_path.stat().st_mtime > 120.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for handoff archive lock: {lock_path}")
+            time.sleep(0.05)
+    try:
+        yield lock_path
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _load_index(archive_dir: Path) -> dict:
+    idx_path = archive_dir / "index.json"
+    if not idx_path.is_file():
+        return {
+            "schema_version": INDEX_SCHEMA_VERSION,
+            "archive_dir": "results/handoffs",
+            "latest_version": 0,
+            "latest_md": None,
+            "entries": [],
+        }
+    data = json.loads(idx_path.read_text(encoding="utf-8"))
+    if not isinstance(data.get("entries"), list):
+        raise ValueError(f"Corrupt handoff index: {idx_path}")
+    return data
+
+
+def _commit_archive_entry(
+    md_bytes: bytes,
+    *,
+    archive_dir: Path = HANDOFF_ARCHIVE_DIR,
+    sidecar_obj: dict | None = None,
+    agent: str = "unknown",
+    source: str = "generated",
+    note: str = "",
+    force: bool = False,
+    root: Path = ROOT,
+) -> dict:
+    """Transactionally archive one immutable versioned handoff under `archive_dir`."""
+    sha = _sha256_bytes(md_bytes)
+    with _archive_lock(archive_dir):
+        index = _load_index(archive_dir)
+        entries = index["entries"]
+        if not force and entries and entries[-1].get("sha256") == sha:
+            latest = dict(entries[-1])
+            latest["deduplicated"] = True
+            return latest
+
+        next_ver = int(index.get("latest_version", 0)) + 1
+        tag = f"v{next_ver:04d}"
+        now_utc = datetime.now(timezone.utc)
+        stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+        short_sha = _git_short_sha(root)
+        stem = f"handoff_{tag}_{stamp}_{short_sha}"
+        md_name = f"{stem}.md"
+        md_path = archive_dir / md_name
+        if md_path.exists():
+            stem = f"{stem}_{uuid.uuid4().hex[:6]}"
+            md_name = f"{stem}.md"
+            md_path = archive_dir / md_name
+
+        # 1. Atomically write immutable versioned Markdown payload (fsync + SHA-256 readback).
+        written_sha = _atomic_write_bytes(md_path, md_bytes)
+
+        # 2. Atomically write sidecar JSON metadata/snapshot.
+        sidecar_name = f"{stem}.json" if sidecar_obj is not None else f"{stem}.meta.json"
+        meta_payload = sidecar_obj if sidecar_obj is not None else {
+            "version": next_ver,
+            "tag": tag,
+            "md_file": md_name,
+            "sha256": written_sha,
+            "bytes": len(md_bytes),
+            "created_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "git_head": short_sha,
+            "agent": agent,
+            "source": source,
+            "note": note,
+        }
+        sidecar_bytes = (json.dumps(meta_payload, indent=2) + "\n").encode("utf-8")
+        sidecar_sha = _atomic_write_bytes(archive_dir / sidecar_name, sidecar_bytes)
+
+        entry = {
+            "version": next_ver,
+            "tag": tag,
+            "md_file": md_name,
+            "sidecar_file": sidecar_name,
+            "sha256": written_sha,
+            "sidecar_sha256": sidecar_sha,
+            "bytes": len(md_bytes),
+            "created_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "git_head": short_sha,
+            "agent": agent,
+            "source": source,
+            "note": note,
+        }
+        entries.append(entry)
+        index["schema_version"] = INDEX_SCHEMA_VERSION
+        index["latest_version"] = next_ver
+        index["latest_md"] = md_name
+
+        # 3. Atomically commit index.json and LATEST pointers only after immutable payload is durable.
+        _atomic_write_bytes(archive_dir / "index.json", (json.dumps(index, indent=2) + "\n").encode("utf-8"))
+        _atomic_write_bytes(archive_dir / "LATEST.md", md_bytes)
+        if sidecar_obj is not None:
+            _atomic_write_bytes(archive_dir / "LATEST.json", sidecar_bytes)
+
+        out = dict(entry)
+        out["deduplicated"] = False
+        return out
+
+
+def ingest_handoff_file(
+    src_path: Path,
+    *,
+    archive_dir: Path = HANDOFF_ARCHIVE_DIR,
+    agent: str = "external",
+    note: str = "",
+    remove_source: bool = False,
+    force: bool = False,
+    root: Path = ROOT,
+) -> dict:
+    """Transactionally archive an existing handoff Markdown file; remove source only after SHA-256 verification."""
+    src_path = Path(src_path)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Handoff file not found: {src_path}")
+    raw = src_path.read_bytes()
+    src_sha = _sha256_bytes(raw)
+    try:
+        rel_src = src_path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        rel_src = src_path.name
+    entry = _commit_archive_entry(
+        raw,
+        archive_dir=archive_dir,
+        sidecar_obj=None,
+        agent=agent,
+        source=f"ingested:{rel_src}",
+        note=note or f"Ingested from {rel_src}",
+        force=force,
+        root=root,
+    )
+    archived_path = archive_dir / entry["md_file"]
+    if not archived_path.is_file() or _sha256_bytes(archived_path.read_bytes()) != src_sha:
+        raise IOError(f"Post-archive verification failed for {archived_path}; source left untouched.")
+    if remove_source:
+        src_path.unlink()
+        entry["source_removed"] = True
+    else:
+        entry["source_removed"] = False
+    return entry
+
+
+def find_root_handoffs(root: Path = ROOT) -> list[Path]:
+    """Return any stray root-level handoff.md / HANDOFF.md files."""
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    for p in sorted(root.iterdir()):
+        if p.is_file() and p.name.lower() == "handoff.md":
+            found.append(p)
+    return found
+
+
+def backup_root_handoff(
+    *,
+    root: Path = ROOT,
+    archive_dir: Path = HANDOFF_ARCHIVE_DIR,
+    agent: str = "external",
+    note: str = "",
+    remove_source: bool = True,
+    force: bool = False,
+) -> list[dict]:
+    """Transactionally back up (and cleanly remove) any stray root `handoff.md` files."""
+    backed_up: list[dict] = []
+    for p in find_root_handoffs(root):
+        backed_up.append(
+            ingest_handoff_file(
+                p,
+                archive_dir=archive_dir,
+                agent=agent,
+                note=note or f"Transactional backup of root {p.name}",
+                remove_source=remove_source,
+                force=force,
+                root=root,
+            )
+        )
+    return backed_up
+
+
+def generate_and_archive(
+    *,
+    root: Path = ROOT,
+    archive_dir: Path = HANDOFF_ARCHIVE_DIR,
+    agent: str = "antigravity",
+    note: str = "",
+    force: bool = False,
+    backup_root_first: bool = True,
+) -> dict:
+    """Optionally back up any stray root handoff.md, then generate & archive a fresh snapshot."""
+    backed = backup_root_handoff(root=root, archive_dir=archive_dir, remove_source=True) if backup_root_first else []
+    state = collect_handoff_state()
+    if note:
+        state["note"] = note
+    state["agent"] = agent
+    md_text = render_markdown(state)
+    entry = _commit_archive_entry(
+        md_text.encode("utf-8"),
+        archive_dir=archive_dir,
+        sidecar_obj=state,
+        agent=agent,
+        source="generated",
+        note=note,
+        force=force,
+        root=root,
+    )
+    return {"backed_up_root": backed, "archived": entry}
+
+
+def list_archive(archive_dir: Path = HANDOFF_ARCHIVE_DIR) -> dict:
+    index = _load_index(archive_dir)
+    return {
+        "archive_dir": str(archive_dir),
+        "latest_version": index.get("latest_version", 0),
+        "latest_md": index.get("latest_md"),
+        "count": len(index.get("entries", [])),
+        "entries": index.get("entries", []),
+    }
+
+
+def verify_archive(archive_dir: Path = HANDOFF_ARCHIVE_DIR) -> dict:
+    """Cryptographically verify every archived handoff & sidecar in `index.json` against disk."""
+    index = _load_index(archive_dir)
+    entries = index.get("entries", [])
+    errors: list[str] = []
+    prev_ver = 0
+    for e in entries:
+        ver = int(e.get("version", -1))
+        if ver != prev_ver + 1:
+            errors.append(f"Non-monotonic version: expected {prev_ver + 1}, got {ver}")
+        prev_ver = ver
+        md_p = archive_dir / str(e.get("md_file", ""))
+        if not md_p.is_file():
+            errors.append(f"Missing archived file: {md_p.name}")
+        else:
+            actual = _sha256_bytes(md_p.read_bytes())
+            if actual != e.get("sha256"):
+                errors.append(f"SHA-256 mismatch on {md_p.name}: {actual} != {e.get('sha256')}")
+        sc_name = e.get("sidecar_file")
+        if sc_name:
+            sc_p = archive_dir / str(sc_name)
+            if not sc_p.is_file():
+                errors.append(f"Missing sidecar file: {sc_p.name}")
+            elif e.get("sidecar_sha256"):
+                sc_actual = _sha256_bytes(sc_p.read_bytes())
+                if sc_actual != e.get("sidecar_sha256"):
+                    errors.append(f"Sidecar SHA-256 mismatch on {sc_p.name}")
+    if entries:
+        latest_md = archive_dir / "LATEST.md"
+        if not latest_md.is_file():
+            errors.append("Missing LATEST.md")
+        elif _sha256_bytes(latest_md.read_bytes()) != entries[-1].get("sha256"):
+            errors.append("LATEST.md SHA-256 does not match latest index entry")
+    return {
+        "ok": len(errors) == 0,
+        "count": len(entries),
+        "latest_version": index.get("latest_version", 0),
+        "errors": errors,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON snapshot")
     ap.add_argument("--markdown", action="store_true", help="Print Markdown handoff snapshot (default)")
     ap.add_argument("--out", type=Path, default=None, help="Optional output file path")
+    ap.add_argument("--archive", action="store_true",
+                    help="Back up any stray root handoff.md, then generate & transactionally archive a new version")
+    ap.add_argument("--backup-root", action="store_true",
+                    help="Transactionally archive and remove any stray root handoff.md / HANDOFF.md")
+    ap.add_argument("--ingest", type=Path, default=None,
+                    help="Transactionally archive an existing handoff Markdown file into results/handoffs/")
+    ap.add_argument("--remove-source", action="store_true",
+                    help="With --ingest, delete source file after archived SHA-256 is verified")
+    ap.add_argument("--list", action="store_true", help="List all versioned handoffs in results/handoffs/index.json")
+    ap.add_argument("--verify-archive", action="store_true",
+                    help="Verify SHA-256 integrity of every archived handoff in results/handoffs/")
+    ap.add_argument("--archive-dir", type=Path, default=HANDOFF_ARCHIVE_DIR,
+                    help="Override archive directory (default: results/handoffs)")
+    ap.add_argument("--agent", type=str, default="antigravity", help="Agent/implementer label for archive metadata")
+    ap.add_argument("--note", type=str, default="", help="Short note recorded in archive index.json")
+    ap.add_argument("--force", action="store_true", help="Archive even if byte-identical to the latest version")
     args = ap.parse_args(argv)
+
+    if args.backup_root:
+        res = backup_root_handoff(
+            archive_dir=args.archive_dir,
+            agent=args.agent,
+            note=args.note,
+            remove_source=True,
+            force=args.force,
+        )
+        print(json.dumps({"backed_up_root": res, "archive_dir": str(args.archive_dir)}, indent=2))
+        return 0
+    if args.ingest is not None:
+        entry = ingest_handoff_file(
+            args.ingest,
+            archive_dir=args.archive_dir,
+            agent=args.agent,
+            note=args.note,
+            remove_source=args.remove_source,
+            force=args.force,
+        )
+        print(json.dumps(entry, indent=2))
+        return 0
+    if args.archive:
+        res = generate_and_archive(
+            archive_dir=args.archive_dir,
+            agent=args.agent,
+            note=args.note,
+            force=args.force,
+            backup_root_first=True,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.list:
+        print(json.dumps(list_archive(args.archive_dir), indent=2))
+        return 0
+    if args.verify_archive:
+        ver = verify_archive(args.archive_dir)
+        print(json.dumps(ver, indent=2))
+        return 0 if ver["ok"] else 1
 
     state = collect_handoff_state()
     text = json.dumps(state, indent=2) + "\n" if args.json else render_markdown(state)
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(text, encoding="utf-8")
+        _atomic_write_bytes(args.out, text.encode("utf-8"))
     else:
         print(text, end="")
     return 0

@@ -154,6 +154,45 @@ def partition_preseta_a640(
     return part_names, part_specs, total_nodes, "partition-tune_light_4600_o3edges"
 
 
+B960_O3EDGES_CUTS = (0, 2, 27, 29)
+B960_WIDE_CUTS = (0, 29)
+
+
+def partition_presetb_highres(
+    gdir: Path,
+    graphs_root: Path,
+    gname: str = "g_960",
+    *,
+    cuts: tuple[int, ...] = B960_O3EDGES_CUTS,
+    o3_max_nodes: int = A640_O3_MAX_STAGE_NODES,
+    core_opt_level: int = 2,
+    schedule_name: str = "partition-b960-o3edges",
+) -> tuple[list[str], list[dict], int, str]:
+    """Partition high-res Preset B (>=960) into O=3 boundary stages + O=2/O=3 core on zero-copy ION."""
+    from scripts import gap_graphs
+
+    nodes, ts = load_graph(gdir)
+    axes = read(gdir / "axis_scales.json") if (gdir / "axis_scales.json").is_file() else {}
+    part_names: list[str] = []
+    part_specs: list[dict] = []
+    total_nodes = 0
+    for idx, (ops, roles) in enumerate(gap_graphs.segment(nodes, ts, cuts)):
+        stage_name = f"{gname}_p{idx}"
+        stage_dir = graphs_root / stage_name
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        info = gap_graphs.emit(gdir, stage_dir, ops, ts, roles, axes)
+        opt = 3 if info["nodes"] < o3_max_nodes else int(core_opt_level)
+        part_names.append(stage_name)
+        part_specs.append({
+            "name": stage_name,
+            "graph": f"graphs/{stage_name}",
+            "graph_options": {"dlbc": True, "opt_level": opt},
+        })
+        total_nodes += info["nodes"]
+    return part_names, part_specs, total_nodes, schedule_name
+
+
 def tune_stock_graph(folder, key, *, centered=False):
     """Return the operation count and schedule name, preserving the graph ABI."""
     if centered or STOCK_SCHEDULES.get(key) == B512_CENTERED:

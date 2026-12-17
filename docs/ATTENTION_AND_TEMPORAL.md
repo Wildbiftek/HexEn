@@ -9,13 +9,13 @@ the isolated experiments below to full-model execution and proxy RGB comparisons
 
 [**Foveated NR**](../QUICKSTART.md#foveated-nr-experimental) supports [first-pass compression](#async-first-pass-foveation) in Async. The second grid stays uniform for global temporal reprojection and Local motion. Changing the sampling map resets history. When the final grid is compressed, the static-pixel history gate still works, but global temporal reprojection pauses because a pan moves different distances in the center and at the edges.
 
-Start with the full panel (**Insert**, **+** from the pill, then **Expand** from Compact). Clear **Sync**, open **Tools** and check **Local motion compensation**. The checkbox starts clear. HexEn saves your choice in overlay preferences and pinned game profiles. Sync and tiled still presets suspend local motion without clearing your choice. To start directly with both local display alignment and temporal reprojection, exit the running tray first and use
+In r10, **Async mode starts with both `Local motion compensation` and `Temporal reprojection` ON by default**, paired with single-pass sub-cell global pan alignment and **Surface lock: Balanced** ([`VISUAL_QUALITY_AND_ASYNC_STABILITY.md`](VISUAL_QUALITY_AND_ASYNC_STABILITY.md)). To toggle them live, open the full panel (**Insert**, **+** from the pill, then **Expand** from Compact), clear **Sync**, and open **Tools**. HexEn saves your choice in overlay preferences and pinned game profiles. Sync and tiled still presets suspend local motion without clearing your choice. To launch Async from the CLI with an explicit preset:
 
 ~~~powershell
 .\HexEn.ps1 --tray --async --preset 1x_512 --threads 8 --temporal-reprojection --local-motion
 ~~~
 
-Use `--no-local-motion` to override a saved choice. The switch works independently of the temporal filter. It enables the stricter camera match and cut guard on the Async display, and leaves the neural inputs, temporal blend and Sync output unchanged. On two-pass Async, repeated scene mismatches also inform the input scheduler. The separate `--temporal-reprojection` flag aligns the producer's history and enables the near-ready check described below.
+Use `--no-local-motion` or `--no-temporal-reprojection` to override the Async defaults or saved choices. Local motion enables the stricter `(0,0)`-corrected tile search, `3×3` neighbor consensus, and cut guard on the Async display, leaving neural inputs and Sync output unchanged. On two-pass Async, repeated scene mismatches also inform the input scheduler. `--temporal-reprojection` aligns the producer's history and enables the near-ready check described below.
 
 ### Async first-pass foveation
 
@@ -127,7 +127,7 @@ Try the optional display alignment from the project root after exiting any runni
 .\HexEn.ps1 --tray --async --threads 8 --preset 1x_512 --temporal-reprojection
 ~~~
 
-On a cut, a fully processed edit can belong to the wrong scene. The display now checks the original proxy associated with that edit against the current image. It refines shifts to whole proxy pixels, rejects weak matches and shows the current source without the old edit on a large mismatch. The guard also applies to view-only updates and snapshots. The unmodified frame counts as a present but contributes neither a fresh correction nor a correction-age sample. A rapid pan, fade or flash can briefly suppress enhancement. The mode remains optional.
+On a cut, a fully processed edit can belong to the wrong scene. The display now checks the original proxy associated with that edit against the current image. It refines shifts to sub-cell precision (single-pass fractional bilinear lookup in r10), rejects weak matches and shows the current source without the old edit on a large mismatch. The guard also applies to view-only updates and snapshots. The unmodified frame counts as a present but contributes neither a fresh correction nor a correction-age sample. A rapid pan, fade or flash can briefly suppress enhancement. In r10 this path is ON by default in Async (`--no-temporal-reprojection` to disable; still opt-in for Sync via `--sync --temporal-reprojection`). See [`VISUAL_QUALITY_AND_ASYNC_STABILITY.md`](VISUAL_QUALITY_AND_ASYNC_STABILITY.md) for the sub-pixel pan, silhouette halo, and White Point measurements.
 
 The deterministic test uses two local scenes, three pan vectors in each direction, eight moving frames and two cut frames. It runs the actual QNN graph and simulates 30 Hz correction delivery to a 60 Hz source with 14 ms latency. The first display tick has no completed edit. The simulator now passes through that frame and never chooses a future result.
 

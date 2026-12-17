@@ -40,6 +40,11 @@ public:
 
     int size() const { return count_; }
 
+    // Owner thread only, between jobs. Limit simultaneous helpers, not the
+    // logical band count. A late helper is never required to start a band.
+    void set_share_cpu(bool on) { share_cpu_ = on; }
+    bool share_cpu() const { return share_cpu_; }
+
     // Run `fn(band, count_)` synchronously across all `count_` threads (band 0 on caller).
     template <typename Fn>
     void parallel_for(Fn&& fn) {
@@ -48,7 +53,8 @@ public:
             return;
         }
         auto task = [&](int band) { fn(band, count_); };
-        dispatch_sync(task);
+        if (share_cpu_) dispatch_shared(task);
+        else dispatch_sync(task);
     }
 
     // Launch `fn(band, worker_count)` asynchronously on background workers 1..(count_-1)
@@ -79,6 +85,65 @@ public:
     }
 
 private:
+    // Lock-free band claiming during cooperative dispatch eliminates per-band
+    // mutex contention while preserving strict task lifetime boundaries.
+    void run_shared_lockfree(std::function<void(int)>* fn, int count) {
+        int done_local = 0;
+        for (;;) {
+            const int band = atomic_next_band_.fetch_add(1, std::memory_order_relaxed);
+            if (band >= count) break;
+            (*fn)(band);
+            ++done_local;
+        }
+        const bool last_work = (done_local > 0) &&
+            (atomic_unfinished_.fetch_sub(done_local, std::memory_order_acq_rel) == done_local);
+        const bool last_helper =
+            (atomic_active_helpers_.fetch_sub(1, std::memory_order_acq_rel) == 1);
+        if (last_work || last_helper) {
+            std::lock_guard<std::mutex> notify_lk(mutex_);
+            shared_done_.notify_one();
+        }
+    }
+
+    void dispatch_shared(std::function<void(int)> task) {
+        const int count = count_;
+        const int wake = count > 4 ? 3 : count - 1;
+        std::unique_lock<std::mutex> lock(mutex_);
+        atomic_next_band_.store(1, std::memory_order_relaxed);
+        atomic_unfinished_.store(count, std::memory_order_release);
+        atomic_active_helpers_.store(0, std::memory_order_relaxed);
+        helpers_ = wake;
+        shared_task_ = &task;
+        ++generation_;
+        lock.unlock();
+        for (int i = 0; i < wake; ++i) cv_.notify_one();
+
+        int done_local = 1;
+        task(0);
+        for (;;) {
+            const int band = atomic_next_band_.fetch_add(1, std::memory_order_relaxed);
+            if (band >= count) break;
+            task(band);
+            ++done_local;
+        }
+        atomic_unfinished_.fetch_sub(done_local, std::memory_order_acq_rel);
+
+        lock.lock();
+        // Prevent any late helper from entering this generation while we drain.
+        helpers_ = 0;
+        if (atomic_unfinished_.load(std::memory_order_acquire) != 0 ||
+            atomic_active_helpers_.load(std::memory_order_acquire) != 0) {
+            shared_done_.wait(lock, [this] {
+                return atomic_unfinished_.load(std::memory_order_acquire) == 0 &&
+                       atomic_active_helpers_.load(std::memory_order_acquire) == 0;
+            });
+        }
+        // A helper waking after this point must skip this generation, not
+        // fall through to the separate fixed-band callback.
+        shared_task_ = nullptr;
+        shared_finished_ = generation_;
+    }
+
     void dispatch_sync(std::function<void(int)> task) {
         current_fn_ = &task;
         const int bg = count_ - 1;
@@ -129,6 +194,18 @@ private:
                 cv_.wait(lock, [this, seen] { return stopping_ || generation_ != seen; });
                 if (stopping_) return;
                 seen = generation_;
+                if (shared_task_) {
+                    if (helpers_ > 0) {
+                        --helpers_;
+                        atomic_active_helpers_.fetch_add(1, std::memory_order_relaxed);
+                        auto* fn = shared_task_;
+                        const int count = count_;
+                        lock.unlock();
+                        run_shared_lockfree(fn, count);
+                    }
+                    continue;
+                }
+                if (seen == shared_finished_) continue;
             }
             (*current_fn_)(id);
             if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -145,6 +222,14 @@ private:
     std::mutex done_mutex_;
     std::condition_variable done_cv_;
     size_t generation_ = 0;
+    size_t shared_finished_ = 0;
+    bool share_cpu_ = false;
+    int helpers_ = 0;
+    std::atomic<int> atomic_next_band_{0};
+    std::atomic<int> atomic_unfinished_{0};
+    std::atomic<int> atomic_active_helpers_{0};
+    std::function<void(int)>* shared_task_ = nullptr;
+    std::condition_variable shared_done_;
     bool stopping_ = false;
     std::atomic<int> remaining_{0};
     std::function<void(int)>* current_fn_ = nullptr;

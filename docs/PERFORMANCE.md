@@ -4,7 +4,7 @@
 
 ![Sync processing time for twelve modes on Preset B and Preset A](images/hexen_performance.svg)
 
-For development builds, see the [Slipstream timing and CPU trials](SLIPSTREAM.md). The charts below use the original Glass baseline.
+For r10 builds, see [Slipstream timing and CPU trials](SLIPSTREAM.md) and the [Dragonfly V81 study](DRAGONFLY_V81_STUDY.md): stock r10 Preset A conversions promote the 7-stage heterogeneous `O=3+O=2` zero-spill `A640` partition (**`78.70 ms` NPU**, `-35.8%` vs the archived `123.19 ms` monolithic `O=2` row below) and `e2d4` `A448` (**`35.29 ms` NPU** vs `37.87 ms` below). The archived charts and table below preserve the original r9 Glass baseline.
 
 ## Where the 30 ms target lands
 

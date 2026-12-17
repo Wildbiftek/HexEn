@@ -17,6 +17,7 @@ import tempfile
 
 from scripts import (
     decoder_study,
+    dragonfly_keys,
     dragonfly_v81 as df,
     fidelity_c32,
     fidelity_cliff as cliff,
@@ -166,6 +167,9 @@ def apply_transform(nodes: list[dict], tensors: list[list[str]], mode: str, widt
             wp = df.wave_strip_plan(nodes, tensors)
             q.apply_plan(nodes, tensors, wp["plan"], src)
             info["wave_strips"] = wp["plan"]
+        elif tok in ("key_row", "key_inner", "key_rotate"):
+            q.require(len(tokens) == 1, "Keep direct packing trials isolated")
+            info[tok] = dragonfly_keys.pack(nodes, tensors, q.read(src/"axis_scales.json"), tok)
         elif tok == "kt_notrans4d":
             info["kt_notrans4d_sites"] = apply_kt_notrans(nodes, tensors, mode="4d")
         elif tok == "kt_notrans5d":
@@ -183,6 +187,7 @@ def _compact_and_emit(src: Path, dst: Path, nodes: list[dict], tensors: list[lis
 
 def build_single(target: str, base_home: Path, src: Path, cfg: dict, mode: str, sdk_tools) -> Path:
     """Compile one isolated single-graph challenger using fidelity_control.compile_context."""
+    q.require(all(t.replace("_","").isalnum() for t in mode.split("+")), "Invalid challenger name")
     exe, env, lib = sdk_tools
     entry, = cfg["graphs"]
     width = int(entry["name"][2:])
@@ -193,7 +198,8 @@ def build_single(target: str, base_home: Path, src: Path, cfg: dict, mode: str, 
         source=control.graph_key(src),
         session=cfg,
         runtime=control.identity(exe, lib),
-        code=[q.digest(Path(p)) for p in (__file__, npu_ffn.__file__, df.__file__, g.__file__)],
+        code=[q.digest(Path(p)) for p in (__file__, npu_ffn.__file__, df.__file__, g.__file__,
+                                         dragonfly_keys.__file__, q.__file__)],
     )
     token = control.key(meta)
     parent = HOME / target / mode
@@ -485,7 +491,8 @@ def run_preset_b_campaign(target: str, modes: list[str], frames_list: Path,
     out_dir = HOME / target / "timing" / result["key"][:20]
     summary = dict(target=target, control=control_label, failed=failed, comparison=rows)
     q.save(out_dir / "comparison.json", summary)
-    q.save(HOME / target / "latest_comparison.json", summary)
+    latest = "keys_comparison.json" if any(m.startswith("key_") for m in modes) else "latest_comparison.json"
+    q.save(HOME / target / latest, summary)
     for m, r in rows.items():
         print(f"[{target}] {m:16s} med={r['median_ms']:7.3f}ms p95={r['p95_ms']:7.3f}ms "
               f"gain={r['gain_pct']:+6.2f}% spill={r['spill_MiB']:6.2f}MiB exact={r['exact']} -> {r['decision']}",

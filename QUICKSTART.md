@@ -6,7 +6,7 @@
 
 [Setup](#3-step-setup) · [Panel](#panel-guide) · [Image tuning](#tuning-the-picture) · [Capture](#window-capture-timing) · [Calibrated Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-**Upgrading to [portable r9 Glass](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261216-r9)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r9 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn-Tray.cmd**. Your r8 models work without reconversion. Press **Insert** with **Effect** off to try the [dockable lens](#dockable-lens-and-ticker).
+**Upgrading to [portable r10 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r10)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r10 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn.cmd** (or **HexEn-Tray.cmd** to start paused in the tray). Your r8/r9 models work without reconversion; reconverting Preset A unlocks the 7-stage zero-spill `640 × 360` partition (`78.70 ms`). Press **Insert** with **Effect** off to try the [dockable lens](#dockable-lens-and-ticker).
 
 **HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
@@ -21,17 +21,19 @@
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261216-r9-glass-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-win-arm64.zip
 ```
 
-Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r9 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
 **Prerequisites on your PC:**
-1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) with up-to-date **Qualcomm Hexagon V81 NPU** (`30.0.230.10000+`) and **Adreno** (`32.0.181.0+`) drivers.
+1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) on **Snapdragon X2 Elite / X2 Elite Extreme** (Hexagon V81, `30.0.230.10000+` NPU & `32.0.181.0+` Adreno drivers) — or **Snapdragon X (1st-Gen X1 Elite / X1 Plus, Hexagon V73 — Community Preview)** with Qualcomm NPU driver `30.0.140.0+`.
 2. **Python 3.11 or newer** (3.12+ recommended). The launcher can create a local `.venv\` and install `numpy`, `Pillow` and `scipy` on first use. Package downloads require internet access.
 3. **Qualcomm AI Runtime SDK** (QAIRT 2.51.40 minimum, 2.53.0.261127 recommended). Install to `C:\Qualcomm\AIStack\QAIRT\<version>`, set `QAIRT_SDK_ROOT` or put the extracted SDK in `<HexEn>\qairt\<version>\`.
 
 Double-click **`Check-System.cmd`** (or run `.\HexEn.ps1 --check`) to verify every driver, runtime, and package — any missing or outdated item prints a direct official download link.
+
+> **Snapdragon X (1st-Gen X1 Elite / X1 Plus, Hexagon V73) Community Preview**: HexEn automatically detects `Hexagon V73`, disables V73-unsupported `DLBC` while keeping `W4-MSE` ViT weights (verified offline with QAIRT `2.53.0`), clamps VTCM safely with automatic `4 MiB` fallback, and defaults to 45-TOPS-friendly `1x_384` (Preset B) / `1x_320` (Preset A) on launch. Start with `.\HexEn.ps1 --onboard "C:\path\to\nvngx_dlssnr.dll" --preset preset-b --profile fast` and share a sanitized, zero-personal-path report via `.\Check-System.cmd --community-report`!
 
 **If HexEn exits during startup**, run `.\Check-System.cmd --live` from the source or portable root. It opens and closes the HTP device in a separate process without using weights. It also checks Windows NPU and SoC power counters. Missing counters cause a warning. Use `--json` for a machine-readable report.
 
@@ -74,22 +76,24 @@ Canceling the picker leaves the X available. Use **Onboard-DLSS5.cmd** for advan
 
 ### Step 3 - Launch and play
 
-Set your game to borderless windowed mode. Click the X or press **Insert** to open the panel. Start with **Preset B, 1x, 384** and use **Ctrl+Alt+F8** to enable enhancement. Try Split or Loupe to compare the same scene.
+Set your game to borderless windowed mode, then launch **`HexEn.exe`** or **`HexEn.cmd`** (or `.\HexEn.ps1`). HexEn immediately opens the control panel and enables full-screen neural enhancement on Monitor 0 with a dramatic, playable default:
 
-For a foreground launch on the primary monitor, use **HexEn.cmd**. To choose a window, run `.\HexEn.ps1 --pick --sync --threads 8`.
+- **Preset B `2x 320 → 384`** (~14.8 ms / ~67 Hz fresh two-pass neural relighting on Hexagon V81)
+- **Async + Local Motion ON** (unblocked display refresh with guarded pan alignment)
+- **Strength 100% · Boost 1.35× · HUD Guard ON** (vivid lighting and AO pop while protecting bright UI text)
+- **Automatic PRISM `x64`/`x86` detection + Thermal SoC Guard** (automatically engages lock-free cooperative CPU sharing when an emulated game is active and runs Hexagon V81 Duty-Cycle / 60 Hz / 45 Hz thermal pacing under sustained load)
 
-## Tray mode
+Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during gameplay, **Ctrl+Alt+F8** to toggle Bypass, and **Ctrl+Alt+C** to cycle Split / Cursor Wipe / Neural Loupe. To pick a specific game window at launch, run `.\HexEn.ps1 --pick`.
 
-In a project folder with models already installed, run
+## Quiet tray mode
+
+To start quietly in the notification area with the panel hidden and the effect paused until you enable it, double-click **`HexEn-Tray.cmd`** or run:
 
 ~~~powershell
-.\HexEn.ps1 --tray --sync --threads 8 --preset 1x_384
+.\HexEn.ps1 --tray --threads 8
 ~~~
 
-The tray starts with the full-screen effect off. Press **Insert** to check the selected model.
-In r9, opening the panel with **Effect** off automatically previews two-pass enhancement through the glass. The hidden tray stays idle.
-Press **Ctrl+Alt+F8** for full-screen enhancement. If HexEn was already running during an update,
-press **Ctrl+Alt+F12** once and reopen the tray to load the new program.
+Click the tray X or press **Insert** to open the panel (opening the panel while **Effect** is off previews two-pass enhancement through the hexagonal lens). Press **Ctrl+Alt+F8** for full-screen enhancement. If HexEn was already running during an update, press **Ctrl+Alt+F12** once and reopen it to load the new binary.
 
 To test the same model loader without opening a window or capturing the desktop,
 run `.\HexEn.ps1 --check-tray`. A successful check reports the model, preset
@@ -102,7 +106,7 @@ Double-click **HexEn.exe** in a built development folder or **HexEn-Tray.cmd** i
 - Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. When multiple families are installed, switch with the model name at the top of the panel (**Models** in r8). Use **Image** to tune the picture, **Tools** for motion and comparisons, and **Capture** for recovery.
 - Press **Ctrl+Alt+F8** to toggle the full-screen effect. Click **Compact** for fewer controls. **Ctrl+Alt+N** collapses either layout to the status pill and brings it back. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
 - Launching tray mode again opens the existing panel. This does not install a Windows service or enable login startup. Use a normal unlocked desktop with Windows Explorer running.
-- In r9, both tray and foreground launches start with full-screen enhancement off. Saved app profiles can restore your image settings but cannot turn the effect on until you enable it. Use `.\HexEn.ps1 --start-on` or `.\HexEn.ps1 --tray --start-on` for immediate enhancement. Timed benchmark runs keep their automatic start.
+- Foreground launches (**HexEn.exe**, **HexEn.cmd**, `.\HexEn.ps1`) open the panel with full-screen enhancement **ON** in playable Async `2x 320 → 384` (`1.35×` Boost). Tray launches (**HexEn-Tray.cmd**, `.\HexEn.ps1 --tray`) start **paused** until you press **Ctrl+Alt+F8** or pass `.\HexEn.ps1 --tray --start-on`. Saved app profiles restore image settings without overriding a paused tray start. Timed benchmark runs keep their automatic start.
 
 ## Completing Preset A
 
@@ -148,16 +152,15 @@ temporarily replaces live performance with a view of accepted and rejected regio
 Click **Performance** to return. Watch for shimmer on B and trails on moving edges,
 especially with two passes. See [measurements and lab controls](docs/NEURAL_HISTORY.md).
 
-**Local motion compensation** helps keep the enhancement on moving characters
-when the camera and foreground move in different directions. Press **Insert**,
-expand the panel with **+** if needed, clear **Sync**, then check **Tools → Local
-motion compensation**. It starts off. Switching to Sync or a tiled still preset
-suspends it and keeps your selection. You can also launch with
-`.\HexEn.ps1 --async --local-motion`. See [examples and measurements](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async).
+**If a game stutters**, stay in **Async** (clear **Sync**). In r10, Async enables **Local motion**, **Temporal reprojection**, **Surface lock: Balanced**, automatic **PRISM `x64`/`x86` `Share CPU`**, and **Thermal SoC Guard** by default so the enhancement stays anchored without stalling game frames. You can also try a single pass (`1x_384`). The Async player skips repeated captures without waiting up to 35 ms for a settling correction, while keeping a late result available when motion stops. If you prefer the previous settling behavior, pass `--settle-repeats` for one session.
 
-To try camera-motion alignment of previous neural edits with uniform sampling, run
-`.\HexEn.ps1 --sync --temporal-reprojection`. Omit the flag to restore the
-standard temporal filter. See [pan tests and attention profiling](docs/ATTENTION_AND_TEMPORAL.md).
+**Tools → Share CPU** limits CPU composition to four lock-free work-stealing workers and lowers Async worker priority. HexEn now engages it **automatically whenever a PRISM-emulated `x64`/`x86` game is in the foreground** (and you can also force it globally in **Tools** or via `--share-cpu`). Use `--no-share-cpu` to disable automatic and manual CPU sharing, or `--no-thermal-guard` to disable the SoC thermal duty-cycle governor. See [game pacing measurements](docs/GAME_PACING.md).
+
+```powershell
+.\HexEn.ps1 --async --share-cpu
+```
+
+**Local motion compensation** and **Temporal reprojection** are **ON by default** in Async mode (paired with single-pass sub-cell global pan alignment and **Surface lock: Balanced**). They keep enhancement anchored to moving characters and camera pans without extra NPU calls. Switching to Sync or a tiled still preset suspends local motion while preserving your preference. Pass `--no-local-motion` or `--no-temporal-reprojection` to compare without them, or `--sync --temporal-reprojection` to try camera-motion history alignment in Sync. See [Async stability & visual quality](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) and [motion checks](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async).
 
 For a compiled global attention variant, run
 `.\HexEn.ps1 --sync --threads 8 --attention narrow --preset 1x_384`.
@@ -167,12 +170,12 @@ the required bundles, Preset A commands and measured differences.
 
 ## Panel guide
 
-The r9 panel keeps the preset selector, **Effect**, **Sync**, **Auto** and **Split** in place while you switch tabs. The five tabs replace the expanding sections in portable r8. Click the model name in the title bar to switch families. Use **Previous** and **Next** for more than five installed models.
+The r10 panel keeps the preset selector, **Effect**, **Sync**, **Auto** and **Split** in place while you switch tabs. The five tabs replace the expanding sections in portable r8. Click the model name in the title bar to switch families. Use **Previous** and **Next** for more than five installed models.
 
 | Tab | What you can do |
 | --- | --- |
 | **Presets** | Choose a single pass, two equal grids, a mixed pair or a tiled still. Adjust overall strength. Choosing a preset turns Auto off. |
-| **Image** | Adjust lighting, color, detail and highlights. Change boost, filtering or HUD protection. Store and compare tuning. |
+| **Image** | Adjust lighting, color, detail, highlights, **Surface lock**, and **White point**. Change boost, filtering or HUD protection. Store and compare tuning. |
 | **Fovea** | Choose which pass to compress, move the protected region and inspect either input. |
 | **Tools** | Enable Local motion in Async or set the Sync deadline. Inspect edits with X-Ray, save a snapshot or check performance. |
 | **Capture** | Choose the window or monitor, adjust capture timing and recover a missing picture. |
@@ -222,8 +225,10 @@ Press **Insert** and open **Image**. Enable **Split** and drag a slider while wa
 | Color | 100% | Color shifts from enhancement. Try 0% to retain only brightness changes. |
 | Detail | 100% | Fine brightness changes. Reduce it if edges shimmer. |
 | Highlight guard | 0% | Reduces positive edits near white. Increase it for bright snow or clouds. HUD Guard is separate. |
+| Surface lock | Balanced | Async anti-detachment edge lock (`Off` / `Balanced` / `Strict`). Suppresses silhouette halos during motion without dulling static scenes. |
+| White point | Off | Exposure/paper-white normalization (`Off` / `Auto` / `75%–135%`). Prevents dark-scene washout and bright-sky saturation clipping. |
 
-Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 to 100%. **Store A** keeps these four values in memory. Change the sliders, then click **Swap A/B** to compare the two sets. **Reset tuning** restores these four defaults. Strength, Boost, the model and capture route stay as selected. Preferences save on release. Pin a game's settings to restore its tuning when it becomes active.
+Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 to 100%. **Surface lock** (`--surface-lock off|balanced|strict`) and **White point** (`--white-point auto|<0.60..1.60>`) tune Async detachment and exposure balance ([details and benchmarks](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md)). **Store A** keeps these values in memory. Change the sliders, then click **Swap A/B** to compare the two sets. **Reset tuning** restores the defaults. Strength, Boost, the model and capture route stay as selected. Preferences save on release. Pin a game's settings to restore its tuning when it becomes active.
 
 **Compact** keeps the effect switch, Sync, preset arrows, Strength, Local motion, Split, History and Capture in a 284×246 panel. Click the preset name to open the ladder. Hover over the capture button for status or click it for recovery. Start directly with `.\HexEn.ps1 --compact-panel`. The separate 244×28 pill still expands with **+**.
 

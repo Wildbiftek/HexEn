@@ -19,6 +19,12 @@
 #include <string>
 #include <vector>
 
+#if __has_include("QnnInterface.h") && __has_include("HTP/QnnHtpDevice.h")
+#include "QnnInterface.h"
+#include "HTP/QnnHtpDevice.h"
+#define HEXEN_HAS_QNN_HTP_DEVICE_API 1
+#endif
+
 namespace qnn_dep_check {
 
 inline constexpr const char* kUrlQualcommDrivers = "https://softwarecenter.qualcomm.com/";
@@ -117,6 +123,72 @@ inline bool query_best_class_driver(const wchar_t* class_guid, const char* needl
     RegCloseKey(hk);
     return found;
 }
+
+// Detect installed Windows OS DriverStore Hexagon HTP architecture (81 for X2, 73 for X1, 0 if none).
+inline uint32_t detect_driverstore_htp_arch() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    bool has_v81 = false;
+    bool has_v73 = false;
+    for (const wchar_t* root_p : {L"C:\\Windows\\System32\\DriverStore\\FileRepository",
+                                  L"C:\\Windows\\Sysnative\\DriverStore\\FileRepository"}) {
+        fs::path ds(root_p);
+        if (!fs::is_directory(ds, ec)) continue;
+        for (const auto& de : fs::directory_iterator(ds, ec)) {
+            if (!de.is_directory(ec)) continue;
+            const std::string nm = de.path().filename().string();
+            if (nm.size() < 9) continue;
+            std::string low = nm.substr(0, 9);
+            for (char& c : low) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            if (low != "qcnspmcdm") continue;
+            const fs::path htp = de.path() / "HTP";
+            if (fs::is_regular_file(htp / "QnnHtpV81StubDrv.dll", ec)) has_v81 = true;
+            if (fs::is_regular_file(htp / "QnnHtpV73StubDrv.dll", ec)) has_v73 = true;
+        }
+        if (has_v81 || has_v73) break;
+    }
+    if (has_v81) return 81u;
+    if (has_v73) return 73u;
+    return 0u;
+}
+
+struct HtpPlatformCaps {
+    bool queried = false;
+    uint32_t arch = 0;       // e.g. 81 (V81) or 73 (V73)
+    uint32_t vtcm_mb = 0;    // on-chip VTCM size in MiB
+    uint32_t soc_model = 0;
+    bool dlbc_support = true;
+    bool signed_pd = true;
+};
+
+#if defined(HEXEN_HAS_QNN_HTP_DEVICE_API)
+inline HtpPlatformCaps query_htp_platform_caps(const QNN_INTERFACE_VER_TYPE& api) {
+    HtpPlatformCaps caps{};
+    if (!api.deviceGetPlatformInfo) return caps;
+    const QnnDevice_PlatformInfo_t* pinfo = nullptr;
+    if (api.deviceGetPlatformInfo(nullptr, &pinfo) != QNN_SUCCESS || !pinfo) return caps;
+    if (pinfo->version == QNN_DEVICE_PLATFORM_INFO_VERSION_1 && pinfo->v1.hwDevices) {
+        for (uint32_t i = 0; i < pinfo->v1.numHwDevices; ++i) {
+            const auto& hw = pinfo->v1.hwDevices[i];
+            if (hw.version != QNN_DEVICE_HARDWARE_DEVICE_INFO_VERSION_1 || !hw.v1.deviceInfoExtension) continue;
+            const auto* ext = hw.v1.deviceInfoExtension;
+            if (ext->devType == QNN_HTP_DEVICE_TYPE_ON_CHIP) {
+                caps.queried = true;
+                caps.arch = uint32_t(ext->onChipDevice.arch);
+                caps.vtcm_mb = uint32_t(ext->onChipDevice.vtcmSize);
+                caps.soc_model = ext->onChipDevice.socModel;
+                caps.dlbc_support = ext->onChipDevice.dlbcSupport;
+                caps.signed_pd = ext->onChipDevice.signedPdSupport;
+                break;
+            }
+        }
+    }
+    if (api.deviceFreePlatformInfo) {
+        api.deviceFreePlatformInfo(nullptr, pinfo);
+    }
+    return caps;
+}
+#endif
 
 // Runtime selection belongs to the installation, never to a model or working directory.
 inline std::filesystem::path find_qnn_sdk_dir() {
@@ -228,11 +300,22 @@ inline void audit_runtime_once(const std::filesystem::path& qnn_htp_dll, bool ze
         }
     }
 
-    // 3. Qualcomm Hexagon V81 NPU Driver (rec >= 30.0.230.10000)
+    // 3. Qualcomm Hexagon NPU Driver (V81 rec >= 30.0.230.10000; V73 Community Preview min >= 30.0.140.0)
+    const uint32_t ds_arch = detect_driverstore_htp_arch();
     Ver4 npu_v{};
     std::string npu_s, npu_desc;
     if (query_best_class_driver(L"{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}", "hexagon", npu_v, npu_s, npu_desc)) {
-        if (ver_lt(npu_v, Ver4{30, 0, 230, 10000})) {
+        if (ds_arch == 73u) {
+            std::fprintf(stderr,
+                         "[dep-check] INFO: Snapdragon X / Hexagon V73 Community Preview detected (driver %s, %s).\n",
+                         npu_s.c_str(), npu_desc.c_str());
+            if (ver_lt(npu_v, Ver4{30, 0, 140, 0})) {
+                std::fprintf(stderr,
+                             "[dep-check] WARNING: Hexagon V73 NPU driver %s is older than recommended 30.0.140.0+.\n"
+                             "            Remedy: Update Qualcomm Hexagon NPU driver -> %s\n",
+                             npu_s.c_str(), kUrlQualcommDrivers);
+            }
+        } else if (ver_lt(npu_v, Ver4{30, 0, 230, 10000})) {
             std::fprintf(stderr,
                          "[dep-check] WARNING: Hexagon NPU driver %s (%s) is older than recommended 30.0.230.10000+ (sustained V81 HMX burst clocks).\n"
                          "            Remedy: Update Qualcomm Hexagon NPU driver -> %s\n",

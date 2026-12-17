@@ -251,14 +251,43 @@ def resolve_runtime_sdk(qnn_sdk=None, bundle_dir=None) -> tuple[Path | None, str
     return _discover_qairt_sdk_info(qnn_sdk)
 
 
-def sdk_htp_environment(lib_dir: Path) -> dict[str, str]:
-    """Select the V81 library and its Windows catalog for one child process."""
+def detect_host_htp_arch(overrides: dict[str, str | None] | None = None) -> str:
+    """Detect whether the host has Hexagon V81 (Snapdragon X2) or V73 (Snapdragon X1) stubs.
+
+    Defaults to 'v81' when neither DriverStore stub is present (preserving clean-CI expectations).
+    """
+    ov = overrides or {}
+    if "htp_arch" in ov and ov["htp_arch"]:
+        val = str(ov["htp_arch"]).strip().lower()
+        if val in ("v73", "73"):
+            return "v73"
+        return "v81"
+    ds = _driver_store_root()
+    if ds.is_dir():
+        has_v81 = any(ds.glob("qcnspmcdm*/HTP/QnnHtpV81StubDrv.dll"))
+        if has_v81:
+            return "v81"
+        has_v73 = any(ds.glob("qcnspmcdm*/HTP/QnnHtpV73StubDrv.dll"))
+        if has_v73:
+            return "v73"
+    return "v81"
+
+
+def sdk_htp_environment(lib_dir: Path, arch: str = "auto") -> dict[str, str]:
+    """Select the matching Hexagon V81 or V73 library and its Windows catalog for one child process."""
+    resolved_arch = detect_host_htp_arch() if arch == "auto" else arch.lower()
+    if resolved_arch in ("v73", "73"):
+        arch_dir, skel, cat = "hexagon-v73", "libQnnHtpV73Skel.so", "libqnnhtpv73.cat"
+        label = "V73"
+    else:
+        arch_dir, skel, cat = "hexagon-v81", "libQnnHtpV81Skel.so", "libqnnhtpv81.cat"
+        label = "V81"
     # Qualcomm packages the catalog in this directory even on Windows.
     # Pass the directory unchanged so the driver verifies the supplied catalog.
-    folder = lib_dir.resolve().parent.parent / "lib" / "hexagon-v81" / "unsigned"
-    for name in ("libQnnHtpV81Skel.so", "libqnnhtpv81.cat"):
+    folder = lib_dir.resolve().parent.parent / "lib" / arch_dir / "unsigned"
+    for name in (skel, cat):
         if not (folder / name).is_file():
-            raise FileNotFoundError(f"Missing {name} in the selected QAIRT V81 runtime. "
+            raise FileNotFoundError(f"Missing {name} in the selected QAIRT {label} runtime. "
                                     "Install the complete SDK including its Windows catalog.")
     return {**os.environ, "QAIRT_SDK_ROOT": str(lib_dir.resolve()), "ADSP_LIBRARY_PATH": str(folder)}
 
@@ -368,17 +397,20 @@ def check_all_dependencies(
             detail="Windows 11 ARM64 build meets SOTA DirectComposition + WGC + MCDM NPU requirements.",
         ))
 
-    # 2. Qualcomm Hexagon V81 NPU Driver
+    # 2. Qualcomm Hexagon NPU Driver (V81 on Snapdragon X2; V73 Community Preview on Snapdragon X1)
+    host_arch = detect_host_htp_arch(ov)
+    is_v73 = (host_arch == "v73")
+    arch_label = "V73 (Snapdragon X Community Preview)" if is_v73 else "V81"
     npu_drivers = _scan_registry_driver_class(GUID_COMPUTE_ACCEL_CLASS, ("hexagon", "npu", "qualcomm", "snapdragon"))
     best_npu = max(npu_drivers, key=lambda d: parse_version_tuple(d["version"]), default=None)
     npu_ver_str = ov.get("hexagon_npu_driver") if "hexagon_npu_driver" in ov else (best_npu["version"] if best_npu else None)
     npu_desc = best_npu["desc"] if best_npu else "Qualcomm Hexagon NPU"
     npu_tup = parse_version_tuple(npu_ver_str)
-    min_npu, rec_npu = (30, 0, 228, 0), (30, 0, 230, 10000)
+    min_npu, rec_npu = ((30, 0, 140, 0), (30, 0, 140, 0)) if is_v73 else ((30, 0, 228, 0), (30, 0, 230, 10000))
     if not npu_tup:
         results.append(CheckResult(
             key="hexagon_npu_driver",
-            label="Qualcomm Hexagon V81 NPU Driver",
+            label=f"Qualcomm Hexagon {arch_label} NPU Driver",
             status="warn",
             detected="not detected",
             minimum=fmt_ver(min_npu),
@@ -390,19 +422,19 @@ def check_all_dependencies(
     elif version_lt(npu_tup, min_npu):
         results.append(CheckResult(
             key="hexagon_npu_driver",
-            label="Qualcomm Hexagon V81 NPU Driver",
+            label=f"Qualcomm Hexagon {arch_label} NPU Driver",
             status="warn",
             detected=f"{npu_ver_str} ({npu_desc})",
             minimum=fmt_ver(min_npu),
             recommended=fmt_ver(rec_npu),
-            detail="Hexagon NPU driver is below the minimum verified V81 MCDM baseline (30.0.228.0).",
+            detail=f"Hexagon NPU driver is below the minimum verified {arch_label} MCDM baseline ({fmt_ver(min_npu)}).",
             remedy="Update the Qualcomm Hexagon NPU driver via Qualcomm Software Center (or OEM firmware/Windows Update).",
             remedy_url=URL_QUALCOMM_DRIVERS,
         ))
     elif version_lt(npu_tup, rec_npu):
         results.append(CheckResult(
             key="hexagon_npu_driver",
-            label="Qualcomm Hexagon V81 NPU Driver",
+            label=f"Qualcomm Hexagon {arch_label} NPU Driver",
             status="warn",
             detected=f"{npu_ver_str} ({npu_desc})",
             minimum=fmt_ver(min_npu),
@@ -414,20 +446,22 @@ def check_all_dependencies(
     else:
         results.append(CheckResult(
             key="hexagon_npu_driver",
-            label="Qualcomm Hexagon V81 NPU Driver",
+            label=f"Qualcomm Hexagon {arch_label} NPU Driver",
             status="ok",
             detected=f"{npu_ver_str} ({npu_desc})",
             minimum=fmt_ver(min_npu),
             recommended=fmt_ver(rec_npu),
-            detail="Hexagon V81 NPU driver meets SOTA burst performance baseline.",
+            detail=("Snapdragon X (Hexagon V73, 45 TOPS) Community Preview driver detected; DLBC auto-disabled and playable 1x_384 default active."
+                    if is_v73 else "Hexagon V81 NPU driver meets SOTA burst performance baseline."),
         ))
 
-    # 3. OS DriverStore QNN V81 Stub (`QnnHtpV81StubDrv.dll`) & 4. FastRPC ION (`libcdsprpc.dll`)
+    # 3. OS DriverStore QNN Stub (`QnnHtpV81StubDrv.dll` or `QnnHtpV73StubDrv.dll`) & 4. FastRPC ION (`libcdsprpc.dll`)
     ds = _driver_store_root()
     stub_versions: list[tuple[tuple[int, ...], str, Path]] = []
+    stub_dll_name = "QnnHtpV73StubDrv.dll" if is_v73 else "QnnHtpV81StubDrv.dll"
     ion_dlls: list[Path] = []
     if ds.is_dir():
-        for p in ds.glob("qcnspmcdm*/HTP/QnnHtpV81StubDrv.dll"):
+        for p in ds.glob(f"qcnspmcdm*/HTP/{stub_dll_name}"):
             vstr = _get_pe_file_version(p) or ""
             stub_versions.append((parse_version_tuple(vstr), vstr, p))
         ion_dlls = sorted(ds.glob("qcnspmcdm*/libcdsprpc.dll"))
@@ -438,40 +472,40 @@ def check_all_dependencies(
         else (max(stub_versions, key=lambda x: x[0])[1] if stub_versions else None)
     )
     stub_tup = parse_version_tuple(best_stub_str)
-    min_stub, rec_stub = (2, 41, 0, 0), (2, 44, 0, 0)
+    min_stub, rec_stub = ((2, 30, 0, 0), (2, 36, 0, 0)) if is_v73 else ((2, 41, 0, 0), (2, 44, 0, 0))
     if not stub_tup or version_lt(stub_tup, min_stub):
         results.append(CheckResult(
             key="npu_qnn_stub",
-            label="Windows OS NPU QNN V81 Skel/Stub Driver",
+            label=f"Windows OS NPU QNN {'V73' if is_v73 else 'V81'} Skel/Stub Driver",
             status="warn",
             detected=best_stub_str or "not found",
             minimum=fmt_ver(min_stub),
             recommended=fmt_ver(rec_stub),
-            detail="OS DriverStore QnnHtpV81StubDrv.dll is missing or below 2.41.0.0 (needed for signed CDSP V81 execution).",
+            detail=f"OS DriverStore {stub_dll_name} is missing or below {fmt_ver(min_stub)} (needed for signed CDSP execution).",
             remedy="Update the Qualcomm NPU / CDSP driver package via Qualcomm Software Center.",
             remedy_url=URL_QUALCOMM_DRIVERS,
         ))
     elif version_lt(stub_tup, rec_stub):
         results.append(CheckResult(
             key="npu_qnn_stub",
-            label="Windows OS NPU QNN V81 Skel/Stub Driver",
+            label=f"Windows OS NPU QNN {'V73' if is_v73 else 'V81'} Skel/Stub Driver",
             status="warn",
             detected=best_stub_str or "",
             minimum=fmt_ver(min_stub),
             recommended=fmt_ver(rec_stub),
-            detail="OS NPU QNN V81 driver stub < 2.44.0.0; updating reduces multi-graph cold load and FastRPC overhead.",
+            detail=f"OS NPU QNN {'V73' if is_v73 else 'V81'} driver stub < {fmt_ver(rec_stub)}; updating reduces multi-graph cold load and FastRPC overhead.",
             remedy="Update the Qualcomm NPU / CDSP driver package via Qualcomm Software Center.",
             remedy_url=URL_QUALCOMM_DRIVERS,
         ))
     else:
         results.append(CheckResult(
             key="npu_qnn_stub",
-            label="Windows OS NPU QNN V81 Skel/Stub Driver",
+            label=f"Windows OS NPU QNN {'V73' if is_v73 else 'V81'} Skel/Stub Driver",
             status="ok",
             detected=best_stub_str or "",
             minimum=fmt_ver(min_stub),
             recommended=fmt_ver(rec_stub),
-            detail="Signed OS NPU QNN V81 driver stub verified.",
+            detail=f"Signed OS NPU QNN {'V73 (Community Preview)' if is_v73 else 'V81'} driver stub verified.",
         ))
 
     has_ion = (str(ov["fastrpc_ion"]).lower() == "true") if "fastrpc_ion" in ov else bool(ion_dlls)

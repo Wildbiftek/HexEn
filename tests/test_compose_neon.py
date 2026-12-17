@@ -1,5 +1,6 @@
 """Build the weight-free ARM64 regression test with the overlay compiler flags."""
 
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,11 @@ def run_probe(*args: str) -> None:
             ],
             cwd=ROOT, check=True, timeout=120,
         )
+        # A minimal pure teacher with synthetic lift coefficients.
+        fixture = Path(tmp) / "slot.fixture"
+        fixture.write_bytes(struct.pack("<8s7ififi", b"NRHYB002", 1, 8, 8, 8, 8, 2, 2,
+                                        .01, 0, .01, 0) + bytes(16*32*4))
+        subprocess.run([str(exe), "--slots", fixture.name], cwd=tmp, check=True, timeout=30)
         subprocess.run([str(exe), *args], cwd=ROOT, check=True, timeout=180)
 
 

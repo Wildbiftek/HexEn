@@ -22,7 +22,91 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import CheckResult, check_all_dependencies, format_warnings, resolve_runtime_sdk, sdk_htp_environment
+from nrprobe.dependency_check import (
+    CheckResult,
+    check_all_dependencies,
+    detect_host_htp_arch,
+    format_warnings,
+    resolve_runtime_sdk,
+    sdk_htp_environment,
+)
+
+
+def _sanitize_text(s: str) -> str:
+    """Strip any local user-profile path segments before exporting community reports."""
+    return re.sub(r"[A-Za-z]:\\Users\\[^\\/\s\"']+", r"<USER_HOME>", str(s))
+
+
+def build_community_report(
+    results: list[CheckResult],
+    *,
+    htp_arch: str | None = None,
+    models_root: Path | None = None,
+) -> dict:
+    """Build a zero-personal-path diagnostic payload suitable for GitHub issues/discussions (incl. Snapdragon X1 V73)."""
+    arch = htp_arch or detect_host_htp_arch()
+    models_dir = models_root or (ROOT / "models")
+    bundles = []
+    if models_dir.is_dir():
+        for d in sorted(models_dir.iterdir()):
+            um_p = d / "unified_manifest.json"
+            if not d.is_dir() or not um_p.is_file():
+                continue
+            try:
+                um = json.loads(um_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            entry: dict = {
+                "name": d.name,
+                "preset": um.get("preset"),
+                "profile": um.get("profile"),
+                "target_htp_arch": um.get("target_htp_arch", "v81"),
+                "wbits_vit": um.get("wbits_vit"),
+                "graphs": [g.get("name") for g in um.get("graphs", [])],
+            }
+            comp_p = d / "compile.json"
+            if comp_p.is_file():
+                try:
+                    cj = json.loads(comp_p.read_text(encoding="utf-8"))
+                    entry["compile"] = {
+                        "effective_htp_arch": cj.get("effective_htp_arch"),
+                        "binary_mb": round(float(cj.get("binary_bytes", 0)) / (1024.0 * 1024.0), 2),
+                        "total_compile_s": round(float(cj.get("total_compile_ms", 0.0)) / 1000.0, 1),
+                    }
+                except Exception:
+                    pass
+            bench_p = d / "bench.json"
+            if bench_p.is_file():
+                try:
+                    bj = json.loads(bench_p.read_text(encoding="utf-8"))
+                    entry["bench_median_ms"] = {
+                        k: round(float(v["qnn_ms"]["median"]), 3)
+                        for k, v in bj.get("graphs", {}).items()
+                        if isinstance(v, dict) and "qnn_ms" in v and "median" in v["qnn_ms"]
+                    }
+                    entry["zero_copy_ion"] = bj.get("zero_copy_ion")
+                except Exception:
+                    pass
+            bundles.append(entry)
+
+    clean_checks = []
+    for r in results:
+        d = r.to_dict()
+        for k in ("detected", "detail", "remedy"):
+            if d.get(k):
+                d[k] = _sanitize_text(d[k])
+        clean_checks.append(d)
+
+    return {
+        "schema": "hexen_community_report_v1",
+        "detected_htp_arch": arch,
+        "community_preview": arch == "v73",
+        "all_ok": all(r.status == "ok" for r in results),
+        "has_errors": any(r.status == "error" for r in results),
+        "has_warnings": any(r.status == "warn" for r in results),
+        "checks": clean_checks,
+        "installed_bundles": bundles,
+    }
 
 
 def _probe_results(code: int, output: str) -> list[CheckResult]:
@@ -134,6 +218,13 @@ def main() -> int:
     ap.add_argument("--bundle-dir", default=None, help="Optional model for live inference. SDK selection is independent of the bundle.")
     ap.add_argument("--include-optional", action="store_true", help="Also check optional nrprobe packages (onnxruntime-qnn).")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON report.")
+    ap.add_argument(
+        "--community-report",
+        nargs="?",
+        const="-",
+        default=None,
+        help="Emit a sanitized zero-personal-path JSON hardware/bundle report for community feedback (optional output path).",
+    )
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--sdk-htp", dest="sdk_htp", action="store_true", help="Require the SDK V81 library and Windows catalog")
     mode.add_argument("--system-htp", dest="sdk_htp", action="store_false", help="Test the system runtime instead of auto selection")
@@ -172,7 +263,17 @@ def main() -> int:
     if args.live:
         results.extend(live_checks(args.qnn_sdk, args.bundle_dir, args.sdk_htp))
 
-    if args.json:
+    if args.community_report is not None:
+        report = build_community_report(results, htp_arch=detect_host_htp_arch(overrides))
+        rendered = json.dumps(report, indent=2)
+        if args.community_report == "-":
+            print(rendered)
+        else:
+            out_p = Path(args.community_report)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(rendered + "\n", encoding="utf-8")
+            print(f"[check] Wrote sanitized community report -> {out_p}")
+    elif args.json:
         payload = {
             "all_ok": all(r.status == "ok" for r in results),
             "has_errors": any(r.status == "error" for r in results),

@@ -578,7 +578,10 @@ struct AppProfileEntry {
     bool sync_mode = false;
     int deadline_hz = -1; // Older profiles inherit the global setting.
     bool hud_guard = false;
-    bool local_motion = false;
+    bool local_motion = true;
+    int surface_lock = 1;      // 0=Off, 1=Balanced, 2=Strict
+    int white_point_mode = 0;  // 0=Off, 1=Auto, 2=Manual
+    int white_point_pct = 100; // 70..150
     bool auto_preset = false;
 
     Json to_json() const {
@@ -594,6 +597,9 @@ struct AppProfileEntry {
             {"npu_deadline_hz", deadline_hz},
             {"hud_guard", hud_guard},
             {"local_motion", local_motion},
+            {"surface_lock", surface_lock},
+            {"white_point_mode", white_point_mode},
+            {"white_point_pct", white_point_pct},
             {"neural_history", history.to_json()},
             {"image", image_json(image)},
             {"foveation", foveation_json(foveation)},
@@ -615,7 +621,10 @@ struct AppProfileEntry {
         e.sync_mode = j.value("sync_mode", false);
         e.deadline_hz = saved_deadline_hz(j.value("npu_deadline_hz", -1), -1);
         e.hud_guard = j.value("hud_guard", false);
-        e.local_motion = j.value("local_motion", false);
+        e.local_motion = j.value("local_motion", true);
+        e.surface_lock = std::clamp(j.value("surface_lock", 1), 0, 2);
+        e.white_point_mode = std::clamp(j.value("white_point_mode", 0), 0, 2);
+        e.white_point_pct = std::clamp(j.value("white_point_pct", 100), 70, 150);
         e.history = HistoryPreferences::read(j);
         e.auto_preset = j.value("auto_preset", false);
         return e;
@@ -659,5 +668,575 @@ inline std::string resolve_hwnd_exe_lower(HWND hw, DWORD self_pid) {
     if (is_ignored_shell_exe(out)) return {};
     return out;
 }
+
+// -----------------------------------------------------------------------------
+// Windows ARM64 PRISM Emulation Detection (x64 / x86 vs Native ARM64)
+// -----------------------------------------------------------------------------
+enum class TargetArch : int {
+    Unknown = 0,
+    Arm64Native = 1,
+    PrismX64 = 2,
+    PrismX86 = 3,
+};
+
+inline const char* target_arch_label(TargetArch a) {
+    switch (a) {
+        case TargetArch::Arm64Native: return "ARM64";
+        case TargetArch::PrismX64:    return "PRISM x64";
+        case TargetArch::PrismX86:    return "PRISM x86";
+        default:                      return "";
+    }
+}
+
+inline bool is_prism_arch(TargetArch a) {
+    return a == TargetArch::PrismX64 || a == TargetArch::PrismX86;
+}
+
+inline TargetArch detect_pid_arch(DWORD pid) {
+    if (pid == 0) return TargetArch::Unknown;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return TargetArch::Unknown;
+
+    constexpr USHORT kMachineI386 = 0x014Cu;
+    constexpr USHORT kMachineAmd64 = 0x8664u;
+    constexpr USHORT kMachineArm64 = 0xAA64u;
+    auto map_machine = [](USHORT m) -> TargetArch {
+        if (m == kMachineAmd64) return TargetArch::PrismX64;
+        if (m == kMachineI386) return TargetArch::PrismX86;
+        if (m == kMachineArm64) return TargetArch::Arm64Native;
+        return TargetArch::Unknown;
+    };
+
+    TargetArch result = TargetArch::Unknown;
+    // ProcessMachineTypeInfo (9) reports the true process architecture on Windows 11 ARM64,
+    // including 64-bit x64 (AMD64) games running under PRISM where IsWow64Process2 returns 0.
+    struct ProcessMachineInfoCompat {
+        USHORT ProcessMachine;
+        USHORT Res0;
+        DWORD MachineAttributes;
+    };
+    using GetProcInfoFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    static const auto pGetProcessInformation = reinterpret_cast<GetProcInfoFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation"));
+    if (pGetProcessInformation) {
+        ProcessMachineInfoCompat pmi{};
+        if (pGetProcessInformation(h, 9 /* ProcessMachineTypeInfo */, &pmi, sizeof(pmi))) {
+            result = map_machine(pmi.ProcessMachine);
+        }
+    }
+    if (result == TargetArch::Unknown) {
+        using IsWow64Process2Fn = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+        static const auto pIsWow64Process2 = reinterpret_cast<IsWow64Process2Fn>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2"));
+        USHORT proc_m = 0, native_m = 0;
+        if (pIsWow64Process2 && pIsWow64Process2(h, &proc_m, &native_m)) {
+            if (proc_m != 0) result = map_machine(proc_m);
+            else result = map_machine(native_m);
+        }
+    }
+    CloseHandle(h);
+    return result;
+}
+
+inline TargetArch detect_hwnd_arch(HWND hw, DWORD self_pid) {
+    if (!hw || !IsWindow(hw)) return TargetArch::Unknown;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0 || pid == self_pid) return TargetArch::Unknown;
+    if (resolve_hwnd_exe_lower(hw, self_pid).empty()) return TargetArch::Unknown;
+    return detect_pid_arch(pid);
+}
+
+// -----------------------------------------------------------------------------
+// Thermally Aware SoC & Hexagon V81 Pacing Governor
+// -----------------------------------------------------------------------------
+enum class ThermalState : int {
+    Cool = 0,
+    Warm = 1,
+    Hot = 2,
+};
+
+inline const char* thermal_state_label(ThermalState s) {
+    switch (s) {
+        case ThermalState::Warm: return "Warm";
+        case ThermalState::Hot:  return "Hot";
+        default:                 return "Cool";
+    }
+}
+
+struct ThermalPacingDecision {
+    ThermalState state = ThermalState::Cool;
+    bool want_share_cpu = false;
+    bool want_duty_cycle = true;
+    double cap_npu_hz = 0.0;      // 0 = uncapped
+    int recommended_poll_us = -1; // -1 = keep preset/default polling
+};
+
+struct ThermalPacingGovernor {
+    ThermalState state = ThermalState::Cool;
+    double last_transition_ms = -1e9;
+    int tracked_preset = -1;
+    int baseline_samples = 0;
+    double cold_qnn_ms = 0.0;
+    double ema_qnn_ms = 0.0;
+    int hot_streak = 0;
+    int cool_streak = 0;
+    bool duty_regressed = false;
+
+    void reset(int preset_idx = -1) {
+        tracked_preset = preset_idx;
+        baseline_samples = 0;
+        cold_qnn_ms = 0.0;
+        ema_qnn_ms = 0.0;
+        hot_streak = 0;
+        cool_streak = 0;
+        duty_regressed = false;
+        state = ThermalState::Cool;
+        last_transition_ms = -1e9;
+    }
+
+    void observe_qnn(int preset_idx, double qnn_ms) {
+        if (preset_idx != tracked_preset) {
+            tracked_preset = preset_idx;
+            baseline_samples = 0;
+            cold_qnn_ms = 0.0;
+            ema_qnn_ms = 0.0;
+            hot_streak = 0;
+            cool_streak = 0;
+            duty_regressed = false;
+        }
+        if (qnn_ms <= 0.1) return;
+        if (baseline_samples < 12) {
+            ++baseline_samples;
+            if (cold_qnn_ms <= 0.0 || qnn_ms < cold_qnn_ms) cold_qnn_ms = qnn_ms;
+            ema_qnn_ms = (ema_qnn_ms <= 0.0) ? qnn_ms : (0.75 * ema_qnn_ms + 0.25 * qnn_ms);
+        } else {
+            ema_qnn_ms = 0.85 * ema_qnn_ms + 0.15 * qnn_ms;
+        }
+    }
+
+    ThermalPacingDecision evaluate(double now_ms_val, double soc_watts, int ac_status, double last_qnn_ms) {
+        const bool on_battery = (ac_status == 0);
+        const bool has_watts = (soc_watts > 0.5);
+        const double creep = (cold_qnn_ms > 1.0 && baseline_samples >= 12) ? (ema_qnn_ms / cold_qnn_ms) : 1.0;
+
+        // Guard against Duty-Cycle latency regressions when Cool.
+        if (state == ThermalState::Cool && creep > 1.20) {
+            duty_regressed = true;
+        }
+
+        const bool want_hot =
+            (has_watts && (on_battery ? (soc_watts >= 28.0) : (soc_watts >= 48.0))) ||
+            (creep >= 1.18);
+        const bool want_warm =
+            want_hot || on_battery ||
+            (has_watts && soc_watts >= 37.0) ||
+            (creep >= 1.10);
+
+        const bool can_leave_hot =
+            (!has_watts || soc_watts < (on_battery ? 24.0 : 43.0)) &&
+            (creep < 1.10);
+        const bool can_leave_warm =
+            !on_battery &&
+            (!has_watts || soc_watts < 33.0) &&
+            (creep < 1.06);
+
+        if (want_hot) {
+            ++hot_streak;
+            cool_streak = 0;
+        } else {
+            hot_streak = 0;
+            if ((state == ThermalState::Hot && can_leave_hot) ||
+                (state == ThermalState::Warm && can_leave_warm)) {
+                ++cool_streak;
+            } else {
+                cool_streak = 0;
+            }
+        }
+
+        const bool dwell_ok = (now_ms_val - last_transition_ms) >= 3000.0;
+        if (dwell_ok) {
+            if (state != ThermalState::Hot && hot_streak >= 2) {
+                state = ThermalState::Hot;
+                last_transition_ms = now_ms_val;
+                cool_streak = 0;
+            } else if (state == ThermalState::Cool && want_warm) {
+                state = ThermalState::Warm;
+                last_transition_ms = now_ms_val;
+                cool_streak = 0;
+            } else if (state == ThermalState::Hot && cool_streak >= 2) {
+                state = ThermalState::Warm;
+                last_transition_ms = now_ms_val;
+                cool_streak = 0;
+            } else if (state == ThermalState::Warm && cool_streak >= 2) {
+                state = ThermalState::Cool;
+                last_transition_ms = now_ms_val;
+                cool_streak = 0;
+            }
+        }
+
+        ThermalPacingDecision d;
+        d.state = state;
+        if (state == ThermalState::Hot) {
+            d.want_share_cpu = true;
+            d.want_duty_cycle = true;
+            d.cap_npu_hz = 45.0;
+            d.recommended_poll_us = 0;
+        } else if (state == ThermalState::Warm) {
+            d.want_share_cpu = true;
+            d.want_duty_cycle = true;
+            d.cap_npu_hz = 60.0;
+            d.recommended_poll_us = 250;
+        } else {
+            d.want_share_cpu = false;
+            d.want_duty_cycle = !duty_regressed && (last_qnn_ms > 0.1 && last_qnn_ms <= 17.5);
+            d.cap_npu_hz = 0.0;
+            d.recommended_poll_us = -1;
+        }
+        return d;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// NEON-Vectorized Strided BGRA Signature Scan (Stillness & Micro-Activity Gate)
+// -----------------------------------------------------------------------------
+inline void scan_strided_bgra_signature_neon(
+    const uint8_t* src_ptr, int src_pitch, int cw, int ch, int step_x, int step_y,
+    uint8_t* cur_sig_rgb, const uint8_t* prev_sig_rgb, bool compare_prev,
+    size_t& out_changed_samples, int& out_max_diff) {
+    out_changed_samples = 0;
+    out_max_diff = 0;
+    if (!src_ptr || !cur_sig_rgb || cw <= 0 || ch <= 0 || step_x <= 0 || step_y <= 0) return;
+
+    const size_t sig_nx = size_t((cw + step_x - 1) / step_x);
+    const size_t row_bytes = sig_nx * 3;
+    uint8_t* dst = cur_sig_rgb;
+    const uint8_t* prev = prev_sig_rgb;
+
+    const uint8x16_t v_thresh = vdupq_n_u8(3);
+    uint8x16_t v_max_all = vdupq_n_u8(0);
+    size_t changed = 0;
+
+    for (int y = 0; y < ch; y += step_y) {
+        const uint8_t* row = src_ptr + size_t(y) * size_t(src_pitch);
+        uint8_t* out_row = dst;
+        for (int x = 0; x < cw; x += step_x) {
+            const int o = x * 4;
+            out_row[0] = row[o + 0];
+            out_row[1] = row[o + 1];
+            out_row[2] = row[o + 2];
+            out_row += 3;
+        }
+        if (compare_prev && prev) {
+            // Vectorized 16-byte scan: skip sample-by-sample counting on static chunks.
+            size_t b = 0;
+            // Process in 48-byte (16-RGB-sample) blocks so sample boundaries stay aligned.
+            for (; b + 48 <= row_bytes; b += 48) {
+                const uint8x16_t d0 = vabdq_u8(vld1q_u8(dst + b + 0), vld1q_u8(prev + b + 0));
+                const uint8x16_t d1 = vabdq_u8(vld1q_u8(dst + b + 16), vld1q_u8(prev + b + 16));
+                const uint8x16_t d2 = vabdq_u8(vld1q_u8(dst + b + 32), vld1q_u8(prev + b + 32));
+                const uint8x16_t m01 = vmaxq_u8(d0, d1);
+                const uint8x16_t m = vmaxq_u8(m01, d2);
+                v_max_all = vmaxq_u8(v_max_all, m);
+                if (vmaxvq_u8(vcgtq_u8(m, v_thresh)) != 0) {
+                    for (size_t k = b; k < b + 48; k += 3) {
+                        const int c0 = std::abs(int(dst[k + 0]) - int(prev[k + 0]));
+                        const int c1 = std::abs(int(dst[k + 1]) - int(prev[k + 1]));
+                        const int c2 = std::abs(int(dst[k + 2]) - int(prev[k + 2]));
+                        if (std::max({c0, c1, c2}) > 3) ++changed;
+                    }
+                }
+            }
+            for (; b + 3 <= row_bytes; b += 3) {
+                const int c0 = std::abs(int(dst[b + 0]) - int(prev[b + 0]));
+                const int c1 = std::abs(int(dst[b + 1]) - int(prev[b + 1]));
+                const int c2 = std::abs(int(dst[b + 2]) - int(prev[b + 2]));
+                const int mx = std::max({c0, c1, c2});
+                if (mx > out_max_diff) out_max_diff = mx;
+                if (mx > 3) ++changed;
+            }
+        }
+        dst += row_bytes;
+        if (prev) prev += row_bytes;
+    }
+    if (compare_prev && prev_sig_rgb) {
+        const int vec_max = int(vmaxvq_u8(v_max_all));
+        if (vec_max > out_max_diff) out_max_diff = vec_max;
+    }
+    out_changed_samples = changed;
+}
+
+// -----------------------------------------------------------------------------
+// Elastic Sync Controller (Bounded Micro-Deadline Zero-Lag Handoff)
+// -----------------------------------------------------------------------------
+struct ElasticSyncController {
+    double last_capture_ms = 0.0;
+    double source_period_ema_ms = 0.0;
+    double npu_work_ema_ms = 0.0;
+    double comp_ema_ms = 1.2;
+    int tracked_preset = -1;
+    int fit_streak = 0;
+    int consecutive_misses = 0;
+    int cooldown_frames = 0;
+
+    void reset(int preset_idx = -1) {
+        last_capture_ms = 0.0;
+        source_period_ema_ms = 0.0;
+        npu_work_ema_ms = 0.0;
+        comp_ema_ms = 1.2;
+        tracked_preset = preset_idx;
+        fit_streak = 0;
+        consecutive_misses = 0;
+        cooldown_frames = 0;
+    }
+
+    void observe_capture(double now_ms_val) {
+        if (last_capture_ms > 0.0) {
+            const double dt = now_ms_val - last_capture_ms;
+            if (dt >= 5.0 && dt <= 65.0) {
+                source_period_ema_ms = (source_period_ema_ms <= 0.0)
+                    ? dt : (0.80 * source_period_ema_ms + 0.20 * dt);
+            } else if (dt > 120.0) {
+                source_period_ema_ms = 0.0;
+            }
+        }
+        last_capture_ms = now_ms_val;
+        if (cooldown_frames > 0) --cooldown_frames;
+    }
+
+    void observe_work(int preset_idx, double work_ms, double comp_ms) {
+        if (preset_idx != tracked_preset) {
+            tracked_preset = preset_idx;
+            npu_work_ema_ms = 0.0;
+            fit_streak = 0;
+            consecutive_misses = 0;
+            cooldown_frames = 0;
+        }
+        if (work_ms > 0.5 && work_ms < 120.0) {
+            npu_work_ema_ms = (npu_work_ema_ms <= 0.0)
+                ? work_ms : (0.75 * npu_work_ema_ms + 0.25 * work_ms);
+        }
+        if (comp_ms > 0.05 && comp_ms < 25.0) {
+            comp_ema_ms = 0.80 * comp_ema_ms + 0.20 * comp_ms;
+        }
+        if (source_period_ema_ms >= 6.0 && work_ms > 0.5 && work_ms < 120.0) {
+            const double max_cap = (source_period_ema_ms >= 20.5) ? 16.0 : 12.2;
+            const double avail = std::min(source_period_ema_ms * 0.78 - std::max(0.5, comp_ema_ms), max_cap);
+            if (avail >= 2.0 && (work_ms + 2.2) <= avail) {
+                fit_streak = std::min(8, fit_streak + 1);
+            } else if ((work_ms + 1.5) > avail) {
+                fit_streak = 0;
+            }
+        }
+    }
+
+    double compute_micro_deadline_ms(bool enabled, bool producer_idle, ThermalState therm, double cap_hz,
+                                     double override_expected_work_ms = 0.0) const {
+        const double exp_work = (override_expected_work_ms > 0.1) ? override_expected_work_ms : npu_work_ema_ms;
+        if (!enabled || !producer_idle || cap_hz > 0.0 || therm == ThermalState::Hot ||
+            cooldown_frames > 0 || exp_work <= 0.1 || source_period_ema_ms < 6.0) {
+            return 0.0;
+        }
+        const double max_cap = (source_period_ema_ms >= 20.5) ? 16.0 : 12.2;
+        const double avail = std::min(source_period_ema_ms * 0.78 - std::max(0.5, comp_ema_ms), max_cap);
+        if (avail < 2.0 || (exp_work + 2.0) > avail) {
+            return 0.0;
+        }
+        if (fit_streak < 3 && (npu_work_ema_ms + 3.2) > avail) {
+            return 0.0;
+        }
+        return std::clamp(exp_work + 2.2, 2.0, avail);
+    }
+
+    void observe_wait_result(bool hit) {
+        if (hit) {
+            consecutive_misses = 0;
+        } else {
+            fit_streak = 0;
+            consecutive_misses = 0;
+            cooldown_frames = 90;
+        }
+    }
+
+    double source_period_ms() const { return source_period_ema_ms; }
+};
+
+// -----------------------------------------------------------------------------
+// NEON Confidence-Gated Pass-1 Delta Warp (Motion-Anchored Pass-1 Slipstream)
+// -----------------------------------------------------------------------------
+// Warps `anchor_delta` (aligned to `anchor_proxy`) by global shift (gx, gy) onto
+// `cur_proxy`, attenuating disoccluded pixels smoothly to 0 via RGB L1 confidence.
+// Returns mean confidence in [0, 1] across the grid.
+inline float warp_pass1_delta_confidence_neon(
+    const float* anchor_proxy, const float* anchor_delta, const float* cur_proxy,
+    float* out_delta, int gw, int gh, int gx, int gy) {
+    if (!anchor_proxy || !anchor_delta || !cur_proxy || !out_delta || gw <= 0 || gh <= 0) return 0.0f;
+    const size_t total = size_t(gw) * size_t(gh);
+    double sum_alpha = 0.0;
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    const float32x4_t v_thr = vdupq_n_f32(0.24f);
+    const float32x4_t v_gain = vdupq_n_f32(8.0f);
+
+    for (int y = 0; y < gh; ++y) {
+        const int sy = y - gy;
+        float* dst_row = out_delta + size_t(y) * size_t(gw) * 3;
+        if (sy < 0 || sy >= gh) {
+            std::memset(dst_row, 0, size_t(gw) * 3 * sizeof(float));
+            continue;
+        }
+        const float* ap_row = anchor_proxy + size_t(sy) * size_t(gw) * 3;
+        const float* ad_row = anchor_delta + size_t(sy) * size_t(gw) * 3;
+        const float* cp_row = cur_proxy + size_t(y) * size_t(gw) * 3;
+
+        const int x_begin = std::max(0, gx);
+        const int x_end = std::min(gw, gw + gx);
+        if (x_begin > 0) {
+            std::memset(dst_row, 0, size_t(x_begin) * 3 * sizeof(float));
+        }
+        if (x_end < gw) {
+            std::memset(dst_row + size_t(x_end) * 3, 0, size_t(gw - x_end) * 3 * sizeof(float));
+        }
+
+        int x = x_begin;
+        float32x4_t v_row_alpha = v_zero;
+        for (; x + 4 <= x_end; x += 4) {
+            const int sx = x - gx;
+            const float32x4x3_t ap = vld3q_f32(ap_row + size_t(sx) * 3);
+            const float32x4x3_t cp = vld3q_f32(cp_row + size_t(x) * 3);
+            const float32x4_t l1 = vaddq_f32(
+                vaddq_f32(vabdq_f32(ap.val[0], cp.val[0]), vabdq_f32(ap.val[1], cp.val[1])),
+                vabdq_f32(ap.val[2], cp.val[2]));
+            const float32x4_t alpha = vmaxq_f32(v_zero, vminq_f32(v_one, vmulq_f32(vsubq_f32(v_thr, l1), v_gain)));
+            v_row_alpha = vaddq_f32(v_row_alpha, alpha);
+            float32x4x3_t ad = vld3q_f32(ad_row + size_t(sx) * 3);
+            ad.val[0] = vmulq_f32(ad.val[0], alpha);
+            ad.val[1] = vmulq_f32(ad.val[1], alpha);
+            ad.val[2] = vmulq_f32(ad.val[2], alpha);
+            vst3q_f32(dst_row + size_t(x) * 3, ad);
+        }
+        sum_alpha += double(vaddvq_f32(v_row_alpha));
+        for (; x < x_end; ++x) {
+            const int sx = x - gx;
+            const float* ap = ap_row + size_t(sx) * 3;
+            const float* cp = cp_row + size_t(x) * 3;
+            const float* ad = ad_row + size_t(sx) * 3;
+            const float l1 = std::fabs(ap[0] - cp[0]) + std::fabs(ap[1] - cp[1]) + std::fabs(ap[2] - cp[2]);
+            const float alpha = std::clamp((0.24f - l1) * 8.0f, 0.0f, 1.0f);
+            sum_alpha += double(alpha);
+            dst_row[size_t(x) * 3 + 0] = ad[0] * alpha;
+            dst_row[size_t(x) * 3 + 1] = ad[1] * alpha;
+            dst_row[size_t(x) * 3 + 2] = ad[2] * alpha;
+        }
+    }
+    return float(sum_alpha / double(total));
+}
+
+// -----------------------------------------------------------------------------
+// Wilsjo2 OptiScaler-Inspired White Point / Paper White & Damped Exposure Anchor
+// -----------------------------------------------------------------------------
+enum class WhitePointMode : int {
+    Off = 0,
+    Auto = 1,
+    Manual = 2,
+};
+
+struct WhitePointConfig {
+    int mode = 0;         // 0=Off (1.00x SDR standard), 1=Auto Damped Anchor, 2=Manual
+    int manual_pct = 100; // 70..150% (100% = 1.00x)
+    bool operator==(WhitePointConfig o) const { return mode == o.mode && manual_pct == o.manual_pct; }
+};
+
+struct WhitePointAnchorTracker {
+    float smoothed_wp = 1.0f;
+    float prev_p50 = -1.0f;
+    double last_eval_ms = -1.0;
+    bool primed = false;
+
+    void reset() {
+        smoothed_wp = 1.0f;
+        prev_p50 = -1.0f;
+        last_eval_ms = -1.0;
+        primed = false;
+    }
+
+    float evaluate(const float* proxy_rgb, int gw, int gh,
+                   int off_x, int off_y, int fit_w, int fit_h,
+                   WhitePointConfig cfg, double now_ms_val) {
+        if (cfg.mode == int(WhitePointMode::Off)) {
+            reset();
+            return 1.0f;
+        }
+        if (cfg.mode == int(WhitePointMode::Manual)) {
+            smoothed_wp = std::clamp(float(cfg.manual_pct) * 0.01f, 0.70f, 1.50f);
+            primed = false;
+            return smoothed_wp;
+        }
+        if (!proxy_rgb || gw <= 0 || gh <= 0 || fit_w <= 0 || fit_h <= 0) {
+            return smoothed_wp;
+        }
+        // Sample interior active rectangle (ignoring outer 8% HUD/letterbox margins) at 2x2 stride.
+        const int mx = std::max(0, fit_w / 12);
+        const int my = std::max(0, fit_h / 12);
+        const int x0 = std::clamp(off_x + mx, 0, gw - 1);
+        const int x1 = std::clamp(off_x + fit_w - mx, x0 + 1, gw);
+        const int y0 = std::clamp(off_y + my, 0, gh - 1);
+        const int y1 = std::clamp(off_y + fit_h - my, y0 + 1, gh);
+
+        uint32_t hist[64]{};
+        uint32_t total = 0;
+        uint32_t bright_cnt = 0;
+        for (int y = y0; y < y1; y += 2) {
+            const float* row = proxy_rgb + size_t(y) * size_t(gw) * 3;
+            for (int x = x0; x < x1; x += 2) {
+                const float* p = row + size_t(x) * 3;
+                const float peak = std::max({p[0], p[1], p[2]});
+                const int bin = std::clamp(int(peak * 63.0f + 0.5f), 0, 63);
+                ++hist[bin];
+                if (peak >= 0.88f) ++bright_cnt;
+                ++total;
+            }
+        }
+        if (total == 0) return smoothed_wp;
+
+        auto pct_bin = [&](double q) -> float {
+            const uint32_t target = std::max<uint32_t>(1u, uint32_t(std::ceil(q * double(total))));
+            uint32_t acc = 0;
+            for (int b = 0; b < 64; ++b) {
+                acc += hist[b];
+                if (acc >= target) return float(b) / 63.0f;
+            }
+            return 1.0f;
+        };
+        const float p50 = pct_bin(0.50);
+        const float p985 = pct_bin(0.985);
+        const float bright_frac = float(bright_cnt) / float(total);
+
+        float w_target = 1.0f;
+        if (p985 > 0.86f || bright_frac > 0.04f) {
+            w_target = std::clamp(1.0f + 0.75f * std::max(0.0f, p985 - 0.86f) +
+                                  0.55f * std::max(0.0f, bright_frac - 0.04f), 1.00f, 1.32f);
+        } else if (p985 < 0.74f && p50 < 0.28f) {
+            const float dark_blend = std::clamp((0.74f - p985) * 10.0f, 0.0f, 1.0f) *
+                                     std::clamp((0.28f - p50) * 12.5f, 0.0f, 1.0f);
+            const float dark_wp = std::clamp(p985 / 0.76f, 0.78f, 1.00f);
+            w_target = 1.0f + dark_blend * (dark_wp - 1.0f);
+        }
+
+        const bool scene_cut = !primed || (prev_p50 >= 0.0f && std::fabs(p50 - prev_p50) > 0.22f);
+        if (scene_cut) {
+            smoothed_wp = w_target;
+            primed = true;
+        } else if (std::fabs(w_target - smoothed_wp) >= 0.022f) {
+            const double dt = (last_eval_ms > 0.0) ? std::clamp(now_ms_val - last_eval_ms, 1.0, 250.0) : 16.67;
+            const float alpha = 1.0f - std::exp(-float(dt) / 1200.0f);
+            smoothed_wp += alpha * (w_target - smoothed_wp);
+        }
+        prev_p50 = p50;
+        last_eval_ms = now_ms_val;
+        smoothed_wp = std::clamp(smoothed_wp, 0.75f, 1.35f);
+        return smoothed_wp;
+    }
+};
 
 }  // namespace overlay_extras

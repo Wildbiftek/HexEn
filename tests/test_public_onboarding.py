@@ -6,7 +6,9 @@ import struct
 import tempfile
 import unittest
 
+from nrprobe.dependency_check import check_all_dependencies, detect_host_htp_arch
 from nrprobe.dlss5_extractor import DLSS5FormatError
+from scripts import check_dependencies as check_deps_cli
 from scripts import onboard_dlss5
 from scripts import run_universal_overlay as overlay_cli
 
@@ -128,6 +130,35 @@ class PublicOnboardingTests(unittest.TestCase):
             # Directly verify resolve_default_bundle always returns a Path
             self.assertIsInstance(overlay_cli.resolve_default_bundle("unified"), Path)
             self.assertFalse((missing_dir / "context" / "context.bin").exists())
+
+    def test_snapdragon_x_v73_detection_and_sanitized_community_report(self):
+        self.assertEqual(detect_host_htp_arch({"htp_arch": "v73"}), "v73")
+        self.assertEqual(detect_host_htp_arch({"htp_arch": "v81"}), "v81")
+        v73_res = check_all_dependencies(
+            mode="overlay",
+            overrides={
+                "is_arm_windows": "true",
+                "windows_os": "10.0.26100",
+                "htp_arch": "v73",
+                "hexagon_npu_driver": "30.0.140.1000",
+                "npu_qnn_stub": "2.36.0.0",
+                "fastrpc_ion": "true",
+                "adreno_gpu_driver": "32.0.181.0",
+                "qairt_sdk": "2.53.0.261127",
+            },
+        )
+        by_key = {r.key: r for r in v73_res}
+        self.assertEqual(by_key["hexagon_npu_driver"].status, "ok")
+        self.assertIn("V73", by_key["hexagon_npu_driver"].detail)
+        self.assertEqual(by_key["npu_qnn_stub"].status, "ok")
+        self.assertIn("V73", by_key["npu_qnn_stub"].detail)
+
+        report = check_deps_cli.build_community_report(v73_res, htp_arch="v73", models_root=ROOT / "nonexistent_models_dir")
+        self.assertEqual(report["schema"], "hexen_community_report_v1")
+        self.assertEqual(report["detected_htp_arch"], "v73")
+        self.assertTrue(report["community_preview"])
+        serialized = str(report)
+        self.assertNotIn(":\\Users\\", serialized)
 
 
 if __name__ == "__main__":

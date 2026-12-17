@@ -15,7 +15,7 @@ def binary():
     from scripts.run_universal_overlay import COMPILER,overlay_compile_command
     source=ROOT/"native"/"gap_chain.cpp"
     deps=[source,ROOT/"native"/"teacher_v35_unified_bench.cpp",ROOT/"native"/"quant_ffn.cpp",
-          ROOT/"native"/"qnn_ion_shm.hpp",ROOT/"native"/"qnn_dep_check.hpp"]
+          ROOT/"native"/"qnn_ion_shm.hpp",ROOT/"native"/"qnn_dep_check.hpp",ROOT/"native"/"qnn_partition.hpp"]
     home=LAB/"bin"/key([q.digest(p) for p in deps])[:20]
     home.mkdir(exist_ok=True,parents=True)
     exe=home/"gap_chain.exe"

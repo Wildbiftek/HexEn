@@ -606,10 +606,50 @@ int wmain(int argc,wchar_t** argv) {
     hooks.lens_feed=&feed;
     using Profile=overlay_extras::AppProfileEntry;
     auto profile=Profile::from_json(overlay_extras::Json::object());
+    assert(profile.local_motion && profile.surface_lock==1 && profile.white_point_mode==0 && profile.white_point_pct==100);
     assert(!profile.history.family[0].enabled && profile.history.family[0].percent==25);
+    profile.surface_lock=2;
+    profile.white_point_mode=2;
+    profile.white_point_pct=118;
     profile.history.family[0]={true,50};
     profile.history.family[1]={false,75};
-    auto restored=Profile::from_json(profile.to_json()).history;
+    auto profile_rt=Profile::from_json(profile.to_json());
+    assert(profile_rt.surface_lock==2 && profile_rt.white_point_mode==2 && profile_rt.white_point_pct==118);
+    auto restored=profile_rt.history;
+    // WhitePointAnchorTracker stability, adaptation, and scene-cut snap
+    {
+        overlay_extras::WhitePointAnchorTracker wp;
+        constexpr int gw=64, gh=36;
+        std::vector<float> px(size_t(gw)*gh*3, 0.45f);
+        assert(std::fabs(wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{0,100},0.0) - 1.0f) < 1e-5f);
+        assert(std::fabs(wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{2,120},16.0) - 1.20f) < 1e-5f);
+        wp.reset();
+        // High-key bright frame -> snaps > 1.05 on first frame
+        std::fill(px.begin(), px.end(), 0.96f);
+        const float w_hi = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},100.0);
+        assert(w_hi > 1.05f && w_hi <= 1.32f);
+        // Minor brightness ripple within deadband -> 0.0 jitter!
+        std::fill(px.begin(), px.end(), 0.95f);
+        const float w_hi2 = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},116.7);
+        assert(w_hi2 == w_hi);
+        // Hard cut to dark scene (|dp50| > 0.22) -> instant snap < 0.95
+        std::fill(px.begin(), px.end(), 0.18f);
+        const float w_dark = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},133.3);
+        assert(w_dark < 0.95f && w_dark >= 0.78f);
+    }
+    // ElasticSyncController fit-streak & 90-frame miss cooldown
+    {
+        overlay_extras::ElasticSyncController es;
+        for (int i=0; i<4; ++i) es.observe_capture(i * 16.67);
+        es.observe_work(0, 9.5, 1.0); // fits with tight margin (9.5+3.2 > avail ~12.0), fit_streak=1
+        assert(es.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0) == 0.0);
+        es.observe_work(0, 9.5, 1.0);
+        es.observe_work(0, 9.5, 1.0); // fit_streak=3 -> allowed
+        assert(es.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0) > 0.0);
+        es.observe_wait_result(false); // miss -> 90-frame cooldown
+        assert(es.cooldown_frames == 90);
+        assert(es.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0) == 0.0);
+    }
     assert(restored.family[0].enabled && restored.family[0].percent==50);
     assert(!restored.family[1].enabled && restored.family[1].percent==75);
     auto bad=profile.to_json();
@@ -697,6 +737,12 @@ int wmain(int argc,wchar_t** argv) {
         RECT same{};
         assert(p.find_sync_checkbox_rect(same) && EqualRect(&sync,&same));
         assert(p.panel_height()==height && height<=542);
+        if (std::string(name)=="Image") {
+            RECT wb{}, sb{}, pw{};
+            assert(p.find_button("White point", wb));
+            assert(p.find_button("Surface lock", sb));
+            assert(p.find_button("Paper white", pw));
+        }
         if (std::string(name)=="Fovea") {
             click("1x 320");
             click("Reset center and views");

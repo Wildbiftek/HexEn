@@ -40,8 +40,13 @@ HexEn/
 ├── scripts/                           # Core HexEn CLI entrypoints & V3.6 algebraic Hexagon V81 shapers
 │   ├── build_portable_dist.py         # Builds zero-installer dist/HexEn-Portable (+ .zip) with prebuilt bin/*.exe
 │   ├── onboard_dlss5.py               # Interactive file-picker / CLI BYO weight onboarding wizard
-│   ├── convert_dlss5_weights.py       # Public BYO converter & multi-graph QNN HTP V81 compiler (Preset B / A / both)
-│   ├── run_universal_overlay.py       # Self-building click-through DirectComposition + Hexagon V81 overlay launcher
+│   ├── convert_dlss5_weights.py       # Public BYO converter & multi-graph QNN HTP V81 compiler (Preset B / A / both, --partition-a640)
+│   ├── dragonfly_v81.py               # Analytical Hexagon V81 Crouton/HMX/VTCM graph linter (--lint) & partition planner
+│   ├── v81_trace.py                   # Signed QHAS Schema 1 Optrace HVX/HMX/DMA bottleneck analyzer
+│   ├── handoff_report.py              # Zero-personal-path diagnostic snapshot & transactional results/handoffs/ archiver
+│   ├── run_universal_overlay.py       # Self-building click-through DirectComposition + Hexagon V81 overlay launcher (`--surface-lock`, `--white-point`, `--nr-tone`, `--nr-structure`)
+│   ├── probe_nr_conditioning.py       # Live Hexagon V81 16-lane NR conditioning & White Point saturation probe
+│   ├── bench_async_flicker.py         # Live Hexagon V81 Async sub-pixel pan, silhouette halo, White Point, & replay benchmark
 │   ├── check_dependencies.py          # Windows 11 ARM64 / Hexagon V81 / Adreno / QAIRT / Clang++ preflight auditor
 │   ├── verify_project_health.py       # Repo hygiene, PE32+ parser, >143 dB FP32 equivalence, & bundle verifier
 │   ├── export_teacher_v35_exact.py    # Preset B (31-blk) V3.6 Split-Alpha SmoothQuant + Gelu + W4-MSE shaper
@@ -53,7 +58,9 @@ HexEn/
 │   ├── unified_overlay_panel.hpp      # Insert panel, preset ladder, Fovea controls and diagnostics
 │   ├── panel_strips.hpp               # Dockable glass, shared preview surfaces and ticker
 │   ├── foveated_nr.hpp                # Grid selection and invertible per-axis sampling maps
-│   ├── universal_teacher_engine.hpp   # Oryon ARM64 FP16 NEON W_lift, vld4q_u16 decoder, Surface-Match & 4-Tap JBU
+│   ├── universal_teacher_engine.hpp   # Oryon ARM64 FP16 NEON W_lift, vld4q_u16 decoder, sub-cell Surface Lock, Surface-Match & 4-Tap JBU
+│   ├── qnn_partition.hpp              # Zero-copy FastRPC ION multi-stage QnnPartition executor (O=3+O=2 Preset A 640)
+│   ├── local_motion.hpp               # Async 16×16 tile motion search, (0,0) bias fix, 3×3 consensus & NEON warp
 │   ├── teacher_v35_unified_bench.cpp  # Multi-graph QNN HTP V81 compiler, latency bencher, & live PSNR verifier
 │   ├── qnn_ion_shm.hpp                # Zero-copy FastRPC cached ION shared memory (libcdsprpc.dll heap 25)
 │   ├── qnn_dep_check.hpp              # Native Win32 driver/SDK auditor & portable QAIRT SDK directory resolver
@@ -66,7 +73,10 @@ HexEn/
 │   ├── HEXEN_PROJECT_BRIEF.md         # Official HexEn project brief, software requirements, & X2 EE review
 │   ├── BYO_DLSS5_GUIDE.md             # User guide for converting nvngx_dlssnr.dll & custom calibration
 │   ├── HEXAGON_V81_X2EE_DLSS5_SOTA.md # Living Hexagon V81 & Snapdragon X2 EE optimization playbook
+│   ├── DRAGONFLY_V81_STUDY.md         # Signed QHAS Optrace V81 hardware study & 7-stage zero-spill A640 partition
+│   ├── GAME_PACING.md                 # PRISM emulation coexistence, Thermal SoC Guard, & -117 MiB player memory study
 │   ├── OPTISCALER_NR_RESOLUTION.md    # OptiScaler dynamic Tensor Core scaling vs Hexagon multi-graph ladders
+│   ├── VISUAL_QUALITY_AND_ASYNC_STABILITY.md # Async anti-detachment flicker fixes, Surface Lock, & White Point V81 study
 │   └── research/                      # All 28 preserved historical silicon studies + provenance locks (see README)
 ├── tests/                             # Automated unit tests (passes on clean zero-weight clones & dev machines)
 ├── licenses/                          # Third-party open-source licenses (including nlohmann-json-MIT.txt)
@@ -78,7 +88,7 @@ Gitignored local-only folders created on a user/developer machine (never committ
 - `.venv/` — local Python virtual environment
 - `tooling/` — optional local QAIRT SDK (`tooling/sdk/qairt/<ver>`) & `llvm-mingw` ARM64 toolchain (`tooling/native_toolchain/`)
 - `models/*` *(except `models/README.md`)* — locally compiled Hexagon V81 multi-graph bundles (`context.bin`, `weights_g_*.bin`)
-- `results/` — compiled host `.exe` build outputs (`results/universal_hexagon_overlay/`, `results/teacher_hexagon_v35/`) & local benchmark logs
+- `results/` — compiled host `.exe` build outputs (`results/universal_hexagon_overlay/`, `results/teacher_hexagon_v35/`), local benchmark logs, and transactional versioned multi-agent handoff archives (`results/handoffs/` with `index.json`, `LATEST.md`, and immutable `handoff_vNNNN_*.md` files; manage via `python -m scripts.handoff_report --backup-root | --archive | --verify-archive`)
 - `dist/`, `bin/` — locally staged zero-installer portable distribution (`dist/HexEn-Portable`, `dist/HexEn-Portable-win-arm64.zip`)
 - `assets/`, `exports/`, `upstream/`, `docs/source-snapshots/` — local-only development inputs and reference snapshots
 

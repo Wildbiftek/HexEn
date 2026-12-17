@@ -208,6 +208,19 @@ class TestDragonflyV81(unittest.TestCase):
         self.assertGreater(stalls["HVX_HMX_overlap_pct"], 0.0)
         self.assertGreater(stalls["DMA_only_pct"], 0.0)
 
+    def test_width_proxy_charges_only_qualifying_instances(self):
+        data = json.loads(_synthetic_qhas_blob())
+        ops = data["htp_op_instances"]["data"]
+        # Add an aligned record to an otherwise misaligned implementation group.
+        ops.append(dict(ops[1], start_cycle=170000, cycles=12000, dims=[1, 16, 512, 32]))
+        data["htp_overall_summary"]["data"][0]["htp_nodes"] = len(ops)
+        summary, _ = vt.aggregate(json.dumps(data).encode("utf8"), "g_512")
+        waves = summary["dragonfly"]["hvx_waves"]
+        total = sum(op["cycles"] for op in ops if op["tid"] in (1,2,3))
+        self.assertAlmostEqual(waves["width_proxy_work_pct"], 100*158000/total)
+        self.assertLess(waves["width_proxy_work_pct"], waves["subrow_split_work_pct"])
+        self.assertEqual(vt._classify_role("b00_h0s0_k1_Transpose", "Transpose"), "k_pack")
+
     def test_dragonfly_hardware_rules_and_k0_k6_reference(self):
         self.assertEqual(df.crouton_tile_shape(16)["shuffle_passes"], 1)
         self.assertEqual(df.crouton_tile_shape(8)["shuffle_passes"], 2)
