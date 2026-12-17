@@ -147,6 +147,12 @@ class LocalMotion {
     }
 
 public:
+    // Caller guarantees a nine-pixel halo around the 16x16 reference tile.
+    // Returns a current-to-previous residual in proxy pixels.
+    static bool match_residual(const float* ref,const float* cur,int stride,
+                               int gx,int gy,float& rx,float& ry) {
+        return match(ref,cur,stride,gx,gy,rx,ry);
+    }
     int blocks() const { return blocks_; }
     const float* row(const float* original, int y, int stride, bool proxy) const {
         const float* p=strips_[y/tile].matches ? (proxy ? proxy_ : edit_).data() : original;

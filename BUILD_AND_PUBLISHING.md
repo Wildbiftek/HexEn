@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r9 Glass](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261216-r9) includes the [dockable lens and ticker](QUICKSTART.md#dockable-lens-and-ticker), [pass inspection](QUICKSTART.md#pass-inspector) and [calibrated Auto](QUICKSTART.md#calibrated-auto) in the prebuilt overlay.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r10 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r10) includes [Neural history](docs/NEURAL_HISTORY.md), the taskbar-parkable panel, the default 7-stage zero-spill Preset A 640×360 partition (`--partition-a640`), and [Dragonfly V81 profiling and graph linting](docs/DRAGONFLY_V81_STUDY.md) in the prebuilt overlay and bencher.
 
 ---
 

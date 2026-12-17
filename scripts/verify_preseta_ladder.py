@@ -29,8 +29,18 @@ def validate(folder, mode, preset="preset-a"):
             "Wrong model or attention mode")
     graphs = {g["name"]: g for g in m["graphs"]}
     names = {"g_" + w for w in WIDTHS}
-    require(set(graphs) == names and len(m["graphs"]) == len(cfg["graphs"]) == len(names)
-            and {g["name"] for g in cfg["graphs"]} == names, "Incomplete graph set")
+    require(set(graphs) == names and len(m["graphs"]) == len(names), "Incomplete graph set")
+    expected_physical = set()
+    for name, g in graphs.items():
+        parts = g.get("partition_graphs")
+        if parts:
+            require(preset == "preset-a" and mode == "stock" and name == "g_640" and len(parts) >= 2,
+                    "Unexpected partitioned graph")
+            expected_physical.update(parts)
+        else:
+            expected_physical.add(name)
+    require(len(cfg["graphs"]) == len(expected_physical)
+            and {g["name"] for g in cfg["graphs"]} == expected_physical, "Incomplete physical graph set")
     expected = build_presets_for_graphs(list(WIDTHS))
     def bindings(rows):
         return sorted((p["id"], p["pass1"], p["pass2"], p["is_2x"]) for p in rows)
@@ -42,9 +52,16 @@ def validate(folder, mode, preset="preset-a"):
     for name, g in graphs.items():
         require(g["weights_file"] == f"weights_{name}.bin" and g["in_bits"] == g["out_bits"] == 16,
                 "Expected U16 graph boundaries and local CPU weights")
-        h = compiled["compiled_htp"][name]
-        require(h["optimization_level"] == (2 if preset == "preset-a" and name == "g_640" else 3)
-                and h["dlbc"] == int(name != "g_320"), "Incorrect HTP schedule")
+        parts = g.get("partition_graphs")
+        if parts:
+            for pname in parts:
+                h = compiled["compiled_htp"][pname]
+                require(h["optimization_level"] in (2, 3) and h["dlbc"] == 1,
+                        f"Incorrect partitioned HTP schedule on {pname}")
+        else:
+            h = compiled["compiled_htp"][name]
+            require(h["optimization_level"] == (2 if preset == "preset-a" and name == "g_640" else 3)
+                    and h["dlbc"] == int(name != "g_320"), "Incorrect HTP schedule")
     if mode != "stock":
         check_attention_bundle(folder, m, cfg)
     return graphs, expected
@@ -78,6 +95,8 @@ def benchmark(exe, env, folder, runs, tmp):
     for graph in cfg["graphs"]:
         graph["graph"] = str(folder / "graphs" / graph["name"])
     save(tmp / "session.json", cfg)
+    if (folder / "unified_manifest.json").is_file():
+        shutil.copyfile(folder / "unified_manifest.json", tmp / "unified_manifest.json")
     (tmp / "context").mkdir(exist_ok=True)
     shutil.copyfile(folder / "context/context.bin", tmp / "context/context.bin")
     (tmp / "bench.json").unlink(missing_ok=True)

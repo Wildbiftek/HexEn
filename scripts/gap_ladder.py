@@ -48,7 +48,14 @@ def prepare(base,source,d,mode,replacements=None):
     q.require(contract["meta"]["base"]==c.graph_key(base/"graphs/g_640"),"Unmatched source")
     q.require(len(names)>1 and cfg["graph_options"]==part_cfg["graph_options"],"Invalid partition profile")
     armed,=[i for i in cfg["graphs"] if i["name"]=="g_640"]
-    q.require(all(i["graph_options"]==armed["graph_options"] for i in part_cfg["graphs"]),"Changed compiler flags")
+    stages_meta=contract.get("stages",{})
+    for item in part_cfg["graphs"]:
+        opts=item.get("graph_options",{})
+        stage_nodes=stages_meta.get(item["name"],{}).get("nodes",0)
+        q.require(opts.get("dlbc")==armed["graph_options"].get("dlbc") and opts.get("opt_level") in (2,3),
+                  "Changed compiler flags")
+        if stage_nodes>=2500:
+            q.require(opts.get("opt_level")==2,"Oversized partition stage must stay at O=2")
     slot.update(partition_graphs=names,schedule="partition-"+mode,
                 nodes=sum(s["nodes"] for s in contract["stages"].values()))
     d.mkdir(parents=True)
@@ -71,18 +78,15 @@ def prepare(base,source,d,mode,replacements=None):
     for name in names:
         transfer(source/"graphs"/name,d/"graphs"/name)
     cfg["graphs"]=[i for row in cfg["graphs"] for i in (part_cfg["graphs"] if row is armed else [row])]
-    # The existing bench accepts only single physical graphs for chains.
-    # Logical 640 chains are tested with the real overlay instead.
-    cfg["bench_chains"]=[pair for pair in cfg.get("bench_chains",[]) if "g_640" not in pair]
     q.save(d/"session.json",cfg)
     q.save(d/"unified_manifest.json",meta)
     q.save(d/"contract.json",contract)
     return cfg
 
 
-def build(mode,replacements=None):
+def build(mode,replacements=None,source_dir=None):
     base=cliff.control("a-full")
-    source=g.path(360,mode)
+    source=Path(source_dir) if source_dir else g.path(360,mode)
     q.require(base and source,"Need a full stock control and isolated candidate")
     budget=q.read(base/"compile.json")["compiled_htp"]["g_640"]["spill_fill_buffer_bytes"]
     q.require(spill(source)<=budget,"Sum of partition spill allocations exceeds stock")

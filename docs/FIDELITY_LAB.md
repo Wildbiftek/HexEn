@@ -1,5 +1,9 @@
 # HexEn fidelity lab
 
+The [signed V81 profiler](V81_COMPILER_PROFILE.md) collects matched diagnostic timelines and tests Q/K normalization against the existing clean controls.
+
+See [Neural history](NEURAL_HISTORY.md) for the recurrent input experiment, including its motion masks, stability probes, tapped activations and separate T0 parity gate.
+
 The lab works on private copies of stock unified bundles. It never installs a context, imports weights, changes a player profile, or trains a model. Keep the whole `results/fidelity_v1/` directory private. It can contain tensors, fitted ranges, compiled contexts, paths and gameplay crops. The source distribution ships the tools and configuration only.
 
 See [A640 scheduling](A640_SCHEDULING.md) to reproduce the 544-wide diagnostic, compare exact partitions or verify a five-grid A640 trial through the normal player.

@@ -157,8 +157,13 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
            "--warmup-seconds",str(args.warmup),"--replay-hz",str(args.hz),"--no-synth-pan",
            "--replay-foveation",arm.pair,"--replay-center",str(arm.center),
            "--max-npu-hz",str(arm.cap),"--local-motion" if arm.motion else "--no-local-motion"]
-    cadence = pan_mode == "cadence"
-    if cadence:
+    history=pan_mode if args.compare_history else None
+    if history:
+        cmd.extend(["--neural-history-a",history,"--neural-history-b",history,
+                    "--neural-strength",str(args.history_strength)])
+    elif pan_mode == "predictive":
+        cmd.append("--predict-cadence")
+    elif pan_mode == "cadence":
         cmd.append("--fresh-cadence")
     elif pan_mode and pan_mode != "auto":
         cmd.extend(["--replay-pan-mode", pan_mode])
@@ -180,7 +185,9 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
             or cfg["native_mode"]!=args.native or cfg["foveation"]["width"]!=arm.center
             or data["fidelity"]["samples"]!=metrics["overlay_presents_ok"]):
         raise ValueError("Replay settings or sample counts differed from request")
-    expected = "off" if args.compare_cadence else pan_mode or ("legacy" if args.pan_recovery else "off")
+    expected = "off" if args.compare_cadence or history else pan_mode or ("legacy" if args.pan_recovery else "off")
+    if history and data.get("neural_variant")!=int(history[1:]):
+        raise ValueError("Wrong neural history policy")
     handoff = data.get("async_handoff") or {}
     if args.compare_cadence and cfg.get("pair_policy") != pan_mode:
         raise ValueError("Requested cadence policy did not run")
@@ -192,9 +199,11 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
     if any(r.get("ac") is not None and r["ac"] != ac for r in rails.values()):
         raise ValueError("Power source changed during measurement")
     return dict(arm=asdict(arm), pan_mode=actual, cadence=cfg.get("pair_policy"),
+                history=history,history_stats=handoff.get("input_history"),
                 fresh_age=metrics.get("fresh_age_p95_ms"), pickup=handoff.get("pickup_ms_p95"), waits=handoff.get("pair_waits"), hits=handoff.get("pair_hits"),
                 wait_ms=handoff.get("pair_wait_ms"), key=data["pipeline_key"], work=cfg["foveated_preset"] or arm.preset,
                 ac=ac, rejection_counts=data["live_stages_ms"]["rejections"],
+                oldest=data["live_stages_ms"].get("oldest_5pct_mean"),
                 fps=metrics["game_fps_avg"],fresh=metrics["fresh_corrections_per_s"],
                 age=metrics["correction_age_p95_ms"],qnn=metrics["qnn_ms_med"],qnn_p95=metrics["qnn_ms_p95"],
                 reject=metrics["suppressed_edits"]/metrics["overlay_presents_ok"],
@@ -304,6 +313,8 @@ def install(report, home=HOME):
     key, ac, settings = report["key"], report["ac"], report["settings"]
     if not (isinstance(key,str) and key.isascii() and key.isdigit() and len(key)<=20 and ac in (0,1)):
         raise ValueError("Missing calibration identity or power source")
+    if settings.get("compare_history"):
+        raise ValueError("History comparisons cannot be installed")
     if settings.get("compare_cadence"):
         raise ValueError("Cadence comparisons cannot be installed")
     if settings.get("pan_recovery") or settings.get("compare_pans"):
@@ -353,6 +364,11 @@ def parser():
     p.add_argument("--native",action="store_true")
     p.add_argument("--reproject",action="store_true")
     p.add_argument("--frames-list",type=Path)
+    p.add_argument("--compare-history",nargs="+",choices=[f"T{i}" for i in range(7)],
+                   help="Compare these neural inputs against T0. Never installs.")
+    p.add_argument("--history-strength",type=float,default=.5)
+    p.add_argument("--include-predictive", action="store_true",
+                   help="Include bounded predictive timing as a third arm in --compare-cadence.")
     p.add_argument("--compare-cadence", action="store_true",
                    help="Compare automatic timing with --fresh-cadence on the same Async inputs. Never installs.")
     p.add_argument("--compare-pans", action="store_true",
@@ -383,6 +399,10 @@ PAN_MODES = ("legacy", "scaled", "blend", "combined")
 CADENCE_MODES = ("auto", "cadence")
 
 
+def cadence_modes(args):
+    return CADENCE_MODES + (("predictive",) if args.include_predictive else ())
+
+
 def matched_groups(runs, args, policies, field):
     if len({(r["key"], r["ac"]) for r in runs}) != 1:
         raise ValueError("Model, runtime or AC state changed during the comparison")
@@ -404,9 +424,44 @@ def matched_groups(runs, args, policies, field):
     return rows
 
 
+def history_modes(args):
+    return tuple(dict.fromkeys(("T0", *args.compare_history)))
+
+
+def history_rows(runs,args):
+    rows=[]
+    for arm,mode,group in matched_groups(runs,args,history_modes(args),"history"):
+        keys=("age","fresh","qnn","center","rim","temporal","reject","fps","cpu")
+        if not all(isinstance(r[k],(float,int)) and math.isfinite(r[k]) and r[k]>=0 for r in group for k in keys):
+            raise ValueError("Invalid history measurement")
+        row={k:statistics.mean(r[k] for r in group) for k in keys}
+        stats=[r.get("history_stats") or {} for r in group]
+        row.update(arm=asdict(arm),policy=mode,work=group[0]["work"],
+                   limits=delivery_limits(group,args),active=sum(s.get("conditioned",0) for s in stats))
+        if arm.mode=="async" and mode!="T0" and not all(s.get("conditioned",0) for s in stats):
+            raise ValueError("No usable input history in one or more rounds")
+        rows.append(row)
+    return rows
+
+
+def history_table(report):
+    lines=["# Neural history comparison","",
+           "Matched replays. Age is mean per-run p95. CPU is process ms per fresh correction. "
+           "Temporal error uses the tuner's spatial reference. Check the motion lab separately.","",
+           "| Preset | Grid | Mode | QNN ms | Age ms | Fresh/s | Rejected | CPU | Center | Rim | Temporal |",
+           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in report["comparison"]:
+        labels=[Arm(**row["arm"]).label(),row["work"],row["policy"]]
+        lines.append("| "+" | ".join(labels+[f"{row[k]:.4f}" for k in
+            ("qnn","age","fresh","reject","cpu","center","rim","temporal")])+" |")
+    return "\n".join(lines)+"\n"
+
+
 def comparison_rows(runs, args):
     rows = []
-    policies, field = (CADENCE_MODES, "cadence") if args.compare_cadence else (PAN_MODES, "pan_mode")
+    if args.compare_history:
+        return history_rows(runs,args)
+    policies, field = (cadence_modes(args), "cadence") if args.compare_cadence else (PAN_MODES, "pan_mode")
     rail = comparable_rail(runs,args.rail) if args.compare_cadence else None
     for arm, mode, group in matched_groups(runs, args, policies, field):
         metrics = ("fps","age","fresh","reject","center","rim","temporal","qnn")
@@ -423,6 +478,15 @@ def comparison_rows(runs, args):
                 row[k] = sum(r[k] for r in group)
             if not 0 <= row["hits"] <= row["waits"]:
                 raise ValueError("Invalid producer wait counts")
+            tails=[r.get("oldest") for r in group]
+            if all(tails):
+                fields=("prepare","pending","producer","ready","display_and_reuse")
+                for tail in tails:
+                    if not (tail["tail"]>0 and tail["tail"]==(tail["samples"]+19)//20 and
+                            all(math.isfinite(tail[k]) and tail[k]>=0 for k in fields) and
+                            math.isclose(sum(tail[k] for k in fields),tail["age"],abs_tol=1e-4)):
+                        raise ValueError("Invalid correction timing breakdown")
+                row["oldest"]={k:statistics.mean(t[k] for t in tails) for k in (*fields,"age")}
             row["worst_age"] = max(r["age"] for r in group)
             row["delivery_limits"] = delivery_limits(group,args)
             row["rail"] = rail
@@ -460,6 +524,17 @@ def cadence_table(report):
         cost = "-" if r.get("mj") is None else f'{r["mj"]:.1f}'
         verdict = ", ".join(r["delivery_limits"]) or "Pass"
         lines.append(f'| {Arm(**r["arm"]).label()} | {r["policy"]} | {r["rail"] or "-"} | {cost} | {verdict} |')
+    if any("oldest" in r for r in report["comparison"]):
+        lines.extend(["", "## Oldest 5% of accepted corrections", "",
+                      "Mean times in ms for each run's oldest deliveries. Each row follows the same "
+                      "corrections from input through composition, including reuse. Replay excludes Windows presentation.", "",
+                      "| Preset and options | Policy | Prepare | Pending | Producer | Ready | Display + reuse | Total |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|"])
+        for r in report["comparison"]:
+            if "oldest" not in r:
+                continue
+            times=[f'{r["oldest"][k]:.2f}' for k in ("prepare","pending","producer","ready","display_and_reuse","age")]
+            lines.append("| " + " | ".join([Arm(**r["arm"]).label(),r["policy"],*times]) + " |")
     return "\n".join(lines)+"\n"
 
 
@@ -487,6 +562,12 @@ def pan_table(report):
 
 def main():
     args=parser().parse_args()
+    if args.compare_history and (args.compare_cadence or args.compare_pans or args.pan_recovery or
+                                 args.install or args.install_report or args.max_qnn_ms is not None or
+                                 not 0<args.history_strength<=1 or len(history_modes(args))<2):
+        raise ValueError("Choose a separate history comparison with at least one active variant and no installation")
+    if args.include_predictive and not args.compare_cadence:
+        raise ValueError("--include-predictive requires --compare-cadence")
     if args.compare_cadence and (args.pan_recovery or args.compare_pans or args.install or args.install_report
                                  or args.mode!="async" or args.motion!="on" or any(args.caps)):
         raise ValueError("Cadence comparison requires uncapped Async Local motion and cannot be installed")
@@ -528,7 +609,8 @@ def main():
     env=sdk_htp_environment(sdk) if sdk else None
     HOME.mkdir(exist_ok=True,parents=True)
     folder=Path(tempfile.mkdtemp(prefix="run-",dir=HOME))
-    modes = CADENCE_MODES if args.compare_cadence else PAN_MODES if args.compare_pans else (None,)
+    modes = (history_modes(args) if args.compare_history else cadence_modes(args)
+             if args.compare_cadence else PAN_MODES if args.compare_pans else (None,))
     per_round = len(arms)*len(modes)
     print(f"{folder.relative_to(ROOT)}: {per_round} candidates x {args.rounds} rounds",flush=True)
     def launch(cmd):
@@ -554,11 +636,12 @@ def main():
                           {k:int(v["gross_mj_per_fresh"]) for k,v in r["rails"].items()},flush=True)
         finally:
             sampler.stop()
-    if args.compare_pans or args.compare_cadence:
+    if args.compare_history or args.compare_pans or args.compare_cadence:
         report=dict(key=runs[0]["key"], ac=runs[0]["ac"], comparison=comparison_rows(runs,args),
                     settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list")})
         (folder/"comparison.json").write_text(json.dumps(report,indent=2,allow_nan=False))
-        (folder/"comparison.md").write_text(cadence_table(report) if args.compare_cadence else pan_table(report),encoding="utf8")
+        table=history_table if args.compare_history else cadence_table if args.compare_cadence else pan_table
+        (folder/"comparison.md").write_text(table(report),encoding="utf8")
         print("Measurement only. See comparison.md for results.")
         return
     rows=tiered_rows(runs,args)

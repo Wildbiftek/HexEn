@@ -43,7 +43,7 @@ def match(base,trial):
               "Unexpected compile order")
     for name in parts:
         flags=data["compiled_htp"][name]
-        q.require(flags["optimization_level"]==2 and flags["dlbc"] and flags["hvx_threads"]==8,
+        q.require(flags["optimization_level"] in (2,3) and flags["dlbc"] and flags["hvx_threads"]==8,
                   "Unexpected physical options")
     return parts
 

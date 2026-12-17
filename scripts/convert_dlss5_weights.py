@@ -158,8 +158,9 @@ def ensure_unified_compiler(sdk_lib_dir: Path, *, force: bool = False) -> Path:
     src = ROOT / "native" / "teacher_v35_unified_bench.cpp"
     dep_hdr = ROOT / "native" / "qnn_dep_check.hpp"
     ion_hdr = ROOT / "native" / "qnn_ion_shm.hpp"
+    part_hdr = ROOT / "native" / "qnn_partition.hpp"
     json_hdr = ROOT / "native" / "third_party" / "json.hpp"
-    src_files = (src, dep_hdr, ion_hdr, json_hdr)
+    src_files = (src, dep_hdr, ion_hdr, part_hdr, json_hdr)
     present_srcs = [p for p in src_files if p.is_file()]
     newest_src = max((p.stat().st_mtime for p in present_srcs), default=0.0)
     if not force:
@@ -391,6 +392,7 @@ def export_unified_bundle(
     pb_short_320: bool = True,
     attention: str = "stock",
     tuned_strips: bool = True,
+    partition_a640: bool = True,
 ) -> dict:
     """Export all requested resolution graphs + unified_manifest.json + session.json (preset-a or preset-b)."""
     if out_dir.exists() and any(out_dir.iterdir()):
@@ -581,8 +583,24 @@ def export_unified_bundle(
         b.save()
         node_count = len(b.nodes)
         schedule = None
+        partition_names: list[str] | None = None
         key = resolved_preset[-1] + rk
-        if (tuned_strips and profile_name == "unified" and not include_4k_tiled
+        use_a640_partition = (
+            partition_a640
+            and is_preseta
+            and rk == "640"
+            and tuned_strips
+            and profile_name == "unified"
+            and not include_4k_tiled
+            and attention == "stock"
+            and wbits_vit == 4
+            and eff_wbits_512 == 8
+        )
+        if use_a640_partition:
+            partition_names, part_specs, node_count, schedule = attention_modes.partition_preseta_a640(
+                gdir, graphs_root, gname
+            )
+        elif (tuned_strips and profile_name == "unified" and not include_4k_tiled
                 and attention == "stock" and wbits_vit == 4 and eff_wbits_512 == 8
                 and (key == "a512" or key in attention_modes.STOCK_SCHEDULES)):
             node_count, schedule = attention_modes.tune_stock_graph(gdir, key)
@@ -595,11 +613,14 @@ def export_unified_bundle(
             ws_eq, in_enc, out_enc,
         )
         dlbc_on = (rk not in ("288", "320"))
-        session_graphs.append({
-            "name": gname,
-            "graph": f"graphs/{gname}",
-            "graph_options": {"dlbc": dlbc_on, "opt_level": graph_opt_level},
-        })
+        if partition_names:
+            session_graphs.extend(part_specs)
+        else:
+            session_graphs.append({
+                "name": gname,
+                "graph": f"graphs/{gname}",
+                "graph_options": {"dlbc": dlbc_on, "opt_level": graph_opt_level},
+            })
         manifest_graphs.append({
             "name": gname,
             "res_key": rk,
@@ -615,6 +636,7 @@ def export_unified_bundle(
             "out_zp": int(out_enc["zp"]),
             "weights_file": wbin_rel,
             "graph_dir": str(Path("graphs") / gname),
+            **({"partition_graphs": partition_names} if partition_names else {}),
             **({"schedule": schedule} if schedule else {}),
             **({"full_res_strip_rows": 2} if short_320 else {}),
             "nodes": node_count,
@@ -692,6 +714,11 @@ def main() -> None:
                     help="Global attention arithmetic. Non-stock builds get a separate directory by default.")
     ap.add_argument("--tuned-strips", action=argparse.BooleanOptionalAction, default=True,
                     help="Use tested schedules for unified stock W4 ViT / W8 C512 grids.")
+    ap.add_argument(
+        "--partition-a640", action=argparse.BooleanOptionalAction, default=True,
+        help="Partition unified stock Preset A 640x360 into 7 zero-copy ION stages with O=3 boundary + O=2 interior "
+             "(~79 ms, 0 MiB spill, 2.7x faster compile; use --no-partition-a640 for monolithic O=2).",
+    )
     ap.add_argument(
         "--weights", "-w", type=Path, required=True,
         help="Path to your NVIDIA nvngx_dlssnr.dll, a .zip containing it, or an extracted preset-a / preset-b weights directory.",
@@ -820,11 +847,12 @@ def main() -> None:
                 include_4k_tiled=include_4k_tiled, profile_name=args.profile,
                 pb_short_320=args.pb_short_320 is not False,
                 attention=args.attention, tuned_strips=args.tuned_strips,
+                partition_a640=args.partition_a640,
             )
 
             if not args.export_only:
                 exe = ensure_unified_compiler(sdk_lib_dir)
-                print(f"[compile] Compiling {len(cur_res)} graphs...", flush=True)
+                print(f"[compile] Compiling {len(cur_res)} logical grids...", flush=True)
                 env = {**os.environ, "QAIRT_SDK_ROOT": str(sdk_lib_dir.resolve())}
                 subprocess.run([str(exe), str(staged), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
                 if not (staged / "context/context.bin").stat().st_size:

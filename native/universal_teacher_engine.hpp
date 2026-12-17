@@ -36,6 +36,7 @@
 #include "pan_recovery.hpp"
 #include "foveated_nr.hpp"
 #include "lift_quant.hpp"
+#include "neural_history.hpp"
 
 namespace universal_teacher {
 
@@ -603,13 +604,14 @@ public:
     // The baseline belongs to the caller. S.proxy holds the new RGB for pass 2.
     void lift_same_grid_pass2(Slot& S, const std::vector<float>& baseline,
                               const uint16_t* out1, uint16_t* in2, returnal_fast::ThreadPool& pool,
-                              double* decode_ms = nullptr, double* lift_ms = nullptr) {
+                              double* decode_ms = nullptr, double* lift_ms = nullptr, neural::Pass* pass = nullptr) {
         ensure_scratches(pool.size());
         using Clock = std::chrono::steady_clock;
         const auto start = decode_ms ? Clock::now() : Clock::time_point{};
         decode_raw_delta_grid_ptr<true>(baseline.data(), out1, S.proxy, pool);
         const auto mid = (decode_ms || lift_ms) ? Clock::now() : Clock::time_point{};
-        run_front_core(S, in2, pool);
+        if(pass) conditioned_front(S,baseline,S.proxy,in2,pool,*pass);
+        else run_front_core(S, in2, pool);
         if (decode_ms) *decode_ms = std::chrono::duration<double, std::milli>(mid - start).count();
         if (lift_ms) *lift_ms = std::chrono::duration<double, std::milli>(Clock::now() - mid).count();
     }
@@ -639,7 +641,7 @@ public:
                                     double* out_interp_ms = nullptr,
                                     double* out_lift2_ms = nullptr,
                                     bool legacy_unaligned = false,
-                                    const foveated::Plan* plan = nullptr) {
+                                    const foveated::Plan* plan = nullptr, neural::Pass* pass = nullptr) {
         ensure_scratches(pool.size());
         const bool want_t = (out_interp_ms != nullptr) || (out_lift2_ms != nullptr);
         const auto t_beg = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -796,7 +798,8 @@ public:
             });
         }
         const auto t_mid = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        run_front_core(S, dst_npu_u16, pool);
+        if(pass) conditioned_front(S,proxy0_hi,S.proxy,dst_npu_u16,pool,*pass);
+        else run_front_core(S, dst_npu_u16, pool);
         if (want_t) {
             const auto t_end = std::chrono::steady_clock::now();
             if (out_interp_ms) *out_interp_ms = std::chrono::duration<double, std::milli>(t_mid - t_beg).count();
@@ -830,10 +833,7 @@ public:
                              use_temp, max_alpha, pool);
         size_t copied_bytes = 0;
         if (!defer_history_to_published && (temporal_strength > 0.001f || !has_prev_)) {
-            std::memcpy(prev_edit_.data(), dst_edit.data(), need * sizeof(float));
-            std::memcpy(prev_proxy_.data(), proxy0_hi.data(), proxy0_hi.size() * sizeof(float));
-            prev_published_.reset();
-            has_prev_ = true;
+            save_history(dst_edit,proxy0_hi,pool);
             copied_bytes = (need + proxy0_hi.size()) * sizeof(float);
         }
         if (out_history_copied_bytes) *out_history_copied_bytes = copied_bytes;
@@ -1089,7 +1089,18 @@ public:
         run_front_core_ptr(S, S.proxy.data(), dst_npu_u16, pool);
     }
 
-    void run_front_core_ptr(Slot& S, const float* proxy_ptr, uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
+    void conditioned_front(Slot& S,const std::vector<float>& source,const std::vector<float>& input,
+                           uint16_t* dst,returnal_fast::ThreadPool& pool,neural::Pass& pass) {
+        const auto* history=pass.prepare(*this,source,input,pool);
+        const double start=neural::clock_ms();
+        if(history) run_front_core_ptr<true>(S,input.data(),dst,pool,history);
+        else run_front_core_ptr(S,input.data(),dst,pool);
+        pass.cost.lift=neural::clock_ms()-start;
+    }
+
+    template<bool Conditioned=false>
+    void run_front_core_ptr(Slot& S, const float* proxy_ptr, uint16_t* dst_npu_u16,
+                            returnal_fast::ThreadPool& pool,const float* history=nullptr) {
 
         if (is_pure_) {
             // Pure-Hexagon front end: reflect_pad + clean reset lanes (no unwarped ghost history!) + 16->32 lift + U16 quant
@@ -1137,6 +1148,21 @@ public:
                                 vcg = vld1_f16(cg4);
                                 vcb = vld1_f16(cb4);
                             }
+                            float16x4_t hr=vcr,hg=vcg,hb=vcb;
+                            if constexpr(Conditioned) {
+                                const auto* hp=history+size_t(ry)*grid_w_*3;
+                                float reflected[12];
+                                if(x+4>grid_w_) {
+                                    for(int i=0;i<4;++i)
+                                        std::memcpy(reflected+i*3,hp+reflect_index(x+i,grid_w_)*3,12);
+                                    hp=reflected;
+                                } else hp+=x*3;
+                                const auto rgb=vld3q_f32(hp);
+                                auto center=[&](float32x4_t v) {
+                                    return vcvt_f16_f32(vmulq_f32(vsubq_f32(v,v_half),v_0125));
+                                };
+                                hr=center(rgb.val[0]); hg=center(rgb.val[1]); hb=center(rgb.val[2]);
+                            }
                             uint16_t* q0 = qrow + (x + 0) * 32;
                             uint16_t* q1 = qrow + (x + 1) * 32;
                             uint16_t* q2 = qrow + (x + 2) * 32;
@@ -1168,7 +1194,7 @@ public:
                                 LIFT4_FMA(1, vn1); LIFT4_FMA(2, vn2);
                                 LIFT4_ADD(3);
                                 LIFT4_FMA(4, vcr); LIFT4_FMA(5, vcg); LIFT4_FMA(6, vcb);
-                                LIFT4_FMA(7, vcr); LIFT4_FMA(8, vcg); LIFT4_FMA(9, vcb);
+                                LIFT4_FMA(7, hr); LIFT4_FMA(8, hg); LIFT4_FMA(9, hb);
                                 // k=10 is exact 0.0f
                                 LIFT4_ADD(11); LIFT4_ADD(12);
                                 LIFT4_SUB(13); LIFT4_SUB(14);
@@ -1208,10 +1234,11 @@ public:
                             const __fp16 cr = (__fp16)((rp[0] - 0.5f) * 0.125f);
                             const __fp16 cg = (__fp16)((rp[1] - 0.5f) * 0.125f);
                             const __fp16 cb = (__fp16)((rp[2] - 0.5f) * 0.125f);
-                            // Without engine motion vectors, lanes 7..9 MUST match lanes 4..6 (reset mode)
-                            // so DLSS 5 never hallucinates blue/cyan disocclusion halos on moving silhouettes!
                             fp[4] = cr; fp[5] = cg; fp[6] = cb;
-                            fp[7] = cr; fp[8] = cg; fp[9] = cb;
+                            if constexpr(Conditioned) {
+                                const auto* hp=history+3*(size_t(ry)*grid_w_+rx);
+                                for(int j=0;j<3;++j) fp[7+j]=__fp16((hp[j]-.5f)*.125f);
+                            } else { fp[7] = cr; fp[8] = cg; fp[9] = cb; }
                             fp[10] = (__fp16)0.0f;
                             fp[11] = (__fp16)1.0f; fp[12] = (__fp16)1.0f;
                             fp[13] = (__fp16)-1.0f; fp[14] = (__fp16)-1.0f;
@@ -1303,10 +1330,7 @@ public:
                                  active_prev_proxy(), active_prev_edit(), S.edit_grid.data(),
                                  use_temp, max_alpha, pool);
             if (temporal_strength > 0.001f || !has_prev_) {
-                std::memcpy(prev_edit_.data(), S.edit_grid.data(), S.edit_grid.size() * sizeof(float));
-                std::memcpy(prev_proxy_.data(), S.proxy.data(), S.proxy.size() * sizeof(float));
-                prev_published_.reset();
-                has_prev_ = true;
+                save_history(S.edit_grid,S.proxy,pool);
             }
             return;
         }
@@ -1585,7 +1609,10 @@ public:
 
         // Horizontal source indices are identical for every row and band.
         // Build once per frame, including motion and clamped edge replication.
-        if (use_fast_host) prepare_compose_columns(shift_dx, x_enh_start, x_enh_end);
+        if (use_fast_host) {
+            if (edge_aware_jbu) prepare_native_columns(shift_dx, x_enh_start, x_enh_end);
+            else prepare_compose_columns(shift_dx, x_enh_start, x_enh_end);
+        }
 
         pool.parallel_for([&](int band, int bands) {
             int y0 = (src_h_ * band) / bands;
@@ -1839,24 +1866,32 @@ public:
                         __fp16* elr = cr[slot].elr.data(); __fp16* elg = cr[slot].elg.data(); __fp16* elb = cr[slot].elb.data();
                         __fp16* ehr = cr[slot].ehr.data(); __fp16* ehg = cr[slot].ehg.data(); __fp16* ehb = cr[slot].ehb.data();
                         int x = x_enh_start;
-                        for (; x + 4 <= x_enh_end; x += 4) {
-                            const auto& group = compose_columns_[x / 4];
+                        for (; x + 8 <= x_enh_end; x += 8) {
+                            const auto& group = compose_columns_[x / 8];
                             if (group.offset >= 0) {
-                                const auto p = vld3q_f32(prow + group.offset);
-                                const auto e = vld3q_f32(erow + group.offset);
-                                auto expand = [&](float32x4_t channel, float scale, __fp16* l, __fp16* h) {
-                                    const auto table = vreinterpretq_u8_f32(vmulq_n_f32(channel, scale));
-                                    vst1_f16(l+x, vcvt_f16_f32(vreinterpretq_f32_u8(vqtbl1q_u8(table, group.lo))));
-                                    vst1_f16(h+x, vcvt_f16_f32(vreinterpretq_f32_u8(vqtbl1q_u8(table, group.hi))));
+                                // Round once per source column before duplicating neighbours.
+                                // Narrow groups need one LD3 per RGB row for eight pixels.
+                                auto gather = [&](const float* row, float scale,
+                                                  __fp16* r0, __fp16* r1, __fp16* g0, __fp16* g1,
+                                                  __fp16* b0, __fp16* b1) {
+                                    const auto low = vld3q_f32(row + group.offset);
+                                    const auto high = group.wide ? vld3q_f32(row + group.offset + 12) : low;
+                                    auto expand = [&](int channel, __fp16* l, __fp16* h) {
+                                        auto half = [&](float32x4_t v) { return vcvt_f16_f32(vmulq_n_f32(v, scale)); };
+                                        const auto a = half(low.val[channel]);
+                                        const auto b = group.wide ? half(high.val[channel]) : a;
+                                        const auto table = vreinterpretq_u8_f16(vcombine_f16(a,b));
+                                        vst1q_f16(l+x, vreinterpretq_f16_u8(vqtbl1q_u8(table,group.lo)));
+                                        vst1q_f16(h+x, vreinterpretq_f16_u8(vqtbl1q_u8(table,group.hi)));
+                                    };
+                                    expand(0,r0,r1);
+                                    expand(1,g0,g1);
+                                    expand(2,b0,b1);
                                 };
-                                expand(p.val[0], kProxyScale, lr, hr);
-                                expand(p.val[1], kProxyScale, lg, hg);
-                                expand(p.val[2], kProxyScale, lb, hb);
-                                expand(e.val[0], gain, elr, ehr);
-                                expand(e.val[1], gain, elg, ehg);
-                                expand(e.val[2], gain, elb, ehb);
+                                gather(prow,kProxyScale,lr,hr,lg,hg,lb,hb);
+                                gather(erow,gain,elr,ehr,elg,ehg,elb,ehb);
                             } else {
-                                for (int i = 0; i < 4; ++i) {
+                                for (int i = 0; i < 8; ++i) {
                                     const int xi = x + i;
                                     const int xl = std::clamp(xl_arr[xi] - shift_dx, 0, max_g);
                                     const int xh = std::clamp(xh_arr[xi] - shift_dx, 0, max_g);
@@ -2839,6 +2874,24 @@ private:
     std::vector<__fp16> buf_half_a_, buf_half_b_;
     std::vector<__fp16> buf_y_, buf_q_, buf_k_, buf_v_;
     std::vector<ThreadScratch> scratches_;
+    // Reprojection can read an adjacent band. Finish the entire decode before
+    // replacing history, then copy disjoint spans on the already awake workers.
+    void save_history(const std::vector<float>& edit,const std::vector<float>& proxy,
+                      returnal_fast::ThreadPool& pool) {
+        const size_t count=edit.size();
+        if(count!=prev_edit_.size() || count!=proxy.size() || count!=prev_proxy_.size())
+            throw std::runtime_error("Unexpected temporal history geometry");
+        auto copy=[&](int band,int bands) {
+            const size_t first=count*band/bands;
+            const size_t bytes=(count*(band+1)/bands-first)*sizeof(float);
+            std::memcpy(prev_edit_.data()+first,edit.data()+first,bytes);
+            std::memcpy(prev_proxy_.data()+first,proxy.data()+first,bytes);
+        };
+        if(fast_host_pipeline_ && count>=3*384*224 && pool.size()>1) pool.parallel_for(copy);
+        else copy(0,1);
+        prev_published_.reset();
+        has_prev_=true;
+    }
     const float* active_prev_edit() const {
         return (prev_published_ && prev_published_->edit.size() == prev_edit_.size())
             ? prev_published_->edit.data()
@@ -2874,6 +2927,7 @@ private:
     // two byte shuffles per channel can gather both neighbours from one LD3.
     struct ComposeColumns {
         int offset;
+        bool wide;
         uint8x16_t lo, hi;
     };
     mutable std::vector<ComposeColumns> compose_columns_;
@@ -2896,6 +2950,37 @@ private:
                 auto rel = vsubq_s32(vld1q_s32(axis + x), vdupq_n_s32(dx + base));
                 rel = vminq_s32(vmaxq_s32(rel, vdupq_n_s32(0)), vdupq_n_s32(3));
                 return vaddq_u8(bytes, vreinterpretq_u8_s32(vmulq_n_s32(rel, 0x04040404)));
+            };
+            group.lo = indices(xnat_lo_.data());
+            group.hi = indices(xnat_hi_.data());
+        }
+    }
+
+    // Expand FP16 neighbours eight pixels at a time. Each lane needs the
+    // two little-endian bytes at 2*column and 2*column+1. For severe
+    // downscaling the eight pixels may span more than one table.
+    void prepare_native_columns(int dx, int first, int end) const {
+        if (compose_columns_.size() < size_t(end / 8)) compose_columns_.resize(end / 8);
+        const uint8x16_t bytes = {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1};
+        for (int x = first; x + 8 <= end; x += 8) {
+            auto& group = compose_columns_[x / 8];
+            const int left = std::clamp(xnat_lo_[x] - dx, 0, grid_w_ - 1);
+            const int last = std::clamp(xnat_hi_[x+7] - dx, 0, grid_w_ - 1);
+            if (last-left >= 8) {
+                group.offset = -1;
+                continue;
+            }
+            group.wide = last-left >= 4;
+            const int width = group.wide ? 8 : 4;
+            const int base = std::min(left,grid_w_-width);
+            group.offset = base*3;
+            auto indices = [&](const int* axis) {
+                auto four = [&](int start) {
+                    return vqmovn_s32(vsubq_s32(vld1q_s32(axis+start), vdupq_n_s32(dx+base)));
+                };
+                auto rel = vcombine_s16(four(x),four(x+4));
+                rel = vminq_s16(vmaxq_s16(rel,vdupq_n_s16(0)),vdupq_n_s16(width-1));
+                return vaddq_u8(bytes,vreinterpretq_u8_s16(vmulq_n_s16(rel,0x0202)));
             };
             group.lo = indices(xnat_lo_.data());
             group.hi = indices(xnat_hi_.data());

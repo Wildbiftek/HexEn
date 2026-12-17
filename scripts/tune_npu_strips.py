@@ -23,7 +23,7 @@ from scripts import npu_ffn
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGETS = ("b384", "a512")
 TARGETS = {"b384": ("preset-b", 384, "b30"), "a512": ("preset-a", 512, "b70"),
-           "a384": ("preset-a", 384, "b70"), "a640": ("preset-a", 640, "b70"), "b512": ("preset-b", 512, "b30"),
+           "a384": ("preset-a", 384, "b70"), "a448": ("preset-a", 448, "b70"), "a640": ("preset-a", 640, "b70"), "b512": ("preset-b", 512, "b30"),
            "b448": ("preset-b", 448, "b30"), "b640": ("preset-b", 640, "b30")}
 
 
@@ -153,7 +153,7 @@ def load_graph(src):
 
 def apply_plan(nodes, tensors, plan, src=None):
     for block, step in plan.items():
-        if block == "windows":
+        if block in ("windows","norm"):
             continue
         if block == "ffn":
             npu_ffn.transform(nodes, tensors, step)
@@ -163,6 +163,10 @@ def apply_plan(nodes, tensors, plan, src=None):
         from scripts.npu_windows import specialize
         for block, mode in plan["windows"].items():
             specialize(nodes, tensors, block, mode, src)
+    if "norm" in plan:
+        from scripts.npu_norm import rewrite
+        require(src is not None and not ("windows" in plan or "ffn" in plan), "Unsupported normalization plan")
+        rewrite(nodes,tensors,plan["norm"],read(src/"axis_scales.json"))
     require(len(nodes) < 8000, "Schedule exceeds the strip tuner node budget")
 
 
@@ -215,7 +219,7 @@ def prepare(bundle, directory, target, plan):
 def plans(target, rows=None):
     """Choose a small factorial search or a caller's list of encoder/decoder pairs."""
     decoder = TARGETS[target][2]
-    defaults = {"b384": [(2, 3), (4, 2), (2, 2)], "a512": [(6, 4), (4, 5)],
+    defaults = {"b384": [(2, 3), (4, 2), (2, 2)], "a512": [(6, 4), (4, 5)], "a448": [(2,4),(2,3),(3,4)],
                 "a384": [(7, 4), (4, 6), (4, 4)], "a640": [(3, 4), (4, 4), (4, 2)], "b512": [(3, 4), (4, 4), (4, 2), (3, 5)],
                 "b448": [(4, 3), (2, 5), (4, 5), (4, 4), (2, 4), (3, 5)],
                 "b640": [(2, 4), (4, 4), (4, 2)]}
@@ -369,6 +373,11 @@ def check_plan(src, trial, plan):
     require(static_inputs(src, old_t) == static_inputs(trial, new_t), "Changed static tensor bindings")
     require((src / "axis_scales.json").read_bytes() == (trial / "axis_scales.json").read_bytes(),
             "Changed per-axis scales")
+    if "norm" in plan:
+        with tempfile.TemporaryDirectory(dir=trial.parent) as tmp:
+            other=Path(tmp)
+            emit_graph(src,other,plan)
+            require(load_graph(other)==(new_n,new_t),"Normalization plan or encoding changed")
     if "windows" in plan:
         # Rebuild from the immutable source, including ID compaction and all quantizers.
         from scripts.npu_windows import verify
@@ -383,7 +392,7 @@ def check_plan(src, trial, plan):
             if before != after:
                 fp32_strip_check(before, after, width)
     for block in plan:
-        if block == "windows" or block in plan.get("windows", {}):
+        if block in ("windows","norm") or block in plan.get("windows", {}):
             continue
         if block == "ffn":
             npu_ffn.verify(old_n, old_t, new_n, new_t, plan[block])
@@ -447,7 +456,7 @@ def compile_trial(bundle, target, home, key, plan, exe, env):
     blocks = ("b00", TARGETS[target][2])
     strips = {}
     for b in blocks:
-        if b in plan.get("windows", {}):
+        if b in plan.get("windows", {}) or plan.get("norm",{}).get(b)=="packed":
             strips[b] = [int(tensors[n["outputs"][0]][8])
                          for n in nodes if n["name"].startswith(b + "_h0s") and n["name"].endswith("_sc")]
             width = inspect_block(*load_graph(src), b)[3]
@@ -540,6 +549,26 @@ def write_summary(root, report):
     lines.extend(["", "Schedules show maximum encoder / decoder window rows. "
                   "Spill is allocated buffer capacity. Timing is for isolated graphs.",
                   "A dash means unavailable. The SoC rail includes the NPU."])
+    if report["trials"]["stock"].get("profile"):
+        lines.extend(["","## Compiled attribution","",
+                      "One synthetic diagnostic input. Counters are aggregate work. Clean timings above decide selection.",
+                      "A zero node assignment may reflect fusion or missing attribution.","",
+                      "| Schedule | Positive nodes | Work Mcycles | Work change | L2Norm Mcycles |",
+                      "|---|---:|---:|---:|---:|"])
+        for label,row in report["trials"].items():
+            if p:=row.get("profile"):
+                norm=p["operator_cycles"].get("L2Norm")
+                shown=f"{norm/1e6:.2f}" if norm else "—"
+                lines.append(f"| {label} | {p['positive']}/{p['source_count']} | {p['work_cycles']/1e6:.2f} | "
+                             f"{p['work_change_pct']:+.2f}% | {shown} |")
+    if report.get("norm_ranking"):
+        lines.extend(["", "## Q/K site priority", "", f"Ranked by `{report['ranking_metric']}`.", "",
+                      "| Pair | Million cycles |", "|---|---:|"])
+        for pair in report["norm_ranking"]:
+            value = metric(pair["cycles"]/1e6 if pair["cycles"] else None)
+            lines.append(f"| {pair['block']} | {value} |")
+    if report.get("trace_report"):
+        lines.extend(["", f"Local trace comparison at `{report['trace_report']}` from the repository root."])
     if not report["energy_complete"]:
         lines.extend(["", "**Energy comparison incomplete.** Latency alone cannot establish a power saving."])
     if report.get("ffn"):
@@ -637,7 +666,9 @@ def tune(args, target, bundle):
     root = (args.output / target).resolve()
     require(not root.is_relative_to(bundle) and not bundle.is_relative_to(root),
             "Use a separate tuning directory outside the bundle")
-    if args.decoder_bands:
+    if args.norm_budget:
+        candidates = {"stock": {}}
+    elif args.decoder_bands:
         require(not info.get("schedule"), "Use a stock unscheduled --bundle for the decoder sweep")
         candidates = npu_ffn.decoder_band_schedules()
     elif args.fusion:
@@ -648,11 +679,14 @@ def tune(args, target, bundle):
     ns, ts = load_graph(src)
     for label, plan in candidates.items():
         nodes, tensors = copy.deepcopy(ns), copy.deepcopy(ts)
-        apply_plan(nodes, tensors, plan)
+        apply_plan(nodes, tensors, plan,src)
         peak = npu_ffn.liveness(nodes, tensors, TARGETS[target][2])["peak"]["graph"]
         print(f"{target} {label}: {len(nodes)} nodes, {peak['bytes']/2**20:.3f} MiB "
               f"logical peak at {peak['at']}", flush=True)
     if args.list:
+        if args.norm_budget:
+            from scripts.npu_norm import prioritize
+            print("Eligible Q/K sites (ranked only after profiling):", [r["block"] for r in prioritize(ns,ts,None)])
         return
 
     lib, _ = resolve_runtime_sdk(bundle_dir=bundle)
@@ -660,10 +694,10 @@ def tune(args, target, bundle):
     env = sdk_htp_environment(lib) if args.sdk_htp else None
     exe = ensure_unified_compiler(lib)
     key = source_key(bundle, info, lib)
-    mode = "bands" if args.decoder_bands else "fusion" if args.fusion else "ffn" if args.ffn else ""
+    mode = "norm" if args.norm_budget else "bands" if args.decoder_bands else "fusion" if args.fusion else "ffn" if args.ffn else ""
     reports = root / mode
     reports.mkdir(parents=True, exist_ok=True)
-    report = {"target": target, "opt_level": opt_level(target), "source_sha256": key, "graph": info["name"], "ffn": bool(mode),
+    report = {"target": target, "opt_level": opt_level(target), "source_sha256": key, "graph": info["name"], "ffn": bool(mode and mode!="norm"),
               "mode": mode or "strip",
               "baseline_rows": info["strips"], "runs": args.runs, "rounds": args.rounds,
               "runtime": "sdk" if args.sdk_htp else "system", "trials": {}}
@@ -674,6 +708,45 @@ def tune(args, target, bundle):
     def build(label):
         return compile_trial(bundle, target, root / label, key, candidates[label], exe, env)
 
+    traces = {}
+    def timeline(folder):
+        from scripts import v81_trace
+        if folder not in traces:
+            traces[folder] = v81_trace.summarize(folder)
+        return traces[folder]
+
+    if args.norm_budget:
+        from scripts import npu_norm, v81_profile
+        if args.seed_control:
+            # Profile an earlier identical single-grid source while still
+            # compiling a matched stock arm with the proposed layouts.
+            from scripts import fidelity_cliff
+            from scripts.fidelity_control import graph_key
+            seed=fidelity_cliff.control(f"{target}-o{opt_level(target)}")
+            require(seed is not None,"Missing retained one-grid control")
+            seed_cfg,seed_src=v81_profile.source_graph(seed)
+            with tempfile.TemporaryDirectory(dir=reports) as tmp:
+                prepare(bundle,Path(tmp),target,{})
+                expected=read(Path(tmp)/"session.json")
+            seed_cfg["graphs"][0]["graph"]=expected["graphs"][0]["graph"]
+            require(seed_cfg==expected and graph_key(seed_src)==graph_key(src),
+                    "Retained profile seed is not equivalent to the requested graph")
+        else:
+            build("stock")
+            seed=root/"stock"
+        folder,baseline=v81_profile.profile(seed,trace=args.optrace)
+        report["ranking_seed"]=baseline["key"]
+        require(baseline["usable"],"Missing or incomplete stock counters. No inferred zero-cost sites.")
+        counters = baseline
+        report["ranking_metric"] = "detailed_work_cycles"
+        if args.optrace:
+            from scripts import v81_trace
+            counters = v81_trace.norm_counters(timeline(folder), baseline)
+            report["ranking_metric"] = "l2_dominant_path_cycles"
+        report["norm_ranking"]=npu_norm.prioritize(ns,ts,counters)
+        candidates=npu_norm.plans(report["norm_ranking"],args.norm_budget)
+        report["plans"]=candidates
+        print("Profile-guided candidates:",list(candidates),flush=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         pending = {label: pool.submit(build, label) for label in candidates}
         for label, job in pending.items():
@@ -717,10 +790,42 @@ def tune(args, target, bundle):
         require(trials["stock"]["exact"], "Single-graph control differs from installed output")
 
     labels = [label for label, row in trials.items() if row.get("exact")]
+    if args.profile or args.norm_budget or args.optrace:
+        from scripts import v81_profile
+        compared = {}
+        for label in labels:
+            folder,profile=v81_profile.profile(root/label,trace=args.optrace)
+            require(profile["usable"],f"Incomplete {label} counters, inspect {folder}")
+            if label=="stock":
+                if args.norm_budget:
+                    v81_profile.comparison(baseline,profile,folder)
+                baseline=profile
+            elif profile["output_sha"]!=baseline["output_sha"]:
+                row=trials[label]
+                row.pop("rounds")
+                row["exact"]=False
+                row["rejected"]=["diagnostic output mismatch"]
+                row["rejected_profile"]=profile["key"]
+                save(checkpoint,report)
+                continue
+            trials[label]["profile"]=v81_profile.comparison(baseline,profile,folder)
+            if args.optrace:
+                timeline(folder)
+                compared[label] = folder
+            print("Profile",label,trials[label]["profile"]["work_change_pct"],flush=True)
+            save(checkpoint,report)
+        labels = [label for label in labels if trials[label]["exact"]]
+        if args.optrace:
+            from scripts import v81_trace
+            identity = {label: traces[path]["key"] for label,path in compared.items()}
+            output = v81_profile.HOME / "comparisons" / v81_profile.key(identity)[:20] / "comparison.html"
+            v81_trace.trace_report(list(compared.values()), output, list(compared))
+            report["trace_report"] = str(output.relative_to(ROOT))
+            print("Compiled comparison", output, flush=True)
     available = sample_system_telemetry_once().get("power_mw", {})
     sampler = TelemetrySampler() if any(k in available for k in ("NPU", "SOC")) else None
     # Make a default round long enough for the 1 Hz sampler when accessible.
-    runs = args.runs or ({"b384": 1600, "b448": 1200, "a384": 430, "a512": 270, "a640": 100, "b512": 900, "b640": 600}[target] if sampler else 120)
+    runs = args.runs or ({"b384": 1600, "b448": 1200, "a384": 430, "a448": 350, "a512": 270, "a640": 100, "b512": 900, "b640": 600}[target] if sampler else 120)
     report["runs"] = runs
     report["sampled_rails"] = [k for k in ("NPU", "SOC") if k in available]
     try:
@@ -788,7 +893,12 @@ def main():
     ap.add_argument("--bundle", type=Path, help="Override a single target's unified bundle")
     ap.add_argument("--output", type=Path, default=ROOT / "results" / "npu_autotune")
     ap.add_argument("--sdk-htp", action="store_true", help="Use the local SDK runtime for subprocesses")
+    ap.add_argument("--profile",action="store_true",help="Collect isolated signed SDK diagnostics before clean measurements")
+    ap.add_argument("--seed-control",action="store_true",help="Use a verified private one-grid control for ranking and rebuild stock alongside the candidates")
+    ap.add_argument("--optrace",action="store_true",help="Also compile separate instrumented contexts and decode matched schematics")
     modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--norm-budget",type=int,choices=range(1,13),
+                       help="Rank C32 Q/K pairs by attributed cycles and screen up to N exact layouts")
     modes.add_argument("--ffn", action="store_true", help="Test FFN bands, decoder merge and skip lifetimes")
     modes.add_argument("--decoder-bands", action="store_true", help="Compare merged A512 FFN bands at 8/16/24/32 rows")
     modes.add_argument("--fusion", action="store_true", help="Carry decoder bands through attention projections")
@@ -805,6 +915,14 @@ def main():
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--list", action="store_true", help="Show schedules and node counts without compiling")
     args = ap.parse_args()
+    if args.seed_control and not args.norm_budget:
+        ap.error("--seed-control needs --norm-budget")
+    if (args.norm_budget or args.profile or args.optrace) and not (args.sdk_htp or args.list):
+        ap.error("Use --sdk-htp for matching diagnostics and clean measurements")
+    if args.norm_budget and (args.rows or args.compile_only or args.stage_winner):
+        ap.error("--norm-budget is a measured research screen, with no staging or manual strips")
+    if (args.profile or args.optrace) and args.compile_only:
+        ap.error("Profiling needs execution")
     if args.verify_render and not (args.stage_winner and args.frames_list):
         ap.error("--verify-render requires --stage-winner and --frames-list")
     if args.stage_winner and (args.list or args.compile_only):
@@ -833,7 +951,10 @@ def main():
     for target in DEFAULT_TARGETS if args.target == "both" else [args.target]:
         try:
             bundle = args.bundle or resolve_default_bundle("unified" if TARGETS[target][0] == "preset-b" else "unified_preseta")
-            report = tune(args, target, bundle.resolve())
+            from scripts.fidelity_control import device
+            from contextlib import nullcontext
+            with (nullcontext() if args.list else device()):
+                report = tune(args, target, bundle.resolve())
             if report and not report["complete"]:
                 failed = True
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, StopIteration) as exc:

@@ -2,9 +2,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cmath>
+#include <cstdint>
 
 namespace hexen {
-enum class PairPolicy { Off, Auto, Always, Cadence };
+enum class PairPolicy { Off, Auto, Always, Cadence, Predictive };
+
+constexpr bool extended_cadence(PairPolicy policy) {
+    return policy==PairPolicy::Cadence || policy==PairPolicy::Predictive;
+}
 
 // Window capture timing. Whole-display and duplication paths use system pacing.
 constexpr bool fast_capture(int policy,bool sync,bool monitor,bool duplication) {
@@ -101,6 +107,23 @@ struct DeliveryWindow {
     }
 };
 
+// Host clock only. Keep stamps on the correction through producer swaps,
+// including repeated display of one publication. Live ends at Present return,
+// headless replay ends at the completion of composition.
+struct DeliveryTiming {
+    double source=0, queued=0, started=0, published=0, taken=0;
+    struct Parts {
+        double prepare, pending, producer, ready, display;
+        double age() const { return prepare+pending+producer+ready+display; }
+    };
+    bool split(double end,Parts& out) const {
+        if(!(source>0 && queued>=source && started>=queued && published>=started &&
+             taken>=published && end>=taken && std::isfinite(end))) return false;
+        out={queued-source,started-queued,published-started,taken-published,end-taken};
+        return true;
+    }
+};
+
 // Count recent scene mismatches on the display side. A single rejected frame
 // shouldn't reduce inference throughput during a smooth pan.
 struct RejectionHistory {
@@ -122,12 +145,64 @@ struct CorrectionCadence {
     int preset = -1;
     unsigned stable = 0, cooldown = 0;
 
+    // Producer-owned estimates. Queue delay stops when the display thread
+    // publishes its input, independent of when the producer picks it up.
+    double duration=0, deviation=0, preparation=0, credit=0;
+    unsigned samples=0;
+    void completed(double cost,double prepare) {
+        if(!(cost>0 && cost<200 && prepare>=0 && prepare<12)) {
+            samples=0;
+            credit=0;
+            return;
+        }
+        if(!samples) {
+            duration=cost;
+            deviation=0;
+            preparation=prepare;
+        } else {
+            deviation+=.25*(std::abs(cost-duration)-deviation);
+            duration+=.25*(cost-duration);
+            preparation+=.25*(prepare-preparation);
+        }
+        samples=std::min(8u,samples+1);
+        // At most 1 ms of requested waiting per 12 ms of useful work
+        // over a long run. Debit actual sleep, including late wake-ups.
+        credit=std::min(5.5,credit+cost/12);
+    }
+    void waited(double actual,bool hit) {
+        credit=std::max(-5.5,credit-actual);
+        if(!hit) cooldown=9;
+    }
+
+    double predicted_wait_ms(uint64_t pending,double stamp,int index,double now) const {
+        if(cooldown || samples<4 || stable<3 || index!=preset || pending<=seq ||
+           pending-seq>7 || !(period>0 && work>0 && now>=stamp)) return 0;
+        const double phaseError=std::abs((stamp-capture)-(pending-seq)*period);
+        if(phaseError>1.0 || deviation>1.0 || std::abs(duration-work)>2.0) return 0;
+        const double next=stamp+period;
+        const double until=next+preparation-now;
+        if(until<=0 || until>std::min(4.5,period*.45) || now-stamp<.5*period) return 0;
+        // Only trade an old pending frame for the next one when both
+        // predictions fall before the same source boundary. Reserve margin
+        // for jitter and the handoff back to the display thread.
+        const double bound=std::max(duration,work)+std::max(.55,2*deviation)+phaseError;
+        const double ticks=std::ceil((now+duration-next)/period);
+        // In the two-interval case partial waiting reduced throughput without
+        // improving p95 age. Leave that case to the explicit cadence policy.
+        // Also avoid aiming at a boundary too slow for ~30 deliveries/s.
+        if(ticks<3 || ticks*period>34.0 || preparation+bound>ticks*period) return 0;
+        const double timeout=until+.8;
+        return timeout<=credit ? timeout : 0;
+    }
+
     void submitted(uint64_t next, double stamp, int index, bool extended=false) {
         const double dt = next > seq ? (stamp - capture) / double(next - seq) : 0;
         if (index != preset || !seq || next <= seq || next - seq > (extended ? 8u : 3u) ||
             dt < (extended ? 6.5 : 8.) || dt > 25 || (period && std::abs(dt - period) > 1.5)) {
             period = 0;
             stable = 0;
+            samples=0;
+            credit=0;
         } else {
             period = period ? period * 0.75 + dt * 0.25 : dt;
             stable = std::min(4u, stable + 1);

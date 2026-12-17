@@ -536,7 +536,36 @@ inline foveated::Settings read_foveation(const Json& j) {
     return s;
 }
 
+// Only the player-facing T4 switch is persistent. Research variants stay local
+// to their launch, even if other controls save the current game profile.
+struct HistoryPreferences {
+    struct Choice { bool enabled=false; int percent=25; };
+    Choice family[2]; // Preset A, Preset B
+    Json to_json() const {
+        Json j=Json::object();
+        for(int i=0;i<2;++i)
+            j[i?"b":"a"]={{"enabled",family[i].enabled},{"percent",family[i].percent}};
+        return j;
+    }
+    static HistoryPreferences read(const Json& parent) {
+        HistoryPreferences result;
+        auto history=parent.find("neural_history");
+        if(history==parent.end() || !history->is_object()) return result;
+        for(int i=0;i<2;++i) {
+            auto entry=history->find(i?"b":"a");
+            if(entry==history->end() || !entry->is_object()) continue;
+            const auto enabled=entry->find("enabled"), mix=entry->find("percent");
+            if(enabled==entry->end() || !enabled->is_boolean() ||
+               mix==entry->end() || !mix->is_number_integer()) continue;
+            for(int value:{25,50,75,100})
+                if(*mix==value) result.family[i]={enabled->get<bool>(),value};
+        }
+        return result;
+    }
+};
+
 struct AppProfileEntry {
+    HistoryPreferences history{};
     foveated::Settings foveation{};
     ImageTuning image{};
     bool enabled = true;
@@ -565,6 +594,7 @@ struct AppProfileEntry {
             {"npu_deadline_hz", deadline_hz},
             {"hud_guard", hud_guard},
             {"local_motion", local_motion},
+            {"neural_history", history.to_json()},
             {"image", image_json(image)},
             {"foveation", foveation_json(foveation)},
             {"auto_preset", auto_preset},
@@ -586,6 +616,7 @@ struct AppProfileEntry {
         e.deadline_hz = saved_deadline_hz(j.value("npu_deadline_hz", -1), -1);
         e.hud_guard = j.value("hud_guard", false);
         e.local_motion = j.value("local_motion", false);
+        e.history = HistoryPreferences::read(j);
         e.auto_preset = j.value("auto_preset", false);
         return e;
     }

@@ -15,7 +15,7 @@ class CorrectionCadenceTests(unittest.TestCase):
                       overall=dict(suppressed_edits=5), async_handoff=dict(local_motion_frames=1))
         with self.assertRaisesRegex(RuntimeError, "cadence"):
             verify_replay_mode("pair_auto",report)
-        for arm,policy in (("pair_cadence","cadence"),("pair_auto","auto"),("pair_control","off"),("pair_fresh","fresh")):
+        for arm,policy in (("pair_predictive","predictive"),("pair_cadence","cadence"),("pair_auto","auto"),("pair_control","off"),("pair_fresh","fresh")):
             report["config"]["pair_policy"] = policy
             verify_replay_mode(arm,report)
             with self.assertRaisesRegex(RuntimeError, "cadence"):
@@ -50,6 +50,14 @@ int main() {
     assert(!hexen::conserve_power(3,255));
     assert(hexen::conserve_power(4,1));
     assert(!hexen::conserve_power(1,0));
+    hexen::DeliveryTiming timing{2,5,6,31,37};
+    hexen::DeliveryTiming::Parts parts{};
+    assert(timing.split(40,parts) && parts.age()==38 && parts.prepare==3 && parts.pending==1);
+    assert(parts.producer==25 && parts.ready==6 && parts.display==3);
+    assert(timing.split(56,parts) && parts.display==19 && parts.age()==54);
+    assert(!timing.split(36,parts));
+    timing.queued=7;
+    assert(!timing.split(56,parts));
     hexen::WindowPacing pacing;
     double now=0;
     auto feed=[&](int count,double step,bool save=true){
@@ -140,6 +148,49 @@ int main() {
     c.submitted(8,196,8);
     assert(!c.stable);
     // 30 ms service on a 120 Hz input. Just under four frame intervals.
+    hexen::CorrectionCadence prediction;
+    for(int i=1;i<=5;++i) {
+        prediction.submitted(i*4,i*4*8.33,8,true);
+        prediction.work=30.1;
+        prediction.completed(prediction.work,.4);
+    }
+    const double queued=23*8.33;
+    auto delay=[&] {return prediction.predicted_wait_ms(23,queued,8,queued+5.4);};
+    assert(delay()>3 && delay()<=5.5);
+    assert(prediction.predicted_wait_ms(23,queued,9,queued+5.4)==0); // new preset
+    assert(prediction.predicted_wait_ms(23,queued+1.5,8,queued+5.4)==0); // source jitter
+    assert(prediction.predicted_wait_ms(23,queued,8,queued+9)==0); // missed boundary
+    prediction.waited(4,true);
+    assert(delay()==0); // credit exhausted
+    prediction.completed(30.1,.4);
+    assert(delay()==0); // 4.01 ms credit is still below the 4.13 ms timeout
+    prediction.completed(30.1,.4);
+    assert(delay()>0);
+    prediction.deviation=1.5;
+    assert(delay()==0);
+    prediction.deviation=0;
+    prediction.preparation=2.9;
+    assert(delay()==0);
+    prediction.preparation=.4;
+    prediction.waited(.2,false);
+    assert(delay()==0 && prediction.cooldown>0);
+    prediction.submitted(30,300,8,true);
+    assert(!prediction.stable && !prediction.samples && !prediction.credit);
+    hexen::CorrectionCadence two;
+    for(int i=1;i<=6;++i) {
+        two.submitted(2*i,2*i*16.67,8,true);
+        two.work=30;
+        two.completed(30,.3);
+    }
+    assert(two.predicted_wait_ms(13,13*16.67,8,12*16.67+30)==0);
+    // Service at 38 ms on a 72 Hz input cannot sustain 30/s when locked.
+    hexen::CorrectionCadence below;
+    for(int i=1;i<=6;++i) {
+        below.submitted(3*i,3*i*13.89,8,true);
+        below.work=38;
+        below.completed(38,.3);
+    }
+    assert(below.predicted_wait_ms(20,20*13.89,8,18*13.89+38)==0);
     hexen::CorrectionCadence slow_graph;
     for (int i=1;i<=5;++i)
         slow_graph.submitted(i*4,i*4*8.33,8,true);

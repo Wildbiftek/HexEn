@@ -176,6 +176,27 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"cannot be installed"):
             pipeline.install(dict(key="100", ac=1, settings=dict(compare_cadence=True)))
 
+    def test_predictive_comparison_requires_three_complete_arms(self):
+        self.args.compare_cadence = self.args.include_predictive = True
+        modes = ("auto", "cadence", "predictive")
+        rows = [self.run_data(cadence=mode, round=n, pickup=2., fresh_age=30., waits=5, hits=4, wait_ms=8.)
+                for mode in modes for n in (1,2)]
+        self.assertEqual([r["policy"] for r in pipeline.comparison_rows(rows, self.args)], list(modes))
+        with self.assertRaisesRegex(ValueError, "Missing matched"):
+            pipeline.comparison_rows(rows[:-1], self.args)
+
+    def test_delivery_breakdown_uses_same_frames(self):
+        self.args.compare_cadence = True
+        rows = [self.run_data(cadence=mode, round=n, pickup=3., fresh_age=29., waits=4, hits=2, wait_ms=3.,
+                              oldest=dict(samples=58,tail=3,prepare=1,pending=n,producer=28,ready=1,
+                                          display_and_reuse=25,age=55+n))
+                for mode in pipeline.CADENCE_MODES for n in (1,2)]
+        report = pipeline.cadence_table(dict(comparison=pipeline.comparison_rows(rows,self.args)))
+        self.assertIn("1.00 | 1.50 | 28.00 | 1.00 | 25.00 | 56.50",report)
+        rows[0]["oldest"]["age"] += 10
+        with self.assertRaisesRegex(ValueError, "timing breakdown"):
+            pipeline.comparison_rows(rows, self.args)
+
     def test_cadence_reports_tail_and_common_rail(self):
         self.args.compare_cadence = True
         rows = [self.run_data(cadence=mode, round=n, age=35 if n==1 else 69,
@@ -191,6 +212,21 @@ class PipelineTests(unittest.TestCase):
             rows[0]["rails"]={"NPU":reading}
             result = pipeline.comparison_rows(rows,self.args)
             self.assertTrue(all(r["mj"] is None and r["rail"] is None for r in result))
+
+    def test_history_experiment(self):
+        self.args.compare_history = ["T4","T6"]
+        rows = [self.run_data(history=mode, round=n, history_stats=dict(conditioned=10))
+                for mode in ("T0","T4","T6") for n in (1,2)]
+        result = pipeline.comparison_rows(rows, self.args)
+        self.assertEqual([r["policy"] for r in result], ["T0","T4","T6"])
+        self.assertIn("T6",pipeline.history_table(dict(comparison=result)))
+        with self.assertRaisesRegex(ValueError,"Missing matched"):
+            pipeline.comparison_rows(rows[1:], self.args)
+        rows[-1]["history_stats"]["conditioned"] = 0
+        with self.assertRaisesRegex(ValueError,"No usable input"):
+            pipeline.comparison_rows(rows, self.args)
+        with self.assertRaisesRegex(ValueError,"cannot be installed"):
+            pipeline.install(dict(key="100", ac=1, settings=dict(compare_history=["T4"])))
 
     def test_matched_pan_rounds(self):
         rows = [self.run_data(pan_mode=mode, round=n, rejection_counts=dict(recovered=1, weight_sum=.5))
@@ -220,6 +256,22 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
             self.skipTest("requires ARM64 Windows toolchain")
         self.compile_and_run("lift_quant", COMPILER, ["-O3","-ffp-contract=off","-march=armv8.6-a+fp16"])
+
+    def test_neural_history(self):
+        if os.name != "nt":
+            self.skipTest("requires ARM64 Windows toolchain")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        self.compile_and_run("neural_history", COMPILER, ["-O3","-ffp-contract=off","-march=armv8.6-a+fp16"])
+
+    def test_native_composition(self):
+        if os.name != "nt":
+            self.skipTest("requires ARM64 Windows toolchain")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        self.compile_and_run("compose_native", COMPILER, ["-O3","-ffp-contract=off","-march=armv8.6-a+fp16"])
 
     def test_panel_layout(self):
         if os.name != "nt":

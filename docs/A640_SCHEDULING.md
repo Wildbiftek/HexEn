@@ -20,6 +20,8 @@ A separate check of the A640 device calls in the completed contexts measured **1
 
 ## What happens at 544
 
+The follow-up [V81 trace study](V81_COMPILER_PROFILE.md#the-544-wide-discontinuity) measures how worker overlap and format conversion change at each step. It includes a four-round repeat of the half-resolution strip experiment.
+
 With width fixed, adding just 16 padded rows raised the stock median by 49.52 ms. Moving the first and last block into separate graphs reduced that increase to 4.75 ms. The network still consumed every window, retained both ends of the full-resolution shortcut and returned the same U16 bytes on the validation inputs.
 
 | Requested size | Padded height | Stock ms | Separate b00 and b70, ms | Stock spill allocation, MiB |

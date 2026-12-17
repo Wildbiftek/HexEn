@@ -559,8 +559,14 @@ public:
             return info.rcWork;
         return {0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
     }
+    // A parked panel can extend into another display below this one.
+    // Its title and grip own the dock, even if most of the body is offscreen.
+    static RECT panel_area(RECT panel) {
+        panel.bottom=std::min(panel.bottom,panel.top+34);
+        return work_area(panel);
+    }
     RECT destination(RECT panel,bool attached) const {
-        const RECT work=work_area(attached?panel:floating);
+        const RECT work=attached ? panel_area(panel) : work_area(floating);
         const int pw=panel.right-panel.left;
         const auto size=LensShape::fit(pw,scale,work.right-work.left,
             attached ? headroom : int(work.bottom-work.top));

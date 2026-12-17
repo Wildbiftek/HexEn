@@ -4,6 +4,12 @@
 
 The preview requests a real-time pair at 100% strength and 1.75× Boost. It uses the selected pair or the closest available output width, preferring a smaller output on ties and a uniform pair at a given width. A bundle without a real-time pair keeps its available preset. Turning on full-screen enhancement folds the glass. Opening the lens switches to preview mode.
 
+## Parking the controls
+
+The full and Compact panels can slide past the lower edge of the Windows work area. The title and 26 px grip stay inside it. **Raise** restores the controls and the ticker if it was enabled. Floating the lens lets it travel independently. The mini pill remains fully visible.
+
+The title selects the monitor even when most of the panel extends into another display. The window region clips both drawing and mouse hits at the work area boundary. The ticker stops its timer while parked and resumes when it fits. The native layout test covers negative monitor coordinates, both lens sizes, work area constraints, the actual window region and drag hit testing.
+
 ## Lens rendering and verification
 
 At 1× the bottom facet matches the panel width. Both sizes center the entire sheared glass on the panel. The translucent V-cut curves through the six corners. Cool and warm reflections blend continuously across the rim without radial seams. The renderer blends them over each new frame, leaving the center unchanged. Full view uses a 396-pixel edge and Compact uses 284 pixels. The 3× sizes target 1,188 and 852 pixels respectively. The panel reserves space for the ticker and fits the glass to the Windows work area. Floating frees that space and the glass can move independently. Neither size changes image scale. The preview follows the chosen capture target.

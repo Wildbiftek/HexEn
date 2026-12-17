@@ -139,6 +139,53 @@ def tile(nodes, tensors, block, rows, merge=False, project=False, *, interior=Fa
     nodes[first:end] = pieces
 
 
+def tile_columns(nodes, tensors, block, cols):
+    """Split a pointwise FFN block along W into Crouton-aligned vertical tiles.
+
+    Reduces the 128-channel row stride W*C*bytes below the Hexagon V81 16-bit
+    (65,535 B) 2D-UDMA row-stride ceiling while keeping W_tile % 32 == 0.
+    """
+    first, end, external, h, w, results = region(nodes, tensors, block, merge=False, project=False)
+    check(0 < cols < w and cols % 32 == 0,
+          "Column tile width must be a positive multiple of 32 below field width")
+    body = nodes[first:end]
+    pieces, outputs = [], {i: [] for i in results}
+    for start in range(0, w, cols):
+        stop = min(start + cols, w)
+        check((stop - start) % 8 == 0, "Column tile tail must stay 8-aligned")
+        prefix = f"{block}_col{start}_"
+        local = {}
+
+        def emit(tid, node):
+            t = tensors[tid].copy()
+            t[0], t[1], t[9], t[-1] = node["name"], "0", str(stop - start), "-"
+            node["outputs"] = [len(tensors)]
+            local[tid] = len(tensors)
+            tensors.append(t)
+            pieces.append(node)
+
+        for tid, factor in external.items():
+            check(factor == 1, "Column tiling requires unmerged pointwise inputs")
+            bounds = [0, 1, 1, 0, h, 1, start, stop, 1, 0, shape(tensors[tid])[-1], 1]
+            emit(tid, dict(name=prefix + f"slice{tid}", type="StridedSlice", inputs=[tid],
+                           params=[dict(name="ranges", shape=[4, 3], values=bounds, kind="tensor_i32")]))
+        for base in body:
+            n = deepcopy(base)
+            n["name"] = prefix + base["name"]
+            n["inputs"] = [local.get(i, i) for i in n["inputs"]]
+            emit(base["outputs"][0], n)
+        for i in results:
+            outputs[i].append(local[i])
+    for i in results:
+        name = next(n["name"] for n in body if n["outputs"] == [i])
+        pieces.append(dict(name=name, type="Concat", inputs=outputs[i], outputs=[i],
+                           params=[dict(name="axis", value=2, kind="uint")]))
+    nodes[first:end] = pieces
+
+
+apply_ffn_columns = tile_columns
+
+
 def transform(nodes, tensors, policy):
     if policy.get("share_convert"):
         left, right = [next(n for n in nodes if n["name"] == "b03_"+suffix) for suffix in ("xsk", "xin")]
@@ -156,6 +203,8 @@ def transform(nodes, tensors, policy):
     for block, rows in policy.get("tiles", {}).items():
         tile(nodes, tensors, block, rows, policy.get("merge", False) and block != "b00",
              policy.get("project", False))
+    for block, cols in policy.get("columns", {}).items():
+        tile_columns(nodes, tensors, block, cols)
 
 
 def fusion_schedules(target):
@@ -179,14 +228,27 @@ def decoder_band_schedules():
 
 
 def schedules(target):
-    if target in ("a384", "b640"):
-        # Keep the installed attention schedule. Vary only the merged
-        # decoder's pointwise working set, preserving all activation types.
-        block = "b70" if target == "a384" else "b30"
+    if target == "a384":
         return {"stock": {}, **{
-            f"merge{rows}": {"ffn": {"tiles": {block: rows}, "merge": True}}
+            f"merge{rows}": {"ffn": {"tiles": {"b70": rows}, "merge": True}}
             for rows in (16, 32)
         }}
+    if target == "b640":
+        return {
+            "stock": {},
+            "merge16": {"ffn": {"tiles": {"b30": 16}, "merge": True}},
+            "merge32": {"ffn": {"tiles": {"b30": 32}, "merge": True}},
+            "both24": {"ffn": {"tiles": {"b00": 24, "b30": 24}}},
+            "col320": {"ffn": {"columns": {"b00": 320, "b30": 320}}},
+            "conv_hoist": {"ffn": {"share_convert": True, "early_skip": True}},
+        }
+    if target == "b512":
+        return {
+            "stock": {},
+            "both24": {"ffn": {"tiles": {"b00": 24, "b30": 24}}},
+            "col256": {"ffn": {"columns": {"b00": 256, "b30": 256}}},
+            "conv_hoist": {"ffn": {"share_convert": True, "early_skip": True}},
+        }
     check(target in ("a512", "b384"), "Unsupported FFN target")
     if target == "a512":
         decoder = {"tiles": {"b70": 16}}

@@ -161,6 +161,9 @@ class SessionTests(unittest.TestCase):
         for key in ("wait","acquire","copy","map","host","compose","upload","present","dispatch"):
             data["live_stages_ms"][key] = dict(p95=1,slow_mean=2)
         self.assertIn("1.00 | -5.00 | 50 | 43.00 | 18.00", session_table(summary))
+        data["live_stages_ms"]["oldest_5pct_mean"] = dict(samples=61, tail=4, prepare=2, pending=4,
+            producer=26, ready=3, display_and_reuse=12, age=47)
+        self.assertIn("4 / 61 | 2.00 | 4.00 | 26.00 | 3.00 | 12.00 | 47.00", session_table(summary))
         data["async_handoff"] = dict(late_checks=11, late_hits=9, late_wait_ms=5)
         self.assertIn("9 | 11 | 5.00", session_table(summary))
         data["async_handoff"].update(local_motion_applied=15, local_motion_frames=17,

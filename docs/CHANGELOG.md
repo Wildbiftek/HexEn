@@ -1,5 +1,19 @@
 # HexEn change log
 
+## December 17, 2026 · Portable r10 Slipstream
+
+- Promoted the 7-stage heterogeneous `O=3` boundary + `O=2` interior partition (`--partition-a640`, default on) for unified stock Preset A 640×360 conversions and the `e2d4` outer Swin strip schedule for Preset A 448×256. In the full 5-grid Preset A unified ladder on X2 Elite Extreme, `g_640` dropped from 122.48 to **78.70 ms** median (`79.18 ms` p95, **0.00 MiB** spill, `-35.8%`), `g_448` fell from 37.09 to **35.29 ms**, `2x_384_640` measured **107.68 ms**, and all `2880×1800` overlay renders matched the monolithic control byte-for-byte. Pass `--no-partition-a640` to keep monolithic `O=2`.
+- Added native zero-copy FastRPC ION `QnnPartition` execution and `2x` chain benchmarking (`g_384->g_640`, `g_512->g_640`, `g_640->g_640`) to `teacher_v35_unified_bench.exe` (`--bench-multi`, `--infer-graph`, `--infer-all`).
+- Added the [Dragonfly V81 hardware study](DRAGONFLY_V81_STUDY.md): 8-way signed Preset A + Preset B QHAS Schema 1 Optrace breakdown in `v81_trace.py` (`Q·Kᵀ` vs `P·V` Crouton layout tax, HVX/HMX/DMA stalls, 8-HVX wave efficiency), analytical Crouton/HMX/UDMA ranker and pre-compile graph linter (`scripts/dragonfly_v81.py --lint`), Preset A/B `--control` paired replay in `scripts/gap_replay.py`, and the zero-personal-path `scripts/handoff_report.py` diagnostic tool.
+- Added [compiled V81 profiling and Q/K experiments](V81_COMPILER_PROFILE.md) to the developer tuner. The optional diagnostics use isolated contexts and preserve the existing release gates. See the [decoder scheduling results](DECODER_STUDY.md) for the A544, A448 and A512 trials.
+
+- Added [Neural history](NEURAL_HISTORY.md) to Tools, with a Compact toggle and direct mix choices. The option uses T4 and starts off with 25% selected. Preferences and pinned profiles remember each model family separately. Other variants remain available through `--neural-lab`.
+
+- Park the full or Compact panel at the taskbar with the grip and lens accessible. Click **Raise** to recover the controls. The ticker pauses while hidden.
+- Enlarged the grip, aligned the main switches, grouped live telemetry into fixed columns and removed Compact's duplicate docking button.
+- Added an [opt-in Async timing experiment](SLIPSTREAM.md), a breakdown of the oldest accepted corrections, and paired local player and Preset A validation tools.
+- Reduced repeated work in the ARM64 four-tap compositor by gathering eight output pixels from a table of rounded half-precision samples.
+
 ## December 16, 2026 · Portable r9 Glass
 
 - Added a [dockable lens](../QUICKSTART.md#dockable-lens-and-ticker) and a scrolling telemetry and tips display. **Lens** cycles through 1×, 3× and off. Drag the glass away or click **Float**. Double-click to dock it again. Both sizes show the scene at its original scale.

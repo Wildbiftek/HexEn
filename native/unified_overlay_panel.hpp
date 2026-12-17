@@ -142,6 +142,10 @@ struct PanelHooks {
     std::function<bool()> calibrated;
     std::function<void(bool)> set_auto_preset;
     std::function<bool()> get_local_motion;
+    bool history_lab=false;
+    std::function<std::pair<int,int>()> get_history;
+    std::function<void(int,int)> set_history;
+    std::function<std::vector<float>()> history_map;
     std::function<void(bool)> set_local_motion;
     std::function<bool()> get_hud_guard;
     std::function<void(bool)> set_hud_guard;
@@ -231,6 +235,8 @@ public:
             }
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
+            clip_w_=clip_h_=0;
+            parked_=false;
         }
         if(font_display_) { DeleteObject(font_display_); font_display_=nullptr; }
         if (font_title_) { DeleteObject(font_title_); font_title_ = nullptr; }
@@ -292,7 +298,7 @@ public:
         if (GetCapture() == hwnd_) ReleaseCapture();
     }
     bool find_button(const std::string& text, RECT& rect) const {
-        for (const auto& b : buttons_) if (b.text == text) { rect=b.rc; return true; }
+        for (const auto& b : buttons_) if (b.text == text && (b.kind!=BtnKind::Raise || parked_)) { rect=b.rc; return true; }
         return false;
     }
     int panel_width() const { return panel_w_; }
@@ -386,38 +392,74 @@ private:
         lens_.update(tel,on);
         marquee_.update(tel,on,!on && lens_.shown());
     }
+    static constexpr int grip_top=35, grip_h=26, parked_h=grip_top+grip_h+4;
+    int clip_h_=0, clip_w_=0;
+    bool parked_=false;
+    int reserved_tail() const {
+        return mini_mode_ || (folded_&2) ? 0 : PanelStrip::tape_h;
+    }
+    int lens_room(RECT area) const {
+        return std::max(0,int(area.bottom-area.top)-panel_h_-reserved_tail());
+    }
+    // A topmost layered window would otherwise cover the taskbar or a lower
+    // monitor. Limit painting AND hit testing, without resizing the layout.
+    void update_edge(RECT r, RECT area) {
+        const int remaining=area.bottom-r.top;
+        const int clip=remaining<panel_h_ ? std::max(1,remaining) : 0;
+        const bool parked=!mini_mode_ && remaining<panel_h_+reserved_tail();
+        if(parked_!=parked) {
+            parked_=parked;
+            hover_idx_=-1;
+            InvalidateRect(hwnd_,nullptr,FALSE);
+        }
+        if(clip!=clip_h_ || (clip && clip_w_!=panel_w_)) {
+            HRGN region=clip ? CreateRectRgn(0,0,panel_w_,clip) : nullptr;
+            if(!clip || region) {
+                if(SetWindowRgn(hwnd_,region,TRUE)) {
+                    clip_h_=clip;
+                    clip_w_=panel_w_;
+                } else if(region) DeleteObject(region);
+            }
+        }
+        marquee_.show(visible_ && !mini_mode_ && !(folded_&2) && !parked_);
+    }
     void sync_strips() {
+        RECT r{};
+        if(!GetWindowRect(hwnd_,&r)) return;
+        const RECT area=PanelStrip::panel_area(r);
+        update_edge(r,area);
         const bool use=visible_ && !mini_mode_;
-        MONITORINFO mi{sizeof(mi)};
-        const bool have_area=GetMonitorInfoW(MonitorFromWindow(hwnd_,MONITOR_DEFAULTTONEAREST),&mi);
-        const auto space=have_area ? mi.rcWork.bottom-mi.rcWork.top-panel_h_ : 1000L;
-        const int tail=folded_&2 ? 0 : PanelStrip::tape_h;
-        lens_.headroom=int(space)-tail;
+        lens_.headroom=lens_room(area);
         const bool room=!lens_.docked || LensShape::fit(panel_w_,lens_.scale,
-            have_area?int(mi.rcWork.right-mi.rcWork.left):4096,lens_.headroom).cy>0;
+            area.right-area.left,lens_.headroom).cy>0;
         lens_.show(use && !(folded_&1) && room);
-        marquee_.show(use && !(folded_&2) && space>=tail);
         if(use) {
             lens_.place();
             marquee_.place();
             update_strips();
         }
     }
-    void fit_panel(RECT& r) const {
-        MONITORINFO mi{sizeof(mi)};
-        if (!GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&mi)) return;
-        const RECT& area=mi.rcWork;
-        int tail=mini_mode_ || (folded_&2) ? 0 : PanelStrip::tape_h;
+    void fit_in(RECT& r,RECT area,bool restore=false) const {
         const SIZE glass=mini_mode_ || (folded_&1) || !lens_.docked ? SIZE{} :
-            LensShape::fit(panel_w_,lens_.scale,area.right-area.left,area.bottom-area.top-panel_h_-tail);
-        const int head=glass.cy;
-        if (area.bottom-area.top<panel_h_+tail) tail=0;
+            LensShape::fit(panel_w_,lens_.scale,area.right-area.left,lens_room(area));
         const int overhang=glass.cx ? LensShape::anchor(glass.cx)-panel_w_/2 : 0;
         const int right=glass.cx ? glass.cx-panel_w_-overhang : 0;
+        const int keep=mini_mode_ ? panel_h_ : restore ? panel_h_+reserved_tail() : parked_h;
         r.left=std::max(area.left+std::max(0,overhang),std::min(r.left,area.right-panel_w_-std::max(0,right)));
-        r.top=std::max(area.top+head,std::min(r.top,area.bottom-panel_h_-tail));
+        r.top=std::max(area.top+glass.cy,std::min(r.top,area.bottom-keep));
         r.right=r.left+panel_w_;
         r.bottom=r.top+panel_h_;
+    }
+    void fit_panel(RECT& r) const {
+        fit_in(r,PanelStrip::panel_area(r));
+    }
+    void raise_panel() {
+        RECT r{};
+        if(!GetWindowRect(hwnd_,&r)) return;
+        fit_in(r,PanelStrip::panel_area(r),true);
+        SetWindowPos(hwnd_,nullptr,r.left,r.top,0,0,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSIZE);
+        sync_strips();
+        if(hooks_.on_move) hooks_.on_move(int(r.left),int(r.top));
     }
     void reflow() {
         finish_drag();
@@ -445,9 +487,9 @@ private:
     static constexpr UINT_PTR kRefreshTimerId = 201;
 
     enum class BtnKind {
-        Close,
+        Close, InputHistory,
         ToggleMini,
-        Compact, FoldStrip, DockLens, StepPreset, CurrentPreset, Presets, Image, Capture, CaptureAction, WindowInterval,
+        Compact, FoldStrip, DockLens, Raise, StepPreset, CurrentPreset, Presets, Image, Capture, CaptureAction, WindowInterval,
         Slider, ResetImage, StoreImage, RestoreImage,
         Fovea, Foveation, SingleMode, PairMode, PreviewInput, Outline, ResetFocus,
         Models, ModelPage,
@@ -470,6 +512,8 @@ private:
     };
 
     BtnKind page_=BtnKind::Presets;
+    static constexpr int history_toggle=0, history_cycle=-1, history_reset=-2, history_map=-3;
+    bool history_map_visible_=false;
     static constexpr int models_per_page=5;
     int model_page_=0;
     std::vector<std::pair<int,const wchar_t*>> headings_;
@@ -487,18 +531,18 @@ private:
         std::string sub;
     };
 
-    static constexpr int grip_h=22;
     void layout_buttons() {
         info_top_=0;
         layout_controls();
         if(mini_mode_) return;
-        for(auto& b:buttons_) if(b.rc.top>=33) OffsetRect(&b.rc,0,grip_h);
+        for(auto& b:buttons_) if(b.rc.top>=grip_top) OffsetRect(&b.rc,0,grip_h);
         for(auto& h:headings_) h.first+=grip_h;
         if(!IsRectEmpty(&rc_deadline_status_)) OffsetRect(&rc_deadline_status_,0,grip_h);
         info_top_+=grip_h;
         y_footer_+=grip_h;
         panel_h_+=grip_h;
-        if(!(folded_&1)) buttons_.push_back({{panel_w_-68,37,panel_w_-10,55},BtnKind::DockLens,0,
+        buttons_.push_back({{10,grip_top+1,68,grip_top+grip_h-1},BtnKind::Raise,0,"Raise",""});
+        if(!(folded_&1)) buttons_.push_back({{panel_w_-68,grip_top+1,panel_w_-10,grip_top+grip_h-1},BtnKind::DockLens,0,
                                              lens_.docked?"Float":"Dock",""});
     }
     void layout_controls() {
@@ -532,14 +576,14 @@ private:
             buttons_.push_back({{10,72,40,98},BtnKind::StepPreset,-1,"<",""});
             buttons_.push_back({{46,72,238,98},BtnKind::CurrentPreset,0,"Presets",""});
             buttons_.push_back({{244,72,274,98},BtnKind::StepPreset,1,">",""});
-            buttons_.push_back({{10,104,274,132},BtnKind::Slider,0,"Strength",""});
-            buttons_.push_back({{10,138,165,164},BtnKind::ToggleLocalMotion,0,"Local motion",""});
-            buttons_.push_back({{171,138,274,164},BtnKind::CycleSplit,0,"Split",""});
-            buttons_.push_back({{10,170,(folded_&1)?274:189,196},BtnKind::Capture,0,"Capture",""});
-            if(!(folded_&1)) buttons_.push_back({{195,170,274,196},BtnKind::DockLens,0,
-                                                 lens_.docked?"Float":"Dock",""});
-            y_footer_=200;
-            panel_h_=224;
+            buttons_.push_back({{10,103,274,131},BtnKind::Slider,0,"Strength",""});
+            buttons_.push_back({{10,136,165,162},BtnKind::ToggleLocalMotion,0,"Local motion",""});
+            buttons_.push_back({{171,136,274,162},BtnKind::CycleSplit,0,"Split",""});
+            const bool quick=hooks_.get_history && !hooks_.history_lab;
+            if(quick) buttons_.push_back({{10,167,165,193},BtnKind::InputHistory,history_toggle,"Neural history",""});
+            buttons_.push_back({{quick?171:10,167,274,193},BtnKind::Capture,0,"Capture",""});
+            y_footer_=196;
+            panel_h_=246-grip_h;
             return;
         }
         if (families_.size()>1)
@@ -562,10 +606,10 @@ private:
         add(BtnKind::CurrentPreset,"Current",38,inner_w-76);
         add(BtnKind::StepPreset,">",inner_w-32,32,1);
         y=94;
-        add(BtnKind::ToggleEnabled,"Effect",0,90);
-        add(BtnKind::ToggleSync,"Sync",96,78);
-        add(BtnKind::ToggleAuto,"Auto preset",180,84);
-        add(BtnKind::CycleSplit,"Split",270,102);
+        cell(BtnKind::ToggleEnabled,"Effect",0,4);
+        cell(BtnKind::ToggleSync,"Sync",1,4);
+        cell(BtnKind::ToggleAuto,"Auto preset",2,4);
+        cell(BtnKind::CycleSplit,"Split",3,4);
         y=130;
         cell(BtnKind::Presets,"Presets",0,5);
         cell(BtnKind::Image,"Image",1,5);
@@ -603,12 +647,14 @@ private:
                     if (!p.is_tile_ref && label.rfind(p.is_2x?"2x ":"1x ",0)==0) label.erase(0,3);
                     if (auto arrow=label.find('>');arrow!=std::string::npos)
                         label.replace(arrow,1," \xe2\x86\x92 ");
-                    cell(BtnKind::Preset,label,k%cols,n,ids[k],30);
-                    if (k%cols==cols-1 || k+1==int(ids.size())) y+=34;
+                    cell(BtnKind::Preset,label,k%cols,n,ids[k],34);
+                    if (k%cols==cols-1 || k+1==int(ids.size())) y+=39;
                 }
-                y+=6;
+                y+=11;
             }
-            if(y<371) y=371;
+            // Give the main control a fixed baseline across the common ladders.
+            y=std::max(y,384);
+            heading(L"Enhancement");
             add(BtnKind::Slider,"Strength",0,inner_w,0,32);
             y+=38;
             break;
@@ -637,7 +683,7 @@ private:
                 add(BtnKind::Slider,labels[i],0,inner_w,i,29);
                 y+=33;
             }
-            y+=4;
+            y+=10;
             cell(BtnKind::CycleBoost,"Boost",0,3);
             cell(BtnKind::ToggleNative,"Filter",1,3);
             cell(BtnKind::ToggleHudGuard,"HUD",2,3);
@@ -684,7 +730,7 @@ private:
             break;
         }
         case BtnKind::Tools:
-            heading(L"Motion and scheduling");
+            heading(L"Motion and timing");
             motion();
             if (hooks_.get_deadline && hooks_.set_deadline) {
                 add(BtnKind::ToggleDeadline,"NPU deadline",0,183);
@@ -692,14 +738,31 @@ private:
                 rc_deadline_status_={pad+271,y,pad+inner_w,y+27};
                 y+=34;
             }
-            y+=7;
-            heading(L"Inspection");
-            cell(BtnKind::CycleXray,"X-Ray",0,2);
-            cell(BtnKind::SnapPng,"Snap PNG",1,2);
-            y+=42;
-            heading(L"Live performance");
+            if(hooks_.get_history) {
+                if(hooks_.history_lab) {
+                    cell(BtnKind::InputHistory,"History mode",0,3,history_toggle);
+                    cell(BtnKind::InputHistory,"History strength",1,3,history_cycle);
+                    cell(BtnKind::InputHistory,"Reset history",2,3,history_reset);
+                } else {
+                    add(BtnKind::InputHistory,"Neural history",0,183,history_toggle);
+                    for(int i=0;i<4;++i) {
+                        const int mix=25*(i+1);
+                        const int x=i*189/4;
+                        add(BtnKind::InputHistory,std::to_string(mix)+"%",189+x,(i+1)*189/4-x-6,mix);
+                    }
+                }
+                y+=34;
+            } else {
+                y+=7;
+                heading(L"Inspection");
+            }
+            cell(BtnKind::CycleXray,"X-Ray",0,hooks_.history_map?3:2);
+            cell(BtnKind::SnapPng,"Snap PNG",1,hooks_.history_map?3:2);
+            if(hooks_.history_map) cell(BtnKind::InputHistory,"History map",2,3,history_map);
+            y+=hooks_.get_history?36:42;
+            heading(history_map_visible_ && hooks_.history_map ? L"Input history   /   final pass" : L"Live performance");
             info_top_=y;
-            y+=89;
+            y+=101;
             break;
         case BtnKind::Capture: {
             heading(L"Capture source");
@@ -737,6 +800,7 @@ private:
 
     int hit_test(POINT pt) const {
         for (int i = 0; i < int(buttons_.size()); ++i) {
+            if (buttons_[i].kind==BtnKind::Raise && !parked_) continue;
             if (PtInRect(&buttons_[size_t(i)].rc, pt)) return i;
         }
         return -1;
@@ -800,6 +864,23 @@ private:
         if (idx < 0 || idx >= int(buttons_.size())) return;
         const auto b = buttons_[size_t(idx)];
         switch (b.kind) {
+            case BtnKind::InputHistory:
+                if(b.param==history_map) { history_map_visible_=!history_map_visible_; reflow(); return; }
+                if(hooks_.get_history && hooks_.set_history) {
+                    const int idx=hooks_.get_preset ? hooks_.get_preset() : -1;
+                    if(idx>=0 && idx<int(presets_.size()) && presets_[idx].is_tile_ref) break;
+                    auto [mode,mix]=hooks_.get_history();
+                    if(mode<0) break;
+                    if(b.param==history_toggle) mode=hooks_.history_lab ? (mode+1)%7 : (mode?0:4);
+                    else if(b.param==history_cycle) mix=mix>=100 ? 25 : 25*(mix/25+1);
+                    else if(b.param>0) {
+                        if(mix==b.param) break;
+                        mix=b.param;
+                    }
+                    // A reset republishes the unchanged settings with a new epoch.
+                    hooks_.set_history(mode,mix);
+                }
+                break;
             case BtnKind::Close:
                 show(false);
                 if (hooks_.on_hide) hooks_.on_hide();
@@ -812,6 +893,9 @@ private:
             }
             case BtnKind::FoldStrip:
                 toggle_strip(b.param,true);
+                return;
+            case BtnKind::Raise:
+                raise_panel();
                 return;
             case BtnKind::DockLens:
                 lens_.set_docked(!lens_.docked);
@@ -1114,6 +1198,11 @@ private:
         }
         signature += "|" + tel.capture_status;
         signature+="|page"+std::to_string(int(page_))+"|"+std::to_string(model_page_);
+        if (!mini_mode_ && (compact_ || page_==BtnKind::Tools) && hooks_.get_history) {
+            const auto p=hooks_.get_history();
+            signature+="|h"+std::to_string(p.first)+"."+std::to_string(p.second);
+            if(!compact_ && history_map_visible_) signature+="|map"+std::to_string(GetTickCount64()/250);
+        }
         if (page_==BtnKind::Tools && !compact_ && !mini_mode_)
             signature+="|"+std::to_string(int(tel.fresh_hz+.5))+"|"+std::to_string(int(tel.suppressed_pct*10+.5))+
                 "|"+std::to_string(tel.width)+"x"+std::to_string(tel.height)+
@@ -1165,6 +1254,9 @@ private:
         }
 
         const bool tiled = cur_p >= 0 && cur_p < int(presets_.size()) && presets_[size_t(cur_p)].is_tile_ref;
+        const auto history=hooks_.get_history ? hooks_.get_history() : std::pair<int,int>{-1,0};
+        const bool history_available=!tiled && history.first>=0 && !tel.family_switching;
+        const bool history_on=history_available && history.first>0 && history.second>0;
         auto focus=hooks_.get_foveation ? hooks_.get_foveation() : foveated::Settings{};
         if (page_==BtnKind::Fovea && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5)
             focus=pending_focus_;
@@ -1273,9 +1365,8 @@ private:
         };
         constexpr COLORREF accent=RGB(115,222,247), muted=RGB(162,180,201);
         auto bar=[&](RECT rc,COLORREF color) {
-            HBRUSH brush=CreateSolidBrush(color);
-            FillRect(dc,&rc,brush);
-            DeleteObject(brush);
+            SetDCBrushColor(dc,color);
+            FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         };
         for(int y=4;y<32;++y) {
             const int z=std::max(0,24-std::abs(y-11)*3);
@@ -1287,13 +1378,17 @@ private:
         bar({5,32,panel_w_-5,33},RGB(7,11,18));
         bar({5,33,panel_w_-5,34},RGB(62,76,99));
         const int mid=panel_w_/2;
-        keycap(dc,{7,35,panel_w_-7,35+grip_h},RGB(45,53,74),RGB(107,123,151));
-        for(int y:{41,45,49}) for(int x:{15,mid+54}) {
-            int end=x==15?mid-54:panel_w_-15;
-            bar({x,y,end,y+1},RGB(16,22,33));
-            bar({x,y+1,end,y+2},RGB(105,121,147));
+        const int grip_mid=grip_top+grip_h/2;
+        keycap(dc,{8,grip_top,panel_w_-8,grip_top+grip_h},RGB(38,47,65),RGB(98,117,145));
+        const int left_end=parked_?73:15;
+        const int right_end=panel_w_-((folded_&1)?15:73);
+        for(int y:{grip_mid-5,grip_mid-1,grip_mid+3}) {
+            for(auto range:{std::pair{left_end,mid-52},std::pair{mid+52,right_end}}) {
+                bar({range.first,y,range.second,y+1},RGB(12,18,28));
+                bar({range.first,y+1,range.second,y+2},RGB(94,111,135));
+            }
         }
-        text({mid-54,35,mid+54,35+grip_h},L"DRAG TO MOVE",font_display_,RGB(219,233,248),DT_CENTER);
+        text({mid-52,grip_top,mid+52,grip_top+grip_h},L"DRAG TO MOVE",font_display_,RGB(219,233,248),DT_CENTER);
         for(int i=0;i<4;++i) {
             int x=i<2?7:panel_w_-10;
             int y=i%2?panel_h_-13:37+grip_h;
@@ -1319,43 +1414,66 @@ private:
             text({16,68+grip_h,panel_w_-16,91+grip_h},to_wide(tel.toast_text.empty()?stats:tel.toast_text),
                  font_body_,tel.toast_text.empty()?RGB(147,238,187):RGB(255,201,115),DT_CENTER);
             bar({12,156+grip_h,panel_w_-12,157+grip_h},RGB(58,71,89));
-            for(const auto& h:headings_)
-                text({13,h.first,panel_w_-12,h.first+18},h.second,font_bold_,muted);
+            for(const auto& h:headings_) {
+                const int y=h.first+9;
+                text({13,h.first,panel_w_-12,h.first+18},h.second,font_bold_,RGB(181,199,220));
+                SIZE extent{};
+                GetTextExtentPoint32W(dc,h.second,int(wcslen(h.second)),&extent);
+                const int start=22+extent.cx;
+                if(start<panel_w_-13) {
+                    bar({start,y,panel_w_-13,y+1},RGB(53,67,88));
+                    bar({start,y+1,panel_w_-13,y+2},RGB(13,19,31));
+                }
+            }
             if(page_==BtnKind::Models && families_.size()>models_per_page) {
                 const int pages=(int(families_.size())+models_per_page-1)/models_per_page;
                 text({130,400+grip_h,266,427+grip_h},std::to_wstring(model_page_+1)+L" / "+std::to_wstring(pages),
                      font_body_,muted,DT_CENTER);
             }
-            if(page_==BtnKind::Tools) {
-                std::string energy;
-                auto rail=[&](const char* name,double watts) {
-                    if(watts<0) return;
-                    char v[48];
-                    std::snprintf(v,sizeof(v),"    %s %.1f W",name,watts);
-                    energy+=v;
+            if(page_==BtnKind::Tools && history_map_visible_ && hooks_.history_map) {
+                const auto m=history_on ? hooks_.history_map() : std::vector<float>{};
+                const int y=info_top_;
+                keycap(dc,{12,y,panel_w_-12,y+101},RGB(9,17,26),0,true);
+                if(m.size()==48*24) {
+                    for(int j=0;j<24;++j) for(int i=0;i<48;++i) {
+                        const float v=m[j*48+i];
+                        int x=22+i*5,top=y+14+j*3;
+                        bar({x,top,x+5,top+3},v<=0 ? RGB(101,46,50) : RGB(30,70+int(176*v),90+int(113*v)));
+                    }
+                    text({274,y+12,380,y+34},L"High confidence",font_body_,RGB(70,245,198));
+                    text({274,y+37,380,y+59},L"Low confidence",font_body_,RGB(107,166,197));
+                    text({274,y+62,380,y+84},L"Rejected",font_body_,RGB(252,156,146));
+                } else text({20,y,376,y+101},!history_available ? L"History needs a real-time preset" : history_on ? L"Waiting for a frame" : L"Turn on neural history to see confidence",font_body_,muted,DT_CENTER);
+            } else if(page_==BtnKind::Tools) {
+                // Keep the values in fixed columns as their digit counts change.
+                const int y=info_top_;
+                keycap(dc,{12,y,panel_w_-12,y+101},RGB(9,17,26),0,true);
+                auto reading=[&](int col,int row,const wchar_t* name,const std::string& value,COLORREF color) {
+                    const int x=22+col*186, top=y+3+row*19;
+                    text({x,top,x+72,top+20},name,font_body_,muted);
+                    text({x+72,top,x+165,top+20},to_wide(value),font_body_,color,DT_RIGHT);
                 };
-                rail(tel.hwinfo_sources&1?"NPU*":"NPU",tel.npu_watts);
-                rail(tel.hwinfo_sources&2?"SoC*":"SoC",tel.soc_watts);
-                if(energy.empty()) energy="    Watts unavailable";
-                char work[120];
-                std::snprintf(work,sizeof(work),"%.1f TOPS    %.0f Hz    -- TOPS/W",tel.active_tops,tel.npu_hz);
-                if(tel.npu_watts>=.05 && tel.sustained_tops>.05)
-                    std::snprintf(work,sizeof(work),"%.1f TOPS    %.0f Hz    %.2f TOPS/W",
-                        tel.active_tops,tel.npu_hz,tel.sustained_tops/tel.npu_watts);
+                auto number=[](const char* fmt,double value) {
+                    char result[48];
+                    std::snprintf(result,sizeof(result),fmt,value);
+                    return std::string(result);
+                };
+                constexpr auto green=RGB(154,223,193), white=RGB(215,226,244);
+                bar({197,y+8,198,y+93},RGB(44,60,76));
+                reading(0,0,L"Fresh",number("%.1f /s",tel.fresh_hz),accent);
+                reading(1,0,L"Suppressed",number("%.1f%%",tel.suppressed_pct),accent);
+                reading(0,1,L"Inference",number("%.1f Hz",tel.npu_hz),white);
+                reading(1,1,L"Compute",number("%.1f TOPS",tel.active_tops),white);
+                reading(0,2,tel.hwinfo_sources&1?L"NPU*":L"NPU",tel.npu_watts<0?"--":number("%.2f W",tel.npu_watts),green);
+                reading(1,2,tel.hwinfo_sources&2?L"SoC*":L"SoC",tel.soc_watts<0?"--":number("%.1f W",tel.soc_watts),green);
+                reading(0,3,L"Efficiency",tel.npu_watts>=.05 && tel.sustained_tops>.05 ?
+                    number("%.2f TOPS/W",tel.sustained_tops/tel.npu_watts) : "--",green);
                 std::string supply=tel.ac<0?"Power":tel.ac?"AC":"Battery";
                 if(tel.battery>=0) supply+=" "+std::to_string(tel.battery)+"%";
-                std::string source=std::to_string(tel.width)+" x "+std::to_string(tel.height);
-                source+=tel.is_dxgi?"    DXGI":"    WGC";
-                if(tel.zero_copy_ion) source+="    ION";
-                const int y=info_top_;
-                char delivery[112];
-                std::snprintf(delivery,sizeof(delivery),"%.0f fresh corrections/s     %.1f%% suppressed",
-                              tel.fresh_hz,tel.suppressed_pct);
-                fill_round(dc,{12,y,panel_w_-12,y+89},6,RGB(12,16,22),RGB(44,54,72));
-                text({22,y+4,panel_w_-22,y+24},to_wide(delivery),font_body_,accent);
-                text({22,y+24,panel_w_-22,y+44},to_wide(work),font_body_,RGB(215,226,244));
-                text({22,y+44,panel_w_-22,y+64},to_wide(supply+energy),font_body_,RGB(154,223,193));
-                text({22,y+64,panel_w_-22,y+84},to_wide(source),font_body_,muted);
+                reading(1,3,L"Power",supply,green);
+                reading(0,4,L"Source",std::to_string(tel.width)+" x "+std::to_string(tel.height),white);
+                std::string route=tel.is_dxgi?"DXGI":"WGC";
+                reading(1,4,L"Capture",route+(tel.zero_copy_ion?"   ION":""),white);
             }
             if(page_==BtnKind::Capture) {
                 const char* timing[]={"System uses the Windows update interval.",
@@ -1402,17 +1520,34 @@ private:
         // Buttons
         for (int i = 0; i < int(buttons_.size()); ++i) {
             const auto& b = buttons_[size_t(i)];
+            if (b.kind==BtnKind::Raise && !parked_) continue;
             const bool hov = (i == hover_idx_);
             const bool motion_button = b.kind == BtnKind::ToggleLocalMotion;
             const bool focus_check=b.kind==BtnKind::Foveation;
-            const bool checkbox = focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
-            const bool checked = b.kind==BtnKind::Foveation ? focus.enabled :
+            const bool history_check=b.kind==BtnKind::InputHistory && b.param==history_toggle && !hooks_.history_lab;
+            const bool checkbox = history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checked = history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
                 motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
             COLORREF fg = RGB(225, 234, 248);
             std::string label = b.text;
 
+            if(b.kind==BtnKind::InputHistory) {
+                if(b.param==history_map) {
+                    if(history_map_visible_) label="Performance";
+                } else if(!history_available) {
+                    fg=muted;
+                } else if(hooks_.history_lab) {
+                    if(b.param==history_toggle) label=history.first?"History T"+std::to_string(history.first):"History OFF";
+                    if(b.param==history_cycle) label="Input "+std::to_string(history.second)+"%";
+                    if(history.first && b.param==history_toggle) {fg=RGB(255,214,143);bd=RGB(202,149,66);}
+                } else if(b.param==history.second) {
+                    bg=history_on ? RGB(22,66,84) : RGB(40,55,72);
+                    bd=history_on ? RGB(70,189,222) : RGB(121,159,188);
+                    fg=history_on ? RGB(172,243,255) : RGB(210,224,240);
+                }
+            }
             if (b.kind==BtnKind::FoldStrip) {
                 const bool up=!(folded_&b.param);
                 if(up && b.param==1) label+=lens_.scale==3?" 3x":" 1x";
@@ -1427,8 +1562,8 @@ private:
             }
             if (!compact_ && tab(b.kind)) {
                 const bool current=page_==b.kind;
-                if(hov) bar(b.rc,RGB(30,43,57));
-                if(current) bar({b.rc.left,154+grip_h,b.rc.right,157+grip_h},accent);
+                bar(b.rc,current?RGB(27,52,69):hov?RGB(35,47,64):RGB(18,24,37));
+                if(current) bar({b.rc.left,b.rc.bottom-2,b.rc.right,b.rc.bottom},accent);
                 RECT rc=b.rc;
                 rc.bottom-=3;
                 text(rc,to_wide(label),current?font_bold_:font_body_,current?accent:hov?RGB(242,247,255):muted,DT_CENTER);
@@ -1464,6 +1599,11 @@ private:
                 RECT value{right+5,b.rc.top,b.rc.right-5,b.rc.bottom};
                 SetTextColor(dc,RGB(148,215,255));
                 DrawTextW(dc,(std::to_wstring(v)+L"%").c_str(),-1,&value,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+                continue;
+            }
+            if(b.kind==BtnKind::Raise || b.kind==BtnKind::DockLens) {
+                keycap(dc,b.rc,hov?RGB(51,84,107):RGB(28,47,69),RGB(79,117,145));
+                text(b.rc,to_wide(label),font_small_,hov?RGB(255,255,255):accent,DT_CENTER);
                 continue;
             }
             if (b.kind==BtnKind::WindowInterval) {
@@ -1511,7 +1651,9 @@ private:
                 }
                 if (!pair_available(cur_p,focus,b.param)) fg=RGB(118,132,150);
             } else if (b.kind==BtnKind::Capture && compact_) {
-                label=tel.toast_text.empty()?tel.capture_status:tel.toast_text;
+                label=hooks_.get_history && !hooks_.history_lab ?
+                    (tel.capture_denied ? "Capture issue" : tel.is_dxgi ? "DXGI capture" : "WGC capture") :
+                    tel.toast_text.empty()?tel.capture_status:tel.toast_text;
             } else if (b.kind==BtnKind::CurrentPreset) {
                 label=compact_ ? (cur_f>=0 && cur_f<int(families_.size()) ?
                     families_[cur_f].short_label+"   " : "")+active_short : active_lbl;
@@ -1660,10 +1802,22 @@ private:
                 RECT rcb{cb.right + 6, b.rc.top, b.rc.right - 4, b.rc.bottom};
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
                 if (focus_check) caption=L"Foveated NR";
+                std::wstring history_label;
+                if(history_check) {
+                    history_label=compact_ ? L"History" : L"Neural history";
+                    if(!history_available) { history_label+=L" (paused)"; SetTextColor(dc,muted); }
+                    else if(compact_) history_label+=L"   "+std::to_wstring(history.second)+L"%";
+                    caption=history_label.c_str();
+                }
                 if (motion_button) {
-                    caption = compact_ ? (tiled || is_sync ? L"Motion (paused)" : L"Local motion") :
-                              tiled ? L"Local motion (paused for stills)" :
-                              is_sync ? L"Local motion (uncheck Sync to use)" : L"Local motion compensation";
+                    caption=compact_ ? (tiled || is_sync ? L"Motion (paused)" : L"Local motion") :
+                        L"Local motion compensation";
+                    if(!compact_ && (tiled || is_sync)) {
+                        text({b.rc.right-111,b.rc.top,b.rc.right-10,b.rc.bottom},
+                             tiled ? L"Paused for stills" : L"Async only",font_small_,RGB(255,199,125),DT_RIGHT);
+                        SelectObject(dc,checked ? font_bold_ : font_body_);
+                        SetTextColor(dc,fg);
+                    }
                 }
                 DrawTextW(dc, caption, -1, &rcb, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 continue;
@@ -1672,7 +1826,7 @@ private:
                                   (b.kind == BtnKind::Family && b.param == cur_f);
             const bool compact_btn = (b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
                                       b.kind == BtnKind::CycleXray || b.kind == BtnKind::SnapPng ||
-                                      b.kind == BtnKind::PinApp);
+                                      b.kind == BtnKind::InputHistory || b.kind == BtnKind::PinApp);
             SelectObject(dc, display?font_display_:bold_sel ? font_bold_ : (compact_btn ? font_small_ : font_body_));
             SetTextColor(dc, fg);
             std::wstring wl = to_wide(label);
@@ -1701,10 +1855,11 @@ private:
 
         // Footer hint
         SelectObject(dc, font_small_);
-        SetTextColor(dc, RGB(124, 138, 162));
+        SetTextColor(dc, RGB(159, 179, 202));
         RECT rf{8, y_footer_, panel_w_ - 8, panel_h_ - 4};
         const auto hint=page_==BtnKind::Fovea ? pair_hint(cur_p,focus) : std::wstring{};
-        std::wstring footer=compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
+        std::wstring footer=compact_ && !tel.toast_text.empty() ? to_wide(tel.toast_text) :
+            compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
             : page_==BtnKind::Fovea ? (
                 tiled ? L"Paused   /   tiled still preset" :
                 !hint.empty() ? hint :
@@ -1735,6 +1890,19 @@ private:
                     footer=b.param==1 ? L"Lens cycles 1x, 3x and off. Right-click glass to hide." :
                                         L"Show or hide the scrolling display";
                     break;
+                case BtnKind::InputHistory:
+                    footer=b.param==history_map ? (history_map_visible_ ? L"Return to live performance" : L"Show accepted and rejected history") :
+                        !history_available ? L"Available with real-time neural presets" :
+                        hooks_.history_lab ? L"Lab   /   T0 off   /   T1 same   /   T2 global   /   T3-6 local" :
+                        compact_ ? L"T4   /   Change the mix in Tools" :
+                        b.param>0 && !history_on ? L"Choose a mix, then check Neural history" :
+                        b.param>0 ? L"History mix   /   Start at 25% to limit trails" :
+                        L"T4   /   Reuse detail from the previous frame in Sync or Async";
+                    break;
+                case BtnKind::Capture:
+                    if(compact_) footer=to_wide(tel.capture_status);
+                    break;
+                case BtnKind::Raise: footer=L"Bring the controls back above the taskbar"; break;
                 case BtnKind::DockLens:
                     footer=L"Drag glass to float. Double-click it to dock.";
                     break;
@@ -1743,7 +1911,8 @@ private:
                     L"Sync waits for the correction before display"; break;
                 case BtnKind::ToggleAuto: footer=L"Auto chooses a preset. Picking one turns Auto off."; break;
                 case BtnKind::CurrentPreset: footer=L"Open the preset list"; break;
-                case BtnKind::Tools: footer=L"Live performance, power, TOPS/W and inspection"; break;
+                case BtnKind::ToggleLocalMotion: footer=L"Align the last correction in Async"; break;
+                case BtnKind::Tools: footer=L"Neural history, motion, timing and power"; break;
                 case BtnKind::Models: footer=L"Switch the active model"; break;
                 case BtnKind::ToggleDeadline: footer=L"Allow lower NPU power when Sync has time to spare"; break;
                 case BtnKind::CycleSplit: footer=L"Cycle comparisons, cursor wipe and loupe"; break;
@@ -1786,7 +1955,7 @@ private:
                 if (self->mini_mode_) {
                     return (self->hit_test(pt) < 0) ? HTCAPTION : HTCLIENT;
                 }
-                if (pt.y >= 0 && pt.y < 38+grip_h && self->hit_test(pt) < 0) {
+                if (pt.y >= 0 && pt.y < parked_h && self->hit_test(pt) < 0) {
                     return HTCAPTION; // Drag anywhere in title bar
                 }
                 return HTCLIENT;
@@ -1842,16 +2011,26 @@ private:
             case PanelStrip::fold:
                 self->toggle_strip(int(wp));
                 return 0;
+            case WM_SETTINGCHANGE:
+                if(wp==SPI_SETWORKAREA && self->hwnd_) self->reflow();
+                return 0;
             case WM_DISPLAYCHANGE:
                 if(self->hwnd_) self->reflow();
                 return 0;
             case WM_MOVING:
                 self->fit_panel(*reinterpret_cast<RECT*>(lp));
                 return TRUE;
-            case WM_MOVE:
+            case WM_MOVE: {
+                RECT r{};
+                if(self->hwnd_ && GetWindowRect(hwnd,&r)) {
+                    const auto area=PanelStrip::panel_area(r);
+                    self->update_edge(r,area);
+                    self->lens_.headroom=self->lens_room(area);
+                }
                 if(self->lens_.shown()) self->lens_.place();
                 if(self->marquee_.shown()) self->marquee_.place();
                 return 0;
+            }
             case WM_EXITSIZEMOVE: {
                 self->sync_strips();
                 RECT wr{};

@@ -62,6 +62,12 @@ class Dx11Capture(unittest.TestCase):
                         self.assertGreater(stages["map"]["n"], 0)
                         if schedule == "--async":
                             self.assertGreater(stages["publication_to_present"]["n"], 0)
+                            tail = stages["oldest_5pct_mean"]
+                            self.assertEqual(tail["samples"], stages["input_age"]["n"])
+                            self.assertEqual(tail["tail"], (tail["samples"]+19)//20)
+                            parts = [tail[k] for k in ("prepare","pending","producer","ready","display_and_reuse")]
+                            self.assertTrue(all(x >= 0 for x in parts))
+                            self.assertAlmostEqual(sum(parts), tail["age"], places=4)
                         if route["actual"] == "Window WGC":
                             self.assertEqual(route["wgc_window_ticks"], after)
                         # Windows can decline a shorter interval. On older hosts both values are -1.

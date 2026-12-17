@@ -24,6 +24,7 @@ using Json = nlohmann::json;
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpSystemContext.h"
 #include "qnn_ion_shm.hpp"
+#include "qnn_partition.hpp"
 #include "qnn_dep_check.hpp"
 
 #include <bcrypt.h>
@@ -302,7 +303,9 @@ struct GraphBinInfo {
     std::unordered_map<std::string, uint32_t> out_ids;
 };
 
-std::vector<GraphBinInfo> inspectAllGraphs(UnifiedRuntime& rt, const std::vector<uint8_t>& bin) {
+std::vector<GraphBinInfo> inspectAllGraphs(UnifiedRuntime& rt,
+                                           const std::vector<uint8_t>& bin,
+                                           const std::vector<QnnPartition*>& partitions = {}) {
     QnnSystemContext_Handle_t h = nullptr;
     qcheck(rt.sys.systemContextCreate(&h), "systemContextCreate");
     const QnnSystemContext_BinaryInfo_t* info = nullptr;
@@ -340,6 +343,9 @@ std::vector<GraphBinInfo> inspectAllGraphs(UnifiedRuntime& rt, const std::vector
             bi.name = v.graphName ? v.graphName : "";
             collect_ids(v.graphInputs, v.numGraphInputs, bi.in_ids);
             collect_ids(v.graphOutputs, v.numGraphOutputs, bi.out_ids);
+            for (auto* part : partitions) {
+                part->inspect(v.graphName, v.graphInputs, v.numGraphInputs, v.graphOutputs, v.numGraphOutputs);
+            }
             if (v.graphBlobInfo && v.graphBlobInfoSize >= sizeof(QnnHtpSystemContext_GraphBlobInfo_t)) {
                 uint32_t ver = 0;
                 memcpy(&ver, v.graphBlobInfo, 4);
@@ -361,11 +367,17 @@ std::vector<GraphBinInfo> inspectAllGraphs(UnifiedRuntime& rt, const std::vector
             bi.name = v.graphName ? v.graphName : "";
             collect_ids(v.graphInputs, v.numGraphInputs, bi.in_ids);
             collect_ids(v.graphOutputs, v.numGraphOutputs, bi.out_ids);
+            for (auto* part : partitions) {
+                part->inspect(v.graphName, v.graphInputs, v.numGraphInputs, v.graphOutputs, v.numGraphOutputs);
+            }
         } else {
             auto& v = g.graphInfoV1;
             bi.name = v.graphName ? v.graphName : "";
             collect_ids(v.graphInputs, v.numGraphInputs, bi.in_ids);
             collect_ids(v.graphOutputs, v.numGraphOutputs, bi.out_ids);
+            for (auto* part : partitions) {
+                part->inspect(v.graphName, v.graphInputs, v.numGraphInputs, v.graphOutputs, v.numGraphOutputs);
+            }
         }
         out.push_back(std::move(bi));
     }
@@ -716,7 +728,23 @@ int wmain(int argc, wchar_t** argv) {
                 const double t1 = now_ms();
                 std::cout << "  Built graph '" << gname << "' (" << nodes.size() << " nodes) in "
                           << (t1 - t0) << " ms; finalizing (opt_level=" << opts.value("opt_level", 3.0f) << ")...\n" << std::flush;
+#ifdef HEXEN_DIAGNOSTIC_OPTRACE
+                // The HTP schematic is emitted relative to the working directory.
+                // The profiler builds this separate executable for a single graph.
+                if (graphs_cfg.size()!=1) throw std::runtime_error("Trace one graph per working directory");
+                Qnn_ProfileHandle_t trace = nullptr;
+                qcheck(rt.api.profileCreate(rt.backend,QNN_PROFILE_LEVEL_DETAILED,&trace),"create finalize trace");
+                QnnProfile_Config_t config=QNN_PROFILE_CONFIG_INIT;
+                config.option=QNN_PROFILE_CONFIG_OPTION_ENABLE_OPTRACE;
+                config.enableOptrace=1;
+                const QnnProfile_Config_t* settings[]={&config,nullptr};
+                qcheck(rt.api.profileSetConfig(trace,settings),"enable finalize optrace");
+                auto status=rt.api.graphFinalize(graph,trace,nullptr);
+                rt.api.profileFree(trace);
+                qcheck(status,("graphFinalize:" + gname).c_str());
+#else
                 qcheck(rt.api.graphFinalize(graph, nullptr, nullptr), ("graphFinalize:" + gname).c_str());
+#endif
                 const double t2 = now_ms();
                 per_graph_compile.push_back({
                     {"name", gname},
@@ -762,9 +790,43 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         // Load unified context.bin for --bench-multi or --infer-graph
+        struct LogicalPartition {
+            std::string name;
+            std::vector<std::string> stage_names;
+            std::unique_ptr<QnnPartition> part;
+            uint8_t* in_ptr = nullptr;
+            size_t in_size = 0;
+            uint8_t* out_ptr = nullptr;
+            size_t out_size = 0;
+            Json htp = Json::object();
+        };
+        std::vector<std::unique_ptr<LogicalPartition>> logical_parts;
+        std::unordered_map<std::string, LogicalPartition*> logical_by_name;
+        std::vector<QnnPartition*> part_inspect_ptrs;
+
+        if (fs::exists(home / "unified_manifest.json")) {
+            const Json manifest = readjson(home / "unified_manifest.json");
+            if (manifest.contains("graphs") && manifest["graphs"].is_array()) {
+                for (const auto& gm : manifest["graphs"]) {
+                    if (gm.contains("partition_graphs") && gm["partition_graphs"].is_array() &&
+                        !gm["partition_graphs"].empty()) {
+                        auto lp = std::make_unique<LogicalPartition>();
+                        lp->name = gm.at("name").get<std::string>();
+                        for (const auto& sn : gm["partition_graphs"]) {
+                            lp->stage_names.push_back(sn.get<std::string>());
+                        }
+                        lp->part = std::make_unique<QnnPartition>(lp->stage_names);
+                        part_inspect_ptrs.push_back(lp->part.get());
+                        logical_by_name[lp->name] = lp.get();
+                        logical_parts.push_back(std::move(lp));
+                    }
+                }
+            }
+        }
+
         const double t_load0 = now_ms();
         auto bin = readbytes(cache_dir / "context.bin");
-        auto bin_graphs = inspectAllGraphs(rt, bin);
+        auto bin_graphs = inspectAllGraphs(rt, bin, part_inspect_ptrs);
         std::unordered_map<std::string, GraphBinInfo> bin_map;
         for (auto& bg : bin_graphs) bin_map[bg.name] = bg;
 
@@ -841,37 +903,108 @@ int wmain(int argc, wchar_t** argv) {
             live.push_back(std::move(lg));
         }
 
-        auto run_infer_one = [&](LiveGraph* lg, const fs::path& io_dir) {
+        // Bind logical partitioned graphs over zero-copy FastRPC ION shared memory.
+        for (auto& lp : logical_parts) {
+            if (!use_ion) {
+                throw std::runtime_error("Partitioned graph '" + lp->name + "' requires zero-copy FastRPC ION");
+            }
+            if (by_name.count(lp->name)) continue;
+            uint64_t total_spill = 0;
+            for (const auto& sn : lp->stage_names) {
+                auto it = by_name.find(sn);
+                if (it == by_name.end()) {
+                    throw std::runtime_error("Partition stage missing in session.json: " + sn);
+                }
+                total_spill += it->second->htp.value("spill_fill_buffer_bytes", uint64_t(0));
+            }
+            LiveGraph* first = by_name[lp->stage_names.front()];
+            LiveGraph* last = by_name[lp->stage_names.back()];
+            if (first->q_in.empty() || last->q_out.empty()) {
+                throw std::runtime_error("Invalid partition external boundaries for " + lp->name);
+            }
+            lp->part->retrieve(rt.api, context);
+            lp->part->bind(ion_mgr, first->q_in[0], last->q_out[0]);
+            lp->in_ptr = first->in_ptrs[0];
+            lp->in_size = first->in_sizes[0];
+            lp->out_ptr = last->out_ptrs[0];
+            lp->out_size = last->out_sizes[0];
+            lp->htp = {
+                {"spill_fill_buffer_bytes", total_spill},
+                {"partition_stages", lp->stage_names.size()},
+            };
+        }
+
+        auto exec_named = [&](const std::string& name, const char* tag) {
+            auto it_p = logical_by_name.find(name);
+            if (it_p != logical_by_name.end() && it_p->second->in_ptr != nullptr) {
+                qcheck(it_p->second->part->execute(rt.api), tag);
+                return;
+            }
+            auto it_g = by_name.find(name);
+            if (it_g == by_name.end()) throw std::runtime_error("unknown graph: " + name);
+            LiveGraph* lg = it_g->second;
+            qcheck(rt.api.graphExecute(lg->handle, lg->q_in.data(), uint32_t(lg->q_in.size()),
+                                       lg->q_out.data(), uint32_t(lg->q_out.size()), nullptr, nullptr),
+                   tag);
+        };
+
+        auto has_named = [&](const std::string& name) -> bool {
+            if (by_name.count(name)) return true;
+            auto it_p = logical_by_name.find(name);
+            return it_p != logical_by_name.end() && it_p->second->in_ptr != nullptr;
+        };
+
+        auto run_infer_named = [&](const std::string& name, const fs::path& io_dir) {
+            uint8_t* in_ptr = nullptr;
+            size_t in_size = 0;
+            uint8_t* out_ptr = nullptr;
+            size_t out_size = 0;
+            if (logical_by_name.count(name) && logical_by_name[name]->in_ptr != nullptr) {
+                auto* lp = logical_by_name[name];
+                in_ptr = lp->in_ptr;
+                in_size = lp->in_size;
+                out_ptr = lp->out_ptr;
+                out_size = lp->out_size;
+            } else {
+                auto* lg = by_name.at(name);
+                in_ptr = lg->in_ptrs[0];
+                in_size = lg->in_sizes[0];
+                out_ptr = lg->out_ptrs[0];
+                out_size = lg->out_sizes[0];
+            }
             const Json mf = readjson(io_dir / "manifest.json");
             for (int w = 0; w < 3; ++w) {
-                qcheck(rt.api.graphExecute(lg->handle, lg->q_in.data(), uint32_t(lg->q_in.size()),
-                                           lg->q_out.data(), uint32_t(lg->q_out.size()), nullptr, nullptr),
-                       "infer warmup");
+                exec_named(name, "infer warmup");
             }
             Json times_j = Json::array();
             for (const auto& item : mf.at("frames")) {
                 auto b = readbytes(io_dir / item.at("in").get<std::string>());
-                if (b.size() != lg->in_sizes[0]) {
+                if (b.size() != in_size) {
                     throw std::runtime_error("input size mismatch: got " + std::to_string(b.size()) +
-                                             " want " + std::to_string(lg->in_sizes[0]));
+                                             " want " + std::to_string(in_size));
                 }
-                memcpy(lg->in_ptrs[0], b.data(), b.size());
+                memcpy(in_ptr, b.data(), b.size());
                 const double t0 = now_ms();
-                qcheck(rt.api.graphExecute(lg->handle, lg->q_in.data(), uint32_t(lg->q_in.size()),
-                                           lg->q_out.data(), uint32_t(lg->q_out.size()), nullptr, nullptr),
-                       "infer exec");
+                exec_named(name, "infer exec");
                 times_j.push_back(now_ms() - t0);
-                std::vector<uint8_t> out_vec(lg->out_ptrs[0], lg->out_ptrs[0] + lg->out_sizes[0]);
+                std::vector<uint8_t> out_vec(out_ptr, out_ptr + out_size);
                 writevec(io_dir / item.at("out").get<std::string>(), out_vec);
             }
-            std::cout << "Unified Infer '" << lg->name << "' OK: " << times_j.size() << " frames (ion=" << use_ion << ")\n";
+            std::cout << "Unified Infer '" << name << "' OK: " << times_j.size() << " frames (ion=" << use_ion << ")\n";
         };
 
         if (do_infer_all) {
             for (auto& lg : live) {
                 const fs::path io_dir = home / ("io_" + lg->name);
                 if (fs::exists(io_dir / "manifest.json")) {
-                    run_infer_one(lg.get(), io_dir);
+                    run_infer_named(lg->name, io_dir);
+                }
+            }
+            for (auto& lp : logical_parts) {
+                if (!lp->in_ptr) continue;
+                const fs::path io_dir = home / ("io_" + lp->name);
+                if (fs::exists(io_dir / "manifest.json")) {
+                    run_infer_named(lp->name, io_dir);
                 }
             }
             ion_mgr.release();
@@ -884,8 +1017,8 @@ int wmain(int argc, wchar_t** argv) {
             std::wstring wg(argv[3]);
             std::string gname(wg.begin(), wg.end());
             const fs::path io_dir = argv[4];
-            if (!by_name.count(gname)) throw std::runtime_error("unknown graph: " + gname);
-            run_infer_one(by_name[gname], io_dir);
+            if (!has_named(gname)) throw std::runtime_error("unknown graph: " + gname);
+            run_infer_named(gname, io_dir);
             ion_mgr.release();
             rt.api.contextFree(context, nullptr);
             return 0;
@@ -936,29 +1069,57 @@ int wmain(int argc, wchar_t** argv) {
                       << std::flush;
         }
 
+        // Benchmark logical partitioned graphs (e.g. g_640 -> g_640_p0..p6) end-to-end on zero-copy ION memory.
+        for (auto& lp : logical_parts) {
+            if (!lp->in_ptr) continue;
+            for (size_t k = 0; k < lp->in_size; ++k) {
+                lp->in_ptr[k] = uint8_t((k * 131u) & 0xFFu);
+            }
+            for (int w = 0; w < 10; ++w) {
+                qcheck(lp->part->execute(rt.api), ("warmup:" + lp->name).c_str());
+            }
+            std::vector<double> times;
+            times.reserve(size_t(runs));
+            const auto begin_epoch_ms = epoch_ms();
+            for (int r = 0; r < runs; ++r) {
+                const double t0 = now_ms();
+                qcheck(lp->part->execute(rt.api), ("exec:" + lp->name).c_str());
+                times.push_back(now_ms() - t0);
+            }
+            const auto end_epoch_ms = epoch_ms();
+            auto st = stats_from_vec(times);
+            std::vector<uint8_t> out_bytes_vec(lp->out_ptr, lp->out_ptr + lp->out_size);
+            bench_graphs[lp->name] = {
+                {"qnn_ms", st},
+                {"timed_epoch_ms", {begin_epoch_ms, end_epoch_ms}},
+                {"compiled_htp", lp->htp},
+                {"partition_graphs", lp->stage_names},
+                {"out_sha256", hashbytes(out_bytes_vec)},
+            };
+            std::cout << "  Graph '" << lp->name << "' (partitioned " << lp->stage_names.size()
+                      << " stages): med=" << std::fixed << std::setprecision(3)
+                      << st["median"].get<double>() << " ms p95=" << st["p95"].get<double>()
+                      << " ms spill=" << (lp->htp.value("spill_fill_buffer_bytes", 0.0) / (1024.0 * 1024.0)) << " MB\n"
+                      << std::flush;
+        }
+
         // Optional chained 2x back-to-back pairs (declared in session.json "bench_chains": [["g1","g2"], ...])
         Json bench_chains = Json::object();
         if (cfg.contains("bench_chains")) {
             for (const auto& pair : cfg["bench_chains"]) {
                 const std::string g1 = pair.at(0).get<std::string>();
                 const std::string g2 = pair.at(1).get<std::string>();
-                if (!by_name.count(g1) || !by_name.count(g2)) continue;
-                auto* a = by_name[g1];
-                auto* b = by_name[g2];
+                if (!has_named(g1) || !has_named(g2)) continue;
                 for (int w = 0; w < 6; ++w) {
-                    qcheck(rt.api.graphExecute(a->handle, a->q_in.data(), uint32_t(a->q_in.size()),
-                                               a->q_out.data(), uint32_t(a->q_out.size()), nullptr, nullptr), "cw1");
-                    qcheck(rt.api.graphExecute(b->handle, b->q_in.data(), uint32_t(b->q_in.size()),
-                                               b->q_out.data(), uint32_t(b->q_out.size()), nullptr, nullptr), "cw2");
+                    exec_named(g1, "cw1");
+                    exec_named(g2, "cw2");
                 }
                 std::vector<double> tot_t, a_t, b_t;
                 for (int r = 0; r < runs; ++r) {
                     const double t0 = now_ms();
-                    qcheck(rt.api.graphExecute(a->handle, a->q_in.data(), uint32_t(a->q_in.size()),
-                                               a->q_out.data(), uint32_t(a->q_out.size()), nullptr, nullptr), "ce1");
+                    exec_named(g1, "ce1");
                     const double t1 = now_ms();
-                    qcheck(rt.api.graphExecute(b->handle, b->q_in.data(), uint32_t(b->q_in.size()),
-                                               b->q_out.data(), uint32_t(b->q_out.size()), nullptr, nullptr), "ce2");
+                    exec_named(g2, "ce2");
                     const double t2 = now_ms();
                     a_t.push_back(t1 - t0);
                     b_t.push_back(t2 - t1);

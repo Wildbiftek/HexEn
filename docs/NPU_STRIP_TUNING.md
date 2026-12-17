@@ -1,5 +1,7 @@
 # Hexagon Swin strip autotuner
 
+Use [compiler profiling and Q/K scheduling](V81_COMPILER_PROFILE.md) for `--profile`, `--optrace` and the bounded `--norm-budget` search. These diagnostics run separately from the clean promotion checks.
+
 The [fidelity lab](FIDELITY_LAB.md) adds fixed-input attention replay and independent A640 scaling tests. See the [signed V81 study](FIDELITY_RESULTS.md) for the tested sites, timing conditions and rejection reasons.
 
 The [software distillation search](SOFTWARE_DISTILLATION.md) starts from the installed schedule. It explores shared QKV packing, attention strips and FFN bands together, with cached rejections and independent temporal quality checks. See the [hardware results](SOFTWARE_DISTILLATION.md#hardware-results) before selecting a trial.

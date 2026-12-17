@@ -73,3 +73,7 @@ hexen-import-*/
 # Keep intentional public artwork visible for review.
 !docs/images/*.png
 overlay_prefs.json
+
+# Private local session prompts (never published)
+HexEn-V81-Master-Prompt.txt
+*-Prompt.txt

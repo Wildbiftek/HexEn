@@ -17,7 +17,8 @@ RELEASES = ("r4","r6","r7","r8")
 def player(version):
     if version == "source":
         return build_overlay()
-    folder, = (c.ROOT/"dist").glob(f"HexEn-Portable-*-{version}")
+    suffix = "r9-glass" if version=="r9" else version
+    folder, = (c.ROOT/"dist").glob(f"HexEn-Portable-*-{suffix}")
     rel = "bin/universal_hexagon_overlay.exe"
     exe = folder/rel
     q.require(q.digest(exe) == q.read(folder/"bin/BUILD_INFO.json")["binaries"][rel]["sha256"],
@@ -42,12 +43,13 @@ def modes(presets, focus):
                 yield key+"/"+pair, key, dict(enabled=True,pair=pair)
 
 
-def replay(exe, env, family, frames, reverse, focus):
+def replay(exe, env, family, frames, reverse, focus, *, threads=8, selected=None, count=12, warm=4):
     bundle = c.bundle(family)
     presets = q.read(bundle/"unified_manifest.json")["presets"]
     items = list(modes(presets,focus))
-    count = 12
-    warm = 4
+    if selected:
+        items = [item for item in items if item[0] in selected]
+        q.require(len(items)==len(selected), "Missing or duplicate preset")
     sequence = [dict(in_bgra=str(frames[i % len(frames)]),out_bgra=os.devnull) for i in range(warm+count)]
     jobs = [dict(name=name,preset=pid,native_mode=True,boost=1.,temporal=.30,
                  temporal_reprojection=True,reset_temporal_per_frame=False,
@@ -57,7 +59,7 @@ def replay(exe, env, family, frames, reverse, focus):
     with tempfile.TemporaryDirectory(dir=HOME) as folder:
         spec, report = Path(folder)/"jobs.json", Path(folder)/"report.json"
         q.save(spec,dict(jobs=jobs,report_json=str(report)))
-        p = subprocess.run([exe,"--config",bundle,"--threads","8","--render-batch",spec],
+        p = subprocess.run([exe,"--config",bundle,"--threads",str(threads),"--render-batch",spec],
                            cwd=c.ROOT,env=env,capture_output=True,timeout=600)
         if p.returncode:
             raise RuntimeError(str(p.stderr[-500:]))
@@ -74,6 +76,8 @@ def replay(exe, env, family, frames, reverse, focus):
                   "Unexpected reuse or missing inference")
         data[j["name"]] = dict(work=work,hashes=[row["out_fnv64"] for row in rows],
                                 qnn=[row["qnn_ms"] for row in rows[warm:]],
+                                compose=[row["compose_ms"] for row in rows[warm:] if "compose_ms" in row],
+                                decode=[row["decode_and_history_ms"] for row in rows[warm:] if "decode_and_history_ms" in row],
                                 processing=[row["processing_ms"] for row in rows[warm:] if "processing_ms" in row])
     return data
 

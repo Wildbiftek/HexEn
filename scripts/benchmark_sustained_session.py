@@ -58,6 +58,7 @@ ARMS: dict[str, list[str]] = {
     "async_local": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion"],
     "pair_auto": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion"],
     "pair_control": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--no-fresh-pair"],
+    "pair_predictive": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--predict-cadence"],
     "pair_cadence": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--fresh-cadence"],
     "pair_fresh": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--fresh-pair"],
     "async_45hz": ["--async", "--max-npu-hz", "45"],
@@ -128,7 +129,7 @@ def verify_replay_mode(arm: str, session: dict, *, compare_interval=False) -> No
             raise RuntimeError("No calibrated frames. Check installed profile, frame dimensions and controls")
     if "--temporal-reprojection" in ARMS[arm] and not session["config"].get("temporal_reprojection"):
         raise RuntimeError(f"Replay arm {arm} did not activate temporal reprojection")
-    policies = {"pair_cadence": "cadence", "pair_control": "off", "pair_fresh": "fresh", "pair_auto": "auto"}
+    policies = {"pair_predictive": "predictive", "pair_cadence": "cadence", "pair_control": "off", "pair_fresh": "fresh", "pair_auto": "auto"}
     pair_test = arm in policies
     if pair_test and session["config"].get("pair_policy") != policies[arm]:
         raise RuntimeError("Unexpected two-pass cadence setting")
@@ -913,6 +914,22 @@ def session_table(summary):
             lines.append("| " + " | ".join([key, fmt(ticks/10000 if ticks>=0 else None),
                 fmt(s.get("source_offset",{}).get("p50")), str(s.get("future_timestamps","-")),
                 fmt(s.get("input_age",{}).get("p95")),fmt(s.get("publication_to_present",{}).get("p95"))]) + " |")
+    tails = [(key, (row.get("live_stages_ms") or {}).get("oldest_5pct_mean"))
+             for key, row in summary["arms"].items()]
+    if any(t for _, t in tails):
+        lines.extend(["", "## Oldest 5% of accepted Async corrections", "",
+                      "Mean milliseconds on the same presentations, selected by total input age. "
+                      "Prepare starts at host capture and includes staging. Pending ends at producer pickup. "
+                      "Producer includes inference and decoding. Ready ends at the first display pickup. "
+                      "Display includes reuse through Present return or the end of replay composition. "
+                      "These times exclude scanout.", "",
+                      "| Run | Tail / accepted | Prepare | Pending | Producer | Ready | Display + reuse | Total |",
+                      "|---|---:|---:|---:|---:|---:|---:|---:|"])
+        for key,t in tails:
+            if t:
+                values = [fmt(t[name]) for name in
+                          ("prepare","pending","producer","ready","display_and_reuse","age")]
+                lines.append("| " + " | ".join([key, f'{t["tail"]} / {t["samples"]}', *values]) + " |")
     game_rows = [(key, row) for key, row in summary["arms"].items() if row.get("renderer")]
     if game_rows:
         lines.extend(["", "## Game and overlay rates", "",

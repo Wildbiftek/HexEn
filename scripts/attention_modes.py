@@ -98,7 +98,60 @@ def apply_graph(folder, preset, mode, opt_level):
 
 B512_CENTERED = "e3d5-centered"
 B512_CENTERED_ROWS = (5, *([2] * 5), 5, 5, *([2] * 5), 2)
-STOCK_SCHEDULES = {"b512": B512_CENTERED, "a640": "e4d2"}
+STOCK_SCHEDULES = {"b512": B512_CENTERED, "a448": "e2d4", "a640": "e4d2"}
+A640_LIGHT_CUTS = (0, 4, 8, 61, 65, 69)
+A640_O3_MAX_STAGE_NODES = 2500
+
+
+def partition_preseta_a640(
+    gdir: Path,
+    graphs_root: Path,
+    gname: str = "g_640",
+    *,
+    o3_max_nodes: int = A640_O3_MAX_STAGE_NODES,
+) -> tuple[list[str], list[dict], int, str]:
+    """Apply the verified 4600 interior strip schedule and 7-stage light partition (O3 edges + O2 core).
+
+    Preserves `gdir` (and its `weights/` directory) on disk so emitted stage folders
+    (`graphs/g_640_p0 .. g_640_p6`) bind weights relatively without duplication.
+    """
+    from scripts import fidelity_c32, fidelity_interior, gap_graphs
+
+    model = fidelity_c32.Graph(gdir)
+    for b in fidelity_interior.blocks(model, 32):
+        fidelity_interior.apply(model, b, 4)
+    for b in fidelity_interior.blocks(model, 64):
+        fidelity_interior.apply(model, b, 6)
+    nodes, ts = model.nodes, model.ts
+
+    # Keep the retuned monolithic graph.json + tensors.txt intact inside gdir for inspection/fallback.
+    save(gdir / "graph.json", nodes)
+    (gdir / "tensors.txt").write_text("".join(" ".join(t) + "\n" for t in ts), encoding="utf-8")
+
+    axes = read(gdir / "axis_scales.json") if (gdir / "axis_scales.json").is_file() else {}
+    part_names: list[str] = []
+    part_specs: list[dict] = []
+    total_nodes = 0
+    for idx, (ops, roles) in enumerate(gap_graphs.segment(nodes, ts, A640_LIGHT_CUTS)):
+        stage_name = f"{gname}_p{idx}"
+        stage_dir = graphs_root / stage_name
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        info = gap_graphs.emit(gdir, stage_dir, ops, ts, roles, axes)
+        opt = 3 if info["nodes"] < o3_max_nodes else 2
+        part_names.append(stage_name)
+        part_specs.append({
+            "name": stage_name,
+            "graph": f"graphs/{stage_name}",
+            "graph_options": {"dlbc": True, "opt_level": opt},
+        })
+        total_nodes += info["nodes"]
+
+    require(any(s["graph_options"]["opt_level"] == 2 for s in part_specs),
+            "Expected large A640 interior stage to remain at O=2")
+    require(any(s["graph_options"]["opt_level"] == 3 for s in part_specs),
+            "Expected small A640 boundary stages to use O=3")
+    return part_names, part_specs, total_nodes, "partition-tune_light_4600_o3edges"
 
 
 def tune_stock_graph(folder, key, *, centered=False):
@@ -150,7 +203,8 @@ def stage(bundle, home, mode, resolutions, sdk, *, tune_decoder=False):
     require(not (resolutions and any("tile_ref" in p for p in manifest["presets"])),
             "Rebuild tiled bundles with all resolutions")
     graphs = [g for g in manifest["graphs"] if g["name"] in names]
-    session["graphs"] = [g for g in session["graphs"] if g["name"] in names]
+    orig_session_by_name = {s["name"]: s for s in session["graphs"]}
+    new_session_graphs = []
     session.pop("sdk", None)
     session["graph_options"].update(rpc_polling_us=1000, hmx_timeout_us=30000, sleep_latency_us=10,
                                     zero_copy_ion=True, dcvs_burst=True, vtcm_mb=8)
@@ -161,19 +215,40 @@ def stage(bundle, home, mode, resolutions, sdk, *, tune_decoder=False):
     if manifest["default_preset"] not in {p["id"] for p in presets}:
         manifest["default_preset"] = presets[0]["id"]
     manifest.update(graphs=graphs, presets=presets, attention=mode)
+    home.mkdir(parents=True, exist_ok=True)
     for g in graphs:
         name = g["name"]
         require(name == "g_" + g["res_key"] and g["res_key"].isdigit()
                 and g["weights_file"] == f"weights_{name}.bin", "Unexpected graph paths")
-        spec, = [s for s in session["graphs"] if s["name"] == name]
-        spec["graph"] = f"graphs/{name}"
+        shutil.copy2(bundle / g["weights_file"], home / g["weights_file"])
+        parts = g.get("partition_graphs")
+        if parts:
+            if mode == "stock":
+                if (bundle / "graphs" / name).is_dir():
+                    shutil.copytree(bundle / "graphs" / name, home / "graphs" / name)
+                for pname in parts:
+                    spec = dict(orig_session_by_name[pname])
+                    spec["graph"] = f"graphs/{pname}"
+                    shutil.copytree(bundle / "graphs" / pname, home / spec["graph"])
+                    new_session_graphs.append(spec)
+                continue
+            # Non-stock global attention variants expect a monolithic physical graph matching check_attention_bundle.
+            require((bundle / "graphs" / name / "graph.json").is_file(),
+                    f"Partitioned stock bundle missing monolithic graphs/{name} for {mode} rebuild")
+            g.pop("partition_graphs", None)
+            g["schedule"] = "4600"
+            spec = {"name": name, "graph": f"graphs/{name}", "graph_options": {"dlbc": True, "opt_level": 2}}
+        else:
+            spec = dict(orig_session_by_name[name])
+            spec["graph"] = f"graphs/{name}"
         dst = home / spec["graph"]
         shutil.copytree(bundle / spec["graph"], dst)
-        shutil.copy2(bundle / g["weights_file"], home / g["weights_file"])
         g["nodes"] = apply_graph(dst, manifest["preset"], mode, spec["graph_options"]["opt_level"])
         if tune_decoder and name == "g_512" and g.get("schedule") != "d4merge16":
             g["nodes"] = tune_a512(dst)
             g["schedule"] = "d4merge16"
+        new_session_graphs.append(spec)
+    session["graphs"] = new_session_graphs
     default = next(p["pass1"] for p in presets if p["id"] == manifest["default_preset"])
     shutil.copy2(home / f"weights_{default}.bin", home / "cpu_front_back_weights.bin")
     save(home / "session.json", session)

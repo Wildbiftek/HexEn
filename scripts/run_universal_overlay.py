@@ -184,6 +184,7 @@ SOURCES = [
     NATIVE_DIR / "universal_v8_engine.hpp",
     NATIVE_DIR / "universal_teacher_engine.hpp",
     NATIVE_DIR / "local_motion.hpp",
+    NATIVE_DIR / "neural_history.hpp",
     NATIVE_DIR / "pan_recovery.hpp",
     NATIVE_DIR / "lift_quant.hpp",
     NATIVE_DIR / "correction_cadence.hpp",
@@ -650,10 +651,20 @@ def main() -> int:
     ap.add_argument("--early-refresh", action=argparse.BooleanOptionalAction, default=None,
                     help="Experimental Async WGC refresh during slow capture gaps. May increase correction age.")
     timing = ap.add_mutually_exclusive_group()
+    timing.add_argument("--predict-cadence", action="store_true",
+                        help="Experimental uncapped Async timing with a measured handoff margin and bounded waiting.")
     timing.add_argument("--fresh-cadence", action="store_true",
                         help="Experimental Async input timing for graphs spanning multiple frames. Requires motion checks.")
     timing.add_argument("--fresh-pair", action=argparse.BooleanOptionalAction, default=None,
                     help="Prefer newer inputs in uncapped two-pass Async with motion checks (default automatic after repeated cuts)")
+    ap.add_argument("--neural-lab", action="store_true", help="Show session-only input history experiments in Tools")
+    for family in ("a","b"):
+        ap.add_argument("--neural-history-"+family, choices=["T"+str(i) for i in range(7)])
+    ap.add_argument("--neural-strength", type=float, help="Input history mix, 0 to 1")
+    ap.add_argument("--neural-threshold", type=float, help="Maximum source RGB mismatch in proxy units")
+    ap.add_argument("--neural-age-ms", type=float, help="Maximum input history age in ms")
+    ap.add_argument("--neural-motion", choices=["same","global","local"])
+    ap.add_argument("--neural-sampler", choices=["linear","catmull"])
     ap.add_argument("--local-motion", action=argparse.BooleanOptionalAction, default=None,
                     help="Align independently moving regions on the Async display path (default off)")
     ap.add_argument("--temporal-reprojection", action="store_true",
@@ -751,10 +762,18 @@ def main() -> int:
         cmd += ["--wgc-interval", args.wgc_interval]
     if args.early_refresh is not None:
         cmd.append("--early-refresh" if args.early_refresh else "--no-early-refresh")
+    if args.predict_cadence:
+        cmd.append("--predict-cadence")
     if args.fresh_cadence:
         cmd.append("--fresh-cadence")
     if args.fresh_pair is not None:
         cmd.append("--fresh-pair" if args.fresh_pair else "--no-fresh-pair")
+    if args.neural_lab:
+        cmd.append("--neural-lab")
+    for flag in ("history-a","history-b","strength","threshold","age-ms","motion","sampler"):
+        value=getattr(args,"neural_"+flag.replace("-","_"))
+        if value is not None:
+            cmd.extend(["--neural-"+flag,str(value)])
     if args.local_motion is not None:
         cmd.append("--local-motion" if args.local_motion else "--no-local-motion")
     if args.temporal_reprojection:

@@ -267,6 +267,9 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
         ("local_motion", _smoke_command("-m", "scripts.verify_local_motion", "--help")),
         ("onboard_dlss5", _smoke_command("-m", "scripts.onboard_dlss5", "--help")),
         ("convert_dlss5_weights", _smoke_command("-m", "scripts.convert_dlss5_weights", "--help")),
+        ("dragonfly_v81", _smoke_command("-m", "scripts.dragonfly_v81", "--help")),
+        ("v81_trace", _smoke_command("-m", "scripts.v81_trace", "--help")),
+        ("handoff_report", _smoke_command("-m", "scripts.handoff_report", "--help")),
         ("nrprobe", _smoke_command("-m", "nrprobe.cli", "--help")),
     ]
     summary: dict[str, object] = {}

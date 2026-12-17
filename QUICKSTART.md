@@ -135,6 +135,19 @@ suspend the guard. Use `.\HexEn.ps1 --npu-deadline-hz 90` for a 90 Hz source
 or `.\HexEn.ps1 --sync --no-npu-deadline` to keep BURST during active frames.
 See [timing and limitations](docs/NPU_DEADLINES.md).
 
+**Neural history (optional, r10)** helps the network keep details consistent as you move.
+Try **Preset A → 1×384**, open **Insert → Tools**, and check **Neural history**.
+Start at **25%**. Click the checkbox again to compare the same scene without history.
+The four percentages set the history mix independently of overall Strength.
+Changing the mix while the checkbox is clear preselects it for next time.
+
+Both Sync and Async support history on real-time presets. It starts off for each
+model family and remembers your choice for A and B separately, including pinned
+game settings. In Compact, **History** toggles the same setting. **History map**
+temporarily replaces live performance with a view of accepted and rejected regions.
+Click **Performance** to return. Watch for shimmer on B and trails on moving edges,
+especially with two passes. See [measurements and lab controls](docs/NEURAL_HISTORY.md).
+
 **Local motion compensation** helps keep the enhancement on moving characters
 when the camera and foreground move in different directions. Press **Insert**,
 expand the panel with **+** if needed, clear **Sync**, then check **Tools → Local
@@ -166,7 +179,7 @@ The r9 panel keeps the preset selector, **Effect**, **Sync**, **Auto** and **Spl
 
 ### Dockable lens and ticker
 
-Open the r9 panel with **Effect** off to start with the lens docked above the controls. Both sizes center the glass over the panel. The translucent V-shaped bevel catches light around the edges. Click **Lens** to cycle **1× → 3× → off → 1×**. The size changes how much scenery you can inspect. A pixel under the glass stays in the same place at both sizes.
+Open the panel with **Effect** off to start with the lens docked above the controls. Both sizes center the glass over the panel. The translucent V-shaped bevel catches light around the edges. Click **Lens** to cycle **1× → 3× → off → 1×**. The size changes how much scenery you can inspect. A pixel under the glass stays in the same place at both sizes.
 
 | Control | What happens |
 | --- | --- |
@@ -176,6 +189,8 @@ Open the r9 panel with **Effect** off to start with the lens docked above the co
 | **Float** or drag the glass away | Position the lens independently. The controls stay put. |
 | **Dock** or drag back just above the controls | Snap the glass back onto the panel. Double-click the glass to switch between docked and floating. |
 | Right-click the glass | Hide it immediately from either size. |
+
+**Park the controls (r10 development build).** Drag **DRAG TO MOVE** down to the taskbar. The full or Compact controls slide out of view while the title and grip stay clickable. The ticker hides automatically. Drag back up or click **Raise** to bring everything back. To inspect the very bottom of the picture, drag the glass itself to float it. The mini pill always stays on screen.
 
 The **Lens only** readout shows the preview preset. **Split → Loupe** is a separate cursor-following comparison.
 
@@ -210,7 +225,7 @@ Press **Insert** and open **Image**. Enable **Split** and drag a slider while wa
 
 Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 to 100%. **Store A** keeps these four values in memory. Change the sliders, then click **Swap A/B** to compare the two sets. **Reset tuning** restores these four defaults. Strength, Boost, the model and capture route stay as selected. Preferences save on release. Pin a game's settings to restore its tuning when it becomes active.
 
-**Compact** keeps the effect switch, Sync, preset arrows, Strength, Local motion, Split and capture status in a 284×246 panel. Click the preset name to open the ladder or click the status line for **Capture**. Start directly with `.\HexEn.ps1 --compact-panel`. The separate 244×28 pill still expands with **+**.
+**Compact** keeps the effect switch, Sync, preset arrows, Strength, Local motion, Split, History and Capture in a 284×246 panel. Click the preset name to open the ladder. Hover over the capture button for status or click it for recovery. Start directly with `.\HexEn.ps1 --compact-panel`. The separate 244×28 pill still expands with **+**.
 
 **Capture** shows the requested mode, current route, age of the latest frame and present, and last error. Choose **Retry capture** after a stall. **Lock in 3 seconds** gives you time to focus the game. **Whole display** uses the target's monitor. You can also right-click the tray icon for these actions. Try **Auto** first. **DXGI** is an explicit fallback and can produce feedback on some displays.
 

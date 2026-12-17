@@ -4,6 +4,8 @@
 
 ![Sync processing time for twelve modes on Preset B and Preset A](images/hexen_performance.svg)
 
+For development builds, see the [Slipstream timing and CPU trials](SLIPSTREAM.md). The charts below use the original Glass baseline.
+
 ## Where the 30 ms target lands
 
 On this Snapdragon X2 Elite Extreme, the source player used eight CPU threads, native composition, boost 1 and temporal weight 0.30 at 2880 × 1800. Processing includes input packing, QNN execution, the bridge between passes, decoding and composition. It excludes Windows capture, the panel, presentation and the game. The bars above use independent horizontal scales for the two families.

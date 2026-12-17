@@ -23,7 +23,7 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r9 Glass](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261216-r9) brings a [dockable two-pass lens](QUICKSTART.md#dockable-lens-and-ticker), a scrolling pit board and [offline lap charts](docs/PERFORMANCE.md). Your existing models are ready to race.
+**New on the starting grid** · [Portable r10 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r10) adds [Neural history](docs/NEURAL_HISTORY.md), a taskbar-parkable panel, a **79 ms zero-spill** partitioned Preset A 640×360 default (`--partition-a640`, `+34.8%` vs monolith), and [Dragonfly V81 hardware profiling](docs/DRAGONFLY_V81_STUDY.md). Your existing models keep racing, and fresh Preset A imports pick up the faster 448 and 640 graphs automatically.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).

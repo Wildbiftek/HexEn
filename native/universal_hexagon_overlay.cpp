@@ -1471,6 +1471,7 @@ struct FramePower {
 };
 
 struct AnyStudentEngine {
+    neural::Sequence recurrence;
     HexagonSession& hex;
     std::unique_ptr<universal_overlay::UniversalEngine> v7;
     std::unique_ptr<universal_v8::UniversalV8Engine> v8;
@@ -1563,6 +1564,7 @@ struct AnyStudentEngine {
 
     void configure(int w, int h) {
         if (w != last_w || h != last_h) {
+            recurrence.reset();
             focus_plan = {};
             working_label.clear();
             density_label.clear();
@@ -1697,6 +1699,7 @@ struct AnyStudentEngine {
     }
 
     void reset_temporal() {
+        recurrence.reset();
         last_sync_input = {};
         recent.invalidate();
         hex.reset_state();
@@ -2046,7 +2049,10 @@ struct AnyStudentEngine {
         auto& e2 = *unified_engines[size_t(out_idx)];
         if (mixed) e2.configure(w, h);
         auto& S2 = e2.slot(0);
-        const bool can_reuse = allow_reuse && e1.is_pure() && e2.is_pure() &&
+        auto& nt=recurrence;
+        const bool conditioned=nt.begin(hex.unified_preset_tag=="preset-a",pidx,false,nt.frame,nt.at,
+                                         e1.is_pure() && e2.is_pure() && !pr.is_tile_ref,pair);
+        const bool can_reuse = !conditioned && allow_reuse && e1.is_pure() && e2.is_pure() &&
                                e1.fast_npu_lift() && e2.fast_npu_lift() && !legacy_bridge;
         const double front_start = now_ms();
         reused_sync_first_only = false;
@@ -2114,7 +2120,10 @@ struct AnyStudentEngine {
             }
         } else {
             if (power) power->activate(hex, pr);
-            e1.run_front_into(S1, src_bgra, w, h, pitch, in1, pool);
+            if(conditioned) {
+                e1.downsample_proxy(src_bgra,pitch,S1.proxy,pool);
+                e1.conditioned_front(S1,S1.proxy,S1.proxy,in1,pool,nt.pass[0]);
+            } else e1.run_front_into(S1, src_bgra, w, h, pitch, in1, pool);
         }
         if (!pr.is_2x || pr.pass2_idx < 0) {
             const double t0 = front_start;
@@ -2124,6 +2133,7 @@ struct AnyStudentEngine {
             if (can_reuse) last_sync_input = {pidx, hex.execution_serial};
             npu_calls.fetch_add(1, std::memory_order_relaxed);
             const double t2 = now_ms();
+            if(conditioned) nt.pass[0].publish(e1,S1.proxy,S1.proxy,out1,pool);
             e1.run_back_from(S1, out1, temporal, pool);
             const double t3 = now_ms();
             pack_ms = t1 - t0; qnn_ms = t2 - t1; dec_ms = t3 - t2;
@@ -2150,6 +2160,7 @@ struct AnyStudentEngine {
         }
         const double t2 = now_ms();
 
+        if(conditioned) nt.pass[0].publish(e1,S1.proxy,S1.proxy,out1,pool);
         double interp_ms = 0.0, lift2_ms = 0.0;
         const bool want_sub = (out_bridge_interp_ms != nullptr) || (out_bridge_lift2_ms != nullptr);
         if (same_pair && can_reuse) {
@@ -2165,7 +2176,8 @@ struct AnyStudentEngine {
                                           e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                                           u_proxy_hi, in2, pool, want_sub ? &interp_ms : nullptr,
                                           want_sub ? &lift2_ms : nullptr, legacy_bridge,
-                                          pidx==foveated_preset ? &focus_plan : nullptr);
+                                          pidx==foveated_preset ? &focus_plan : nullptr,
+                                          conditioned ? &nt.pass[1] : nullptr);
         }
         const double t3 = now_ms();
 
@@ -2174,6 +2186,7 @@ struct AnyStudentEngine {
         npu_calls.fetch_add(1, std::memory_order_relaxed);
         const double t4 = now_ms();
 
+        if(conditioned) nt.pass[1].publish(e2,u_proxy_hi,S2.proxy,out2,pool);
         e2.decode_pass2_total_edit(S2, u_proxy_hi, out2, temporal, pool);
         if (can_reuse) last_sync_input = {pidx, hex.execution_serial};
         const double t5 = now_ms();
@@ -2762,6 +2775,18 @@ struct ModelFamilyEntry {
 };
 
 struct OverlayState {
+    std::atomic<int> neural_family{-1};
+    // Preferences are owned by the UI thread. Workers only read neural::command.
+    overlay_extras::HistoryPreferences history;
+    bool history_lab=false;
+    void restore_history(overlay_extras::HistoryPreferences value) {
+        history=value;
+        if(history_lab) return;
+        for(int i=0;i<2;++i) {
+            const auto c=history.family[i];
+            neural::change(i,c.enabled?4:0,c.percent);
+        }
+    }
     std::atomic<bool> stop{false};
     HexEnTray tray;
     std::atomic<bool> enabled{true};
@@ -3085,6 +3110,7 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.image = st.image.load();
     e.foveation = st.foveation.load();
     e.local_motion = st.local_motion.load(std::memory_order_relaxed);
+    e.history = st.history;
     e.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(st.lock);
     const int fi = st.active_family_idx.load(std::memory_order_relaxed);
@@ -3112,6 +3138,7 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     st.image.store(prof.image);
     st.foveation.store(prof.foveation);
     st.local_motion.store(prof.local_motion, std::memory_order_release);
+    st.restore_history(prof.history);
     st.auto_preset.store(prof.auto_preset, std::memory_order_release);
     int new_fam = prev_fam;
     {
@@ -3187,6 +3214,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"foveation", overlay_extras::foveation_json(st.foveation.load())},
             {"hud_guard", st.hud_guard.load(std::memory_order_relaxed)},
             {"local_motion", st.local_motion.load(std::memory_order_relaxed)},
+            {"neural_history", st.history.to_json()},
             {"auto_preset", st.auto_preset.load(std::memory_order_relaxed)},
             {"app_profiles", profiles_j},
         };
@@ -4127,8 +4155,16 @@ struct AsyncTeacherRunner {
     double pending_capture_lead_ms = -1.0;
     // Host-clock times move under mu with the same submission and publication.
     // Staging redraws preserve the timestamp of the original captured pixels.
-    struct Timing { double source=0, published=0; };
+    using Timing = hexen::DeliveryTiming;
     Timing pending_time, ready_time, display_time;
+    void stamp_pending(double capture,double source,hexen::PairPolicy policy) {
+        pending_capture_ms=capture;
+        pending_time={source,(source>0 || policy==hexen::PairPolicy::Predictive) ? now_ms() : 0.};
+    }
+    void mark_taken() {
+        display_time=ready_time;
+        if(display_time.source>0) display_time.taken=now_ms();
+    }
     uint64_t finished_pending_seq = 0;
     // Only consume a result for the same staged image. A newer capture always
     // follows the normal submission path, even if the producer has caught up.
@@ -4176,6 +4212,8 @@ struct AsyncTeacherRunner {
     uint64_t pair_waits = 0, pair_hits = 0;
     double pair_wait_ms = 0;
     std::vector<double> pickup_ms;
+    uint64_t conditioned_inputs=0,unwarped_inputs=0,held_inputs=0;
+    double input_cost_ms=0;
     unsigned late_misses = 0, late_skip = 0;
     double late_wait_ms = 0.0;
 
@@ -4259,6 +4297,7 @@ struct AsyncTeacherRunner {
         pair_waits = pair_hits = 0;
         pair_wait_ms = 0;
         pickup_ms.clear();
+        conditioned_inputs=unwarped_inputs=held_inputs=0; input_cost_ms=0;
         late_wait_ms = 0;
         prod_pair_copy_ops = 0;
         prod_proxy_restore_copy_ops = 0;
@@ -4283,6 +4322,7 @@ struct AsyncTeacherRunner {
         uint64_t wait_n = 0, hit_n = 0, pair_n = 0, newer_n = 0;
         double held_ms = 0;
         std::vector<double> pickup;
+        Json history_stats;
         double wait_ms = 0.0;
         bool leg = false, reuse_h = false;
         {
@@ -4299,6 +4339,8 @@ struct AsyncTeacherRunner {
             newer_n = pair_hits;
             held_ms = pair_wait_ms;
             pickup = pickup_ms;
+            history_stats={{"conditioned",conditioned_inputs},{"reset",unwarped_inputs},
+                           {"held",held_inputs},{"worker_ms",input_cost_ms}};
             wait_n = late_checks;
             hit_n = late_hits;
             wait_ms = late_wait_ms;
@@ -4329,6 +4371,7 @@ struct AsyncTeacherRunner {
             {"local_motion_applied", alignment.applied},
             {"local_motion_ms_median", percentile(alignment.costs, 0.50)},
             {"local_motion_ms_p95", percentile(alignment.costs, 0.95)},
+            {"input_history",history_stats},
             {"pair_waits", pair_n}, {"pair_hits", newer_n}, {"pair_wait_ms", held_ms},
             {"pickup_ms_med", percentile(pickup, 0.5)}, {"pickup_ms_p95", percentile(pickup, 0.95)},
             {"gap_checks",gap_checks}, {"gap_presents",gap_presents},
@@ -4393,6 +4436,9 @@ struct AsyncTeacherRunner {
             uint64_t consumed_seq = 0;
             double last_infer_start_ms = 0.0;
             hexen::CorrectionCadence cadence;
+            neural::Sequence input_sequence; // This worker is the only reader and writer.
+            const bool predictive=st.pair_policy==hexen::PairPolicy::Predictive;
+            const bool extended=hexen::extended_cadence(st.pair_policy);
             auto& local_p1 = in_flight1;
             auto& local_p2 = in_flight2;
             std::vector<float> delta1, prod_edit, prod_proxy;
@@ -4411,12 +4457,14 @@ struct AsyncTeacherRunner {
                     Timing source_time;
                     double local_capture_ms = 0.0;
                     double local_capture_lead_ms = -1.0;
+                    double local_preparation_ms = 0;
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         for (;;) {
                             if (stop_req) break;
                             if (pause_req) {
                                 prior = {};
+                                input_sequence.reset();
                                 recent.invalidate();
                                 cadence = {};
                                 cached_idle.reset();
@@ -4438,14 +4486,15 @@ struct AsyncTeacherRunner {
                                         continue;
                                     }
                                 }
-                                const bool extended = st.pair_policy == hexen::PairPolicy::Cadence;
                                 const bool prefer_fresh = extended || st.pair_policy == hexen::PairPolicy::Always ||
                                     (st.pair_policy == hexen::PairPolicy::Auto &&
                                      alignment.prefer_fresh.load(std::memory_order_relaxed));
                                 if (prefer_fresh && cap_hz <= 0 && !st.legacy_async_copy.load() &&
                                     (st.temporal_reprojection || st.local_motion.load())) {
                                     const double start = now_ms();
-                                    const double delay = extended
+                                    const double delay = predictive
+                                        ? cadence.predicted_wait_ms(pending_seq, pending_capture_ms, pending_preset, start)
+                                        : extended
                                         ? cadence.fresh_wait_ms(pending_seq, pending_capture_ms, pending_preset, start)
                                         : cadence.wait_ms(pending_seq, pending_capture_ms, pending_preset, start);
                                     if (delay > 0) {
@@ -4454,7 +4503,9 @@ struct AsyncTeacherRunner {
                                                        [&] {return stop_req || pause_req || pending_seq != old;});
                                         if (stop_req || pause_req) continue;
                                         ++pair_waits;
-                                        pair_wait_ms += now_ms() - start;
+                                        const double waited=now_ms()-start;
+                                        pair_wait_ms += waited;
+                                        if(predictive) cadence.waited(waited,pending_seq!=old);
                                         if (pending_seq != old) ++pair_hits;
                                         else cadence.cooldown = 9;
                                     }
@@ -4473,11 +4524,13 @@ struct AsyncTeacherRunner {
                         consumed_seq = pending_seq;
                         source_time=pending_time;
                         local_capture_ms = pending_capture_ms;
+                        local_preparation_ms = source_time.queued-local_capture_ms;
                         local_capture_lead_ms = pending_capture_lead_ms;
                         temp_cur = temporal_val;
                     }
                     last_infer_start_ms = now_ms();
-                    cadence.submitted(consumed_seq, local_capture_ms, pidx, st.pair_policy == hexen::PairPolicy::Cadence);
+                    source_time.started=last_infer_start_ms;
+                    cadence.submitted(consumed_seq, local_capture_ms, pidx, extended);
                     const bool legacy_br = st.legacy_bridge.load(std::memory_order_relaxed);
                     const bool legacy_cp = st.legacy_async_copy.load(std::memory_order_relaxed);
                     const bool reuse_hist = (!legacy_cp) && st.reuse_published_history.load(std::memory_order_relaxed);
@@ -4505,7 +4558,11 @@ struct AsyncTeacherRunner {
                     out_gidx = pair ? pr.pass2_idx : pr.pass1_idx;
                     auto& output = *eng.unified_engines[size_t(out_gidx)];
                     const bool direct = fast_lift && e1.is_pure() && !legacy_cp;
-                    const bool cacheable = direct && reuse_hist && !legacy_br && output.is_pure();
+                    const bool cond=input_sequence.begin(hex.unified_preset_tag=="preset-a",pidx,true,
+                        consumed_seq,local_capture_ms,direct && !legacy_br && output.is_pure() && !pr.is_tile_ref,pair);
+                    auto& first=input_sequence.pass[0];
+                    auto& second=input_sequence.pass[1];
+                    const bool cacheable = !cond && direct && reuse_hist && !legacy_br && output.is_pure();
                     const auto& previous = output.prev_published();
                     // S1.proxy may be overwritten by the second lift. Keep the
                     // unmodified source for temporal decoding and publication.
@@ -4572,7 +4629,8 @@ struct AsyncTeacherRunner {
                         uint16_t* in1 = hex.unified_in_ptr(pr.pass1_idx, S1);
                         uint16_t* out1 = hex.unified_out_ptr(pr.pass1_idx, S1);
                         const double t0 = now_ms();
-                        if (direct) e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
+                        if(cond) e1.conditioned_front(S1,local_p1,local_p1,in1,npu_pool,first);
+                        else if (direct) e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
                         else e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
                         const double t1 = now_ms();
                         const CpuTimesMs qcpu0 = get_thread_cpu_times_ms();
@@ -4584,6 +4642,7 @@ struct AsyncTeacherRunner {
                         st.npu_calls.fetch_add(1, std::memory_order_relaxed);
                         const double t2 = now_ms();
                         p1_qnn_ms = t2 - t1;
+                        if(cond) first.publish(e1,local_p1,local_p1,out1,npu_pool);
                         if (legacy_cp) {
                             e1.run_back_from(S1, out1, temp_cur, npu_pool);
                             const double t3 = now_ms();
@@ -4621,7 +4680,8 @@ struct AsyncTeacherRunner {
                             hex.reused_graph_calls.fetch_add(1, std::memory_order_relaxed);
                             hex.reused_first_only.fetch_add(1, std::memory_order_relaxed);
                         } else {
-                            if (fast_lift && e1.is_pure()) {
+                            if(cond) e1.conditioned_front(S1,local_p1,local_p1,in1,npu_pool,first);
+                            else if (fast_lift && e1.is_pure()) {
                                 e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
                             } else {
                                 e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
@@ -4637,8 +4697,10 @@ struct AsyncTeacherRunner {
                             t2 = now_ms();
                             p1_qnn_ms = t2 - t1;
                         }
+                        if(cond) first.publish(e1,local_p1,local_p1,out1,npu_pool);
                         if (same_pair && direct && !legacy_br) {
-                            e2.lift_same_grid_pass2(S2, local_p1, out1, in2, npu_pool, &br_interp_ms, &br_lift2_ms);
+                            e2.lift_same_grid_pass2(S2, local_p1, out1, in2, npu_pool, &br_interp_ms, &br_lift2_ms,
+                                                    cond ? &second : nullptr);
                         } else {
                             if (fast_lift && e1.is_pure())
                                 e1.decode_raw_delta_grid_ptr(local_p1.data(), out1, delta1, npu_pool);
@@ -4648,7 +4710,8 @@ struct AsyncTeacherRunner {
                                                           e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                                                           baseline, in2, npu_pool,
                                                           &br_interp_ms, &br_lift2_ms, legacy_br,
-                                                          pidx==eng.foveated_preset ? &eng.focus_plan : nullptr);
+                                                          pidx==eng.foveated_preset ? &eng.focus_plan : nullptr,
+                                                          cond ? &second : nullptr);
                         }
                         if (st.rpc_polling_pass2_us >= 0) {
                             hex.set_rpc_polling_us_fast(uint32_t(st.rpc_polling_pass2_us));
@@ -4663,6 +4726,7 @@ struct AsyncTeacherRunner {
                         st.npu_calls.fetch_add(1, std::memory_order_relaxed);
                         const double t4 = now_ms();
                         p2_qnn_ms = t4 - t3;
+                        if(cond) second.publish(e2,baseline,S2.proxy,out2,npu_pool);
                         if (inspect) inputs[1]=S2.proxy;
                         if (legacy_cp) {
                             e2.decode_pass2_total_edit_into(S2, baseline, out2, temp_cur, S2.edit_grid, npu_pool,
@@ -4703,6 +4767,13 @@ struct AsyncTeacherRunner {
                         std::lock_guard<std::mutex> lk(mu);
                         const double lk0 = now_us();
                         ++ready_seq;
+                        if(cond) for(int j=0;j<(pair?2:1);++j) {
+                            const auto& p=input_sequence.pass[j];
+                            if(p.frozen) ++held_inputs;
+                            else if(p.active) ++conditioned_inputs;
+                            else ++unwarped_inputs;
+                            input_cost_ms+=p.cost.motion+p.cost.sample+p.cost.publication;
+                        }
                         if (legacy_cp) {
                             ready_edit.swap(prod_edit);
                             ready_proxy.swap(prod_proxy);
@@ -4714,7 +4785,8 @@ struct AsyncTeacherRunner {
                         inputs.swap(ready_inputs);
                         ready_out_gidx = out_gidx;
                         finished_pending_seq = consumed_seq;
-                        cadence.work = (pair || st.pair_policy == hexen::PairPolicy::Cadence) && !repeat ? now_ms() - last_infer_start_ms : 0;
+                        cadence.work = (pair || extended) && !repeat ? now_ms() - last_infer_start_ms : 0;
+                        if(predictive) cadence.completed(cadence.work,local_preparation_ms);
                         if (pickup_ms.size() < 20000 && !repeat && local_capture_ms > 0)
                             pickup_ms.push_back(last_infer_start_ms - local_capture_ms);
                         ready_capture_ms = local_capture_ms;
@@ -5028,8 +5100,11 @@ struct SessionTelemetry {
     };
     std::vector<Stages> stages;
     std::vector<double> input_ages,publication_delays;
+    std::vector<hexen::DeliveryTiming::Parts> deliveries;
     void record_delivery(double end,AsyncTeacherRunner::Timing timing,bool fresh) {
         if (timing.source<=0 || timing.published<timing.source || timing.published>end) return;
+        hexen::DeliveryTiming::Parts parts{};
+        if (deliveries.size()<90000 && timing.split(end,parts)) deliveries.push_back(parts);
         if (input_ages.size()<90000) input_ages.push_back(end-timing.source);
         if (fresh && publication_delays.size()<90000) publication_delays.push_back(end-timing.published);
     }
@@ -5085,6 +5160,25 @@ struct SessionTelemetry {
             return Json{{"n",values.size()},{"p50",percentile(values,.50)},{"p95",percentile(values,.95)}};
         };
         if (!input_ages.empty()) report["input_age"]=distribution(input_ages);
+        if (!deliveries.empty()) {
+            // Select by total age once. Summing independent p95s would mix
+            // different frames and overstate the contribution of rare stalls.
+            auto sorted=deliveries;
+            const size_t count=(sorted.size()+19)/20;
+            std::nth_element(sorted.begin(),sorted.begin()+count-1,sorted.end(),
+                [](const auto& a,const auto& b){return a.age()>b.age();});
+            hexen::DeliveryTiming::Parts mean{};
+            for (size_t i=0;i<count;++i) {
+                mean.prepare+=sorted[i].prepare/count;
+                mean.pending+=sorted[i].pending/count;
+                mean.producer+=sorted[i].producer/count;
+                mean.ready+=sorted[i].ready/count;
+                mean.display+=sorted[i].display/count;
+            }
+            report["oldest_5pct_mean"]={{"samples",sorted.size()},{"tail",count},
+                {"prepare",mean.prepare},{"pending",mean.pending},{"producer",mean.producer},
+                {"ready",mean.ready},{"display_and_reuse",mean.display},{"age",mean.age()}};
+        }
         if (!publication_delays.empty()) report["publication_to_present"]=distribution(publication_delays);
         report["future_timestamps"]=std::count_if(stages.begin(),stages.end(),
             [](const auto& s){return s.timestamp && s.source_offset<0;});
@@ -5289,6 +5383,8 @@ struct SessionTelemetry {
             {"qpc_frequency", qpc_frequency.QuadPart},
             {"resolution", {width, height}},
             {"pipeline_key",hex.pipeline_key},
+            {"neural_variant",neural::settings(hex.unified_preset_tag=="preset-a"?0:1,
+                neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()).variant},
             {"early_refresh",st.early_refresh},
             {"wgc_interval_policy",st.wgc_policy.load()},
             {"live_stages_ms",stage_report()},
@@ -5318,7 +5414,8 @@ struct SessionTelemetry {
                 {"fast_host_pipeline", st.fast_host_pipeline.load(std::memory_order_relaxed)},
                 {"temporal_reprojection", st.temporal_reprojection},
                 {"local_motion", st.local_motion.load()},
-                {"pair_policy", st.pair_policy == hexen::PairPolicy::Cadence ? "cadence" :
+                {"pair_policy", st.pair_policy == hexen::PairPolicy::Predictive ? "predictive" :
+                                st.pair_policy == hexen::PairPolicy::Cadence ? "cadence" :
                                 st.pair_policy == hexen::PairPolicy::Always ? "fresh" :
                                 st.pair_policy == hexen::PairPolicy::Off ? "off" : "auto"},
                 {"image", overlay_extras::image_json(st.image.load())},
@@ -5492,6 +5589,7 @@ bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
             std::lock_guard<std::mutex> g(st.lock);
             model = std::move(next);
             loaded_family_idx = requested;
+            st.neural_family.store(!model->hex.is_unified ? -1 : model->hex.unified_preset_tag=="preset-a"?0:1);
             st.foveated_preset.store(-1);
             st.pair_grids.clear();
             st.pair_center.clear();
@@ -5532,6 +5630,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         returnal_fast::ThreadPool pool(threads);
         int loaded_family_idx = st.active_family_idx.load(std::memory_order_acquire);
         auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 0, 0);
+        st.neural_family.store(!model->hex.is_unified ? -1 : model->hex.unified_preset_tag=="preset-a"?0:1);
         st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
         if (model->hex.is_unified && st.num_presets.load(std::memory_order_relaxed) == 0) {
             st.num_presets.store(int(model->hex.unified_presets.size()), std::memory_order_release);
@@ -5727,9 +5826,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     overlay_extras::ImageTuning image{};
                     foveated::Settings foveation{};
                     bool lens_only=false,lens_open=false;
+                    uint64_t history_command=0;
                     bool same_infer_cfg(const FrameConfigKey& o) const {
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
-                               passes == o.passes && sync == o.sync && foveation.same_geometry(o.foveation);
+                               passes == o.passes && sync == o.sync && history_command==o.history_command &&
+                               foveation.same_geometry(o.foveation);
                     }
                     bool operator==(const FrameConfigKey& o) const {
                         return same_infer_cfg(o) && lens_only==o.lens_only && lens_open==o.lens_open && foveation==o.foveation && strength == o.strength && boost_idx == o.boost_idx &&
@@ -6187,6 +6288,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const int passes_cur=requested_passes(lens_only);
                         if (prev_src_sig.empty() ||
                             st.snapshot_requested.load(std::memory_order_relaxed) ||
+                            neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()!=prev_cfg_key.history_command ||
                             pr_now != prev_cfg_key.preset ||
                             loaded_family_idx != prev_cfg_key.family ||
                             sync_cur != prev_cfg_key.sync ||
@@ -6573,7 +6675,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         boost_idx_cur, split_x, passes, split_mode_cur, xray_mode_cur,
                         (split_mode_cur >= 4 ? (cur_client_x / 2) : -1),
                         (split_mode_cur == 5 ? (cur_client_y / 2) : -1),
-                        use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open
+                        use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open,
+                        neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()
                     };
                     if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || prev_src_sig.empty()) {
                         if (hex.is_unified && (engine.foveated_preset>=0 ||
@@ -6819,7 +6922,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                  !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
                                 if (got_new_ready) {
                                     pipe.disp_inputs.swap(pipe.ready_inputs);
-                                    pipe.display_time=pipe.ready_time;
+                                    pipe.mark_taken();
                                     pipe.disp_effect = pipe.ready_effect;
                                     pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
                                     pipe.disp_seq = pipe.disp_effect->ready_seq;
@@ -6861,8 +6964,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                                         pipe.pending_preset = cur_preset;
                                     }
-                                    pipe.pending_time={staged_source,0};
-                                    pipe.pending_capture_ms = t_frame0;
+                                    pipe.stamp_pending(t_frame0,staged_source,st.pair_policy);
                                     pipe.pending_capture_lead_ms = capture_lead;
                                     ++pipe.pending_seq;
                                     pipe.temporal_val = temporal;
@@ -6890,8 +6992,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                                     pipe.pending_preset = cur_preset;
                                 }
-                                pipe.pending_time={staged_source,0};
-                                pipe.pending_capture_ms = t_frame0;
+                                pipe.stamp_pending(t_frame0,staged_source,st.pair_policy);
                                 pipe.pending_capture_lead_ms = capture_lead;
                                 ++pipe.pending_seq;
                                 submitted_seq = pipe.pending_seq;
@@ -6923,7 +7024,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 got_new_ready = (pipe.ready_seq > pipe.disp_seq && !pipe.ready_edit.empty());
                                 if (got_new_ready) {
                                     pipe.disp_inputs.swap(pipe.ready_inputs);
-                                    pipe.display_time=pipe.ready_time;
+                                    pipe.mark_taken();
                                     pipe.disp_edit = pipe.ready_edit;
                                     pipe.disp_proxy = pipe.ready_proxy;
                                     pipe.disp_out_gidx = pipe.ready_out_gidx;
@@ -6939,7 +7040,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                  !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
                                 if (got_new_ready) {
                                     pipe.disp_inputs.swap(pipe.ready_inputs);
-                                    pipe.display_time=pipe.ready_time;
+                                    pipe.mark_taken();
                                     pipe.disp_effect = pipe.ready_effect;
                                     pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
                                     pipe.disp_seq = pipe.disp_effect->ready_seq;
@@ -7205,6 +7306,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 st.set_toast("Computing " + hex.unified_presets[size_t(pidx)].short_label + " on Hexagon V81...");
                                 if (st.panel_ptr) st.panel_ptr->repaint();
                             }
+                            engine.recurrence.at=t_frame0;
                             out_gidx = engine.run_unified_infer_sync(
                                 pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
                                 pack_ms, qnn_ms, dec_ms, st.npu_calls,
@@ -9643,7 +9745,29 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         engine.set_foveation(requested,async_cadence_fps<=0,1,foveation);
         const int pidx=engine.foveated_preset>=0 ? engine.foveated_preset : requested;
         engine.reset_temporal();
+        auto& nt=engine.recurrence;
+        nt.replay=true;
+        const Json cfg=job.value("neural_history",Json::object());
+        nt.experiment={};
+        auto& hc=nt.experiment;
+        hc.lab=true;
+        hc.hold=cfg.value("hold_static",false);
+        hc.variant=cfg.value("variant",0);
+        hc.strength=cfg.value("strength",.5f);
+        hc.motion=cfg.value("motion",-1);
+        hc.sampler=cfg.value("sampler",-1);
+        hc.source=cfg.value("source",0);
+        hc.precision=cfg.value("precision",0);
+        hc.threshold=cfg.value("threshold",.055f);
+        hc.max_age=cfg.value("max_age",100.f);
+        hc.fb=cfg.value("fb",false);
+        hc.fault=cfg.value("fault",0);
+        hc.fault_frame=cfg.value("fault_frame",-1);
+        hc.perturb=cfg.value("perturb",.04f);
+        hc.validate();
         const auto& pr = engine.working(pidx);
+        if(hc.variant && (pr.is_tile_ref || !(source_fps>0)))
+            throw std::runtime_error("Neural history requires a real-time grid and positive source FPS");
         const int out_gidx = (pr.is_2x && pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
         auto& eo = *engine.unified_engines[size_t(out_gidx)];
 
@@ -9673,6 +9797,10 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 ifs.seekg(0);
                 ifs.read(reinterpret_cast<char*>(src_buf.data()), std::streamsize(frame_bytes));
             }
+            nt.frame=fj.value("source_id",uint64_t(fidx+1));
+            nt.at=fj.value("source_ms",1000.*fidx/std::max(1.,double(source_fps)));
+            if(!nt.frame || !std::isfinite(nt.at) || nt.at<0) throw std::runtime_error("Invalid source clock");
+            if(fj.value("history_reset",false)) nt.reset();
             if (reset_per_frame) engine.reset_temporal();
 #ifdef HEXEN_FIDELITY
             if (fj.contains("previous")) {
@@ -9765,6 +9893,12 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 write(".edit",slot.edit_grid.data(),slot.edit_grid.size()*4);
                 write(".alpha",eo.trace_alpha.data(),eo.trace_alpha.size()*4);
                 write(".history",&eo.trace_history,1);
+                if(nt.enabled) {
+                    const auto& s=nt.pass[0];
+                    write(".neural",s.neural.data(),s.neural.size()*4);
+                    write(".confidence",s.confidence.data(),s.confidence.size()*4);
+                    write(".flow",s.field.data(),s.field.size()*sizeof(neural::Flow));
+                }
             }
 #endif
             if (study) {
@@ -9789,10 +9923,25 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 {"shift_dy", aligned.dy},
                 {"qnn_ms", q_ms},
                 {"bridge_ms", bridge_ms},
+                {"input_and_bridge_ms",async_cadence_fps>0 ? Json(nullptr) : Json(p_ms)},
+                {"decode_and_history_ms",async_cadence_fps>0 ? Json(nullptr) : Json(d_ms)},
                 {"processing_ms",async_cadence_fps>0 ? Json(nullptr) : Json(p_ms+q_ms+d_ms+c_ms)},
                 {"compose_ms", c_ms},
                 {"out_fnv64", hex64(fnv1a_64(dst_buf.data(), frame_bytes))},
             });
+            if(nt.enabled && npu_c.load()) {
+                Json passes=Json::array();
+                for(int j=0;j<(pr.is_2x?2:1);++j) {
+                    const auto& s=nt.pass[j];
+                    double sum=0;
+                    for(float v:s.confidence) sum+=v;
+                    passes.push_back({{"source_id",s.id},{"prior_id",s.prior},{"age_ms",s.prior?s.age:0},
+                        {"active",s.active},{"mean_confidence",sum/std::max<size_t>(1,s.confidence.size())},
+                        {"dx",s.gx},{"dy",s.gy},{"motion_ms",s.cost.motion},{"sample_ms",s.cost.sample},
+                        {"lift_ms",s.cost.lift},{"publish_ms",s.cost.publication}});
+                }
+                job_frames.back()["neural_history"]=passes;
+            }
             ++fidx;
         }
         Json comparison=Json::object();
@@ -10102,6 +10251,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                 got_new_ready = (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
                                             !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
                 if (got_new_ready) {
+                    pipe.mark_taken();
                     pipe.disp_effect = pipe.ready_effect;
                     pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
                     pipe.disp_seq = pipe.disp_effect->ready_seq;
@@ -10138,7 +10288,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                     pipe.pending_proxy.swap(pipe.disp_proxy_scratch);
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pidx;
-                    pipe.pending_capture_ms = t_frame0;
+                    pipe.stamp_pending(t_frame0,t_frame0,st.pair_policy);
                     ++pipe.pending_seq;
                     pipe.temporal_val = temporal;
                 }
@@ -10155,7 +10305,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             pipe.pending_proxy.swap(pipe.disp_proxy_scratch);
             pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
             pipe.pending_preset = pidx;
-            pipe.pending_capture_ms = t_frame0;
+            pipe.stamp_pending(t_frame0,t_frame0,st.pair_policy);
             ++pipe.pending_seq;
             pipe.temporal_val = temporal;
             lk.unlock();
@@ -10171,6 +10321,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             if (legacy_async_copy) {
                 got_new_ready = (pipe.ready_seq > pipe.disp_seq && !pipe.ready_edit.empty());
                 if (got_new_ready) {
+                    pipe.mark_taken();
                     pipe.disp_edit = pipe.ready_edit;
                     pipe.disp_proxy = pipe.ready_proxy;
                     pipe.disp_out_gidx = pipe.ready_out_gidx;
@@ -10183,6 +10334,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                 got_new_ready = (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
                                  !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
                 if (got_new_ready) {
+                    pipe.mark_taken();
                     pipe.disp_effect = pipe.ready_effect;
                     pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
                     pipe.disp_seq = pipe.disp_effect->ready_seq;
@@ -10225,6 +10377,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             if (warmed) {
                 tel.record_wgc_timestamps({t_frame0});
                 tel.record_alignment(aligned,got_new_ready);
+                if(aligned.accept) tel.record_delivery(tp1,pipe.display_time,got_new_ready && hex_ms>0);
                 tel.record_present(S_OK, true, pipe.disp_seq, age_ms, hex_ms, comp_ms, 0.0, -1.0, !aligned.accept);
                 tel.quality.measure(dst_bgra.data(),fnum);
                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
@@ -12471,6 +12624,8 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         st.deadline_hz.store(90);
         st.folded_strips.store(3); // restart must restore only the ticker fold
         st.current_app_exe = "returnal-win64-shipping.exe";
+        st.history.family[0]={true,25};
+        st.history.family[1]={false,75};
         st.foveation.store(foveated::Settings{true,58,62,-4,6,true,true,foveated::Pair::Mixed});
         st.current_app_pinned = true;
         save_overlay_prefs(st);
@@ -12492,7 +12647,10 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             const auto p_ret = overlay_extras::AppProfileEntry::from_json(loaded_prefs["app_profiles"]["returnal-win64-shipping.exe"]);
             const auto p_np = overlay_extras::AppProfileEntry::from_json(loaded_prefs["app_profiles"]["notepad.exe"]);
             apply_app_profile(st, "notepad.exe", p_np);
-            const bool bypassed = !st.enabled.load() && st.deadline_hz.load() == 0;
+            const auto saved_history=overlay_extras::HistoryPreferences::read(loaded_prefs);
+            const bool bypassed = !st.enabled.load() && st.deadline_hz.load() == 0 &&
+                saved_history.family[0].enabled && saved_history.family[0].percent==25 &&
+                !st.history.family[0].enabled && neural::settings(0,neural::command[0].load()).variant==0;
             st.startup_bypass=true;
             apply_app_profile(st, "returnal-win64-shipping.exe", p_ret);
             save_overlay_prefs(st);
@@ -12519,7 +12677,16 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
                 read_json(st.prefs_path).at("app_profiles").at(st.current_app_exe));
             roundtrip_ok = roundtrip_ok && st.active_family_idx.load() == 1 &&
                 st.active_preset_idx.load() == trial_preset && again.family_id == p_ret.family_id &&
-                again.preset_id == p_ret.preset_id;
+                again.preset_id == p_ret.preset_id && again.history.family[0].enabled &&
+                !again.history.family[1].enabled && again.history.family[1].percent==75 &&
+                neural::settings(0,neural::command[0].load()).variant==4 &&
+                neural::settings(1,neural::command[1].load()).variant==0;
+            const auto before=neural::command[0].load();
+            st.history_lab=true;
+            st.restore_history({});
+            roundtrip_ok=roundtrip_ok && neural::command[0].load()==before;
+            st.history_lab=false;
+            st.restore_history({});
         }
         const bool shell_ignored = overlay_extras::is_ignored_shell_exe("explorer.exe") &&
                                    !overlay_extras::is_ignored_shell_exe("returnal-win64-shipping.exe");
@@ -13153,6 +13320,7 @@ static fs::path tray_first_run() {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    bool neural_lab=false;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     fs::path hexagon_dir;
@@ -13343,6 +13511,31 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-park-bypass") park_bypass = false;
             else if (arg == L"--fast-host-pipeline") fast_host_pipeline = true;
             else if (arg == L"--no-fast-host-pipeline") fast_host_pipeline = false;
+            else if (arg==L"--neural-lab") neural_lab=true;
+            else if (arg==L"--neural-history-a" || arg==L"--neural-history-b") {
+                const std::wstring value=need();
+                if(value.size()!=2 || value[0]!=L'T' || value[1]<L'0' || value[1]>L'6')
+                    throw std::runtime_error("Expected T0 through T6");
+                neural::startup[arg.back()==L'a'?0:1].variant=value[1]-L'0';
+                neural_lab=true;
+            }
+            else if(arg==L"--neural-strength" || arg==L"--neural-threshold" || arg==L"--neural-age-ms") {
+                neural_lab=true;
+                float value=std::stof(need());
+                for(auto& c:neural::startup) {
+                    if(arg==L"--neural-strength") c.strength=value;
+                    if(arg==L"--neural-threshold") c.threshold=value;
+                    if(arg==L"--neural-age-ms") c.max_age=value;
+                }
+            }
+            else if(arg==L"--neural-motion" || arg==L"--neural-sampler") {
+                neural_lab=true;
+                const std::wstring value=need();
+                for(auto& c:neural::startup) {
+                    if(arg==L"--neural-motion") c.motion=value==L"same"?0:value==L"global"?1:value==L"local"?2:-2;
+                    else c.sampler=value==L"linear"?0:value==L"catmull"?1:-2;
+                }
+            }
             else if (arg == L"--temporal-reprojection") temporal_reprojection = true;
             else if (arg == L"--fast-npu-lift") fast_npu_lift = true;
             else if (arg == L"--no-fast-npu-lift") fast_npu_lift = false;
@@ -13394,6 +13587,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--early-refresh") early_refresh = true;
             else if (arg == L"--no-early-refresh") early_refresh = false;
+            else if (arg == L"--predict-cadence") pair_policy = hexen::PairPolicy::Predictive;
             else if (arg == L"--fresh-cadence") pair_policy = hexen::PairPolicy::Cadence;
             else if (arg == L"--fresh-pair") pair_policy = hexen::PairPolicy::Always;
             else if (arg == L"--no-fresh-pair") pair_policy = hexen::PairPolicy::Off;
@@ -13468,6 +13662,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        for(const auto& c:neural::startup) c.validate();
         if (tray_mode && hexagon_dir.empty()) {
             if (argc == 1) FreeConsole();
             hexagon_dir = tray_default_bundle();
@@ -13600,6 +13795,7 @@ int wmain(int argc, wchar_t** argv) {
         st.deadline_override = explicit_deadline;
         st.explicit_family = explicit_family;
         st.use_prefs = use_prefs;
+        st.history_lab=neural_lab;
         if (benchmark_calibration && (use_prefs || !auto_preset || session_log_path.empty() || session_seconds<=0))
             throw std::runtime_error("Calibration benchmarking requires a timed session, Auto and --no-prefs");
         st.benchmark_calibration=benchmark_calibration;
@@ -13630,6 +13826,7 @@ int wmain(int argc, wchar_t** argv) {
                 st.folded_strips.store(unified_panel::startup_folds(pj.value("folded_strips",0)));
                 st.image.store(overlay_extras::read_image(pj));
                 st.foveation.store(overlay_extras::read_foveation(pj));
+                st.history=overlay_extras::HistoryPreferences::read(pj);
                 if (!has_hud_arg) hud_guard = pj.value("hud_guard", hud_guard);
                 if (!has_motion_arg) local_motion = pj.value("local_motion", false);
                 if (!has_auto_arg) auto_preset = pj.value("auto_preset", auto_preset);
@@ -13643,6 +13840,7 @@ int wmain(int argc, wchar_t** argv) {
             } catch (...) {}
         }
 
+        st.restore_history(st.history);
         // Timed measurements still exercise the effect unattended.
         if (!explicit_start && !tray_mode && !session_log_path.empty() && session_seconds>0) start_on=true;
         st.startup_bypass=!start_on;
@@ -13876,6 +14074,29 @@ int wmain(int argc, wchar_t** argv) {
                 const bool ok = GetSystemPowerStatus(&status) != FALSE;
                 st.live_ac.store(ok && status.ACLineStatus <= 1 ? int(status.ACLineStatus) : -1);
                 st.live_battery.store(ok && status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
+            };
+            hooks.history_lab=neural_lab;
+            hooks.history_map=[&st]() {
+                const int family=st.neural_family.load();
+                if(family<0) return std::vector<float>{};
+                return neural::monitors[family].read(neural::command[family].load());
+            };
+            hooks.get_history=[&st]() -> std::pair<int,int> {
+                const int family=st.neural_family.load();
+                if(family<0 || st.family_switching.load() || (!st.sync_mode.load() && (st.legacy_async_copy.load() ||
+                    st.legacy_bridge.load() || !st.fast_npu_lift.load()))) return {-1,0};
+                const auto s=neural::settings(family,neural::command[family].load());
+                return {s.variant,int(std::lround(100*s.strength))};
+            };
+            hooks.set_history=[&st](int variant,int percent) {
+                const int family=st.neural_family.load();
+                if(family<0 || st.family_switching.load()) return;
+                neural::change(family,variant,percent);
+                st.notify_worker();
+                if(!st.history_lab) {
+                    st.history.family[family]={variant==4,percent};
+                    save_overlay_prefs(st);
+                }
             };
             hooks.get_family = [&st]() { return st.active_family_idx.load(std::memory_order_relaxed); };
             hooks.set_family = [&st](int idx) {

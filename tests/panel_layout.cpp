@@ -172,6 +172,53 @@ struct PanelProbe {
             assert(output==reference);
         }
     }
+    static void parking(OverlayControlPanel& p) {
+        RECT origin{};
+        GetWindowRect(p.hwnd(),&origin);
+        for(RECT area:{RECT{0,0,2880,1710},RECT{-1920,-1080,0,-48},RECT{52,0,1366,768}}) {
+            for(int scale:{1,3}) {
+                p.lens_.scale=scale;
+                RECT r{area.left-50,area.bottom+300,0,0};
+                p.fit_in(r,area);
+                assert(r.top+OverlayControlPanel::parked_h==area.bottom);
+                assert(r.bottom>area.bottom && r.left>=area.left && r.right<=area.right);
+                auto glass=LensShape::fit(p.panel_width(),scale,area.right-area.left,p.lens_room(area));
+                assert(r.top-glass.cy>=area.top);
+                p.fit_in(r,area,true);
+                assert(r.bottom+p.reserved_tail()<=area.bottom);
+            }
+        }
+        p.lens_.scale=1;
+        const RECT area=PanelStrip::panel_area(origin);
+        RECT parked=origin;
+        OffsetRect(&parked,0,area.bottom-2-origin.top);
+        SendMessageW(p.hwnd(),WM_MOVING,0,reinterpret_cast<LPARAM>(&parked));
+        SetWindowPos(p.hwnd(),nullptr,parked.left,parked.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
+        SendMessageW(p.hwnd(),WM_EXITSIZEMOVE,0,0);
+        assert(p.parked_ && !p.marquee_.shown());
+        DWORD mode=0;
+        assert(GetWindowDisplayAffinity(p.hwnd(),&mode) && mode==WDA_EXCLUDEFROMCAPTURE);
+        if(p.visible_) {
+            RECT glass{};
+            assert(p.lens_.shown() && GetWindowRect(p.lens_.window,&glass));
+            assert(glass.bottom==parked.top);
+        }
+        HRGN clip=CreateRectRgn(0,0,0,0);
+        assert(GetWindowRgn(p.hwnd(),clip)==SIMPLEREGION);
+        assert(PtInRegion(clip,10,OverlayControlPanel::parked_h-1));
+        assert(!PtInRegion(clip,10,OverlayControlPanel::parked_h));
+        DeleteObject(clip);
+        const auto pt=MAKELPARAM(parked.left+p.panel_width()/2,parked.top+46);
+        assert(SendMessageW(p.hwnd(),WM_NCHITTEST,0,pt)==HTCAPTION);
+        RECT raise{};
+        assert(p.find_button("Raise",raise));
+        SendMessageW(p.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(raise.left+5,raise.top+5));
+        assert(!p.parked_ && !p.clip_h_ && !p.find_button("Raise",raise));
+        RECT back{};
+        GetWindowRect(p.hwnd(),&back);
+        assert(back.bottom+p.reserved_tail()<=area.bottom);
+        SetWindowPos(p.hwnd(),nullptr,origin.left,origin.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
+    }
     static void visible_strips(OverlayControlPanel& p,LensFeed& feed) {
         auto& l=p.lens_;
         auto& m=p.marquee_;
@@ -191,6 +238,8 @@ struct PanelProbe {
             }
         };
         p.show(true);
+        check(true);
+        parking(p);
         check(true);
         std::vector<uint8_t> sample(20*20*4,130);
         const auto t=GetTickCount64();
@@ -322,10 +371,11 @@ struct PanelProbe {
             assert(SendMessageW(win,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE);
         }
         // The test stays off screen. Paint both owned windows to one synthetic DIB.
-        auto render=[&](const char* file) {
+        auto render=[&](const char* file,bool parked=false) {
             if(root.empty()) return;
             const auto size=LensShape::fit(p.panel_width(),l.scale,2880,1142);
-            int w=size.cx,glass_h=size.cy,h=p.panel_height()+glass_h+PanelStrip::tape_h;
+            int w=size.cx,glass_h=size.cy;
+            int h=glass_h+(parked ? OverlayControlPanel::parked_h : p.panel_height()+PanelStrip::tape_h);
             HDC dc=CreateCompatibleDC(nullptr);
             BITMAPINFO bi{};
             bi.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
@@ -343,7 +393,10 @@ struct PanelProbe {
                 pix[i]+=((18*inv/255)<<16)|((27*inv/255)<<8)|(42*inv/255);
             }
             SetViewportOrgEx(dc,inset,glass_h,nullptr);
+            const bool was_parked=p.parked_;
+            p.parked_=parked;
             p.paint(dc);
+            p.parked_=was_parked;
             SetViewportOrgEx(dc,inset,glass_h+p.panel_height(),nullptr);
             m.paint(dc,p.panel_width(),PanelStrip::tape_h);
             GdiFlush();
@@ -393,6 +446,7 @@ struct PanelProbe {
         m.select_message();
         assert(m.message.find("Lens only")!=std::string::npos);
         render("LensOnly.png");
+        render("Parked.png",true);
         if(!root.empty()) {
             const auto saved=l.frame;
             l.scale=3;
@@ -408,6 +462,7 @@ struct PanelProbe {
             l.frame.origin=0;
             assert(l.frame.at(size.cx/2,size.cy/2)==saved.at(center_x,center_y));
             render("LensOnly3x.png");
+            render("Parked3x.png",true);
             l.frame=saved;
             l.scale=1;
         }
@@ -495,6 +550,10 @@ struct PanelProbe {
         assert(!feed.read(sample));
     }
 
+    static void set_lab(OverlayControlPanel& p,bool lab) {
+        p.hooks_.history_lab=lab;
+        p.reflow();
+    }
     static void check(OverlayControlPanel& p,const std::filesystem::path& file) {
         assert(p.shows_power()==(p.mini_mode_ || p.marquee_.shown() || (!p.compact_ && p.page_==OverlayControlPanel::BtnKind::Tools)));
         for(size_t i=0;i<p.buttons_.size();++i) {
@@ -545,6 +604,29 @@ int wmain(int argc,wchar_t** argv) {
         assert(startup_folds(saved,true)==(saved|1));
     }
     hooks.lens_feed=&feed;
+    using Profile=overlay_extras::AppProfileEntry;
+    auto profile=Profile::from_json(overlay_extras::Json::object());
+    assert(!profile.history.family[0].enabled && profile.history.family[0].percent==25);
+    profile.history.family[0]={true,50};
+    profile.history.family[1]={false,75};
+    auto restored=Profile::from_json(profile.to_json()).history;
+    assert(restored.family[0].enabled && restored.family[0].percent==50);
+    assert(!restored.family[1].enabled && restored.family[1].percent==75);
+    auto bad=profile.to_json();
+    bad["neural_history"]["a"]["percent"]=101;
+    bad["neural_history"]["b"]["enabled"]="yes";
+    restored=Profile::from_json(bad).history;
+    for(auto c:restored.family) assert(!c.enabled && c.percent==25);
+    int history_mode=0,history_mix=25,history_changes=0;
+    hooks.get_history=[&] {return std::make_pair(history_mode,history_mix);};
+    hooks.set_history=[&](int mode,int pct) {
+        history_mode=mode; history_mix=pct; ++history_changes;
+    };
+    hooks.history_map=[] {
+        std::vector<float> map(48*24);
+        for(int i=0;i<48*24;++i) map[i]=(i%48)/47.f;
+        return map;
+    };
     int folds=0;
     hooks.save_folds=[&](int mask){folds=mask;};
     PanelTelemetry t;
@@ -562,7 +644,7 @@ int wmain(int argc,wchar_t** argv) {
     bool single=false;
     hooks.get_sync=[&] {return single;};
     hooks.get_family=[&] {return single ? 1 : 0;};
-    hooks.get_preset=[&] {return single ? 3 : 9;};
+    hooks.get_preset=[&] {return single ? (t.foveated_preset<0 ? 1 : 3) : 9;};
     foveated::Settings focus{true};
     focus.pair=foveated::Pair::Balanced;
     hooks.get_foveation=[&] {return focus;};
@@ -590,6 +672,10 @@ int wmain(int argc,wchar_t** argv) {
     p.create(GetModuleHandleW(nullptr),presets,{{"b","Preset B"},{"a","Preset A"},
            {"b4k","Preset B 4K"},{"a4k","Preset A 4K"}},std::move(hooks),false);
     assert(p.hwnd());
+    PanelProbe::parking(p);
+    p.toggle_compact();
+    PanelProbe::parking(p);
+    p.toggle_compact();
     if(argc==3 && std::wstring(argv[2])==L"--live") PanelProbe::visible_strips(p,feed);
     auto click=[&](const char* name) {
         RECT r{};
@@ -636,7 +722,36 @@ int wmain(int argc,wchar_t** argv) {
             t.sustained_tops=0;
             assert(before!=p.debug_paint_signature());
             render("IdlePower");
+            click("Neural history"); assert(history_mode==4 && history_mix==25);
+            for(const int strength:{50,75,100,25}) {
+                click((std::to_string(strength)+"%").c_str());
+                assert(history_mode==4 && history_mix==strength);
+            }
+            click("Neural history"); assert(history_mode==0 && history_mix==25);
+            click("50%"); assert(history_mode==0 && history_mix==50);
+            click("Neural history"); assert(history_mode==4 && history_mix==50);
+            click("25%");
+            click("History map"); render("History");
+            click("History map");
+            PanelProbe::set_lab(p,true);
+            click("History mode"); assert(history_mode==5);
+            click("History strength"); assert(history_mix==50);
+            int changes=history_changes;
+            click("Reset history"); assert(history_changes==changes+1 && history_mode==5);
+            render("Lab");
+            PanelProbe::set_lab(p,false);
+            history_mode=4;
+            history_mix=25;
             t.sustained_tops=31.5;
+            const auto previous=t;
+            t.foveated_preset=-1;
+            single=true;
+            render("ToolsSync");
+            p.toggle_compact();
+            render("CompactSync");
+            p.toggle_compact();
+            single=false;
+            t=previous;
         }
         render(name);
         if(std::string(name)!="Models") {
@@ -655,6 +770,8 @@ int wmain(int argc,wchar_t** argv) {
     click("Ticker"); assert(folds==3);
     render("Folded");
     click("Compact"); render("Compact");
+    click("Neural history"); assert(history_mode==0);
+    click("Neural history"); assert(history_mode==4 && history_mix==25);
     click("Lens"); assert(folds==2);
     click("Ticker"); assert(folds==0);
     p.set_mini_mode(true); render("Pill");

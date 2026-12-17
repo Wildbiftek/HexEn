@@ -1,5 +1,7 @@
 # Camera pans and Hexagon attention
 
+[Neural history](NEURAL_HISTORY.md) covers input lanes 7–9 and the independent per-pass history used before inference. The display alignment experiments below address a separate stage.
+
 The [global attention options and Swin results](ATTENTION_MODES.md) extend
 the isolated experiments below to full-model execution and proxy RGB comparisons.
 
