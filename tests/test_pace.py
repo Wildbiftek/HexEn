@@ -13,11 +13,15 @@ class PaceTests(unittest.TestCase):
     def test_cooperative_budget_and_band_ownership(self):
         from scripts.run_universal_overlay import COMPILER
         compiler = COMPILER if COMPILER.is_file() else shutil.which("c++")
+        # The Windows runner's generic clang++ can lag its installed MSVC STL.
+        # Prefer MinGW's matched compiler and headers for this host-only test.
+        if os.name == "nt" and not os.environ.get("HEXEN_CXX") and COMPILER.stem.lower() == "clang++":
+            compiler = shutil.which("g++") or compiler
         if not compiler:
             self.skipTest("No native C++ compiler")
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / ("budget.exe" if os.name == "nt" else "budget")
-            flags = ["-static"] if os.name == "nt" else ["-pthread"]
+            flags = ["-static", "-DNOMINMAX"] if os.name == "nt" else ["-pthread"]
             subprocess.run([compiler, "-std=c++17", "-O2", *flags,
                             Path(__file__).with_name("shared_budget.cpp"), "-o", exe], check=True)
             subprocess.run([exe], check=True, timeout=30)
