@@ -1873,9 +1873,7 @@ public:
             else prepare_compose_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
         }
 
-        pool.parallel_for([&](int band, int bands) {
-            int y0 = (src_h_ * band) / bands;
-            int y1 = (src_h_ * (band + 1)) / bands;
+        pool.compose_rows(src_h_, [&](int band, int y0, int y1) {
             if (clip_loupe) {
                 auto raw_row = [&](int y) {
                     post_view->apply_row_neon(y, src_w_, src_bgra + size_t(y) * src_pitch,
@@ -2492,9 +2490,7 @@ public:
             else prepare_compose_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
         }
 
-        pool.parallel_for([&](int band, int bands) {
-            int y0 = (src_h_ * band) / bands;
-            int y1 = (src_h_ * (band + 1)) / bands;
+        pool.compose_rows(src_h_, [&](int band, int y0, int y1) {
             if (clip_loupe) {
                 auto raw_row = [&](int y) {
                     post_view->apply_row_rgba16f(y, src_w_, src_f16 + size_t(y) * size_t(src_pitch),

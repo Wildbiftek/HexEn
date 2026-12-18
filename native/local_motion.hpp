@@ -203,6 +203,8 @@ public:
         blocks_=0;
         if (w<48 || h<48 || ref.size()!=size_t(w)*h*3 || delta.size()!=ref.size() ||
             cur.size()!=ref.size()) return false;
+        // An exact retained frame has zero residual in every tile.
+        if (cur.data()==ref.data() && !gx && !gy) return false;
         const int stride=3*w, rows=(h+tile-1)/tile, cols=(w+tile-1)/tile;
         strips_.assign(rows,{});
         grid_.assign(size_t(rows)*size_t(cols),{});

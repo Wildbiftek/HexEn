@@ -35,6 +35,10 @@ static void require_switch(bool ok, const char* msg) {
 // Synthetic SM2 data. Never create or alter the real HWiNFO mapping.
 static void check_tray() {
     using T = HexEnTray;
+    require_switch(T::interactive(false,0,0,false) && T::interactive(true,0,0,false)
+                   && T::interactive(false,0,0,true), "missing interactive notification icon");
+    require_switch(!T::interactive(false,5,0,false) && !T::interactive(false,0,10,true),
+                   "timed probe claimed the interactive tray");
     std::atomic<bool> enabled{false};
     std::vector<T::Action> actions;
     auto note = [&](T::Action a){ actions.push_back(a); };
@@ -214,6 +218,8 @@ static void check_local_motion_control(const fs::path& root) {
     state.current_app_exe = "test-motion.exe";
     state.current_app_pinned = true;
     auto& enabled = state.local_motion;
+    require_switch(enabled, "local motion default");
+    enabled=false; // exercise the off-to-on transition first
     bool sync = true;
     hooks.get_local_motion = [&] { return enabled.load(); };
     hooks.set_local_motion = [&](bool v) { enabled = v; save_overlay_prefs(state); };
@@ -247,7 +253,47 @@ static void check_local_motion_control(const fs::path& root) {
     apply_app_profile(state, state.current_app_exe, P::from_json(saved.at("app_profiles").at(state.current_app_exe)));
     require_switch(enabled, "profile lost motion selection");
     apply_app_profile(state, "legacy.exe", P::from_json(Json::object()));
-    require_switch(!enabled, "legacy profile enabled local motion");
+    require_switch(enabled, "legacy profile lost the local motion default");
+}
+
+static void check_sync_override(const fs::path& root) {
+    for (bool requested : {false,true}) {
+        OverlayState st;
+        st.prefs_path=root/"sync_prefs.json";
+        st.saved_sync=!requested;
+        st.sync_override=true;
+        st.sync_mode=requested;
+        st.current_app_exe="profile.exe";
+        st.current_app_pinned=true;
+        auto& profile=st.app_profiles[st.current_app_exe];
+        profile.sync_mode=!requested;
+        profile.strength_pct=85;
+        apply_app_profile(st,st.current_app_exe,profile);
+        require_switch(st.sync_mode==requested && st.strength_pct==85,"mode override lost or other profile settings skipped");
+        save_overlay_prefs(st);
+        const auto saved=read_json(st.prefs_path);
+        require_switch(saved.at("sync_mode")==!requested &&
+                       saved.at("app_profiles").at(st.current_app_exe).at("sync_mode")==!requested,
+                       "launch override leaked to disk");
+        st.current_app_exe="other.exe";
+        st.current_app_pinned=false;
+        st.monitor_mode=true;
+        toggle_pin_current_app(st);
+        require_switch(st.app_profiles.at("other.exe").sync_mode==!requested,"pin leaked temporary override");
+        st.current_app_exe="new.exe";
+        st.current_app_pinned=false;
+        st.monitor_mode=false;
+        save_overlay_prefs(st);
+        require_switch(st.app_profiles.at(st.current_app_exe).sync_mode==!requested,
+                       "new profile inherited temporary override");
+        st.select_sync(!requested);
+        st.select_sync(requested);
+        save_overlay_prefs(st);
+        require_switch(!st.sync_override && read_json(st.prefs_path).at("sync_mode")==requested &&
+                       st.app_profiles.at(st.current_app_exe).sync_mode==requested,"user change did not save");
+        apply_app_profile(st,"profile.exe",st.app_profiles.at("profile.exe"));
+        require_switch(st.sync_mode!=requested,"profile restore after user mode choice");
+    }
 }
 
 static void check_display_controls(const fs::path& root) {
@@ -275,6 +321,13 @@ static void check_display_controls(const fs::path& root) {
     hooks.set_local_motion=[&](bool v) { state.local_motion=v; };
     hooks.get_share_cpu=[&] { return state.share_cpu.load(); };
     hooks.set_share_cpu=[&](bool v) { state.share_cpu=v; save_overlay_prefs(state); };
+    state.stall_requested=state.saved_stall;
+    hooks.get_stall=[&] { return state.stall_requested.load(); };
+    hooks.set_stall=[&](bool value) {
+        state.saved_stall=value;
+        state.stall_requested=value;
+        save_overlay_prefs(state);
+    };
     hooks.set_wgc_policy=[&](int value) {
         state.wgc_policy=value;
         state.saved_wgc_policy=value;
@@ -338,7 +391,7 @@ static void check_display_controls(const fs::path& root) {
     click("Tools");
     require_switch(find("Local motion").right<find("Share CPU").left, "CPU control overlaps");
     click("Share CPU");
-    require_switch(state.share_cpu && !state.local_motion && read_json(state.prefs_path).at("share_cpu")==true,
+    require_switch(state.share_cpu && state.local_motion && read_json(state.prefs_path).at("share_cpu")==true,
                    "CPU policy persistence");
     click("Share CPU");
     require_switch(!state.share_cpu, "CPU policy reset");
@@ -353,6 +406,11 @@ static void check_display_controls(const fs::path& root) {
     click("Eco");
     require_switch(state.wgc_policy==4 && read_json(state.prefs_path).at("wgc_interval_policy")==4,"eco window timing");
     click("Async only");
+    require_switch(state.stall_requested,"stall refresh startup");
+    click("Stall-aware refresh");
+    require_switch(!state.stall_requested && read_json(state.prefs_path).at("stall_refresh")==false,"saved stall off");
+    click("Stall-aware refresh");
+    require_switch(state.stall_requested && read_json(state.prefs_path).at("stall_refresh")==true,"saved stall on");
     require_switch(state.wgc_policy==1 && read_json(state.prefs_path).at("wgc_interval_policy")==1,"automatic window timing");
     click("DXGI");
     require_switch(command==HexEnTray::Duplication,"DXGI command");
@@ -374,6 +432,65 @@ static void check_display_controls(const fs::path& root) {
     signal->Invoke(static_cast<Capture::IGraphicsCaptureItem*>(nullptr),nullptr);
     require_switch(signal->closed && WaitForSingleObject(signal->handle,0)==WAIT_OBJECT_0,"target closure did not wake capture");
     panel.destroy();
+}
+
+static void check_admission_recovery() {
+    PresentAdmission::Stats stats;
+    PresentAdmission gate(stats);
+    gate.event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    require_switch(gate.event!=nullptr,"test admission event");
+    const double begin=now_ms();
+    gate.acquire(true,begin,true,true);
+    require_switch(gate.event && !gate.admitted && gate.recovering &&
+                   stats.timeouts==1 && stats.fallback==1,"timeout discarded admission event");
+    require_switch(stats.slow.size()==1 && stats.slow[0].start_s>=0 && stats.slow[0].duration_ms>=80 &&
+                   stats.slow[0].before_upload && stats.slow[0].after_redraw && stats.slow[0].timed_out,
+                   "incorrect presentation timeout timing");
+    gate.presented();
+    gate.acquire(true);
+    require_switch(stats.waits==1 && !gate.admitted && stats.timeouts==1,"blocked again during recovery");
+    SetEvent(gate.event);
+    gate.acquire(true,begin);
+    gate.acquire(true,begin);
+    require_switch(gate.admitted && !gate.recovering && stats.recovered==1 &&
+                   stats.waits==2,"did not recover exactly one admission");
+    require_switch(stats.slow.size()==2 && stats.slow[1].recovered && !stats.slow[1].timed_out,
+                   "recovery wait was not recorded");
+    gate.presented();
+    SetEvent(gate.event);
+    gate.acquire(true);
+    require_switch(gate.admitted && stats.waits==3 && stats.recovered==1,"admission after recovery");
+    gate.presented();
+    gate.acquire(true,begin,false,false,2);
+    require_switch(gate.overlapping && !gate.admitted && !gate.recovering &&
+                   stats.overlaps==1 && stats.timeouts==1 && stats.fallback==1,
+                   "early budget expiry bypassed admission");
+    gate.acquire(true,begin,false,false,2);
+    require_switch(stats.waits==4 && stats.overlaps==1,"spent early budget twice");
+    SetEvent(gate.event);
+    gate.acquire(true,begin,true,false,2);
+    require_switch(!gate.overlapping && gate.admitted && stats.overlap_uploads==1 &&
+                   stats.waits==5 && stats.timeouts==1,"did not acquire before upload");
+    gate.presented();
+    gate.acquire(true,begin,false,false,2);
+    gate.acquire(true,begin,true,false,2);
+    require_switch(!gate.admitted && gate.recovering && stats.overlap_uploads==2 &&
+                   stats.timeouts==2 && stats.slow.back().before_upload &&
+                   stats.slow.back().timed_out,"late failure was hidden");
+    gate.reset();
+    require_switch(!gate.event && !gate.admitted && !gate.recovering && !gate.overlapping,"recovery state leaked");
+    gate.event=CreateEventW(nullptr,FALSE,TRUE,nullptr);
+    HANDLE copy=CreateEventW(nullptr,TRUE,TRUE,nullptr);
+    require_switch(gate.event && copy,"test competition events");
+    gate.overlapping=true;
+    require_switch(gate.acquire(true,begin,true,false,0,copy) && !gate.admitted &&
+                   gate.overlapping && WaitForSingleObject(copy,0)==WAIT_OBJECT_0,
+                   "simultaneous signals did not prioritize the newer copy");
+    ResetEvent(copy);
+    require_switch(!gate.acquire(true,begin,true,false,0,copy) && gate.admitted &&
+                   !gate.overlapping && stats.races==2 && stats.copy_wins==1,
+                   "copy win consumed the admission slot");
+    CloseHandle(copy);
 }
 
 static void check_late_policy() {
@@ -472,7 +589,13 @@ static void check_capture_timing() {
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     try {
+        if (std::wstring(argv[1])==L"--admission-only") {
+            check_admission_recovery();
+            return 0;
+        }
         check_local_motion_control(argv[1]);
+        check_sync_override(argv[1]);
+        check_admission_recovery();
         check_display_controls(argv[1]);
         check_late_policy();
         check_capture_timing();

@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
-from scripts.attention_modes import MODES, variant_path
+from scripts.attention_modes import MODES, variant_path, monolithic_options
 from scripts.convert_dlss5_weights import build_presets_for_graphs, ensure_unified_compiler
 from scripts.run_universal_overlay import build_overlay
 from scripts.tune_npu_strips import ROOT, digest, features, infer, invoke, read, require, save
@@ -34,7 +34,7 @@ def validate(folder, mode, preset="preset-a"):
     for name, g in graphs.items():
         parts = g.get("partition_graphs")
         if parts:
-            require(preset == "preset-a" and mode == "stock" and name == "g_640" and len(parts) >= 2,
+            require(preset in ("preset-a", "preset-b") and mode == "stock" and name in ("g_640", "g_960", "g_1280") and len(parts) >= 2,
                     "Unexpected partitioned graph")
             expected_physical.update(parts)
         else:
@@ -47,21 +47,27 @@ def validate(folder, mode, preset="preset-a"):
     require(bindings(m["presets"]) == bindings(expected), "Incomplete pass bindings")
     require(m["default_preset"] in {p["id"] for p in expected}, "Invalid default")
     compiled = read(folder / "compile.json")
+    arch = cfg.get("target_htp_arch", m.get("target_htp_arch", "v81"))
+    require(arch in ("v73", "v81") and arch == m.get("target_htp_arch", arch), "Target mismatch")
+    specs = {spec["name"]: spec["graph_options"] for spec in cfg["graphs"]}
     require(compiled["binary_bytes"] == (folder / "context/context.bin").stat().st_size,
             "Truncated context")
     for name, g in graphs.items():
         require(g["weights_file"] == f"weights_{name}.bin" and g["in_bits"] == g["out_bits"] == 16,
                 "Expected U16 graph boundaries and local CPU weights")
         parts = g.get("partition_graphs")
+        opts = monolithic_options(preset, g["res_key"], arch)
         if parts:
             for pname in parts:
                 h = compiled["compiled_htp"][pname]
-                require(h["optimization_level"] in (2, 3) and h["dlbc"] == 1,
+                require(h["optimization_level"] in (2, 3)
+                        and h["optimization_level"] == specs[pname]["opt_level"]
+                        and h["dlbc"] == int(opts["dlbc"]),
                         f"Incorrect partitioned HTP schedule on {pname}")
         else:
             h = compiled["compiled_htp"][name]
-            require(h["optimization_level"] == (2 if preset == "preset-a" and name == "g_640" else 3)
-                    and h["dlbc"] == int(name != "g_320"), "Incorrect HTP schedule")
+            require(h["optimization_level"] == opts["opt_level"]
+                    and h["dlbc"] == int(opts["dlbc"]), "Incorrect HTP schedule")
     if mode != "stock":
         check_attention_bundle(folder, m, cfg)
     return graphs, expected
@@ -112,7 +118,7 @@ def check(args):
     return compare_ladders(args, folders, "preset-a")
 
 
-def compare_ladders(args, folders, preset, *, sequence=False):
+def compare_ladders(args, folders, preset, *, sequence=False, sampler=None, save_bench=True, check_reset=False):
     """Compare a stock candidate and optional arithmetic variants to a control."""
     sdk, _ = resolve_runtime_sdk()
     require(sdk is not None, "QAIRT SDK missing")
@@ -152,14 +158,28 @@ def compare_ladders(args, folders, preset, *, sequence=False):
             report["frames_per_preset"] = len(frames)
             for k, folder in folders.items():
                 report["renders"][k] = render(overlay, env, folder, presets, frames, tmp, sequence)
+                if sequence and check_reset:
+                    report.setdefault("reset_renders", {})[k] = render(overlay, env, folder, presets, frames[:1], tmp)
                 print(k, len(frames) * len(presets), "renders checked", flush=True)
             require(report["renders"]["control"] == report["renders"]["stock"], "Stock render mismatch")
+            if "reset_renders" in report:
+                require(report["reset_renders"]["control"] == report["reset_renders"]["stock"], "Reset render mismatch")
         save(args.report, report)
         for i in range(args.rounds):
             results = {}
             for k in (folders if i % 2 == 0 else reversed(folders)):
                 data = benchmark(exe, env, folders[k], args.runs, tmp)
-                if sequence and k == "stock" and i + 1 == args.rounds:
+                if k in ("control", "stock"):
+                    hashes = {name: data["graphs"][name]["out_sha256"] for name in info[k]}
+                    require(all(hashes.values()) and hashes == report.setdefault("pattern_sha256", hashes),
+                            f"Benchmark pattern mismatch at {k}, round {i + 1}")
+                if sampler:
+                    from scripts.benchmark_sustained_session import window_power
+                    windows = [data["graphs"][name]["timed_epoch_ms"] for name in info[k]]
+                    window = [min(w[0] for w in windows), max(w[1] for w in windows)]
+                    rails = window_power(sampler.snapshot_samples(), window)
+                    report.setdefault("graph_sweep_power", {}).setdefault(k, []).append(rails)
+                if sequence and save_bench and k == "stock" and i + 1 == args.rounds:
                     # Keep a real bench-multi output for offline GGUF fixtures.
                     # Only the staged candidate receives it, never the control.
                     save(folders[k] / "bench.json", data)

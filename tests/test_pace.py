@@ -1,10 +1,27 @@
 """No model or target desktop required."""
 import unittest
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import numpy as np
 from scripts import pace_qk, pace_contention, pace_dx11
 
 
 class PaceTests(unittest.TestCase):
+    def test_cooperative_budget_and_band_ownership(self):
+        from scripts.run_universal_overlay import COMPILER
+        compiler = COMPILER if COMPILER.is_file() else shutil.which("c++")
+        if not compiler:
+            self.skipTest("No native C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / ("budget.exe" if os.name == "nt" else "budget")
+            flags = ["-static"] if os.name == "nt" else ["-pthread"]
+            subprocess.run([compiler, "-std=c++17", "-O2", *flags,
+                            Path(__file__).with_name("shared_budget.cpp"), "-o", exe], check=True)
+            subprocess.run([exe], check=True, timeout=30)
+
     def test_full_rows_keep_every_vector_and_encoding(self):
         for mode,h,w in [("half",144,256),("inner",36,64),("inner",72,128)]:
             tag="b01_qn0" if mode=="half" else "b09_kn2"

@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
@@ -13,6 +14,66 @@ from scripts import run_universal_overlay as overlay
 
 @unittest.skipUnless(os.environ.get("HEXEN_TEST_SWITCH_BUNDLE"), "requires a local Hexagon test bundle")
 class ModelSwitchTests(unittest.TestCase):
+    def test_foreground_tray_owner(self):
+        """Opt in on an unlocked desktop. Do not send commands to an unrelated player."""
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        class Icon(ct.Structure):
+            _fields_ = [("size",wt.DWORD),("window",wt.HWND),("uid",wt.UINT),("guid",ct.c_byte*16)]
+
+        user = ct.windll.user32
+        user.FindWindowW.restype = wt.HWND
+        cls = "HexEn.TrayWindow.v1"
+        if user.FindWindowW(cls,None):
+            self.skipTest("A tray instance is already running")
+        exe = overlay.build_overlay()
+        env = os.environ.copy()
+        env.pop("ADSP_LIBRARY_PATH",None)
+        flags = subprocess.CREATE_NO_WINDOW
+        config = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
+        cmd = [exe,"--config",config,"--monitor","0","--async","--threads","4",
+               "--readback-depth","auto","--start-off","--hide-menu","--no-prefs"]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"player.log"
+            with log.open("wb") as out:
+                proc = subprocess.Popen(cmd, cwd=overlay.ROOT, env=env, creationflags=flags,
+                                        stdout=out, stderr=subprocess.STDOUT)
+            def owner():
+                hwnd = user.FindWindowW(cls,None)
+                pid = wt.DWORD()
+                if hwnd:
+                    user.GetWindowThreadProcessId(wt.HWND(hwnd),ct.byref(pid))
+                return hwnd if pid.value==proc.pid else None
+
+            try:
+                until = time.monotonic()+30
+                while time.monotonic()<until and proc.poll() is None:
+                    if owner() and b"[overlay] Hexagon V" in log.read_bytes():
+                        break
+                    time.sleep(.1)
+                hwnd = owner()
+                self.assertTrue(hwnd)
+                self.assertRegex(log.read_text(errors="replace"),r"\[overlay\] Hexagon V\d+ ready:")
+                icon = Icon(ct.sizeof(Icon),hwnd,1)
+                rect = wt.RECT()
+                self.assertEqual(ct.windll.shell32.Shell_NotifyIconGetRect(ct.byref(icon),ct.byref(rect)),0)
+                second = subprocess.run(cmd+["--tray"],cwd=overlay.ROOT,env=env,creationflags=flags,
+                                        capture_output=True,timeout=10,check=True)
+                self.assertIn(b"[tray] existing instance requested",second.stderr)
+                self.assertEqual(owner(),hwnd)
+            finally:
+                if proc.poll() is None:
+                    hwnd=owner()
+                    if hwnd:
+                        user.PostMessageW(wt.HWND(hwnd),0x10,0,0)
+                    try:
+                        proc.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+            self.assertEqual(proc.returncode,0)
+
     def test_native_tray_without_preconfigured_dsp_path(self):
         sdk, _ = resolve_runtime_sdk()
         env = sdk_htp_environment(sdk)

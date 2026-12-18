@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r11 Highbeam](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r11) adds **True 16-bit scRGB HDR** (`HDR: Auto / ON / OFF`, `Ctrl+Alt+R`), end-to-end **Snapdragon X (`Hexagon V73`) Community Preview** with sanitized GitHub/forum diagnostic telemetry (`Tray → Copy diagnostic report`, `Check-System.cmd --forum`), partitioned Studio 4K (`49.7 ms` Preset B `960` / `76.4 ms` Preset A `640`), and [Async Surface Lock, White Point & PRISM pacing](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) in the prebuilt overlay and bencher.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r12 Flywheel](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r12) adds [Async capture pacing](docs/GAME_PACING.md#pending-copies-and-redraw-cooldowns), [V81 unified conversion schedules](docs/DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion) and fixes for the tray and per-game Sync settings. It retains scRGB HDR and the Snapdragon X V73 Community Preview.
 
 ---
 
@@ -73,7 +73,7 @@ HexEn/
 │   ├── HEXEN_PROJECT_BRIEF.md         # Official HexEn project brief, software requirements, & X2 EE review
 │   ├── BYO_DLSS5_GUIDE.md             # User guide for converting nvngx_dlssnr.dll & custom calibration
 │   ├── HEXAGON_V81_X2EE_DLSS5_SOTA.md # Living Hexagon V81 & Snapdragon X2 EE optimization playbook
-│   ├── DRAGONFLY_V81_STUDY.md         # Signed QHAS Optrace V81 hardware study & 7-stage zero-spill A640 partition
+│   ├── DRAGONFLY_V81_STUDY.md         # Signed QHAS Optrace V81 hardware study and earlier A640 partition
 │   ├── GAME_PACING.md                 # PRISM emulation coexistence, Thermal SoC Guard, & -117 MiB player memory study
 │   ├── OPTISCALER_NR_RESOLUTION.md    # OptiScaler dynamic Tensor Core scaling vs Hexagon multi-graph ladders
 │   ├── VISUAL_QUALITY_AND_ASYNC_STABILITY.md # Async anti-detachment flicker fixes, Surface Lock, & White Point V81 study

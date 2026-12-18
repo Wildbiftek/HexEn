@@ -63,7 +63,7 @@ python -m scripts.convert_dlss5_weights `
 ```
 
 ### Option B — DLSS 5 `preset-a` (Deeper 71-Block / `145.76M`-Param `WEIGHTS_HT` — Full 5-Res Parity)
-Uses our Hexagon V81 `preset-a` optimizations: **flicker-free `ALL-71 U16` activations (`W8A16` on `C=512..32` + `W4A16-MSE` on the `100.7M` `C=1024` ViT, `Sigmoid+Mul`, `10%` range margin)** to eliminate 71-block `U8` quantization-staircase flicker (`16.4×` lower `±1 LSB` dither jump), `M4_bprep_win1` channel-wide window packing on `C>=256` (`12,844 → 6,332–7,248` QNN nodes), 71-block Split-Alpha SmoothQuant `D_k`, full-res `m70` `sc_in` folding, per-head `Q/K` equilibration, `ENABLE_DLBC` on `384..640`, `e2d4` outer Swin strips on `g_448` (`35.29 ms`), `d4merge16` on `g_512` (`46.91 ms`), **default 7-stage heterogeneous `O=3` boundary + `O=2` interior `QnnPartition` on `g_640` (`--partition-a640`, `78.70 ms`, `0.00 MiB` spill, `2.7×` faster compile; pass `--no-partition-a640` for monolithic `O=2`)**, and 16-frame 3D-lit zero-copyright calibration with exact per-head `V_h` convex-hull bounds.
+Preset A keeps all 71 blocks in U16, with W8A16 on C32–512 and W4A16-MSE on the ViT. It uses Sigmoid + Multiply, a 10% calibration margin, per-head Q/K equilibration and per-head V bounds. Stock unified V81 exports keep `e2d4` on A448 and `d4merge16` on A512. The eight-stage A640 schedule measured 76.06 ms with zero spill in the [r12 ladder check](DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion).
 
 ```powershell
 # Default: Full 5-resolution Preset-A parity ladder (320/384/448/512/640 -> all 12 live 1x + 2x presets):
@@ -114,7 +114,9 @@ python -m scripts.convert_dlss5_weights `
 - `--resolutions 320,384,512`: Pick any custom subset of `{288, 320, 384, 448, 512, 640, 960, 1280}`.
 - `--htp-arch auto|v81|v73`: Target Hexagon NPU architecture (`auto` detects `v81` on Snapdragon X2 or `v73` on Snapdragon X1). On `v73`, `ENABLE_DLBC` is automatically disabled while retaining `W4-MSE` ViT (`BW_AXIS_SCALE_OFFSET`, verified via offline QAIRT `2.53.0` `arch=73` compilation) and the live overlay defaults to 45-TOPS-friendly `1x_384` (Preset B) / `1x_320` (Preset A). You can also cross-compile an offline V73 bundle on an X2 host (`--htp-arch v73 --profile fast`).
 - `--vtcm-mb auto|4|8`: Override requested VTCM size in MiB (`auto` uses `8` MiB with live runtime clamping & `4` MiB fallback retry if a driver/SKU exposes less VTCM).
-- `--partition-a640` / `--no-partition-a640` and `--partition-b960` / `--no-partition-b960`: Enable (default) or disable heterogeneous `O=3` boundary + `O=2` interior `QnnPartition` graphs on Preset A `g_640` (`123.55 → 76.44 ms` in 4K / `78.70 ms` in unified) and Preset B `g_960` (`91.42 → 49.73 ms`, `1.84×`, bit-exact).
+- Stock `--partition-a640` selects eight O=3 stages on the V81 unified W4 ViT / W8 C512 profile with 8 MiB VTCM. Use `--legacy-a640` to retain r11's seven stages, or `--no-partition-a640` for monolithic O=2. V73 and other profiles retain the seven-stage fallback when partitioning is enabled.
+- Stock `--partition-b640` selects three O=3 stages under the same unified V81 conditions. Use `--no-partition-b640` for the monolithic O=3 graph. V73 and other profiles keep the monolithic B640 graph.
+- `--partition-b960` keeps the five-stage 4K reference schedule. Use `--no-partition-b960` for the original monolithic graph. Previously converted bundles retain their schedules until rebuilt.
 - `--finalize-order ascending|highres-first`: Controls graph finalization order inside `context.bin` (`ascending` default; `highres-first` finalizes widest grids first while preserving UI preset order).
 - `--wbits-512 4`: Optional `preset-a` flag to quantize `C=512` dense convs to `W4-MSE` (`-12.4 MB` per graph; default `8` for peak PSNR and speed).
 - `--qnn-sdk "C:\Qualcomm\AIStack\QAIRT\2.53.0.261127"`: Explicitly specify the QAIRT SDK path if not in `QAIRT_SDK_ROOT` / `tooling/sdk/qairt`.

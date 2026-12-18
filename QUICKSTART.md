@@ -6,7 +6,9 @@
 
 [Setup](#3-step-setup) · [Panel](#panel-guide) · [Image tuning](#tuning-the-picture) · [Capture](#window-capture-timing) · [Calibrated Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-**Upgrading to [portable r11 Highbeam](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r11)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r11 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn.cmd** (or **HexEn-Tray.cmd** to start paused in the tray). Your r8–r10 models work without reconversion; `HDR: Auto` now tracks Windows 11 **Use HDR** automatically (cycle via **Ctrl+Alt+R** or `Insert → Image`), and Snapdragon X (`Hexagon V73`) preview + **Tray → Copy diagnostic report** are built in. Press **Insert** with **Effect** off to try the [dockable lens](#dockable-lens-and-ticker).
+**Upgrading to [Portable r12 Flywheel](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r12)?** Exit HexEn with **Ctrl+Alt+F12**, extract r12 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn.cmd** or **HexEn-Tray.cmd**. The player improvements work with existing bundles. Reconvert only if you want the new standard V81 unified schedules at A640 and B640. Keep your previous models until the new import completes.
+
+**Insert → Capture → Stall-aware refresh** starts on for Async Windows Graphics Capture. Use **Ctrl+Alt+R** for HDR. First-generation Snapdragon X remains a community preview.
 
 **HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
@@ -87,6 +89,12 @@ Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during ga
 
 ## Quiet tray mode
 
+In the development build, both normal interactive launches and quiet tray
+launches put an X in the notification area. Look under **Show hidden icons**
+or press **Insert** to reopen the controls. Launching again reveals the
+existing player. Exit with **Ctrl+Alt+F12** before starting with different
+command-line settings. Timed benchmark sessions run separately.
+
 To start quietly in the notification area with the panel hidden and the effect paused until you enable it, double-click **`HexEn-Tray.cmd`** or run:
 
 ~~~powershell
@@ -154,11 +162,34 @@ especially with two passes. See [measurements and lab controls](docs/NEURAL_HIST
 
 **If a game stutters**, stay in **Async** (clear **Sync**). In r10, Async enables **Local motion**, **Temporal reprojection**, **Surface lock: Balanced**, automatic **PRISM `x64`/`x86` `Share CPU`**, and **Thermal SoC Guard** by default so the enhancement stays anchored without stalling game frames. You can also try a single pass (`1x_384`). The Async player skips repeated captures without waiting up to 35 ms for a settling correction, while keeping a late result available when motion stops. If you prefer the previous settling behavior, pass `--settle-repeats` for one session.
 
+**Override a game's saved Sync mode** by starting HexEn with `--async` or `--sync`. Exit any existing player first. The flag applies across game changes for that session. Other profile settings still load. Changing an unrelated control preserves the saved mode. Choose **Sync** in the panel or press **Ctrl+Alt+S** to end the override and save the mode you picked. Omit both flags on the next launch to follow saved settings.
+
+**Stall-aware refresh** starts on. Open **Insert → Capture** and use the checkbox above **Retry capture**. The setting is saved across games. It pauses in Sync and DXGI. In Async with Windows Graphics Capture, if the next copy is still pending after 36 ms, HexEn can update the lighting on the last available frame. This cannot advance game motion.
+
+When the presentation queue is full, the default Async player now gives Windows 2 ms to make space before starting work on the next capture. It checks again before uploading the result. This reduced the longest pauses in [Clair Obscur testing](docs/GAME_PACING.md#overlapping-capture-with-presentation-waits), with a small increase in CPU use. No extra setting is needed.
+
+If a correction is ready and the next capture is already late, HexEn checks again when the [redraw cooldown ends](docs/GAME_PACING.md#avoiding-a-second-40-ms-wait). The player now [accounts for time spent waiting for presentation space separately](docs/GAME_PACING.md#pending-copies-and-redraw-cooldowns), so a slow upload queue has less impact on the next lighting update. A new capture can still wake the player sooner. This is part of Stall-aware refresh and needs no additional control.
+
+In [Clair Obscur](docs/GAME_PACING.md#refresh-during-a-stalled-gpu-copy) the setting reduced long gaps between lighting updates. It used extra CPU time and slightly reduced game FPS. Uncheck it to favor lower overhead. HexEn changes capture settings live and keeps the model loaded.
+
+For a one-session override, exit the existing player first. The following command starts with the setting off. Use `--readback-stall` to force it on instead. Neither switch changes your saved preference.
+
+```powershell
+.\HexEn.ps1 --async --no-readback-stall
+```
+
+The normal Async WGC setup uses two capture buffers, adaptive readback depth and a two-frame presentation queue. Advanced readback or presentation controls select their own behavior for that launch. Include `--readback-stall` to combine them with stall-aware refresh. For instance, `--readback-stall --readback-refresh-ms 32` shortens the threshold. Leave the capture pool at two buffers with this feature. One trial using a single buffer had substantial stutter.
+
 **Tools → Share CPU** limits CPU composition to four lock-free work-stealing workers and lowers Async worker priority. HexEn now engages it **automatically whenever a PRISM-emulated `x64`/`x86` game is in the foreground** (and you can also force it globally in **Tools** or via `--share-cpu`). Use `--no-share-cpu` to disable automatic and manual CPU sharing, or `--no-thermal-guard` to disable the SoC thermal duty-cycle governor. See [game pacing measurements](docs/GAME_PACING.md).
 
 ```powershell
 .\HexEn.ps1 --async --share-cpu
 ```
+
+The r12 player also accepts `--async --adaptive-share-cpu`. It tries
+one fewer CPU helper while composition is comfortably within the frame
+budget and adds it back if frames get expensive. Try it for CPU-heavy
+games near 60 fps. Leave it off for the standard automatic PRISM policy.
 
 **Local motion compensation** and **Temporal reprojection** are **ON by default** in Async mode (paired with single-pass sub-cell global pan alignment and **Surface lock: Balanced**). They keep enhancement anchored to moving characters and camera pans without extra NPU calls. Switching to Sync or a tiled still preset suspends local motion while preserving your preference. Pass `--no-local-motion` or `--no-temporal-reprojection` to compare without them, or `--sync --temporal-reprojection` to try camera-motion history alignment in Sync. See [Async stability & visual quality](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md) and [motion checks](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async).
 

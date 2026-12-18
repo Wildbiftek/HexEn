@@ -55,23 +55,35 @@ def analyze(out,sec):
 
 def run(args,root,listing,load,player,env,arm,i):
     path=root/f"{i}-{arm}.json"
-    shared=arm in ("share","combined")
+    shared=arm in ("share","combined","adaptive","poll250","interrupt")
     cmd=[player,"--config",c.bundle(args.family),"--preset",args.preset,"--no-prefs",
          "--threads","4" if arm=="four" else "8","--native","--"+args.schedule,
          "--local-motion","--bench-sustained-replay",listing,"--no-synth-pan","--session-log",path,
          "--session-seconds",str(args.seconds),"--warmup-seconds","1","--replay-hz",str(args.hz),
-         "--share-cpu" if shared else "--no-share-cpu"]
+         "--adaptive-share-cpu" if arm=="adaptive" else "--share-cpu" if shared else "--no-share-cpu"]
     if args.history:
         cmd+=["--neural-history-"+args.family,"T4","--neural-strength","0.25"]
     if arm in ("quiet","combined"):
         cmd+=["--no-npu-wakeup-prio","--rpc-polling-us","0"]
+    if arm in ("poll250","interrupt"):
+        cmd+=["--rpc-polling-us","250" if arm=="poll250" else "0"]
+    sampler=None
+    if args.power:
+        from scripts.benchmark_sustained_session import TelemetrySampler, window_power
+        sampler=TelemetrySampler(native_exe=player)
     with subprocess.Popen([load,*(["--near-budget"] if args.near_budget else [])],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
         try:
             with path.with_suffix(".log").open("wb") as log:
+                if sampler:
+                    sampler.start()
                 subprocess.run(cmd,env=env,check=True,timeout=70+args.seconds,cwd=c.ROOT,
                                stdout=log,stderr=subprocess.STDOUT)
         finally:
-            out,_=proc.communicate(b"q",timeout=10)
+            try:
+                out,_=proc.communicate(b"q",timeout=10)
+            finally:
+                if sampler:
+                    sampler.stop()
     q.require(proc.returncode==0,"x64 simulator failed")
     info=q.read(path)
     o=info["overall"]
@@ -83,6 +95,12 @@ def run(args,root,listing,load,player,env,arm,i):
           "overlay_gaps_over_50ms","compose_ms_p95","compose_ms_p99","fresh_corrections_per_s",
           "correction_age_p95_ms","qnn_ms_med","suppressed_edits")})
     row["cpu_cores"]=info["process_cpu"]["pct_of_wall"]/100
+    row["reduced_helper_decisions"]=info.get("reduced_helper_decisions",0)
+    if sampler:
+        rails=window_power(sampler.snapshot_samples(),info["wall_window_epoch_ms"])
+        for name in ("NPU","SOC"):
+            if name in rails:
+                row[name+"_w"]=rails[name]["mean_w"]
     return row
 
 
@@ -97,7 +115,8 @@ def main():
     ap.add_argument("--history",action="store_true")
     ap.add_argument("--near-budget",action="store_true",help="Give each x64 task 3.9M iterations instead of 1.8M")
     ap.add_argument("--schedule",choices=("async","sync"),default="async")
-    ap.add_argument("--arms",nargs="+",choices=("stock","four","share","quiet","combined"),default=["stock","share"])
+    ap.add_argument("--power",action="store_true",help="Sample NPU and SoC watts during each replay")
+    ap.add_argument("--arms",nargs="+",choices=("stock","four","share","quiet","combined","adaptive","poll250","interrupt"),default=["stock","share"])
     args=ap.parse_args()
     root=HOME/str(time.time_ns())
     root.mkdir(exist_ok=True,parents=True)
@@ -115,7 +134,7 @@ def main():
                 print(i,arm,*[round(row[k],3) for k in ("task_p95","overlay_gap_p99_ms",
                       "compose_ms_p95","cpu_cores","fresh_corrections_per_s")],flush=True)
                 q.save(root/"samples.json",samples)
-    summary={a:{k:median(r[k] for r in rs) for k in rs[0]} for a,rs in samples.items()}
+    summary={a:{k:median(r[k] for r in rs) for k in rs[0] if all(k in r for r in rs)} for a,rs in samples.items()}
     q.save(root/"summary.json",dict(summary=summary,simulator=q.digest(load),player=q.digest(player),
                                         family=args.family,preset=args.preset,hz=args.hz,mode=args.schedule,
                                         history=args.history,near_budget=args.near_budget,seconds=args.seconds))

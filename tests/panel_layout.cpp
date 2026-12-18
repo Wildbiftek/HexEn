@@ -598,6 +598,9 @@ int wmain(int argc,wchar_t** argv) {
     OverlayControlPanel p;
     LensFeed feed;
     PanelHooks hooks;
+    bool stall=true;
+    hooks.get_stall=[&]{return stall;};
+    hooks.set_stall=[&](bool on){stall=on;};
     assert(hooks.folded_strips==0);
     for(int saved=0;saved<4;++saved) {
         assert(startup_folds(saved)==(saved&2));
@@ -847,6 +850,10 @@ int wmain(int argc,wchar_t** argv) {
     p.set_mini_mode(false);
     click("Capture");
     assert(!p.is_compact() && p.find_button("Retry capture",tile));
+    click("Stall-aware refresh");
+    assert(!stall);
+    click("Stall-aware refresh");
+    assert(stall);
     p.destroy();
     std::vector<ModelFamilyTab> list;
     for(int i=0;i<21;++i) list.push_back({"bundle","Model "+std::to_string(i)});

@@ -1,5 +1,56 @@
 # HexEn change log
 
+## December 18, 2026 · Portable r12 Flywheel
+
+**For players.** Async Stall-aware Refresh starts on for Windows Graphics Capture. Existing model folders work without reconversion. New V81 unified conversions use faster A640 and B640 schedules. Sync and DXGI keep their existing pacing. The experimental scheduling switches below are for benchmarks.
+
+### Player changes and engineering results
+
+- [Separated presentation waits from redraw work](GAME_PACING.md#pending-copies-and-redraw-cooldowns) when calculating the Async Stall-aware Refresh cooldown. In five matched Clair Obscur pairs, gaps over 100 ms fell from 11 to five. Gaps over 50 ms increased and correction age rose slightly. Added timing checks for copies still pending after a redraw.
+
+- [Fixed a second 40 ms wait during redraw cooldown](GAME_PACING.md#avoiding-a-second-40-ms-wait) in Async Stall-aware Refresh. Across two matched 20-second Clair Obscur runs per schedule, 80–110 ms overlay gaps fell from 18 to seven. Gaps above 50 ms increased and fresh corrections/s fell slightly. Sync and DXGI are unchanged.
+
+- [Overlapped capture with presentation waits](GAME_PACING.md#overlapping-capture-with-presentation-waits) in the default Async WGC Stall-aware Refresh path. In three matched Clair Obscur passes the 2 ms early wait reduced 100 ms queue timeouts from seven to zero. Overlay gaps over 100 ms fell from 12 to seven. CPU use and the number of gaps over 80 ms increased. Sync, DXGI and the separate adaptive load experiments are unchanged.
+
+- Tested [capture scheduling across GPU load transitions](GAME_PACING.md#controlled-transitions-in-clair-obscur) in Clair Obscur. Neither adaptive policy passed the frame pacing and timeout checks. Added repeatable offscreen GPU bursts, a promotion report and timing details for presentation waits. Standard Stall-aware Refresh remains the default.
+
+- Added [sustained-load capture experiments](GAME_PACING.md#scheduling-capture-under-sustained-load) and timing checks for upload waits. In three short Clair Obscur rounds the adaptive policy delivered 21.66 fresh corrections/s. Heavy load only occurred in a control run. The player default stays unchanged.
+
+- Added a [randomized emergency redraw test](GAME_PACING.md#does-an-emergency-redraw-delay-the-next-correction) that follows the next capture through to an accepted neural correction. In Clair Obscur the median paired difference was +0.40 ms. A follow-up wait optimization only changed five waits in 33 redraws. Both experiments remain benchmark-only.
+
+- Tested [conditional late redraws during continuous camera movement](GAME_PACING.md#continuous-camera-movement-in-clair-obscur). Hybrid reduced overlay p99 but had a longer worst gap than earlier backoff. It remains experimental. Added per-second motion checks and extended the timing recorder's wait for delayed game frames.
+
+- Tested two [adaptive backoff refinements in Clair Obscur](GAME_PACING.md#longer-frame-pacing-comparisons). The late redraw experiment avoided overlay gaps over 100 ms in both 45-second trials but had slower p99 intervals than earlier backoff. Added spike counts, worst gaps and a repeatable session comparison report. Default capture is unchanged.
+
+- Added [capture timing experiments](GAME_PACING.md#waiting-before-submitting-the-next-capture) and measurements that include waits before acquisition. Automatic backoff reduced p95 correction age in four Clair Obscur pairs, with mixed results for long overlay gaps. The default capture schedule is unchanged.
+
+- Restored presentation pacing after a temporary queue timeout. HexEn checks for space without blocking until Windows signals that normal waits can resume.
+- Added [Windows scheduler timing](GAME_PACING.md#windows-scheduler-timing-in-clair-obscur) for developers. In Clair Obscur the long waits occurred mostly before GPU dispatch. The standard two-slot presentation policy remains in place.
+
+- Fixed saved game profiles overriding `--sync` and `--async`. Explicit mode choices last for the session or until you change Sync in the panel or with Ctrl+Alt+S. Saving unrelated settings preserves the previous mode.
+- Added a [queue marker before CPU composition](GAME_PACING.md#queue-delay-before-upload-in-clair-obscur) and an experimental `--balance-compose` switch. Smaller strips shortened composition in Clair Obscur but increased correction age. The standard schedule remains the default.
+- Extended the [GPU timing report](GAME_PACING.md#live-default-and-previous-presentation) with markers before upload and after presentation. Adaptive readback now releases its spare staging texture after sustained congestion and recreates it on demand.
+- Added [GPU queue tracing](GAME_PACING.md#gpu-queue-and-surface-readiness) and [refresh during stalled copies](GAME_PACING.md#refresh-during-a-stalled-gpu-copy). With two capture buffers in Clair Obscur, `--readback-stall` cut long overlay gaps from 64 to 13 per nine-second run. It uses more CPU and leaves the underlying GPU delay in place. **Insert → Capture → Stall-aware refresh** starts on for Async WGC. The switch applies across games. Use `--no-readback-stall` for a one-session override.
+- Added [Windows capture pool sizing](GAME_PACING.md#windows-capture-buffers-under-contention) with `--wgc-buffers 1|2|3`. One buffer reduced p95 correction age by about 10 ms in Clair Obscur. GPU readback p95 remained near 61 ms. Two buffers remain the default.
+- Added an optional [refresh budget](GAME_PACING.md#budgeted-refresh-in-clair-obscur) that spaces out redraws and reuses matching image samples. In Clair Obscur it cut time spent composing extra redraws by 40% versus the original 24 ms refresh. Adaptive readback alone still delivered the most fresh corrections.
+- Fixed the missing tray icon for interactive command-line launches. Normal and quiet launches share one player. Launching again reveals the panel. Timed benchmarks stay independent. Direct `--config` launches also select the matching HTP runtime when the launcher has not supplied one.
+- Added optional [WGC correction refresh during readback](GAME_PACING.md#corrections-during-readback), whole-resource copies and GPU timing probes. Delayed refresh reduced long overlay gaps on the synthetic load and lowered target FPS. The standalone diagnostic options remain available.
+- Tested [shared Swin window layouts](DECODER_STUDY.md#shared-window-layouts-in-the-c64-and-c128-attention-blocks) at A448 and A512. Only input packing preserved every tested output and its improvement was below the promotion threshold.
+
+- Added optional DXGI presentation queue limits and separate wait telemetry. [Eight Clair Obscur runs](GAME_PACING.md#presentation-backpressure) showed mixed results. Stall-aware refresh uses a two-frame presentation queue.
+- Added [partition memory planning](LLAMA_DISTILLED_STUDY.md#3-what-hexen-adopted) before QNN compilation and allocation checks in the native benchmark. Existing bundles still work.
+
+- Added experimental Async GPU readback with one or two pending textures and automatic backoff. Disabling stall-aware refresh restores immediate readback on a standard launch. [Clair Obscur measurements](GAME_PACING.md#bounded-gpu-readback) showed fewer long overlay gaps with two slots, alongside older corrections.
+
+- Added a foreground game pacing comparison with PresentMon and recorded [Clair Obscur results](GAME_PACING.md#clair-obscur--expedition-33). The HDR readback wait remains a source of long overlay gaps.
+- Tested [paired Q/K normalization](NATIVE_V81_BACKEND_DESIGN.md#full-a512-result) through the complete A512 graph. Output matched on all tested inputs. The stock graph remains faster and reserves less spill memory.
+
+- New standard V81 unified conversions use eight stages at A640 and three at B640. Both passed the [full ladder comparison](DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion). Existing contexts continue to work. Use `--legacy-a640` or `--no-partition-b640` to reproduce the previous schedules.
+- Restricted the new schedules to the tested target and fixed Clipped and Narrow rebuilds from partitioned bundles. The tuner checks every round's output and keeps A448 and A512 monolithic.
+- Moved thermal sensor reads off the display worker. Resolved polling and rate limits before dispatch and added optional `--adaptive-share-cpu` for Async games. See the [DX11 and power measurements](GAME_PACING.md).
+- The new single-pass V81 A640 and B640 schedules use a fixed 250 µs polling interval by default. In [paired inference tests](DISTILLED_EXPERIMENTS.md#single-pass-power-policy) the combined graph and polling changes reduced gross SoC energy per call by 13.6% and 8.4% respectively.
+- Added repeatable single-graph Q/K comparisons and a weight-free V81 normalization probe. The native DSP backend remains experimental.
+
 ## December 17, 2026 · Portable r11 Highbeam
 
 - Wired end-to-end **Snapdragon X (1st-Gen X1 Elite / X1 Plus / X1-26-100, `Hexagon V73`) Support, Graceful Warnings, & Succinct GitHub/Forum Telemetry**:

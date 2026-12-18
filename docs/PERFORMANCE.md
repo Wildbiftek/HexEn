@@ -1,5 +1,26 @@
 # HexEn lap charts
 
+## r12 Flywheel · V81 unified timings
+
+Median NPU time for one pass or a chain of two passes on Snapdragon X2 Elite Extreme. The two-pass rows time both graphs back to back. These measurements exclude capture, composition and presentation. See the [test method](DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion) and [live game timing](GAME_PACING.md#pending-copies-and-redraw-cooldowns).
+
+| Preset ID | Preset B | Preset A |
+|---|---:|---:|
+| `1x_320` | 6.32 ms | 20.79 ms |
+| `1x_384` | 8.73 ms | 28.78 ms |
+| `1x_448` | 10.55 ms | 35.62 ms |
+| `1x_512` | 13.81 ms | 47.19 ms |
+| `1x_640` | 20.68 ms | 76.06 ms |
+| `2x_320` | 12.66 ms | 41.60 ms |
+| `2x_320_384` | 15.20 ms | 49.70 ms |
+| `2x_384` | 17.48 ms | 57.68 ms |
+| `2x_384_512` | 22.69 ms | 76.12 ms |
+| `2x_512` | 27.56 ms | 94.28 ms |
+| `2x_384_640` | 29.60 ms | 104.92 ms |
+| `2x_512_640` | 34.60 ms | 123.41 ms |
+
+## Historical player comparisons
+
 **[Download the interactive dashboard](PERFORMANCE.html)** and open the saved HTML file in a browser. It works offline. On GitHub, open the file and choose **Download raw file**. Select Preset A or B and click a row in **Sync history**. The line shows that mode in each player version. The two smaller bar charts show what changed when the NPU schedule itself was tuned.
 
 ![Sync processing time for twelve modes on Preset B and Preset A](images/hexen_performance.svg)

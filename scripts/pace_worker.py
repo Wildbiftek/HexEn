@@ -32,6 +32,7 @@ def main():
     deps = [
         c.ROOT / "tests" / "pace_worker.cpp",
         c.ROOT / "native" / "universal_hexagon_overlay.cpp",
+        c.ROOT / "native" / "gpu_readback.hpp",
         c.ROOT / "native" / "overlay_extras.hpp",
         c.ROOT / "native" / "returnal_fast_pool.hpp",
     ]

@@ -184,6 +184,7 @@ SOURCES = [
     NATIVE_DIR / "hexen.ico",
     NATIVE_DIR / "hwinfo_power.hpp",
     NATIVE_DIR / "overlay_idle.hpp",
+    NATIVE_DIR / "gpu_readback.hpp",
     NATIVE_DIR / "qnn_ion_shm.hpp",
     NATIVE_DIR / "qnn_partition.hpp",
     NATIVE_DIR / "qnn_dep_check.hpp",
@@ -645,10 +646,10 @@ def main() -> int:
                           help="Set the sync NPU budget to the source rate (15-240 Hz, default 60). Implies sync, no FPS cap.")
     deadline.add_argument("--no-npu-deadline", action="store_true",
                           help="Disable guarded duty cycling for this launch. Idle power savings stay enabled.")
-    ap.add_argument("--async", dest="async_mode", action="store_true", help="Explicitly start in decoupled async mode (overrides saved pref)")
+    ap.add_argument("--async", dest="async_mode", action="store_true", help="Run Async across saved game profiles until you change Sync or exit")
     ap.add_argument("--legacy-bridge", action="store_true", help="Use legacy unaligned mixed-res bridge for A/B comparison (default: aligned active-rect)")
     ap.add_argument("--max-npu-hz", type=float, default=None, help="Optional async NPU cadence cap in Hz (e.g. 45.0; 0=uncapped)")
-    ap.add_argument("--rpc-polling-us", type=int, default=None, help="Fixed FastRPC polling timeout in us (defaults to 800 for short-strip Preset B 2x_320, 1000 elsewhere). An explicit value overrides both.")
+    ap.add_argument("--rpc-polling-us", type=int, default=None, help="Fixed FastRPC polling timeout in us. Overrides the 250 us staged 640 single-pass and 800 us short-strip B 2x_320 policies. Otherwise 1000 us.")
     ap.add_argument("--rpc-polling-pass2-us", type=int, default=None, help="Optional FastRPC polling timeout in us for 2x Pass 2 (default: same as Pass 1)")
     ap.add_argument("--rpc-control-latency-us", type=int, default=None, help="Optional FastRPC control latency hint in us (opt-in)")
     ap.add_argument("--npu-wakeup-prio", action=argparse.BooleanOptionalAction, default=None, help="Raise sleeping NPU coordinator thread wakeup priority/QoS (default: on)")
@@ -687,12 +688,32 @@ def main() -> int:
                     help="Disable loading/saving persistent UI preferences (overlay_prefs.json)")
     ap.add_argument("--strength", type=int, default=None, help="Initial effect strength 10..100 (default: saved pref or 100)")
     ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.35)")
+    ap.add_argument("--wgc-buffers",choices=(1,2,3),type=int,help="WGC frame pool capacity (default 2)")
     ap.add_argument("--wgc-interval", choices=("auto","system","1","adaptive","eco"),
                     help="Window WGC timing. auto requests 1 ms in Async, system uses Windows timing, 1 forces the request in both modes. Adaptive limits sustained high rates on battery, Eco also on AC.")
     ap.add_argument("--settle-repeats", action="store_true",
                     help="Restore the previous Async wait after a repeated capture for this launch")
-    ap.add_argument("--share-cpu", action=argparse.BooleanOptionalAction, default=None,
-                    help="Share CPU time with a busy game using up to four cooperative display workers")
+    sharing = ap.add_mutually_exclusive_group()
+    sharing.add_argument("--share-cpu", action=argparse.BooleanOptionalAction, default=None,
+                         help="Share CPU time with a busy game using up to four cooperative display workers")
+    sharing.add_argument("--adaptive-share-cpu", action="store_true",
+                         help="Share CPU and reduce Async worker wakeups when composition has headroom")
+    ap.add_argument("--balance-compose", action="store_true",
+                    help="Experimental smaller composition strips while Share CPU is active")
+    ap.add_argument("--present-queue",choices=("0","1","2","late"),
+                    help="DXGI queue control (0 off, 1/2 before capture, late waits at upload with one slot)")
+    ap.add_argument("--readback-depth", choices=("0","1","2","auto"),
+                    help="Async GPU readback (0 immediate, 1/2 fixed slots, auto backs off under load)")
+    ap.add_argument("--readback-profile", action="store_true", help="Collect GPU timestamps in session logs and verify reused grids")
+    ap.add_argument("--readback-trace",action="store_true",help="Diagnostic queue markers for Async WGC depth 1 with session logging")
+    ap.add_argument("--readback-refresh", action="store_true", help="Display a ready matching correction during WGC readback")
+    ap.add_argument("--readback-stall", action=argparse.BooleanOptionalAction, default=None,
+                    help="Override the saved stall-aware refresh setting for this run (default on for Async WGC)")
+    ap.add_argument("--readback-budget", action="store_true",
+                    help="Enable readback refresh with cooldown based on redraw cost and presentation stalls")
+    ap.add_argument("--readback-refresh-ms",type=int,choices=range(41),metavar="0..40",
+                    help="Only redraw during a pending WGC copy after this presentation gap")
+    ap.add_argument("--readback-whole", action="store_true", help="Use whole-resource copies on eligible ring captures")
     ap.add_argument("--early-refresh", action=argparse.BooleanOptionalAction, default=None,
                     help="Experimental Async WGC refresh during slow capture gaps. May increase correction age.")
     timing = ap.add_mutually_exclusive_group()
@@ -832,10 +853,27 @@ def main() -> int:
         cmd.append("--no-npu-deadline")
     if args.wgc_interval is not None:
         cmd += ["--wgc-interval", args.wgc_interval]
+    if args.wgc_buffers is not None:
+        cmd.extend(["--wgc-buffers",str(args.wgc_buffers)])
     if args.settle_repeats:
         cmd.append("--settle-repeats")
     if args.share_cpu is not None:
         cmd.append("--share-cpu" if args.share_cpu else "--no-share-cpu")
+    if args.adaptive_share_cpu:
+        cmd.append("--adaptive-share-cpu")
+    if args.balance_compose:
+        cmd.append("--balance-compose")
+    if args.present_queue is not None:
+        cmd.extend(["--present-queue",str(args.present_queue)])
+    if args.readback_depth is not None:
+        cmd.extend(["--readback-depth", str(args.readback_depth)])
+    if args.readback_stall is not None:
+        cmd.append("--readback-stall" if args.readback_stall else "--no-readback-stall")
+    for name in ("readback_profile","readback_refresh","readback_budget","readback_whole","readback_trace"):
+        if getattr(args,name):
+            cmd.append("--"+name.replace("_","-"))
+    if args.readback_refresh_ms is not None:
+        cmd.extend(["--readback-refresh-ms",str(args.readback_refresh_ms)])
     if args.early_refresh is not None:
         cmd.append("--early-refresh" if args.early_refresh else "--no-early-refresh")
     if args.predict_cadence:

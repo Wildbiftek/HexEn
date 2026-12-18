@@ -69,6 +69,7 @@ def prepare(base,source,d,mode,replacements=None):
                       "Expected B640 O3 with the original flags")
         elif stage_nodes>=2500:
             q.require(opts.get("opt_level")==2,"Oversized partition stage must stay at O=2")
+    slot.pop("partition_plan", None)
     slot.update(partition_graphs=names,schedule="partition-"+mode,
                 nodes=sum(s["nodes"] for s in contract["stages"].values()))
     d.mkdir(parents=True)

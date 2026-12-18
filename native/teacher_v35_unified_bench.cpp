@@ -848,6 +848,7 @@ int wmain(int argc, wchar_t** argv) {
         // Load unified context.bin for --bench-multi or --infer-graph
         struct LogicalPartition {
             std::string name;
+            Json plan;
             std::vector<std::string> stage_names;
             std::unique_ptr<QnnPartition> part;
             Qnn_Tensor_t* ext_in_tensor = nullptr;
@@ -870,6 +871,7 @@ int wmain(int argc, wchar_t** argv) {
                         !gm["partition_graphs"].empty()) {
                         auto lp = std::make_unique<LogicalPartition>();
                         lp->name = gm.at("name").get<std::string>();
+                        if (gm.contains("partition_plan")) lp->plan=gm.at("partition_plan");
                         for (const auto& sn : gm["partition_graphs"]) {
                             lp->stage_names.push_back(sn.get<std::string>());
                         }
@@ -996,7 +998,16 @@ int wmain(int argc, wchar_t** argv) {
             lp->htp = {
                 {"spill_fill_buffer_bytes", total_spill},
                 {"partition_stages", lp->stage_names.size()},
+                {"edge_storage", lp->part->is_raw_mode() ? "raw" : "ion"},
+                {"logical_edge_bytes", lp->part->logical_edge_bytes()},
+                {"allocated_edge_bytes", lp->part->allocated_ion_bytes()},
+                {"reused_slots", lp->part->reused_ion_slots()},
             };
+            if (!lp->plan.is_null() &&
+                (lp->plan.at("allocated_ion_bytes") != lp->part->allocated_ion_bytes() ||
+                 lp->plan.at("logical_edge_bytes") != lp->part->logical_edge_bytes() ||
+                 lp->plan.at("reused_ion_slots") != lp->part->reused_ion_slots()))
+                throw std::runtime_error("Bound partition memory disagrees with plan for " + lp->name);
         }
 
         auto exec_named = [&](const std::string& name, const char* tag) {

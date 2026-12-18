@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -15,6 +16,35 @@
 #endif
 
 namespace returnal_fast {
+
+// Owner-thread feedback. Leave room for capture, presentation and the game.
+// Try one fewer helper only after sustained headroom. Two expensive frames
+// restore the normal budget, with a longer hold before the next trial.
+struct SharedBudget {
+    int helpers = 3, light = 0, heavy = 0, hold = 0, samples = 0;
+    void observe(double compose_ms, double period_ms) {
+        if (!(period_ms >= 4 && period_ms <= 50 && compose_ms > 0)) {
+            *this = {};
+            return;
+        }
+        const double budget = std::clamp(period_ms, 8.0, 16.67);
+        if (helpers == 3) {
+            if (hold) { --hold; return; }
+            if (compose_ms < budget * .30) ++light;
+            if (++samples == 24) {
+                if (light >= 22) helpers = 2;
+                samples = light = 0;
+            }
+        } else {
+            heavy = compose_ms > budget * .38 ? heavy + 1 : 0;
+            if (heavy >= 2 || compose_ms > budget * .5) {
+                helpers = 3;
+                heavy = 0;
+                hold = 96;
+            }
+        }
+    }
+};
 
 // Low-latency reusable worker pool for parallel bands and CPU/NPU overlap.
 // All worker threads stay resident across frames and park cleanly when idle.
@@ -42,8 +72,39 @@ public:
 
     // Owner thread only, between jobs. Limit simultaneous helpers, not the
     // logical band count. A late helper is never required to start a band.
-    void set_share_cpu(bool on) { share_cpu_ = on; }
+    void set_share_cpu(bool on) {
+        share_cpu_ = on;
+        if (!on) budget_ = {};
+    }
     bool share_cpu() const { return share_cpu_; }
+    void set_balance_compose(bool on) { balance_compose_ = on; }
+
+    // A logical band owns one scratch buffer for the entire callback.
+    // Claim smaller strips within that callback without waking extra helpers.
+    template<class Fn>
+    void compose_rows(int height, Fn&& fn) {
+        if (!balance_compose_ || !share_cpu_ || count_ == 1) {
+            parallel_for([&](int band, int n) {
+                fn(band, height * band / n, height * (band + 1) / n);
+            });
+            return;
+        }
+        const int strips = 2 * count_;
+        std::atomic<int> next{0};
+        parallel_for([&](int band, int) {
+            for (;;) {
+                const int i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= strips) break;
+                fn(band, height * i / strips, height * (i + 1) / strips);
+            }
+        });
+    }
+
+    bool observe_shared_cost(double compose_ms, double period_ms) {
+        if (!share_cpu_ || count_ < 4) return false;
+        budget_.observe(compose_ms, period_ms);
+        return budget_.helpers == 2;
+    }
 
     // Run `fn(band, count_)` synchronously across all `count_` threads (band 0 on caller).
     template <typename Fn>
@@ -107,7 +168,7 @@ private:
 
     void dispatch_shared(std::function<void(int)> task) {
         const int count = count_;
-        const int wake = count > 4 ? 3 : count - 1;
+        const int wake = std::min(count - 1, budget_.helpers);
         std::unique_lock<std::mutex> lock(mutex_);
         atomic_next_band_.store(1, std::memory_order_relaxed);
         atomic_unfinished_.store(count, std::memory_order_release);
@@ -224,6 +285,8 @@ private:
     size_t generation_ = 0;
     size_t shared_finished_ = 0;
     bool share_cpu_ = false;
+    SharedBudget budget_;
+    bool balance_compose_ = false;
     int helpers_ = 0;
     std::atomic<int> atomic_next_band_{0};
     std::atomic<int> atomic_unfinished_{0};

@@ -89,6 +89,81 @@ def get_target_spec(arch: str | int = "v81", *, vtcm_mb: int | None = None) -> V
     )
 
 
+def plan_partition_edges(stages: list[dict]) -> dict:
+    """Check the complete handoff contract before compiling any stage.
+
+    Slots are registered by shape and dtype. Quantization belongs to each
+    producer/consumer pair, not to the slot after the last consumer returns.
+    """
+    if not 2 <= len(stages) <= 32 or len(stages[0]["inputs"]) != 1 or len(stages[-1]["outputs"]) != 1:
+        raise ValueError("Unexpected partition boundaries")
+    names = [s["name"] for s in stages]
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError("Duplicate or empty partition stage")
+
+    def signature(t):
+        dims = _tensor_shape(t)
+        bits, scale, zp = int(t[2]), float(t[4]), int(t[5])
+        if (not t[0] or t[6] != "4" or len(dims) != 4 or dims[0] != 1 or min(dims) <= 0
+                or bits not in (8, 16) or not math.isfinite(scale) or scale <= 0):
+            raise ValueError(f"Unsupported partition tensor {t[0]}")
+        return dims, bits, zp, scale
+
+    edges = {}
+    for i, stage in enumerate(stages):
+        if not stage["inputs"] or not stage["outputs"]:
+            raise ValueError(f"Empty stage boundary {names[i]}")
+        for t in stage["inputs"]:
+            sig = signature(t)
+            if i == 0:
+                continue
+            edge = edges.get(t[0])
+            if edge is None:
+                raise ValueError(f"Missing or late partition producer for {t[0]} at {names[i]}")
+            src = edge["signature"]
+            if sig[:3] != src[:3] or abs(sig[3] - src[3]) > 1e-6 * src[3]:
+                raise ValueError(f"Incompatible partition edge {t[0]} at {names[i]}")
+            edge["consumers"].append(i)
+        for t in stage["outputs"]:
+            sig = signature(t)
+            if i == len(stages)-1:
+                continue
+            if t[0] in edges:
+                raise ValueError(f"Duplicate partition producer for {t[0]}")
+            size = _tensor_bytes(t)
+            if size > 64 << 20:
+                raise ValueError(f"Oversized partition edge {t[0]}")
+            edges[t[0]] = dict(signature=sig, producer=i, consumers=[], bytes=size)
+
+    # Mirror native first-fit order. The output of a stage cannot overwrite
+    # a slot that the same stage still reads, even for identical descriptors.
+    slots, assignments = [], []
+    allocated = 0
+    live = [0] * len(stages)
+    for name, edge in edges.items():
+        if not edge["consumers"]:
+            raise ValueError(f"Unused partition edge {name}")
+        begin, end = edge["producer"], edge["consumers"][-1]
+        key = edge["signature"][:2]
+        for slot, (shape, busy_until) in enumerate(slots):
+            if shape == key and busy_until < begin:
+                slots[slot] = (key, end)
+                break
+        else:
+            slot = len(slots)
+            slots.append((key, end))
+            allocated += edge["bytes"]
+            if allocated > 256 << 20:
+                raise ValueError("Partition buffers exceed the 256 MiB runtime limit")
+        for i in range(begin, end+1):
+            live[i] += edge["bytes"]
+        assignments.append(dict(name=name, slot=slot, producer=begin, consumers=edge["consumers"],
+                                bytes=edge["bytes"]))
+    return dict(slots=len(slots), allocated_ion_bytes=allocated, peak_live_bytes=max(live),
+                logical_edge_bytes=sum(e["bytes"] for e in assignments),
+                reused_ion_slots=len(assignments)-len(slots), edges=assignments)
+
+
 def audit_partition_ion_footprint(
     stage_dirs: list[Path],
     *,
@@ -109,47 +184,16 @@ def audit_partition_ion_footprint(
             "inputs": ins,
             "outputs": outs,
         })
-    last_consumer: dict[str, int] = {}
-    for si in range(1, len(stages)):
-        for t in stages[si]["inputs"]:
-            last_consumer[t[0]] = si
-
-    logical_edge_bytes = 0
-    allocated_ion_bytes = 0
-    reused_ion_slots = 0
-    ion_pool: list[dict] = []
-    n_stages = len(stages)
-    for si, st in enumerate(stages):
-        if si + 1 == n_stages:
-            continue
-        for t in st["outputs"]:
-            name = t[0]
-            if name not in last_consumer or last_consumer[name] <= si:
-                continue
-            bits = int(t[2])
-            dims = _tensor_shape(t)
-            nbytes = _tensor_bytes(t)
-            logical_edge_bytes += nbytes
-            reused = False
-            for slot in ion_pool:
-                if slot["busy_until"] < si and slot["bits"] == bits and slot["dims"] == dims:
-                    slot["busy_until"] = last_consumer[name]
-                    reused_ion_slots += 1
-                    reused = True
-                    break
-            if not reused:
-                allocated_ion_bytes += nbytes
-                ion_pool.append({"dims": dims, "bits": bits, "bytes": nbytes, "busy_until": last_consumer[name]})
-
+    plan = plan_partition_edges(stages)
+    logical_edge_bytes = plan["logical_edge_bytes"]
+    allocated_ion_bytes = plan["allocated_ion_bytes"]
     return {
-        "stage_count": n_stages,
-        "logical_edge_bytes": logical_edge_bytes,
+        "stage_count": len(stages),
+        **plan,
         "logical_edge_mib": round(logical_edge_bytes / (1024 * 1024), 3),
-        "allocated_ion_bytes": allocated_ion_bytes,
         "allocated_ion_mib": round(allocated_ion_bytes / (1024 * 1024), 3),
         "saved_ion_bytes": max(0, logical_edge_bytes - allocated_ion_bytes),
         "saved_ion_mib": round(max(0, logical_edge_bytes - allocated_ion_bytes) / (1024 * 1024), 3),
-        "reused_ion_slots": reused_ion_slots,
         "stages": [
             {
                 "name": s["name"],
@@ -356,6 +400,523 @@ def analyze_vtcm_liveness(
     }
 
 
+def _align_up(val: int, align: int) -> int:
+    return ((val + align - 1) // align) * align
+
+
+def build_tensor_lifetime_ir(
+    nodes: list[dict],
+    tensors: list[list[str]],
+    *,
+    target: V81TargetSpec = V81_TARGET,
+) -> dict:
+    """Build a detailed Tensor Lifetime IR inspired by llama.cpp distilled static planners.
+
+    Records producer/consumers, [first_def, last_use], physical & Crouton-padded footprint,
+    quantization metadata, layout class, estimated DDR traffic, selective recomputation
+    candidates, in-place aliasing candidates, and VTCM residency / skip-connection status.
+    """
+    n_ops = len(nodes)
+    producer: dict[int, int | None] = {}
+    consumers: dict[int, list[int]] = defaultdict(list)
+    matrix_tids: set[int] = set()
+    first_def: dict[int, int] = {}
+    last_use: dict[int, int] = {}
+
+    for idx, op in enumerate(nodes):
+        is_mat = op["type"] in ("MatMul", "Conv2d", "DepthwiseConv2d")
+        for tid in op["inputs"]:
+            if tensors[tid][1] == "3":
+                continue
+            if tensors[tid][1] == "1":
+                producer.setdefault(tid, None)
+                first_def.setdefault(tid, 0)
+            else:
+                first_def.setdefault(tid, idx)
+            consumers[tid].append(idx)
+            last_use[tid] = idx
+            if is_mat:
+                matrix_tids.add(tid)
+        for tid in op["outputs"]:
+            if tensors[tid][1] == "3":
+                continue
+            producer[tid] = idx
+            first_def.setdefault(tid, idx)
+            last_use[tid] = max(last_use.get(tid, idx), idx)
+            if tensors[tid][1] == "2":
+                last_use[tid] = max(n_ops - 1, idx)
+            if is_mat:
+                matrix_tids.add(tid)
+
+    cheap_recompute_ops = {"Reshape", "Transpose", "StridedSlice", "Convert", "Pad"}
+    inplace_ops = {"ElementWiseAdd", "ElementWiseMultiply", "Gelu", "Sigmoid", "Relu", "Convert"}
+    usable = target.usable_vtcm_bytes
+
+    records: list[dict] = []
+    inplace_candidates: list[dict] = []
+    recompute_candidates: list[dict] = []
+    skip_tensors: list[dict] = []
+
+    for tid in sorted(first_def):
+        t = tensors[tid]
+        if t[1] == "3":
+            continue
+        dims = _tensor_shape(t)
+        bits = int(t[2])
+        raw_b = _tensor_bytes(t)
+        is_crouton = tid in matrix_tids
+        padded_b = crouton_d32_bytes(dims, bits) if is_crouton else _align_up(raw_b, target.hvx_vec_bytes)
+        start = first_def[tid]
+        end = last_use.get(tid, start)
+        span = end - start
+        prod_idx = producer.get(tid)
+        prod_op = nodes[prod_idx] if prod_idx is not None else None
+        cons_idxs = consumers.get(tid, [])
+        role = "input" if t[1] == "1" else ("output" if t[1] == "2" else "intermediate")
+
+        # VTCM residency candidate: fits within 50% of usable VTCM and short-to-medium span
+        vtcm_candidate = (padded_b <= usable // 2) and (span <= 80) and (role == "intermediate")
+        is_skip = (span >= 50) and (role == "intermediate")
+        # DDR traffic estimate: non-VTCM-resident tensors materialize write + consumer reads
+        est_ddr_bytes = 0 if vtcm_candidate else raw_b * (1 + max(len(cons_idxs), 1))
+
+        recomp_cost: int | None = None
+        if prod_op is not None and prod_op["type"] in cheap_recompute_ops and span >= 20 and raw_b >= 65536:
+            recomp_cost = max(1, raw_b // 4096)
+            recompute_candidates.append({
+                "tid": tid,
+                "name": t[0],
+                "producer_type": prod_op["type"],
+                "raw_bytes": raw_b,
+                "span": span,
+                "recompute_cost_units": recomp_cost,
+                "saved_ddr_bytes": raw_b * max(len(cons_idxs), 1),
+            })
+
+        rec = {
+            "tid": tid,
+            "name": t[0],
+            "role": role,
+            "producer_idx": prod_idx,
+            "producer_type": prod_op["type"] if prod_op is not None else "GRAPH_INPUT",
+            "consumer_count": len(cons_idxs),
+            "first_def": start,
+            "last_use": end,
+            "span": span,
+            "dims": list(dims),
+            "bits": bits,
+            "scale": float(t[4]) if len(t) > 4 and t[4] not in ("-", "") else 0.0,
+            "zp": int(t[5]) if len(t) > 5 and t[5] not in ("-", "") else 0,
+            "layout": "crouton_d32" if is_crouton else "flat_nhwc",
+            "raw_bytes": raw_b,
+            "padded_bytes": padded_b,
+            "est_ddr_bytes": est_ddr_bytes,
+            "recompute_cost_units": recomp_cost,
+            "vtcm_resident_candidate": vtcm_candidate,
+            "is_skip": is_skip,
+        }
+        records.append(rec)
+        if is_skip:
+            skip_tensors.append({
+                "tid": tid,
+                "name": t[0],
+                "bits": bits,
+                "raw_bytes": raw_b,
+                "padded_bytes": padded_b,
+                "span": span,
+                "first_def": start,
+                "last_use": end,
+            })
+
+    # Detect in-place aliasing opportunities on elementwise ops
+    for idx, op in enumerate(nodes):
+        if op["type"] not in inplace_ops or not op["outputs"]:
+            continue
+        out_tid = op["outputs"][0]
+        if tensors[out_tid][1] == "2":
+            continue
+        out_b = _tensor_bytes(tensors[out_tid])
+        out_bits = int(tensors[out_tid][2])
+        for in_tid in op["inputs"]:
+            if tensors[in_tid][1] in ("1", "3"):
+                continue
+            if last_use.get(in_tid, -1) == idx and _tensor_bytes(tensors[in_tid]) == out_b and int(tensors[in_tid][2]) == out_bits:
+                inplace_candidates.append({
+                    "op_idx": idx,
+                    "op_name": op["name"],
+                    "op_type": op["type"],
+                    "in_tid": in_tid,
+                    "out_tid": out_tid,
+                    "bytes": out_b,
+                })
+                break
+
+    skip_tensors.sort(key=lambda x: (-x["padded_bytes"], -x["span"]))
+    recompute_candidates.sort(key=lambda x: -x["saved_ddr_bytes"])
+    arena = plan_scratch_arena_aliasing(records, target=target)
+
+    return {
+        "op_count": n_ops,
+        "tensor_count": len(records),
+        "usable_vtcm_bytes": usable,
+        "usable_vtcm_mib": round(usable / (1024 * 1024), 3),
+        "inplace_candidate_count": len(inplace_candidates),
+        "inplace_savings_mib": round(sum(c["bytes"] for c in inplace_candidates) / (1024 * 1024), 3),
+        "recompute_candidate_count": len(recompute_candidates),
+        "skip_count": len(skip_tensors),
+        "skip_total_mib": round(sum(s["raw_bytes"] for s in skip_tensors) / (1024 * 1024), 3),
+        "arena": arena,
+        "top_skips": skip_tensors[:12],
+        "top_recompute_candidates": recompute_candidates[:8],
+        "tensors": records,
+    }
+
+
+def plan_scratch_arena_aliasing(
+    ir_records: list[dict],
+    *,
+    target: V81TargetSpec = V81_TARGET,
+    double_buffer_tile_bytes: int = 512 * 1024,
+) -> dict:
+    """First-fit interval-graph arena allocator estimating static VTCM/scratch reuse.
+
+    Models llama.cpp's static scratch-buffer aliasing with 2 KiB Crouton alignment and
+    accounts for double-buffered DMA tile staging alongside co-live activations.
+    """
+    intermediates = [r for r in ir_records if r["role"] == "intermediate" and r["padded_bytes"] > 0]
+    if not intermediates:
+        return {
+            "naive_sum_bytes": 0,
+            "peak_simultaneous_bytes": 0,
+            "colored_arena_bytes": 0,
+            "double_buffer_bytes": double_buffer_tile_bytes,
+            "total_required_bytes": double_buffer_tile_bytes,
+            "total_required_mib": round(double_buffer_tile_bytes / (1024 * 1024), 3),
+            "predicted_spill_bytes": 0,
+            "predicted_spill_mib": 0.0,
+            "fragmentation_pct": 0.0,
+            "reuse_ratio": 1.0,
+        }
+
+    # Exact sweep-line peak simultaneous footprint
+    events: list[tuple[int, int]] = []
+    for r in intermediates:
+        events.append((r["first_def"], r["padded_bytes"]))
+        events.append((r["last_use"] + 1, -r["padded_bytes"]))
+    events.sort(key=lambda e: (e[0], e[1]))
+    cur = 0
+    peak_sim = 0
+    for _, delta in events:
+        cur += delta
+        if cur > peak_sim:
+            peak_sim = cur
+
+    # First-fit offset assignment ordered by (size desc, span desc) to minimize fragmentation
+    ordered = sorted(intermediates, key=lambda r: (-r["padded_bytes"], -r["span"], r["first_def"]))
+    placed: list[tuple[int, int, int, int]] = []  # (start_op, end_op, off, end_off)
+    arena_high_water = 0
+    for r in ordered:
+        s_op, e_op = r["first_def"], r["last_use"]
+        sz = _align_up(r["padded_bytes"], target.crouton_tile_bytes)
+        # Collect busy offset intervals overlapping [s_op, e_op]
+        busy = [
+            (poff, pend)
+            for ps, pe, poff, pend in placed
+            if not (pe < s_op or ps > e_op)
+        ]
+        busy.sort()
+        cand = 0
+        for b_start, b_end in busy:
+            if cand + sz <= b_start:
+                break
+            if b_end > cand:
+                cand = _align_up(b_end, target.crouton_tile_bytes)
+        placed.append((s_op, e_op, cand, cand + sz))
+        if cand + sz > arena_high_water:
+            arena_high_water = cand + sz
+
+    naive_sum = sum(r["padded_bytes"] for r in intermediates)
+    total_req = arena_high_water + double_buffer_tile_bytes
+    spill = max(0, total_req - target.usable_vtcm_bytes)
+    frag = ((arena_high_water - peak_sim) / max(peak_sim, 1)) * 100.0
+    reuse = naive_sum / max(arena_high_water, 1)
+    return {
+        "naive_sum_bytes": naive_sum,
+        "naive_sum_mib": round(naive_sum / (1024 * 1024), 3),
+        "peak_simultaneous_bytes": peak_sim,
+        "peak_simultaneous_mib": round(peak_sim / (1024 * 1024), 3),
+        "colored_arena_bytes": arena_high_water,
+        "colored_arena_mib": round(arena_high_water / (1024 * 1024), 3),
+        "double_buffer_bytes": double_buffer_tile_bytes,
+        "total_required_bytes": total_req,
+        "total_required_mib": round(total_req / (1024 * 1024), 3),
+        "predicted_spill_bytes": spill,
+        "predicted_spill_mib": round(spill / (1024 * 1024), 3),
+        "fragmentation_pct": round(frag, 2),
+        "reuse_ratio": round(reuse, 2),
+    }
+
+
+def predict_resource_dag_cost(
+    nodes: list[dict],
+    tensors: list[list[str]],
+    *,
+    opt_level: int = 3,
+    stages: list[tuple[list[dict], list[list[str]], int]] | None = None,
+    target: V81TargetSpec = V81_TARGET,
+) -> dict:
+    """Hardware-aware resource-overlap analytical cost model for Hexagon V81/V73.
+
+    Models HVX, HMX, DMA, layout conversions, DAG critical-path dependencies,
+    8-HVX wave imbalance, VTCM spill, O=2 vs O=3 scheduling efficiency, and
+    multi-stage dispatch + inter-stage ION transfer overhead.
+
+    Returns both an idealized resource-overlap lower bound (perfect overlap)
+    and a calibrated contended prediction (accounting for HVX/HMX contention,
+    dependencies, spill, and compiler opt_level).
+    """
+    if stages is not None:
+        stage_reports = []
+        tot_ideal = 0.0
+        tot_pred = 0.0
+        tot_hvx = 0.0
+        tot_hmx = 0.0
+        tot_dma = 0.0
+        tot_layout = 0.0
+        tot_spill = 0.0
+        tot_dispatch = 0.0
+        tot_cp = 0.0
+        tot_nodes = 0
+        for si, (s_nodes, s_tensors, s_opt) in enumerate(stages):
+            sr = predict_resource_dag_cost(s_nodes, s_tensors, opt_level=s_opt, stages=None, target=target)
+            stage_reports.append({"stage_idx": si, "opt_level": s_opt, **sr})
+            tot_ideal += sr["ideal_lower_bound_ms"]
+            tot_pred += sr["predicted_ms"]
+            tot_hvx += sr["hvx_ms"]
+            tot_hmx += sr["hmx_ms"]
+            tot_dma += sr["dma_ms"]
+            tot_layout += sr["layout_ms"]
+            tot_spill += sr["spill_ms"]
+            tot_dispatch += sr["dispatch_ms"]
+            tot_cp += sr["critical_path_ms"]
+            tot_nodes += sr["nodes"]
+
+        # Inter-stage ION handoff DDR traffic + FastRPC dispatch latency
+        inter_stage_bytes = 0
+        for si in range(len(stages) - 1):
+            _, s_tensors, _ = stages[si]
+            inter_stage_bytes += sum(_tensor_bytes(t) for t in s_tensors if t[1] == "2")
+        # Write by stage i + read by stage i+1 at ~34 GB/s effective LPDDR5X
+        inter_dma_ms = (2.0 * inter_stage_bytes) / (34e9) * 1e3
+        extra_dispatch_ms = max(0, len(stages) - 1) * 0.14
+        tot_dma += inter_dma_ms
+        tot_dispatch += extra_dispatch_ms
+        tot_pred += inter_dma_ms + extra_dispatch_ms
+        tot_ideal += inter_dma_ms * 0.5 + extra_dispatch_ms * 0.5
+        return {
+            "mode": "partitioned",
+            "stage_count": len(stages),
+            "nodes": tot_nodes,
+            "ideal_lower_bound_ms": round(tot_ideal, 3),
+            "critical_path_ms": round(tot_cp, 3),
+            "predicted_ms": round(tot_pred, 3),
+            "hvx_ms": round(tot_hvx, 3),
+            "hmx_ms": round(tot_hmx, 3),
+            "dma_ms": round(tot_dma, 3),
+            "layout_ms": round(tot_layout, 3),
+            "spill_ms": round(tot_spill, 3),
+            "dispatch_ms": round(tot_dispatch, 3),
+            "inter_stage_ion_mib": round(inter_stage_bytes / (1024 * 1024), 3),
+            "stages": stage_reports,
+        }
+
+    # Single-stage resource-DAG estimation (calibrated to V81 1.6-2.0 GHz HTP rates)
+    # Effective rates scale linearly with HVX thread count for V73 (4) vs V81 (8).
+    hvx_scale = 8.0 / max(target.hvx_workers, 1)
+    # Contention penalty when HMX runs beside HVX (7/8 on V81, 3/4 on V73)
+    beside_factor = target.hvx_workers / max(target.hvx_beside_hmx, 1)
+    # Empirical O=2 vs O=3 HTP scheduling/fusion overhead
+    opt_mul = 1.0 if opt_level >= 3 else (1.13 if opt_level == 2 else 1.28)
+    # O=3 compile-cliff / spill blowup penalty when graph exceeds safe node budget
+    o3_cliff_ms = 0.0
+    if opt_level >= 3 and len(nodes) > target.o3_safe_nodes:
+        o3_cliff_ms = 2.5 + 0.0012 * (len(nodes) - target.o3_safe_nodes)
+
+    ir = build_tensor_lifetime_ir(nodes, tensors, target=target)
+    arena = ir["arena"]
+    liveness = analyze_vtcm_liveness(nodes, tensors, target=target)
+
+    # Throughput constants (ms per unit work on V81 8-HVX + 1-HMX)
+    # Calibrated against signed V81 QNN Optrace & production B320..B640 / A320..A640 baselines.
+    hmx_u8_gmac_per_ms = 5.4     # effective U8 HMX sustained throughput (GMAC/ms)
+    hmx_u16_gmac_per_ms = 2.45   # effective U16 HMX sustained throughput (GMAC/ms)
+    hvx_elem_ms_per_m = 0.0036 * hvx_scale  # base HVX vector op (ms per M elements across 8 HVX)
+    ddr_gb_s = 36.0              # effective LPDDR5X sustained BW for weights + spills
+
+    tot_hvx_ms = 0.0
+    tot_hmx_ms = 0.0
+    tot_dma_ms = 0.0
+    tot_layout_ms = 0.0
+    tot_wave_ms = 0.0
+
+    # Topological critical-path DP over producer -> consumer edges
+    tensor_ready_ms: dict[int, float] = {}
+    cp_end_ms = 0.0
+
+    for idx, op in enumerate(nodes):
+        kind = op["type"]
+        params = _params_map(op)
+        in_ready = max((tensor_ready_ms.get(tid, 0.0) for tid in op["inputs"]), default=0.0)
+        out_t = tensors[op["outputs"][0]] if op["outputs"] else None
+        out_elems = math.prod(_tensor_shape(out_t)) if out_t else 0
+        out_bits = int(out_t[2]) if out_t else 8
+        dtype_mul = 1.0 if out_bits == 8 else 1.72
+
+        op_hvx = 0.0
+        op_hmx = 0.0
+        op_dma = 0.0
+        op_layout = 0.0
+
+        # Static weight DMA fetch
+        weight_bytes = sum(_tensor_bytes(tensors[tid]) for tid in op["inputs"] if tensors[tid][1] == "3")
+        if weight_bytes > 0:
+            op_dma += weight_bytes / (ddr_gb_s * 1e6)
+
+        if kind == "Conv2d":
+            in_t = tensors[op["inputs"][0]]
+            in_dims = _tensor_shape(in_t)
+            w_t = tensors[op["inputs"][1]]
+            w_dims = _tensor_shape(w_t)
+            if len(in_dims) == 4 and len(w_dims) == 4 and out_t is not None:
+                _, oh, ow, cout = _tensor_shape(out_t)
+                kh, kw, cin, _ = w_dims
+                bits = int(in_t[2])
+                macs = oh * ow * cout * cin * kh * kw
+                deep_eff = 1.0 if hmx_deep_eligible(cin) else 0.72
+                rate = (hmx_u8_gmac_per_ms if bits == 8 else hmx_u16_gmac_per_ms) * deep_eff
+                op_hmx = (macs / 1e9) / rate
+                # Bias / requant / epilogue HVX work
+                op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 0.55 * dtype_mul
+        elif kind == "DepthwiseConv2d":
+            w_t = tensors[op["inputs"][1]]
+            w_dims = _tensor_shape(w_t)
+            kh, kw = (w_dims[0], w_dims[1]) if len(w_dims) >= 2 else (3, 3)
+            op_hvx = (out_elems * kh * kw / 1e6) * hvx_elem_ms_per_m * 0.42 * dtype_mul
+        elif kind == "MatMul":
+            a_t = tensors[op["inputs"][0]]
+            b_t = tensors[op["inputs"][1]]
+            a_dims = _tensor_shape(a_t)
+            b_dims = _tensor_shape(b_t)
+            if len(a_dims) >= 3:
+                batch = math.prod(a_dims[:-2])
+                m_dim, k_dim = a_dims[-2], a_dims[-1]
+                trans_b = bool(params.get("transpose_in1", False))
+                n_dim = b_dims[-2] if trans_b else b_dims[-1]
+                bits = int(a_t[2])
+                elem_b = bits // 8
+                deep_eff = 1.0 if hmx_deep_eligible(k_dim) else 0.72
+                rate = (hmx_u8_gmac_per_ms if bits == 8 else hmx_u16_gmac_per_ms) * deep_eff
+                macs = batch * m_dim * k_dim * n_dim
+                op_hmx = (macs / 1e9) / rate
+                # Flat<->Crouton layout conversion tax observed in V81 Optrace
+                tiles_a = math.ceil((batch * m_dim * k_dim * elem_b) / CROUTON_BYTES)
+                tiles_b = math.ceil((batch * k_dim * n_dim * elem_b) / CROUTON_BYTES)
+                if trans_b:
+                    op_layout = (tiles_a * 0.000045 + tiles_b * 0.00018) * hvx_scale * dtype_mul
+                else:
+                    op_layout = (tiles_b * 0.000055) * hvx_scale * dtype_mul
+                op_hvx = op_layout + (out_elems / 1e6) * hvx_elem_ms_per_m * 0.35 * dtype_mul
+                we = wave_efficiency(batch, target.hvx_workers)
+                tot_wave_ms += (1.0 - we) * (op_hmx + op_hvx) * 0.35
+        elif kind == "L2Norm":
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 2.4 * dtype_mul + 0.0012 * hvx_scale
+        elif kind == "Softmax":
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 3.1 * dtype_mul + 0.0014 * hvx_scale
+        elif kind in ("Gelu", "Sigmoid"):
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 2.0 * dtype_mul
+        elif kind in ("ElementWiseAdd", "ElementWiseMultiply"):
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 0.75 * dtype_mul
+        elif kind == "Convert":
+            in_bits = int(tensors[op["inputs"][0]][2]) if op["inputs"] else out_bits
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * (1.2 if in_bits != out_bits else 0.7)
+            op_layout = op_hvx * 0.4
+        elif kind == "Transpose":
+            in_r = max((len(_tensor_shape(tensors[i])) for i in op["inputs"]), default=0)
+            out_r = len(_tensor_shape(out_t)) if out_t else 0
+            rank_mul = 18.0 if max(in_r, out_r) >= 5 else 1.35
+            op_layout = (out_elems / 1e6) * hvx_elem_ms_per_m * rank_mul * dtype_mul + 0.0005 * hvx_scale
+            op_hvx = op_layout
+        elif kind == "SpaceToDepth":
+            op_layout = (out_elems / 1e6) * hvx_elem_ms_per_m * 0.85 * dtype_mul + 0.0004 * hvx_scale
+            op_hvx = op_layout
+        elif kind in ("StridedSlice", "Pad", "Concat", "Split"):
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 0.55 * dtype_mul + 0.00025 * hvx_scale
+        elif kind in ("PoolAvg2d", "ResizeNearestNeighbor", "ResizeBilinear"):
+            op_hvx = (out_elems / 1e6) * hvx_elem_ms_per_m * 1.15 * dtype_mul
+        elif kind == "Reshape":
+            op_hvx = 0.00002  # metadata view when contiguous
+
+        tot_hvx_ms += op_hvx
+        tot_hmx_ms += op_hmx
+        tot_dma_ms += op_dma
+        tot_layout_ms += op_layout
+
+        # Single-op wall contribution on critical path (partial overlap between HMX and DMA)
+        op_wall = max(op_hvx, op_hmx, op_dma) + 0.15 * min(op_hvx, op_hmx)
+        out_ready = in_ready + op_wall
+        for tid in op["outputs"]:
+            tensor_ready_ms[tid] = out_ready
+        if out_ready > cp_end_ms:
+            cp_end_ms = out_ready
+
+    # Spill & DDR traffic penalty from VTCM pressure (QNN strip-tiles large ops, so only excess co-live pressure spills)
+    over_mib = max(liveness["over_vtcm_mib"], arena["predicted_spill_mib"] * 0.25)
+    spill_ms = over_mib * (0.022 + 0.048 * liveness["over_vtcm_op_fraction"])
+    dispatch_ms = 0.16 + len(nodes) * 0.00018
+
+    # Idealized resource-overlap lower bound (perfect HVX/HMX/DMA overlap, zero contention)
+    ideal_lower_ms = max(tot_hvx_ms, tot_hmx_ms, tot_dma_ms + spill_ms * 0.5) + dispatch_ms * 0.5
+
+    # Calibrated contended estimate: blends resource sums (with HVX-beside-HMX contention),
+    # critical-path dependencies, wave imbalance, spill, O=2/O=3 factor, and dispatch.
+    contended_compute_ms = (
+        tot_hvx_ms * beside_factor
+        + tot_hmx_ms * 0.68
+        + tot_dma_ms * 0.55
+        + tot_wave_ms
+    )
+    predicted_ms = max(ideal_lower_ms, contended_compute_ms) * opt_mul + spill_ms + dispatch_ms + o3_cliff_ms
+
+    shares_tot = max(tot_hvx_ms + tot_hmx_ms + tot_dma_ms + spill_ms, 1e-6)
+    bottleneck = max(
+        [("HVX", tot_hvx_ms), ("HMX", tot_hmx_ms), ("DMA+Spill", tot_dma_ms + spill_ms)],
+        key=lambda kv: kv[1],
+    )[0]
+
+    return {
+        "mode": "monolithic",
+        "opt_level": opt_level,
+        "nodes": len(nodes),
+        "ideal_lower_bound_ms": round(ideal_lower_ms, 3),
+        "critical_path_ms": round(cp_end_ms, 3),
+        "predicted_ms": round(predicted_ms, 3),
+        "bottleneck": bottleneck,
+        "hvx_ms": round(tot_hvx_ms, 3),
+        "hmx_ms": round(tot_hmx_ms, 3),
+        "dma_ms": round(tot_dma_ms, 3),
+        "layout_ms": round(tot_layout_ms, 3),
+        "spill_ms": round(spill_ms, 3),
+        "wave_imbalance_ms": round(tot_wave_ms, 3),
+        "dispatch_ms": round(dispatch_ms, 3),
+        "o3_cliff_ms": round(o3_cliff_ms, 3),
+        "hvx_share_pct": round(100.0 * tot_hvx_ms / shares_tot, 1),
+        "hmx_share_pct": round(100.0 * tot_hmx_ms / shares_tot, 1),
+        "dma_spill_share_pct": round(100.0 * (tot_dma_ms + spill_ms) / shares_tot, 1),
+        "arena_colored_mib": arena["colored_arena_mib"],
+        "peak_colive_mib": liveness["peak_colive_mib"],
+    }
+
+
 def recommend_partition_plan(
     nodes: list[dict],
     tensors: list[list[str]],
@@ -379,20 +940,49 @@ def recommend_partition_plan(
             block_counts[blk] += 1
     max_blk = max((int(k[1:]) for k in block_counts if k[1:].isdigit()), default=0)
 
-    if len(nodes) > target.o3_safe_nodes or opt_level < 3:
-        # Deep / high-node graph (e.g., Preset A 640): isolate <2500-node high-res edges at O=3,
-        # keep deep interior stage at O=2 to avoid HTP O=3 compile cliff while eliminating boundary spill.
+    if opt_level < 3:
+        # Explicit O=2 / legacy fallback: isolate <2500-node high-res edges at O=3, keep deep core at O=2.
         if is_preseta and max_blk >= 70:
             cuts = [0, 4, 8, 61, 65, 69]
         else:
             cuts = [0, max(1, max_blk - 1)] if max_blk >= 2 else []
         strategy = "heterogeneous_o3_edges_o2_core"
         rationale = (
-            f"{len(nodes)} nodes exceeds O=3 safe budget ({target.o3_safe_nodes}) or uses O={opt_level}; "
-            f"peak co-live VTCM is {liveness['peak_colive_mib']:.2f} MiB vs {liveness['usable_vtcm_mib']:.2f} MiB usable. "
+            f"O={opt_level} requested on {len(nodes)}-node graph; peak co-live VTCM is "
+            f"{liveness['peak_colive_mib']:.2f} MiB vs {liveness['usable_vtcm_mib']:.2f} MiB usable. "
             f"Partition high-res boundary stages (<{o3_max_stage_nodes} nodes) at O=3 and keep deep core at O=2."
         )
-    elif spatial_w >= 640 and liveness["peak_colive_mib"] > 16.0 and max_blk >= 30:
+    elif (is_preseta and spatial_w in (320, 384, 448, 512)
+          and len(nodes) < target.max_graph_nodes):
+        cuts = []
+        strategy = "monolithic_o3"
+        rationale = ("Keep the real-time Preset A ladder monolithic. The V81 A512 split "
+                     "lost all four paired rounds despite lower spill.")
+    elif len(nodes) > target.o3_safe_nodes:
+        # Deep / high-node graph (e.g., Preset A 640): split at the low-res b34 ViT bottleneck (120 KiB)
+        # so all 8 stages stay <= 3000 nodes and compile cleanly at O=3 with 0.00 MiB spill (-6.4% vs O=2 core).
+        if (is_preseta and (spatial_w, spatial_h) == (640, 360)
+                and target.arch == 81 and target.vtcm_bytes == VTCM_BYTES):
+            cuts = [0, 4, 8, 34, 61, 65, 69]
+            o3_max_stage_nodes = max(o3_max_stage_nodes, 3000)
+            strategy = "all_o3_vit_subpartition"
+            rationale = (
+                f"{len(nodes)} nodes exceeds monolithic O=3 safe budget ({target.o3_safe_nodes}); "
+                "test the b34 split measured on V81 A640 W4. Verify each stage and spill after compilation."
+            )
+        elif is_preseta:
+            cuts = [0, 4, 8, 61, 65, 69]
+            strategy = "heterogeneous_o3_edges_o2_core"
+            rationale = "Outside the measured V81 A640 configuration. Keep the legacy partition as a baseline."
+        else:
+            cuts = [0, max(1, max_blk - 1)] if max_blk >= 2 else []
+            strategy = "heterogeneous_o3_edges_o2_core"
+            rationale = (
+                f"{len(nodes)} nodes exceeds O=3 safe budget ({target.o3_safe_nodes}); "
+                f"peak co-live VTCM is {liveness['peak_colive_mib']:.2f} MiB vs {liveness['usable_vtcm_mib']:.2f} MiB usable."
+            )
+    elif (target.arch == 81 and target.vtcm_bytes == VTCM_BYTES and (spatial_w, spatial_h) == (640, 360)
+          and liveness["peak_colive_mib"] > 16.0 and max_blk == 30):
         cuts = [0, max_blk - 1]
         strategy = "boundary_isolation_o3"
         rationale = (
@@ -1161,6 +1751,8 @@ def main() -> None:
     ap.add_argument("--audit-partition", type=Path, default=None,
                     help="Audit cross-stage consumer-lifetime ION pooling and VTCM liveness for a partitioned bundle")
     ap.add_argument("--liveness", action="store_true", help="Include co-live topological VTCM liveness profile")
+    ap.add_argument("--lifetime-ir", action="store_true", help="Include Tensor Lifetime IR and static scratch-arena coloring")
+    ap.add_argument("--cost-model", action="store_true", help="Include hardware-aware resource-overlap analytical cost model")
     ap.add_argument("--recommend-partition", action="store_true",
                     help="Include heterogeneous O=3/O=2 stage-partition recommendation")
     ap.add_argument("--opt-level", type=int, choices=[1, 2, 3], default=None, help="Override HTP opt_level for --lint")
@@ -1187,6 +1779,13 @@ def main() -> None:
         }
         if args.liveness:
             out["liveness"] = analyze_vtcm_liveness(ns, ts, target=hw_target)
+        if args.lifetime_ir:
+            ir = build_tensor_lifetime_ir(ns, ts, target=hw_target)
+            out["lifetime_ir"] = {k: v for k, v in ir.items() if k != "tensors"}
+        if args.cost_model:
+            out["cost_model"] = predict_resource_dag_cost(
+                ns, ts, opt_level=3 if args.opt_level is None else args.opt_level, target=hw_target
+            )
         if args.recommend_partition:
             out["partition_recommendation"] = recommend_partition_plan(
                 ns, ts, opt_level=3 if args.opt_level is None else args.opt_level, target=hw_target

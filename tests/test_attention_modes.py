@@ -31,6 +31,18 @@ def graph(first, bits):
 
 
 class AttentionModeTests(unittest.TestCase):
+    def test_clipped_rebuild_after_strip_temporaries(self):
+        ops, ts = graph(31, 16)
+        expected = deepcopy((ops, ts))
+        am.transform(*expected, "preset-a", "clipped", 2)
+        last = len(ts)-1
+        ts[1], ts[last] = ts[last], ts[1]
+        for op in ops:
+            for key in ("inputs", "outputs"):
+                op[key] = [last if i == 1 else 1 if i == last else i for i in op[key]]
+        am.transform(ops, ts, "preset-a", "clipped", 2)
+        self.assertEqual((ops, ts), expected)
+
     def test_both_global_encodings_preserve_window_and_io(self):
         for family, first, bits in (("preset-b", 11, 8), ("preset-a", 31, 16)):
             for mode in am.MODES:

@@ -76,7 +76,17 @@ def transform(nodes, tensors, preset, mode, opt_level):
     # Insert the intermediates before the sole graph output so output-last
     # consumers (including the schedule verifier) keep their existing ABI.
     last = len(tensors) - 1
-    require(tensors[last][1] == "2" and consumers[last] == 0, "Expected terminal graph output")
+    outputs = [i for i, t in enumerate(tensors) if t[1] == "2"]
+    require(len(outputs) == 1 and consumers[outputs[0]] == 0, "Expected terminal graph output")
+    output, = outputs
+    # The A640 strip pass can append temporaries after b70_end. Swap the
+    # terminal tensor back to the tail and remap the displaced temporary.
+    if output != last:
+        tensors[output], tensors[last] = tensors[last], tensors[output]
+        found = [(j, output if src == last else src, tag) for j, src, tag in found]
+        for op in nodes:
+            op["inputs"] = [output if i == last else i for i in op["inputs"]]
+            op["outputs"] = [output if i == last else last if i == output else i for i in op["outputs"]]
     for op in nodes:
         op["outputs"] = [i + len(found) if i == last else i for i in op["outputs"]]
     for j, src, tag in reversed(found):
@@ -101,6 +111,19 @@ B512_CENTERED_ROWS = (5, *([2] * 5), 5, 5, *([2] * 5), 2)
 STOCK_SCHEDULES = {"b512": B512_CENTERED, "a448": "e2d4", "a640": "e4d2"}
 A640_LIGHT_CUTS = (0, 4, 8, 61, 65, 69)
 A640_O3_MAX_STAGE_NODES = 2500
+A640_ALL_O3_CUTS = (0, 4, 8, 34, 61, 65, 69)
+A640_ALL_O3_MAX_STAGE_NODES = 3000
+B640_3STAGE_CUTS = (0, 29)
+
+
+def v81_640_schedule(arch, profile, vit_bits, c512_bits, vtcm_mb):
+    """The new cuts were measured only on the standard V81 unified W4/W8 ladder."""
+    return (arch, profile, vit_bits, c512_bits, vtcm_mb) == ("v81", "unified", 4, 8, 8)
+
+
+def monolithic_options(preset, width, arch):
+    wide = int(width) >= 640 if preset == "preset-a" else int(width) > 640
+    return {"dlbc": arch != "v73" and int(width) not in (288, 320), "opt_level": 2 if wide else 3}
 
 
 def partition_preseta_a640(
@@ -108,14 +131,18 @@ def partition_preseta_a640(
     graphs_root: Path,
     gname: str = "g_640",
     *,
-    o3_max_nodes: int = A640_O3_MAX_STAGE_NODES,
+    cuts: tuple[int, ...] = A640_ALL_O3_CUTS,
+    o3_max_nodes: int = A640_ALL_O3_MAX_STAGE_NODES,
+    tile_b70_rows: int | None = 24,
 ) -> tuple[list[str], list[dict], int, str]:
-    """Apply the verified 4600 interior strip schedule and 7-stage light partition (O3 edges + O2 core).
+    """Apply the verified 4600 interior strip schedule and 8-stage All-O=3 ViT-split partition (+ b70 24-row tiling).
 
+    Splits the legacy 5,363-node O=2 interior stage at b34 (120 KiB ViT bottleneck) so all 8 stages
+    compile at O=3 with 0.00 MiB spill (-5.12 ms / -6.40% byte-exact on Hexagon V81).
     Preserves `gdir` (and its `weights/` directory) on disk so emitted stage folders
-    (`graphs/g_640_p0 .. g_640_p6`) bind weights relatively without duplication.
+    (`graphs/g_640_p0 .. g_640_p7`) bind weights relatively without duplication.
     """
-    from scripts import fidelity_c32, fidelity_interior, gap_graphs
+    from scripts import fidelity_c32, fidelity_interior, gap_graphs, npu_ffn
 
     model = fidelity_c32.Graph(gdir)
     for b in fidelity_interior.blocks(model, 32):
@@ -124,21 +151,26 @@ def partition_preseta_a640(
         fidelity_interior.apply(model, b, 6)
     nodes, ts = model.nodes, model.ts
 
-    # Keep the retuned monolithic graph.json + tensors.txt intact inside gdir for inspection/fallback.
+    # Attention rebuilds use the original 4600 schedule, without stage-local tiling.
     save(gdir / "graph.json", nodes)
     (gdir / "tensors.txt").write_text("".join(" ".join(t) + "\n" for t in ts), encoding="utf-8")
+
+    applied_tile = False
+    if tile_b70_rows is not None and any(n["name"] == "b70_fskip" for n in nodes):
+        npu_ffn.transform(nodes, ts, {"tiles": {"b70": int(tile_b70_rows)}})
+        applied_tile = True
 
     axes = read(gdir / "axis_scales.json") if (gdir / "axis_scales.json").is_file() else {}
     part_names: list[str] = []
     part_specs: list[dict] = []
     total_nodes = 0
-    for idx, (ops, roles) in enumerate(gap_graphs.segment(nodes, ts, A640_LIGHT_CUTS)):
+    for idx, (ops, roles) in enumerate(gap_graphs.segment(nodes, ts, cuts)):
         stage_name = f"{gname}_p{idx}"
         stage_dir = graphs_root / stage_name
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
         info = gap_graphs.emit(gdir, stage_dir, ops, ts, roles, axes)
-        opt = 3 if info["nodes"] < o3_max_nodes else 2
+        opt = 3 if info["nodes"] <= o3_max_nodes else 2
         part_names.append(stage_name)
         part_specs.append({
             "name": stage_name,
@@ -147,11 +179,16 @@ def partition_preseta_a640(
         })
         total_nodes += info["nodes"]
 
-    require(any(s["graph_options"]["opt_level"] == 2 for s in part_specs),
-            "Expected large A640 interior stage to remain at O=2")
     require(any(s["graph_options"]["opt_level"] == 3 for s in part_specs),
-            "Expected small A640 boundary stages to use O=3")
-    return part_names, part_specs, total_nodes, "partition-tune_light_4600_o3edges"
+            "Expected A640 stages to use O=3")
+    if all(s["graph_options"]["opt_level"] == 3 for s in part_specs):
+        sched = f"partition-a640-{len(part_specs)}stage-all-o3" + (f"-tile{tile_b70_rows}" if applied_tile else "")
+    else:
+        require(any(s["graph_options"]["opt_level"] == 2 for s in part_specs),
+                "Expected large A640 interior stage to remain at O=2")
+        sched = ("partition-tune_light_4600_o3edges" if cuts == A640_LIGHT_CUTS and not applied_tile
+                 else f"partition-a640-{len(part_specs)}stage-mixed" + (f"-tile{tile_b70_rows}" if applied_tile else ""))
+    return part_names, part_specs, total_nodes, sched
 
 
 B960_O3EDGES_CUTS = (0, 2, 27, 29)
@@ -166,12 +203,15 @@ def partition_presetb_highres(
     cuts: tuple[int, ...] = B960_O3EDGES_CUTS,
     o3_max_nodes: int = A640_O3_MAX_STAGE_NODES,
     core_opt_level: int = 2,
+    tile_last_rows: int | None = None,
     schedule_name: str = "partition-b960-o3edges",
 ) -> tuple[list[str], list[dict], int, str]:
-    """Partition high-res Preset B (>=960) into O=3 boundary stages + O=2/O=3 core on zero-copy ION."""
-    from scripts import gap_graphs
+    """Partition high-res Preset B (>=640) into O=3 boundary stages + O=2/O=3 core on zero-copy ION."""
+    from scripts import gap_graphs, npu_ffn
 
     nodes, ts = load_graph(gdir)
+    if tile_last_rows is not None and any(n["name"] == "b30_fskip" for n in nodes):
+        npu_ffn.transform(nodes, ts, {"tiles": {"b30": int(tile_last_rows)}})
     axes = read(gdir / "axis_scales.json") if (gdir / "axis_scales.json").is_file() else {}
     part_names: list[str] = []
     part_specs: list[dict] = []
@@ -182,7 +222,7 @@ def partition_presetb_highres(
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
         info = gap_graphs.emit(gdir, stage_dir, ops, ts, roles, axes)
-        opt = 3 if info["nodes"] < o3_max_nodes else int(core_opt_level)
+        opt = 3 if info["nodes"] <= o3_max_nodes else int(core_opt_level)
         part_names.append(stage_name)
         part_specs.append({
             "name": stage_name,
@@ -275,8 +315,13 @@ def stage(bundle, home, mode, resolutions, sdk, *, tune_decoder=False):
             require((bundle / "graphs" / name / "graph.json").is_file(),
                     f"Partitioned stock bundle missing monolithic graphs/{name} for {mode} rebuild")
             g.pop("partition_graphs", None)
-            g["schedule"] = "4600"
-            spec = {"name": name, "graph": f"graphs/{name}", "graph_options": {"dlbc": True, "opt_level": 2}}
+            g.pop("partition_plan", None)
+            g.pop("schedule", None)
+            if manifest["preset"] == "preset-a":
+                g["schedule"] = "4600"
+            arch = session.get("target_htp_arch", manifest.get("target_htp_arch", "v81"))
+            spec = {"name": name, "graph": f"graphs/{name}",
+                    "graph_options": monolithic_options(manifest["preset"], g["res_key"], arch)}
         else:
             spec = dict(orig_session_by_name[name])
             spec["graph"] = f"graphs/{name}"

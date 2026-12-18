@@ -257,6 +257,19 @@ static Qnn_Tensor_t make_t(const char* name, uint32_t id, uint32_t h, uint32_t w
 }
 
 int main() {
+    // Reject malformed B640 descriptors before inspecting the special U8 edge.
+    for (int i=0; i<3; ++i) {
+        QnnPartition malformed({"part0","part1"}, "partition-b640-exit");
+        auto input = make_t("b0_in", 1, 360, 640, 32, QNN_DATATYPE_UFIXED_POINT_16);
+        auto edge = make_t("b29_end", 2, 180, 320, 32, QNN_DATATYPE_UFIXED_POINT_8);
+        if (i==0) edge.v1.name=nullptr;
+        if (i==1) edge.v1.dimensions=nullptr;
+        if (i==2) edge.v1.quantizeParams.scaleOffsetEncoding.scale=NAN;
+        bool rejected=false;
+        try { malformed.inspect("part0",&input,1,&edge,1); }
+        catch (const std::runtime_error&) { rejected=true; }
+        assert(rejected);
+    }
     // 1. Test QnnPartition (dims, dtype) liveness-interval ION slot reuse on a symmetric 5-stage U-Net:
     //    p0: in -> e0 (184x320x64)
     //    p1: e0 -> e1 (92x160x128)

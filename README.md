@@ -23,7 +23,9 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r11 Highbeam](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261217-r11) brings **True 16-bit scRGB HDR** (`HDR: Auto / ON / OFF`, `Ctrl+Alt+R`, live Windows 11 HDR & `SDRWhiteLevel` tracking), end-to-end **Snapdragon X (`Hexagon V73`) Community Preview** with sanitized 1-click GitHub/forum diagnostic cards (`Tray → Copy diagnostic report`, `Check-System.cmd --forum`), **49.7 ms** Preset B 4K `960` & **76.4 ms** Preset A 4K `640` Studio partitions, and [Async Surface Lock, White Point & PRISM pacing](docs/VISUAL_QUALITY_AND_ASYNC_STABILITY.md). Your existing `r8–r10` models keep racing without reconversion.
+**New on the starting grid** · [Portable r12 Flywheel](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r12) gives Player 3 a smoother pit stop. While Windows is busy with the last frame, HexEn can start work on the next one. In five paired Clair Obscur tests, the final cooldown change cut [overlay gaps over 100 ms from 11 to five](docs/GAME_PACING.md#pending-copies-and-redraw-cooldowns). Shorter pauses were a little more common. Press **Insert → Capture → Stall-aware refresh** to try it on or off.
+
+Your existing models keep racing. Fresh V81 unified conversions also get [faster, lower-energy A640 and B640 schedules](docs/DISTILLED_EXPERIMENTS.md#single-pass-power-policy). True 16-bit scRGB HDR and the Snapdragon X V73 Community Preview are still aboard.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on **Snapdragon X2 Elite / Elite Extreme** (Hexagon V81) or **Snapdragon X / X Plus / X Elite** (Hexagon V73 Community Preview), updated Hexagon NPU and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -114,17 +116,17 @@ Press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pi
 
 **Start with B384. Try B512 in Sync for a sharper pass.** At 60 Hz you've got 16.67 ms per frame. B384 leaves about 8 ms for capture, blending and presentation. B512 leaves just under 3 ms. Preset A spends more time on a deeper model. The grid sets the neural input size. Your game keeps its display resolution.
 
-**Time trials** on Snapdragon X2 Elite Extreme. These are median single-pass NPU times from the [latest B run](docs/NPU_STRIP_TUNING.md#centered-b512-production-validation) and the [r10 partitioned A run](docs/DRAGONFLY_V81_STUDY.md) (Preset A 640 × 360 runs as a default 7-stage heterogeneous `O=3+O=2` zero-spill partition). Game rendering and Windows presentation take additional time.
+**Time trials** on Snapdragon X2 Elite Extreme. Median single-pass NPU times from the [r12 unified ladder](docs/DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion). Game rendering, capture, CPU composition and Windows presentation take additional time.
 
 | Neural grid | Preset B | Preset A |
 | --- | ---: | ---: |
-| 320 × 192 | 6.28 ms | 20.69 ms |
-| 384 × 224 | **8.67 ms** | 28.90 ms |
-| 448 × 256 | 10.45 ms | 35.29 ms |
-| 512 × 288 | **13.87 ms** | 46.91 ms |
-| 640 × 360 | 21.38 ms | **78.70 ms** |
+| 320 × 192 | 6.32 ms | 20.79 ms |
+| 384 × 224 | 8.73 ms | 28.78 ms |
+| 448 × 256 | 10.55 ms | 35.62 ms |
+| 512 × 288 | 13.81 ms | 47.19 ms |
+| 640 × 360 | 20.68 ms | 76.06 ms |
 
-**Lap charts unlocked.** [Open the timing guide](docs/PERFORMANCE.md) for every 1× and 2× preset. Download the [offline dashboard](docs/PERFORMANCE.html) and open it in a browser to replay the player history, inspect the schedule changes and see which modes beat 30 ms. Open the r10 panel with **Effect** off and take the [inspection glass](QUICKSTART.md#dockable-lens-and-ticker) for a spin. Two neural passes, 1.75× Boost. Tap **Lens** for 1×, 3× or off. Drag the glass free, then double-click to dock it. Hit **Effect** to put your own tune on the big screen. The scrolling pit board keeps score below.
+**Lap charts unlocked.** [Open the timing guide](docs/PERFORMANCE.md) for every 1× and 2× preset. Download the [offline dashboard](docs/PERFORMANCE.html) and open it in a browser to replay the player history, inspect the schedule changes and see which modes beat 30 ms. Open the panel with **Effect** off and take the [inspection glass](QUICKSTART.md#dockable-lens-and-ticker) for a spin. Two neural passes, 1.75× Boost. Tap **Lens** for 1×, 3× or off. Drag the glass free, then double-click to dock it. Hit **Effect** to put your own tune on the big screen. The scrolling pit board keeps score below.
 
 **Photo finish.** We mixed two-row and five-row strips in the B512 decoder. The centered layout beat the previous layout in all six rounds, **14.033 → 13.874 ms** at 1×. All 240 rendered frames matched byte for byte. Fresh stock Preset B unified imports get it automatically. Already built yours? See [how to validate, upgrade or roll back](docs/NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder).
 

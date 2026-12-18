@@ -2,6 +2,7 @@
 // Optional, explicitly named subgraphs within a single unified context.
 // No edges are registered for ordinary one-graph slots.
 #include <array>
+#include <cmath>
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -30,14 +31,18 @@ class QnnPartition {
 
     template<class T>
     Qnn_Tensor_t own(const T& src, Qnn_TensorType_t type) {
+        if (!src.name || !*src.name || src.rank != 4 || !src.dimensions || src.dimensions[0] != 1 ||
+            !src.dimensions[1] || !src.dimensions[2] || !src.dimensions[3] ||
+            src.quantizeParams.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET)
+            throw std::runtime_error("Invalid partition edge descriptor");
+        const float scale = src.quantizeParams.scaleOffsetEncoding.scale;
         const bool ok_u8 = (src.dataType == QNN_DATATYPE_UFIXED_POINT_8) &&
             (b640_
                  ? (!std::strcmp(src.name, "b29_end") && src.dimensions[1] == 180 &&
                     src.dimensions[2] == 320 && src.dimensions[3] == 32)
                  : allow_u8_edges_);
-        if (!src.name || src.rank != 4 || !src.dimensions || src.dimensions[0] != 1 ||
-            (src.dataType != QNN_DATATYPE_UFIXED_POINT_16 && !ok_u8) ||
-            src.quantizeParams.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET)
+        if (!std::isfinite(scale) || scale <= 0 ||
+            (src.dataType != QNN_DATATYPE_UFIXED_POINT_16 && !ok_u8))
             throw std::runtime_error("Unsupported partition edge type, shape or quantization");
         auto& d = storage_.emplace_back();
         d.name = src.name;

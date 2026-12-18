@@ -1,5 +1,90 @@
 # Preset A decoder scheduling on signed V81
 
+## Shared window layouts in the C64 and C128 attention blocks
+
+The r12 research harness tests three changes in the complete A448 and
+A512 networks. The control keeps the installed 71-block U16 graph.
+The candidates keep every head at batch one, including the existing
+32-channel normalization, epsilon, scales, zero points and value bounds.
+There are no new installed presets.
+
+- `win_in` packs a spatial grid into 8 × 8 windows once before the three
+  pointwise projections. The per-head slices and normalizations run in
+  window order. It requires a shared input, three unpadded 1 × 1
+  convolutions, known consumers and intact per-head encodings. A bias
+  could turn padded zeros into nonzero activations, so the rewrite skips
+  padded inputs. Five A448 blocks and two A512 blocks qualified.
+- `win_out` concatenates the individual value results in window order,
+  then undoes the window permutation and any common crop once for the
+  whole block. Twenty blocks per grid matched the structural tests.
+  **Rejected** on device. The floating-point permutation check passed,
+  but changing where quantized concatenation takes place changed output.
+- `win_both` combines the two changes and also failed the exactness gate.
+
+Each row summarizes four alternating rounds of 24 inferences. Timings
+are medians of per-round measurements in milliseconds. Output comparisons
+include the repeated pattern, four independent U16 inputs and six
+2880 × 1800 synthetic frames each in single-pass and repeated-pass mode.
+For A448 the repeated pass exists only in temporary test manifests. Its
+single pass was checked again against the unmodified installed manifest.
+
+| Grid | Layout | Removed ops | Median | p95 | Spill MiB | Exact |
+|---|---|---:|---:|---:|---:|---|
+| A448 | Stock | 0 | 35.363 | 35.561 | 7.938 | Reference |
+| A448 | Input | 129 | 35.304 | 35.523 | 7.938 | Yes |
+| A448 | Output | 165 | 35.145 | 35.321 | 7.938 | No |
+| A448 | Both | 294 | 35.527 | 35.722 | 7.938 | No |
+| A512 | Stock | 0 | 47.028 | 47.249 | 14.500 | Reference |
+| A512 | Input | 30 | 46.961 | 47.163 | 14.000 | Yes |
+| A512 | Output | 174 | 46.818 | 47.034 | 14.000 | No |
+| A512 | Both | 204 | 47.228 | 47.506 | 14.500 | No |
+
+The input-only difference was under 0.2% on both grids. The screening
+threshold is at least 1%, at least three wins per four rounds, no p95 or
+spill regression and exact output. Equal spill is acceptable. No layout
+was promoted. The input change still needs about 5.3 ms at A448 and
+17.0 ms at A512 to reach 30 ms.
+
+### Isolated confirmation
+
+The first screen compares a single candidate graph with the installed
+multi-graph context. A second test compared like-sized single-graph
+contexts in six alternating rounds of 32 inferences. The two isolated
+controls matched the installed operations, tensor metadata, axis scales,
+1,537 constants per grid and four probe outputs. Both used O3, DLBC
+and eight HVX threads.
+
+| Grid | Stock median / p95 ms | Input fusion median / p95 ms | Input wins |
+|---|---:|---:|---:|
+| A448 | 34.980 / 35.236 | 35.292 / 35.574 | 0/6 |
+| A512 | 46.735 / 46.983 | 46.992 / 47.214 | 0/6 |
+
+Detailed QNN profiling on a separate synthetic input attributed 0.59
+million fewer cycles to transpose at A448 but 2.53 million more to
+reshape. At A512 the corresponding changes were −0.21 and +2.08 million,
+with another +4.55 million attributed to matrix multiplication. Total
+attributed work rose 0.09% and 1.26% respectively. These counters group
+work under source node names and can move with compiler fusion. They
+are not elapsed times or proof that a specific reshape performed a copy.
+
+The output-only and combined layouts changed 934,661 of 1,835,008 U16
+values at A448 and 1,270,830 of 2,359,296 at A512 across the four probes.
+The maximum absolute errors were 85 and 84 codes. Even the first
+single-pass frame differed. The next useful diagnostic is a small graph
+ending at the head concatenation to isolate its rounding from consumer
+layout selection. Do not change per-head encodings to make that test pass.
+
+Reproduce an installed comparison with the command below. Including a
+rejected layout makes the command exit with an error after saving the
+report. To collect independent operator counters, supply `--profile`
+and `--single-control` pointing to a matching single-grid stock build.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.benchmark_qk_views --width 448 --modes win_in win_out win_both --rounds 4 --runs 24 --check-player
+```
+
+## Earlier decoder study
+
 This study follows the [Q/K trace investigation](V81_COMPILER_PROFILE.md) and the [packed transformer experiments](PACKED_INTERIOR.md). It tests whether the b70 scheduling problem on the 544-wide diagnostic also affects the two real-time grids. All treatments use the same calibrated tensors, U16 activations, original shortcut consumers, batch-one attention, DLBC and 71 blocks. The overlay, model importer and installed bundles are unchanged.
 
 ## Where the decoder spends time

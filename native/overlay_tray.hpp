@@ -18,6 +18,12 @@ public:
     HexEnTray& operator=(const HexEnTray&) = delete;
     ~HexEnTray() { close(); }
 
+    // Tray startup controls visibility and bypass. Every interactive player
+    // still needs a route back when the user hides the panel.
+    static bool interactive(bool tray_start, int run_seconds, int session_seconds, bool log_session) {
+        return tray_start || (run_seconds==0 && !(log_session && session_seconds>0));
+    }
+
     // False means a running instance has been asked to show its controls.
     bool claim() {
         lock_ = CreateMutexW(nullptr, FALSE, L"Local\\HexEn.Tray.v1");
@@ -206,7 +212,7 @@ private:
             }
             return 0;
         }
-        if (msg==reveal) { s->send_(Reveal); return 0; }
+        if (msg==reveal) { s->refresh(); s->send_(Reveal); return 0; }
         if (msg==WM_CLOSE) { s->send_(Exit); return 0; }
         if (msg==notify) {
             const UINT event=LOWORD(lp);

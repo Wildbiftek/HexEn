@@ -42,7 +42,9 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     const bool pacing = std::wcscmp(argv[1], L"pacing") == 0;
     const bool mixed = std::wcscmp(argv[1], L"repeats")==0;
-    const bool busy = mixed || std::wcscmp(argv[1], L"busy")==0;
+    const bool half = std::wcscmp(argv[1], L"half-refresh")==0;
+    const bool bandwidth = std::wcscmp(argv[1], L"bandwidth")==0;
+    const bool busy = mixed || half || bandwidth || std::wcscmp(argv[1], L"busy")==0;
     const bool scroll = busy || std::wcscmp(argv[1], L"scroll") == 0;
     const bool flip = scroll || pacing || std::wcscmp(argv[1], L"flip") == 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -91,6 +93,14 @@ int wmain(int argc, wchar_t** argv) {
         D3D11_SUBRESOURCE_DATA data{pixels.data(),tex.Width*4,0};
         if (FAILED(device->CreateTexture2D(&tex,&data,&card))) return 7;
     }
+    ComPtr<ID3D11Texture2D> scratch[2];
+    if (bandwidth) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=w; d.Height=h; d.Format=desc.BufferDesc.Format;
+        d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+        d.Usage=D3D11_USAGE_DEFAULT;
+        for (auto& s:scratch) if (FAILED(device->CreateTexture2D(&d,nullptr,&s))) return 8;
+    }
     ShowWindow(target, SW_SHOWNOACTIVATE);
     std::printf("%llu\n", (unsigned long long)(uintptr_t)target);
     std::fflush(stdout);
@@ -124,9 +134,15 @@ int wmain(int argc, wchar_t** argv) {
             const UINT x=((mixed ? frame-frame/4 : frame)*6)%1024;
             ++frame;
             const D3D11_BOX box{x,0,0,x+UINT(w),UINT(h),1};
-            ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&box);
+            if (bandwidth) {
+                // Dependent full-frame GPU copies. Keep the cost bounded and
+                // the final pixels identical to the scrolling card.
+                ctx->CopySubresourceRegion(scratch[0].Get(),0,0,0,0,card.Get(),0,&box);
+                for (int i=0;i<272;++i) ctx->CopyResource(scratch[1-i%2].Get(),scratch[i%2].Get());
+                ctx->CopyResource(buffer.Get(),scratch[0].Get());
+            } else ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&box);
         } else ctx->ClearRenderTargetView(view.Get(), color);
-        if (FAILED(chain->Present(slow ? 4 : 1,0))) return 6;
+        if (FAILED(chain->Present(slow ? 4 : half ? 2 : 1,0))) return 6;
         if (busy) {
             QueryPerformanceCounter(&stamp);
             starts.push_back(stamp.QuadPart);

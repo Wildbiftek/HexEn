@@ -67,6 +67,8 @@ def renderer_stats(path, pid, session):
         if shown_span >= .80 * duration:
             shown_fps = (len(displayed_at) - 1) / shown_span
     return dict(status="measured", pid=pid, presents=len(intervals) + 1, covered_s=span / freq,
+                over_50_ms=sum(ms > 50 for ms in intervals), worst_gap_ms=round(max(intervals), 4),
+                over_80_ms=sum(ms > 80 for ms in intervals), over_100_ms=sum(ms > 100 for ms in intervals),
                 displayed_fps=shown_fps,
                 fps=len(intervals) * freq / span, dropped=dropped,
                 between_presents_ms=percentiles(intervals), present_to_display_ms=percentiles(display),

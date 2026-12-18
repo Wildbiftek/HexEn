@@ -349,6 +349,9 @@ static void npu_reuse_checks() {
     check(preset_poll_us(1000, true, false, true) == 1000, "original graph");
     check(preset_poll_us(0, false, true, true) == 0, "explicit polling off");
     check(preset_poll_us(1000, false, true, true) == 1000, "explicit polling time");
+    check(preset_poll_us(1000, true, false, false, true) == 250, "staged single pass");
+    check(preset_poll_us(1000, false, false, false, true) == 1000, "staged explicit override");
+    check(preset_poll_us(0, false, false, false, true) == 0, "staged interrupt override");
 
     overlay_extras::LastNpuInput key{2, 42};
     std::vector<float> p(320 * 192 * 3, .25f), q(p);
@@ -557,6 +560,9 @@ static void local_motion_detail() {
         edit[i]=float(rng()%256)/255.f-.5f;
     }
     const int x=48, y=32;
+    cur=ref;
+    check(!field.build(ref,edit,cur,w,h,0,0,pool),"identical frame produced residual motion");
+    check(!field.build(ref,edit,ref,w,h,0,0,pool),"published frame produced residual motion");
     auto move_tile = [&](int dx, int dy) {
         cur=ref;
         for (int j=y; j<y+16; ++j)
@@ -828,6 +834,41 @@ static void surface_lock_and_white_point_checks() {
     }
 }
 
+static void check_balanced_compose() {
+    // Odd height and padded pitches exercise strip boundaries and row tails.
+    constexpr int w=641, h=397;
+    Engine e(Engine::CompositorCanvasTag{}, 96, 64);
+    e.configure(w,h);
+    auto& s=e.slot(0);
+    std::mt19937 rng(94);
+    for (auto& v:s.proxy) v=(rng()%256)/255.f;
+    for (auto& v:s.edit_grid) v=(int(rng()%201)-100)/1000.f;
+    returnal_fast::ThreadPool pool(8);
+    pool.set_share_cpu(true);
+    overlay_extras::OverlayPostView view{};
+    view.surface_lock=1;
+    for (bool hdr:{false,true}) {
+        const int pitch=(w+3)*(hdr ? 8 : 4);
+        std::vector<uint8_t> src(size_t(h)*pitch);
+        for (auto& v:src) v=uint8_t(rng());
+        if (hdr) for (size_t i=1;i<src.size();i+=2) src[i]=0x30+(src[i]%16);
+        for (bool jbu:{false,true}) {
+            auto render=[&](bool balanced) {
+                pool.set_balance_compose(balanced);
+                std::vector<uint8_t> dst(src.size(),0xa5);
+                if (hdr) e.compose_edit_rgba16f(s.edit_grid,s.proxy,src.data(),pitch,dst.data(),pitch,
+                                              255.f,1.f,jbu,1,-1,{},pool,73,&view);
+                else e.compose_edit(s.edit_grid,s.proxy,src.data(),pitch,dst.data(),pitch,
+                                    255.f,1.f,jbu,1,-1,pool,73,&view);
+                return dst;
+            };
+            const auto expected=render(false);
+            for (int repeat=0;repeat<3;++repeat)
+                check(render(true)==expected,"balanced composition changed pixel data");
+        }
+    }
+}
+
 static void surface_lock_benchmark() {
     constexpr int w = 2880, h = 1800, gw = 384, gh = 224;
     Engine e(Engine::CompositorCanvasTag{}, gw, gh);
@@ -926,6 +967,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         check_pool_transitions();
+        check_balanced_compose();
         check_hex_loupe();
         image_controls();
         surface_lock_and_white_point_checks();

@@ -19,11 +19,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import sys
+
+# Limit small-matrix oversubscription without altering a caller's
+# thread settings when the health helpers are imported as a library.
+if __name__ == "__main__":
+    for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(key, "1")
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent

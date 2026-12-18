@@ -177,3 +177,16 @@ Per-process median peak host working sets sampled during isolated B512, B640 and
 2. **Signed small-window attention.** Seek a fixed noncausal 64×32 kernel with learned per-head bias, batched independent windows, stride-aware inputs and direct spatial output. Keep softmax and normalization stable. This is the largest demonstrated GGML gap.
 3. **Signed normalization and FFN epilogues.** Seek Q/K vector normalization and temperature in the projection epilogue and a region-local expansion/SiLU or GELU/contraction path with residual and selective precision. Existing SSM and GLU matchers cannot express this graph.
 4. **Signed gather and DMA support.** Seek masked shifted-window gather, pooling and reconstruction with guaranteed zero padding, plus persistent descriptor reuse. Require compatible host and DSP versions and test full graph accuracy before use.
+
+## December 17 `llama.cpp` Distilled V81 Campaign
+
+A follow-up source-level audit of `llama.cpp` distilled Hexagon PRs (`#34655`, `#34657`, `#34660`), mainline backports (`#34453`, `#34467`, `#34506`, `#34650`), and six hardware-verified experiments (Lifetime IR + Resource-DAG cost model, rank-4 `SpaceToDepth` layout transforms, stage-isolated FFN tiling, All-`O=3` multi-stage partitioning, HVX work elimination, and persistent HTP flags) is documented in:
+
+- [`LLAMA_DISTILLED_STUDY.md`](LLAMA_DISTILLED_STUDY.md) — source-level reverse engineering with exact commit SHAs.
+- [`DISTILLED_TRANSFER_MATRIX.md`](DISTILLED_TRANSFER_MATRIX.md) — Category A–F transferability matrix with V81 outcomes.
+- [`DISTILLED_EXPERIMENTS.md`](DISTILLED_EXPERIMENTS.md) — paired V81 benchmarks, signed operator-cycle attribution, and `2880×1800` BGRA temporal parity.
+- [`NATIVE_V81_BACKEND_DESIGN.md`](NATIVE_V81_BACKEND_DESIGN.md) — research architecture for a future signed native V81 DSP backend.
+
+Two byte-exact production wins (6/6 byte-identical `2880×1800` BGRA temporal-reprojection frames) were promoted into `scripts/convert_dlss5_weights.py`:
+- **`A640` 8-stage All-`O=3` + `b70` 24-row FFN tiling (`--partition-a640`)**: **`80.006 → 74.884 ms`** (`-5.122 ms / -6.40%`, `4/4` wins, `0.00 MiB` spill).
+- **`B640` 3-stage All-`O=3` + `b30` 24-row FFN tiling (`--partition-b640`)**: **`20.973 → 20.496 ms`** (`-0.476 ms / -2.27%`, `4/4` wins, spill `28.31 → 4.56 MiB`).

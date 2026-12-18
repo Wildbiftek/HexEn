@@ -12,6 +12,7 @@ def manifest(base,mode,parts):
     m=q.read(base/"unified_manifest.json")
     slot,=m["graphs"]
     q.require(slot["name"]=="g_640" and m["preset"]=="preset-a","Only A640 supports a player trial")
+    slot.pop("partition_plan", None)
     slot.update(partition_graphs=parts,schedule="partition-"+mode)
     return m
 

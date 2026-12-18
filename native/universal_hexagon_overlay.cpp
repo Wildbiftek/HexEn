@@ -70,6 +70,7 @@ using Json = nlohmann::json;
 #include "overlay_extras.hpp"
 #include "overlay_tray.hpp"
 #include "overlay_idle.hpp"
+#include "gpu_readback.hpp"
 
 #include <algorithm>
 #include <array>
@@ -107,6 +108,7 @@ namespace {
 constexpr UINT WM_OVERLAY_APPLY_STATE = WM_APP + 10;
 constexpr UINT WM_OVERLAY_REBUILD_PANEL = WM_APP + 11;
 constexpr UINT WM_OVERLAY_DCOMP_READY = WM_APP + 12;
+constexpr UINT WM_OVERLAY_SAMPLE_POWER = WM_APP + 13;
 constexpr UINT_PTR TIMER_TRACK_ID = 101;
 constexpr UINT_PTR TIMER_SELFTEST_ANIM_ID = 102;
 constexpr UINT_PTR TIMER_EXIT_ID = 103;
@@ -486,6 +488,7 @@ struct HexagonSession {
         std::string name;
         std::string res_key;
         bool short_320 = false;
+        bool short_poll_640 = false;
         std::unique_ptr<QnnPartition> partition;
         int valid_w = 0, valid_h = 0, field_w = 0, field_h = 0;
         double gop = 0.0;
@@ -596,6 +599,14 @@ public:
                     const auto schedule = gm.value("schedule", std::string{});
                     slot.partition = std::make_unique<QnnPartition>(
                         gm.at("partition_graphs").get<std::vector<std::string>>(), schedule);
+                    // Each physical dispatch can poll. Limit the fixed timeout
+                    // only for the two measured single-pass schedules.
+                    slot.short_poll_640 = um.value("target_htp_arch", "") == "v81" &&
+                        slot.name == "g_640" &&
+                        ((unified_preset_tag == "preset-b" && schedule == "partition-b640-3stage-tile24" &&
+                          slot.partition->stage_count() == 3) ||
+                         (unified_preset_tag == "preset-a" && schedule == "partition-a640-8stage-all-o3-tile24" &&
+                          slot.partition->stage_count() == 8));
                 }
                 slot.res_key = gm.value("res_key", slot.name);
                 slot.short_320 = unified_preset_tag == "preset-b" && slot.res_key == "320" &&
@@ -1148,7 +1159,10 @@ public:
     void select_preset_polling(const unified_panel::LadderPreset& pr, bool use_defaults) {
         const bool pair = pr.is_2x && !pr.is_tile_ref && pr.pass1_idx == pr.pass2_idx;
         const bool short_320 = pair && unified_graphs.at(size_t(pr.pass1_idx)).short_320;
-        set_rpc_polling_us_fast(overlay_extras::preset_poll_us(cfg_poll_us, use_defaults, short_320, pair));
+        const bool staged_single = !pr.is_2x && !pr.is_tile_ref && pr.pass1_idx >= 0 &&
+            unified_graphs.at(size_t(pr.pass1_idx)).short_poll_640;
+        set_rpc_polling_us_fast(overlay_extras::preset_poll_us(cfg_poll_us, use_defaults, short_320, pair,
+                                                               staged_single));
     }
 
     bool set_rpc_polling_us_fast(uint32_t poll_us, double* out_call_us = nullptr, Qnn_ErrorHandle_t* out_rc = nullptr) {
@@ -1540,11 +1554,15 @@ private:
 struct FramePower {
     bool relax, poll, defaults;
     std::atomic<uint64_t>& restores;
+    int thermal_poll_us;
 
     void activate(HexagonSession& hex, const unified_panel::LadderPreset& pr) const {
         if (relax && hex.is_idle_power_relaxed() && hex.set_idle_power_relaxed(false))
             restores.fetch_add(1, std::memory_order_relaxed);
-        if (poll) hex.select_preset_polling(pr, defaults);
+        if (poll) {
+            if (defaults && thermal_poll_us >= 0) hex.set_rpc_polling_us_fast(uint32_t(thermal_poll_us));
+            else hex.select_preset_polling(pr, defaults);
+        }
     }
 };
 
@@ -2482,6 +2500,7 @@ public:
         return n;
     }
     HRESULT STDMETHODCALLTYPE Invoke(Capture::IDirect3D11CaptureFramePool*, IInspectable*) override {
+        if (trace) latest.store(now_ms(),std::memory_order_relaxed);
         SetEvent(handle);
         return S_OK;
     }
@@ -2492,6 +2511,8 @@ public:
         return S_OK;
     }
     std::atomic<bool> closed{false};
+    bool trace=false;
+    std::atomic<double> latest{0};
     const HANDLE handle;
 
 private:
@@ -2525,6 +2546,8 @@ struct CaptureInterval : IInspectable {
 };
 
 struct WgcCapture {
+    int buffers=2;
+    bool trace=false;
     bool fast_interval=false;
     int64_t initial_interval=-1, actual_interval=-1;
     hexen::WindowPacing pacing;
@@ -2611,24 +2634,23 @@ struct WgcCapture {
         }
         auto factory = activate_winrt<Capture::IDirect3D11CaptureFramePoolStatics2>(
             L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
-        is_hdr_f16 = false;
-        if (want_hdr) {
-            const HRESULT hr_f16 = factory->CreateFreeThreaded(
-                winrt_device.Get(), DirectX::DirectXPixelFormat_R16G16B16A16Float,
-                2, pool_size, pool.GetAddressOf());
-            if (SUCCEEDED(hr_f16) && pool) {
-                is_hdr_f16 = true;
-            } else {
+        // Retry the ordinary depth on the same format before giving up HDR.
+        auto create_pool=[&](auto format) -> HRESULT {
+            for (;;) {
+                const HRESULT hr=factory->CreateFreeThreaded(winrt_device.Get(),format,buffers,
+                                                              pool_size,pool.ReleaseAndGetAddressOf());
+                if (SUCCEEDED(hr) && pool) return S_OK;
                 pool.Reset();
+                if (buffers==2) return FAILED(hr) ? hr : E_FAIL;
+                buffers=2;
             }
-        }
+        };
+        is_hdr_f16=want_hdr && SUCCEEDED(create_pool(DirectX::DirectXPixelFormat_R16G16B16A16Float));
         if (!pool) {
-            hr_check(factory->CreateFreeThreaded(
-                         winrt_device.Get(), DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-                         2, pool_size, pool.GetAddressOf()),
-                     "CreateFreeThreaded");
+            hr_check(create_pool(DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized),"CreateFreeThreaded");
         }
         signal.Attach(new FrameSignal);
+        signal->trace=trace;
         watching_close = SUCCEEDED(item->add_Closed(signal.Get(), &closed_token));
         hr_check(pool->add_FrameArrived(signal.Get(), &token), "add_FrameArrived");
         subscribed = true;
@@ -2656,7 +2678,12 @@ struct WgcCapture {
         const auto fmt = is_hdr_f16
             ? DirectX::DirectXPixelFormat_R16G16B16A16Float
             : DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
-        hr_check(pool->Recreate(winrt_device.Get(), fmt, 2, content_size), "pool->Recreate");
+        HRESULT hr=pool->Recreate(winrt_device.Get(),fmt,buffers,content_size);
+        if (FAILED(hr) && buffers!=2) {
+            buffers=2;
+            hr=pool->Recreate(winrt_device.Get(),fmt,buffers,content_size);
+        }
+        hr_check(hr,"pool->Recreate");
         pool_size = content_size;
     }
 
@@ -2987,6 +3014,13 @@ struct OverlayState {
     std::atomic<float> temporal{0.30f};
     std::atomic<int> passes{1};
     std::atomic<bool> sync_mode{false};
+    // A launch override lasts across profile changes until the user picks
+    // a mode. Remember the unmodified global value for incidental saves.
+    bool sync_override=false, saved_sync=false;
+    void select_sync(bool enabled) {
+        sync_override=false;
+        sync_mode.store(enabled,std::memory_order_release);
+    }
     std::atomic<bool> force_borderless{false};
     std::atomic<int> capture_mode{int(CaptureBackend::Auto)};
     std::atomic<int> split_mode{0}; // 0=Off, 1=50%, 2=25%, 3=75%, 4=Cursor Wipe, 5=Cursor Loupe
@@ -2998,6 +3032,9 @@ struct OverlayState {
     std::atomic<bool> hud_guard{false};
     std::atomic<bool> share_cpu{false};
     std::atomic<bool> auto_prism_share{true};
+    bool adaptive_share_cpu = false;
+    bool balance_compose = false;
+    uint64_t reduced_helper_decisions = 0; // Display owner, reported after the session.
     std::atomic<int> target_arch{0};
     std::atomic<bool> effective_share_cpu{false};
     std::atomic<bool> thermal_guard{true};
@@ -3010,6 +3047,12 @@ struct OverlayState {
     std::atomic<int> thermal_state{0};
     std::atomic<double> thermal_cap_hz{0.0};
     std::atomic<int> thermal_poll_us{-1};
+    double effective_cap_hz() const {
+        const double user = max_npu_hz.load(std::memory_order_relaxed);
+        const double guard = thermal_guard.load(std::memory_order_relaxed)
+            ? thermal_cap_hz.load(std::memory_order_relaxed) : 0.0;
+        return user > 0 && guard > 0 ? std::min(user, guard) : std::max(user, guard);
+    }
     bool replay_mode = false;
     bool include_lab_models = false;
     bool show_all_presets = false;
@@ -3134,9 +3177,27 @@ struct OverlayState {
     bool use_prefs = true;
     bool benchmark_calibration = false;
     bool early_refresh = false;
+    hexen::ReadbackPolicy base_readback;
+    std::atomic<bool> stall_requested{false};
+    bool saved_stall=true;
+    bool readback_trace=false;
+    bool refresh_window=false;
+    int gate_ms=-1;
+    bool gate_pressure=false, gate_after_present=false, gate_backoff=false;
+    bool gate_load=false, gate_load_hold=false, gate_load_extend=false;
+    bool gate_guard=false;
+    bool gate_rescue=false;
+    bool gate_hybrid=false, gate_probe=false, gate_release=false, audit_pan=false;
+    bool redraw_only=false;
+    int admission_budget=0;
+    bool catchup_redraw=false, cooldown_wake=false;
+    bool service_budget=false, balance_tail=false;
+    bool prefer_copy=false;
+    bool readback_whole=false, readback_profile=false;
     bool settle_repeats = false;
     std::atomic<int> wgc_policy{1}; // System, Async only, Always, Adaptive, Eco
     int saved_wgc_policy=1;
+    int wgc_buffers=2;
     std::atomic<int64_t> wgc_interval{-1};
     fs::path prefs_path;
     std::string init_preset_id;
@@ -3150,6 +3211,24 @@ struct OverlayState {
     }
     unified_panel::OverlayControlPanel* panel_ptr = nullptr;
     overlay_extras::NpuPowerMeter power_meter;
+    std::atomic<bool> power_pending{false};
+    std::atomic<double> power_sample_ms{0};
+
+    // UI thread only. Never read PDH or HWiNFO under the presentation deadline.
+    void sample_live_power(double tick) {
+        const double last = power_sample_ms.load(std::memory_order_relaxed);
+        if (last > 0 && tick - last < 950) return;
+        double nw = -1, sw = -1;
+        power_meter.sample(tick, nw, sw);
+        live_hwinfo_sources.store(power_meter.hwinfo_sources(), std::memory_order_relaxed);
+        live_npu_watts.store(nw, std::memory_order_relaxed);
+        live_soc_watts.store(sw, std::memory_order_relaxed);
+        SYSTEM_POWER_STATUS status{};
+        const bool ok = GetSystemPowerStatus(&status) != FALSE;
+        live_ac.store(ok && status.ACLineStatus <= 1 ? int(status.ACLineStatus) : -1);
+        live_battery.store(ok && status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
+        power_sample_ms.store(tick, std::memory_order_release);
+    }
     std::unordered_map<std::string, overlay_extras::AppProfileEntry> app_profiles;
     std::string current_app_exe;
     std::string last_applied_app_exe;
@@ -3337,7 +3416,6 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.boost_idx = st.boost_idx.load(std::memory_order_relaxed);
     e.boost = st.boost.load(std::memory_order_relaxed);
     e.native_mode = st.native_mode.load(std::memory_order_relaxed);
-    e.sync_mode = st.sync_mode.load(std::memory_order_relaxed);
     e.deadline_hz = st.deadline_hz.load(std::memory_order_relaxed);
     e.hud_guard = st.hud_guard.load(std::memory_order_relaxed);
     e.image = st.image.load();
@@ -3350,6 +3428,12 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.history = st.history;
     e.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(st.lock);
+    // Both pinning and automatic saves must preserve the stored mode.
+    e.sync_mode = st.sync_mode.load(std::memory_order_relaxed);
+    if (st.sync_override) {
+        const auto saved = st.app_profiles.find(st.current_app_exe);
+        e.sync_mode = saved == st.app_profiles.end() ? st.saved_sync : saved->second.sync_mode;
+    }
     const int fi = st.active_family_idx.load(std::memory_order_relaxed);
     if (fi >= 0 && fi < int(st.families.size())) e.family_id = st.families[size_t(fi)].id;
     const int pi = st.active_preset_idx.load(std::memory_order_relaxed);
@@ -3367,7 +3451,7 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     st.boost_idx.store(bidx, std::memory_order_release);
     st.boost.store(std::clamp(prof.boost, 0.25f, 3.0f), std::memory_order_release);
     st.native_mode.store(prof.native_mode, std::memory_order_release);
-    st.sync_mode.store(prof.sync_mode, std::memory_order_release);
+    if (!st.sync_override) st.sync_mode.store(prof.sync_mode, std::memory_order_release);
     if (!st.deadline_override)
         st.deadline_hz.store(overlay_extras::saved_deadline_hz(prof.deadline_hz, st.saved_deadline));
     st.hud_guard.store(prof.hud_guard, std::memory_order_release);
@@ -3443,13 +3527,14 @@ void save_overlay_prefs(OverlayState& st) {
             {"preset_id", cur_prof.preset_id},
             {"share_cpu", st.share_cpu.load()},
             {"wgc_interval_policy", st.saved_wgc_policy},
+            {"stall_refresh",st.saved_stall},
             {"panel_x", st.panel_pos_x.load(std::memory_order_relaxed)},
             {"panel_y", st.panel_pos_y.load(std::memory_order_relaxed)},
             {"strength_pct", st.strength_pct.load(std::memory_order_relaxed)},
             {"boost_idx", st.boost_idx.load(std::memory_order_relaxed)},
             {"boost", st.boost.load(std::memory_order_relaxed)},
             {"native_mode", st.native_mode.load(std::memory_order_relaxed)},
-            {"sync_mode", st.sync_mode.load(std::memory_order_relaxed)},
+            {"sync_mode", st.sync_override ? st.saved_sync : st.sync_mode.load(std::memory_order_relaxed)},
             {"npu_deadline_hz", st.saved_deadline},
             {"split_mode", st.split_mode.load(std::memory_order_relaxed)},
             {"mini_panel", st.mini_panel.load(std::memory_order_relaxed)},
@@ -4118,6 +4203,10 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return MA_NOACTIVATE;
         case WM_ERASEBKGND:
             return 1;
+        case WM_OVERLAY_SAMPLE_POWER:
+            if (st->needs_frames() && !st->stop.load()) st->sample_live_power(now_ms());
+            st->power_pending.store(false, std::memory_order_release);
+            return 0;
         case WM_TIMER:
             if (wp == TIMER_TRACK_ID) {
                 st->track_timer_ticks.fetch_add(1, std::memory_order_relaxed);
@@ -4327,7 +4416,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 }
                 case HK_TOGGLE_SYNC: {
-                    st->sync_mode.store(!st->sync_mode.load(), std::memory_order_release);
+                    st->select_sync(!st->sync_mode.load());
                     save_overlay_prefs(*st);
                     log_status(*st, "Toggled SYNC <-> ASYNC (Ctrl+Alt+S)");
                     break;
@@ -4427,7 +4516,9 @@ uint64_t fnv1a_64(const void* data, size_t bytes);
 static FramePower frame_power(OverlayState& st, bool async) {
     return {st.relax_idle_power.load(std::memory_order_relaxed),
             st.use_preset_polling || (async && st.rpc_polling_pass2_us >= 0),
-            st.use_preset_polling, st.idle_restore_transitions};
+            st.use_preset_polling, st.idle_restore_transitions,
+            async && st.thermal_guard.load(std::memory_order_relaxed)
+                ? st.thermal_poll_us.load(std::memory_order_relaxed) : -1};
 }
 
 // Only the owner of the inference slot uses this timer. A busy display can
@@ -4902,12 +4993,7 @@ struct AsyncTeacherRunner {
                                 continue;
                             }
                             if (pending_seq != consumed_seq) {
-                                const double user_cap_hz = st.max_npu_hz.load(std::memory_order_relaxed);
-                                const double therm_cap_hz = st.thermal_guard.load(std::memory_order_relaxed)
-                                    ? st.thermal_cap_hz.load(std::memory_order_relaxed) : 0.0;
-                                const double cap_hz = (user_cap_hz > 0.0 && therm_cap_hz > 0.0)
-                                    ? std::min(user_cap_hz, therm_cap_hz)
-                                    : (user_cap_hz > 0.0 ? user_cap_hz : therm_cap_hz);
+                                const double cap_hz = st.effective_cap_hz();
                                 if (cap_hz > 0.0 && last_infer_start_ms > 0.0) {
                                     const double min_iv_ms = 1000.0 / cap_hz;
                                     const double rem_ms = (last_infer_start_ms + min_iv_ms) - now_ms();
@@ -5045,11 +5131,6 @@ struct AsyncTeacherRunner {
                     cached_frame_idle(cached_idle, repeat, hex, st);
                     if (!repeat) {
                         frame_power(st, true).activate(hex, pr);
-                        const int t_poll = st.thermal_guard.load(std::memory_order_relaxed)
-                            ? st.thermal_poll_us.load(std::memory_order_relaxed) : -1;
-                        if (t_poll >= 0 && st.use_preset_polling) {
-                            hex.set_rpc_polling_us_fast(uint32_t(t_poll));
-                        }
                     }
                     const bool inspect=pair && eng.foveated_preset==pidx && st.live_focus().preview;
                     if (inspect) inputs[0]=local_p1;
@@ -5456,12 +5537,7 @@ struct AsyncTeacherRunner {
                                 continue;
                             }
                             if (pending_seq != consumed_seq) {
-                                const double user_cap_hz = st.max_npu_hz.load(std::memory_order_relaxed);
-                                const double therm_cap_hz = st.thermal_guard.load(std::memory_order_relaxed)
-                                    ? st.thermal_cap_hz.load(std::memory_order_relaxed) : 0.0;
-                                const double cap_hz = (user_cap_hz > 0.0 && therm_cap_hz > 0.0)
-                                    ? std::min(user_cap_hz, therm_cap_hz)
-                                    : (user_cap_hz > 0.0 ? user_cap_hz : therm_cap_hz);
+                                const double cap_hz = st.effective_cap_hz();
                                 if (cap_hz > 0.0 && last_infer_start_ms > 0.0) {
                                     const double min_iv_ms = 1000.0 / cap_hz;
                                     const double rem_ms = (last_infer_start_ms + min_iv_ms) - now_ms();
@@ -5655,6 +5731,117 @@ struct AsyncTeacherRunner {
 // -----------------------------------------------------------------------------
 // Sustained Session Pacing & Correction-Age Recorder (Present1(1) intact!)
 // -----------------------------------------------------------------------------
+// One DXGI wait per actual Present. Repeated captures, readback-only wakes
+// and still-frame skips retain their admission until the back buffer is used.
+struct PresentAdmission {
+    struct Wait {
+        double start_s, duration_ms;
+        bool before_upload, after_redraw, timed_out, recovered;
+    };
+    struct Stats {
+        uint64_t attached=0, fallback=0, timeouts=0, waits=0, recovered=0;
+        uint64_t overlaps=0, overlap_ready=0, overlap_uploads=0;
+        uint64_t races=0, copy_wins=0;
+        double copy_win_wait_ms=0;
+        double late_max_ms=0, early_max_ms=0;
+        std::vector<double> delay;
+        std::vector<Wait> slow;
+    };
+    Stats& stats;
+    HANDLE event=nullptr;
+    bool admitted=false, recovering=false;
+    bool overlapping=false;
+    UINT flags=0;
+    explicit PresentAdmission(Stats& s) : stats(s) {}
+    PresentAdmission(const PresentAdmission&)=delete;
+    PresentAdmission& operator=(const PresentAdmission&)=delete;
+    ~PresentAdmission() { reset(); }
+    void reset() {
+        if (event) CloseHandle(event);
+        event=nullptr;
+        admitted=false;
+        recovering=false;
+        overlapping=false;
+        flags=0;
+    }
+    bool attach(IDXGISwapChain1* chain, UINT depth) {
+        ComPtr<IDXGISwapChain2> sc;
+        if (FAILED(chain->QueryInterface(IID_PPV_ARGS(sc.GetAddressOf()))) ||
+            FAILED(sc->SetMaximumFrameLatency(depth))) return false;
+        event=sc->GetFrameLatencyWaitableObject();
+        if (!event) return false;
+        flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        ++stats.attached;
+        return true;
+    }
+    // Returns true only when a pending capture won the optional redraw slot.
+    bool acquire(bool measure, double session_start=0, bool before_upload=false, bool after_redraw=false,
+                 int budget_ms=0, HANDLE copy=nullptr) {
+        if (!event || admitted) return false;
+        // Spend the early budget once per output, never once per readback wake.
+        // An outstanding admission is still mandatory before touching the buffer.
+        if (overlapping && !before_upload && budget_ms>0) return false;
+        const bool early=budget_ms>0 && !before_upload && !recovering;
+        double begin=measure ? now_ms() : 0;
+        // A transient stall must not disable pacing for the entire swap chain.
+        // After one timeout check once at each admission point, without sleeping
+        // or looping, until the same waitable chain can accept another frame.
+        const DWORD limit=recovering ? 0 : early ? DWORD(budget_ms) : 100;
+        DWORD result;
+        if (copy) {
+            ++stats.races;
+            HANDLE handles[]={copy,event};
+            result=WaitForMultipleObjects(2,handles,FALSE,limit);
+            if (result==WAIT_OBJECT_0) {
+                // The manual-reset copy signal remains available for take().
+                // Leave the slot unconsumed until the newer image is ready.
+                ++stats.copy_wins;
+                if (measure) stats.copy_win_wait_ms+=now_ms()-begin;
+                return true;
+            }
+            if (result==WAIT_OBJECT_0+1) result=WAIT_OBJECT_0;
+        } else result=WaitForSingleObjectEx(event,limit,FALSE);
+        if (recovering && result==WAIT_TIMEOUT) return false;
+        const bool overlap=early && result==WAIT_TIMEOUT;
+        ++stats.waits;
+        if (measure) {
+            const double elapsed=now_ms()-begin;
+            auto& maximum=before_upload ? stats.late_max_ms : stats.early_max_ms;
+            maximum=std::max(maximum,elapsed);
+            if (overlapping && before_upload) {
+                ++stats.overlap_uploads;
+                if (result==WAIT_OBJECT_0 && elapsed<1.) ++stats.overlap_ready;
+            }
+            if (stats.delay.size()<90000) stats.delay.push_back(elapsed);
+            if ((elapsed>=8 || recovering || result==WAIT_TIMEOUT) && stats.slow.size()<4096)
+                stats.slow.push_back({(begin-session_start)*.001,elapsed,before_upload,after_redraw,
+                                      !overlap && result==WAIT_TIMEOUT,recovering && result==WAIT_OBJECT_0});
+        }
+        overlapping=overlap;
+        if (overlap) {
+            ++stats.overlaps;
+            return false;
+        }
+        if (result==WAIT_OBJECT_0) {
+            if (recovering) ++stats.recovered;
+            recovering=false;
+            admitted=true;
+            return false;
+        }
+        ++stats.fallback;
+        if (result==WAIT_TIMEOUT) {
+            ++stats.timeouts;
+            recovering=true;
+            return false;
+        }
+        // A failed handle still requires swap-chain recreation.
+        CloseHandle(event);
+        event=nullptr; // ResizeBuffers still needs the original creation flag.
+        return false;
+    }
+    void presented() { admitted=false; overlapping=false; }
+};
+
 struct SessionTelemetry {
     struct GameInterval {
         double t_s = 0.0;
@@ -5692,14 +5879,31 @@ struct SessionTelemetry {
     pipeline::Quality quality;
     std::map<std::string,uint64_t> calibrated_frames;
 
+    hexen::ReadbackStats readbacks;
+    hexen::PanAudit pan_audit;
+    struct LongGap {
+        double end_s, gap, request, mapped, published, cooldown, compose, upload, present;
+        bool redraw, previous_redraw, cooling, listened, fresh;
+    };
+    std::vector<LongGap> long_gaps;
+    double previous_success=-1, cooldown_ms=0;
+    bool prior_redraw=false, saw_cooling=false, listened=false;
+    hexen::RedrawStudy redraw_study;
+    uint64_t recovery_releases=0;
+    hexen::ReadbackPolicy readback;
+    PresentAdmission::Stats admission;
     struct Stages {
+        double readback=0, pre_wait=0, request_to_map=0;
         double wait=0, acquire=0, copy=0, map=0, host=0, compose=0;
         double upload=0, present=0, dispatch=0, source_offset=0;
         double age=0;
         bool timestamp=false, after_redraw=false;
     };
     std::vector<Stages> stages;
-    std::vector<double> input_ages,publication_delays;
+    std::vector<double> input_ages,publication_delays,request_ages;
+    // The edit may come from an earlier frame. Charge the wait on its own
+    // source, including reuse, instead of adding unrelated percentiles.
+    std::map<double,double> requested_at;
     std::vector<hexen::DeliveryTiming::Parts> deliveries;
     void record_delivery(double end,AsyncTeacherRunner::Timing timing,bool fresh) {
         if (timing.source<=0 || timing.published<timing.source || timing.published>end) return;
@@ -5732,8 +5936,52 @@ struct SessionTelemetry {
         max_reject_streak=std::max(max_reject_streak,++reject_streak);
     }
     int64_t initial_interval=-1,actual_interval=-1;
+    int capture_buffers=0;
     Json stage_report() const {
         Json report={{"samples",stages.size()},{"drained_older",dropped_captures},{"redraws",redraws}};
+        if (!readbacks.redraw_trace.empty()) {
+            Json rows=Json::array();
+            for (const auto& e:readbacks.redraw_trace)
+                rows.push_back({e.end_s,e.copy_age,e.work,e.admission,e.cooldown,e.signalled,e.to_map,e.next_admission});
+            report["redraw_copies"]={{"columns",{"end_s","copy_age_ms","work_ms","admission_ms",
+                "cooldown_ms","signalled","to_map_ms","next_admission_ms"}},{"events",std::move(rows)}};
+        }
+        if (!long_gaps.empty() || readbacks.load_samples) {
+            Json rows=Json::array();
+            for (const auto& g:long_gaps)
+                rows.push_back({g.end_s,g.gap,g.request,g.mapped,g.published,g.cooldown,g.compose,g.upload,
+                                g.present,g.redraw,g.previous_redraw,g.cooling,g.listened,g.fresh});
+            report["long_gaps"]={{"columns",{"end_s","gap_ms","request_ms","map_ms","publish_ms","cooldown_ms",
+                "compose_ms","upload_ms","present_ms","redraw","previous_redraw","cooling","listened","fresh"}},
+                {"events",std::move(rows)}};
+        }
+        report["ring"]={{"submitted",readbacks.submitted},{"consumed",readbacks.consumed},
+            {"trace_failures",readbacks.trace_failures},
+            {"superseded",readbacks.superseded},{"invalidated",readbacks.invalidated},
+            {"busy",readbacks.busy},{"fallback",readbacks.fallback},{"peak",readbacks.peak},
+            {"backoffs",readbacks.backoffs},{"limited",readbacks.limited},
+            {"spare_releases",readbacks.spare_releases},
+            {"whole_copies",readbacks.full_copies},{"refreshes",readbacks.refreshes},
+            {"refresh_backoffs",readbacks.refresh_backoffs},
+            {"window_refreshes",readbacks.window_refreshes},
+            {"cooldown_wakes",readbacks.cooldown_wakes},
+            {"shifted_timers",readbacks.shifted_timers},
+            {"gate_waits",readbacks.gate_waits},{"gate_expired",readbacks.gate_expired},
+            {"load_samples",readbacks.load_samples},{"load_moderate",readbacks.load_moderate},
+            {"load_heavy",readbacks.load_heavy},{"load_entries",readbacks.load_entries},
+            {"load_exits",readbacks.load_exits},
+            {"heavy_extensions",readbacks.heavy_extensions},{"heavy_completions",readbacks.heavy_completions},
+            {"gate_failures",readbacks.gate_failures},{"gate_issued",readbacks.gate_issued},
+            {"gate_backoffs",readbacks.gate_backoffs},{"gate_skipped",readbacks.gate_skipped},
+            {"gate_clipped",readbacks.gate_clipped},{"gate_bypassed",readbacks.gate_bypassed},
+            {"gate_bursts",readbacks.gate_bursts},{"gate_spikes",readbacks.gate_spikes},
+            {"risk_entries",readbacks.risk_entries},{"risk_frames",readbacks.risk_frames},
+            {"late_redraws",readbacks.late_redraws},
+            {"recovery_releases",recovery_releases},
+            {"deferred_admissions",readbacks.deferred_admissions},
+            {"proxy_reuses",readbacks.proxy_reuses},{"proxy_checks",readbacks.proxy_checks},
+            {"proxy_mismatches",readbacks.proxy_mismatches},
+            {"timing_missed",readbacks.timing_missed}};
         auto metric=[&](const char* name,double Stages::*member) {
             std::vector<double> values;
             double total=0;
@@ -5749,6 +5997,39 @@ struct SessionTelemetry {
                 {"slow_mean",slow ? total/slow : 0.}};
         };
         report["interval_before"]=initial_interval;
+        if (!readbacks.trace.empty()) {
+            Json rows=Json::array();
+            for (const auto& t:readbacks.trace)
+                rows.push_back({t.surface,t.submit,t.queued,t.touched,t.completed,t.mapped,t.callback_age,t.source_offset,
+                                t.before_acquire,t.acquire_lead,t.prior_present,t.prior_to_capture,t.prior_upload,
+                                t.prior_cpu,t.cpu_to_upload,t.start_ms,t.thread_id});
+            report["queue_trace"]={{"columns",{"surface","submitted","local","touch","full","mapped",
+                                                    "callback_age","source_offset","before_acquire","acquire_lead",
+                                                    "prior_present","prior_to_capture","prior_upload",
+                                                    "prior_cpu","cpu_to_upload","start_ms","thread_id"}},
+                                   {"pid",GetCurrentProcessId()},
+                                   {"rows",std::move(rows)}};
+        }
+        report["capture_buffers"]=capture_buffers;
+        if (!readbacks.load_trace.empty()) {
+            Json events=Json::array();
+            for (const auto& e:readbacks.load_trace)
+                events.push_back({e.elapsed,e.request,e.wait,e.state});
+            report["capture_load"]={{"columns",{"elapsed_s","request_ms","wait_ms","prior_state"}},
+                                    {"events",std::move(events)}};
+        }
+        if (!redraw_study.trials.empty()) {
+            Json events=Json::array();
+            for (const auto& e:redraw_study.trials)
+                events.push_back({e.draw,e.gap,e.pending,e.redraw,e.map,e.present,e.correction,e.age});
+            report["redraw_study"]={{"columns",{"draw","gap","pending","redraw","map","present","correction","age"}},
+                                    {"events",std::move(events)}};
+        }
+        if (!pan_audit.seconds.empty()) {
+            Json bins=Json::array();
+            for (const auto& b:pan_audit.seconds) bins.push_back({b.samples,b.left,b.right});
+            report["pan_audit"]={{"columns",{"samples","left","right"}},{"seconds",std::move(bins)}};
+        }
         report["interval_after"]=actual_interval;
         report["pacing"]={{"changes",pace_changes},{"limited",pace_limited},{"fast",pace_fast},
                           {"failures",pace_failures},{"repeat_drains",repeats_drained}};
@@ -5760,6 +6041,33 @@ struct SessionTelemetry {
             return Json{{"n",values.size()},{"p50",percentile(values,.50)},{"p95",percentile(values,.95)}};
         };
         if (!input_ages.empty()) report["input_age"]=distribution(input_ages);
+        if (!request_ages.empty()) report["request_age"]=distribution(request_ages);
+        if (!readbacks.gpu_ms.empty()) report["gpu_copy"]=distribution(readbacks.gpu_ms);
+        if (!readbacks.refresh_compose_ms.empty()) {
+            auto cost=[&](const std::vector<double>& values) {
+                auto result=distribution(values);
+                double total=0;
+                for (double ms:values) total+=ms;
+                result["total"]=total;
+                return result;
+            };
+            report["refresh_compose"]=cost(readbacks.refresh_compose_ms);
+            report["refresh_upload"]=cost(readbacks.refresh_upload_ms);
+        }
+        report["admission"]={{"attached",admission.attached},{"fallback",admission.fallback},
+            {"overlaps",admission.overlaps},{"overlap_uploads",admission.overlap_uploads},
+            {"races",admission.races},{"copy_wins",admission.copy_wins},{"copy_win_wait_ms",admission.copy_win_wait_ms},
+            {"overlap_ready",admission.overlap_ready},{"early_max_ms",admission.early_max_ms},
+            {"late_max_ms",admission.late_max_ms},
+            {"timeouts",admission.timeouts},{"waits",admission.waits},{"recovered",admission.recovered}};
+        if (!admission.delay.empty()) report["admission_wait"]=distribution(admission.delay);
+        if (!admission.slow.empty()) {
+            Json rows=Json::array();
+            for (const auto& w:admission.slow)
+                rows.push_back({w.start_s,w.duration_ms,w.before_upload,w.after_redraw,w.timed_out,w.recovered});
+            report["admission_slow"]={{"columns",{"start_s","duration_ms","before_upload","after_redraw","timeout","recovered"}},
+                                      {"events",std::move(rows)}};
+        }
         if (!deliveries.empty()) {
             // Select by total age once. Summing independent p95s would mix
             // different frames and overstate the contribution of rare stalls.
@@ -5786,12 +6094,22 @@ struct SessionTelemetry {
         metric("acquire",&Stages::acquire);
         metric("copy",&Stages::copy);
         metric("map",&Stages::map);
+        metric("readback",&Stages::readback);
+        metric("pre_wait",&Stages::pre_wait);
+        metric("request_to_map",&Stages::request_to_map);
         metric("host",&Stages::host);
         metric("compose",&Stages::compose);
         metric("upload",&Stages::upload);
         metric("present",&Stages::present);
         metric("dispatch",&Stages::dispatch);
         metric("source_offset",&Stages::source_offset);
+        // WGC can report source times ahead of host arrival. Keep the two
+        // populations separate without changing either measurement clock.
+        std::vector<double> future,elapsed;
+        for (const auto& s:stages) if (s.timestamp)
+            (s.source_offset<0 ? future : elapsed).push_back(s.readback);
+        if (!future.empty()) report["readback_future"]=distribution(future);
+        if (!elapsed.empty()) report["readback_elapsed"]=distribution(elapsed);
         metric("age",&Stages::age);
         std::vector<double> following,regular;
         for(const auto& s:stages) (s.after_redraw ? following : regular).push_back(s.map);
@@ -5809,6 +6127,10 @@ struct SessionTelemetry {
 
     void begin(bool enable) {
         active = enable;
+        previous_success=-1;
+        prior_redraw=saw_cooling=listened=false;
+        cooldown_ms=0;
+        long_gaps.clear();
         start_ms = now_ms();
         start_epoch_ms = unix_epoch_ms();
         if (enable) {
@@ -5870,7 +6192,8 @@ struct SessionTelemetry {
         std::vector<double> gdt, ages, qnns, comps, press, leads, source_ages;
         std::vector<double> suppressed_ages, fresh_ages, gaps;
         double previous_ok = -1;
-        uint64_t over25=0, over50=0;
+        uint64_t over25=0, over50=0, over80=0, over100=0;
+        double worst_gap=0;
         uint64_t suppressed = 0;
         uint64_t pres_ok = 0, pres_occ = 0, pres_busy = 0, distinct_cnt = 0, fresh_cnt = 0;
         for (const auto& g : game_intervals) {
@@ -5887,6 +6210,9 @@ struct SessionTelemetry {
                     gaps.push_back(gap);
                     over25+=gap>25;
                     over50+=gap>50;
+                    over80+=gap>80;
+                    over100+=gap>100;
+                    worst_gap=std::max(worst_gap,gap);
                 }
                 previous_ok=p.t_s;
                 if (p.distinct_enhanced) {
@@ -5930,6 +6256,8 @@ struct SessionTelemetry {
             {"overlay_gap_p99_ms",percentile(gaps,.99)},
             {"overlay_gaps_over_25ms",over25},
             {"overlay_gaps_over_50ms",over50},
+            {"overlay_gaps_over_80ms",over80},{"overlay_gaps_over_100ms",over100},
+            {"overlay_gap_max_ms",worst_gap},
             {"compose_ms_p95",percentile(comps,.95)},
             {"compose_ms_p99",percentile(comps,.99)},
             {"overlay_presents_occluded", pres_occ},
@@ -6006,14 +6334,47 @@ struct SessionTelemetry {
                 neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()).variant},
             {"share_cpu",st.share_cpu.load()},
             {"effective_share_cpu",st.compute_effective_share_cpu()},
+            {"adaptive_share_cpu",st.adaptive_share_cpu},
+            {"balance_compose",st.balance_compose},
+            {"reduced_helper_decisions",st.reduced_helper_decisions},
             {"target_arch",overlay_extras::target_arch_label(static_cast<overlay_extras::TargetArch>(st.target_arch.load()))},
             {"prism_emulated",overlay_extras::is_prism_arch(static_cast<overlay_extras::TargetArch>(st.target_arch.load()))},
             {"thermal_guard",st.thermal_guard.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
             {"early_refresh",st.early_refresh},
+            {"readback_depth",readback.depth},
+            {"readback_trace",st.readback_trace},
+            {"refresh_window",st.refresh_window},
+            {"gate_ms",st.gate_ms},
+            {"gate_pressure",st.gate_pressure},
+            {"gate_load",st.gate_load},
+            {"gate_load_hold",st.gate_load_hold},
+            {"gate_load_extend",st.gate_load_extend},
+            {"gate_after_present",st.gate_after_present},
+            {"gate_backoff",st.gate_backoff},
+            {"gate_guard",st.gate_guard},
+            {"gate_rescue",st.gate_rescue},
+            {"gate_hybrid",st.gate_hybrid},
+            {"gate_probe",st.gate_probe},
+            {"gate_release",st.gate_release},
+            {"redraw_only",st.redraw_only},
+            {"admission_budget",readback.early_wait_ms(st.admission_budget)},
+            {"catchup_redraw",st.catchup_redraw},
+            {"cooldown_wake",st.cooldown_wake && readback.stall},
+            {"service_budget",st.service_budget && readback.stall},
+            {"balance_tail",st.balance_tail && readback.stall},
+            {"prefer_copy",st.prefer_copy && readback.stall},
+            {"readback_profile",st.readback_profile},{"readback_whole",st.readback_whole},
+            {"readback_refresh",readback.refresh},
+            {"readback_budget",readback.budget},
+            {"refresh_after_ms",readback.delay},
+            {"refresh_stall",readback.stall},
+            {"stall_requested",st.stall_requested.load()},
+            {"present_queue",readback.queue},
             {"settle_repeats",st.settle_repeats},
             {"wgc_interval_policy",st.wgc_policy.load()},
+            {"wgc_buffers",st.wgc_buffers},
             {"live_stages_ms",stage_report()},
             {"calibrated_auto",st.calibrated_idx.load()>=0},
             {"calibrated_frames",calibrated_frames},
@@ -6268,6 +6629,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         hr_check(ro, "RoInitialize");
 
         returnal_fast::ThreadPool pool(threads);
+        pool.set_balance_compose(st.balance_compose);
         int loaded_family_idx = st.active_family_idx.load(std::memory_order_acquire);
         auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 0, 0);
         st.neural_family.store(!model->hex.is_unified ? -1 : model->hex.unified_preset_tag=="preset-a"?0:1);
@@ -6431,11 +6793,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         const DXGI_PRESENT_PARAMETERS present_params{};
         int consecutive_recoveries = 0;
         double last_fse_warn_ms = 0.0;
+        auto wants_stall=[&]() {
+            return st.stall_requested.load() && !st.sync_mode.load() &&
+                st.capture_mode.load()!=int(CaptureBackend::Dxgi) && !st.test_synth_capture_active.load();
+        };
 
         // Self-healing D3D11 + DirectComposition + Capture loop: survives fullscreen mode switches,
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
             try {
+                const auto readback=st.base_readback.effective(wants_stall());
+                sess_tel.readback=readback;
                 ComPtr<ID3D11Device> device;
                 ComPtr<ID3D11DeviceContext> ctx;
                 hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -6453,6 +6821,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hr_check(dxgi_dev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency(1)");
 
                 WgcCapture wgc;
+                wgc.buffers=st.wgc_buffers;
+                wgc.trace=st.readback_trace;
                 wgc.attach_device(device.Get());
                 DesktopDupCapture dxgi_dup;
 
@@ -6463,7 +6833,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                          "DCompositionCreateDevice");
 
                 ComPtr<IDXGISwapChain1> swapchain;
+                PresentAdmission admission(sess_tel.admission);
                 ComPtr<ID3D11Texture2D> staging;
+                hexen::GpuReadback readbacks(sess_tel.readbacks);
+                readbacks.init(device.Get(),readback.depth,st.readback_whole,sess_enabled && st.readback_profile);
+                if (st.readback_trace && readbacks.enabled()) readbacks.trace.clock=now_ms;
                 int cur_w = 0, cur_h = 0;
                 bool swapchain_is_hdr = false;
                 bool swapchain_want_hdr = false;
@@ -6518,6 +6892,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 std::vector<uint8_t> prev_src_sig;
                 std::vector<uint8_t> cur_src_sig;
                 FrameConfigKey prev_cfg_key{};
+                FrameConfigKey sampled_cfg{};
+                double sampled_capture=0;
+                float sampled_white=0;
                 hexen::SlowCapture source_rate;
                 bool previous_redraw=false;
                 double staged_source=0;
@@ -6599,6 +6976,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     last_sync_out_gidx = -1;
 
                     if (stg_changed) {
+                        readbacks.invalidate();
                         staging.Reset();
                         has_valid_staging = false;
                         D3D11_TEXTURE2D_DESC sd{};
@@ -6614,7 +6992,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         staging_fmt = src_fmt;
                     }
 
-                    auto create_comp_swapchain = [&](DXGI_FORMAT fmt, bool set_scrgb) -> bool {
+                    auto create_chain = [&](DXGI_FORMAT fmt, bool set_scrgb, UINT depth) -> bool {
                         ComPtr<IDXGISwapChain1> sc_try;
                         DXGI_SWAP_CHAIN_DESC1 scd{};
                         scd.Width = UINT(w);
@@ -6626,6 +7004,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         scd.Scaling = DXGI_SCALING_STRETCH;
                         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
                         scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+                        if (depth) scd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
                         if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &scd, nullptr, sc_try.GetAddressOf())) || !sc_try) {
                             return false;
                         }
@@ -6639,12 +7018,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 return false;
                             }
                         }
+                        if (depth && !admission.attach(sc_try.Get(),depth)) return false;
                         swapchain = sc_try;
                         return true;
+                    };
+                    auto create_comp_swapchain = [&](DXGI_FORMAT fmt, bool set_scrgb) {
+                        if (readback.queue) {
+                            if (create_chain(fmt,set_scrgb,UINT(std::abs(readback.queue)))) return true;
+                            ++sess_tel.admission.fallback;
+                        }
+                        return create_chain(fmt,set_scrgb,0);
                     };
 
                     if (sc_mode_changed) {
                         if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                        admission.reset();
                         swapchain.Reset();
                         bool actual_hdr = false;
                         if (want_hdr && create_comp_swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
@@ -6679,7 +7067,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     } else if (size_changed) {
                         const DXGI_FORMAT sc_fmt = swapchain_is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
-                        hr_check(swapchain->ResizeBuffers(3, UINT(w), UINT(h + 2), sc_fmt, 0),
+                        hr_check(swapchain->ResizeBuffers(3, UINT(w), UINT(h + 2), sc_fmt, admission.flags),
                                  "ResizeBuffers");
                         hr_check(dcomp_dev->Commit(), "DComp Commit resize");
                     }
@@ -6693,6 +7081,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                 while (!st.stop.load(std::memory_order_acquire)) {
                     st.worker_loop_wakeups.fetch_add(1, std::memory_order_relaxed);
+                    if (readback.stall!=wants_stall()) {
+                        // Frame-latency flags are fixed at swap-chain creation.
+                        // Rebind graphics on the owner thread, keeping QNN resident.
+                        pipe.flush();
+                        readbacks.invalidate();
+                        if (st.dcomp_ready.exchange(false))
+                            PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
+                        break;
+                    }
                     // Live hot-swap across Model Families (Preset B <-> Preset A <-> User Bundles <-> Student V8)
                     const int want_fam = st.active_family_idx.load(std::memory_order_acquire);
                     if (want_fam != loaded_family_idx && want_fam >= 0 && want_fam < int(st.families.size())) {
@@ -6756,6 +7153,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         st.should_capture.load(std::memory_order_acquire);
                     if (!active) {
                         if (was_active) {
+                            readbacks.invalidate();
                             st.lens_feed.invalidate();
                             st.dcomp_ready.store(false);
                             attached_gen = 0;
@@ -6909,6 +7307,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.wgc_interval.store(-1);
                         if (st.dcomp_ready.exchange(false)) PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                         has_valid_staging = has_latched_staging = first_present_committed = false;
+                        readbacks.invalidate();
                         st.lens_feed.invalidate();
                         st.first_frame_ms.store(-1);
                         st.last_frame_at.store(0);
@@ -6999,11 +7398,44 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     }
 
+                    // Wait before draining the capture pool. This keeps the freshest
+                    // available surface and never pins a game image during the wait.
+                    auto acquire_present=[&](bool before_upload) {
+                        auto& budget=readbacks.refresh_budget;
+                        const double begin=budget.check_admission ? now_ms() : 0;
+                        const int budget_ms=!active_is_dxgi && !st.sync_mode.load() && readbacks.enabled() ?
+                            readback.early_wait_ms(st.admission_budget) : 0;
+                        admission.acquire(sess_enabled,sess_tel.start_ms,before_upload,budget.check_admission,budget_ms);
+                        if (budget.check_admission) {
+                            const double end=now_ms();
+                            if (sess_enabled && !sess_tel.readbacks.redraw_trace.empty() &&
+                                sess_tel.readbacks.redraw_trace.size()==sess_tel.readbacks.refreshes)
+                                sess_tel.readbacks.redraw_trace.back().next_admission=end-begin;
+                            if (budget.admitted(end,end-begin)) ++sess_tel.readbacks.refresh_backoffs;
+                        }
+                    };
+                    // After a stall redraw the next capture is already on the GPU.
+                    // Drain that copy before waiting for a slot to upload its output.
+                    const bool defer=readback.stall && readbacks.refresh_budget.defer(readbacks.pending(),st.sync_mode.load());
+                    if (readback.queue>0 && admission.event && !using_test_synth && st.enabled.load() && !defer) {
+                        acquire_present(false);
+                        if (gen!=st.target_generation.load() || !st.needs_frames() || !st.should_capture.load()) continue;
+                    }
                     ComPtr<Capture::IDirect3D11CaptureFrame> frame;
                     ComPtr<ID3D11Texture2D> src_tex;
                     int content_w = 0, content_h = 0;
                     bool capture_is_monitor_space = false;
                     const bool latch_still_mode = st.selftest_latch_still_frame.load(std::memory_order_acquire);
+                    const bool async_readback = readbacks.enabled() && !using_test_synth &&
+                        !st.sync_mode.load() && !st.record_samples.load() && !latch_still_mode;
+                    if (!async_readback) readbacks.invalidate();
+                    HANDLE completion = async_readback ? readbacks.oldest_event() : nullptr;
+                    bool readback_wake = false;
+                    double callback_at=0;
+                    double gate_wait=0;
+                    bool refresh_during_copy=false;
+                    double redraw_slot_wait=0;
+                    bool late_redraw=false;
                     if (!latch_still_mode) has_latched_staging = false;
                     bool use_latched_staging_only = false;
                     bool gap_refresh=false;
@@ -7068,10 +7500,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     } else if (active_is_dxgi) {
                         const int dx_wait_ms = (st.split_mode.load(std::memory_order_relaxed) >= 4) ? 16 : 40;
                         if (sess_enabled) wait_begin=now_ms();
-                        const int rc = dxgi_dup.acquire(src_tex, dx_wait_ms, sess_enabled ? &captured_source_ms : nullptr);
+                        // Desktop Duplication has no waitable frame handle. Probe once for
+                        // a newer frame, then sleep on completion instead of polling.
+                        const int rc = completion && readbacks.full() ? 0 :
+                            dxgi_dup.acquire(src_tex, completion ? 0 : dx_wait_ms, sess_enabled ? &captured_source_ms : nullptr);
                         if (sess_enabled) wait_end=now_ms();
                         if (rc == 1 && captured_source_ms > 0) sess_tel.record_wgc_timestamps({captured_source_ms});
-                        if (rc == 0) {
+                        if (rc == 0 && completion) {
+                            if (WaitForSingleObject(completion,dx_wait_ms)==WAIT_FAILED) readbacks.disable();
+                            readback_wake=true;
+                        } else if (rc == 0) {
                             if (check_static_view_dirty()) {
                                 use_latched_staging_only = true;
                             } else {
@@ -7082,7 +7520,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 continue;
                             }
                         }
-                        if (!use_latched_staging_only) {
+                        if (!use_latched_staging_only && !readback_wake) {
                             if (rc < 0) {
                                 throw std::runtime_error("DesktopDup AcquireNextFrame lost (display mode/fullscreen change)");
                             }
@@ -7118,7 +7556,89 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             gap=source_rate.remaining(now_ms());
                         if (sess_enabled) wait_begin=now_ms();
                         DWORD wait = WAIT_TIMEOUT;
-                        if (want_event_refresh) {
+                        if (completion) {
+                            // Leave the auto-reset capture signal untouched when full.
+                            // A completion alone must also drain the final static frame.
+                            const bool full=readbacks.full();
+                            const int redraw_delay=readbacks.refresh_budget.delay_for(readback.delay,st.balance_tail);
+                            const bool cooling=readback.budget && !readbacks.refresh_budget.eligible(now_ms());
+                            double rescue=0;
+                            if (cooling && readback.stall && readbacks.limited()) {
+                                if (st.gate_hybrid)
+                                    rescue=readbacks.refresh_budget.hybrid_at(last_present_wall_ms,readbacks.pending_since(),readback.delay);
+                                else if (st.catchup_redraw)
+                                    rescue=readbacks.refresh_budget.catchup_at(last_present_wall_ms,readbacks.pending_since(),readback.delay);
+                                else if (st.gate_rescue || st.redraw_only)
+                                    rescue=readbacks.refresh_budget.rescue_at(last_present_wall_ms,readbacks.pending_since(),readback.delay);
+                            }
+                            const bool listen=readback.refresh && pipe.started && pipe.ready_event &&
+                                (!cooling || rescue>0 || (st.refresh_window && readback.stall &&
+                                 readbacks.refresh_budget.opens_by(last_present_wall_ms,readbacks.pending_since(),readback.delay))) &&
+                                hex.is_unified && !st.legacy_async_copy.load() && first_present_committed &&
+                                st.enabled.load() && staging && has_valid_staging && !prev_src_sig.empty() &&
+                                wgc_wait_ms==40 && pipe.has_pending_or_undisplayed();
+                            HANDLE handles[]={wgc.signal->handle,completion,pipe.ready_event};
+                            if (sess_enabled) {
+                                sess_tel.saw_cooling|=cooling;
+                                sess_tel.listened|=listen;
+                                if (cooling) sess_tel.cooldown_ms=std::max(sess_tel.cooldown_ms,
+                                    readbacks.refresh_budget.resume_ms-last_present_wall_ms);
+                            }
+                            const DWORD count=(full ? 1u : 2u)+(listen ? 1u : 0u);
+                            DWORD copy_wait=wgc_wait_ms;
+                            if (st.cooldown_wake && cooling && !listen && readback.stall && wgc_wait_ms==40 &&
+                                pipe.started && pipe.ready_event && hex.is_unified && !st.legacy_async_copy.load() &&
+                                first_present_committed && st.enabled.load() && staging && has_valid_staging &&
+                                !prev_src_sig.empty()) {
+                                const DWORD shorter=readbacks.refresh_budget.cooldown_wait(now_ms(),
+                                    last_present_wall_ms,readbacks.pending_since(),redraw_delay,wgc_wait_ms);
+                                // Avoid locking the publication queue on the ordinary fast path.
+                                if (shorter<wgc_wait_ms && pipe.stage_ready(staged_source)) copy_wait=shorter;
+                            }
+                            wait=WaitForMultipleObjects(count,handles+(full ? 1 : 0),FALSE,copy_wait);
+                            if (copy_wait<wgc_wait_ms && wait==WAIT_TIMEOUT) ++sess_tel.readbacks.cooldown_wakes;
+                            if (listen && wait==WAIT_OBJECT_0+count-1 && pipe.stage_ready(staged_source)) {
+                                // Coalesce an early NPU publication with a newer capture
+                                // or GPU completion. Neither waits for the redraw timer.
+                                const int delay=readbacks.load.redraw_delay(redraw_delay,st.gate_load_extend);
+                                if (redraw_delay>readback.delay) ++sess_tel.readbacks.shifted_timers;
+                                const double left=rescue>0 ? rescue-now_ms() :
+                                    hexen::RefreshBudget::remaining(now_ms(),last_present_wall_ms,
+                                    readback.stall ? readbacks.pending_since() : 0.,delay);
+                                const DWORD until=left>0 ? DWORD(std::ceil(left)) : 0;
+                                wait=WaitForMultipleObjects(count-1,handles+(full ? 1 : 0),FALSE,until);
+                                if (delay>redraw_delay && until) {
+                                    ++sess_tel.readbacks.heavy_extensions;
+                                    if (wait==WAIT_OBJECT_0+(full ? 0u : 1u)) ++sess_tel.readbacks.heavy_completions;
+                                }
+                                // Only compete for a slot on the full single-copy path.
+                                // When the copy wins, consume it normally without committing
+                                // the retained correction or skipping the next admission.
+                                if (wait==WAIT_TIMEOUT && st.prefer_copy && full && readbacks.pending()==1 &&
+                                    admission.overlapping && !admission.recovering && gen==st.target_generation.load() &&
+                                    st.enabled.load() && st.should_capture.load() && !st.sync_mode.load()) {
+                                    const double begin=now_ms();
+                                    if (admission.acquire(sess_enabled,sess_tel.start_ms,true,false,0,completion))
+                                        wait=WAIT_OBJECT_0;
+                                    else redraw_slot_wait=now_ms()-begin;
+                                }
+                                if (wait==WAIT_TIMEOUT && gen==st.target_generation.load() &&
+                                    st.enabled.load() && st.should_capture.load() && !st.sync_mode.load() &&
+                                    (!cooling || readbacks.refresh_budget.eligible(now_ms())) &&
+                                    pipe.stage_ready(staged_source)) {
+                                    const bool draw=rescue<=0 || sess_tel.redraw_study.begin(
+                                        now_ms(),last_present_wall_ms,readbacks.pending_since(),staged_source,st.gate_probe);
+                                    if (draw) {
+                                        if (cooling) ++sess_tel.readbacks.window_refreshes;
+                                        late_redraw=rescue>0;
+                                        refresh_during_copy=use_latched_staging_only=gap_refresh=true;
+                                        wait=WAIT_OBJECT_0;
+                                    }
+                                }
+                            }
+                            readback_wake=!refresh_during_copy && (full || wait!=WAIT_OBJECT_0);
+                            if (wait==WAIT_FAILED) readbacks.disable();
+                        } else if (want_event_refresh) {
                             HANDLE wait_handles[2] = {wgc.signal->handle, pipe.ready_event};
                             const DWORD mw = WaitForMultipleObjects(2, wait_handles, FALSE, wgc_wait_ms);
                             if (mw == WAIT_OBJECT_0 + 1) {
@@ -7149,7 +7669,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             retry_attach("WGC capture target closed");
                             continue;
                         }
-                        if (wait == WAIT_TIMEOUT) {
+                        if (wait == WAIT_TIMEOUT && !readback_wake) {
                             if (latch_still_mode && !has_latched_staging && has_valid_staging && staging && cur_w >= 16 && cur_h >= 16) {
                                 has_latched_staging = true;
                                 prev_src_sig.clear();
@@ -7204,16 +7724,36 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 continue;
                             }
                         }
-                        if (!use_latched_staging_only) {
+                        if (!use_latched_staging_only && !readback_wake) {
                             if (wait != WAIT_OBJECT_0) throw std::runtime_error("WGC frame wait failed");
+                            if (st.gate_ms>0 && async_readback && readback.stall && !readbacks.pending() &&
+                                (!st.gate_pressure || readbacks.limited()) && readbacks.allow_upload(st.gate_load) &&
+                                first_present_committed && wgc_wait_ms==40 && st.enabled.load()) {
+                                const double begin=now_ms();
+                                // Try a single nonblocking upload check while the newer
+                                // correction is outstanding. Never skip queue admission.
+                                const bool release=st.gate_release && sess_tel.redraw_study.release_once(begin);
+                                if (release) ++sess_tel.recovery_releases;
+                                const DWORD cap=release ? 0 : DWORD(st.gate_ms);
+                                const DWORD limit=st.gate_guard ? hexen::GateBudget::allowance(
+                                    cap,readback.delay,begin-last_present_wall_ms) : cap;
+                                if (limit<cap) ++sess_tel.readbacks.gate_clipped;
+                                readbacks.upload_gate.wait(limit,sess_tel.readbacks,st.gate_backoff,st.gate_guard);
+                                gate_wait=now_ms()-begin;
+                                if (gen!=st.target_generation.load() || wgc.signal->closed.load() ||
+                                    !st.needs_frames() || !st.should_capture.load()) continue;
+                            }
 
                             size_t dropped = 0;
                             std::vector<double> rel_ts;
+                            if (async_readback && st.readback_trace) readbacks.trace_acquire(ctx.Get());
                             frame = wgc.drain_latest(dropped, sess_enabled ? &rel_ts : nullptr,
                                                      sess_enabled ? &captured_source_ms : nullptr);
+                            if (st.readback_trace) callback_at=wgc.signal->latest.load(std::memory_order_relaxed);
                             if (sess_enabled) {
                                 sess_tel.record_wgc_timestamps(rel_ts);
                                 sess_tel.initial_interval=wgc.initial_interval;
+                                sess_tel.capture_buffers=wgc.buffers;
                                 sess_tel.actual_interval=wgc.actual_interval;
                                 sess_tel.dropped_captures+=dropped;
                             }
@@ -7226,6 +7766,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             ABI::Windows::Graphics::SizeInt32 content_sz{};
                             hr_check(frame->get_ContentSize(&content_sz), "get_ContentSize");
                             if (content_sz.Width != wgc.pool_size.Width || content_sz.Height != wgc.pool_size.Height) {
+                                readbacks.invalidate();
                                 wgc.recreate_if_resized(content_sz);
                                 close_winrt(frame);
                                 continue;
@@ -7257,14 +7798,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                     int cw = cur_w;
                     int ch = cur_h;
-                    const double t_frame0 = now_ms();
-                    const double capture_lead = SessionTelemetry::capture_lead(captured_source_ms, t_frame0);
+                    double t_frame0 = now_ms();
+                    double capture_lead = SessionTelemetry::capture_lead(captured_source_ms, t_frame0);
                     const bool eff_share_now = st.compute_effective_share_cpu();
                     st.effective_share_cpu.store(eff_share_now, std::memory_order_relaxed);
                     pool.set_share_cpu(eff_share_now);
                     const bool adaptive=hexen::adaptive_window(policy) && fast_window && !active_is_dxgi &&
                         !using_test_synth && !wgc_monitor_fallback && !latch_still_mode && !st.record_samples.load();
-                    if (!use_latched_staging_only && !using_test_synth && !active_is_dxgi && wgc.can_adjust &&
+                    if (!readback_wake && !use_latched_staging_only && !using_test_synth && !active_is_dxgi && wgc.can_adjust &&
                         (adaptive || wgc.pacing.limited)) {
                         // Only use host arrival intervals. Source times can be ahead of the host clock.
                         const bool save=adaptive && hexen::conserve_power(policy,model->current_power(t_frame0));
@@ -7287,11 +7828,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sess_tel.actual_interval=wgc.actual_interval;
                         }
                     }
-                    if (!use_latched_staging_only) {
+                    if (!readback_wake && !use_latched_staging_only) {
                         elastic_ctrl.observe_capture(t_frame0);
                         st.elastic_source_period_ms.store(elastic_ctrl.source_period_ms(), std::memory_order_relaxed);
                     }
-                    if (st.early_refresh && !use_latched_staging_only) {
+                    if (st.early_refresh && !readback_wake && !use_latched_staging_only) {
                         if (prev_src_sig.empty() || active_is_dxgi) source_rate={};
                         if (!active_is_dxgi) source_rate.capture(t_frame0);
                     }
@@ -7314,7 +7855,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         src_ptr = synth_src_ptr;
                         src_pitch = cw * 4;
                     } else {
-                        if (!use_latched_staging_only) {
+                        if (!use_latched_staging_only && !readback_wake) {
                             D3D11_TEXTURE2D_DESC td{};
                             src_tex->GetDesc(&td);
 
@@ -7355,29 +7896,79 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                             if (!latch_still_mode || !has_latched_staging) {
                                 const D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx + cw), UINT(cy + ch), 1};
-                                if (sess_enabled) {
-                                    copy_at=now_ms();
-                                    staged_source=t_frame0;
+                                if (sess_enabled) copy_at=now_ms();
+                                if (async_readback) {
+                                    hexen::ReadbackStamp stamp{t_frame0,captured_source_ms,wait_end-wait_begin,
+                                        t_frame0-wait_end,0,tr.screen_x,tr.screen_y,tr.width,tr.height,tr.crop_x,tr.crop_y};
+                                    stamp.pre_wait=gate_wait;
+                                    if (FAILED(readbacks.submit(device.Get(),ctx.Get(),src_tex.Get(),box,stamp)))
+                                        readbacks.disable();
+                                    else if (sess_enabled) readbacks.record_copy(now_ms()-copy_at);
                                 }
-                                ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, src_tex.Get(), 0, &box);
-                                has_valid_staging = true;
-                                if (latch_still_mode) {
-                                    has_latched_staging = true;
-                                    prev_src_sig.clear();
-                                    identical_streak = 0;
+                                if (!async_readback || !readbacks.enabled()) {
+                                    staged_source=t_frame0;
+                                    ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, src_tex.Get(), 0, &box);
+                                    has_valid_staging = true;
+                                    if (latch_still_mode) {
+                                        has_latched_staging = true;
+                                        prev_src_sig.clear();
+                                        identical_streak = 0;
+                                    }
                                 }
                             }
                             // Release capture surface immediately so DWM/game swapchains never stall!
                             close_winrt(frame);
                             dxgi_dup.release_frame();
+                            if (async_readback && readbacks.enabled() && readbacks.trace.clock)
+                                readbacks.observe_trace();
                         }
 
                         const double before_map=sess_enabled ? now_ms() : 0;
-                        hr_check(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map staging");
+                        if (readback_wake && !readbacks.enabled()) continue;
+                        const bool ring_map=async_readback && readbacks.enabled() && !use_latched_staging_only;
+                        if (ring_map) {
+                            hexen::ReadbackStamp stamp;
+                            HRESULT hr=readbacks.take(ctx.Get(),staging,mapped,stamp);
+                            if (hr!=S_OK) {
+                                if (FAILED(hr) || readbacks.overdue(now_ms())) readbacks.disable();
+                                continue;
+                            }
+                            if (gen!=st.target_generation.load() || !st.needs_frames() || !st.should_capture.load() ||
+                                stamp.x!=tr.screen_x || stamp.y!=tr.screen_y || stamp.w!=tr.width || stamp.h!=tr.height ||
+                                stamp.crop_x!=tr.crop_x || stamp.crop_y!=tr.crop_y) {
+                                ctx->Unmap(staging.Get(),0);
+                                has_valid_staging=false;
+                                continue;
+                            }
+                            has_valid_staging=true;
+                            // Charge queue residence to this capture, including its correction age.
+                            staged_source=t_frame0=stamp.arrival;
+                            captured_source_ms=stamp.source;
+                            capture_lead=SessionTelemetry::capture_lead(captured_source_ms,t_frame0);
+                            wait_end=t_frame0-stamp.acquire;
+                            wait_begin=wait_end-stamp.wait;
+                            copy_at=t_frame0;
+                            stage.copy=stamp.copy;
+                            stage.pre_wait=stamp.pre_wait;
+                        } else {
+                            hr_check(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map staging");
+                        }
                         last_frame_ms = mapped_at = now_ms();
+                        if (ring_map && (sess_enabled || st.balance_tail))
+                            readbacks.refresh_budget.mapped(t_frame0-stage.pre_wait,mapped_at,sess_tel.readbacks);
+                        if (ring_map && sess_tel.redraw_study.start)
+                            sess_tel.redraw_study.mapped(mapped_at,staged_source);
+                        if (ring_map && readbacks.trace.clock) {
+                            readbacks.trace.finish(sess_tel.readbacks,t_frame0,captured_source_ms,callback_at);
+                            readbacks.trace_cpu(ctx.Get());
+                        }
                         if (sess_enabled) {
                             stage.map=mapped_at-before_map;
-                            stage.copy=copy_at ? before_map-copy_at : 0;
+                            if (!ring_map) stage.copy=copy_at ? before_map-copy_at : 0;
+                            stage.readback=copy_at ? mapped_at-t_frame0 : 0;
+                            stage.request_to_map=stage.readback+stage.pre_wait;
+                            if (ring_map && sess_tel.requested_at.size()<90000)
+                                sess_tel.requested_at.emplace(t_frame0,t_frame0-stage.pre_wait);
                         }
                         src_ptr = static_cast<const uint8_t*>(mapped.pData);
                         src_pitch = int(mapped.RowPitch);
@@ -7422,7 +8013,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         previous_redraw=false;
                         if (sess_tel.stages.size()>=90000) return;
                         stage.wait=wait_end-wait_begin;
-                        stage.acquire=t_frame0-wait_end;
+                        stage.acquire=std::max(0.,t_frame0-wait_end-stage.pre_wait);
                         stage.compose=composition;
                         stage.host=upload_at-mapped_at-composition;
                         stage.upload=present_at-upload_at;
@@ -7595,6 +8186,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
                     }
+                    if (st.audit_pan && sess_enabled && !use_latched_staging_only &&
+                        prev_src_sig.size()==sig_bytes && cur_cfg_key.same_infer_cfg(prev_cfg_key)) {
+                        const int shift=pixels_unchanged ? 0 : hexen::PanAudit::direction(
+                            prev_src_sig.data(),cur_src_sig.data(),int(sig_nx),int(sig_ny));
+                        sess_tel.pan_audit.observe(size_t(sess_tel.elapsed_s()),shift);
+                    }
                     // Opening an Async preview on a still scene needs one publication.
                     if (!sync_now && cur_cfg_key.foveation.preview && !prev_cfg_key.foveation.preview)
                         pixels_unchanged=false;
@@ -7655,11 +8252,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                     // Decoupled Async Hexagon V81 Producer || Unblocked Native-FPS Display Loop (unified OR single-graph teacher).
                     if (is_async_path) {
+                        if (!using_test_synth && !recording && st.thermal_guard.load(std::memory_order_relaxed)) {
+                            const double last = st.power_sample_ms.load(std::memory_order_relaxed);
+                            if ((last <= 0 || t_frame0 - last >= 2000.0) &&
+                                !st.power_pending.exchange(true, std::memory_order_acq_rel) &&
+                                !PostMessageW(st.overlay_hwnd, WM_OVERLAY_SAMPLE_POWER, 0, 0))
+                                st.power_pending.store(false, std::memory_order_release);
+                        }
                         if (sync_work.inferences) sync_work={};
                         int cur_preset = active_preset_cur;
                         int out_gidx_for_cur = 0;
                         const bool want_recompose_existing = view_only_recompose && (pipe.disp_seq > 0);
-                        const bool drain_only=drain_repeat || (st.early_refresh && hex.is_unified && !st.legacy_async_copy.load() &&
+                        const bool drain_only=drain_repeat || ((st.early_refresh || refresh_during_copy) && hex.is_unified && !st.legacy_async_copy.load() &&
                             use_latched_staging_only && !active_is_dxgi &&
                             !latch_still_mode && frame_is_still && first_present_committed && !recording);
                         const bool quiescent_drain_only = drain_only || ((!recording && first_present_committed && identical_streak >= 2) || want_recompose_existing);
@@ -7679,6 +8283,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             out_gidx_for_cur = (pr.is_2x && pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
                             mixed_res_2x = (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx);
                             if (!quiescent_drain_only) {
+                                if (readback.budget) {
+                                    sampled_capture=t_frame0;
+                                    sampled_cfg=cur_cfg_key;
+                                    sampled_white=hdr_params.inv_white_scale;
+                                }
                                 const double t0 = now_ms();
                                 if (frame_is_hdr) {
                                     if (fast_host && mixed_res_2x) {
@@ -7749,9 +8358,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             const bool elastic_live_disp = st.elastic_sync.load(std::memory_order_relaxed) &&
                                 hex.is_unified && !micro_activity_skip_submit &&
                                 (st.force_elastic_sync || (!recording && !using_test_synth));
-                            const double eff_cap_hz = st.max_npu_hz.load(std::memory_order_relaxed) > 0.0
-                                ? st.max_npu_hz.load(std::memory_order_relaxed)
-                                : (st.thermal_guard.load(std::memory_order_relaxed) ? st.thermal_cap_hz.load(std::memory_order_relaxed) : 0.0);
+                            const double eff_cap_hz = st.effective_cap_hz();
                             const double elastic_wait_ms = elastic_ctrl.compute_micro_deadline_ms(
                                 elastic_live_disp, pipe.is_producer_idle(), thermal_gov.state, eff_cap_hz,
                                 pipe.next_expected_work_ms.load(std::memory_order_relaxed));
@@ -7855,7 +8462,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             {
                                 std::unique_lock<std::mutex> lk(pipe.mu);
                                 if ((st.temporal_reprojection || local_motion) && !pool.share_cpu())
-                                    pipe.catch_near_ready(lk, st.max_npu_hz.load(std::memory_order_relaxed));
+                                    pipe.catch_near_ready(lk, eff_cap_hz);
                                 if (pipe.err) {
                                     auto e = pipe.err; pipe.err = nullptr;
                                     lk.unlock();
@@ -8032,14 +8639,30 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const std::vector<float>& eff_edit = legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
                         const std::vector<float>& eff_proxy = legacy_cp_disp ? pipe.disp_proxy : cur_eff->proxy;
                         if (!shift_precomputed && (!hex.is_unified || disp_gidx == out_gidx_for_cur)) {
-                            // View-only and drain frames can skip the producer's downsample.
-                            // The last copied proxy may predate the zero-copy handoff.
-                            if (quiescent_drain_only) {
+                            // finish_effect publishes the unmodified output-grid sample.
+                            // A repeated signature alone cannot prove source identity.
+                            auto& stats=sess_tel.readbacks;
+                            bool reuse=readback.budget && refresh_during_copy && drain_only &&
+                                got_new_ready && !legacy_cp_disp && !cur_cfg_key.foveation.enabled &&
+                                staged_source>0 && cur_eff->capture_ms==staged_source &&
+                                sampled_capture==staged_source && sampled_cfg==cur_cfg_key &&
+                                sampled_white==hdr_params.inv_white_scale && !stats.proxy_mismatches &&
+                                eff_proxy.size()==size_t(comp_eng.grid_w())*comp_eng.grid_h()*3;
+                            if (quiescent_drain_only && (!reuse || st.readback_profile)) {
                                 if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
                                 else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                                if (reuse) {
+                                    ++stats.proxy_checks;
+                                    if (pipe.cur_proxy_copy.size()!=eff_proxy.size() ||
+                                        std::memcmp(pipe.cur_proxy_copy.data(),eff_proxy.data(),eff_proxy.size()*sizeof(float))) {
+                                        ++stats.proxy_mismatches;
+                                        reuse=false;
+                                    }
+                                }
                             }
+                            if (reuse) ++stats.proxy_reuses;
                             aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
-                                pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
+                                reuse ? eff_proxy : pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
                         } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
                         if (frame_is_hdr) {
                             comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
@@ -8103,6 +8726,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         qnn_ms = hex_ms;
                         dec_ms = back_ms;
                         comp_ms = t4 - t3;
+                        if (st.adaptive_share_cpu && pool.observe_shared_cost(comp_ms, elastic_ctrl.source_period_ms()))
+                            ++st.reduced_helper_decisions;
 
                         double mean_abs_delta = 0.0;
                         if (recording) {
@@ -8138,6 +8763,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                         if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
 
+                        // Late admission overlaps the previous Present with capture,
+                        // inference and CPU composition. Never wait with a mapped input.
+                        const double admission_begin=refresh_during_copy && (sess_enabled || st.service_budget) &&
+                            admission.event && !admission.admitted ? now_ms() : 0.;
+                        if (!lens_only && !using_test_synth) {
+                            if (defer) ++sess_tel.readbacks.deferred_admissions;
+                            acquire_present(true);
+                        }
                         const double tp0 = now_ms();
                         HRESULT phr = S_OK;
                         if (lens_only) {
@@ -8151,14 +8784,44 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             st.presented_frames.fetch_add(1, std::memory_order_relaxed);
                             first_present_committed = true;
                         } else {
+                            const bool mark_gate=st.gate_ms>=0 && async_readback && readback.stall &&
+                                (!st.gate_pressure || readbacks.limited()) && readbacks.allow_upload(st.gate_load);
                             {
                                 ComPtr<ID3D11Texture2D> back;
                                 hr_check(swapchain->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())), "GetBuffer(0)");
+                                if (st.readback_trace) readbacks.trace_upload(ctx.Get());
                                 ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
+                                if (mark_gate && !st.gate_after_present) readbacks.mark_upload();
                             }
-                            if (sess_enabled) present_at=now_ms();
+                            if (sess_enabled || readback.depth==-1) present_at=now_ms();
                             phr = swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
+                            admission.presented();
                             const double tp1_chk = now_ms();
+                            if (phr==S_OK && st.gate_hybrid && async_readback && first_present_committed)
+                                readbacks.refresh_budget.observe_gap(tp1_chk-last_present_wall_ms,
+                                    !use_latched_staging_only,sess_tel.readbacks);
+                            if (phr==S_OK && st.readback_trace) readbacks.trace_presentation(ctx.Get());
+                            if (phr==S_OK && mark_gate && st.gate_after_present) readbacks.mark_upload();
+                            if (phr==S_OK && !use_latched_staging_only && readbacks.upload_gate.budget.hold) {
+                                ++sess_tel.readbacks.gate_skipped;
+                                readbacks.upload_gate.budget.presented();
+                            } else if (phr==S_OK && (st.gate_guard || st.gate_rescue || st.gate_hybrid) && !use_latched_staging_only &&
+                                       stage.pre_wait>=1 && tp1_chk-last_present_wall_ms>=80.) {
+                                // Even a signalled upload can precede an extreme gap.
+                                readbacks.upload_gate.spike(sess_tel.readbacks);
+                            }
+                            if (async_readback && !use_latched_staging_only && readback.depth==-1)
+                                readbacks.observe(mapped_at-t_frame0+stage.pre_wait,tp1_chk-present_at);
+                            if (sess_enabled && phr==S_OK && async_readback && readback.stall &&
+                                !use_latched_staging_only && readback.depth==-1 && mapped_at>=t_frame0) {
+                                auto& stats=sess_tel.readbacks;
+                                const double cost=mapped_at-t_frame0+stage.pre_wait;
+                                if (stats.load_trace.size()<90000)
+                                    stats.load_trace.push_back({sess_tel.elapsed_s(),cost,stage.pre_wait,int(readbacks.load.state)});
+                                readbacks.load.observe(cost,tp1_chk-present_at,stats,st.gate_load_hold);
+                                if (st.gate_load && !readbacks.allow_upload(true))
+                                    readbacks.upload_gate.discard_marker();
+                            }
                             if (phr == DXGI_ERROR_WAS_STILL_DRAWING) {
                                 st.present_busy.fetch_add(1, std::memory_order_relaxed);
                             } else if (phr == DXGI_STATUS_OCCLUDED) {
@@ -8201,11 +8864,45 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         if (rates.observe(tp1,true,phr==S_OK,!aligned.accept,pipe.disp_seq,qnn_ms>0)) publish_rates();
                         if (gap_refresh && drain_only && got_new_ready && phr==S_OK) ++pipe.gap_presents;
+                        if (phr==S_OK && sess_tel.redraw_study.start)
+                            sess_tel.redraw_study.published(tp1,staged_source,pipe.disp_capture_ms,
+                                got_new_ready && aligned.accept && qnn_ms>0,late_redraw && drain_only && got_new_ready);
+                        if (refresh_during_copy && drain_only && got_new_ready && phr==S_OK) {
+                            auto& stats=sess_tel.readbacks;
+                            ++stats.refreshes;
+                            if (late_redraw) ++stats.late_redraws;
+                            if (readback.budget) {
+                                auto& budget=readbacks.refresh_budget;
+                                const double blocked=redraw_slot_wait+(admission_begin>0 ? tp0-admission_begin : 0.);
+                                const double elapsed=tp1-t3+redraw_slot_wait;
+                                budget.published(tp1,elapsed,readback.queue>0 && admission.event,
+                                                 st.service_budget ? blocked : 0.);
+                                if (sess_enabled || st.balance_tail) {
+                                    budget.tracked_request=readbacks.pending_since();
+                                    budget.tracked_present=tp1;
+                                    if (sess_enabled && stats.redraw_trace.size()<90000) {
+                                        stats.redraw_trace.push_back({(tp1-sess_tel.start_ms)*.001,
+                                            budget.tracked_request ? tp1-budget.tracked_request : -1.,
+                                            elapsed-blocked,blocked,budget.resume_ms-tp1,
+                                            readbacks.signalled(budget.tracked_request)});
+                                    }
+                                }
+                            }
+                            if (sess_enabled && stats.refresh_compose_ms.size()<90000) {
+                                stats.refresh_compose_ms.push_back(comp_ms);
+                                stats.refresh_upload_ms.push_back(present_at-tp0);
+                            }
+                        }
                         if (phr==S_OK && !view_only_recompose && st.calibrated_idx.load()>=0)
                             model->governor.observe(tp1,age_ms,!aligned.accept);
                         if (sess_enabled) {
                             if (phr==S_OK && !using_test_synth) {
                                 record_stages(tp0,tp1,comp_ms,age_ms);
+                                if (aligned.accept && sess_tel.request_ages.size()<90000) {
+                                    const auto it=sess_tel.requested_at.find(pipe.disp_capture_ms);
+                                    if (it!=sess_tel.requested_at.end())
+                                        sess_tel.request_ages.push_back(tp1-it->second);
+                                }
                                 sess_tel.record_alignment(aligned,got_new_ready);
                                 if (hex.is_unified && aligned.accept)
                                     sess_tel.record_delivery(tp1,pipe.display_time,got_new_ready && qnn_ms>0);
@@ -8215,6 +8912,25 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (phr==S_OK && st.calibrated_idx.load()>=0) ++sess_tel.calibrated_frames[active_preset_tag];
                             sess_tel.record_present(phr, true, pipe.disp_seq, age_ms, qnn_ms, comp_ms, pres_ms,
                                                     pipe.disp_capture_lead_ms, !aligned.accept);
+                            if (phr==S_OK && !using_test_synth) {
+                                auto& tel=sess_tel;
+                                const auto& event=tel.presents.back();
+                                const double gap=(event.t_s-tel.previous_success)*1000.;
+                                if (tel.previous_success>=0 && gap>50 && tel.long_gaps.size()<90000) {
+                                    const double base=tel.start_ms+tel.previous_success*1000.;
+                                    tel.long_gaps.push_back({event.t_s,gap,
+                                        copy_at ? t_frame0-stage.pre_wait-base : -1.,
+                                        copy_at ? mapped_at-base : -1.,
+                                        got_new_ready && pipe.display_time.published>0 ? pipe.display_time.published-base : -1.,
+                                        tel.cooldown_ms,comp_ms,present_at-tp0,tp1-present_at,
+                                        !copy_at,tel.prior_redraw,tel.saw_cooling,tel.listened,
+                                        event.distinct_enhanced && qnn_ms>0});
+                                }
+                                tel.previous_success=event.t_s;
+                                tel.prior_redraw=!copy_at;
+                                tel.saw_cooling=tel.listened=false;
+                                tel.cooldown_ms=0;
+                            }
                         }
 
                         if (recording) {
@@ -8239,20 +8955,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 thermal_gov.observe_qnn(active_preset_cur, avg_qnn);
                                 if (last_thermal_sample_ms <= 0.0 || (tp1 - last_thermal_sample_ms) >= 2000.0) {
                                     last_thermal_sample_ms = tp1;
-                                    double nw = -1.0, sw = -1.0;
-                                    if (st.power_meter.sample(tp1, nw, sw)) {
-                                        st.live_hwinfo_sources.store(st.power_meter.hwinfo_sources(), std::memory_order_relaxed);
-                                        st.live_npu_watts.store(nw, std::memory_order_relaxed);
-                                        st.live_soc_watts.store(sw, std::memory_order_relaxed);
-                                    }
-                                    SYSTEM_POWER_STATUS sps_t{};
-                                    const bool sps_ok = GetSystemPowerStatus(&sps_t) != FALSE;
-                                    const int ac_now = (sps_ok && sps_t.ACLineStatus <= 1) ? int(sps_t.ACLineStatus) : st.live_ac.load(std::memory_order_relaxed);
-                                    if (sps_ok) {
-                                        st.live_ac.store(ac_now, std::memory_order_relaxed);
-                                        if (sps_t.BatteryLifePercent <= 100) st.live_battery.store(int(sps_t.BatteryLifePercent), std::memory_order_relaxed);
-                                    }
-                                    const auto td = thermal_gov.evaluate(tp1, st.live_soc_watts.load(std::memory_order_relaxed), ac_now, avg_qnn);
+                                    const double sample = st.power_sample_ms.load(std::memory_order_acquire);
+                                    const bool fresh = sample > 0 && tp1 - sample < 3000.0;
+                                    const double watts = fresh ? st.live_soc_watts.load() : -1.0;
+                                    const int ac_now = fresh ? st.live_ac.load() : -1;
+                                    const auto td = thermal_gov.evaluate(tp1, watts, ac_now, avg_qnn);
                                     const int prev_ts = st.thermal_state.exchange(int(td.state), std::memory_order_relaxed);
                                     st.thermal_share_cpu.store(td.want_share_cpu, std::memory_order_relaxed);
                                     st.thermal_cap_hz.store(td.cap_npu_hz, std::memory_order_relaxed);
@@ -8464,6 +9171,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                     if(!using_test_synth) ctx->Unmap(staging.Get(), 0);
 
+                    if (!lens_only && !using_test_synth) admission.acquire(sess_enabled,sess_tel.start_ms,true);
                     const double tp0 = now_ms();
                     if (!lens_only && !using_test_synth) {
                         ComPtr<ID3D11Texture2D> back;
@@ -8472,6 +9180,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     if (sess_enabled) present_at=now_ms();
                     const HRESULT phr = (lens_only || using_test_synth) ? S_OK : swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
+                    if (!lens_only && !using_test_synth) admission.presented();
                     const double tp1 = now_ms();
                     if (lens_only) {
                         publish_lens();
@@ -11165,6 +11874,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     st.temporal_reprojection = temporal_reprojection;
     st.active_preset_idx.store(pidx);
     st.share_cpu.store(share_cpu>0);
+    st.adaptive_share_cpu = share_cpu == 2;
     st.replay_mode = true;
     st.elastic_sync.store(elastic_sync);
     st.force_elastic_sync = force_elastic_sync;
@@ -11566,6 +12276,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                                   aligned.dx, aligned.dy, pool, 0, replay_pv_ptr, aligned.accept, aligned.motion,
                                   aligned.sub_dx, aligned.sub_dy);
             comp_ms = now_ms() - tc0;
+            if (st.adaptive_share_cpu && pool.observe_shared_cost(comp_ms, 1000.0/replay_hz))
+                ++st.reduced_helper_decisions;
             const double tp1 = now_ms();
             if (got_new_ready && (pipe.last_front_ms + hex_ms + pipe.last_back_ms) > 0.5) {
                 elastic_ctrl.observe_work(pidx, pipe.last_front_ms + hex_ms + pipe.last_back_ms, comp_ms);
@@ -14452,6 +15164,23 @@ static fs::path tray_root() {
     return root;
 }
 
+// Direct --config launches and Explorer need the same verified SDK pair.
+// Preserve an existing launcher selection and never search the model folder.
+static void select_player_runtime(bool is_v73) {
+    if (!GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH",nullptr,0)) {
+        const auto& sdk = qnn_dep_check::resolve_qnn_sdk_dir();
+        const auto dir = sdk.parent_path() / (is_v73 ? "hexagon-v73" : "hexagon-v81") / "unsigned";
+        const wchar_t* skel = is_v73 ? L"libQnnHtpV73Skel.so" : L"libQnnHtpV81Skel.so";
+        const wchar_t* cat = is_v73 ? L"libqnnhtpv73.cat" : L"libqnnhtpv81.cat";
+        if (fs::is_regular_file(dir / skel) && fs::is_regular_file(dir / cat)) {
+            // FastRPC reads the C runtime environment. SetEnvironmentVariableW alone
+            // leaves the CRT snapshot stale after Explorer starts the executable.
+            if (_wputenv_s(L"ADSP_LIBRARY_PATH",dir.c_str()) != 0)
+                throw std::runtime_error("Could not select the Hexagon HTP runtime for this process.");
+        }
+    }
+}
+
 static fs::path tray_default_bundle() {
     const auto root=tray_root();
     fs::current_path(root);
@@ -14475,18 +15204,7 @@ static fs::path tray_default_bundle() {
         }
     }
     if (bundle.empty()) return {};
-    if (!GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH",nullptr,0)) {
-        const auto& sdk = qnn_dep_check::resolve_qnn_sdk_dir();
-        const auto dir = sdk.parent_path() / (is_v73 ? "hexagon-v73" : "hexagon-v81") / "unsigned";
-        const wchar_t* skel = is_v73 ? L"libQnnHtpV73Skel.so" : L"libQnnHtpV81Skel.so";
-        const wchar_t* cat = is_v73 ? L"libqnnhtpv73.cat" : L"libqnnhtpv81.cat";
-        if (fs::is_regular_file(dir / skel) && fs::is_regular_file(dir / cat)) {
-            // FastRPC reads the C runtime environment. SetEnvironmentVariableW alone
-            // leaves the CRT snapshot stale after Explorer starts the executable.
-            if (_wputenv_s(L"ADSP_LIBRARY_PATH",dir.c_str()) != 0)
-                throw std::runtime_error("Could not select the Hexagon HTP runtime for this process.");
-        }
-    }
+    select_player_runtime(is_v73);
     return bundle;
 }
 
@@ -14602,9 +15320,29 @@ int wmain(int argc, wchar_t** argv) {
     bool selftest = false;
     bool test_overlay_features = false;
     int share_cpu = -1;
+    bool balance_compose = false;
     bool settle_repeats = false;
     bool check_calibration = false, benchmark_calibration = false, early_refresh = false;
+    int readback_depth = 0, present_queue = 0;
+    bool readback_trace=false;
+    bool refresh_window=false;
+    int gate_ms=-1;
+    bool gate_pressure=false, gate_after_present=false, gate_backoff=false;
+    bool gate_load=false, gate_load_hold=false, gate_load_extend=false;
+    bool gate_guard=false;
+    bool gate_rescue=false;
+    bool gate_hybrid=false, gate_probe=false, gate_release=false, audit_pan=false;
+    bool redraw_only=false;
+    int admission_budget=0;
+    bool catchup_redraw=false, cooldown_wake=false;
+    bool service_budget=false, balance_tail=false;
+    bool prefer_copy=false;
+    bool readback_refresh=false, readback_budget=false, readback_whole=false, readback_profile=false;
+    int refresh_after_ms=-1;
+    int stall_override=-1;
+    bool explicit_queue=false, explicit_depth=false;
     int wgc_policy=-1;
+    int wgc_buffers=2;
     bool verify_sync_async = false;
     bool audit_power = false;
     bool probe_c1 = false;
@@ -14872,6 +15610,12 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--show-menu") show_menu = true;
             else if (arg == L"--mini-panel") { mini_panel = true; has_mini_arg = true; }
             else if (arg == L"--compact-panel") { compact_panel = true; mini_panel = false; has_mini_arg = true; }
+            else if (arg == L"--wgc-buffers") {
+                const auto value=need();
+                if (value!=L"1" && value!=L"2" && value!=L"3")
+                    throw std::runtime_error("Expected 1, 2 or 3 WGC buffers");
+                wgc_buffers=std::stoi(value);
+            }
             else if (arg == L"--wgc-interval") {
                 const auto value=need();
                 if (value==L"system") wgc_policy=0;
@@ -14883,8 +15627,61 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--settle-repeats") settle_repeats=true;
             else if (arg == L"--share-cpu") share_cpu=1;
+            else if (arg == L"--adaptive-share-cpu") share_cpu=2;
+            else if (arg == L"--balance-compose") balance_compose=true;
             else if (arg == L"--no-share-cpu") share_cpu=0;
             else if (arg == L"--early-refresh") early_refresh = true;
+            else if (arg == L"--present-queue") {
+                explicit_queue=true;
+                const auto value=need();
+                if (value==L"late") present_queue=-1;
+                else if (value==L"0" || value==L"1" || value==L"2") present_queue=std::stoi(value);
+                else throw std::runtime_error("Expected present queue 0, 1, 2 or late");
+            }
+            else if (arg == L"--readback-refresh") readback_refresh=true;
+            else if (arg == L"--readback-stall") stall_override=1;
+            else if (arg == L"--refresh-window") refresh_window=true;
+            else if (arg == L"--capture-gate-ms") {
+                gate_ms=std::stoi(need());
+                if (gate_ms<0 || gate_ms>32) throw std::runtime_error("Expected capture gate of 0..32 ms");
+            }
+            else if (arg == L"--gate-pressure") gate_pressure=true;
+            else if (arg == L"--gate-load") gate_load=true;
+            else if (arg == L"--gate-load-hold") gate_load_hold=true;
+            else if (arg == L"--gate-load-extend") gate_load_extend=true;
+            else if (arg == L"--gate-after-present") gate_after_present=true;
+            else if (arg == L"--gate-backoff") gate_backoff=true;
+            else if (arg == L"--gate-guard") gate_guard=true;
+            else if (arg == L"--gate-rescue") gate_rescue=true;
+            else if (arg == L"--gate-hybrid") gate_hybrid=true;
+            else if (arg == L"--gate-probe") gate_probe=true;
+            else if (arg == L"--gate-release") gate_release=true;
+            else if (arg == L"--redraw-only") redraw_only=true;
+            else if (arg == L"--admission-overlap-8") admission_budget=8;
+            else if (arg == L"--admission-overlap-2") admission_budget=2;
+            else if (arg == L"--catchup-redraw") catchup_redraw=true;
+            else if (arg == L"--cooldown-wake") cooldown_wake=true;
+            else if (arg == L"--service-budget") service_budget=true;
+            else if (arg == L"--balance-tail") balance_tail=true;
+            else if (arg == L"--prefer-copy") prefer_copy=true;
+            else if (arg == L"--audit-pan") audit_pan=true;
+            else if (arg == L"--no-readback-stall") stall_override=0;
+            else if (arg == L"--readback-budget") readback_budget=readback_refresh=true;
+            else if (arg == L"--readback-refresh-ms") {
+                refresh_after_ms=std::stoi(need());
+                if (refresh_after_ms<0 || refresh_after_ms>40) throw std::runtime_error("Expected a refresh delay of 0..40 ms");
+                readback_refresh=true;
+            }
+            else if (arg == L"--readback-whole") readback_whole=true;
+            else if (arg == L"--readback-profile") readback_profile=true;
+            else if (arg == L"--readback-trace") readback_trace=true;
+            else if (arg == L"--readback-depth") {
+                explicit_depth=true;
+                const auto value=need();
+                if (value==L"auto") readback_depth=-1;
+                else if (value==L"0" || value==L"1" || value==L"2") readback_depth=std::stoi(value);
+                else throw std::runtime_error("Expected readback depth auto, 0, 1 or 2");
+            }
             else if (arg == L"--no-early-refresh") early_refresh = false;
             else if (arg == L"--predict-cadence") pair_policy = hexen::PairPolicy::Predictive;
             else if (arg == L"--fresh-cadence") pair_policy = hexen::PairPolicy::Cadence;
@@ -15151,11 +15948,14 @@ int wmain(int argc, wchar_t** argv) {
         RegisterClassExW(&wc);
 
         OverlayState st;
-        if (tray_mode && !st.tray.claim()) {
+        const bool interactive_tray=HexEnTray::interactive(tray_mode,run_seconds,session_seconds,!session_log_path.empty());
+        if (interactive_tray && !st.tray.claim()) {
             std::fprintf(stderr, "[tray] existing instance requested\n");
             return 0;
         }
+        if (interactive_tray) select_player_runtime(qnn_dep_check::detect_effective_host_htp_arch()==73u);
         st.deadline_override = explicit_deadline;
+        st.sync_override = has_sync_arg;
         st.explicit_family = explicit_family;
         st.use_prefs = use_prefs;
         st.history_lab=neural_lab;
@@ -15163,6 +15963,66 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("Calibration benchmarking requires a timed session, Auto and --no-prefs");
         st.benchmark_calibration=benchmark_calibration;
         st.early_refresh=early_refresh;
+        st.base_readback={readback_depth,present_queue,refresh_after_ms,readback_refresh,readback_budget,false};
+        if (readback_trace && (readback_depth!=1 || session_log_path.empty() || sync_mode ||
+                               readback_profile || capture_backend==CaptureBackend::Dxgi))
+            throw std::runtime_error("--readback-trace requires Async WGC, --readback-depth 1 and --session-log without GPU profiling");
+        st.readback_trace=readback_trace;
+        st.refresh_window=refresh_window;
+        st.gate_ms=gate_ms;
+        st.gate_pressure=gate_pressure;
+        st.gate_load=gate_load;
+        st.gate_load_hold=gate_load_hold;
+        st.gate_load_extend=gate_load_extend;
+        if (gate_load_extend && (!gate_load || gate_load_hold))
+            throw std::runtime_error("--gate-load-extend needs --gate-load without extended recovery");
+        if (gate_load_hold && !gate_load) throw std::runtime_error("--gate-load-hold needs --gate-load");
+        st.gate_after_present=gate_after_present;
+        st.gate_backoff=gate_backoff;
+        st.gate_guard=gate_guard;
+        st.gate_rescue=gate_rescue;
+        st.gate_hybrid=gate_hybrid;
+        st.gate_probe=gate_probe;
+        st.gate_release=gate_release;
+        st.redraw_only=redraw_only;
+        st.catchup_redraw=catchup_redraw;
+        st.balance_tail=balance_tail;
+        st.prefer_copy=prefer_copy;
+        if (prefer_copy && (!service_budget || balance_tail))
+            throw std::runtime_error("--prefer-copy needs --service-budget without --balance-tail");
+        if ((balance_tail && !service_budget) || (service_budget && !cooldown_wake))
+            throw std::runtime_error("Post-redraw benchmarks require --cooldown-wake and --service-budget");
+        if (cooldown_wake && (admission_budget!=2 || catchup_redraw))
+            throw std::runtime_error("--cooldown-wake needs standard redraws and 2 ms admission");
+        if (catchup_redraw && admission_budget!=2) throw std::runtime_error("--catchup-redraw needs --admission-overlap-2");
+        if (admission_budget && (session_log_path.empty() || stall_override!=1 || sync_mode ||
+            present_queue!=2 || readback_depth!=-1 || gate_ms>=0 || redraw_only || refresh_window ||
+            readback_trace || capture_backend==CaptureBackend::Dxgi))
+            throw std::runtime_error("Admission overlap needs a logged two-slot Async WGC stall benchmark");
+        if (redraw_only && (gate_ms>=0 || refresh_window || session_log_path.empty() ||
+                            stall_override!=1 || sync_mode || readback_trace || capture_backend==CaptureBackend::Dxgi))
+            throw std::runtime_error("--redraw-only needs a logged Async WGC stall benchmark without upload gates");
+        if (gate_release && (!gate_rescue || gate_probe)) throw std::runtime_error("--gate-release needs unprobed --gate-rescue");
+        if (gate_probe && !gate_rescue) throw std::runtime_error("--gate-probe needs --gate-rescue");
+        st.audit_pan=audit_pan;
+        const int policies=int(gate_guard)+int(gate_rescue)+int(gate_hybrid)+int(gate_load);
+        if (gate_load && (readback_depth!=-1 || gate_after_present || refresh_window))
+            throw std::runtime_error("--gate-load needs automatic readback and standard redraws");
+        if (policies && !gate_backoff) throw std::runtime_error("Adaptive gate requires --gate-backoff");
+        if (policies>1) throw std::runtime_error("Select only one adaptive gate policy");
+        if (gate_hybrid && refresh_window) throw std::runtime_error("--gate-hybrid controls its own redraw window");
+        if (gate_backoff && (!gate_pressure || gate_ms<=0))
+            throw std::runtime_error("--gate-backoff needs --gate-pressure and a positive --capture-gate-ms");
+        if ((gate_pressure || gate_after_present) && gate_ms<0) throw std::runtime_error("Specify --capture-gate-ms");
+        if (gate_pressure && readback_depth>0)
+            throw std::runtime_error("--gate-pressure requires adaptive readback depth");
+        if (gate_ms>=0 && (session_log_path.empty() || stall_override!=1 || sync_mode ||
+                           readback_trace || capture_backend==CaptureBackend::Dxgi))
+            throw std::runtime_error("Capture gate requires a logged Async WGC stall benchmark without queue probes");
+        if (refresh_window && (stall_override!=1 || session_log_path.empty()))
+            throw std::runtime_error("--refresh-window requires --readback-stall and --session-log");
+        st.readback_whole=readback_whole;
+        st.readback_profile=readback_profile;
         st.prefs_path = fs::path("results") / "universal_hexagon_overlay" / "overlay_prefs.json";
         int boost_idx = 1;
         if (has_boost_arg) {
@@ -15194,9 +16054,11 @@ int wmain(int argc, wchar_t** argv) {
                         boost = std::clamp(pj.value("boost", kBoostCycle[size_t(boost_idx)]), 0.25f, 3.0f);
                     }
                     if (!has_native_arg) native_mode = pj.value("native_mode", native_mode);
-                    if (!has_sync_arg) sync_mode = pj.value("sync_mode", sync_mode);
+                    st.saved_sync=pj.value("sync_mode",false);
+                    if (!has_sync_arg) sync_mode=st.saved_sync;
                     if (share_cpu < 0) share_cpu = pj.value("share_cpu", false) ? 1 : -1;
                     st.saved_wgc_policy = std::clamp(pj.value("wgc_interval_policy", 1), 0, 4);
+                    st.saved_stall=pj.value("stall_refresh",true);
                     st.saved_deadline = overlay_extras::saved_deadline_hz(
                         pj.value("npu_deadline_hz", overlay_extras::default_deadline_hz));
                     if (!explicit_deadline) deadline_hz = st.saved_deadline;
@@ -15235,6 +16097,8 @@ int wmain(int argc, wchar_t** argv) {
         if (compact_panel) st.compact_panel.store(true);
         st.hud_guard.store(hud_guard);
         st.share_cpu.store(share_cpu>0);
+        st.balance_compose = balance_compose;
+        st.adaptive_share_cpu = share_cpu == 2;
         if (share_cpu == 0) st.auto_prism_share.store(false);
         st.thermal_guard.store(thermal_guard);
         st.partition_cut_abort.store(partition_cut_abort);
@@ -15280,6 +16144,16 @@ int wmain(int argc, wchar_t** argv) {
         st.force_borderless.store(force_borderless);
         st.capture_mode.store(int(capture_backend));
         st.wgc_policy.store(wgc_policy<0 ? st.saved_wgc_policy : wgc_policy);
+        // Preserve explicit benchmark controls and one-session overrides on save.
+        const bool manual_readback=explicit_queue || explicit_depth || readback_refresh || readback_trace ||
+            readback_whole || readback_profile || early_refresh;
+        // Follow live Stall-aware Refresh changes. Explicit diagnostic configurations
+        // retain their specified comparison policy, including the serial control.
+        st.admission_budget=manual_readback ? admission_budget : -1;
+        st.cooldown_wake=!manual_readback || cooldown_wake;
+        st.service_budget=!manual_readback || service_budget;
+        st.stall_requested.store(stall_override<0 ? (!manual_readback && st.saved_stall) : stall_override!=0);
+        st.wgc_buffers=wgc_buffers;
         st.always_visible.store(always_visible);
         st.strength_pct.store(strength_pct);
         st.boost_idx.store(boost_idx);
@@ -15371,7 +16245,7 @@ int wmain(int argc, wchar_t** argv) {
                 st.notify_worker();
             };
             hooks.set_sync = [&st](bool v) {
-                st.sync_mode.store(v, std::memory_order_release);
+                st.select_sync(v);
                 save_overlay_prefs(st);
                 st.set_toast(v ? "Sync Mode: ON (0-Lag / Still Images)" : "Sync Mode: OFF (Async Fast)");
                 st.notify_worker();
@@ -15431,6 +16305,13 @@ int wmain(int argc, wchar_t** argv) {
             hooks.set_wgc_policy = [&st](int policy) {
                 st.saved_wgc_policy=policy;
                 st.wgc_policy.store(policy);
+                save_overlay_prefs(st);
+            };
+            hooks.get_stall=[&st] { return st.stall_requested.load(); };
+            hooks.set_stall=[&st](bool on) {
+                st.saved_stall=on;
+                st.stall_requested.store(on);
+                st.notify_worker();
                 save_overlay_prefs(st);
             };
             hooks.get_mini = [&st]() { return st.mini_panel.load(std::memory_order_relaxed); };
@@ -15541,15 +16422,7 @@ int wmain(int argc, wchar_t** argv) {
                 const double tick = now_ms();
                 if (last_poll > 0 && tick - last_poll < 950) return;
                 last_poll = tick;
-                double nw = -1.0, sw = -1.0;
-                st.power_meter.sample(tick, nw, sw);
-                st.live_hwinfo_sources.store(st.power_meter.hwinfo_sources(), std::memory_order_relaxed);
-                st.live_npu_watts.store(nw, std::memory_order_relaxed);
-                st.live_soc_watts.store(sw, std::memory_order_relaxed);
-                SYSTEM_POWER_STATUS status{};
-                const bool ok = GetSystemPowerStatus(&status) != FALSE;
-                st.live_ac.store(ok && status.ACLineStatus <= 1 ? int(status.ACLineStatus) : -1);
-                st.live_battery.store(ok && status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
+                st.sample_live_power(tick);
             };
             hooks.history_lab=neural_lab;
             hooks.history_map=[&st]() {
@@ -15674,7 +16547,7 @@ int wmain(int argc, wchar_t** argv) {
             st.panel_ptr = &control_panel;
         }
 
-        if (tray_mode) {
+        if (interactive_tray) {
             st.tray.capture_summary = [&st] {
                 auto status = st.capture_status(true);
                 if (st.shortcut_failures.load()) status += " | Shortcut unavailable";

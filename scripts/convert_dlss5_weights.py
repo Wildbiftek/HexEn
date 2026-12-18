@@ -399,6 +399,8 @@ def export_unified_bundle(
     attention: str = "stock",
     tuned_strips: bool = True,
     partition_a640: bool = True,
+    legacy_a640: bool = False,
+    partition_b640: bool = True,
     partition_b960: bool = True,
     htp_arch: str = "auto",
     vtcm_mb: int | None = None,
@@ -460,6 +462,8 @@ def export_unified_bundle(
     is_v73 = (target_arch == "v73")
     eff_vtcm_mb = int(vtcm_mb) if vtcm_mb is not None else 8
     hw_target = dragonfly_v81.get_target_spec(target_arch, vtcm_mb=eff_vtcm_mb)
+    new_640 = attention_modes.v81_640_schedule(
+        target_arch, profile_name, wbits_vit, eff_wbits_512, eff_vtcm_mb)
     if is_v73:
         print(
             f"[convert] Snapdragon X / Hexagon V73 target active (vtcm={eff_vtcm_mb} MiB, dlbc=off, "
@@ -614,6 +618,14 @@ def export_unified_bundle(
             and tuned_strips
             and attention == "stock"
         )
+        use_b640_partition = (
+            partition_b640
+            and new_640
+            and (not is_preseta)
+            and rk == "640"
+            and tuned_strips
+            and attention == "stock"
+        )
         use_b960_partition = (
             partition_b960
             and (not is_preseta)
@@ -622,8 +634,21 @@ def export_unified_bundle(
             and attention == "stock"
         )
         if use_a640_partition:
+            legacy = legacy_a640 or not new_640
             partition_names, part_specs, node_count, schedule = attention_modes.partition_preseta_a640(
-                gdir, graphs_root, gname
+                gdir, graphs_root, gname,
+                cuts=attention_modes.A640_LIGHT_CUTS if legacy else attention_modes.A640_ALL_O3_CUTS,
+                o3_max_nodes=attention_modes.A640_O3_MAX_STAGE_NODES if legacy else attention_modes.A640_ALL_O3_MAX_STAGE_NODES,
+                tile_b70_rows=None if legacy else 24,
+            )
+        elif use_b640_partition:
+            partition_names, part_specs, node_count, schedule = attention_modes.partition_presetb_highres(
+                gdir, graphs_root, gname,
+                cuts=attention_modes.B640_3STAGE_CUTS,
+                o3_max_nodes=5000,
+                core_opt_level=3,
+                tile_last_rows=24,
+                schedule_name="partition-b640-3stage-tile24",
             )
         elif use_b960_partition:
             partition_names, part_specs, node_count, schedule = attention_modes.partition_presetb_highres(
@@ -642,17 +667,23 @@ def export_unified_bundle(
         # Pre-compile Dragonfly V81/V73 architectural lint gate on every physical emitted graph.
         peak_colive_mib = 0.0
         if partition_names:
+            if [spec["name"] for spec in part_specs] != partition_names:
+                raise ValueError(f"Partition stage order mismatch in {gname}")
+            boundaries = []
             for spec in part_specs:
                 if is_v73:
                     spec["graph_options"]["dlbc"] = False
                 pdir = out_dir / spec["graph"]
                 p_ns, p_ts = attention_modes.load_graph(pdir)
+                boundaries.append(dict(name=spec["name"], inputs=[t for t in p_ts if t[1]=="1"],
+                                       outputs=[t for t in p_ts if t[1]=="2"]))
                 lrep = dragonfly_v81.lint_graph(
                     p_ns, p_ts, opt_level=int(spec["graph_options"]["opt_level"]), is_monolith_a640=False, target=hw_target
                 )
                 if not lrep["ok"]:
                     raise RuntimeError(f"V81 lint failed for {spec['name']}: {lrep['findings']}")
                 peak_colive_mib = max(peak_colive_mib, float(lrep["peak_colive_mib"]))
+            edge_plan = dragonfly_v81.plan_partition_edges(boundaries)
         else:
             g_ns, g_ts = attention_modes.load_graph(gdir)
             lrep = dragonfly_v81.lint_graph(
@@ -691,7 +722,7 @@ def export_unified_bundle(
             "out_zp": int(out_enc["zp"]),
             "weights_file": wbin_rel,
             "graph_dir": str(Path("graphs") / gname),
-            **({"partition_graphs": partition_names} if partition_names else {}),
+            **({"partition_graphs": partition_names, "partition_plan": edge_plan} if partition_names else {}),
             **({"schedule": schedule} if schedule else {}),
             **({"full_res_strip_rows": 2} if short_320 else {}),
             "v81_lint_ok": True,
@@ -801,8 +832,15 @@ def main() -> None:
                     help="Use tested schedules for unified stock W4 ViT / W8 C512 grids.")
     ap.add_argument(
         "--partition-a640", action=argparse.BooleanOptionalAction, default=True,
-        help="Partition unified stock Preset A 640x360 into 7 zero-copy ION stages with O=3 boundary + O=2 interior "
-             "(~76-79 ms, 0 MiB spill, 2.7x faster compile; use --no-partition-a640 for monolithic O=2).",
+        help="Partition stock Preset A 640x360 into 8 stages on standard V81 unified W4, otherwise 7 stages "
+             "(~74.9 ms vs 80.0 ms 7-stage O=2 core, -6.4%%, 0 MiB spill, bit-exact U16; use --no-partition-a640 for monolithic O=2).",
+    )
+    ap.add_argument("--legacy-a640", action="store_true",
+                    help="Use the r11 seven-stage A640 schedule when partitioning is enabled.")
+    ap.add_argument(
+        "--partition-b640", action=argparse.BooleanOptionalAction, default=True,
+        help="Partition standard V81 unified W4 stock Preset B 640x360 into 3 All-O=3 stages + b30 24-row tiling "
+             "(20.50 ms vs 20.97 ms monolith, -2.27%%, spill 28.3->4.6 MiB, bit-exact U16; use --no-partition-b640 for monolithic O=3).",
     )
     ap.add_argument(
         "--partition-b960", action=argparse.BooleanOptionalAction, default=True,
@@ -962,6 +1000,8 @@ def main() -> None:
                 pb_short_320=args.pb_short_320 is not False,
                 attention=args.attention, tuned_strips=args.tuned_strips,
                 partition_a640=args.partition_a640,
+                legacy_a640=args.legacy_a640,
+                partition_b640=args.partition_b640,
                 partition_b960=args.partition_b960,
                 htp_arch=target_arch, vtcm_mb=vtcm_override,
                 finalize_order=args.finalize_order,

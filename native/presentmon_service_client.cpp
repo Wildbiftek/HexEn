@@ -156,11 +156,15 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
     using clock = std::chrono::steady_clock;
     auto end = clock::now() + std::chrono::seconds(seconds);
     bool draining = false;
+    uint64_t stop_tick = 0;
     while (clock::now() < end) {
         if (piped && !draining && !PeekNamedPipe(parent, nullptr, 0, nullptr, nullptr, nullptr)) {
-            // The overlay finished. Allow pending presents to reach the service.
+            // The service can deliver a batch >1 s late. Drain until we see a
+            // present past shutdown, bounded even if the target stops drawing.
             draining = true;
-            end = std::min(end, clock::now() + std::chrono::milliseconds(500));
+            LARGE_INTEGER now{};
+            if (QueryPerformanceCounter(&now)) stop_tick = now.QuadPart;
+            end = std::min(end, clock::now() + std::chrono::seconds(4));
         }
         if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
             break;
@@ -170,9 +174,11 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
         if (count > batch_size || total + count > record_limit) {
             throw std::runtime_error("Bounded frame count exceeded");
         }
+        bool caught_up = false;
         for (uint32_t i = 0; i < count; ++i) {
             const auto* row = rows.data() + static_cast<size_t>(i) * stride;
             const auto ticks = value<uint64_t>(row, query[0]);
+            if (stop_tick && ticks >= stop_tick) caught_up = true;
             const auto raw_chain = value<uint64_t>(row, query[1]);
             const auto chain = chains.try_emplace(raw_chain, chains.size() + 1).first->second;
             const auto dropped = value<bool>(row, query[4]);
@@ -185,6 +191,7 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
             std::cout << ',' << static_cast<int>(dropped) << '\n';
         }
         total += count;
+        if (caught_up) break;
         if (count < batch_size && WaitForSingleObject(process, 10) != WAIT_TIMEOUT) {
             break;
         }

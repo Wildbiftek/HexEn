@@ -18,6 +18,9 @@ import tempfile
 from scripts import (
     decoder_study,
     dragonfly_keys,
+    distilled_transforms as dt,
+    fused_qk_norm,
+    window_fusion,
     dragonfly_v81 as df,
     fidelity_c32,
     fidelity_cliff as cliff,
@@ -174,6 +177,21 @@ def apply_transform(nodes: list[dict], tensors: list[list[str]], mode: str, widt
             info["kt_notrans4d_sites"] = apply_kt_notrans(nodes, tensors, mode="4d")
         elif tok == "kt_notrans5d":
             info["kt_notrans5d_sites"] = apply_kt_notrans(nodes, tensors, mode="5d")
+        elif tok in ("qk_256_rows64", "qk_512_rows64", "qk_512_rows8"):
+            _, channels, rows = tok.split("_")
+            info[tok] = dt.reframe_qk(nodes, tensors, int(rows[4:]), int(channels))
+        elif tok in ("qk_rows64", "qk_spatial"):
+            info[tok] = dt.reframe_qk(nodes, tensors, 64 if tok == "qk_rows64" else 0)
+        elif tok in ("win_in","win_out","win_both"):
+            info[tok] = window_fusion.fuse(nodes,tensors,tok)
+        elif tok == "kt_crd":
+            info["kt_crd"] = dt.apply_kt_crd(nodes, tensors)
+        elif tok == "vit_kt_fused":
+            info["vit_kt_fused"] = dt.apply_vit_kt_fused(nodes, tensors)
+        elif tok == "s2d_qv_d2s":
+            info["s2d_qv_d2s"] = dt.apply_s2d_qv_d2s(nodes, tensors)
+        elif tok == "split_heads":
+            info["split_heads"] = dt.apply_split_heads(nodes, tensors)
         else:
             raise ValueError(f"Unknown dragonfly mode token: {tok}")
     return info
@@ -199,8 +217,12 @@ def build_single(target: str, base_home: Path, src: Path, cfg: dict, mode: str, 
         session=cfg,
         runtime=control.identity(exe, lib),
         code=[q.digest(Path(p)) for p in (__file__, npu_ffn.__file__, df.__file__, g.__file__,
-                                         dragonfly_keys.__file__, q.__file__)],
+                                         dragonfly_keys.__file__, q.__file__, dt.__file__)],
     )
+    if any(tok.startswith("win_") for tok in mode.split("+")):
+        meta["code"].append(q.digest(Path(window_fusion.__file__)))
+    if mode == "qk_unit":
+        meta["code"].append(q.digest(Path(fused_qk_norm.__file__)))
     token = control.key(meta)
     parent = HOME / target / mode
     parent.mkdir(parents=True, exist_ok=True)
@@ -217,7 +239,14 @@ def build_single(target: str, base_home: Path, src: Path, cfg: dict, mode: str, 
         trial = Path(td)
         ns, ts = q.load_graph(src)
         axes = q.read(src / "axis_scales.json")
-        tinfo = apply_transform(ns, ts, mode, width, src)
+        if mode == "qk_unit":
+            unit = trial / "unit.bin"
+            unit.write_bytes(b"\x00\x80"*32)
+            tinfo = fused_qk_norm.fuse(ns, ts, unit.resolve())
+        else:
+            tinfo = apply_transform(ns, ts, mode, width, src)
+        lint = df.lint_graph(ns, ts, opt_level=entry["graph_options"]["opt_level"])
+        q.require(lint["ok"], f"Precompile lint failed: {lint['findings']}")
         score = df.score_graph(ns, ts)
         stage = _compact_and_emit(src, trial / graph_rel, ns, ts, axes)
         q.save(trial / "build.json", dict(meta=meta, transform=tinfo, dragonfly_score=score, stage=stage))
