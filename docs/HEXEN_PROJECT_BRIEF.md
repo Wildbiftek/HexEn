@@ -2,55 +2,39 @@
   <img src="images/hexen_logo.png" alt="HexEn — Hexagon Neural Visual Enhancer" width="100%" />
 </p>
 
-# Project Brief: **HexEn** (*Hex*agon Neural Visual *En*hancer)
+# HexEn · Project brief
 
-*Real-time neural lighting and detail on Snapdragon X2 Elite Extreme.*
+## 1. What the player does
 
----
+HexEn adds lighting and detail to a captured game window or monitor.
+It runs outside the game. The inputs are images, so motion, depth changes
+and newly visible surfaces must be estimated. It cannot read the game's
+geometry, motion vectors or simulation clock.
 
-## 1. Executive Summary & Vision
+| Stage | Standard path | Optional Hybrid path |
+|---|---|---|
+| Acquire | Windows Graphics Capture or Desktop Duplication | HDR window via Windows Graphics Capture |
+| Prepare | Oryon samples the image | Adreno builds 320 and 384 grids |
+| Infer | Hexagon runs the selected model | Hexagon runs the 320 → 384 pair |
+| Reconstruct | Oryon blends and uploads the result | Adreno shades the current image |
+| Present | Padded DirectComposition surface | Padded or optional exact-size opaque DXGI |
 
-**HexEn** is an independent Windows 11 ARM64 overlay that enhances a captured window or display. It supports locally converted Preset B (31 blocks, 114.14M parameters) and Preset A (71 blocks, 145.76M parameters) in single-pass and chained two-pass modes. Hexagon V81 runs the network and Oryon handles input preparation and composition.
+In Async, a completed correction may belong to an earlier image.
+Alignment and rejection protect the current view. A fast swap chain
+can deliver a correction sooner without changing the model's inference
+time. The [display report](R13_DISPLAY_LAB.md#opaque-dxgi-candidate)
+separates these measurements.
 
-### The Problem HexEn Solves
-A game can saturate Adreno while leaving the NPU idle. Moving neural inference to Hexagon keeps that work off the game's shader queue. Windows capture and presentation still use graphics resources. CPU load, shared bandwidth and power limits can affect game performance.
+## 2. Running it
 
-### The HexEn Solution
-- **Optional [Foveated NR](../QUICKSTART.md#foveated-nr-experimental).** In single-pass Sync, a smaller graph can keep the selected sampling density in a fixed rectangle by reducing it near the edges. Try 448 → 384 in portable r6. Uniform sampling remains the default.
-- **Zero Adreno GPU Neural Load**: Hexagon V81 executes the entire 31-block or 71-block transformer/UNet backbone over zero-copy FastRPC cached ION shared memory (`native/qnn_ion_shm.hpp`), while `4–8` Oryon threads running at `THREAD_PRIORITY_BELOW_NORMAL` (`<3–5%` total SoC CPU) handle FP16 NEON feature lifting and 4-tap RGB joint bilateral composition (`native/universal_teacher_engine.hpp`).
-- **Non-Invasive Universal Overlay**: Captures either the whole primary display (`Monitor 0` default) or any Borderless Windowed game via `Windows.Graphics.Capture` and presents through a feedback-immune (`WDA_EXCLUDEFROMCAPTURE`), click-through DirectComposition overlay (`native/universal_hexagon_overlay.cpp`) with an interactive `Insert` HUD (`native/unified_overlay_panel.hpp`) — zero DLL injection, zero game-engine mods, zero anti-cheat hooks.
-- **Local conversion.** HexEn ships without NVIDIA DLLs or weights. The importer reads PE resources as data and compiles the selected graphs locally. See [authorized inputs and model handling](BYO_DLSS5_GUIDE.md#before-you-import).
+Use Windows 11 ARM64 on Snapdragon X2 with current drivers, Python
+and QAIRT. First-generation Snapdragon X is a community preview.
+The [player manual](../QUICKSTART.md) covers setup and controls.
+Bring an authorized local file for [static import](BYO_DLSS5_GUIDE.md).
+Preset B has 31 blocks and Preset A has 71. For the same two-pass
+pair, their [neural timings](PERFORMANCE.md) differ substantially.
 
----
-
-## 2. Hardware & Software Requirements Specification
-
-All host dependencies are automatically audited at startup (with direct remedy URLs on version mismatch) by `nrprobe/dependency_check.py` (`python -m scripts.check_dependencies`) and `native/qnn_dep_check.hpp`.
-
-### 2.1 Hardware Requirements
-| Component | Minimum | Recommended (Verified SOTA Target) |
-| :--- | :--- | :--- |
-| **SoC / Processor** | Snapdragon X2 Elite (`Hexagon V81` `dsp_arch=v81`) | **Snapdragon X2 Elite Extreme** (`18` 3rd-gen Oryon cores, 2 shared SME units, Adreno X2-90, Hexagon V81 w/ `8.0 MB` VTCM & `8` HVX threads) |
-| **System Memory** | `16 GB` unified LPDDR5x (runtime overlay) | **`32 GB+` unified LPDDR5x** (for offline multi-graph `O=3` HTP ladder compilation) |
-| **Storage** | `1.5 GB` free SSD space | `4 GB+` NVMe SSD (`~357–364 MB` per compiled multi-graph `context.bin` + QAIRT SDK) |
-
-### 2.2 Operating System, Drivers, & Runtime Stack
-| Dependency Layer | Minimum Version | Recommended SOTA Version | Why It Matters |
-| :--- | :--- | :--- | :--- |
-| **Windows 11 ARM64 OS** | Build `10.0.22621` (22H2) | **`10.0.26100+` / `10.0.28000`** (24H2+) | Borderless `IGraphicsCaptureSession3`, MCDM NPU scheduling, low-latency DirectComposition flip |
-| **Hexagon V81 NPU Driver** | `30.0.228.0` | **`30.0.230.10000+`** | Major V81 firmware & sustained HMX burst clock uplift |
-| **Windows OS NPU QNN V81 Skel/Stub** (`QnnHtpV81StubDrv.dll`) | `2.41.0.0` | **`2.44.0.0+`** | Signed OS CDSP V81 skel executes **`+0.32 to +1.35 ms` faster** per pass than SDK unsigned skels |
-| **FastRPC ION Runtime** (`libcdsprpc.dll`) | Present in DriverStore | **Present (`rpcmem` heap `25`)** | Zero-copy L1/L2-cached CPU↔NPU ION shared memory (`QNN_MEM_TYPE_ION`) |
-| **Adreno WDDM Display Driver** | `31.0.0.0` | **`32.0.181.0+`** | Clean WGC surface delivery, `UpdateSubresource` fencing, & `FLIP_DISCARD` composition |
-| **Qualcomm AI Runtime SDK (`QAIRT`)** | `2.51.40` | **`2.53.0.261127+`** | Full `v81` HTP compiler (`QnnHtpPrepare.dll`), `BW_AXIS_SCALE_OFFSET` `W4`, `ENABLE_DLBC`, & `HMX_TIMEOUT_INTERVAL_US = 30000` rail warm-hold |
-
-### 2.3 Build Toolchain, Python Pipeline, & Game Display Requirements
-- **Native ARM64 C++ Compiler**: `llvm-mingw` (`ucrt-aarch64`) `aarch64-w64-mingw32-clang++` **`17.0+`** (**`19.0+` recommended**), compiled with `-std=c++17 -O3 -ffp-contract=off -static -march=armv8.6-a+fp16+dotprod+i8mm`, plus Windows 11 SDK `windows.graphics.capture.interop.h`.
-- **Python Conversion Environment**: Python **`3.11+`** (**`3.12+` recommended**), `numpy >= 1.26` (`2.0+` rec), `Pillow >= 10.0` (`10.4+` rec), `scipy >= 1.11` (`1.13+` rec). *(Under x64-emulated Python on ARM64, HexEn automatically caps `OPENBLAS_NUM_THREADS=4` to prevent 18-core spinlock thrashing.)*
-- **User-Provided Weight Asset**: Local copy of NVIDIA `nvngx_dlssnr.dll` (`310.8.0+` for Preset A; `310.9.16.0+` embeds **both** Preset B and Preset A inside one file).
-- **Target Application Display Mode**: **Borderless Windowed** mode (or `--force-borderless`; Windows DWM cannot composite desktop overlays above true Exclusive Fullscreen) and matching privilege elevation (run HexEn elevated if the game runs as Administrator, per Windows UIPI).
-
----
+The following engineering history records the choices behind the player.
 
 ## 3. How HexEn Proceeded: The Engineering Arc
 

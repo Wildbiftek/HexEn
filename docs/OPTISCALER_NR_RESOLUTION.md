@@ -1,5 +1,7 @@
 # OptiScaler neural effect resolution
 
+The source review below explains the grid controls. Use the [player manual](../QUICKSTART.md#foveated-nr-experimental) for supported combinations. In r13 a foveated view uses the CPU compositor.
+
 I inspected the experimental `wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass` fork at `a8a7a950c9fc1fe553a28bc607149a1178fe1a95`. The controls below belong to this integration. NVIDIA describes a renderer-conditioned, one-step model with carried state and a per-frame budget. Its public description gives no policy for choosing the fork's model resolution during play. [Pinned fork](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/tree/a8a7a950c9fc1fe553a28bc607149a1178fe1a95) · [NVIDIA research](https://research.nvidia.com/labs/adlr/DLSS5/)
 
 | Mechanism | Behavior at the pinned revision |

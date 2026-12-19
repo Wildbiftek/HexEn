@@ -1,5 +1,7 @@
 # HexEn State of the Art: Optimizing DLSS 5 (`preset-a` & `preset-b`) on Hexagon V81 & Snapdragon X2 Elite Extreme
 
+**Release scope.** Pit Crew keeps the [r12 unified schedules](DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion). Read the V81 timings as model costs. The [display lab](R13_DISPLAY_LAB.md) measures the additional path to the screen.
+
 > **Living SOTA Document** — Keep only proven, silicon-verified state-of-the-art practices here. When a strictly superior technique or newer QAIRT driver supersedes an entry below, replace the old guidance in place rather than appending obsolete approaches.
 >
 > **Verified Environment**: Windows 11 ARM64 · Snapdragon X2 Elite Extreme (18 Oryon 3rd-gen CPU cores + 2 shared SME units + Hexagon V81 NPU, `8.0 MB` physical VTCM, 8 HVX threads) · Qualcomm QAIRT `2.53.0.261127` (Windows OS NPU Driver V81 skel + FastRPC `libcdsprpc.dll` ION shared memory) · Real DLSS 5 `preset-b` (`114.14M` params, 31 blocks) & `preset-a` (`145.76M` params, 71 blocks, `WEIGHTS_HT`).

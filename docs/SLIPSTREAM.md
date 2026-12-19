@@ -1,6 +1,6 @@
 # Slipstream development log
 
-The [r9 Glass timing tables](PERFORMANCE.md) remain the release baseline. This page covers the development build on a Snapdragon X2 Elite Extreme at 2880 × 1800. The engineering tools require a source checkout. The graph experiments use local model data and leave the installed ladders alone.
+This historical study used the r9 Glass timing tables. See [current results](PERFORMANCE.md) for later releases. This page covers the development build on a Snapdragon X2 Elite Extreme at 2880 × 1800. The engineering tools require a source checkout. The graph experiments use local model data and leave the installed ladders alone.
 
 ## What changed for players
 

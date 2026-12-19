@@ -1,5 +1,7 @@
 # Full GGML presets and QNN comparison
 
+The r13 player uses QNN. This report explains the backend decision through full-preset measurements. Build a player bundle with the [standard importer](BYO_DLSS5_GUIDE.md).
+
 See [fixed-shape experiments on the signed device](SOFTWARE_DISTILLATION.md#signed-ggml-details) for strided attention, grouped windows, regular packing, selective precision and matched QNN comparisons.
 
 HexEn has an experimental standalone 1× GGML path for the stock A and B ladders. The native graph takes the lifted 32-channel input and returns the four channels consumed by the existing host compositor. The test covers every neural operation between these boundaries. The 71 and 31 model positions include one transition each, m39 and m19 respectively. The exported graphs contain 70 and 30 FFN/attention pairs, six pooling stages and six skip merges. The conversion retains the grouped C512 FFNs, global ViT, shifted spatial windows, per-head temperatures, model-specific activations and terminal projections.

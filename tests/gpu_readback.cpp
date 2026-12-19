@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "gpu_readback.hpp"
+#include "regional_motion.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -8,6 +9,111 @@
 using Microsoft::WRL::ComPtr;
 
 int main() {
+    {
+        using hexen::hybrid_age_weight;
+        assert(hybrid_age_weight(110,12,8,52,false,true)==1);
+        assert(hybrid_age_weight(110,12,8,52,false,false)==0);
+        assert(hybrid_age_weight(110,84,8,52,false,true)==0);
+        assert(hybrid_age_weight(95,12,8,17,false,true)==0);
+        assert(hybrid_age_weight(130,12,8,52,false,true)==.5f);
+        assert(hybrid_age_weight(161,12,33,100,false,true)==0);
+        assert(hybrid_age_weight(800,12,8,52,true,true)==1);
+        assert(hybrid_age_weight(1,12,8,NAN,false,true)==0);
+        hexen::RegionGuard guard;
+        constexpr int w=192,h=112;
+        std::vector<float> ref(w*h*3);
+        for (int i=0;i<w*h*3;++i) ref[i]=float((unsigned(i)*2654435761u>>24)&255)/255;
+        auto current=ref;
+        for (int y=48;y<64;++y) for (int x=80;x<104;++x)
+            std::fill_n(current.data()+(y*w+x)*3,3,0.f);
+        int dx=9,dy=9;
+        assert(hexen::RegionGuard::recover(ref.data(),current.data(),w,h,dx,dy));
+        assert(!dx && !dy);
+        auto row=[&](int y){return ref.data()+3*y*w;};
+        assert(guard.build(row,current.data(),w,h,dx,dy));
+        assert(!guard.valid(50*w+93) && guard.valid(45*w+93));
+        assert(guard.cleared==16*24);
+        assert(guard.build(row,ref.data(),w,h,0,0) && guard.cleared==0);
+        std::fill(current.begin(),current.end(),1.f);
+        assert(!guard.build(row,current.data(),w,h,0,0));
+        assert(!hexen::RegionGuard::recover(ref.data(),current.data(),w,h,dx,dy));
+        assert(!hexen::RegionGuard::recover(current.data(),current.data(),w,h,dx,dy));
+        assert(!hexen::RegionGuard::refine(ref.data(),current.data(),w,h,dx,dy));
+        assert(!hexen::RegionGuard::refine(ref.data(),ref.data(),w,h,dx,dy));
+        // Independent pseudo-random texture so the vote cannot use a
+        // repeating row pattern. Translate in both axes and both directions.
+        unsigned seed=31;
+        for (float& sample:ref) {
+            seed=seed*1664525u+1013904223u;
+            sample=float(seed>>24)/255.f;
+        }
+        for (int dir : {-1,1}) {
+            for (int y=2;y<h-2;++y) for (int x=5;x<w-5;++x)
+                std::copy_n(ref.data()+3*(y*w+x),3,current.data()+3*((y-2*dir)*w+x+5*dir));
+            dx=dy=0;
+            assert(hexen::RegionGuard::refine(ref.data(),current.data(),w,h,dx,dy));
+            assert(dx==5*dir && dy==-2*dir);
+            assert(!hexen::RegionGuard::refine(ref.data(),current.data(),w,h,dx,dy));
+            float sx=.5f,sy=.5f;
+            assert(hexen::RegionGuard::phase(ref.data(),current.data(),w,h,dx,dy,sx,sy));
+            assert(std::abs(sx)<.03f && std::abs(sy)<.03f);
+        }
+        dx=21;
+        assert(!hexen::RegionGuard::refine(ref.data(),current.data(),w,h,dx,dy));
+    }
+    {
+        using B=hexen::RefreshBudget;
+        assert(B::join_budget(10,19)==21);
+        assert(B::join_budget(22,18)==20);
+        assert(B::join_budget(23,20)==0);
+        assert(B::join_budget(10,22)==0);
+        assert(B::join_budget(10,0)==0);
+        assert(B::join_budget(-1,18)==0);
+        assert(B::power_limited(3100,101,43,1,true));
+        assert(B::power_limited(500,100,24,0,true));
+        assert(!B::power_limited(3100,100,51,1,true));
+        assert(!B::power_limited(500,100,42,1,true));
+        assert(!B::power_limited(500,100,60,-1,true));
+        assert(!B::power_limited(500,100,60,1,false));
+        assert(!B::power_limited(500,510,55,1,true));
+        // Phase 1C adaptive stall delay & VBlank phase snap checks
+        assert(B::adaptive_delay_ms(36, 0.0) == 36);
+        assert(B::adaptive_delay_ms(36, 8.33) == 36);   // 120 FPS unchanged
+        assert(B::adaptive_delay_ms(36, 16.67) == 36);  // 60 FPS unchanged
+        assert(B::adaptive_delay_ms(36, 22.22) == 36);  // 45 FPS unchanged
+        assert(B::adaptive_delay_ms(36, 32.8) == 42);   // 30.5 FPS bandwidth
+        assert(B::adaptive_delay_ms(36, 37.0) == 48);   // 27 FPS Clair Obscur
+        assert(B::adaptive_delay_ms(36, 48.0) == 56);   // 20.8 FPS clamped at 56 ms
+        assert(B::adaptive_delay_ms(0, 37.0) == 0);
+        // VBlank snap: raw_left=10, compose=5.5, finish=17.0, 120Hz (8.33ms), next_vb=4.0 -> grid 20.66ms -> slack=3.66ms -> extra=3.16ms
+        {
+            const double snapped = B::snap_remaining_to_vblank(10.0, 30.0, 5.5, 8.3333, 4.0);
+            assert(snapped > 13.0 && snapped < 13.3);
+            // Respect 58 ms total ceiling: elapsed=46 + raw_left=10 -> headroom=2.0 ms
+            const double capped = B::snap_remaining_to_vblank(10.0, 46.0, 5.5, 8.3333, 4.0);
+            assert(std::fabs(capped - 12.0) < 1e-6);
+            // Invalid period or zero left returns raw_left unchanged
+            assert(B::snap_remaining_to_vblank(0.0, 30.0, 5.5, 8.3333, 4.0) == 0.0);
+            assert(B::snap_remaining_to_vblank(10.0, 30.0, 5.5, 0.0, 4.0) == 10.0);
+        }
+        HANDLE event=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        assert(event);
+        {
+            hexen::CompletionProbe probe;
+            assert(probe.start(event,[] { return 123.; }));
+            for (int i=1;i<=10;++i) {
+                ResetEvent(event);
+                probe.watch(i);
+                assert(probe.observed()==-i);
+                SetEvent(event);
+                for (int t=0;t<200 && probe.observed()<0;++t) Sleep(1);
+                assert(probe.observed()==123.);
+            }
+            ResetEvent(event);
+            probe.watch(11); // shutdown must not depend on GPU progress
+        }
+        CloseHandle(event);
+    }
     {
         hexen::RedrawStudy audit;
         audit.seed=11;
@@ -238,7 +344,7 @@ int main() {
     };
     hexen::GpuReadback ring(stats);
     assert(!ring.enabled());
-    ring.init(device.Get(),2,true,true);
+    ring.init(device.Get(),2,true,true,diagnostic.trace.clock);
     assert(ring.enabled());
     ComPtr<ID3D11Texture2D> last;
     for (auto format : {DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -308,6 +414,44 @@ int main() {
                     assert(memory.spare_releases==1);
                     adaptive.observe(35,1);
                     assert(memory.spare_releases==2);
+                    assert(!adaptive.can_handoff());
+                    assert(adaptive.submit(device.Get(),ctx.Get(),src.Get(),full,{70})==S_OK);
+                    assert(WaitForSingleObject(adaptive.oldest_event(),3000)==WAIT_OBJECT_0);
+                    assert(adaptive.can_handoff());
+                    assert(!adaptive.allow_handoff(105,false));
+                    assert(adaptive.allow_handoff(105,true));
+                    assert(!adaptive.allow_handoff(135,true));
+                    adaptive.observe(65,1);
+                    for (int i=0;i<6;++i) {
+                        assert(!adaptive.allow_handoff(105,true));
+                        adaptive.observe(35,1);
+                    }
+                    assert(adaptive.allow_handoff(105,true));
+                    // Normal admission cannot use the spare while limited.
+                    assert(adaptive.submit(device.Get(),ctx.Get(),src.Get(),full,{71})==E_UNEXPECTED);
+                    std::fill(pixels.begin(),pixels.end(),93);
+                    ctx->UpdateSubresource(src.Get(),0,nullptr,pixels.data(),pitch,0);
+                    assert(adaptive.submit(device.Get(),ctx.Get(),src.Get(),full,{72},true)==S_OK);
+                    assert(memory.handoffs==1 && !adaptive.can_handoff());
+                    assert(adaptive.submit(device.Get(),ctx.Get(),src.Get(),full,{73},true)==E_UNEXPECTED);
+                    HANDLE retired=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                    assert(retired && SUCCEEDED(queue->EnqueueSetEvent(retired)));
+                    assert(WaitForSingleObject(retired,3000)==WAIT_OBJECT_0);
+                    CloseHandle(retired);
+                    assert(adaptive.take(ctx.Get(),retained,mapped,stamp)==S_OK && stamp.arrival==72);
+                    for (UINT y=0;y<d.Height;++y)
+                        assert(!std::memcmp(static_cast<unsigned char*>(mapped.pData)+y*mapped.RowPitch,
+                                            pixels.data()+y*pitch,pitch));
+                    ctx->Unmap(retained.Get(),0);
+                    // The second slot stays available while handoffs are
+                    // common, then returns to the usual release policy.
+                    for (int i=0;i<59;++i) adaptive.observe(35,1);
+                    assert(memory.spare_releases==2);
+                    adaptive.observe(35,1);
+                    assert(memory.spare_releases==3);
+                    assert(adaptive.submit(device.Get(),ctx.Get(),src.Get(),full,{74})==S_OK);
+                    adaptive.invalidate();
+                    assert(!adaptive.can_handoff());
                 }
             }
         }

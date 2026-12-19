@@ -601,6 +601,9 @@ int wmain(int argc,wchar_t** argv) {
     bool stall=true;
     hooks.get_stall=[&]{return stall;};
     hooks.set_stall=[&](bool on){stall=on;};
+    int hybrid=0;
+    hooks.hybrid_state=[&]{return hybrid;};
+    hooks.toggle_hybrid=[&]{hybrid=hybrid?0:1;};
     assert(hooks.folded_strips==0);
     for(int saved=0;saved<4;++saved) {
         assert(startup_folds(saved)==(saved&2));
@@ -854,6 +857,10 @@ int wmain(int argc,wchar_t** argv) {
     assert(!stall);
     click("Stall-aware refresh");
     assert(stall);
+    click("Hybrid GPU"); assert(hybrid==1);
+    hybrid=2;
+    render("Hybrid");
+    click("Hybrid GPU"); assert(hybrid==0);
     p.destroy();
     std::vector<ModelFamilyTab> list;
     for(int i=0;i<21;++i) list.push_back({"bundle","Model "+std::to_string(i)});

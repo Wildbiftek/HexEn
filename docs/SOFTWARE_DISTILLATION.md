@@ -1,5 +1,7 @@
 # Fixed-shape software distillation
 
+The aim of these experiments is to exploit shapes known at build time. The [signed-device transfer matrix](DISTILLED_TRANSFER_MATRIX.md) distinguishes portable scheduling changes from backend research.
+
 These developer experiments specialize inference for an exported network, grid and device. They retain the trained parameters. No training, plugin installation, signing changes or new DSP binaries are involved. The overlay still loads its signed QNN bundle. Research tools live outside the launch path.
 
 ## Repeat a search

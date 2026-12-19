@@ -1,5 +1,7 @@
 # Choosing Hexagon kernels with GGML
 
+Start here for individual kernel choices. Use the [complete network study](GGUF_FULL.md) when deciding whether a backend can support the player.
+
 ## What HexEn runs
 
 See [full GGML presets and QNN comparison](GGUF_FULL.md) for the network-level sweep with `--gguf --full`.

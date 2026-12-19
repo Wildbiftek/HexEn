@@ -112,6 +112,8 @@ struct DeliveryWindow {
 // headless replay ends at the completion of composition.
 struct DeliveryTiming {
     double source=0, queued=0, started=0, published=0, taken=0;
+    // Host-side graph execution intervals. A skipped pass has no interval.
+    double first_begin=0, first_end=0, second_begin=0, second_end=0;
     struct Parts {
         double prepare, pending, producer, ready, display;
         double age() const { return prepare+pending+producer+ready+display; }

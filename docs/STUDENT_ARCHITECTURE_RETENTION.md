@@ -1,5 +1,7 @@
 # Design features to preserve in the one-pass Returnal student
 
+This design note concerns a proposed smaller network. The released player keeps the full imported networks. For the source of the candidate designs, see [Preset B anatomy](PRESET_B_STUDENT_CANDIDATES.md).
+
 The linked OpenDLSS-NR main branch resolves to commit `9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1`, the same revision already checked out locally through the pinned fork. It reconstructs the older 71-block DLSS-NR 310.8.0 model. The student learns from our separate 31-component 310.9.16.0 preset-B reconstruction. NVIDIA's public research description supplies the product-level context. The reconstruction, its demo, and the official description give different levels of evidence about the design. [OpenDLSS-NR network](https://github.com/maanHimself/OpenDLSS-NR/blob/9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1/docs/network.md) · [OpenDLSS-NR frame pipeline](https://github.com/maanHimself/OpenDLSS-NR/blob/9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1/docs/frame.md) · Preset-B extraction and geometry · [NVIDIA research description](https://research.nvidia.com/labs/adlr/DLSS5/)
 
 ## What the student has today

@@ -1,5 +1,7 @@
 # Preset A transformer layout and memory movement
 
+The measurements below track movement of intermediate transformer values within a neural correction. For full-image capture and upload costs, see [the display lab](R13_DISPLAY_LAB.md).
+
 This experiment follows the [real-time grid study](PRESET_A_GRID_STUDY.md). Its A448 control includes the verified two-row entry and four-row exit. A512 uses the installed packing from a fresh one-grid control. Both keep the stock field, all 71 blocks, U16, batch one, O3, DLBC and registered ION buffers. All builds are private. The Python tools leave the installed models alone.
 
 ## Result

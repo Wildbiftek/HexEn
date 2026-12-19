@@ -75,7 +75,7 @@ def renderer_stats(path, pid, session):
                 displayed_samples=len(display))
 
 
-def build_client():
+def build_client(*, present_mode=False):
     from scripts.run_universal_overlay import ROOT, COMPILER
 
     compiler = COMPILER.with_name("x86_64-w64-mingw32-clang++.exe")
@@ -83,27 +83,29 @@ def build_client():
     if not compiler.is_file() or not (sdk / "PresentMonAPI.h").is_file():
         raise FileNotFoundError("PresentMon SDK or LLVM-MinGW x64 cross-compiler missing")
     source = ROOT / "native/presentmon_service_client.cpp"
-    target = ROOT / "results/qnn_sessions/presentmon_service_client.exe"
+    target = ROOT / "results/qnn_sessions" / ("presentmon_mode.exe" if present_mode else "presentmon_service_client.exe")
     target.parent.mkdir(exist_ok=True, parents=True)
     if not target.exists() or target.stat().st_mtime_ns < source.stat().st_mtime_ns:
         with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
             image = Path(tmp) / target.name
             subprocess.run([compiler, "-std=c++17", "-O2", "-static", "-D_WIN32_WINNT=0x0A00",
+                            *(["-DHEXEN_PRESENT_MODE"] if present_mode else []),
                             "-I", sdk, source, "-o", image], check=True, timeout=120, cwd=ROOT)
             os.replace(image, target)
     return target
 
 
 class GameTrace:
-    def __init__(self, pid, path):
+    def __init__(self, pid, path, *, present_mode=False):
         self.pid = pid
+        self.present_mode = present_mode
         self.path = path
         self.proc = None
         self.reason = None
 
     def start(self, seconds):
         try:
-            client = build_client()
+            client = build_client(present_mode=True) if self.present_mode else build_client()
             with self.path.open("wb") as out:
                 self.proc = subprocess.Popen(
                     [client, "--pid", str(self.pid), "--seconds", str(seconds + 60)],

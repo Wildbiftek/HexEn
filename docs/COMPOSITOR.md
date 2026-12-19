@@ -1,5 +1,18 @@
 # ARM64 composition and NPU idle behavior
 
+## Choosing the compositor
+
+Oryon handles the standard path, including Sync, monitor capture and
+image tuning. In [Hybrid GPU](../QUICKSTART.md#hybrid-gpu), Adreno makes
+the two input grids and reconstructs the output on the latest HDR window
+image. Hexagon still runs both neural passes. A completed proxy can be
+older than the image being shaded.
+
+The standard swap chain adds two transparent rows. The opt-in
+[opaque path](R13_DISPLAY_LAB.md#opaque-dxgi-candidate) presents the exact
+window size and verifies capture exclusion. Windows may assign a hardware
+plane. The CPU measurements below apply to the standard compositor.
+
 ## Foveated NR
 
 The [peripheral compression design in Wilsjo2's OptiScaler fork](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/blob/a8a7a950c9fc1fe553a28bc607149a1178fe1a95/docs/NR-SPATIAL-COMPRESSION.md) credits [Yuri Grib's spatial mapping](https://github.com/BeliyG3/optimizer-fps-dlss5/tree/64902dd6a02460e5f6b778504ec2a4005faf4d9c). HexEn uses the same idea with a fixed, manually positioned center. There is no eye tracking. The original game pixels stay at display resolution.

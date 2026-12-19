@@ -1,5 +1,7 @@
 # HexEn — Distilled Hexagon Optimization Transferability Matrix
 
+Use this table to separate portable changes from ideas that need a different DSP runtime. The [measured results](DISTILLED_EXPERIMENTS.md) identify the schedules used for conversion.
+
 > Classification of every optimization extracted from `llama.cpp` distilled Hexagon plugins (`#34655`, `#34657`, `#34660`), mainline `ggml-hexagon` backports (`#34453`, `#34467`, `#34506`, `#34650`), Modular Dragonfly (`plugins/dragonfly`), and Qualcomm GenieX (`v0.13.0`) into six actionable execution categories (A–F).
 
 ---

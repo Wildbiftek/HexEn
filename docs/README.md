@@ -1,0 +1,64 @@
+# HexEn r13 · Field guide
+
+[Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
+
+For an HDR game, try [Hybrid GPU](../QUICKSTART.md#hybrid-gpu).
+For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
+For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
+A lower NPU time alone cannot predict what the display will show.
+
+## Play and troubleshoot
+
+- [How a captured frame becomes a neural correction](HEXEN_PROJECT_BRIEF.md)
+- [Import authorized local weights and choose a bundle](BYO_DLSS5_GUIDE.md)
+- [Panel layout, lens, ticker and controls](OVERLAY_PLAN.md)
+- [Borderless windows, DX11 and capture recovery](GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md)
+- [T0 and T4 input history, with separate settings for A and B](NEURAL_HISTORY.md)
+- [Moving edges, Surface Lock and white point](VISUAL_QUALITY_AND_ASYNC_STABILITY.md)
+- [Where the grid and foveation controls came from](OPTISCALER_NR_RESOLUTION.md)
+- [What changed in each release](CHANGELOG.md)
+
+## Measure presentation and power
+
+- [Opaque DXGI experiments, hardware scanout and power](R13_DISPLAY_LAB.md)
+- [CPU composition, GPU reconstruction and foveated grids](COMPOSITOR.md)
+- [Game timing, readback and redraw experiments](GAME_PACING.md)
+- [Per-mode NPU timings and the limits of FPS comparisons](PERFORMANCE.md)
+- [Power votes, idle behavior and measured energy](NPU_DEADLINES.md)
+- [Calibrate Auto on local hardware](PIPELINE_TUNING.md)
+- [Current questions and earlier design proposals](FRAME_PACING_ROADMAP.md)
+- [The earlier timing and frame-age experiments](SLIPSTREAM.md)
+
+## Investigate image quality and Hexagon execution
+
+- [Reproduce an image-quality comparison](FIDELITY_LAB.md)
+- [Measured fidelity and signed-runtime controls](FIDELITY_RESULTS.md)
+- [Pan recovery, local motion and output alignment](ATTENTION_AND_TEMPORAL.md)
+- [Global attention and window attention](ATTENTION_MODES.md)
+- [Verified V81 kernel and graph constraints](HEXAGON_V81_X2EE_DLSS5_SOTA.md)
+- [Read signed compiler profiles and identify expensive operations](V81_COMPILER_PROFILE.md)
+- [Run a constrained Swin strip search](NPU_STRIP_TUNING.md)
+- [Trace feed-forward activation lifetimes](NPU_FFN_TUNING.md)
+- [Preset B attention and CPU input preparation](PRESET_B_NPU_KERNELS.md)
+- [Why 448 and 512 have different scheduling costs](PRESET_A_GRID_STUDY.md)
+- [The 544-wide scheduling threshold and 640 partitions](A640_SCHEDULING.md)
+- [Memory movement within the Preset A transformer](PACKED_INTERIOR.md)
+- [Measure the decoder as part of a complete graph](DECODER_STUDY.md)
+- [Production ladder results and earlier isolated trials](DISTILLED_EXPERIMENTS.md)
+
+## Read the design history
+
+- [Transfer lessons from Modular to signed Hexagon](DRAGONFLY_V81_STUDY.md)
+- [Hardware field report and host instruction choices](SNAPDRAGON_X2_EE_SILICON_REVIEW.md)
+- [Review of the llama.cpp Hexagon plug-ins](LLAMA_DISTILLED_STUDY.md)
+- [Which techniques transfer to the supported runtime](DISTILLED_TRANSFER_MATRIX.md)
+- [Feasibility of an alternative native backend](NATIVE_V81_BACKEND_DESIGN.md)
+- [Assess fixed-shape specialization](SOFTWARE_DISTILLATION.md)
+- [Kernel-selection experiments](GENIEX_GGML.md)
+- [Single-block prototype](GGUF_BLOCK.md)
+- [Full-model GGML comparison with QNN](GGUF_FULL.md)
+- [Earlier smaller-model candidates](PRESET_B_STUDENT_CANDIDATES.md)
+- [Design constraints for a proposed one-pass model](STUDENT_ARCHITECTURE_RETENTION.md)
+- [Pinned references and model-format history](SOURCE_NOTES.md)
+
+The [research archive](research/README.md) keeps earlier measurements in their original context. Historical paths and build commands may differ from the current checkout.

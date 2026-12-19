@@ -1,5 +1,7 @@
 # Preset A scheduling at 544 and 640
 
+For conversions, use the [current A640 schedule](DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion). The width sweep below explains why a small shape change can cause a large change in latency.
+
 This follow-up to the [V81 fidelity study](FIDELITY_RESULTS.md) measures the cost of **where the compiler sees graph boundaries**. The 544-wide fields are diagnostic only. A640 is the existing 640 × 360 Preset A slot. The installed profiles and default launch are unchanged.
 
 The [follow-up study](PRESET_A_GRID_STUDY.md) includes the subsequent full five-stage verification, a direct comparison with seven stages and the independent tests at A448 and A512.

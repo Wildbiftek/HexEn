@@ -1,5 +1,10 @@
 # Join the HexEn pit crew
 
+For r13 display reports, include the Capture tab label, game mode,
+resolution, HDR state and whether the symptom follows Alt+Tab. Distinguish
+game frames, overlay submissions and fresh edits. Share aggregate numbers
+and steps to reproduce. Keep raw traces, images and local model files private.
+
 You can improve the manual, reproduce a bug or test a timing change. Documentation and synthetic tests are welcome even if you don't have a Snapdragon machine.
 
 ## Pick a lane

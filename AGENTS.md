@@ -1,5 +1,13 @@
 # AGENTS.md — AI Agent & Automation Runbook for **HexEn**
 
+**r13 release map.** The regular player keeps CPU composition by default.
+Hybrid uses Adreno for sampling and reconstruction and Hexagon for the
+neural passes. The opt-in `--opaque-dxgi` exception uses exact-size
+buffers only on eligible HDR window sessions. The padded presenter
+remains the fallback. [Display checks](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate)
+and the [manual](QUICKSTART.md#hybrid-gpu) describe the shipped behavior.
+The separate `--scanout` executable is a source lab build.
+
 > **HexEn** (*Hex*agon Neural Visual *En*hancer) is an independent overlay for Qualcomm Snapdragon X2 Elite and Elite Extreme on Windows 11 ARM64. It uses locally supplied DLSS 5 weights (**Preset B** `114.14M` and **Preset A** `145.76M`). See the [weight import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import).
 
 This guide gives AI coding agents (Antigravity, Claude Code, Codex, Cursor, Gemini CLI) and automation harnesses the exact architecture, non-negotiable safety/silicon invariants, non-interactive CLI commands, exit codes, and verification entrypoints for this workspace or portable distribution.

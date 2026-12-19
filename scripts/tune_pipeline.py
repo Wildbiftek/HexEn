@@ -389,6 +389,8 @@ def parser():
     p.add_argument("--tolerance",type=float,default=.25)
     p.add_argument("--rail",choices=["auto","NPU","SOC"],default="auto")
     action = p.add_mutually_exclusive_group()
+    action.add_argument("--screen-display",type=Path,metavar="RUN_DIRECTORY",
+                        help="Summarize a synthetic display_lab series without loading models or installing a profile")
     action.add_argument("--install",action="store_true",help="Use qualified measurements in Auto after restarting")
     action.add_argument("--install-report",type=Path,help="Install a previously validated report.json")
     action.add_argument("--list",action="store_true")
@@ -562,6 +564,10 @@ def pan_table(report):
 
 def main():
     args=parser().parse_args()
+    if args.screen_display:
+        from scripts.display_report import analyze
+        print(json.dumps(analyze(args.screen_display),indent=2,allow_nan=False))
+        return
     if args.compare_history and (args.compare_cadence or args.compare_pans or args.pan_recovery or
                                  args.install or args.install_report or args.max_qnn_ms is not None or
                                  not 0<args.history_strength<=1 or len(history_modes(args))<2):

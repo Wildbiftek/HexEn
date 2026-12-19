@@ -1,5 +1,7 @@
 # Visual Quality & Async Anti-Detachment Stability
 
+**Where to start.** Compare a fixed camera, a slow pan and a foreground reveal with the same exposure and Strength. Watch whether the effect slips across an edge, disappears briefly or leaves a second outline. These symptoms need different checks. See [Hybrid pan results](R13_DISPLAY_LAB.md#pan-follow-up).
+
 This document summarizes the visual quality pass targeting Async partial-detachment temporal flicker, findings from `wilsjo2`'s OptiScaler DLSS 5 NR fork (`OptiScaler-DLSSNR-PreSR-Multipass`), and live Snapdragon X2 Elite Extreme (Hexagon V81 + Oryon ARM64 NEON) measurements.
 
 ---

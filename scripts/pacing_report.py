@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 import statistics
 
-from scripts.presentation_modes import LOAD_MODES, MODES, OVERLAP, SERVICE, trial_order, verify
+from scripts.presentation_modes import LOAD_MODES, MODES, OVERLAP, PROBED, SERVICE, SLOT_PROBES, trial_order, verify
 from scripts.qnn_game_trace import renderer_stats
 
 
@@ -129,12 +129,17 @@ def admission_stats(stages, arm):
                 upload_p99=stages["upload"]["p99"], present_p99=stages["present"]["p99"])
 
 
-def compare(folder, arms, seconds, rounds, require_pan=False, game_seconds=None, admission_study=False):
+def compare(folder, arms, seconds, rounds, require_pan=False, game_seconds=None, admission_study=False,
+            readback_profile=False):
     if rounds < 2 or len(arms) < 2 or len(set(arms)) != len(arms) or seconds < 4:
         raise ValueError("Need at least two rounds and two distinct schedules")
     if any(arm not in MODES for arm in arms):
         raise ValueError("Unknown presentation schedule")
-    if admission_study and (game_seconds is not None or not {"stall2","overlap2","wake2"}.intersection(arms) or
+    if PROBED.intersection(arms) and not set(arms) <= PROBED:
+        raise ValueError("Do not mix independent event observers with uninstrumented schedules")
+    if SLOT_PROBES.intersection(arms) and not set(arms) <= SLOT_PROBES:
+        raise ValueError("Do not mix slot observers with standard presentation")
+    if admission_study and (game_seconds is not None or not {"stall2","overlap2","wake2","service2","meter2","watch2"}.intersection(arms) or
                             not set(arms) <= {"stall2", *OVERLAP}):
         raise ValueError("Admission study requires the standard control and full game streams")
     if game_seconds is not None and not .8 * seconds <= game_seconds < seconds:
@@ -151,7 +156,7 @@ def compare(folder, arms, seconds, rounds, require_pan=False, game_seconds=None,
         if (entry["arm"] != arm or key not in [prefix, *(f"{prefix}-retry{i}" for i in range(1, 4))]):
             raise ValueError("Unexpected trial order")
         d = json.loads((folder / (key + ".json")).read_bytes())
-        verify(d, *MODES[arm], arm, study_timeouts=admission_study)
+        verify(d, *MODES[arm], arm, profile=readback_profile, study_timeouts=admission_study)
         cfg, stages, overlay = d["config"], d["live_stages_ms"], d["overall"]
         pid = entry["renderer"]["pid"]
         source = folder / (key + ".csv")
@@ -211,7 +216,8 @@ def compare(folder, arms, seconds, rounds, require_pan=False, game_seconds=None,
         results[arm] = result
     rejected = folder / "rejected.json"
     return dict(seconds=seconds, rounds=rounds, game_seconds=game_seconds or seconds,
-                exploratory=game_seconds is not None or admission_study, admission_study=admission_study,
+                exploratory=game_seconds is not None or admission_study or readback_profile or bool((PROBED|SLOT_PROBES).intersection(arms)),
+                admission_study=admission_study, readback_profile=readback_profile,
                 schedules=results, trials=trials,
                 rejected=json.loads(rejected.read_bytes()) if rejected.exists() else [])
 
@@ -221,10 +227,11 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("--seconds", type=int, default=45)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--readback-profile", action="store_true", help="Require GPU timestamps on all schedules")
     parser.add_argument("--require-pan", action="store_true", help="Require evidence of horizontal motion in every second")
     parser.add_argument("--admission-study", action="store_true", help="Diagnostic comparison including recovered queue timeouts")
     parser.add_argument("--game-seconds", type=int, help="Exploratory only. Compare the first N seconds of each game trace")
     parser.add_argument("--arms", nargs="+", choices=tuple(MODES), default=["stall2","guard32","backoff32"])
     args = parser.parse_args()
     print(json.dumps(compare(args.folder, args.arms, args.seconds, args.rounds,
-                             args.require_pan, args.game_seconds, args.admission_study), indent=2))
+                             args.require_pan, args.game_seconds, args.admission_study, args.readback_profile), indent=2))

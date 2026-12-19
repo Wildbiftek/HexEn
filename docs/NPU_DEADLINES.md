@@ -1,5 +1,7 @@
 # Hexagon power scheduling at a fixed frame rate
 
+**Reading the meters.** Separate the NPU rail from the SoC and system rails. The [r13 power runs](R13_DISPLAY_LAB.md#clair-obscur-and-power) measured the complete system on AC. Their results cannot predict unplugged runtime.
+
 The overlay enables the deadline guard at **60 Hz** by default on unified,
 real-time Sync presets. Launch normally with `.\HexEn.ps1`. The guard
 always starts in BURST. It can request duty cycling when the measured

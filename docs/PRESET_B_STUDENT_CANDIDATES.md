@@ -1,5 +1,7 @@
 # Later preset-B anatomy and student candidates
 
+These smaller-model ideas are exploratory. The player uses locally imported Preset B weights. See [bundle requirements](BYO_DLSS5_GUIDE.md) before comparing model families.
+
 NVIDIA announced the faster October DLSS 5 neural-rendering model on October 13, 2026. The later model inspected here is the 310.9.16.0 preset-B resource already used by the project. The pinned RDNA3 reconstruction and locally validated descriptor show 31 indexed components and 76 described layers. The older OpenDLSS-NR revision describes a 71-component design. The later model keeps the same architectural roles with fewer shifted-window stages. [NVIDIA announcement](https://www.nvidia.com/en-us/geforce/news/dlss-5-faster-ai-model-hogwarts-legacy-rtx-spark-laptops/) · [Pinned preset-B descriptor](https://github.com/mauri870/DLSSNR-RDNA3/blob/aa3922846437185fbc94eaf62243f2e00d323408/linux/package/model-tools/descriptor-small.json) · Preset-B extraction · [Older network](https://github.com/maanHimself/OpenDLSS-NR/blob/9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1/docs/network.md)
 
 | Role | Later preset B | Student candidate |

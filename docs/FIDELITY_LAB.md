@@ -1,5 +1,7 @@
 # HexEn fidelity lab
 
+Choose a reference first. Compare the neural result on matched inputs for a model change. For presenter changes, test the reconstructed image and check that fresh source frames reach the [display path](R13_DISPLAY_LAB.md).
+
 The [signed V81 profiler](V81_COMPILER_PROFILE.md) collects matched diagnostic timelines and tests Q/K normalization against the existing clean controls.
 
 See [Neural history](NEURAL_HISTORY.md) for the recurrent input experiment, including its motion masks, stability probes, tapped activations and separate T0 parity gate.

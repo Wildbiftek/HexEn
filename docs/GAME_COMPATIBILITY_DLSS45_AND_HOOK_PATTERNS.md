@@ -1,5 +1,7 @@
 # Game Compatibility, DLSS 4.5 Feasibility, and In-Process Hook Patterns on Windows 11 ARM64
 
+**First aid for a missing overlay.** Use borderless windowed mode, lock onto the game window, then check the Capture tab. If the picture returns only after Alt+Tab, start with the standard presenter. [Opaque DXGI](../QUICKSTART.md#opaque-dxgi) requires HDR Window WGC. Selecting DXGI as the capture backend disables that route.
+
 This document records HexEn's engineering findings on three topics:
 
 1. **DirectX 11 / Exclusive Fullscreen game compatibility** (using *Skyrim Special Edition* as a reference case),

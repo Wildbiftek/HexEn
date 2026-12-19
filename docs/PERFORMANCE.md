@@ -1,5 +1,14 @@
 # HexEn lap charts
 
+## Pit Crew · player timing
+
+Compare the [four one-minute HDR trials](R13_DISPLAY_LAB.md#clair-obscur-and-power)
+before using the model table to choose a preset. On this X2 Elite Extreme,
+the B 320 → 384 pair delivered about 18 fresh corrections per second in
+Clair Obscur, even though the model itself took about 15 ms on the neural
+bench. Capture, game load, scheduling and display all affect delivery.
+r13 reuses the compiled ladders measured below.
+
 ## r12 Flywheel · V81 unified timings
 
 Median NPU time for one pass or a chain of two passes on Snapdragon X2 Elite Extreme. The two-pass rows time both graphs back to back. These measurements exclude capture, composition and presentation. See the [test method](DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion) and [live game timing](GAME_PACING.md#pending-copies-and-redraw-cooldowns).

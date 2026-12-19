@@ -1,5 +1,7 @@
 # Signed V81 profiling and Q/K scheduling
 
+Start here if the Hexagon graph itself is slow. If completed edits are arriving late despite stable graph time, start with the [player timing guide](GAME_PACING.md).
+
 The strip tuner can now use counters from compiled graphs to choose which normalization sites to test. The default player and importer do not profile, use these schedules or acquire new dependencies. Existing ladders stay in place. This work uses the Windows ARM64 QAIRT tools and the catalog-backed V81 runtime. All diagnostics stay local under `results`. The generated contexts, graph inputs, dumps, traces, QHAS pages and cache keys are private.
 
 The [b70 decoder study](DECODER_STUDY.md) follows the slow exit block into A448 and A512 and tests independent shortcut, normalization and output layouts. The [Dragonfly V81 study](DRAGONFLY_V81_STUDY.md) extends `scripts/v81_trace.py` with Crouton role attribution, 8-HVX wave efficiency, and HVX/HMX stall breakdowns, evaluates Preset B and A448 layout/FFN/transpose rewrites, and tests heterogeneous `O=3` boundary + `O=2` interior compilation on partitioned A640.

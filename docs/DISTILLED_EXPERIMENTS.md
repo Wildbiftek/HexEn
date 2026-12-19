@@ -1,5 +1,7 @@
 # HexEn — Distilled Hexagon V81 Hardware Experiments & Benchmarks
 
+The unified ladder in this report remains the conversion baseline for r13. The [Pit Crew measurements](R13_DISPLAY_LAB.md#hexagon-player-comparison) add capture and presentation to the comparison.
+
 ## r12 production follow-up
 
 The tables below the follow-up describe the earlier isolated V81 experiments.

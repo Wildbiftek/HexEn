@@ -1,5 +1,7 @@
 # Preset A at 448, 512 and 640
 
+Compare a grid's cost with the [full ladder](PERFORMANCE.md). A two-pass correction needs both graphs. Even a fast individual stage can leave a visible gap during a camera turn.
+
 This follow-up to [the A640 scheduling study](A640_SCHEDULING.md) tests whether its graph boundaries or row limits help smaller fields. It uses the original 71 blocks, batch-one attention, U16 activations, both full-resolution shortcut consumers and the existing sampling grids. A448 and A512 retain O3 and per-graph DLBC. A640 retains O2 and DLBC. Neither real-time grid met the 30 ms target in this study.
 
 See the [packed transformer and memory study](PACKED_INTERIOR.md) for the follow-up on reducing A448 and A512 execution time.

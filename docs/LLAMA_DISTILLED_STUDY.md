@@ -1,5 +1,7 @@
 # HexEn — Source-Level Study of `llama.cpp` Distilled Hexagon V81 Plugins
 
+Read this alongside the [transfer matrix](DISTILLED_TRANSFER_MATRIX.md). Kernel organization, data layout and the ability to deploy on a signed Windows device are separate questions.
+
 This is a source review of [the framework](https://github.com/ggml-org/llama.cpp/pull/34655), [Qwen3.5](https://github.com/ggml-org/llama.cpp/pull/34657), [Qwen4](https://github.com/ggml-org/llama.cpp/pull/34660) and mainline Hexagon. The plugin revisions below matched the remote PR heads on December 17. [Five additional mainline commits](https://github.com/ggml-org/llama.cpp/compare/80ca635e13fe0baadbb82861e5937b0400ce7ba2...0e66caddc718cfabf35b7c04c4097a8cfa26eb4e) left those source directories unchanged. The table records the original review snapshot. HexEn measurements used the local signed QNN runtime. No llama.cpp plugin was installed or executed.
 
 For engineering decisions and measured memory costs, see [what HexEn adopted](#3-what-hexen-adopted).

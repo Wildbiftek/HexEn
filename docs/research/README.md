@@ -1,5 +1,10 @@
 # HexEn Research Archive & Silicon Investigation Notes
 
+For today's player, start in the [field guide](../README.md). These
+notebooks preserve the original device, model, toolchain and timing
+assumptions. Use them to reproduce an experiment. Current import,
+presentation and release instructions live outside this archive.
+
 This directory preserves the 28 chronological research reports, optrace audits, and hardware ablation studies generated on **Snapdragon X2 Elite Extreme** (18-core Oryon ARM64 + Adreno X2-90 + Hexagon V81 NPU) that directly informed **HexEn**'s production architecture.
 
 > **Start Here for Current State of the Art**:

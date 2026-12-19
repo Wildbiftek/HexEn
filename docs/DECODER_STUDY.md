@@ -1,5 +1,7 @@
 # Preset A decoder scheduling on signed V81
 
+The question here is how much a faster decoder saves after the rest of Preset A runs. Compare these graph measurements with the [grid study](PRESET_A_GRID_STUDY.md) before attributing slow frames to the head.
+
 ## Shared window layouts in the C64 and C128 attention blocks
 
 The r12 research harness tests three changes in the complete A448 and

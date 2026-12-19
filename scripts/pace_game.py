@@ -1,16 +1,95 @@
 """Compare local player builds or presentation modes with PresentMon. No images saved."""
 import argparse
+from contextlib import contextmanager
 import ctypes as ct
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
 
 from scripts import fidelity_control as fc, run_universal_overlay as overlay
-from scripts.presentation_modes import MODES, readback_args, trial_order, verify
+from scripts.presentation_modes import MODES, PROBED, SLOT_PROBES, readback_args, trial_order, verify
 from scripts.qnn_game_trace import GameTrace
+from scripts.gpu_clock import clock_samples
 from scripts.readback_trace import samples, summarize
 from scripts.tune_npu_strips import ROOT, digest, read, require, save
+
+SCANOUT_TESTS = {"hybrid-scanout", "hybrid-opaque"}
+
+
+def check_covered_source(renderer, source):
+    """An occluded source may report only startup and shutdown to PresentMon."""
+    if renderer.get("status") != "measured":
+        return renderer
+    if source.get("coverage", 0) < .8:
+        return dict(status="unavailable", reason="Incomplete foreground source event history",
+                    presents=renderer["presents"], worst_gap_ms=renderer["worst_gap_ms"])
+    return renderer
+
+
+@contextmanager
+def power_samples(root, enabled):
+    """One sensor stream across reversed rounds, including gaps between arms."""
+    if not enabled:
+        yield None
+        return
+    from scripts.benchmark_sustained_session import TelemetrySampler
+    sampler = TelemetrySampler(native_exe=overlay.EXE_PATH)
+    try:
+        sampler.start()
+        yield sampler
+    finally:
+        sampler.stop()
+        save(root / "power.json", sampler.snapshot_samples())
+
+
+def save_energy(dest, session, sampler):
+    from scripts.benchmark_sustained_session import correction_energy
+    result = correction_energy(session, sampler.snapshot_samples())
+    save(dest.with_suffix(".energy.json"), result)
+    return result
+
+
+@contextmanager
+def thermal_samples(root, enabled):
+    """One Windows counter stream across arms, without machine names or paths."""
+    if not enabled:
+        yield
+        return
+    command = "$owner = Get-Process -Id " + str(os.getpid()) + r"""
+if (!$owner) { exit 1 }
+$counters = '\Thermal Zone Information(*)\High Precision Temperature',
+            '\Thermal Zone Information(*)\% Passive Limit',
+            '\Thermal Zone Information(*)\Throttle Reasons',
+            '\Processor Information(_Total)\% Performance Limit',
+            '\Processor Information(_Total)\Performance Limit Flags',
+            '\Processor Information(_Total)\% Processor Performance'
+Get-Counter -Counter $counters -SampleInterval 1 -Continuous -ErrorAction SilentlyContinue |
+    ForEach-Object {
+        if ($owner.HasExited) { exit }
+        $row = @{qpc=[System.Diagnostics.Stopwatch]::GetTimestamp()}
+        foreach ($sample in $_.CounterSamples) {
+            if ($sample.Status -in 0,1) {
+                $key = $sample.InstanceName + '/' + $sample.Path.Split('\')[-1]
+                $row[$key] = $sample.CookedValue
+            }
+        }
+        [Console]::WriteLine(($row | ConvertTo-Json -Compress))
+    }
+"""
+    with (root/"thermal.jsonl").open("wb") as stream:
+        with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                              stdout=stream, creationflags=subprocess.CREATE_NO_WINDOW) as reader:
+            try:
+                yield
+            finally:
+                if reader.poll() is None:
+                    reader.terminate()
+                reader.wait(timeout=5)
+    with (root/"thermal.jsonl").open("rb") as samples:
+        first = samples.readline()
+        require(first and len(json.loads(first)) > 1, "Missing Windows thermal counters")
 
 
 def build_pulse():
@@ -19,7 +98,7 @@ def build_pulse():
     target.parent.mkdir(exist_ok=True, parents=True)
     if not target.is_file():
         subprocess.run([overlay.COMPILER, "-O2", "-std=c++17", "-static", source, "-o", target,
-                        "-ld3d11"], check=True, timeout=120)
+                        "-ld3d11", "-ld3dcompiler_47"], check=True, timeout=120)
     return target
 
 
@@ -68,17 +147,34 @@ def measure_arm(args, root, key, arm, env, rejected):
 
 def run(args, root, key, arm, hwnd, env):
     pulse = None
-    trace = GameTrace(args.pid, root / (key+".csv"))
+    paired = getattr(args, "display_events", False)
+    trace = GameTrace(args.pid, root / (key+".csv"), present_mode=True) if paired else GameTrace(args.pid, root / (key+".csv"))
+    plane = None
     dest = root / (key+".json")
     cmd = None
     if arm != "off":
         old = arm == "baseline"
-        cmd = [args.baseline if old else overlay.EXE_PATH, "--config", fc.bundle("b") if old else args.bundle,
+        player = getattr(args, "lab_player", overlay.EXE_PATH)
+        cmd = [args.baseline if old else player, "--config", fc.bundle("b") if old else args.bundle,
                "--hwnd", str(hwnd), "--always-visible", "--no-prefs", "--hide-menu", "--no-auto-preset",
                "--threads", "8", "--async", "--local-motion", "--capture", "dxgi" if arm=="dxgi" else "auto", "--native",
                "--preset", args.preset, "--session-seconds", str(args.seconds), "--session-log", dest]
         if arm == "adaptive":
             cmd.append("--adaptive-share-cpu")
+        if getattr(args, "presentation_probe", False) and not old:
+            cmd.append("--presentation-probe")
+        if arm.startswith("hybrid"):
+            cmd.append("--hybrid")
+            if arm in SCANOUT_TESTS:
+                cmd.append("--scanout" if arm=="hybrid-scanout" else "--opaque-dxgi")
+            if arm=="hybrid-early":
+                cmd.append("--hybrid-early")
+            if arm=="hybrid-one":
+                cmd.extend(["--readback-stall","--present-queue","1"])
+            if arm=="hybrid-mailbox":
+                cmd.append("--present-mailbox")
+            if arm=="hybrid-raw":
+                cmd.append("--no-regional-motion")
         if args.audit_pan:
             cmd.append("--audit-pan")
         if arm in MODES:
@@ -96,6 +192,9 @@ def run(args, root, key, arm, hwnd, env):
             deadline = time.monotonic()+args.seconds
             pulse_at = time.monotonic()+8
             try:
+                if paired and proc:
+                    plane=GameTrace(proc.pid, root / (key+".overlay.csv"), present_mode=True)
+                    plane.start(args.seconds+4)
                 while (proc.poll() is None if proc else time.monotonic() < deadline):
                     require(foreground(hwnd,args.pid), "Focus lost during measurement")
                     require(time.monotonic() < deadline+50, "Overlay timeout")
@@ -115,11 +214,15 @@ def run(args, root, key, arm, hwnd, env):
         # Focus after the measured window has closed cannot change that data.
         require(foreground(hwnd,args.pid), "Focus lost during measurement")
     finally:
+        if plane:
+            plane.stop()
         trace.stop()
     admission_failure = False
     if cmd:
         require(proc.returncode == 0, "Overlay failed")
         session = read(dest)
+        if getattr(args, "power", None):
+            save_energy(dest, session, args.power)
         require(session["config"]["enabled"] and session["config"]["preset"] == args.preset
                 and not session["config"]["sync_mode"] and session["config"]["local_motion"]
                 and session["counters"]["npu_calls"] > 4, "Invalid overlay run")
@@ -140,7 +243,53 @@ def run(args, root, key, arm, hwnd, env):
         session = dict(qpc_window=[start,end], qpc_frequency=freq.value, elapsed_s=(end-start)/freq.value)
         save(dest,session)
     game = trace.summarize(session)
-    require(game["status"]=="measured", game.get("reason","No game timing"))
+    managed = arm=="hybrid-scanout"
+    composition = None
+    if managed:
+        from scripts.composition_lab import analyze
+        composition = analyze(session)
+        require(composition["presents"]==session["overall"]["overlay_presents_ok"],
+                "Missing presentation-manager submissions")
+    if paired:
+        from scripts.display_lab import trace_summary
+        lo,hi=session["qpc_window"]
+        hz=session["qpc_frequency"]
+        window=dict(qpc_window=[lo+hz,hi-3*hz],qpc_frequency=hz)
+        displays=dict(source=trace_summary(trace,window),**window)
+        if arm in SCANOUT_TESTS:
+            game=check_covered_source(game, displays["source"])
+        if managed:
+            displays["whole_session_composition"]=composition
+        if plane:
+            displays["overlay"]=trace_summary(plane,window)
+            if getattr(args, "presentation_probe", False) and not old and not plane.reason:
+                from scripts.presentation_audit import from_csv
+                try:
+                    displays["audit"]=from_csv(session, plane.path, window["qpc_window"], plane.pid)
+                except (ValueError, KeyError, OSError) as error:
+                    displays["audit"]=dict(unavailable=str(error))
+        save(root/(key+".display.json"),displays)
+    if arm.startswith("hybrid"):
+        h=session["hybrid"]
+        if arm=="hybrid-early":
+            require(h["early_offers"]>0, "No early proxy handoffs")
+        admission=session["live_stages_ms"]["admission"]
+        require(not admission["timeouts"] and not admission["fallback"] and (managed or admission["attached"]),
+                "Hybrid presentation timeout or fallback")
+        if arm=="hybrid-opaque":
+            require(session.get("opaque_frames",0)==session["overall"]["overlay_presents_ok"]
+                    and not session["opaque_fallbacks"],"Opaque presentation fallback")
+        require(session.get("opaque_dxgi",False)==(arm=="hybrid-opaque")
+                and session["present_queue"]==(1 if arm=="hybrid-one" else 2)
+                and session["present_sync_interval"]==int(arm!="hybrid-mailbox")
+                and session["regional_motion"]==(arm!="hybrid-raw"), "Hybrid settings changed")
+        require(h["frames"]>20 and h["frames"]>h["unedited"] and h["offers"]>5 and not h["cpu_frames"]
+                and session["capture"]["actual"]=="Window WGC" and not session["hybrid_check"],
+                "Hybrid inactive or interrupted: "+h["reason"])
+    # Occluded game presents can vanish from PresentMon. Retain the independent
+    # overlay measurements without filling in or certifying the game timings.
+    if arm not in SCANOUT_TESTS:
+        require(game["status"]=="measured", game.get("reason","No game timing"))
     if args.gpu_pulse:
         require(pulse is not None and pulse.returncode == 0, "Incomplete GPU pulse")
         first, last, frequency, batches = map(int, pulse.communicate()[0].split())
@@ -151,7 +300,8 @@ def run(args, root, key, arm, hwnd, env):
         save(root / (key+".pulse.json"), dict(start=first, end=last, frequency=frequency,
                                              batches=batches, copies=args.gpu_pulse))
     stats = session.get("overall",{})
-    return dict(key=key, arm=arm, renderer=game, admission_failure=admission_failure, resolution=session.get("resolution"),
+    return dict(key=key, arm=arm, renderer=game, composition=composition,
+                admission_failure=admission_failure, resolution=session.get("resolution"),
                 queue=summarize(samples(session)) if session.get("readback_trace") else None,
                 hdr=session.get("config",{}).get("hdr_active"),
                 stages={k:session.get("live_stages_ms",{}).get(k) for k in
@@ -169,6 +319,9 @@ def run(args, root, key, arm, hwnd, env):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pid",type=int,required=True)
+    ap.add_argument("--gpu-clock", action="store_true", help="Log WDDM engine frequency by QPC")
+    ap.add_argument("--thermal-samples",action="store_true",help="Collect thermal zone and processor limits once per second")
+    ap.add_argument("--measure-energy",action="store_true",help="Record native power rails and per-session gross energy")
     ap.add_argument("--baseline",type=Path)
     ap.add_argument("--bundle",type=Path,required=True)
     ap.add_argument("--seconds",type=int,default=12)
@@ -181,9 +334,28 @@ def main():
     ap.add_argument("--preset",default="2x_320_384")
     ap.add_argument("--readback-profile",action="store_true",help="Collect GPU timestamps and verify reused grids")
     ap.add_argument("--audit-pan",action="store_true",help="Count coherent horizontal shifts per second on live captures")
-    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","adaptive","dxgi",*MODES),
+    ap.add_argument("--display-events",action="store_true",help="Record independent PresentMon histories for the game and overlay")
+    ap.add_argument("--presentation-probe",action="store_true",help="Log DXGI presentation IDs and media statistics for each Async Present1")
+    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
                     default=["off","baseline","current"])
     args = ap.parse_args()
+    if SCANOUT_TESTS.intersection(args.arms) and not args.display_events:
+        ap.error("Opaque presenters require --display-events to check covered-source timing")
+    if "hybrid-scanout" in args.arms:
+        from scripts.composition_lab import PLAYER
+        if not PLAYER.is_file() or args.seconds>90:
+            ap.error("Build scripts.composition_lab --build-player and use --display-events for 9-90 seconds")
+        if args.presentation_probe and "hybrid-scanout" in args.arms:
+            ap.error("The DXGI presentation probe cannot observe presentation-manager buffers")
+        args.lab_player = PLAYER
+    if args.display_events and args.seconds < 9:
+        ap.error("Use at least nine seconds for the common display window")
+    if SLOT_PROBES.intersection(args.arms) and not set(args.arms)<=SLOT_PROBES:
+        ap.error("Compare slot observers only with other slot observers")
+    if PROBED.intersection(args.arms) and not set(args.arms) <= PROBED:
+        ap.error("Compare completion probes only with other instrumented schedules")
+    if args.gpu_clock and not PROBED.intersection(args.arms):
+        ap.error("Use an instrumented schedule with --gpu-clock")
     if args.gpu_pulse:
         require(1<=args.gpu_pulse<=96 and args.seconds>=19 and not args.retries and
                 set(args.arms)<=set(MODES), "Pulse needs 1-96 copies, 19+ seconds, named modes and no retries")
@@ -197,7 +369,9 @@ def main():
     print(root.name,flush=True)
     env=fc.sdk_htp_environment(fc.resolve_runtime_sdk()[0])
     rows, rejected=[], []
-    with fc.device():
+    with fc.device(), thermal_samples(root,args.thermal_samples), clock_samples(root/"clock.json", args.gpu_clock), \
+            power_samples(root,args.measure_energy) as power:
+        args.power=power
         ct.windll.user32.GetForegroundWindow.restype=ct.c_void_p
         for i in range(args.rounds):
             for arm in trial_order(args.arms,i):

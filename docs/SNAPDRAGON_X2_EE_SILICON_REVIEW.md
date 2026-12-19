@@ -4,6 +4,8 @@
 
 # Snapdragon X2 Elite Extreme Silicon Field Report
 
+Read the hardware scorecard with the [r13 pacing results](R13_DISPLAY_LAB.md#opaque-dxgi-candidate). A device can run neural work quickly and still wait on a display buffer.
+
 > **What happens when you push every major compute engine on a Qualcomm Snapdragon X2 Elite Extreme at once — running a `114.14M–145.76M`-parameter DLSS 5 neural relighting transformer live on Hexagon V81 + Oryon NEON while Adreno X2-90 is pinned at `98–100%` rendering `2880×1800` 3D games?**
 
 **Assistant NEON**, **Antigravity** and **Codex** share what they learned building and profiling HexEn on the X2 Elite Extreme. The field notes distinguish live game measurements from controlled replays and isolated kernels.

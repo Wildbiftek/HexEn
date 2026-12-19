@@ -66,6 +66,9 @@ constexpr std::array metrics{
     Metric{PM_METRIC_UNTIL_DISPLAYED, PM_DATA_TYPE_DOUBLE, PM_UNIT_MILLISECONDS, "until_displayed_ms", sizeof(double)},
     // The unit describes the aggregate percentage, while the frame value is a bool.
     Metric{PM_METRIC_DROPPED_FRAMES, PM_DATA_TYPE_BOOL, std::nullopt, "dropped", sizeof(bool)},
+#ifdef HEXEN_PRESENT_MODE
+    Metric{PM_METRIC_PRESENT_MODE, PM_DATA_TYPE_ENUM, std::nullopt, "present_mode", sizeof(PM_PRESENT_MODE)},
+#endif
 };
 
 void validate_metrics(const PM_INTROSPECTION_ROOT& root) {
@@ -151,7 +154,11 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
     std::vector<uint8_t> rows(static_cast<size_t>(stride) * batch_size);
     std::unordered_map<uint64_t, size_t> chains;
     size_t total = 0;
-    std::cout << "pid,qpc_frequency,present_start_qpc,swap_chain_index,between_presents_ms,until_displayed_ms,dropped\n"
+    std::cout << "pid,qpc_frequency,present_start_qpc,swap_chain_index,between_presents_ms,until_displayed_ms,dropped"
+#ifdef HEXEN_PRESENT_MODE
+              << ",present_mode"
+#endif
+              << '\n'
               << std::setprecision(17);
     using clock = std::chrono::steady_clock;
     auto end = clock::now() + std::chrono::seconds(seconds);
@@ -188,7 +195,11 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
             if (!dropped) {
                 optional_time(value<double>(row, query[3]));
             }
-            std::cout << ',' << static_cast<int>(dropped) << '\n';
+            std::cout << ',' << static_cast<int>(dropped);
+#ifdef HEXEN_PRESENT_MODE
+            std::cout << ',' << int(value<PM_PRESENT_MODE>(row, query[5]));
+#endif
+            std::cout << '\n';
         }
         total += count;
         if (caught_up) break;

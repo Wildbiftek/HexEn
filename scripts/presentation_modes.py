@@ -19,6 +19,32 @@ MODES = {
     "catchup2": ("auto", 2),
     "wake2": ("auto", 2),
     "service2": ("auto", 2),
+    "qos2": ("auto", 2),
+    "mailbox2": ("auto", 2),
+    "adapt2": ("auto", 2),
+    "qos_adapt2": ("auto", 2),
+    "qos_mailbox2": ("auto", 2),
+    "adapt_mailbox2": ("auto", 2),
+    "phase1_2": ("auto", 2),
+    "watch2": ("auto", 2),
+    "fresh_watch2": ("auto", 2),
+    "fresh2": ("auto", 2),
+    "join2": ("auto", 2),
+    "join_watch2": ("auto", 2),
+    "flow2": ("auto", 2),
+    "flow_watch2": ("auto", 2),
+    "meter2": ("auto", 2),
+    "split2": ("auto", 2),
+    "eco2": ("auto", 2),
+    "isolated2": ("auto", 2),
+    "priority2": ("auto", 2),
+    "yield2": ("auto", 2),
+    "handoff2": ("auto", 2),
+    "handoff_probe2": ("auto", 2),
+    "safe_handoff2": ("auto", 2),
+    "split_handoff2": ("auto", 2),
+    "slot_handoff2": ("auto", 2),
+    "priority_probe2": ("auto", 2),
     "tail2": ("auto", 2),
     "copy2": ("auto", 2),
     "stall_queue1": ("auto", 1),
@@ -52,7 +78,15 @@ GATES = {"marker":0,"upload8":8,"upload16":16,"upload32":32,"pressure32":32,"pre
 LOAD_MODES = {"load32","load_hold32","load48"}
 BACKOFF = {"backoff32","guard32","rescue32","hybrid32","probe32","release32"} | LOAD_MODES
 MODES.update({name: ("auto", 2) for name in GATES})
-SERVICE = {"service2","tail2","copy2"}
+PROBED = {"meter2","split2","eco2","priority_probe2","handoff_probe2"}
+HANDOFF = {"handoff2","handoff_probe2","safe_handoff2","split_handoff2","slot_handoff2"}
+SLOT_PROBES = {"watch2","fresh_watch2","join_watch2","flow_watch2"}
+FLOW = {"flow2","flow_watch2"}
+PHASE1_QOS = {"qos2", "qos_adapt2", "qos_mailbox2", "phase1_2"}
+PHASE1_MAILBOX = {"mailbox2", "qos_mailbox2", "adapt_mailbox2", "phase1_2"}
+PHASE1_ADAPT = {"adapt2", "qos_adapt2", "adapt_mailbox2", "phase1_2"}
+PHASE1 = PHASE1_QOS | PHASE1_MAILBOX | PHASE1_ADAPT
+SERVICE = {"service2","tail2","copy2","isolated2","priority2","yield2","fresh2","join2"} | PROBED | HANDOFF | SLOT_PROBES | FLOW | PHASE1
 WAKE = {"wake2"} | SERVICE
 OVERLAP = {"overlap8":8,"overlap2":2,"catchup2":2,**dict.fromkeys(WAKE,2)}
 STALLS = {**dict.fromkeys(GATES,36),**dict.fromkeys(OVERLAP,36),"stall1":36,"stall2":36,"strips2":36,"stall32":32,"stall40":40,
@@ -89,6 +123,36 @@ def readback_args(arm, profile=False):
         args.append("--cooldown-wake")
     if arm in SERVICE:
         args.append("--service-budget")
+    if arm in SLOT_PROBES:
+        args.append("--slot-probe")
+    if arm in FLOW:
+        args.append("--overlap-inference")
+    if arm in PHASE1_QOS:
+        args.append("--display-qos")
+    if arm in PHASE1_MAILBOX:
+        args.append("--present-mailbox")
+    if arm in PHASE1_ADAPT:
+        args.append("--adaptive-stall")
+    if arm in ("fresh2","fresh_watch2","join2","join_watch2"):
+        args.append("--fresh-first")
+    if arm in ("join2","join_watch2"):
+        args.append("--join-after-redraw")
+    if arm in PROBED:
+        args.append("--completion-probe")
+    if arm in ("split2","isolated2","priority2","priority_probe2","yield2","split_handoff2","slot_handoff2"):
+        args.append("--split-present")
+    if arm=="yield2":
+        args.append("--yield-present")
+    if arm in HANDOFF:
+        args.append("--copy-handoff")
+    if arm=="safe_handoff2":
+        args.append("--guard-handoff")
+    if arm=="slot_handoff2":
+        args.append("--slot-redraw")
+    if arm in ("priority2","priority_probe2"):
+        args.append("--capture-priority")
+    if arm=="eco2":
+        args.append("--power-redraw")
     if arm=="tail2":
         args.append("--balance-tail")
     if arm=="copy2":
@@ -154,6 +218,26 @@ def verify(session, depth, queue, arm=None, profile=False, *, study_timeouts=Fal
         raise ValueError("Requested presentation path was not active")
     if arm:
         flags=readback_args(arm, profile)
+        for flag in ("--completion-probe","--split-present","--power-redraw","--capture-priority",
+                     "--yield-present","--copy-handoff","--guard-handoff","--slot-redraw",
+                     "--slot-probe","--fresh-first","--join-after-redraw","--overlap-inference",
+                     "--display-qos","--present-mailbox","--adaptive-stall"):
+            if bool(session.get(flag[2:].replace("-", "_"))) != (flag in flags):
+                raise ValueError(f"Unexpected state of {flag}")
+        if arm in SLOT_PROBES and len(stages.get("slot_timing",{}).get("rows",[])) < 5:
+            raise ValueError("Missing presentation slot samples")
+        checks = gate.get("immediate_checks",0)
+        if not 0 <= gate.get("immediate_busy",0) <= checks or bool(checks)!=(arm in FLOW):
+            raise ValueError("Invalid immediate presentation checks")
+        if arm in FLOW and (gate.get("joins") or session.get("async_handoff",{}).get("elastic_sync_attempts")):
+            raise ValueError("Unexpected inference wait")
+        if not 0 <= gate.get("join_hits",0) <= gate.get("joins",0) or (
+                gate.get("joins",0) and "--join-after-redraw" not in flags):
+            raise ValueError("Invalid post-redraw join counters")
+        if not 0 <= ring.get("handoffs",0) <= (ring["submitted"] if "--copy-handoff" in flags else 0):
+            raise ValueError("Unexpected copy handoffs")
+        if arm in PROBED and len(stages.get("completion_probe",{}).get("events",[])) < 5:
+            raise ValueError("Missing completion samples")
         if session.get("admission_budget",0)!=OVERLAP.get(arm,0):
             raise ValueError("Incorrect presentation admission budget")
         if bool(session.get("catchup_redraw")) != (arm=="catchup2"):

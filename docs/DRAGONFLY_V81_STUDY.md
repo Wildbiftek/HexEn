@@ -1,5 +1,7 @@
 # Dragonfly Hardware Insights Tested on Signed Hexagon V81
 
+This notebook follows a scheduling idea from source inspection through signed-device checks. The [compiler profile guide](V81_COMPILER_PROFILE.md) explains how to collect equivalent evidence.
+
 This study tests ideas from [Modular Dragonfly](https://github.com/modular/modular/tree/83f101993c9021071d216868cc06976faa6a1bdd/plugins/dragonfly) against HexEn on Snapdragon X2 Elite Extreme. Section 1 corrects the original trace labels. Sections 2–5 record the r10 campaigns. Sections 6–8 cover the December 17 follow-up, including the source audit, new signed-device trials and player memory measurements.
 
 The device results are from signed Windows QNN HTP. The source review used Dragonfly's Mojo code as a guide to experiments. The tests kept the installed bundles and converter defaults unchanged. All contexts, traces, lifted inputs and frame outputs belong in the private local results tree.

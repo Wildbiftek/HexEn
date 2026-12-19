@@ -23,9 +23,25 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r12 Flywheel](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r12) gives Player 3 a smoother pit stop. While Windows is busy with the last frame, HexEn can start work on the next one. In five paired Clair Obscur tests, the final cooldown change cut [overlay gaps over 100 ms from 11 to five](docs/GAME_PACING.md#pending-copies-and-redraw-cooldowns). Shorter pauses were a little more common. Press **Insert → Capture → Stall-aware refresh** to try it on or off.
+**[GRAND PRIX r13 · PIT CREW](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r13)**
 
-Your existing models keep racing. Fresh V81 unified conversions also get [faster, lower-energy A640 and B640 schedules](docs/DISTILLED_EXPERIMENTS.md#single-pass-power-policy). True 16-bit scRGB HDR and the Snapdragon X V73 Community Preview are still aboard.
+```text
+   PIT BOARD  13                           120 Hz
+   ───────────────────────────────────────────────
+   ADRENO     paints the track           ▓▓▓▓▓▓▓░
+   HEXAGON    works the light            ▓▓▓▓▓▓░░
+   ORYON      calls the changes          ▓▓▓░░░░░
+   ───────────────────────────────────────────────
+           [ FRAME READY ]   >>>   GO! GO! GO!
+```
+
+Meet the **swap chain**, the fastest pit crew in this little arcade. One image is out on the track. Another is on the jacks. The instant Windows frees a buffer, the crew can roll the next finished picture into place. Nobody needs to carry an entire 2880 × 1800 HDR frame across the garage and back just to change the lighting.
+
+**New for r13** · Turn on **Insert → Capture → Hybrid GPU** for a compatible HDR game window. Adreno prepares two small images, Hexagon does the neural work, and Adreno puts the result back on the current picture. The experimental [opaque DXGI option](QUICKSTART.md#opaque-dxgi) gives Windows a full-size image it can send straight to the display.
+
+In four one-minute *Clair Obscur* runs, the system meter averaged **82.20 W with opaque output** and **84.25 W with regular Hybrid**. The SoC figures were nearly level. [Read the timing slips](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate) before betting your last quarter on a battery record.
+
+Your models keep their grid positions. **No reimport required.** The usual CPU compositor still starts the race.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on **Snapdragon X2 Elite / Elite Extreme** (Hexagon V81) or **Snapdragon X / X Plus / X Elite** (Hexagon V73 Community Preview), updated Hexagon NPU and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -34,11 +50,11 @@ Your existing models keep racing. Fresh V81 unified conversions also get [faster
 >
 > Pick the **win-arm64.zip** under [release assets](https://github.com/Wildbiftek/HexEn/releases/latest). The executables are **unsigned**. Check the published hash before extracting. Start with a **borderless windowed** game.
 
-Flip through the benchmark pages. CPU gets a lap time. GPU gets a lap time. Anybody remember to open the third garage?
+Flip open a benchmark magazine. CPU lap times. GPU lap times. Where's the key to the third garage?
 
-On the Snapdragon X2 Elite Extreme, there's a Hexagon NPU rated at [**80 TOPS** of INT8 compute](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3) sitting right there. A game can have Adreno flat out while all that neural horsepower sits in the pits, listening to the race on the radio.
+On the Snapdragon X2 Elite Extreme, the Hexagon NPU packs [**80 TOPS** of rated INT8 compute](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3). A game can have Adreno screaming down the straight while Hexagon sits in the pits listening to the race on the radio.
 
-**Now fire up all three.** In **Async**, Adreno can draw the next frame while Hexagon runs the neural pass on a captured frame and Oryon's CPU cores blend the latest finished result into a click-through overlay. Behold the glory of one SoC firing on all pistons! HexEn leaves the neural work off Adreno's shaders. Capture, presentation and shared memory still count against your lap time.
+**Player 3, you're up.** Adreno draws the game. Hexagon lights a captured frame. Oryon tracks movement and, by default, blends the latest correction. One SoC firing on all pistons! They still share memory and a power budget, so the crew watches frame age, heat and watts as closely as the stopwatch.
 
 <p align="center">
   <a href="docs/images/hexen_grand_prix.svg"><img src="docs/images/hexen_grand_prix.svg" alt="HexEn Grand Prix demo disk 01. An ASCII racer heads into a neon sunset. One player, three engines. Press Insert." width="840" /></a>
@@ -66,13 +82,13 @@ Still frames show changes to lighting and detail. For motion, FPS, frame times a
 
 1. **Check the machine.** Extract the portable folder and run **Check-System.cmd**. You'll need Windows 11 ARM64, a supported Snapdragon X2 system, Python 3.11+ and the Qualcomm QAIRT SDK. We tested with QAIRT 2.53. The portable build includes the native binaries. [Source builds](BUILD_AND_PUBLISHING.md) also need LLVM-MinGW.
 2. **Run HexEn-Tray.cmd.** Choose **Yes** when HexEn offers to import. If both presets are available, press **Enter** for **Preset B**. Leave the setup window open while the NPU models compile. This is the long part. Coffee is a reasonable dependency.
-3. **Launch and compare.** Put your game in borderless windowed mode and start **HexEn.exe** or **HexEn.cmd**. The control panel opens with full-screen enhancement immediately enabled in **Async** mode (**Preset B · 2× 320 → 384**, **1.35× Boost**, **Local motion ON**, **Surface lock: Balanced**, **HUD Guard ON**), with single-pass sub-cell pan alignment, automatic **PRISM x64/x86** contention relief, and **Thermal SoC Guard**. Use **Insert** to hide the panel while playing, **Ctrl+Alt+F8** for instant Bypass, or **Ctrl+Alt+C** for Split/Loupe. (Use **HexEn-Tray.cmd** if you prefer quiet tray-only startup with the effect paused.)
+3. **Take a lap.** Exit the tray instance with **Ctrl+Alt+F12** and run **HexEn.cmd**. A fresh setup starts with Async, B **2× 320 → 384** and **1.35× Boost**. Press **Insert** for controls and **Ctrl+Alt+F8** for Bypass. Prefer a quiet start? Stay with **HexEn-Tray.cmd** and turn the effect on when ready.
 
 If you dismissed setup, look under the **^** beside the clock. **Import weights...** is always in the X's right-click menu. If you've added a second preset to a running overlay, exit and reopen the tray to refresh the model list.
 
 ## Stage 2 · Know your controls
 
-**In the garage · Source build.** The [new panel](QUICKSTART.md#panel-guide) keeps the gearshift in reach. Change tabs without chasing Effect, Sync, Auto or Split around the screen. Right-click a slider to reset it.
+**At the wheel.** The [panel](QUICKSTART.md#panel-guide) keeps Effect, Sync, Auto and Split in reach as you change tabs. Right-click a slider to reset it.
 
 **Your first mission** is to find a torchlit doorway. Open **Split**, stand half in shadow and toggle **Ctrl+Alt+F8**. Watch the light on the stone. Now whip the camera around. Congratulations, you've found the hard part.
 
@@ -86,6 +102,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Cycle 16-bit scRGB HDR (Auto / ON / OFF) | **Ctrl+Alt+R** or **Image** → **HDR** |
 | Spend more of the neural samples near the center | **Sync** → **1× 448** → **Fovea** → **Foveated NR** |
 | Track a moving subject between neural updates | **Async** → **B · 2× 512** → **Fovea** → **First pass · Balanced** + **Local motion** |
+| Try the new pit crew | [Hybrid GPU setup](QUICKSTART.md#hybrid-gpu) · HDR window and Async **320 → 384** |
 | Recover a missing picture | **Capture** or the tray menu → **Retry capture** |
 | Stop HexEn entirely | **Ctrl+Alt+F12** |
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
@@ -116,7 +133,7 @@ Press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pi
 
 **Start with B384. Try B512 in Sync for a sharper pass.** At 60 Hz you've got 16.67 ms per frame. B384 leaves about 8 ms for capture, blending and presentation. B512 leaves just under 3 ms. Preset A spends more time on a deeper model. The grid sets the neural input size. Your game keeps its display resolution.
 
-**Time trials** on Snapdragon X2 Elite Extreme. Median single-pass NPU times from the [r12 unified ladder](docs/DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion). Game rendering, capture, CPU composition and Windows presentation take additional time.
+**Time trials** on Snapdragon X2 Elite Extreme. Median single-pass NPU times from the [r12 unified ladder](docs/DISTILLED_EXPERIMENTS.md#unified-conversion-and-promotion). Game rendering, capture, composition and Windows presentation take additional time.
 
 | Neural grid | Preset B | Preset A |
 | --- | ---: | ---: |
@@ -190,7 +207,9 @@ We asked the profiler where the time went. Attention wanted half of it. Even if 
 
 ## Under the hood
 
-HexEn uses your local DLSS 5 neural rendering weights in an independent image-space pipeline. It sees the captured image. It doesn't have the game's geometry, depth buffer or motion vectors. It doesn't provide frame generation. The NPU handles inference, while capture and presentation still use Windows graphics resources.
+HexEn uses your local DLSS 5 neural rendering weights in an independent image-space pipeline. It sees the captured image. It doesn't have the game's geometry, depth buffer or motion vectors. It doesn't provide frame generation. Hexagon runs inference in every player mode. Windows capture and presentation use graphics resources. Hybrid also uses Adreno shaders for sampling and reconstruction.
+
+Start with the [r13 field guide](docs/README.md) to find player settings, measurements and lab notebooks.
 
 - [How the CPU compositor works](docs/COMPOSITOR.md) and [how deadlines and idle power work](docs/NPU_DEADLINES.md)
 - [Attention modes and visual comparisons](docs/ATTENTION_MODES.md) and [temporal behavior](docs/ATTENTION_AND_TEMPORAL.md)

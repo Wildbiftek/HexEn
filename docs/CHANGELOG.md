@@ -1,5 +1,34 @@
 # HexEn change log
 
+## December 18, 2026 · Portable r13 Pit Crew
+
+**For players.** Start with the familiar CPU compositor. For an HDR game
+window, try [Hybrid GPU](../QUICKSTART.md#hybrid-gpu) in Capture. The
+optional [opaque presenter](../QUICKSTART.md#opaque-dxgi) is available
+from the portable launcher. Reuse your existing unified models.
+
+- Hybrid sends two small input grids to the CPU and Hexagon. Adreno
+  reconstructs the full-size output on the current captured image.
+  Neural inference stays on Hexagon. The supported pair is 320 → 384.
+- Local motion checks camera movement across the frame and discards
+  lighting in regions that no longer agree. In four generated horizontal
+  pans the mean absolute linear scRGB error fell from 0.002788 to
+  0.000694. One vertical control still favored CPU composition.
+- Opaque DXGI verifies capture exclusion, drops stale work on focus loss,
+  keeps compiled shaders for the return trip and delays allocation of
+  two full-frame buffers until fallback. Windows selects the actual
+  display route. The tray and normal startup defaults are unchanged.
+- In [four one-minute Clair Obscur trials](R13_DISPLAY_LAB.md#opaque-dxgi-candidate)
+  on an X2 Elite Extreme, system power averaged 82.20 W opaque and
+  84.25 W padded. SoC power was similar. Game event histories under
+  opaque coverage were incomplete. Display gaps still reached 125 ms
+  in the shorter diagnostic trials.
+- The source checkout includes a Windows presentation-manager lab,
+  a Vulkan capability probe, synthetic capture and focus tests, and
+  separate timing reports for game submissions, overlay submissions
+  and display observations. The lab presenter stays outside the regular
+  player. V73 remains a community preview.
+
 ## December 18, 2026 · Portable r12 Flywheel
 
 **For players.** Async Stall-aware Refresh starts on for Windows Graphics Capture. Existing model folders work without reconversion. New V81 unified conversions use faster A640 and B640 schedules. Sync and DXGI keep their existing pacing. The experimental scheduling switches below are for benchmarks.

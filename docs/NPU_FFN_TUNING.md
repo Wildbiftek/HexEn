@@ -1,5 +1,7 @@
 # Hexagon FFN scheduling and activation lifetimes
 
+Compare activation lifetimes inside a graph with the graph's total execution time. For end-to-end player behavior, use the [timing guide](GAME_PACING.md).
+
 ## Full Preset A ladder verification
 
 The X2 Elite Extreme ran the original and rebuilt five-grid contexts in

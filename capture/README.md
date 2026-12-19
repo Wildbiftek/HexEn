@@ -1,5 +1,10 @@
 # Standalone preset-B output capture
 
+This standalone investigation is separate from the Windows Graphics
+Capture path in the [r13 player](../QUICKSTART.md#hybrid-gpu). The
+portable release does not require a capture plug-in. Keep all extracted
+data and captures local.
+
 Status: implemented and compiled for Windows x64; locally tested on Windows ARM64
 under x64 emulation with Adreno D3D12. **NVIDIA creation/evaluation has not run.**
 Transport testing does not establish that either RTX30 machine supports the

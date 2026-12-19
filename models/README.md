@@ -1,5 +1,10 @@
 # `models/` — User-Onboarded Hexagon V81 Bundles (Gitignored)
 
+**Upgrading to Pit Crew.** With the old player closed, copy each complete
+bundle into this folder. Start the new player and confirm the preset list.
+The optional Hybrid path uses an existing 320 → 384 pair. A shorter
+bundle without that pair can still use the standard compositor.
+
 This directory holds **your locally compiled Hexagon V81 DLSS 5 bundles** generated from your own copy of NVIDIA's `nvngx_dlssnr.dll`.
 
 - **Zero proprietary weights are tracked in Git**: `.gitignore` ignores everything inside `models/*` except this `README.md`.

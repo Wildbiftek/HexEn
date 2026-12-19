@@ -2,15 +2,13 @@
   <img src="docs/images/hexen_logo.png" alt="HexEn — Hexagon Neural Visual Enhancer" width="100%" />
 </p>
 
-# HexEn Quickstart — Copy Into Any Folder & Run (No Installer)
+# HexEn r13 · Pit Crew player manual
 
-[Setup](#3-step-setup) · [Panel](#panel-guide) · [Image tuning](#tuning-the-picture) · [Capture](#window-capture-timing) · [Calibrated Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
+[Setup](#3-step-setup) · [Panel](#panel-guide) · [Image](#tuning-the-picture) · [Hybrid GPU](#hybrid-gpu) · [Opaque DXGI](#opaque-dxgi) · [Capture](#window-capture-timing) · [Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-**Upgrading to [Portable r12 Flywheel](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r12)?** Exit HexEn with **Ctrl+Alt+F12**, extract r12 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn.cmd** or **HexEn-Tray.cmd**. The player improvements work with existing bundles. Reconvert only if you want the new standard V81 unified schedules at A640 and B640. Keep your previous models until the new import completes.
+**Upgrading from r12?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Pit Crew](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r13) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
-**Insert → Capture → Stall-aware refresh** starts on for Async Windows Graphics Capture. Use **Ctrl+Alt+R** for HDR. First-generation Snapdragon X remains a community preview.
-
-**HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
+**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. The standard player uses Oryon for composition and Hexagon for inference. Stall-aware refresh starts on for Async Windows Graphics Capture. Hybrid GPU and opaque DXGI are optional. Start with a borderless window.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
@@ -23,7 +21,7 @@
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261218-r13-pit-crew-win-arm64.zip
 ```
 
 Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
@@ -87,6 +85,7 @@ Set your game to borderless windowed mode, then launch **`HexEn.exe`** or **`Hex
 
 Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during gameplay, **Ctrl+Alt+F8** to toggle Bypass, and **Ctrl+Alt+C** to cycle Split / Cursor Wipe / Neural Loupe. To pick a specific game window at launch, run `.\HexEn.ps1 --pick`.
 
+<a id="tray-mode"></a>
 ## Quiet tray mode
 
 In the development build, both normal interactive launches and quiet tray
@@ -147,7 +146,7 @@ suspend the guard. Use `.\HexEn.ps1 --npu-deadline-hz 90` for a 90 Hz source
 or `.\HexEn.ps1 --sync --no-npu-deadline` to keep BURST during active frames.
 See [timing and limitations](docs/NPU_DEADLINES.md).
 
-**Neural history (optional, r10)** helps the network keep details consistent as you move.
+**Neural history** mixes a previous image into the neural input. Leave it off for a baseline.
 Try **Preset A → 1×384**, open **Insert → Tools**, and check **Neural history**.
 Start at **25%**. Click the checkbox again to compare the same scene without history.
 The four percentages set the history mix independently of overall Strength.
@@ -160,7 +159,7 @@ temporarily replaces live performance with a view of accepted and rejected regio
 Click **Performance** to return. Watch for shimmer on B and trails on moving edges,
 especially with two passes. See [measurements and lab controls](docs/NEURAL_HISTORY.md).
 
-**If a game stutters**, stay in **Async** (clear **Sync**). In r10, Async enables **Local motion**, **Temporal reprojection**, **Surface lock: Balanced**, automatic **PRISM `x64`/`x86` `Share CPU`**, and **Thermal SoC Guard** by default so the enhancement stays anchored without stalling game frames. You can also try a single pass (`1x_384`). The Async player skips repeated captures without waiting up to 35 ms for a settling correction, while keeping a late result available when motion stops. If you prefer the previous settling behavior, pass `--settle-repeats` for one session.
+**If a game stutters**, stay in **Async** (clear **Sync**). Async enables **Local motion**, **Temporal reprojection**, **Surface lock: Balanced**, automatic **PRISM `x64`/`x86` `Share CPU`**, and **Thermal SoC Guard** by default so the enhancement stays anchored without stalling game frames. You can also try a single pass (`1x_384`). The Async player skips repeated captures without waiting up to 35 ms for a settling correction, while keeping a late result available when motion stops. If you prefer the previous settling behavior, pass `--settle-repeats` for one session.
 
 **Override a game's saved Sync mode** by starting HexEn with `--async` or `--sync`. Exit any existing player first. The flag applies across game changes for that session. Other profile settings still load. Changing an unrelated control preserves the saved mode. Choose **Sync** in the panel or press **Ctrl+Alt+S** to end the override and save the mode you picked. Omit both flags on the next launch to follow saved settings.
 
@@ -186,7 +185,7 @@ The normal Async WGC setup uses two capture buffers, adaptive readback depth and
 .\HexEn.ps1 --async --share-cpu
 ```
 
-The r12 player also accepts `--async --adaptive-share-cpu`. It tries
+The player also accepts `--async --adaptive-share-cpu`. It tries
 one fewer CPU helper while composition is comfortably within the frame
 budget and adds it back if frames get expensive. Try it for CPU-heavy
 games near 60 fps. Leave it off for the standard automatic PRISM policy.
@@ -201,7 +200,7 @@ the required bundles, Preset A commands and measured differences.
 
 ## Panel guide
 
-The r10 panel keeps the preset selector, **Effect**, **Sync**, **Auto** and **Split** in place while you switch tabs. The five tabs replace the expanding sections in portable r8. Click the model name in the title bar to switch families. Use **Previous** and **Next** for more than five installed models.
+The panel keeps the preset selector, **Effect**, **Sync**, **Auto** and **Split** in place while you switch tabs. The five tabs replace the expanding sections in portable r8. Click the model name in the title bar to switch families. Use **Previous** and **Next** for more than five installed models.
 
 | Tab | What you can do |
 | --- | --- |
@@ -224,7 +223,7 @@ Open the panel with **Effect** off to start with the lens docked above the contr
 | **Dock** or drag back just above the controls | Snap the glass back onto the panel. Double-click the glass to switch between docked and floating. |
 | Right-click the glass | Hide it immediately from either size. |
 
-**Park the controls (r10 development build).** Drag **DRAG TO MOVE** down to the taskbar. The full or Compact controls slide out of view while the title and grip stay clickable. The ticker hides automatically. Drag back up or click **Raise** to bring everything back. To inspect the very bottom of the picture, drag the glass itself to float it. The mini pill always stays on screen.
+**Park the controls.** Drag **DRAG TO MOVE** down to the taskbar. The full or Compact controls slide out of view while the title and grip stay clickable. The ticker hides automatically. Drag back up or click **Raise** to bring everything back. To inspect the very bottom of the picture, drag the glass itself to float it. The mini pill always stays on screen.
 
 The **Lens only** readout shows the preview preset. **Split → Loupe** is a separate cursor-following comparison.
 
@@ -265,6 +264,50 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 **Compact** keeps the effect switch, Sync, preset arrows, Strength, Local motion, Split, History and Capture in a 284×246 panel. Click the preset name to open the ladder. Hover over the capture button for status or click it for recovery. Start directly with `.\HexEn.ps1 --compact-panel`. The separate 244×28 pill still expands with **+**.
 
 **Capture** shows the requested mode, current route, age of the latest frame and present, and last error. Choose **Retry capture** after a stall. **Lock in 3 seconds** gives you time to focus the game. **Whole display** uses the target's monitor. You can also right-click the tray icon for these actions. Try **Auto** first. **DXGI** is an explicit fallback and can produce feedback on some displays.
+
+<a id="hybrid-gpu-experimental-r13-source-builds"></a>
+### Hybrid GPU
+
+Try Hybrid if CPU composition competes with your game. Adreno prepares
+the input grids and applies the latest correction. Hexagon runs the model.
+The regular CPU path is still available at any time.
+
+1. Enable Windows HDR. Use a borderless window. In **Capture**, lock
+   onto that window using **Lock in 3 seconds**. Switch to the game
+   before the countdown ends. Whole-display capture uses the CPU path.
+2. Select **Async**, **Native**, **2× 320 → 384** and **Local motion**.
+   Use a bundle with that pair. Turn off Auto, Foveated NR, split views
+   and custom image tuning. HDR HUD Guard, Boost and Strength can stay on.
+3. Open **Insert → Capture → Hybrid GPU**. **Hybrid GPU active** confirms
+   GPU composition. **Hybrid (CPU fallback)** means the current settings
+   need CPU composition. Turn Hybrid off to restore CPU composition and
+   stall-aware redraws. This switch lasts for the session.
+
+Local motion checks pan estimates across the picture. When a wall slides
+out of view, lighting can disappear locally from the newly exposed area.
+An old result or a cut can still cause a full-frame bypass.
+
+### Opaque DXGI
+
+Exit the existing player first. From the extracted folder, run the command
+below with part of your game's window title. This opts into Hybrid and
+requests an exact-size, opaque swap chain for one session.
+
+```powershell
+.\HexEn.cmd --title "Clair Obscur" --preset 2x_320_384 --capture wgc --hdr auto --async --native --local-motion --no-auto-preset --no-prefs --opaque-dxgi
+```
+
+**Hybrid GPU opaque** confirms the buffer choice. Windows decides whether
+to use a hardware plane. Keep the default two-slot queue and presentation
+interval. If capture exclusion cannot be verified or a required setting
+changes, HexEn uses the padded presenter. On Alt+Tab, it hides the overlay
+and waits for a fresh frame on return.
+
+**Compare the same scene.** Replace `--opaque-dxgi` with `--hybrid` for
+ordinary Hybrid. Remove the flag for CPU composition. If lighting trails
+a moving subject, compare with **Neural history** off, then try a single
+pass on the CPU path. For a blank screen or feedback, press **Ctrl+Alt+F8**
+to bypass or **Ctrl+Alt+F12** to quit. See the [measured limits](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate).
 
 ### Window capture timing
 
@@ -324,7 +367,7 @@ Both Preset A and B use these steps on a standard five-grid bundle with **1x Gri
 | 512 | 448 × 256 |
 | 640 | 512 × 288 |
 
-**Source build, fixed grids.** For a lower processing budget, select **A → 1× 448** or **1× 512**, enable **Sync** and **Fovea → Foveated NR**, then choose **1x Grid → 320**. Use **384** to keep more peripheral samples. These choices also work on B. The selected preset sets the center sampling density. The button sets the graph that runs. Other single-pass presets and bundles missing that graph stay uniform until you switch back to **Step** or select a supported combination. The 2× rows are independent.
+**Fixed grids.** For a lower processing budget, select **A → 1× 448** or **1× 512**, enable **Sync** and **Fovea → Foveated NR**, then choose **1x Grid → 320**. Use **384** to keep more peripheral samples. These choices also work on B. The selected preset sets the center sampling density. The button sets the graph that runs. Other single-pass presets and bundles missing that graph stay uniform until you switch back to **Step** or select a supported combination. The 2× rows are independent.
 
 Width and height are requested percentages. With a fixed grid HexEn limits each axis separately to leave samples for the edges. Check the footer and **Outline → P1** for the actual area. For example, on a 2880 × 1800 display, 512 on 320 with both sliders at 60% protects 51% × 46%. **Reset** restores the center and views while keeping the grid choices. **Pin settings** saves them per game. [Timing and image comparisons](docs/COMPOSITOR.md#fixed-single-pass-grids).
 

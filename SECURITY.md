@@ -1,5 +1,10 @@
 # Reporting a security issue in HexEn
 
+For an r13 report, include the release tag, Windows build and the
+capture route. If a supposedly excluded overlay appears in a capture,
+describe which window was selected and whether Hybrid was enabled.
+Keep screenshots and full traces off public issue threads.
+
 **Keep the details private.** On [HexEn's Security tab](https://github.com/Wildbiftek/HexEn/security), choose **Report a vulnerability** if available. This sends your report to the maintainers through GitHub.
 
 If that button is missing, open a [contact request](https://github.com/Wildbiftek/HexEn/issues/new/choose) with only this question in the title and body.

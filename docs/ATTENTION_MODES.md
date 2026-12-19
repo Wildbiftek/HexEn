@@ -1,5 +1,7 @@
 # Global attention options and Swin profiling
 
+Choose an attention mode when investigating model behavior. To compare display paths, keep attention fixed and follow the [presentation tests](R13_DISPLAY_LAB.md).
+
 ## In games
 
 Use one command from the HexEn root. The launcher respects an existing DSP path and otherwise prefers a matched QAIRT V81 SDK when available. Force `--system-htp` for the system runtime or `--sdk-htp` for the SDK. The Sync deadline and the opt-in temporal filter work independently of attention.

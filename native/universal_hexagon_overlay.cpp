@@ -33,6 +33,9 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
+#include "hybrid_shader.hpp"
+#include "regional_motion.hpp"
 #include <dxgi1_6.h>
 #include <dcomp.h>
 #include <roapi.h>
@@ -102,6 +105,12 @@ namespace fs = std::filesystem;
 namespace Capture = ABI::Windows::Graphics::Capture;
 namespace DirectX = ABI::Windows::Graphics::DirectX;
 using Microsoft::WRL::ComPtr;
+#ifdef HEXEN_SCANOUT_LAB
+#include "composition_queue.hpp"
+#ifndef HEXEN_PRESENTATION_SDK
+#error The scanout lab requires Presentation.h and PresentationTypes.h
+#endif
+#endif
 
 namespace {
 
@@ -230,6 +239,36 @@ struct ScopedHiResTimerRes {
     }
     ScopedHiResTimerRes(const ScopedHiResTimerRes&) = delete;
     ScopedHiResTimerRes& operator=(const ScopedHiResTimerRes&) = delete;
+};
+
+// RAII Windows Multimedia Class Scheduler Service (MMCSS) registration via dynamic avrt.dll.
+// Used only on lightweight, mostly-sleeping coordinator threads (never on pixel worker pools).
+struct ScopedMmcssThread {
+    using AvSetCharFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+    using AvSetPrioFn = BOOL(WINAPI*)(HANDLE, int);
+    using AvRevertFn = BOOL(WINAPI*)(HANDLE);
+    HANDLE handle = nullptr;
+    DWORD task_idx = 0;
+    AvRevertFn revert_fn = nullptr;
+    explicit ScopedMmcssThread(bool enable, const wchar_t* task_name = L"Games", int avrt_priority = 0 /* AVRT_PRIORITY_NORMAL */) {
+        if (!enable || !task_name) return;
+        HMODULE avrt = GetModuleHandleW(L"avrt.dll");
+        if (!avrt) avrt = LoadLibraryW(L"avrt.dll");
+        if (!avrt) return;
+        const auto set_char = reinterpret_cast<AvSetCharFn>(GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW"));
+        const auto set_prio = reinterpret_cast<AvSetPrioFn>(GetProcAddress(avrt, "AvSetMmThreadPriority"));
+        revert_fn = reinterpret_cast<AvRevertFn>(GetProcAddress(avrt, "AvRevertMmThreadCharacteristics"));
+        if (!set_char || !revert_fn) return;
+        handle = set_char(task_name, &task_idx);
+        if (handle && set_prio) set_prio(handle, avrt_priority);
+    }
+    bool active() const { return handle != nullptr; }
+    DWORD task_index() const { return task_idx; }
+    ~ScopedMmcssThread() {
+        if (handle && revert_fn) revert_fn(handle);
+    }
+    ScopedMmcssThread(const ScopedMmcssThread&) = delete;
+    ScopedMmcssThread& operator=(const ScopedMmcssThread&) = delete;
 };
 
 inline int64_t unix_epoch_ms() {
@@ -2472,250 +2511,8 @@ struct AnyStudentEngine {
 // -----------------------------------------------------------------------------
 // WinRT Windows Graphics Capture (Supports Window & Monitor + Dynamic Recreate)
 // -----------------------------------------------------------------------------
-using FrameArrivedHandler = ABI::Windows::Foundation::ITypedEventHandler<Capture::Direct3D11CaptureFramePool*, IInspectable*>;
-
-using CaptureClosedHandler = ABI::Windows::Foundation::ITypedEventHandler<Capture::GraphicsCaptureItem*, IInspectable*>;
-
-class FrameSignal final : public FrameArrivedHandler, public CaptureClosedHandler {
-public:
-    FrameSignal() : handle(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
-        if (!handle) throw std::runtime_error("CreateEventW failed");
-    }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
-        if (!result) return E_POINTER;
-        *result = nullptr;
-        if (id == __uuidof(CaptureClosedHandler))
-            *result = static_cast<CaptureClosedHandler*>(this);
-        else if (id == __uuidof(IUnknown) || id == __uuidof(IAgileObject) || id == __uuidof(FrameArrivedHandler))
-            *result = static_cast<FrameArrivedHandler*>(this);
-        else return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG n = --refs_;
-        if (!n) delete this;
-        return n;
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(Capture::IDirect3D11CaptureFramePool*, IInspectable*) override {
-        if (trace) latest.store(now_ms(),std::memory_order_relaxed);
-        SetEvent(handle);
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE Invoke(Capture::IGraphicsCaptureItem*, IInspectable*) override {
-        closed.store(true);
-        SetEvent(handle);
-        return S_OK;
-    }
-    std::atomic<bool> closed{false};
-    bool trace=false;
-    std::atomic<double> latest{0};
-    const HANDLE handle;
-
-private:
-    ~FrameSignal() { CloseHandle(handle); }
-    std::atomic<ULONG> refs_{1};
-};
-
-template <class T>
-void close_winrt(const ComPtr<T>& obj) {
-    if (!obj) return;
-    ComPtr<ABI::Windows::Foundation::IClosable> closable;
-    if (SUCCEEDED(obj.As(&closable))) closable->Close();
-}
-
-template <class T>
-ComPtr<T> activate_winrt(PCWSTR class_name) {
-    HSTRING_HEADER header{};
-    HSTRING hstr = nullptr;
-    hr_check(WindowsCreateStringReference(class_name, UINT32(wcslen(class_name)), &header, &hstr), "WindowsCreateStringReference");
-    ComPtr<T> factory;
-    hr_check(RoGetActivationFactory(hstr, IID_PPV_ARGS(factory.GetAddressOf())), "RoGetActivationFactory");
-    return factory;
-}
-
-// The bundled MinGW headers stop at IGraphicsCaptureSession3. Query the
-// optional session-5 ABI at runtime. On older systems retain Windows timing.
-// https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.minupdateinterval
-struct CaptureInterval : IInspectable {
-    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan*)=0;
-    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan)=0;
-};
-
-struct WgcCapture {
-    int buffers=2;
-    bool trace=false;
-    bool fast_interval=false;
-    int64_t initial_interval=-1, actual_interval=-1;
-    hexen::WindowPacing pacing;
-    bool can_adjust=false;
-    ComPtr<CaptureInterval> interval_control() const {
-        static const IID iid={0x67c0ea62,0x1f85,0x5061,{0x92,0x5a,0x23,0x9b,0xe0,0xac,0x09,0xcb}};
-        ComPtr<CaptureInterval> interval;
-        if (session) session->QueryInterface(iid,reinterpret_cast<void**>(interval.GetAddressOf()));
-        return interval;
-    }
-    bool set_interval(int64_t ticks) {
-        auto interval=interval_control();
-        if (!interval) return false;
-        ABI::Windows::Foundation::TimeSpan ts{ticks};
-        if (FAILED(interval->put_MinUpdateInterval(ts))) return false;
-        actual_interval=SUCCEEDED(interval->get_MinUpdateInterval(&ts)) ? ts.Duration : -1;
-        return actual_interval==ticks;
-    }
-    void configure_interval(bool request_fast) {
-        pacing={};
-        can_adjust=false;
-        initial_interval=actual_interval=-1;
-        auto interval=interval_control();
-        if (!interval) return;
-        ABI::Windows::Foundation::TimeSpan ts{};
-        if (FAILED(interval->get_MinUpdateInterval(&ts))) return;
-        initial_interval=actual_interval=ts.Duration;
-        if (request_fast) can_adjust=set_interval(10000); // WinRT ticks are 100 ns.
-    }
-    ComPtr<DirectX::Direct3D11::IDirect3DDevice> winrt_device;
-    ComPtr<Capture::IGraphicsCaptureItem> item;
-    ComPtr<Capture::IDirect3D11CaptureFramePool> pool;
-    ComPtr<Capture::IGraphicsCaptureSession> session;
-    ComPtr<FrameSignal> signal;
-    EventRegistrationToken token{}, closed_token{};
-    bool subscribed = false, watching_close = false;
-    bool border_disabled = false;
-    bool is_hdr_f16 = false;
-    ABI::Windows::Graphics::SizeInt32 pool_size{};
-
-    void attach_device(ID3D11Device* device) {
-        ComPtr<IDXGIDevice> dxgi;
-        hr_check(device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf())), "Query IDXGIDevice");
-        ComPtr<IInspectable> insp;
-        hr_check(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), insp.GetAddressOf()), "CreateDirect3D11DeviceFromDXGIDevice");
-        hr_check(insp.As(&winrt_device), "Query WinRT IDirect3DDevice");
-
-        // Pin GraphicsCapture.dll so WinRT teardown never races process shutdown.
-        HMODULE mod = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"GraphicsCapture.dll", &mod);
-    }
-
-    void stop() {
-        if (watching_close && item) {
-            item->remove_Closed(closed_token);
-            watching_close = false;
-        }
-        if (subscribed && pool) {
-            pool->remove_FrameArrived(token);
-            subscribed = false;
-        }
-        close_winrt(session);
-        close_winrt(pool);
-        session.Reset();
-        pool.Reset();
-        item.Reset();
-        signal.Reset();
-        pool_size = {};
-    }
-
-    void start_target(HWND target_hwnd, HMONITOR target_monitor, bool system_only=false, bool want_hdr=false) {
-        stop();
-        auto interop = activate_winrt<IGraphicsCaptureItemInterop>(L"Windows.Graphics.Capture.GraphicsCaptureItem");
-        if (target_monitor) {
-            hr_check(interop->CreateForMonitor(target_monitor, IID_PPV_ARGS(item.GetAddressOf())), "CreateForMonitor");
-        } else {
-            hr_check(interop->CreateForWindow(target_hwnd, IID_PPV_ARGS(item.GetAddressOf())), "CreateForWindow");
-        }
-        hr_check(item->get_Size(&pool_size), "item->get_Size");
-        if (pool_size.Width < 16 || pool_size.Height < 16) {
-            throw std::runtime_error("Capture target too small (" +
-                                     std::to_string(pool_size.Width) + "x" +
-                                     std::to_string(pool_size.Height) + ")");
-        }
-        auto factory = activate_winrt<Capture::IDirect3D11CaptureFramePoolStatics2>(
-            L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
-        // Retry the ordinary depth on the same format before giving up HDR.
-        auto create_pool=[&](auto format) -> HRESULT {
-            for (;;) {
-                const HRESULT hr=factory->CreateFreeThreaded(winrt_device.Get(),format,buffers,
-                                                              pool_size,pool.ReleaseAndGetAddressOf());
-                if (SUCCEEDED(hr) && pool) return S_OK;
-                pool.Reset();
-                if (buffers==2) return FAILED(hr) ? hr : E_FAIL;
-                buffers=2;
-            }
-        };
-        is_hdr_f16=want_hdr && SUCCEEDED(create_pool(DirectX::DirectXPixelFormat_R16G16B16A16Float));
-        if (!pool) {
-            hr_check(create_pool(DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized),"CreateFreeThreaded");
-        }
-        signal.Attach(new FrameSignal);
-        signal->trace=trace;
-        watching_close = SUCCEEDED(item->add_Closed(signal.Get(), &closed_token));
-        hr_check(pool->add_FrameArrived(signal.Get(), &token), "add_FrameArrived");
-        subscribed = true;
-        hr_check(pool->CreateCaptureSession(item.Get(), session.GetAddressOf()), "CreateCaptureSession");
-
-        // Exclude hardware cursor from captured texture (the real OS cursor renders above our click-through overlay!)
-        ComPtr<Capture::IGraphicsCaptureSession2> s2;
-        if (SUCCEEDED(session.As(&s2))) {
-            s2->put_IsCursorCaptureEnabled(false);
-        }
-        // Suppress the Windows 11 yellow capture border if supported
-        ComPtr<Capture::IGraphicsCaptureSession3> s3;
-        if (SUCCEEDED(session.As(&s3))) {
-            if (SUCCEEDED(s3->put_IsBorderRequired(false))) {
-                border_disabled = true;
-            }
-        }
-        configure_interval(fast_interval && !target_monitor && !system_only);
-        hr_check(session->StartCapture(), "StartCapture");
-    }
-
-    void recreate_if_resized(ABI::Windows::Graphics::SizeInt32 content_size) {
-        if (content_size.Width < 16 || content_size.Height < 16) return;
-        if (content_size.Width == pool_size.Width && content_size.Height == pool_size.Height) return;
-        const auto fmt = is_hdr_f16
-            ? DirectX::DirectXPixelFormat_R16G16B16A16Float
-            : DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
-        HRESULT hr=pool->Recreate(winrt_device.Get(),fmt,buffers,content_size);
-        if (FAILED(hr) && buffers!=2) {
-            buffers=2;
-            hr=pool->Recreate(winrt_device.Get(),fmt,buffers,content_size);
-        }
-        hr_check(hr,"pool->Recreate");
-        pool_size = content_size;
-    }
-
-    ComPtr<Capture::IDirect3D11CaptureFrame> drain_latest(size_t& dropped,
-                                                         std::vector<double>* out_sys_rel_ms = nullptr,
-                                                         double* latest_ms = nullptr) {
-        ComPtr<Capture::IDirect3D11CaptureFrame> cur;
-        for (;;) {
-            ComPtr<Capture::IDirect3D11CaptureFrame> next;
-            if (!pool) break;
-            hr_check(pool->TryGetNextFrame(next.GetAddressOf()), "WGC TryGetNextFrame");
-            if (!next) break;
-            if (latest_ms) *latest_ms = 0.0; // Never reuse a dropped frame's timestamp.
-            if (out_sys_rel_ms || latest_ms) {
-                ABI::Windows::Foundation::TimeSpan ts{};
-                if (SUCCEEDED(next->get_SystemRelativeTime(&ts))) {
-                    const double stamp = double(ts.Duration) * 1e-4;
-                    if (latest_ms) *latest_ms = stamp;
-                    if (out_sys_rel_ms && stamp > 0) out_sys_rel_ms->push_back(stamp);
-                }
-            }
-            if (cur) {
-                close_winrt(cur);
-                ++dropped;
-            }
-            cur = std::move(next);
-        }
-        return cur;
-    }
-
-    ~WgcCapture() { stop(); }
-};
+#include "wgc_capture.hpp"
+#include "live_hybrid.hpp"
 
 // -----------------------------------------------------------------------------
 // Desktop Duplication is explicit only. Some desktop/driver combinations
@@ -3192,7 +2989,24 @@ struct OverlayState {
     int admission_budget=0;
     bool catchup_redraw=false, cooldown_wake=false;
     bool service_budget=false, balance_tail=false;
+    bool completion_probe=false, split_present=false, power_redraw=false;
+    bool capture_priority=false, yield_present=false;
+    bool copy_handoff=false, guard_handoff=false;
+    bool slot_redraw=false;
+    bool slot_probe=false, fresh_first=false;
+    bool join_after_redraw=false;
+    bool overlap_inference=false;
     bool prefer_copy=false;
+    bool display_qos=false, present_mailbox=false, adaptive_stall=false;
+    bool presentation_probe=false;
+#ifdef HEXEN_SCANOUT_LAB
+    bool scanout=false;
+#endif
+    bool opaque_dxgi=false;
+    std::atomic<bool> opaque_active{false};
+    std::atomic<bool> hybrid{false}, hybrid_active{false};
+    bool hybrid_check=false, regional_motion=true, hybrid_early=false;
+    std::atomic<bool> display_mmcss_active{false};
     bool readback_whole=false, readback_profile=false;
     bool settle_repeats = false;
     std::atomic<int> wgc_policy{1}; // System, Async only, Always, Adaptive, Eco
@@ -4088,7 +3902,10 @@ void sync_overlay_window(OverlayState& st) {
     if (!should_show && st.lens_feed.wanted.load()) st.lens_feed.invalidate();
     const bool prev_sc = st.should_capture.exchange(should_show, std::memory_order_acq_rel);
     if (prev_sc != should_show) {
-        st.notify_worker();
+        // An Alt+Tab out and back can complete while a present is pending.
+        // Require a fresh image before making an opaque surface visible again.
+        if (st.opaque_dxgi && !should_show) st.invalidate_capture();
+        else st.notify_worker();
     }
     update_track_timer_interval(st, ov, mon_mode, target, title_needle, should_show);
 
@@ -4566,11 +4383,31 @@ struct DisplayAlignment {
     Result align(const universal_teacher::UniversalTeacherEngine& engine,
                  const std::vector<float>& ref, const std::vector<float>& edit,
                  universal_teacher::ProxyView cur, bool enabled,
-                 returnal_fast::ThreadPool& pool, bool measure) {
+                 returnal_fast::ThreadPool& pool, bool measure, HybridStats* regions=nullptr) {
         Result result;
         result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode,
                                              &result.recovered, &result.weight,
                                              &result.sub_dx, &result.sub_dy);
+        const bool regional=enabled && regions && ref.size()==cur.size() &&
+            ref.size()==size_t(engine.grid_w())*engine.grid_h()*3;
+        if (result.accept && regional &&
+            hexen::RegionGuard::refine(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
+                                      result.dx,result.dy)) {
+            result.sub_dx=result.sub_dy=0;
+            ++regions->refined;
+        } else if (!result.accept && regional &&
+            hexen::RegionGuard::recover(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
+                                       result.dx,result.dy)) {
+            // Display-only salvage. The producer still sees the cut boundary.
+            hard_cut_epoch.fetch_add(1,std::memory_order_relaxed);
+            result.accept=true;
+            result.sub_dx=result.sub_dy=0;
+            ++regions->regional;
+        }
+        if (regional && result.accept && (result.dx || result.dy) &&
+            hexen::RegionGuard::phase(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
+                                      result.dx,result.dy,result.sub_dx,result.sub_dy))
+            ++regions->phase_fits;
         if (!result.accept) {
             const size_t expected=size_t(engine.grid_w())*engine.grid_h()*3;
             result.reason=ref.size()!=expected || cur.size()!=expected
@@ -4624,6 +4461,11 @@ struct AsyncTeacherRunner {
         std::lock_guard<std::mutex> lk(mu);
         return started && !paused && !pause_req && !stop_req && !err &&
                (pending_seq == finished_pending_seq);
+    }
+    bool can_join_frame() {
+        std::lock_guard<std::mutex> lk(mu);
+        return started && !paused && !pause_req && !stop_req && !err &&
+               pending_seq==finished_pending_seq && disp_seq>0 && ready_seq==disp_seq;
     }
 
     std::vector<float> pending_proxy;
@@ -5202,6 +5044,8 @@ struct AsyncTeacherRunner {
                         } else {
                             const double t2 = now_ms();
                             p1_qnn_ms = t2 - t1;
+                            source_time.first_begin=t1;
+                            source_time.first_end=t2;
                             if(cond) first.publish(e1,local_p1,local_p1,out1,npu_pool);
                             if (legacy_cp) {
                                 e1.run_back_from(S1, out1, temp_cur, npu_pool);
@@ -5306,6 +5150,8 @@ struct AsyncTeacherRunner {
                                 st.npu_calls.fetch_add(1, std::memory_order_relaxed);
                                 t2 = now_ms();
                                 p1_qnn_ms = t2 - t1;
+                                source_time.first_begin=t1;
+                                source_time.first_end=t2;
                                 if (!p1_ok) partition_aborted = true;
                             }
                         }
@@ -5357,6 +5203,8 @@ struct AsyncTeacherRunner {
                                 }
                                 const double t4 = now_ms();
                                 p2_qnn_ms = t4 - t3;
+                                source_time.second_begin=t3;
+                                source_time.second_end=t4;
                                 if(cond) second.publish(e2,baseline,S2.proxy,out2,npu_pool);
                                 if (inspect) inputs[1]=S2.proxy;
                                 if (legacy_cp) {
@@ -5733,7 +5581,41 @@ struct AsyncTeacherRunner {
 // -----------------------------------------------------------------------------
 // One DXGI wait per actual Present. Repeated captures, readback-only wakes
 // and still-frame skips retain their admission until the back buffer is used.
+// In timed diagnostics there must still be only one consumer of DXGI's
+// frame-latency handle. Relay exactly one permit per actual presentation.
+// The wake timestamp is an upper bound on availability, not GPU time.
+struct SlotObserver {
+    HANDLE source=nullptr, arm=nullptr, ready=nullptr, stop=nullptr;
+    std::thread thread;
+    std::atomic<double> wake{0};
+    ~SlotObserver() {
+        if (thread.joinable()) { SetEvent(stop); thread.join(); }
+        for (HANDLE h:{source,arm,ready,stop}) if (h) CloseHandle(h);
+    }
+    void start(HANDLE owned) {
+        source=owned;
+        arm=CreateEventW(nullptr,FALSE,TRUE,nullptr);
+        ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        if (!arm || !ready || !stop) throw std::runtime_error("Slot observer event creation failed");
+        thread=std::thread([this] {
+            HANDLE commands[]={stop,arm}, waits[]={stop,source};
+            while (WaitForMultipleObjects(2,commands,FALSE,INFINITE)==WAIT_OBJECT_0+1) {
+                if (WaitForMultipleObjects(2,waits,FALSE,INFINITE)!=WAIT_OBJECT_0+1) break;
+                wake.store(now_ms());
+                SetEvent(ready);
+            }
+        });
+    }
+};
+
 struct PresentAdmission {
+    struct Slot {
+        double end_s, gap, available, compose, need, upload, publication, mapped;
+        bool redraw, fresh;
+        double input;
+        hexen::DeliveryTiming delivered;
+    };
     struct Wait {
         double start_s, duration_ms;
         bool before_upload, after_redraw, timed_out, recovered;
@@ -5746,18 +5628,26 @@ struct PresentAdmission {
         double late_max_ms=0, early_max_ms=0;
         std::vector<double> delay;
         std::vector<Wait> slow;
+        std::vector<Slot> slots;
+        uint64_t joins=0, join_hits=0;
+        uint64_t immediate_checks=0, immediate_busy=0;
     };
     Stats& stats;
     HANDLE event=nullptr;
     bool admitted=false, recovering=false;
     bool overlapping=false;
     UINT flags=0;
-    explicit PresentAdmission(Stats& s) : stats(s) {}
+    bool probe=false;
+    std::unique_ptr<SlotObserver> observer;
+    double previous=0, last_wake=0, last_present=0;
+    explicit PresentAdmission(Stats& s, bool profile=false) : stats(s),probe(profile) {}
     PresentAdmission(const PresentAdmission&)=delete;
     PresentAdmission& operator=(const PresentAdmission&)=delete;
     ~PresentAdmission() { reset(); }
     void reset() {
-        if (event) CloseHandle(event);
+        if (observer) observer.reset();
+        else if (event) CloseHandle(event);
+        previous=last_wake=last_present=0;
         event=nullptr;
         admitted=false;
         recovering=false;
@@ -5770,13 +5660,18 @@ struct PresentAdmission {
             FAILED(sc->SetMaximumFrameLatency(depth))) return false;
         event=sc->GetFrameLatencyWaitableObject();
         if (!event) return false;
+        if (probe) {
+            observer=std::make_unique<SlotObserver>();
+            observer->start(event);
+            event=observer->ready;
+        }
         flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         ++stats.attached;
         return true;
     }
     // Returns true only when a pending capture won the optional redraw slot.
     bool acquire(bool measure, double session_start=0, bool before_upload=false, bool after_redraw=false,
-                 int budget_ms=0, HANDLE copy=nullptr) {
+                 int budget_ms=0, HANDLE copy=nullptr, bool poll_early=false) {
         if (!event || admitted) return false;
         // Spend the early budget once per output, never once per readback wake.
         // An outstanding admission is still mandatory before touching the buffer.
@@ -5786,7 +5681,11 @@ struct PresentAdmission {
         // A transient stall must not disable pacing for the entire swap chain.
         // After one timeout check once at each admission point, without sleeping
         // or looping, until the same waitable chain can accept another frame.
-        const DWORD limit=recovering ? 0 : early ? DWORD(budget_ms) : 100;
+        // A zero budget normally means a mandatory wait. Keep the optional
+        // pre-capture poll distinct and preserve the one required upload wait.
+        const bool poll=early && poll_early;
+        if (poll) ++stats.immediate_checks;
+        const DWORD limit=(recovering || poll) ? 0 : early ? DWORD(budget_ms) : 100;
         DWORD result;
         if (copy) {
             ++stats.races;
@@ -5803,6 +5702,7 @@ struct PresentAdmission {
         } else result=WaitForSingleObjectEx(event,limit,FALSE);
         if (recovering && result==WAIT_TIMEOUT) return false;
         const bool overlap=early && result==WAIT_TIMEOUT;
+        if (poll && overlap) ++stats.immediate_busy;
         ++stats.waits;
         if (measure) {
             const double elapsed=now_ms()-begin;
@@ -5835,14 +5735,96 @@ struct PresentAdmission {
             return false;
         }
         // A failed handle still requires swap-chain recreation.
-        CloseHandle(event);
+        if (observer) observer.reset();
+        else CloseHandle(event);
         event=nullptr; // ResizeBuffers still needs the original creation flag.
         return false;
     }
-    void presented() { admitted=false; overlapping=false; }
+    // Optional redraws may use a free slot. If the slot is busy, keep
+    // the ready correction for the normal consumer. Never acknowledge
+    // a missing slot or clear the mandatory admission for a fresh frame.
+    bool try_redraw() {
+        if (admitted) return true;
+        if (!event || recovering) return false;
+        const DWORD status=WaitForSingleObject(event,0);
+        if (status==WAIT_TIMEOUT) return false;
+        if (status!=WAIT_OBJECT_0) throw std::runtime_error("Optional presentation slot check failed");
+        ++stats.waits;
+        if (overlapping) {
+            ++stats.overlap_uploads;
+            ++stats.overlap_ready;
+        }
+        overlapping=false;
+        admitted=true;
+        return true;
+    }
+    void presented() {
+        if (observer) {
+            previous=last_present;
+            last_present=now_ms();
+            last_wake=admitted ? observer->wake.load() : 0;
+            // During timeout recovery a permit may still be outstanding.
+            if (admitted) SetEvent(observer->arm);
+        }
+        admitted=false; overlapping=false;
+    }
+    void record_slot(double origin,double compose,double need,double upload,
+                     double publication,double mapped,bool redraw,bool fresh,
+                     double input,hexen::DeliveryTiming delivered) {
+        if (!observer || !previous || stats.slots.size()>=90000) return;
+        stats.slots.push_back({(last_present-origin)*.001,last_present-previous,
+            last_wake>0 ? last_wake-previous : -1.,compose-previous,need-previous,
+            upload-previous,publication>0 ? publication-previous : -1.,
+            mapped>0 ? mapped-previous : -1.,redraw,fresh,input,delivered});
+    }
+};
+
+// Optional diagnostic observer. Sample the swap chain independently of
+// capture cadence. Never touch a D3D context or wait on an admission slot.
+struct DisplayObserver {
+    std::atomic<bool> done{false};
+    std::thread worker;
+    using Records = std::vector<std::array<int64_t,6>>;
+    void stop() {
+        done.store(true);
+        if (worker.joinable()) worker.join();
+    }
+    ~DisplayObserver() { stop(); }
+    void start(ComPtr<IDXGISwapChainMedia> media, uint32_t epoch, Records& records) {
+        stop();
+        if (!media) return;
+        done.store(false);
+        worker=std::thread([this,media,epoch,&records] {
+            UINT last=0;
+            HRESULT previous=S_FALSE;
+            while (!done.load() && records.size()<90000) {
+                DXGI_FRAME_STATISTICS_MEDIA m{};
+                HRESULT hr=media->GetFrameStatisticsMedia(&m);
+                if (hr!=previous || last!=m.PresentCount) {
+                    LARGE_INTEGER t{};
+                    QueryPerformanceCounter(&t);
+                    records.push_back({epoch,t.QuadPart,hr,m.PresentCount,m.PresentRefreshCount,
+                                       int(m.CompositionMode)});
+                    last=m.PresentCount;
+                    previous=hr;
+                }
+                Sleep(3);
+            }
+        });
+    }
 };
 
 struct SessionTelemetry {
+    uint64_t opaque_frames=0, opaque_fallbacks=0;
+#ifdef HEXEN_SCANOUT_LAB
+    Json scanout_log;
+#endif
+    HybridStats hybrid;
+    // Record only in explicit Async benchmark sessions. Correlate by call
+    // boundaries, never by the order in which PresentMon emits events.
+    uint32_t chain_epoch=0;
+    std::vector<std::array<int64_t,12>> presentation_samples;
+    DisplayObserver::Records display_samples;
     struct GameInterval {
         double t_s = 0.0;
         double dt_ms = 0.0;
@@ -5956,6 +5938,8 @@ struct SessionTelemetry {
                 {"events",std::move(rows)}};
         }
         report["ring"]={{"submitted",readbacks.submitted},{"consumed",readbacks.consumed},
+            {"handoffs",readbacks.handoffs},{"handoffs_held",readbacks.handoffs_held},
+            {"redraws_deferred",readbacks.redraws_deferred},
             {"trace_failures",readbacks.trace_failures},
             {"superseded",readbacks.superseded},{"invalidated",readbacks.invalidated},
             {"busy",readbacks.busy},{"fallback",readbacks.fallback},{"peak",readbacks.peak},
@@ -5981,6 +5965,11 @@ struct SessionTelemetry {
             {"deferred_admissions",readbacks.deferred_admissions},
             {"proxy_reuses",readbacks.proxy_reuses},{"proxy_checks",readbacks.proxy_checks},
             {"proxy_mismatches",readbacks.proxy_mismatches},
+            {"adaptive_stall_evals",readbacks.adaptive_stall_evals},
+            {"adaptive_stall_extensions",readbacks.adaptive_stall_extensions},
+            {"adaptive_vblank_snaps",readbacks.adaptive_vblank_snaps},
+            {"adaptive_stall_delay_med_ms",percentile(readbacks.adaptive_stall_delays,.50)},
+            {"adaptive_stall_delay_p95_ms",percentile(readbacks.adaptive_stall_delays,.95)},
             {"timing_missed",readbacks.timing_missed}};
         auto metric=[&](const char* name,double Stages::*member) {
             std::vector<double> values;
@@ -6011,6 +6000,24 @@ struct SessionTelemetry {
                                    {"rows",std::move(rows)}};
         }
         report["capture_buffers"]=capture_buffers;
+        if (!readbacks.markers.empty()) {
+            Json rows=Json::array();
+            for (const auto& m:readbacks.markers)
+                rows.push_back({m.begin_ms,m.end_ms,m.mapped_ms,m.first,m.last,m.hz,
+                                m.thread,m.luid_low,m.luid_high});
+            report["copy_markers"]={{"pid",GetCurrentProcessId()},
+                {"columns",{"submit_begin_ms","submit_end_ms","mapped_ms","gpu_start","gpu_end",
+                            "gpu_hz","thread_id","luid_low","luid_high"}},{"rows",std::move(rows)}};
+        }
+        if (!readbacks.completions.empty()) {
+            Json events=Json::array();
+            for (const auto& e:readbacks.completions)
+                events.push_back({e.mapped_s,e.arrival_to_map,e.submit,e.signal,e.map,
+                                  e.soc,e.npu,e.qnn,e.power_age,e.thermal,e.ac});
+            report["completion_probe"]={{"columns",{"mapped_s","arrival_to_map_ms","submit_ms",
+                "arrival_to_wake_ms","map_ms","soc_w","npu_w","qnn_ms","power_age_ms","thermal","ac"}},
+                {"events",std::move(events)},{"power_deferrals",readbacks.power_deferrals}};
+        }
         if (!readbacks.load_trace.empty()) {
             Json events=Json::array();
             for (const auto& e:readbacks.load_trace)
@@ -6055,12 +6062,31 @@ struct SessionTelemetry {
             report["refresh_upload"]=cost(readbacks.refresh_upload_ms);
         }
         report["admission"]={{"attached",admission.attached},{"fallback",admission.fallback},
+            {"immediate_checks",admission.immediate_checks},{"immediate_busy",admission.immediate_busy},
+            {"joins",admission.joins},{"join_hits",admission.join_hits},
             {"overlaps",admission.overlaps},{"overlap_uploads",admission.overlap_uploads},
             {"races",admission.races},{"copy_wins",admission.copy_wins},{"copy_win_wait_ms",admission.copy_win_wait_ms},
             {"overlap_ready",admission.overlap_ready},{"early_max_ms",admission.early_max_ms},
             {"late_max_ms",admission.late_max_ms},
             {"timeouts",admission.timeouts},{"waits",admission.waits},{"recovered",admission.recovered}};
         if (!admission.delay.empty()) report["admission_wait"]=distribution(admission.delay);
+        if (!admission.slots.empty()) {
+            Json rows=Json::array();
+            for (const auto& s:admission.slots)
+                rows.push_back({s.end_s,s.gap,s.available,s.compose,s.need,s.upload,s.publication,s.mapped,
+                                s.redraw,s.fresh});
+            report["slot_timing"]={{"columns",{"end_s","gap","available","compose","need","upload",
+                                              "published","mapped","redraw","fresh"}},{"rows",std::move(rows)}};
+            Json jobs=Json::array();
+            for (const auto& s:admission.slots) {
+                const auto& d=s.delivered;
+                jobs.push_back({s.input,d.source,d.queued,d.started,d.published,d.taken,
+                                d.first_begin,d.first_end,d.second_begin,d.second_end});
+            }
+            report["slot_jobs"]={{"columns",{"input","source","queued","started","published","taken",
+                                             "first_begin","first_end","second_begin","second_end"}},
+                                 {"origin",start_ms},{"rows",std::move(jobs)}};
+        }
         if (!admission.slow.empty()) {
             Json rows=Json::array();
             for (const auto& w:admission.slow)
@@ -6365,6 +6391,27 @@ struct SessionTelemetry {
             {"service_budget",st.service_budget && readback.stall},
             {"balance_tail",st.balance_tail && readback.stall},
             {"prefer_copy",st.prefer_copy && readback.stall},
+            {"completion_probe",st.completion_probe},{"split_present",st.split_present},
+            {"power_redraw",st.power_redraw},
+            {"capture_priority",st.capture_priority},{"yield_present",st.yield_present},
+            {"copy_handoff",st.copy_handoff},{"guard_handoff",st.guard_handoff},
+            {"slot_redraw",st.slot_redraw},
+            {"slot_probe",st.slot_probe},{"fresh_first",st.fresh_first},
+            {"join_after_redraw",st.join_after_redraw},
+            {"overlap_inference",st.overlap_inference},
+            {"display_qos",st.display_qos},
+            {"hybrid_requested",st.hybrid.load()},{"hybrid_check",st.hybrid_check},
+            {"hybrid_early",st.hybrid_early},
+            {"regional_motion",st.hybrid && st.regional_motion},{"hybrid",hybrid.report()},
+            {"display_mmcss_active",st.display_mmcss_active.load(std::memory_order_relaxed)},
+            {"present_mailbox",st.present_mailbox},
+            {"presentation_samples",presentation_samples},
+#ifdef HEXEN_SCANOUT_LAB
+            {"scanout",scanout_log},
+#endif
+            {"opaque_dxgi",st.opaque_dxgi},{"opaque_frames",opaque_frames},{"opaque_fallbacks",opaque_fallbacks},
+            {"display_samples",display_samples},
+            {"adaptive_stall",st.adaptive_stall},
             {"readback_profile",st.readback_profile},{"readback_whole",st.readback_whole},
             {"readback_refresh",readback.refresh},
             {"readback_budget",readback.budget},
@@ -6378,7 +6425,7 @@ struct SessionTelemetry {
             {"live_stages_ms",stage_report()},
             {"calibrated_auto",st.calibrated_idx.load()>=0},
             {"calibrated_frames",calibrated_frames},
-            {"present_sync_interval", 1},
+            {"present_sync_interval", (st.present_mailbox && !st.sync_mode.load(std::memory_order_relaxed)) ? 0 : 1},
             {"config", {
                 {"enabled", st.enabled.load(std::memory_order_relaxed)},
                 {"sync_mode", st.sync_mode.load(std::memory_order_relaxed)},
@@ -6628,8 +6675,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
     try {
         hr_check(ro, "RoInitialize");
 
+        // Construct the CPU pixel worker pool BEFORE any optional coordinator QoS/MMCSS elevation
+        // so helper threads always stay strictly THREAD_PRIORITY_BELOW_NORMAL.
         returnal_fast::ThreadPool pool(threads);
         pool.set_balance_compose(st.balance_compose);
+        ScopedHiResTimerRes display_hires_timer(st.display_qos);
+        ScopedMmcssThread display_mmcss(st.display_qos, L"Games");
+        if (st.display_qos) {
+            set_current_thread_high_qos(true);
+            if (!display_mmcss.active()) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+        }
+        st.display_mmcss_active.store(display_mmcss.active(), std::memory_order_relaxed);
         int loaded_family_idx = st.active_family_idx.load(std::memory_order_acquire);
         auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 0, 0);
         st.neural_family.store(!model->hex.is_unified ? -1 : model->hex.unified_preset_tag=="preset-a"?0:1);
@@ -6798,6 +6856,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 st.capture_mode.load()!=int(CaptureBackend::Dxgi) && !st.test_synth_capture_active.load();
         };
 
+        bool opaque_failed=false;
         // Self-healing D3D11 + DirectComposition + Capture loop: survives fullscreen mode switches,
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
@@ -6817,6 +6876,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 ComPtr<IDXGIFactory2> factory;
                 hr_check(device.As(&dxgi_dev), "IDXGIDevice1");
                 hr_check(dxgi_dev->GetAdapter(adapter.GetAddressOf()), "GetAdapter");
+                DXGI_ADAPTER_DESC capture_adapter{};
+                if (st.completion_probe)
+                    hr_check(adapter->GetDesc(&capture_adapter),"Capture adapter identity");
+                const auto set_gpu_hint=[](IDXGIDevice1* target, INT requested) {
+                    INT level=0;
+                    hr_check(target->SetGPUThreadPriority(requested),"Set GPU scheduling hint");
+                    hr_check(target->GetGPUThreadPriority(&level),"Verify GPU scheduling hint");
+                    if (level!=requested) throw std::runtime_error("GPU scheduling hint unavailable");
+                };
+                if (st.capture_priority) set_gpu_hint(dxgi_dev.Get(),1);
                 hr_check(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf())), "GetParent IDXGIFactory2");
                 hr_check(dxgi_dev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency(1)");
 
@@ -6829,14 +6898,43 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 ComPtr<IDCompositionDevice> dcomp_dev;
                 ComPtr<IDCompositionTarget> dcomp_target;
                 ComPtr<IDCompositionVisual> dcomp_visual;
-                hr_check(DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(dcomp_dev.GetAddressOf())),
+                // The CPU image is the boundary. Capture and upload never share
+                // a texture. Keep both devices on the same physical adapter.
+                auto presenter=device;
+                auto upload_ctx=ctx;
+                auto presenter_dxgi=dxgi_dev;
+                if (st.split_present) {
+                    hr_check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,
+                        presenter.ReleaseAndGetAddressOf(),nullptr,upload_ctx.ReleaseAndGetAddressOf()),
+                        "Create independent presentation device");
+                    hr_check(presenter.As(&presenter_dxgi),"Presentation IDXGIDevice1");
+                    hr_check(presenter_dxgi->SetMaximumFrameLatency(1),"Presentation frame latency");
+                    if (st.yield_present) set_gpu_hint(presenter_dxgi.Get(),-1);
+                }
+                hr_check(DCompositionCreateDevice(presenter_dxgi.Get(), IID_PPV_ARGS(dcomp_dev.GetAddressOf())),
                          "DCompositionCreateDevice");
 
                 ComPtr<IDXGISwapChain1> swapchain;
-                PresentAdmission admission(sess_tel.admission);
+                // Ordinary DXGI supplies a rotating back buffer. Only a managed
+                // presentation buffer has a stable, reusable render target view.
+                LiveHybrid::Target scanout_view;
+#ifdef HEXEN_SCANOUT_LAB
+                std::unique_ptr<CompositionQueue> scanout;
+                CompositionQueue::Tex scanout_back;
+                size_t scanout_id=0;
+#endif
+                ComPtr<IDXGISwapChainMedia> probe_media;
+                DisplayObserver display_observer;
+                PresentAdmission admission(sess_tel.admission,st.slot_probe);
                 ComPtr<ID3D11Texture2D> staging;
                 hexen::GpuReadback readbacks(sess_tel.readbacks);
-                readbacks.init(device.Get(),readback.depth,st.readback_whole,sess_enabled && st.readback_profile);
+                std::unique_ptr<LiveHybrid> gpu;
+                LiveHybrid::Shaders warm_shaders; // Only shader objects survive a focus loss.
+                bool hybrid_failed=false;
+                st.hybrid_active=false;
+                readbacks.init(device.Get(),readback.depth,st.readback_whole,sess_enabled && st.readback_profile,
+                               sess_enabled && st.completion_probe ? now_ms : nullptr);
                 if (st.readback_trace && readbacks.enabled()) readbacks.trace.clock=now_ms;
                 int cur_w = 0, cur_h = 0;
                 bool swapchain_is_hdr = false;
@@ -6862,7 +6960,28 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 bool was_active = false;
                 double last_frame_ms = now_ms();
                 double last_present_wall_ms = now_ms();
+                double rolling_comp_ewma_ms = 5.5;
                 uint64_t occ_streak = 0;
+
+                auto query_dcomp_vblank = [&](double& period_ms, double& rem_ms) -> bool {
+                    if (!dcomp_dev) return false;
+                    DCOMPOSITION_FRAME_STATISTICS fs{};
+                    if (FAILED(dcomp_dev->GetFrameStatistics(&fs)) || fs.timeFrequency.QuadPart <= 0) return false;
+                    if (fs.currentCompositionRate.Numerator == 0 || fs.currentCompositionRate.Denominator == 0) return false;
+                    const double hz = double(fs.currentCompositionRate.Numerator) / double(fs.currentCompositionRate.Denominator);
+                    if (!(hz >= 48.0 && hz <= 250.0)) return false;
+                    LARGE_INTEGER qpc_now{};
+                    if (!QueryPerformanceCounter(&qpc_now)) return false;
+                    const double p_ms = 1000.0 / hz;
+                    double r_ms = double(fs.nextEstimatedFrameTime.QuadPart - qpc_now.QuadPart) * 1000.0 / double(fs.timeFrequency.QuadPart);
+                    if (r_ms < 0.0 && r_ms > -2.0 * p_ms) {
+                        r_ms += std::ceil(-r_ms / p_ms) * p_ms;
+                    }
+                    if (!(r_ms >= 0.0 && r_ms <= 25.0)) return false;
+                    period_ms = p_ms;
+                    rem_ms = r_ms;
+                    return true;
+                };
 
                 struct FrameConfigKey {
                     int w = 0, h = 0, preset = -1, family = -1, strength = -1, boost_idx = -1, split_x = -1, passes = -1;
@@ -6961,11 +7080,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     std::fflush(stderr);
                 };
 
-                auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h, bool want_hdr, DXGI_FORMAT src_fmt) {
+                bool opaque_chain=false;
+                auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h, bool want_hdr,
+                                                        DXGI_FORMAT src_fmt, bool opaque) {
                     if (src_fmt == DXGI_FORMAT_UNKNOWN) src_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    const bool sc_mode_changed = !swapchain || (want_hdr != swapchain_want_hdr);
+                    const bool sc_mode_changed = !swapchain || (want_hdr != swapchain_want_hdr) ||
+                                                 opaque!=opaque_chain;
                     const bool size_changed = (w != cur_w || h != cur_h);
-                    const bool stg_changed = !staging || size_changed || (staging_fmt != src_fmt);
+#ifdef HEXEN_SCANOUT_LAB
+                    if (scanout) {
+                        if (size_changed || !want_hdr || src_fmt!=staging_fmt)
+                            throw std::runtime_error("Scanout test changed size or format");
+                        return;
+                    }
+#endif
+                    const bool stg_changed = (!staging && !opaque_chain) || size_changed ||
+                                             staging_fmt!=src_fmt || opaque!=opaque_chain;
                     if (!sc_mode_changed && !size_changed && !stg_changed) return;
                     if (cur_w > 0 && size_changed) {
                         st.resize_events.fetch_add(1);
@@ -6979,16 +7109,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         readbacks.invalidate();
                         staging.Reset();
                         has_valid_staging = false;
-                        D3D11_TEXTURE2D_DESC sd{};
-                        sd.Width = UINT(w);
-                        sd.Height = UINT(h);
-                        sd.MipLevels = 1;
-                        sd.ArraySize = 1;
-                        sd.Format = src_fmt;
-                        sd.SampleDesc.Count = 1;
-                        sd.Usage = D3D11_USAGE_STAGING;
-                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                        hr_check(device->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()), "Create staging texture");
                         staging_fmt = src_fmt;
                     }
 
@@ -7004,8 +7124,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         scd.Scaling = DXGI_SCALING_STRETCH;
                         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
                         scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+                        if (opaque) {
+                            scd.Height=UINT(h);
+                            scd.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+                        }
                         if (depth) scd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-                        if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &scd, nullptr, sc_try.GetAddressOf())) || !sc_try) {
+                        if (FAILED(factory->CreateSwapChainForComposition(presenter.Get(), &scd, nullptr, sc_try.GetAddressOf())) || !sc_try) {
                             return false;
                         }
                         if (set_scrgb) {
@@ -7020,6 +7144,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         if (depth && !admission.attach(sc_try.Get(),depth)) return false;
                         swapchain = sc_try;
+                        if (st.presentation_probe && sess_enabled) {
+                            ++sess_tel.chain_epoch;
+                            sc_try.As(&probe_media);
+                            display_observer.start(probe_media,sess_tel.chain_epoch,sess_tel.display_samples);
+                        }
                         return true;
                     };
                     auto create_comp_swapchain = [&](DXGI_FORMAT fmt, bool set_scrgb) {
@@ -7031,13 +7160,40 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     };
 
                     if (sc_mode_changed) {
+                        if (opaque || opaque_chain) {
+                            if (st.dcomp_ready.exchange(false))
+                                PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
+                            first_present_committed=false;
+                            st.opaque_active=opaque;
+                        }
                         if (dcomp_visual) dcomp_visual->SetContent(nullptr);
                         admission.reset();
+                        display_observer.stop();
+                        probe_media.Reset();
                         swapchain.Reset();
                         bool actual_hdr = false;
-                        if (want_hdr && create_comp_swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
+#ifdef HEXEN_SCANOUT_LAB
+                        if (st.scanout) {
+                            if (!want_hdr || src_fmt!=DXGI_FORMAT_R16G16B16A16_FLOAT)
+                                throw std::runtime_error("Scanout test requires FP16 WGC");
+                            scanout=std::make_unique<CompositionQueue>();
+                            scanout->create(device.Get(),dcomp_dev.Get(),w,h,src_fmt,true,true,sess_tel.scanout_log);
+                            actual_hdr=true;
+                        } else
+#endif
+                        if (opaque) {
+                            // Keep the normal waitable queue. If this driver cannot
+                            // attach it, retry using the regular padded HDR path.
+                            actual_hdr=create_chain(DXGI_FORMAT_R16G16B16A16_FLOAT,true,UINT(std::abs(readback.queue)));
+                            if (!actual_hdr) {
+                                opaque=false;
+                                opaque_failed=true;
+                                ++sess_tel.opaque_fallbacks;
+                            }
+                        }
+                        if (!actual_hdr && want_hdr && create_comp_swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
                             actual_hdr = true;
-                        } else {
+                        } else if (!actual_hdr) {
                             if (want_hdr && !quiet_logs) {
                                 std::fprintf(stderr, "[overlay] HDR scRGB swapchain unavailable on adapter; falling back to BGRA8 SDR.\n");
                                 std::fflush(stderr);
@@ -7047,6 +7203,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             actual_hdr = false;
                         }
+                        opaque_chain=opaque;
                         swapchain_is_hdr = actual_hdr;
                         swapchain_want_hdr = want_hdr;
                         st.live_hdr_active.store(actual_hdr, std::memory_order_relaxed);
@@ -7058,7 +7215,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hr_check(dcomp_dev->CreateVisual(dcomp_visual.GetAddressOf()), "CreateVisual");
                             hr_check(dcomp_target->SetRoot(dcomp_visual.Get()), "SetRoot");
                         }
-                        hr_check(dcomp_visual->SetContent(swapchain.Get()), "SetContent");
+                        IUnknown* content=swapchain.Get();
+#ifdef HEXEN_SCANOUT_LAB
+                        if (scanout) content=scanout->content.Get();
+#endif
+                        hr_check(dcomp_visual->SetContent(content), "SetContent");
                         hr_check(dcomp_dev->Commit(), "DComp Commit");
                         if (!quiet_logs) {
                             std::fprintf(stderr, "[overlay] DirectComposition swapchain ready: %dx%d %s\n",
@@ -7067,14 +7228,34 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     } else if (size_changed) {
                         const DXGI_FORMAT sc_fmt = swapchain_is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
-                        hr_check(swapchain->ResizeBuffers(3, UINT(w), UINT(h + 2), sc_fmt, admission.flags),
+                        if (probe_media) display_observer.stop();
+                        hr_check(swapchain->ResizeBuffers(3, UINT(w), UINT(opaque_chain?h:h+2), sc_fmt, admission.flags),
                                  "ResizeBuffers");
                         hr_check(dcomp_dev->Commit(), "DComp Commit resize");
+                        if (probe_media)
+                            display_observer.start(probe_media,++sess_tel.chain_epoch,sess_tel.display_samples);
                     }
 
-                    // Allocate 2 extra zeroed transparent rows (w x (h+2)): DirectComposition composites 1:1 clipped
-                    // to ov_hwnd (w x h) while Height = h+2 permanently disqualifies full-screen DWM MPO/Independent-Flip
-                    // promotion (which conflicts with WDA_EXCLUDEFROMCAPTURE) and lets UpdateSubresource use pDstBox=nullptr!
+                    // No full-image CPU transfer in opaque Hybrid. Allocate on
+                    // fallback, including a failed attempt to create the chain.
+                    if (opaque_chain) {
+                        std::vector<uint8_t>().swap(dst_bgra);
+                        return;
+                    }
+                    if (!staging) {
+                        D3D11_TEXTURE2D_DESC sd{};
+                        sd.Width = UINT(w);
+                        sd.Height = UINT(h);
+                        sd.MipLevels = 1;
+                        sd.ArraySize = 1;
+                        sd.Format = src_fmt;
+                        sd.SampleDesc.Count = 1;
+                        sd.Usage = D3D11_USAGE_STAGING;
+                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        hr_check(device->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()), "Create staging texture");
+                    }
+                    // Only the padded presenter uploads CPU images. Keep two
+                    // transparent rows for its full-subresource upload.
                     const size_t bpp = swapchain_is_hdr ? 8u : 4u;
                     dst_bgra.assign(size_t(w) * size_t(h + 2) * bpp, 0);
                 };
@@ -7152,7 +7333,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const bool active = st.needs_frames() &&
                                         st.should_capture.load(std::memory_order_acquire);
                     if (!active) {
+                        st.hybrid_active=false;
+                        st.opaque_active=false;
                         if (was_active) {
+                            gpu.reset();
                             readbacks.invalidate();
                             st.lens_feed.invalidate();
                             st.dcomp_ready.store(false);
@@ -7398,6 +7582,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     }
 
+                    // Requires pipe.mu. One offer per distinct, completed grid pair.
+                    auto offer_hybrid=[&](float temporal) {
+                        pipe.pause_req=false;
+                        pipe.pending_proxy=gpu->first;
+                        pipe.pending_proxy2=gpu->second;
+                        pipe.pending_preset=gpu->preset;
+                        pipe.stamp_pending(gpu->last,gpu->last,st.pair_policy);
+                        pipe.pending_capture_lead_ms=gpu->lead;
+                        pipe.temporal_val=temporal;
+                        ++pipe.pending_seq;
+                        ++sess_tel.hybrid.offers;
+                        gpu->offered=true;
+                    };
                     // Wait before draining the capture pool. This keeps the freshest
                     // available surface and never pins a game image during the wait.
                     auto acquire_present=[&](bool before_upload) {
@@ -7405,7 +7602,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double begin=budget.check_admission ? now_ms() : 0;
                         const int budget_ms=!active_is_dxgi && !st.sync_mode.load() && readbacks.enabled() ?
                             readback.early_wait_ms(st.admission_budget) : 0;
-                        admission.acquire(sess_enabled,sess_tel.start_ms,before_upload,budget.check_admission,budget_ms);
+                        // If the queue is occupied, allow capture, the existing
+                        // async producer and CPU composition to run immediately.
+                        // Do not add a producer wait or touch the swapchain early.
+                        admission.acquire(sess_enabled,sess_tel.start_ms,before_upload,budget.check_admission,
+                                          budget_ms,nullptr,st.overlap_inference && readback.stall);
                         if (budget.check_admission) {
                             const double end=now_ms();
                             if (sess_enabled && !sess_tel.readbacks.redraw_trace.empty() &&
@@ -7417,8 +7618,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     // After a stall redraw the next capture is already on the GPU.
                     // Drain that copy before waiting for a slot to upload its output.
                     const bool defer=readback.stall && readbacks.refresh_budget.defer(readbacks.pending(),st.sync_mode.load());
+#ifdef HEXEN_SCANOUT_LAB
+                    // Wait before capture. A late buffer must never hold a WGC surface.
+                    if (scanout && !scanout_back && scanout->acquire(50,scanout_back,scanout_view)!=WAIT_OBJECT_0)
+                        throw std::runtime_error("Scanout admission timeout");
+#endif
                     if (readback.queue>0 && admission.event && !using_test_synth && st.enabled.load() && !defer) {
-                        acquire_present(false);
+                        acquire_present(gpu!=nullptr);
                         if (gen!=st.target_generation.load() || !st.needs_frames() || !st.should_capture.load()) continue;
                     }
                     ComPtr<Capture::IDirect3D11CaptureFrame> frame;
@@ -7431,6 +7637,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (!async_readback) readbacks.invalidate();
                     HANDLE completion = async_readback ? readbacks.oldest_event() : nullptr;
                     bool readback_wake = false;
+                    bool handoff=false;
                     double callback_at=0;
                     double gate_wait=0;
                     bool refresh_during_copy=false;
@@ -7560,20 +7767,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             // Leave the auto-reset capture signal untouched when full.
                             // A completion alone must also drain the final static frame.
                             const bool full=readbacks.full();
-                            const int redraw_delay=readbacks.refresh_budget.delay_for(readback.delay,st.balance_tail);
+                            const int base_stall_delay=st.adaptive_stall
+                                ? hexen::RefreshBudget::adaptive_delay_ms(readback.delay,elastic_ctrl.source_period_ms())
+                                : readback.delay;
+                            const int redraw_delay=readbacks.refresh_budget.delay_for(base_stall_delay,st.balance_tail);
                             const bool cooling=readback.budget && !readbacks.refresh_budget.eligible(now_ms());
                             double rescue=0;
                             if (cooling && readback.stall && readbacks.limited()) {
                                 if (st.gate_hybrid)
-                                    rescue=readbacks.refresh_budget.hybrid_at(last_present_wall_ms,readbacks.pending_since(),readback.delay);
+                                    rescue=readbacks.refresh_budget.hybrid_at(last_present_wall_ms,readbacks.pending_since(),base_stall_delay);
                                 else if (st.catchup_redraw)
-                                    rescue=readbacks.refresh_budget.catchup_at(last_present_wall_ms,readbacks.pending_since(),readback.delay);
+                                    rescue=readbacks.refresh_budget.catchup_at(last_present_wall_ms,readbacks.pending_since(),base_stall_delay);
                                 else if (st.gate_rescue || st.redraw_only)
-                                    rescue=readbacks.refresh_budget.rescue_at(last_present_wall_ms,readbacks.pending_since(),readback.delay);
+                                    rescue=readbacks.refresh_budget.rescue_at(last_present_wall_ms,readbacks.pending_since(),base_stall_delay);
                             }
                             const bool listen=readback.refresh && pipe.started && pipe.ready_event &&
                                 (!cooling || rescue>0 || (st.refresh_window && readback.stall &&
-                                 readbacks.refresh_budget.opens_by(last_present_wall_ms,readbacks.pending_since(),readback.delay))) &&
+                                 readbacks.refresh_budget.opens_by(last_present_wall_ms,readbacks.pending_since(),base_stall_delay))) &&
                                 hex.is_unified && !st.legacy_async_copy.load() && first_present_committed &&
                                 st.enabled.load() && staging && has_valid_staging && !prev_src_sig.empty() &&
                                 wgc_wait_ms==40 && pipe.has_pending_or_undisplayed();
@@ -7600,11 +7810,35 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (listen && wait==WAIT_OBJECT_0+count-1 && pipe.stage_ready(staged_source)) {
                                 // Coalesce an early NPU publication with a newer capture
                                 // or GPU completion. Neither waits for the redraw timer.
-                                const int delay=readbacks.load.redraw_delay(redraw_delay,st.gate_load_extend);
-                                if (redraw_delay>readback.delay) ++sess_tel.readbacks.shifted_timers;
-                                const double left=rescue>0 ? rescue-now_ms() :
-                                    hexen::RefreshBudget::remaining(now_ms(),last_present_wall_ms,
+                                int delay=readbacks.load.redraw_delay(redraw_delay,st.gate_load_extend);
+                                if (st.power_redraw && full && readbacks.limited() &&
+                                    hexen::RefreshBudget::power_limited(now_ms(),st.power_sample_ms.load(),
+                                        st.live_soc_watts.load(),st.live_ac.load(),
+                                        st.thermal_state.load()==int(overlay_extras::ThermalState::Hot))) {
+                                    delay+=6;
+                                    ++sess_tel.readbacks.power_deferrals;
+                                }
+                                if (redraw_delay>base_stall_delay) ++sess_tel.readbacks.shifted_timers;
+                                const double t_eval=now_ms();
+                                double left=rescue>0 ? rescue-t_eval :
+                                    hexen::RefreshBudget::remaining(t_eval,last_present_wall_ms,
                                     readback.stall ? readbacks.pending_since() : 0.,delay);
+                                if (st.adaptive_stall) {
+                                    ++sess_tel.readbacks.adaptive_stall_evals;
+                                    if (base_stall_delay>readback.delay) ++sess_tel.readbacks.adaptive_stall_extensions;
+                                    if (sess_enabled && sess_tel.readbacks.adaptive_stall_delays.size()<90000) {
+                                        sess_tel.readbacks.adaptive_stall_delays.push_back(double(delay));
+                                    }
+                                    if (rescue<=0 && left>0.) {
+                                        double vb_period=0., vb_rem=0.;
+                                        if (query_dcomp_vblank(vb_period,vb_rem)) {
+                                            const double snapped=hexen::RefreshBudget::snap_remaining_to_vblank(
+                                                left,t_eval-last_present_wall_ms,rolling_comp_ewma_ms,vb_period,vb_rem);
+                                            if (snapped>left+0.5) ++sess_tel.readbacks.adaptive_vblank_snaps;
+                                            left=snapped;
+                                        }
+                                    }
+                                }
                                 const DWORD until=left>0 ? DWORD(std::ceil(left)) : 0;
                                 wait=WaitForMultipleObjects(count-1,handles+(full ? 1 : 0),FALSE,until);
                                 if (delay>redraw_delay && until) {
@@ -7622,7 +7856,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         wait=WAIT_OBJECT_0;
                                     else redraw_slot_wait=now_ms()-begin;
                                 }
-                                if (wait==WAIT_TIMEOUT && gen==st.target_generation.load() &&
+                                // Leave the correction queued if the newer image has
+                                // arrived, including the race with claiming a slot.
+                                // A claimed permit stays with the next actual Present.
+                                if (wait==WAIT_TIMEOUT && st.fresh_first && full &&
+                                    WaitForSingleObject(completion,0)==WAIT_OBJECT_0) wait=WAIT_OBJECT_0;
+                                const bool blocked=wait==WAIT_TIMEOUT && (st.slot_redraw || st.fresh_first) &&
+                                    full && !admission.try_redraw();
+                                if (wait==WAIT_TIMEOUT && st.fresh_first && full &&
+                                    WaitForSingleObject(completion,0)==WAIT_OBJECT_0) wait=WAIT_OBJECT_0;
+                                if (blocked) {
+                                    ++sess_tel.readbacks.redraws_deferred;
+                                    // Do not spin on the already-signalled correction.
+                                    // Preserve the normal bounded wake for target changes.
+                                    wait=WaitForSingleObject(completion,wgc_wait_ms);
+                                }
+                                if (!blocked && wait==WAIT_TIMEOUT && gen==st.target_generation.load() &&
                                     st.enabled.load() && st.should_capture.load() && !st.sync_mode.load() &&
                                     (!cooling || readbacks.refresh_budget.eligible(now_ms())) &&
                                     pipe.stage_ready(staged_source)) {
@@ -7637,7 +7886,49 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                             }
                             readback_wake=!refresh_during_copy && (full || wait!=WAIT_OBJECT_0);
+                            // When both events are ready, let the ordinary WGC
+                            // path submit the next copy before mapping this one.
+                            // Do not wait for a new frame or consume its signal
+                            // on a timeout, a resize or an invalidated slot.
+                            if (st.copy_handoff && readback_wake && full && wait==WAIT_OBJECT_0 &&
+                                readback.stall && first_present_committed && wgc_wait_ms==40 &&
+                                st.enabled.load() && !st.monitor_mode.load() && !wgc_monitor_fallback &&
+                                gen==st.target_generation.load() && readbacks.can_handoff()) {
+                                if (st.guard_handoff && !readbacks.allow_handoff(now_ms(),admission.admitted)) {
+                                    ++sess_tel.readbacks.handoffs_held;
+                                } else if (WaitForSingleObject(wgc.signal->handle,0)==WAIT_OBJECT_0) {
+                                    handoff=true;
+                                    readback_wake=false;
+                                }
+                            }
                             if (wait==WAIT_FAILED) readbacks.disable();
+                        } else if (gpu && gpu->wake && gpu->wake_queue && pipe.started && hex.is_unified &&
+                                   st.hybrid && st.enabled && !st.sync_mode && !st.record_samples &&
+                                   gpu->generation==gen && gpu->family==loaded_family_idx &&
+                                   requested_preset(false)==gpu->preset && !latch_still_mode) {
+                            // Prefer a ready game image. At most one proxy wake per
+                            // capture wait, with no extension of the original deadline.
+                            const double until=now_ms()+wgc_wait_ms;
+                            HANDLE handles[]={wgc.signal->handle,gpu->wake};
+                            wait=WaitForMultipleObjects(2,handles,FALSE,wgc_wait_ms);
+                            if (wait==WAIT_OBJECT_0+1) {
+                                ++sess_tel.hybrid.early_wakes;
+                                const auto& pair=hex.unified_presets[gpu->preset];
+                                if (gen==st.target_generation.load() && st.should_capture && st.enabled &&
+                                    !st.sync_mode && st.hybrid && !wgc.signal->closed.load() &&
+                                    requested_preset(false)==gpu->preset &&
+                                    gpu->poll(*engine.unified_engines[size_t(pair.pass1_idx)],
+                                              *engine.unified_engines[size_t(pair.pass2_idx)],pool) && !gpu->offered) {
+                                    {
+                                        std::lock_guard<std::mutex> lock(pipe.mu);
+                                        if (pipe.err) std::rethrow_exception(pipe.err);
+                                        offer_hybrid(st.temporal.load());
+                                    }
+                                    ++sess_tel.hybrid.early_offers;
+                                    pipe.cv_in.notify_one();
+                                }
+                                wait=WaitForSingleObject(wgc.signal->handle,DWORD(std::max(0.,until-now_ms())));
+                            }
                         } else if (want_event_refresh) {
                             HANDLE wait_handles[2] = {wgc.signal->handle, pipe.ready_event};
                             const DWORD mw = WaitForMultipleObjects(2, wait_handles, FALSE, wgc_wait_ms);
@@ -7839,6 +8130,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     D3D11_MAPPED_SUBRESOURCE mapped{};
                     const uint8_t* src_ptr = nullptr;
                     int src_pitch = 0;
+                    bool gpu_frame=false;
                     if (using_test_synth) {
                         cw = synth_w;
                         ch = synth_h;
@@ -7879,7 +8171,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             ch = std::clamp(tr.height, 16, std::max(16, avail_h - cy));
 
                             if (cw != cur_w || ch != cur_h || want_hdr != swapchain_want_hdr) pipe.flush();
-                            ensure_swapchain_and_staging(ov_hwnd, cw, ch, want_hdr, td.Format);
+                            auto configure_output=[&](bool hybrid_eligible) {
+                                bool try_opaque=st.opaque_dxgi && !opaque_failed && hybrid_eligible &&
+                                    !active_is_dxgi && !capture_is_monitor_space && !wgc_monitor_fallback &&
+                                    !st.monitor_mode.load() && frame && want_hdr && td.Format==LiveHybrid::format &&
+                                    !st.record_samples.load() && !st.present_mailbox && readback.queue==2;
+                                if (try_opaque) {
+                                    DWORD affinity=0;
+                                    try_opaque=GetWindowDisplayAffinity(ov_hwnd,&affinity) &&
+                                               affinity==WDA_EXCLUDEFROMCAPTURE;
+                                }
+                                ensure_swapchain_and_staging(ov_hwnd,cw,ch,want_hdr,td.Format,try_opaque);
+                            };
                             last_known_w = cw;
                             last_known_h = ch;
                             if (gen != st.target_generation.load()) {
@@ -7894,14 +8197,92 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (st.first_frame_ms.load() < 0)
                                 st.first_frame_ms.store(arrived - st.capture_started_ms.load());
 
-                            if (!latch_still_mode || !has_latched_staging) {
+                            if (st.hybrid || gpu) {
+                                const int index=requested_preset(false);
+                                auto& hs=sess_tel.hybrid;
+                                const auto focus=st.live_focus();
+                                const char* unsupported=nullptr;
+                                if (!st.hybrid) unsupported="disabled";
+                                else if (!hex.is_unified || !hex.is_teacher || index<0 ||
+                                    index>=int(hex.unified_presets.size()) ||
+                                    hex.unified_presets[index].id!="2x_320_384")
+                                    unsupported="requires unified 320 -> 384";
+                                else if (hex.unified_presets[index].pass1_idx<0 ||
+                                         hex.unified_presets[index].pass2_idx<0 ||
+                                         engine.unified_engines.at(hex.unified_presets[index].pass1_idx)->grid_w()!=320 ||
+                                         engine.unified_engines.at(hex.unified_presets[index].pass1_idx)->grid_h()!=192 ||
+                                         engine.unified_engines.at(hex.unified_presets[index].pass2_idx)->grid_w()!=384 ||
+                                         engine.unified_engines.at(hex.unified_presets[index].pass2_idx)->grid_h()!=224)
+                                    unsupported="grid dimensions do not match";
+                                else if (active_is_dxgi || capture_is_monitor_space || !frame || cw<384 || ch<224 ||
+                                         !want_hdr || td.Format!=LiveHybrid::format)
+                                    unsupported="requires FP16 HDR Window WGC";
+                                else if (!st.enabled.load() || st.sync_mode.load() || requested_passes(false)!=1 ||
+                                         !st.native_mode.load() || st.legacy_async_copy.load() ||
+                                         st.split_present || st.calibrated_idx.load()>=0)
+                                    unsupported="requires manual Native Async on one D3D11 device";
+                                else if (focus.enabled || focus.preview || focus.outline ||
+                                         st.split_mode.load() || st.xray_mode.load() || st.image.load().active() ||
+                                         st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
+                                         st.record_samples.load() || latch_still_mode)
+                                    unsupported="CPU-only view, controls or recording";
+                                configure_output(!unsupported && !hybrid_failed);
+                                if (!unsupported && !swapchain_is_hdr) unsupported="requires HDR presentation";
+                                const float nits=st.hdr_white_nits_override>0 ? st.hdr_white_nits_override :
+                                    float(st.os_sdr_white_nits.load());
+                                const float scale=hexen_hdr::HdrSurfaceParams::from_nits(nits).sdr_white_scale;
+                                if (!unsupported && !hybrid_failed) {
+                                    if (!gpu || !gpu->matches(cw,ch,cx,cy,index,loaded_family_idx,gen,scale)) {
+                                        pipe.flush();
+                                        readbacks.invalidate();
+                                        prev_src_sig.clear();
+                                        has_valid_staging=false;
+                                        try {
+                                            if (!gpu) gpu=std::make_unique<LiveHybrid>(device.Get(),ctx.Get(),hs,
+                                                st.hybrid_check,st.opaque_dxgi ? &warm_shaders : nullptr);
+                                            gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
+                                            if (st.hybrid_early) gpu->enable_wake();
+                                            hs.reason.clear();
+                                        } catch (const std::exception& ex) {
+                                            hs.reason=ex.what();
+                                            hybrid_failed=true;
+                                            std::fprintf(stderr,"[hybrid] CPU fallback: %s\n",ex.what());
+                                        }
+                                    }
+                                    gpu_frame=!hybrid_failed;
+                                }
+                                if (!gpu_frame) {
+                                    if (opaque_chain) configure_output(false);
+                                    if (!hybrid_failed && unsupported) hs.reason=unsupported;
+                                    ++hs.fallback;
+                                    if (gpu) {
+                                        gpu.reset(); pipe.flush(); prev_src_sig.clear();
+                                        has_valid_staging=false;
+                                    }
+                                }
+                            } else configure_output(false);
+                            st.opaque_active=opaque_chain;
+                            st.hybrid_active=gpu_frame;
+                            if (gpu_frame) {
+                                if (sess_enabled) copy_at=now_ms();
+                                const auto& pair=hex.unified_presets[gpu->preset];
+                                gpu->poll(*engine.unified_engines[size_t(pair.pass1_idx)],
+                                          *engine.unified_engines[size_t(pair.pass2_idx)],pool);
+                                gpu->sample(src_tex.Get(),t_frame0,capture_lead);
+                                staged_source=gpu->last;
+                                mapped_at=last_frame_ms=now_ms();
+                                stage.copy=copy_at?mapped_at-copy_at:0;
+                                if (sess_enabled && sess_tel.requested_at.size()<90000)
+                                    sess_tel.requested_at.emplace(t_frame0,t_frame0);
+                            } else if (!latch_still_mode || !has_latched_staging) {
                                 const D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx + cw), UINT(cy + ch), 1};
                                 if (sess_enabled) copy_at=now_ms();
                                 if (async_readback) {
                                     hexen::ReadbackStamp stamp{t_frame0,captured_source_ms,wait_end-wait_begin,
                                         t_frame0-wait_end,0,tr.screen_x,tr.screen_y,tr.width,tr.height,tr.crop_x,tr.crop_y};
                                     stamp.pre_wait=gate_wait;
-                                    if (FAILED(readbacks.submit(device.Get(),ctx.Get(),src_tex.Get(),box,stamp)))
+                                    stamp.submit_start=copy_at;
+                                    if (FAILED(readbacks.submit(device.Get(),ctx.Get(),src_tex.Get(),box,stamp,handoff)))
                                         readbacks.disable();
                                     else if (sess_enabled) readbacks.record_copy(now_ms()-copy_at);
                                 }
@@ -7916,62 +8297,78 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                 }
                             }
-                            // Release capture surface immediately so DWM/game swapchains never stall!
-                            close_winrt(frame);
+                            // WGC owns the source until the last GPU read is submitted.
+                            // The direct path releases it before Present1.
+                            if (!gpu_frame) close_winrt(frame);
                             dxgi_dup.release_frame();
-                            if (async_readback && readbacks.enabled() && readbacks.trace.clock)
+                            if (!gpu_frame && async_readback && readbacks.enabled() && readbacks.trace.clock)
                                 readbacks.observe_trace();
                         }
 
-                        const double before_map=sess_enabled ? now_ms() : 0;
-                        if (readback_wake && !readbacks.enabled()) continue;
-                        const bool ring_map=async_readback && readbacks.enabled() && !use_latched_staging_only;
-                        if (ring_map) {
+                        if (!gpu_frame) {
+                            const double before_map=sess_enabled ? now_ms() : 0;
+                            if (readback_wake && !readbacks.enabled()) continue;
+                            const bool ring_map=async_readback && readbacks.enabled() && !use_latched_staging_only;
                             hexen::ReadbackStamp stamp;
-                            HRESULT hr=readbacks.take(ctx.Get(),staging,mapped,stamp);
-                            if (hr!=S_OK) {
-                                if (FAILED(hr) || readbacks.overdue(now_ms())) readbacks.disable();
-                                continue;
+                            if (ring_map) {
+                                HRESULT hr=readbacks.take(ctx.Get(),staging,mapped,stamp);
+                                if (hr!=S_OK) {
+                                    if (FAILED(hr) || readbacks.overdue(now_ms())) readbacks.disable();
+                                    continue;
+                                }
+                                if (gen!=st.target_generation.load() || !st.needs_frames() || !st.should_capture.load() ||
+                                    stamp.x!=tr.screen_x || stamp.y!=tr.screen_y || stamp.w!=tr.width || stamp.h!=tr.height ||
+                                    stamp.crop_x!=tr.crop_x || stamp.crop_y!=tr.crop_y) {
+                                    ctx->Unmap(staging.Get(),0);
+                                    has_valid_staging=false;
+                                    continue;
+                                }
+                                has_valid_staging=true;
+                                // Charge queue residence to this capture, including its correction age.
+                                staged_source=t_frame0=stamp.arrival;
+                                captured_source_ms=stamp.source;
+                                capture_lead=SessionTelemetry::capture_lead(captured_source_ms,t_frame0);
+                                wait_end=t_frame0-stamp.acquire;
+                                wait_begin=wait_end-stamp.wait;
+                                copy_at=t_frame0;
+                                stage.copy=stamp.copy;
+                                stage.pre_wait=stamp.pre_wait;
+                            } else {
+                                hr_check(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map staging");
                             }
-                            if (gen!=st.target_generation.load() || !st.needs_frames() || !st.should_capture.load() ||
-                                stamp.x!=tr.screen_x || stamp.y!=tr.screen_y || stamp.w!=tr.width || stamp.h!=tr.height ||
-                                stamp.crop_x!=tr.crop_x || stamp.crop_y!=tr.crop_y) {
-                                ctx->Unmap(staging.Get(),0);
-                                has_valid_staging=false;
-                                continue;
+                            last_frame_ms = mapped_at = now_ms();
+                            if (ring_map && (sess_enabled || st.balance_tail))
+                                readbacks.refresh_budget.mapped(t_frame0-stage.pre_wait,mapped_at,sess_tel.readbacks);
+                            if (ring_map && sess_tel.redraw_study.start)
+                                sess_tel.redraw_study.mapped(mapped_at,staged_source);
+                            if (ring_map && readbacks.trace.clock) {
+                                readbacks.trace.finish(sess_tel.readbacks,t_frame0,captured_source_ms,callback_at);
+                                readbacks.trace_cpu(ctx.Get());
                             }
-                            has_valid_staging=true;
-                            // Charge queue residence to this capture, including its correction age.
-                            staged_source=t_frame0=stamp.arrival;
-                            captured_source_ms=stamp.source;
-                            capture_lead=SessionTelemetry::capture_lead(captured_source_ms,t_frame0);
-                            wait_end=t_frame0-stamp.acquire;
-                            wait_begin=wait_end-stamp.wait;
-                            copy_at=t_frame0;
-                            stage.copy=stamp.copy;
-                            stage.pre_wait=stamp.pre_wait;
-                        } else {
-                            hr_check(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map staging");
+                            if (sess_enabled) {
+                                stage.map=mapped_at-before_map;
+                                if (!ring_map) stage.copy=copy_at ? before_map-copy_at : 0;
+                                stage.readback=copy_at ? mapped_at-t_frame0 : 0;
+                                stage.request_to_map=stage.readback+stage.pre_wait;
+                                if (ring_map && st.completion_probe && sess_tel.readbacks.completions.size()<90000) {
+                                    const double sample=st.power_sample_ms.load();
+                                    const auto id=capture_adapter.AdapterLuid;
+                                    const double observed=stamp.observed;
+                                    sess_tel.readbacks.markers.push_back({stamp.submit_start,stamp.submit_start+stage.copy,
+                                        mapped_at,stamp.first,stamp.last,stamp.hz,GetCurrentThreadId(),id.LowPart,id.HighPart});
+                                    sess_tel.readbacks.completions.push_back({
+                                        (mapped_at-sess_tel.start_ms)*.001,stage.readback,stage.copy,
+                                        observed>=t_frame0 && observed<=mapped_at ? observed-t_frame0 : -1.,
+                                        stage.map,st.live_soc_watts.load(),st.live_npu_watts.load(),
+                                        st.live_npu_ms.load(),sample>0 ? mapped_at-sample : -1.,
+                                        st.thermal_state.load(),st.live_ac.load()});
+                                }
+                                if (ring_map && sess_tel.requested_at.size()<90000)
+                                    sess_tel.requested_at.emplace(t_frame0,t_frame0-stage.pre_wait);
+                            }
+                            src_ptr = static_cast<const uint8_t*>(mapped.pData);
+                            src_pitch = int(mapped.RowPitch);
                         }
-                        last_frame_ms = mapped_at = now_ms();
-                        if (ring_map && (sess_enabled || st.balance_tail))
-                            readbacks.refresh_budget.mapped(t_frame0-stage.pre_wait,mapped_at,sess_tel.readbacks);
-                        if (ring_map && sess_tel.redraw_study.start)
-                            sess_tel.redraw_study.mapped(mapped_at,staged_source);
-                        if (ring_map && readbacks.trace.clock) {
-                            readbacks.trace.finish(sess_tel.readbacks,t_frame0,captured_source_ms,callback_at);
-                            readbacks.trace_cpu(ctx.Get());
-                        }
-                        if (sess_enabled) {
-                            stage.map=mapped_at-before_map;
-                            if (!ring_map) stage.copy=copy_at ? before_map-copy_at : 0;
-                            stage.readback=copy_at ? mapped_at-t_frame0 : 0;
-                            stage.request_to_map=stage.readback+stage.pre_wait;
-                            if (ring_map && sess_tel.requested_at.size()<90000)
-                                sess_tel.requested_at.emplace(t_frame0,t_frame0-stage.pre_wait);
-                        }
-                        src_ptr = static_cast<const uint8_t*>(mapped.pData);
-                        src_pitch = int(mapped.RowPitch);
                     }
 
                     const bool frame_is_hdr = !using_test_synth && swapchain_is_hdr;
@@ -8015,7 +8412,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         stage.wait=wait_end-wait_begin;
                         stage.acquire=std::max(0.,t_frame0-wait_end-stage.pre_wait);
                         stage.compose=composition;
-                        stage.host=upload_at-mapped_at-composition;
+                        stage.host=upload_at-mapped_at-(gpu_frame?0:composition);
                         stage.upload=present_at-upload_at;
                         stage.present=end-present_at;
                         stage.dispatch=end-t_frame0;
@@ -8088,7 +8485,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open,
                         neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()
                     };
-                    if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || prev_src_sig.empty()) {
+                    if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || (prev_src_sig.empty() && !gpu_frame)) {
                         if (hex.is_unified && (engine.foveated_preset>=0 ||
                                                (cur_cfg_key.foveation.enabled && (sync_now || foveated::first_only(cur_cfg_key.foveation.pair))))) {
                             pipe.flush();
@@ -8124,7 +8521,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     size_t sig_changed_samples = 0;
                     int sig_max_diff = 0;
                     bool pixels_unchanged = false;
-                    if (use_latched_staging_only && !latch_still_mode && prev_src_sig.size() == sig_bytes &&
+#ifdef HEXEN_SCANOUT_LAB
+                    if (st.scanout && (!gpu_frame || !scanout || sync_now || lens_only))
+                        throw std::runtime_error("Scanout test lost Window WGC Hybrid route");
+#endif
+                    if (gpu_frame) {
+                        // UI state can change during capture. Drop the input
+                        // instead of sending a missing map to CPU composition.
+                        if (lens_only || !use_native || sync_now || recording || split_mode_cur || xray_mode_cur ||
+                            pv.image.active() || passes!=1 || dispatched_preset!=gpu->preset ||
+                            cur_cfg_key.foveation.enabled || engine.foveated_preset>=0 ||
+                            hdr_params.sdr_white_scale!=gpu->white || gen!=st.target_generation.load()) {
+                            gpu->source.Reset(); close_winrt(frame); continue;
+                        }
+                    } else if (use_latched_staging_only && !latch_still_mode && prev_src_sig.size() == sig_bytes &&
                         cur_cfg_key.same_infer_cfg(prev_cfg_key)) {
                         pixels_unchanged = true;
                     } else if (fast_host && !latch_still_mode && prev_src_sig.size() == sig_bytes &&
@@ -8186,7 +8596,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
                     }
-                    if (st.audit_pan && sess_enabled && !use_latched_staging_only &&
+                    if (!gpu_frame && st.audit_pan && sess_enabled && !use_latched_staging_only &&
                         prev_src_sig.size()==sig_bytes && cur_cfg_key.same_infer_cfg(prev_cfg_key)) {
                         const int shift=pixels_unchanged ? 0 : hexen::PanAudit::direction(
                             prev_src_sig.data(),cur_src_sig.data(),int(sig_nx),int(sig_ny));
@@ -8204,7 +8614,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     } else if (view_only_recompose) {
                         prev_cfg_key = cur_cfg_key;
                     } else {
-                        prev_src_sig.swap(cur_src_sig);
+                        if (!gpu_frame) prev_src_sig.swap(cur_src_sig);
                         prev_cfg_key = cur_cfg_key;
                         identical_streak = 0;
                     }
@@ -8267,7 +8677,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             use_latched_staging_only && !active_is_dxgi &&
                             !latch_still_mode && frame_is_still && first_present_committed && !recording);
                         const bool quiescent_drain_only = drain_only || ((!recording && first_present_committed && identical_streak >= 2) || want_recompose_existing);
-                        if (quiescent_drain_only) note_npu_idle();
+                        if (quiescent_drain_only || (gpu_frame && gpu->offered && gpu->ready)) note_npu_idle();
                         else idle_timer.reset();
                         const bool legacy_cp_disp = st.legacy_async_copy.load(std::memory_order_relaxed);
                         const bool need_settle_wait = (!drain_only && !recording && !want_recompose_existing && identical_streak == 1);
@@ -8282,7 +8692,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             const auto& pr = engine.working(cur_preset);
                             out_gidx_for_cur = (pr.is_2x && pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
                             mixed_res_2x = (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx);
-                            if (!quiescent_drain_only) {
+                            if (gpu_frame) {
+                                pack_ms=mapped_at-t_frame0;
+                            } else if (!quiescent_drain_only) {
                                 if (readback.budget) {
                                     sampled_capture=t_frame0;
                                     sampled_cfg=cur_cfg_key;
@@ -8348,7 +8760,40 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         bool got_new_ready = false;
                         double disp_lk_us = 0.0;
                         uint64_t disp_step_bytes = 0;
-                        if (can_nocopy_cur_proxy) {
+                        if (gpu_frame) {
+                            auto& hs=sess_tel.hybrid;
+                            const bool send=gpu->ready && !gpu->offered;
+                            {
+                                std::lock_guard<std::mutex> lock(pipe.mu);
+                                if (pipe.err) std::rethrow_exception(pipe.err);
+                                if (pipe.ready_effect && pipe.ready_effect->ready_seq>pipe.disp_seq) {
+                                    pipe.mark_taken();
+                                    pipe.disp_effect=pipe.ready_effect;
+                                    pipe.disp_out_gidx=pipe.disp_effect->out_gidx;
+                                    pipe.disp_seq=pipe.disp_effect->ready_seq;
+                                    pipe.disp_capture_ms=pipe.disp_effect->capture_ms;
+                                    pipe.disp_capture_lead_ms=pipe.disp_effect->capture_lead_ms;
+                                    ++pipe.fresh_effects_consumed;
+                                    got_new_ready=true;
+                                }
+                                cur_eff=pipe.disp_effect;
+                                disp_gidx=out_gidx_for_cur;
+                                front_ms=pipe.last_front_ms;
+                                hex_ms=pipe.last_hex_ms;
+                                back_ms=pipe.last_back_ms;
+                                if (send) offer_hybrid(temporal);
+                            }
+                            if (send) pipe.cv_in.notify_one();
+                            have_edit=gpu->ready && cur_eff && cur_eff->out_gidx==disp_gidx &&
+                                cur_eff->proxy.size()==384*224*3 && cur_eff->edit.size()==384*224*3;
+                            aligned.accept=false;
+                            if (have_edit) {
+                                aligned=pipe.alignment.align(*engine.unified_engines[size_t(disp_gidx)],
+                                    cur_eff->proxy,cur_eff->edit,gpu->second,local_motion,pool,sess_enabled,
+                                    st.regional_motion?&hs:nullptr);
+                            }
+                            shift_precomputed=true;
+                        } else if (can_nocopy_cur_proxy) {
                             const bool micro_activity_skip_submit =
                                 !pixels_unchanged && sig_changed_samples > 0 &&
                                 (sig_changed_samples * 125 < total_sig_samples) && sig_max_diff <= 28 &&
@@ -8359,10 +8804,25 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 hex.is_unified && !micro_activity_skip_submit &&
                                 (st.force_elastic_sync || (!recording && !using_test_synth));
                             const double eff_cap_hz = st.effective_cap_hz();
-                            const double elastic_wait_ms = elastic_ctrl.compute_micro_deadline_ms(
+                            double elastic_wait_ms = elastic_ctrl.compute_micro_deadline_ms(
                                 elastic_live_disp, pipe.is_producer_idle(), thermal_gov.state, eff_cap_hz,
                                 pipe.next_expected_work_ms.load(std::memory_order_relaxed));
+                            // The retained redraw already showed the last correction.
+                            // When the next image maps quickly, give its own inference
+                            // the remaining budget instead of displaying that edit twice.
+                            bool joined=false;
+                            if (st.join_after_redraw && elastic_live_disp && elastic_wait_ms<=0 &&
+                                readback.stall && readbacks.limited() && sess_tel.prior_redraw &&
+                                !active_is_dxgi && !lens_only && !use_latched_staging_only &&
+                                !recording && !using_test_synth && pipe.can_join_frame()) {
+                                elastic_wait_ms=hexen::RefreshBudget::join_budget(now_ms()-last_present_wall_ms,
+                                    pipe.next_expected_work_ms.load(std::memory_order_relaxed));
+                                joined=elastic_wait_ms>0;
+                                if (joined) ++sess_tel.admission.joins;
+                            }
 
+                            // No speculative wait in the overlap experiment.
+                            if (st.overlap_inference) elastic_wait_ms=0;
                             if (elastic_wait_ms > 0.0) {
                                 // Elastic Sync: producer is idle and active preset fits inside this frame's
                                 // micro-deadline. Submit Frame N FIRST and wait up to `elastic_wait_ms`:
@@ -8420,6 +8880,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     es_hit = (cur_eff && cur_eff->source_seq == es_seq &&
                                               !cur_eff->edit.empty() && !cur_eff->proxy.empty());
                                     if (es_hit) ++pipe.elastic_sync_hits;
+                                    if (joined && es_hit) ++sess_tel.admission.join_hits;
                                     have_edit = (cur_eff && cur_eff->ready_seq > 0 &&
                                                  !cur_eff->edit.empty() && !cur_eff->proxy.empty());
                                     disp_gidx = pipe.disp_out_gidx;
@@ -8434,7 +8895,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         }
                                     }
                                 }
-                                elastic_ctrl.observe_wait_result(es_hit);
+                                if (!joined) elastic_ctrl.observe_wait_result(es_hit);
                                 shift_precomputed = true;
                                 if (have_edit) {
                                     if (es_hit) {
@@ -8461,7 +8922,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             bool have_steady_eff = false;
                             {
                                 std::unique_lock<std::mutex> lk(pipe.mu);
-                                if ((st.temporal_reprojection || local_motion) && !pool.share_cpu())
+                                if (!st.overlap_inference && (st.temporal_reprojection || local_motion) && !pool.share_cpu())
                                     pipe.catch_near_ready(lk, eff_cap_hz);
                                 if (pipe.err) {
                                     auto e = pipe.err; pipe.err = nullptr;
@@ -8624,7 +9085,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
 
-                        if (!have_edit) {
+                        if (!have_edit && !gpu_frame) {
                             if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
                             if (quiescent_drain_only) {
                                 st.quiescent_skips.fetch_add(1, std::memory_order_relaxed);
@@ -8635,97 +9096,102 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
 
                         const double t3 = now_ms();
-                        auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
-                        const std::vector<float>& eff_edit = legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
-                        const std::vector<float>& eff_proxy = legacy_cp_disp ? pipe.disp_proxy : cur_eff->proxy;
-                        if (!shift_precomputed && (!hex.is_unified || disp_gidx == out_gidx_for_cur)) {
-                            // finish_effect publishes the unmodified output-grid sample.
-                            // A repeated signature alone cannot prove source identity.
-                            auto& stats=sess_tel.readbacks;
-                            bool reuse=readback.budget && refresh_during_copy && drain_only &&
-                                got_new_ready && !legacy_cp_disp && !cur_cfg_key.foveation.enabled &&
-                                staged_source>0 && cur_eff->capture_ms==staged_source &&
-                                sampled_capture==staged_source && sampled_cfg==cur_cfg_key &&
-                                sampled_white==hdr_params.inv_white_scale && !stats.proxy_mismatches &&
-                                eff_proxy.size()==size_t(comp_eng.grid_w())*comp_eng.grid_h()*3;
-                            if (quiescent_drain_only && (!reuse || st.readback_profile)) {
-                                if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
-                                else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
-                                if (reuse) {
-                                    ++stats.proxy_checks;
-                                    if (pipe.cur_proxy_copy.size()!=eff_proxy.size() ||
-                                        std::memcmp(pipe.cur_proxy_copy.data(),eff_proxy.data(),eff_proxy.size()*sizeof(float))) {
-                                        ++stats.proxy_mismatches;
-                                        reuse=false;
+                        if (!gpu_frame) {
+                            auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
+                            const std::vector<float>& eff_edit = legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
+                            const std::vector<float>& eff_proxy = legacy_cp_disp ? pipe.disp_proxy : cur_eff->proxy;
+                            if (!shift_precomputed && (!hex.is_unified || disp_gidx == out_gidx_for_cur)) {
+                                // finish_effect publishes the unmodified output-grid sample.
+                                // A repeated signature alone cannot prove source identity.
+                                auto& stats=sess_tel.readbacks;
+                                bool reuse=readback.budget && refresh_during_copy && drain_only &&
+                                    got_new_ready && !legacy_cp_disp && !cur_cfg_key.foveation.enabled &&
+                                    staged_source>0 && cur_eff->capture_ms==staged_source &&
+                                    sampled_capture==staged_source && sampled_cfg==cur_cfg_key &&
+                                    sampled_white==hdr_params.inv_white_scale && !stats.proxy_mismatches &&
+                                    eff_proxy.size()==size_t(comp_eng.grid_w())*comp_eng.grid_h()*3;
+                                if (quiescent_drain_only && (!reuse || st.readback_profile)) {
+                                    if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
+                                    else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                                    if (reuse) {
+                                        ++stats.proxy_checks;
+                                        if (pipe.cur_proxy_copy.size()!=eff_proxy.size() ||
+                                            std::memcmp(pipe.cur_proxy_copy.data(),eff_proxy.data(),eff_proxy.size()*sizeof(float))) {
+                                            ++stats.proxy_mismatches;
+                                            reuse=false;
+                                        }
                                     }
                                 }
-                            }
-                            if (reuse) ++stats.proxy_reuses;
-                            aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
-                                reuse ? eff_proxy : pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
-                        } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
-                        if (frame_is_hdr) {
-                            comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
-                                                          dst_bgra.data(), dst_pitch,
-                                                          aligned.accept ? (strength * aligned.weight) : strength,
-                                                          boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, split_x,
-                                                          pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
-                        } else {
-                            comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
-                                                  dst_bgra.data(), dst_pitch,
-                                                  aligned.accept ? (strength * aligned.weight) : strength,
-                                                  boost, use_native, aligned.dx, aligned.dy, pool, split_x,
-                                                  pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
-                        }
-                        if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
-                            if (split_mode_cur > 0) {
-                                std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
-                                overlay_extras::OverlayPostView clean_pv{};
-                                clean_pv.hud_guard = hud_guard_cur;
-                                clean_pv.surface_lock = pv.surface_lock;
-                                clean_pv.image = pv.image;
-                                clean_pv.xray_mode = xray_mode_cur;
-                                const auto* cpv = (clean_pv.has_post_pass() || clean_pv.image.active() || clean_pv.surface_lock > 0) ? &clean_pv : nullptr;
-                                if (frame_is_hdr) {
-                                    comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
-                                                                  snap_enh.data(), dst_pitch,
-                                                                  strength, boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, 0,
-                                                                  cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
-                                } else {
-                                    comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
-                                                          snap_enh.data(), dst_pitch,
-                                                          strength, boost, use_native, aligned.dx, aligned.dy, pool, 0,
-                                                          cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
-                                }
-                                launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag,
-                                                     frame_is_hdr, hdr_params.inv_white_scale);
+                                if (reuse) ++stats.proxy_reuses;
+                                aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
+                                    reuse ? eff_proxy : pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
+                            } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
+                            if (frame_is_hdr) {
+                                comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                              dst_bgra.data(), dst_pitch,
+                                                              aligned.accept ? (strength * aligned.weight) : strength,
+                                                              boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, split_x,
+                                                              pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
                             } else {
-                                launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag,
-                                                     frame_is_hdr, hdr_params.inv_white_scale);
+                                comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                      dst_bgra.data(), dst_pitch,
+                                                      aligned.accept ? (strength * aligned.weight) : strength,
+                                                      boost, use_native, aligned.dx, aligned.dy, pool, split_x,
+                                                      pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
                             }
-                        }
-                        if (st.capture_first_post_resume_bgra.load(std::memory_order_acquire) &&
-                            got_new_ready && st.capture_first_post_resume_bgra.exchange(false, std::memory_order_acq_rel)) {
-                            std::lock_guard<std::mutex> sg(st.resume_snap_mu);
-                            st.resume_snap_w = cw;
-                            st.resume_snap_h = ch;
-                            st.resume_snap_time_ms = now_ms();
-                            st.resume_snap_source_seq = cur_eff ? cur_eff->source_seq : pipe.disp_seq;
-                            st.resume_snap_ready_seq = pipe.disp_seq;
-                            st.resume_snap_src_bgra.resize(size_t(ch) * size_t(dst_pitch));
-                            for (int ry = 0; ry < ch; ++ry) {
-                                std::memcpy(st.resume_snap_src_bgra.data() + size_t(ry) * size_t(dst_pitch),
-                                            src_ptr + size_t(ry) * size_t(src_pitch), size_t(dst_pitch));
+                            if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
+                                if (split_mode_cur > 0) {
+                                    std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
+                                    overlay_extras::OverlayPostView clean_pv{};
+                                    clean_pv.hud_guard = hud_guard_cur;
+                                    clean_pv.surface_lock = pv.surface_lock;
+                                    clean_pv.image = pv.image;
+                                    clean_pv.xray_mode = xray_mode_cur;
+                                    const auto* cpv = (clean_pv.has_post_pass() || clean_pv.image.active() || clean_pv.surface_lock > 0) ? &clean_pv : nullptr;
+                                    if (frame_is_hdr) {
+                                        comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                                      snap_enh.data(), dst_pitch,
+                                                                      strength, boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, 0,
+                                                                      cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                    } else {
+                                        comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
+                                                              snap_enh.data(), dst_pitch,
+                                                              strength, boost, use_native, aligned.dx, aligned.dy, pool, 0,
+                                                              cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                    }
+                                    launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                         frame_is_hdr, hdr_params.inv_white_scale);
+                                } else {
+                                    launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag,
+                                                         frame_is_hdr, hdr_params.inv_white_scale);
+                                }
                             }
-                            st.resume_snap_dst_bgra = dst_bgra;
+                            if (st.capture_first_post_resume_bgra.load(std::memory_order_acquire) &&
+                                got_new_ready && st.capture_first_post_resume_bgra.exchange(false, std::memory_order_acq_rel)) {
+                                std::lock_guard<std::mutex> sg(st.resume_snap_mu);
+                                st.resume_snap_w = cw;
+                                st.resume_snap_h = ch;
+                                st.resume_snap_time_ms = now_ms();
+                                st.resume_snap_source_seq = cur_eff ? cur_eff->source_seq : pipe.disp_seq;
+                                st.resume_snap_ready_seq = pipe.disp_seq;
+                                st.resume_snap_src_bgra.resize(size_t(ch) * size_t(dst_pitch));
+                                for (int ry = 0; ry < ch; ++ry) {
+                                    std::memcpy(st.resume_snap_src_bgra.data() + size_t(ry) * size_t(dst_pitch),
+                                                src_ptr + size_t(ry) * size_t(src_pitch), size_t(dst_pitch));
+                                }
+                                st.resume_snap_dst_bgra = dst_bgra;
+                            }
+                            if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.disp_inputs,frame_is_hdr?&hdr_params:nullptr);
                         }
-                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.disp_inputs,frame_is_hdr?&hdr_params:nullptr);
                         const double t4 = now_ms();
 
                         pack_ms = ds_ms + front_ms;
                         qnn_ms = hex_ms;
                         dec_ms = back_ms;
                         comp_ms = t4 - t3;
+                        if (comp_ms > 0.2 && comp_ms < 40.0) {
+                            rolling_comp_ewma_ms = 0.85 * rolling_comp_ewma_ms + 0.15 * comp_ms;
+                        }
                         if (st.adaptive_share_cpu && pool.observe_shared_cost(comp_ms, elastic_ctrl.source_period_ms()))
                             ++st.reduced_helper_decisions;
 
@@ -8761,10 +9227,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (cnt > 0) mean_abs_delta = acc / double(cnt);
                         }
 
-                        if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
+                        if (!using_test_synth && !gpu_frame) ctx->Unmap(staging.Get(), 0);
 
                         // Late admission overlaps the previous Present with capture,
                         // inference and CPU composition. Never wait with a mapped input.
+                        const double slot_need=st.slot_probe ? now_ms() : 0;
                         const double admission_begin=refresh_during_copy && (sess_enabled || st.service_budget) &&
                             admission.event && !admission.admitted ? now_ms() : 0.;
                         if (!lens_only && !using_test_synth) {
@@ -8788,13 +9255,55 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 (!st.gate_pressure || readbacks.limited()) && readbacks.allow_upload(st.gate_load);
                             {
                                 ComPtr<ID3D11Texture2D> back;
+#ifdef HEXEN_SCANOUT_LAB
+                                if (scanout) {
+                                    if (!scanout_back && scanout->acquire(0,scanout_back,scanout_view)!=WAIT_OBJECT_0)
+                                        throw std::runtime_error("No initial scanout buffer");
+                                    back=scanout_back;
+                                } else
+#endif
                                 hr_check(swapchain->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())), "GetBuffer(0)");
                                 if (st.readback_trace) readbacks.trace_upload(ctx.Get());
-                                ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
+                                if (gpu_frame) {
+                                    gpu->finish(back.Get(),have_edit?cur_eff.get():nullptr,aligned,
+                                                boost*strength/255.f,pv.surface_lock,st.regional_motion,hud_guard_cur,
+                                                now_ms(),elastic_ctrl.source_period_ms(),
+                                                front_ms+hex_ms+back_ms,local_motion,scanout_view);
+                                    close_winrt(frame);
+                                    comp_ms=now_ms()-tp0;
+                                    if (gen!=st.target_generation.load() || !st.should_capture.load() || !st.enabled.load()) continue;
+                                } else {
+                                    upload_ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
+                                }
                                 if (mark_gate && !st.gate_after_present) readbacks.mark_upload();
                             }
                             if (sess_enabled || readback.depth==-1) present_at=now_ms();
-                            phr = swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
+                            const UINT present_sync_interval =
+                                (recording || (st.present_mailbox && !st.sync_mode.load(std::memory_order_relaxed))) ? 0u : 1u;
+                            const bool probe=st.presentation_probe && sess_enabled &&
+                                             sess_tel.presentation_samples.size()<90000;
+                            LARGE_INTEGER begin_call{},end_call{};
+                            if (probe) QueryPerformanceCounter(&begin_call);
+#ifdef HEXEN_SCANOUT_LAB
+                            if (scanout) {
+                                phr=scanout->present(++scanout_id);
+                                scanout_back.Reset();
+                                scanout_view.Reset();
+                            } else
+#endif
+                            phr = swapchain->Present1(present_sync_interval, 0, &present_params);
+                            if (probe) {
+                                QueryPerformanceCounter(&end_call);
+                                UINT submitted=0;
+                                HRESULT id_status=swapchain->GetLastPresentCount(&submitted);
+                                DXGI_FRAME_STATISTICS_MEDIA m{};
+                                HRESULT status=probe_media ? probe_media->GetFrameStatisticsMedia(&m) : E_NOINTERFACE;
+                                sess_tel.presentation_samples.push_back({sess_tel.chain_epoch,
+                                    begin_call.QuadPart,end_call.QuadPart,phr,id_status,submitted,status,
+                                    m.PresentCount,m.PresentRefreshCount,m.SyncRefreshCount,
+                                    m.SyncQPCTime.QuadPart,int(m.CompositionMode)});
+                            }
+                            if (phr==S_OK && opaque_chain && gpu_frame) ++sess_tel.opaque_frames;
                             admission.presented();
                             const double tp1_chk = now_ms();
                             if (phr==S_OK && st.gate_hybrid && async_readback && first_present_committed)
@@ -8810,9 +9319,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 // Even a signalled upload can precede an extreme gap.
                                 readbacks.upload_gate.spike(sess_tel.readbacks);
                             }
-                            if (async_readback && !use_latched_staging_only && readback.depth==-1)
+                            if (!gpu_frame && async_readback && !use_latched_staging_only && readback.depth==-1)
                                 readbacks.observe(mapped_at-t_frame0+stage.pre_wait,tp1_chk-present_at);
-                            if (sess_enabled && phr==S_OK && async_readback && readback.stall &&
+                            if (!gpu_frame && sess_enabled && phr==S_OK && async_readback && readback.stall &&
                                 !use_latched_staging_only && readback.depth==-1 && mapped_at>=t_frame0) {
                                 auto& stats=sess_tel.readbacks;
                                 const double cost=mapped_at-t_frame0+stage.pre_wait;
@@ -8915,6 +9424,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (phr==S_OK && !using_test_synth) {
                                 auto& tel=sess_tel;
                                 const auto& event=tel.presents.back();
+                                if (st.slot_probe && !lens_only)
+                                    admission.record_slot(tel.start_ms,t3,slot_need,tp0,
+                                        got_new_ready ? pipe.display_time.published : 0,
+                                        copy_at ? mapped_at : 0,refresh_during_copy,event.distinct_enhanced && qnn_ms>0,
+                                        copy_at ? t_frame0 : 0,got_new_ready ? pipe.display_time : hexen::DeliveryTiming{});
                                 const double gap=(event.t_s-tel.previous_success)*1000.;
                                 if (tel.previous_success>=0 && gap>50 && tel.long_gaps.size()<90000) {
                                     const double base=tel.start_ms+tel.previous_success*1000.;
@@ -9176,7 +9690,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (!lens_only && !using_test_synth) {
                         ComPtr<ID3D11Texture2D> back;
                         hr_check(swapchain->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())), "GetBuffer(0)");
-                        ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
+                        upload_ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
                     }
                     if (sess_enabled) present_at=now_ms();
                     const HRESULT phr = (lens_only || using_test_synth) ? S_OK : swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
@@ -9297,7 +9811,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
                     }
                 }
+#ifdef HEXEN_SCANOUT_LAB
+                if (scanout) scanout->drain();
+#endif
             } catch (const std::exception& rec_ex) {
+#ifdef HEXEN_SCANOUT_LAB
+                if (st.scanout) throw;
+#endif
+                if (st.opaque_active.exchange(false)) {
+                    ++sess_tel.opaque_fallbacks;
+                    opaque_failed=true;
+                }
                 st.dcomp_ready.store(false, std::memory_order_release);
                 st.capture_error(rec_ex.what());
                 PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
@@ -15336,7 +15860,20 @@ int wmain(int argc, wchar_t** argv) {
     int admission_budget=0;
     bool catchup_redraw=false, cooldown_wake=false;
     bool service_budget=false, balance_tail=false;
+    bool completion_probe=false, split_present=false, power_redraw=false;
+    bool capture_priority=false, yield_present=false;
+    bool copy_handoff=false, guard_handoff=false;
+    bool slot_redraw=false;
+    bool slot_probe=false, fresh_first=false;
+    bool join_after_redraw=false;
+    bool overlap_inference=false;
     bool prefer_copy=false;
+    int display_qos_override=-1, present_mailbox_override=-1, adaptive_stall_override=-1;
+    bool presentation_probe=false;
+    bool hybrid=false,hybrid_check=false,regional=true,hybrid_early=false,opaque_test=false;
+#ifdef HEXEN_SCANOUT_LAB
+    bool scanout_test=false;
+#endif
     bool readback_refresh=false, readback_budget=false, readback_whole=false, readback_profile=false;
     int refresh_after_ms=-1;
     int stall_override=-1;
@@ -15664,6 +16201,33 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--service-budget") service_budget=true;
             else if (arg == L"--balance-tail") balance_tail=true;
             else if (arg == L"--prefer-copy") prefer_copy=true;
+            else if (arg == L"--completion-probe") completion_probe=true;
+            else if (arg == L"--split-present") split_present=true;
+            else if (arg == L"--capture-priority") capture_priority=true;
+            else if (arg == L"--yield-present") yield_present=true;
+            else if (arg == L"--copy-handoff") copy_handoff=true;
+            else if (arg == L"--guard-handoff") guard_handoff=true;
+            else if (arg == L"--slot-redraw") slot_redraw=true;
+            else if (arg == L"--slot-probe") slot_probe=true;
+            else if (arg == L"--fresh-first") fresh_first=true;
+            else if (arg == L"--join-after-redraw") join_after_redraw=true;
+            else if (arg == L"--overlap-inference") overlap_inference=true;
+            else if (arg == L"--display-qos") display_qos_override=1;
+            else if (arg == L"--hybrid") hybrid=true;
+            else if (arg == L"--hybrid-verify") hybrid=hybrid_check=true;
+#ifdef HEXEN_SCANOUT_LAB
+            else if (arg == L"--scanout") scanout_test=hybrid=true;
+#endif
+            else if (arg == L"--opaque-dxgi") opaque_test=hybrid=true;
+            else if (arg == L"--hybrid-early") hybrid=hybrid_early=true;
+            else if (arg == L"--no-regional-motion") regional=false;
+            else if (arg == L"--no-display-qos") display_qos_override=0;
+            else if (arg == L"--present-mailbox") present_mailbox_override=1;
+            else if (arg == L"--presentation-probe") presentation_probe=true;
+            else if (arg == L"--no-present-mailbox") present_mailbox_override=0;
+            else if (arg == L"--adaptive-stall") adaptive_stall_override=1;
+            else if (arg == L"--no-adaptive-stall") adaptive_stall_override=0;
+            else if (arg == L"--power-redraw") power_redraw=true;
             else if (arg == L"--audit-pan") audit_pan=true;
             else if (arg == L"--no-readback-stall") stall_override=0;
             else if (arg == L"--readback-budget") readback_budget=readback_refresh=true;
@@ -15988,6 +16552,34 @@ int wmain(int argc, wchar_t** argv) {
         st.catchup_redraw=catchup_redraw;
         st.balance_tail=balance_tail;
         st.prefer_copy=prefer_copy;
+        if ((completion_probe || split_present || power_redraw || copy_handoff || slot_probe || fresh_first || overlap_inference) &&
+            (session_log_path.empty() || session_seconds<=0 || sync_mode || !service_budget ||
+             readback_depth!=-1 || stall_override!=1 || capture_backend==CaptureBackend::Dxgi ||
+             readback_trace || gate_ms>=0 || (power_redraw && !thermal_guard)))
+            throw std::runtime_error("Queue experiments require timed Async WGC with auto depth and service budget");
+        st.completion_probe=completion_probe;
+        if ((capture_priority || yield_present) && (!split_present || (capture_priority && yield_present)))
+            throw std::runtime_error("Select one GPU scheduling hint with --split-present");
+        st.capture_priority=capture_priority;
+        st.copy_handoff=copy_handoff;
+        if (guard_handoff && !copy_handoff) throw std::runtime_error("--guard-handoff requires --copy-handoff");
+        st.guard_handoff=guard_handoff;
+        if (slot_redraw && (!copy_handoff || prefer_copy))
+            throw std::runtime_error("--slot-redraw requires --copy-handoff without --prefer-copy");
+        st.slot_redraw=slot_redraw;
+        if (fresh_first && (slot_redraw || prefer_copy))
+            throw std::runtime_error("Choose only one redraw admission policy");
+        st.slot_probe=slot_probe;
+        st.fresh_first=fresh_first;
+        if (join_after_redraw && !fresh_first)
+            throw std::runtime_error("--join-after-redraw requires --fresh-first");
+        st.join_after_redraw=join_after_redraw;
+        if (overlap_inference && (join_after_redraw || admission_budget!=2 || prefer_copy))
+            throw std::runtime_error("--overlap-inference requires standard 2 ms overlap without a join or copy race");
+        st.overlap_inference=overlap_inference;
+        st.yield_present=yield_present;
+        st.split_present=split_present;
+        st.power_redraw=power_redraw;
         if (prefer_copy && (!service_budget || balance_tail))
             throw std::runtime_error("--prefer-copy needs --service-budget without --balance-tail");
         if ((balance_tail && !service_budget) || (service_budget && !cooldown_wake))
@@ -16091,7 +16683,7 @@ int wmain(int argc, wchar_t** argv) {
         st.folded_strips.store(unified_panel::startup_folds(saved_folds, start_on));
         st.startup_bypass=!start_on;
         st.enabled.store(start_on);
-        st.native_mode.store(native_mode);
+        st.native_mode.store(hybrid && !has_native_arg ? true : native_mode);
         st.sync_mode.store(sync_mode);
         st.mini_panel.store(mini_panel);
         if (compact_panel) st.compact_panel.store(true);
@@ -16152,6 +16744,22 @@ int wmain(int argc, wchar_t** argv) {
         st.admission_budget=manual_readback ? admission_budget : -1;
         st.cooldown_wake=!manual_readback || cooldown_wake;
         st.service_budget=!manual_readback || service_budget;
+        st.display_qos=display_qos_override>=0 ? (display_qos_override!=0) : false;
+        st.hybrid=hybrid; st.hybrid_check=hybrid_check; st.regional_motion=regional;
+        if ((hybrid_early || presentation_probe) && (session_log_path.empty() || session_seconds<=0 || sync_mode))
+            throw std::runtime_error("Hybrid wake and presentation probes require a timed Async session log");
+        st.hybrid_early=hybrid_early;
+        st.opaque_dxgi=opaque_test;
+#ifdef HEXEN_SCANOUT_LAB
+        st.scanout=scanout_test;
+        if (scanout_test && (session_log_path.empty() || session_seconds<=0 || session_seconds>90 ||
+                           use_prefs || sync_mode || (scanout_test && (presentation_probe || opaque_test)) || st.split_present ||
+                           present_mailbox_override>0 || interactive_tray))
+            throw std::runtime_error("Scanout requires a timed, no-prefs Hybrid benchmark");
+#endif
+        st.present_mailbox=present_mailbox_override>=0 ? (present_mailbox_override!=0) : false;
+        st.presentation_probe=presentation_probe;
+        st.adaptive_stall=adaptive_stall_override>=0 ? (adaptive_stall_override!=0) : false;
         st.stall_requested.store(stall_override<0 ? (!manual_readback && st.saved_stall) : stall_override!=0);
         st.wgc_buffers=wgc_buffers;
         st.always_visible.store(always_visible);
@@ -16308,6 +16916,15 @@ int wmain(int argc, wchar_t** argv) {
                 save_overlay_prefs(st);
             };
             hooks.get_stall=[&st] { return st.stall_requested.load(); };
+            hooks.hybrid_state=[&st] {
+                return !st.hybrid.load()?0:!st.hybrid_active.load()?1:st.opaque_active.load()?3:2;
+            };
+            hooks.toggle_hybrid=[&st] {
+                bool on=!st.hybrid.load();
+                st.hybrid.store(on);
+                st.notify_worker();
+                st.set_toast(on?"Hybrid: HDR window, Async Native 320 -> 384":"CPU composition");
+            };
             hooks.set_stall=[&st](bool on) {
                 st.saved_stall=on;
                 st.stall_requested.store(on);

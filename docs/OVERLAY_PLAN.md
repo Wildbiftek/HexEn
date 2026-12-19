@@ -1,6 +1,8 @@
-# HexEn overlay plan
+# HexEn panel and overlay behavior
 
-**Source panel.** The full and Compact views own two capture-excluded windows. The [lens and ticker](../QUICKSTART.md#dockable-lens-and-ticker) both hide in mini mode. Each time the panel opens with full-screen enhancement off, the lens starts docked above the controls at 1×. Only the ticker restores its saved visibility. Use `--start-on` to enable full-screen output at launch.
+**Capture tab.** Hybrid GPU is a session switch. An opaque label means HexEn selected an exact-size buffer. It does not certify a hardware overlay plane. [Mode requirements](../QUICKSTART.md#hybrid-gpu) explain when the player falls back.
+
+**Player panel.** The full and Compact views own two capture-excluded windows. The [lens and ticker](../QUICKSTART.md#dockable-lens-and-ticker) both hide in mini mode. Each time the panel opens with full-screen enhancement off, the lens starts docked above the controls at 1×. Only the ticker restores its saved visibility. Use `--start-on` to enable full-screen output at launch.
 
 The preview requests a real-time pair at 100% strength and 1.75× Boost. It uses the selected pair or the closest available output width, preferring a smaller output on ties and a uniform pair at a given width. A bundle without a real-time pair keeps its available preset. Turning on full-screen enhancement folds the glass. Opening the lens switches to preview mode.
 

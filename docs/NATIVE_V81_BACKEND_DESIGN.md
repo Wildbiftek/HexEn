@@ -1,5 +1,7 @@
 # HexEn — Research Architecture for a Native Distilled Hexagon V81 Backend
 
+This is a feasibility design for a different execution backend. Current installations use the [signed QNN path](BYO_DLSS5_GUIDE.md). No custom DSP installation is needed for Pit Crew.
+
 ## Paired Q/K normalization · signed QNN experiment
 
 The target is one normalization over two adjacent sets of 32-channel

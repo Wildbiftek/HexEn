@@ -435,6 +435,65 @@ static void check_display_controls(const fs::path& root) {
 }
 
 static void check_admission_recovery() {
+    {
+        PresentAdmission::Stats audit;
+        PresentAdmission gate(audit);
+        gate.event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        require_switch(gate.event!=nullptr,"poll test event");
+        gate.acquire(true,now_ms(),false,false,2,nullptr,true);
+        gate.acquire(true,now_ms(),false,false,2,nullptr,true);
+        require_switch(gate.overlapping && !gate.admitted && audit.immediate_checks==1 &&
+                       audit.immediate_busy==1 && !audit.timeouts,"poll spent twice or granted a slot");
+        SetEvent(gate.event);
+        gate.acquire(true,now_ms(),true,false,2,nullptr,true);
+        require_switch(gate.admitted && !gate.overlapping && audit.waits==2 &&
+                       audit.immediate_checks==1,"upload did not acquire the slot exactly once");
+        gate.presented();
+        SetEvent(gate.event);
+        gate.acquire(true,now_ms(),false,false,2,nullptr,true);
+        require_switch(gate.admitted && audit.immediate_checks==2 && audit.immediate_busy==1,
+                       "available permit not retained");
+    }
+    {
+        PresentAdmission::Stats stats;
+        PresentAdmission gate(stats,true);
+        gate.observer=std::make_unique<SlotObserver>();
+        HANDLE dxgi=CreateSemaphoreW(nullptr,2,2,nullptr);
+        require_switch(dxgi!=nullptr,"test slot semaphore");
+        gate.observer->start(dxgi);
+        gate.event=gate.observer->ready;
+        for (int i=0;i<2;++i) {
+            gate.acquire(true,now_ms(),true);
+            require_switch(gate.admitted && gate.try_redraw(),"missing observed permit");
+            gate.presented();
+            require_switch(gate.last_wake>0 && gate.last_wake<=gate.last_present,"bad slot timestamp");
+        }
+        require_switch(!gate.try_redraw(),"observer duplicated a permit");
+        ReleaseSemaphore(dxgi,1,nullptr);
+        gate.acquire(true,now_ms(),true);
+        require_switch(gate.admitted && stats.waits==3 && !stats.fallback,"lost third permit");
+        gate.presented();
+        gate.reset(); // Must cancel even if the next permit never arrives.
+    }
+    {
+        PresentAdmission::Stats audit;
+        PresentAdmission optional(audit);
+        require_switch(!optional.try_redraw(),"missing event granted redraw");
+        optional.event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        require_switch(optional.event!=nullptr,"optional admission event");
+        optional.overlapping=true;
+        require_switch(!optional.try_redraw() && optional.overlapping && !optional.admitted &&
+                       audit.waits==0 && !audit.timeouts,"busy slot consumed a redraw");
+        SetEvent(optional.event);
+        optional.recovering=true;
+        require_switch(!optional.try_redraw(),"redraw consumed recovery signal");
+        optional.recovering=false;
+        require_switch(optional.try_redraw() && optional.try_redraw() && !optional.overlapping &&
+                       audit.waits==1 && audit.overlap_uploads==1 && audit.overlap_ready==1,
+                       "redraw failed to use exactly one slot");
+        optional.presented();
+        require_switch(!optional.try_redraw(),"redraw reused a spent slot");
+    }
     PresentAdmission::Stats stats;
     PresentAdmission gate(stats);
     gate.event=CreateEventW(nullptr,FALSE,FALSE,nullptr);

@@ -1,5 +1,7 @@
 # Preset B attention scheduling on Hexagon V81
 
+Preset B serves as the starting model for the [r13 player](../QUICKSTART.md). This notebook follows its numerical work from feature preparation into the attention graph.
+
 ## Input quantization on Oryon
 
 The fast NEON lift for both model families still evaluates the scaled FP32 value with a fused multiply-add. It now converts to unsigned 32-bit with nearest-even rounding (`FCVTNU`) and narrows with unsigned saturation (`UQXTN`). This removes explicit rounding and two clamps per four lanes. Use `--no-fast-npu-lift` for the reference path.

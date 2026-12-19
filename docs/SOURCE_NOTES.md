@@ -1,13 +1,12 @@
 # Sources inspected on 2026-10-24
 
-Follow-up: the user authorized 310.9.16.0 preset B. The local installed x64 DLL
-was found at Portal RTX `bin/.trex/nvngx_dlssnr.dll` with SHA256
-`2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f`.
-It contains both resource sets. Both were statically extracted and validated;
-the current target and measurements are in `PRESET_B_MEASUREMENTS.md`.
-The old missing-assets statements below describe the initial investigation only.
+This October notebook records early source and model-format research.
+A later local check of build 310.9.16.0 found both preset resources.
+Extraction used static data reads. For the current import procedure see
+[the BYO guide](BYO_DLSS5_GUIDE.md). For the original measurements see
+[the Preset B archive](research/PRESET_B_MEASUREMENTS.md).
 
-Additional pinned sources:
+## Pinned sources
 
 * [SamG-Coder/OpenDLSS-NR-WebCuda at e0b1c7f](https://github.com/SamG-Coder/OpenDLSS-NR-WebCuda/tree/e0b1c7feab41dc9801ebdaa5aaf9a3018d8356bc): inspected `scripts/extract-model.mjs` and `src/dll-model.js`. The unchanged CLI extracted `WEIGHTS_HT` from the local newer DLL; its four static parser tests pass. No DLL execution occurs.
 * [mauri870/DLSSNR-RDNA3 at aa39228](https://github.com/mauri870/DLSSNR-RDNA3/tree/aa3922846437185fbc94eaf62243f2e00d323408): inspected the static PE/weight inspector, old/small descriptors, native plan generation, matrix unpackers and published model hashes. `descriptor-small.json` names the exact local DLL hash. The 31-component preset-B topology shares the block families but has fewer window blocks. The 512-working-resolution shapes and the extra first-level alignment rule were checked against `nr_native_plan.cpp`.

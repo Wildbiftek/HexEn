@@ -1,8 +1,21 @@
 # Game pacing and Preset A experiments
 
+## Which clock matters in r13?
+
+The game submits an image, HexEn receives a capture, Hexagon finishes
+a correction, and Windows presents the overlay. Each stage has its own
+clock. A high overlay rate can include reused corrections. An opaque
+image can hide the game's presentation events from a trace.
+
+Use the [Pit Crew comparison](R13_DISPLAY_LAB.md#opaque-dxgi-candidate)
+for the current player and [presentation ID audit](R13_DISPLAY_LAB.md#why-the-drop-flags-disagree)
+for the limits of drop counts. The older runs below compare CPU schedules.
+The r12 term *hybrid backoff* refers to a timing policy, separate from
+r13's Hybrid GPU compositor.
+
 ## Clair Obscur · Expedition 33
 
-**Early r12 baseline.** The initial build still stuttered. See the [shipped cooldown change](#pending-copies-and-redraw-cooldowns) for the latest measurements. This baseline used a
+**Early r12 baseline.** The initial build still stuttered. See the [shipped cooldown change](#pending-copies-and-redraw-cooldowns) for the final r12 measurements. This baseline used a
 2880 × 1800 HDR window on the X2 Elite Extreme, PRISM x64, Window WGC,
 Preset B 320 → 384, 1.35× boost, Async, Local motion and automatic CPU
 sharing. The thermal governor reported Hot in all four active runs.
@@ -927,6 +940,470 @@ cooldown formula and reports missing matches separately from zero waits.
 .\.venv\Scripts\python.exe -B -m scripts.pacing_report results/pace-game/<second-run> --seconds 20 --rounds 2 --arms wake2 service2 copy2
 ```
 
+### Completion events and thermal limits after r12
+
+**Keep the r12 schedule.** Nine foreground Clair Obscur runs at 2880 × 1800
+HDR used Window WGC, Preset B Async `2x_320_384`, Local Motion and Share CPU.
+Each 20-second run included five seconds of offscreen GPU contention with
+32 copies per batch. Three rounds used forward, reverse and rotated order.
+A separate attempt lost focus before the series and was discarded. All
+nine measured runs passed the strict checks with zero game present drops
+and zero admission timeouts.
+
+The diagnostic `--completion-probe` watches each staging slot's existing
+manual-reset event from an independent sleeping thread. The consumer
+continues without waiting for the observer. Recycled slots use a sequence
+number to reject late observations. A missing observation is recorded as
+−1. These are upper bounds on completion in the host clock domain.
+They include observer wake latency. They cannot separate driver queue
+time, source readiness and GPU execution.
+
+| Schedule | Maps >100 ms / total | Overlay gaps >50 / >100 ms | Fresh/s | Request age p95 ms | Game FPS | SoC W | Gross J/fresh |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| r12 with probe (`meter2`) | 16 / 1,218 | 265 / 7 | 17.75 | 166.16 | 27.34 | 50.02 | 2.82 |
+| Separate presentation device (`split2`) | 21 / 1,208 | 295 / 7 | 17.37 | 173.60 | 27.45 | 49.60 | 2.86 |
+| Power-aware redraw (`eco2`) | 25 / 1,213 | 426 / 7 | 17.31 | 176.68 | 27.19 | 49.79 | 2.88 |
+
+Counts are totals. Other values are means of per-run results. Gross
+energy per fresh correction divides sampled **whole SoC** watts by fresh
+corrections per second for each run. Power readings are deduplicated by
+sample time. The game and other activity contribute to these readings.
+The small differences do not establish battery savings.
+
+- **Where the time goes.** 49 of 668 copies started during the burst
+  exceeded 100 ms from arrival through map (7.34%), versus 13 of 2,971
+  outside (0.44%). Median submission and map calls across the 62 outliers
+  took 0.068 and 0.030 ms. The observer recorded 55 of them, with a
+  median wake at 103.43 ms and 0.041 ms left to map. Eight had over 2 ms
+  left after wake. All eight overlapped a retained redraw. A slow copy can
+  itself trigger a redraw, so overlap alone cannot establish causality.
+- **Thermals.** The Windows processor performance limit dipped to 95%.
+  The preceding sample showed a full limit on 59 of the 62 slow copies.
+  Of all 3,639 maps, 95 lacked a recent preceding processor sample. The
+  reported thermal zones showed no passive limit below 100%, and TZ91
+  reported the same reason bit throughout, including the pre-game check.
+  Zone names do not identify Adreno die temperature. The median rolling
+  QNN times were 17.01 ms on outliers and 16.82 ms otherwise. The player
+  ended every run in Hot, which can be triggered by SoC power alone.
+  The burst had a much stronger association with stalls than the CPU
+  limit. GPU-specific throttling remains unmeasured.
+- **Why neither change shipped.** A second D3D11 device on the same
+  adapter separated presentation from capture but still shared GPU
+  resources. It did not reduce long copies. The power experiment allowed
+  an extra 6 ms for a pending copy to win when the adaptive ring was
+  full and limited, the governor was Hot and a recent sample was at least
+  43 W on AC or 24 W on battery. This reduced redraws from 416 to 398 but
+  increased moderate gaps. Only AC was measured.
+
+The next useful trace would match long copy events to GPU queue dispatch
+and device clock samples in the same window. Keep the no-probe control
+for any promotion run. These diagnostic flags are local development work
+and are absent from the r12 download.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.pace_game --pid <game-pid> --bundle results/r12/b --seconds 20 --gpu-pulse 32 --rounds 3 --thermal-samples --arms meter2 split2 eco2
+.\.venv\Scripts\python.exe -B -m scripts.completion_report results/pace-game/<run>
+```
+
+### Adreno clock and dispatch study
+
+**Local experiments after r12.** Keep the r12 defaults for players.
+For each consumed slot the probe now saves the absolute QPC times of
+copy submission and map, the device LUID, PID and display thread ID.
+With `--readback-profile` it also records the two D3D11 timestamps on the
+same slot, with the disjoint query's frequency. A missing pair stays
+unknown. An independent observer can miss a short completion if the
+display thread maps it first.
+
+The 19.2 MHz **timestamp counter** is distinct from the **engine clock**.
+`--gpu-clock` samples Windows [node performance data](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_node_perfdata)
+on a separate thread at roughly 50 ms intervals. Only node zero on the
+matching adapter is used. The report rejects future samples and readings
+more than two intervals old. It uses the latest preceding sample at
+submission, dispatch when available, and observer wake (or map if the
+observer missed the wake). Short frequency changes can escape observation.
+
+#### Interpreting the two timing sources
+
+The optional `--events` input to `scripts.gpu_clock_report` matches one
+unambiguous queue packet from the submitting PID and thread in the
+submission window. It joins the DMA events by context and sequence,
+rejects missing or preempted packets and requires retirement by observed
+completion. A mismatched recording or zero matches fails the join.
+**Only these matches measure Windows DMA dispatch.** Reprocessing the
+earlier Clair Obscur trace yielded 64 slow matched samples with mean
+53.73 ms before DMA start and 0.54 ms from DMA start to stop. That
+recording had no simultaneous engine clock samples.
+
+Without kernel tracing, bound the time to the marker immediately before
+the copy. Convert GPU ticks to milliseconds and intersect the possible
+offsets for the session. Each offset must put the first marker after
+host submission begins and the second before observed completion. Reject
+a changing timestamp frequency, empty intersection, or uncertainty above
+5 ms. These estimates assume a stable clock domain across samples. They
+can include earlier queued work and dependencies. They do not establish
+DMA start or effective transfer bandwidth.
+
+#### Synthetic findings
+
+26 instrumented 2880 × 1800 HDR Window WGC passes used the x64 scrolling
+DX11 target, Async B 320 → 384 and Local Motion. They include six sustained
+bandwidth runs, six transitions, six runs with a separate 96-copy pressure
+source, four at 768 copies and four with a compute shader. The largest
+batches and shader pressure are synthetic-only. Independent pulses last
+five seconds with a single outstanding batch. The gameplay runner retains
+its 96-copy ceiling.
+
+- All 12,799 copy samples had clock readings and valid marker bounds. The
+  observed Adreno range was 310–1,850 MHz. All 40 copies taking at least
+  45 ms sampled 1,850 MHz at both ends. Median arrival to map was
+  50.59 ms. Median lower and upper bounds from submission to the first
+  marker were 47.41 and 50.16 ms. For the 32 with independent observation,
+  the median wake-to-map interval was 0.071 ms.
+- The longest copy was 59.5 ms. This is consistent with queue pressure
+  at full sampled clocks. It cannot explain every 100 ms outlier in
+  Clair Obscur. A new combined kernel and clock recording is still
+  needed. Windows denied kernel events under the normal account.
+- A separate comparison disabled timestamp queries, completion observers
+  and clock sampling. Each schedule used three 14-second runs. Series 1
+  and 2 used a five-second, 768-copy pulse. Series 3 used a five-second
+  shader pulse with four compute dispatches per batch. Each row averages
+  the per-run values.
+  The target measures its own Present-return intervals. Compare candidates
+  with the control from the same series.
+
+| Series and schedule | Target FPS | Target p99 ms | Overlay p99 ms | Readback p95 ms | Request age p95 ms | Fresh/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 · r12 | 24.98 | 78.02 | 75.03 | 31.34 | 99.76 | 22.84 |
+| 1 · Split devices | 24.89 | 83.34 | 65.74 | 29.71 | 96.09 | 22.63 |
+| 1 · Split, capture +1 | 25.08 | 83.44 | 64.94 | 27.47 | 94.05 | 22.64 |
+| 2 · r12 | 25.04 | 81.10 | 75.84 | 29.26 | 99.67 | 22.82 |
+| 2 · Split, presentation −1 | 24.99 | 78.24 | 69.83 | 29.43 | 96.88 | 22.72 |
+| 3 · r12 | 25.16 | 77.89 | 73.67 | 29.92 | 99.55 | 22.68 |
+| 3 · Split, presentation −1 | 24.92 | 77.97 | 74.87 | 32.37 | 98.76 | 22.38 |
+
+All hints are scoped to HexEn's temporary DXGI devices on the same
+adapter. Capture keeps the source textures. Presentation owns the
+swapchain and uploads a CPU buffer. No cross-device texture copy is
+required. `isolated2` changes device ownership alone. `priority2` raises
+only the capture device by one step. `yield2` lowers only presentation
+by one step. Each hint is read back and checked at startup. No game
+settings or Windows power plan changes are involved.
+
+Increasing capture priority lowered p95 readback by 12.3% in series 1
+but worsened target p99 by 6.9%. In series 2 the lower presentation
+priority reduced gaps above 80 ms from six to one while increasing gaps
+above 50 ms from 153 to 174. Game and overlay frame times remain separate
+promotion criteria.
+
+The improvement did not generalize to shader pressure in series 3.
+Neither arm had an overlay gap above 80 ms. Lowering presentation
+priority raised the count above 50 ms from 149 to 176, increased p95
+readback and delivered fewer fresh corrections. Keep both priority
+hints restricted to timed diagnostics. A real game should be measured
+with the stock schedule first, using the same clock and completion
+probes. All 47 synthetic runs passed the timing and configuration
+checks with zero presentation admission timeouts.
+
+#### Reproduction
+
+Use the development player after rebuilding. The first command needs no
+game. Substitute `--scene bandwidth --gpu-pulse 768` or
+`--scene bandwidth --shader-pulse 4` for `--scene waves` to isolate the
+two independent pressure sources. For performance comparisons use
+`--arms service2 yield2` and omit `--gpu-clock --readback-profile`.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --scene waves --schedule async --preset 2x_320_384 --hdr auto --seconds 16 --rounds 2 --arms meter2 split2 priority_probe2 --gpu-clock --readback-profile
+$logs = @(Get-ChildItem results/pace-dx11/<run> -Filter '*-meter2.json' | Select-Object -ExpandProperty FullName)
+.\.venv\Scripts\python.exe -B -m scripts.gpu_clock_report @logs
+```
+
+For the combined trace, start the [temporary Windows collector](#reproduce-the-scheduler-trace)
+only with administrator approval. Start the game test from a normal
+terminal once the collector reports both sessions are active. Leave the
+game focused. Run the report after the collector writes a clean trailer.
+Without permission, skip the collector and omit the `--events` argument.
+Zero matched packets means dispatch timing is unavailable.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.pace_game --pid <game-pid> --bundle results/r12/b --arms meter2 --wait-focus 12 --seconds 20 --rounds 2 --gpu-pulse 32 --gpu-clock --thermal-samples --readback-profile
+$logs = @(Get-ChildItem results/pace-game/<run> -Filter '*-meter2.json' | Select-Object -ExpandProperty FullName)
+.\.venv\Scripts\python.exe -B -m scripts.gpu_clock_report --events results/scheduler/<recording>.csv @logs
+```
+
+### Clair Obscur dispatch and completion study
+
+Four 20-second passes used the r12 schedule with instrumentation
+(`meter2`) and isolated capture with a +1 priority hint
+(`priority_probe2`). The second pair reversed the order. All runs used
+2880 × 1800 HDR, Window WGC, Async B 320 → 384, Local Motion and the
+same five-second burst of 32 offscreen copies per batch. The priorities
+affect HexEn's devices only. No game images were saved.
+
+The kernel collector reported no lost events. We matched 1,393 of 1,426
+consumed copies to a unique packet on the display thread. Of 65 copies
+over 100 ms, 59 had a valid dispatch match. The other six remain in the
+wall-time totals. All 59 matched outliers crossed **three game Present
+starts** while queued. The game was running near 23.5 FPS. Counts describe
+overlap with the game's CPU-side Present calls. They cannot establish
+which application, driver operation or dependency held the GPU.
+
+| Arrival through map | Copies | Matched | Median wait to DMA | Median DMA span | Game presents while queued |
+|---|---:|---:|---:|---:|---|
+| Under 45 ms | 966 | 953 | 31.39 ms | 1.04 ms | 287 crossed zero, 666 crossed one |
+| 45–100 ms | 395 | 381 | 71.67 ms | 1.00 ms | 19 crossed one, 362 crossed two |
+| Over 100 ms | 65 | 59 | 112.81 ms | 0.99 ms | All 59 crossed three |
+
+Median packet retirement to observed completion was 0.032 ms for the
+matched outliers. Across all 65 long copies the display thread spent a
+median 0.086 ms ready but waiting for CPU time after wake-up, and
+0.43 ms preempted between submission and map. These CPU intervals
+overlap the GPU wait. The clock sampler reported 1,850 MHz for every
+matched dispatch. There was no sampled frequency drop to explain the
+stall. Sampling every 50 ms can miss short changes, and node frequency
+does not measure GPU temperature or memory pressure.
+
+Of 287 copies that started during the injected GPU bursts, 40 (13.94%)
+exceeded 100 ms. Outside the bursts it was 25 out of 1,139 (2.19%).
+The preceding Windows processor limit was full on 63 of 65 outliers,
+reduced on one and missing on one. This sample supports GPU queue
+contention as a cause of long waits, without ruling out other causes.
+
+The control had 32 long copies and the priority experiment had 33.
+Median queue time on their matched long copies was 112.35 and 113.04 ms,
+respectively. The priority experiment also had one recovered presentation
+timeout. Keep stock priority. To reproduce the Present counts, supply
+`--game-pid <pid>` to `scripts.gpu_clock_report` alongside `--events`
+and the logs from the same recording. The report validates the matching
+PresentMon CSV and counts game Present starts after packet submission
+through dispatch, excluding uncovered edges. Use `--admission-study`
+on the completion report to include recovered waits in a diagnostic
+series. Strict comparisons continue to reject timeouts.
+
+#### Earlier copy submission
+
+The new diagnostic path lets a ready WGC frame use the other staging
+slot **only once the preceding copy has signalled**. The player submits
+the new copy before mapping the completed input and composing its
+output. The newest completed input wins as usual. There is no additional
+wait for WGC. The pressure limit remains one unfinished GPU copy.
+A completed texture may still be awaiting consumption in the second
+slot. Reuse now restarts the spare's 60-frame idle counter.
+
+The following tests disabled the independent observer, timestamp
+queries, kernel tracing and frequency sampling. All used the same game
+settings and burst as above. Compare each candidate only with the
+control in its own series. Performance drifted between series. Counts
+are totals, rates and percentiles are averaged across runs. All reported
+timeouts recovered, but any timeout disqualifies a change from promotion.
+
+| Schedule | Game FPS | Game p99 ms | Overlay p99 ms | Gaps >100 ms | Request age p95 ms | Fresh/s | Timeouts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 · r12 | 24.05 | 53.55 | 82.31 | 8 | 170.29 | 16.10 | 0 |
+| 1 · Early copy | 23.87 | 49.49 | 100.16 | 28 | 162.92 | 16.86 | 2 |
+| 2 · r12 | 27.16 | 43.55 | 79.45 | 6 | 170.49 | 18.00 | 0 |
+| 2 · Guarded | 26.85 | 53.84 | 75.45 | 2 | 155.63 | 17.36 | 0 |
+| 2 · Split devices | 28.51 | 42.79 | 87.47 | 8 | 151.52 | 18.34 | 1 |
+| 3 · r12 | 28.86 | 41.62 | 85.90 | 10 | 167.25 | 18.48 | 0 |
+| 3 · Slot-aware split | 28.44 | 42.50 | 101.89 | 19 | 142.46 | 18.49 | 1 |
+
+Series 1 used three pairs. The original `handoff2` experiment exposed
+297 spare texture releases across 556 early submissions. Releasing a
+recently used spare caused unnecessary allocation churn. The fixed
+policy, tested in series 2 and 3, retains the spare until 60 consecutive
+limited observations without another handoff.
+
+Series 2 used two rounds of three schedules. `safe_handoff2` required a
+secured presentation slot and held off for six observations after a
+65 ms readback or an 8 ms Present. It triggered just eight handoffs,
+all in one run. Its results give little evidence of an effect.
+`split_handoff2` used independent capture and presentation devices.
+It made 503 handoffs without releasing the spare. Request age improved,
+but overlay gaps over 80 ms increased from 11 to 32.
+
+Series 3 repeated three pairs with `slot_handoff2`. The player checks
+for a presentation slot without blocking before composing a retained
+redraw. If the slot is busy the correction stays available, and the
+display thread waits on the pending copy. Fresh frames still need
+normal presentation admission. No priority hint is used.
+
+The last candidate deferred 84 optional redraws, made 778 early
+submissions and released no spare textures during the runs. Request age
+fell 14.8% at p95. This came with 55 gaps over 80 ms versus 20, one
+dropped game present versus zero and 0.79 CPU cores versus 0.71.
+**Keep the r12 schedule.** These options require a timed Async WGC
+session. They do not change normal playback or per-game preferences.
+
+A separate synthetic control could not collect enough target timestamps
+while the game was in front. It is excluded. For the next comparison
+measure the time from the last successful Present to the first available
+slot separately for fresh frames and redraws. This can distinguish a
+late slot from an idle slot that HexEn missed while awaiting a copy.
+Do not improve correction age at the expense of longer display gaps.
+
+### Presentation slots and fresh corrections
+
+**Keep the r12 default.** In four traced control passes, all 601
+optional redraws delivered a new correction on a retained image. The next
+presentation used a newer capture but repeated the correction in all
+601 cases. None of those following presentations spent 8 ms or more
+waiting for a presentation slot after composition. The data do not show
+the redraw routinely blocking a fresh correction. They show that the
+next image often arrives before its own correction is available.
+
+The optional `--slot-probe` makes one worker the sole waiter on the
+DXGI frame-latency handle. It timestamps a permit and transfers it
+once to the display thread. It rearms after a presentation that consumed
+a permit. Its timestamp includes wake latency and bounds slot availability
+from above. The report measures all offsets from the previous Present
+return. It distinguishes a slot arriving after composition from an
+available slot waiting for work. The observer itself adds a thread wake,
+so only compare schedules with matching instrumentation.
+
+Across two reversed pairs per experiment, the controls recorded 17
+redraws where the slot arrived at least 8 ms after it was needed.
+Twelve of those redraws had a presentation gap over 80 ms. The two
+experimental schedules recorded zero such waits. Long gaps still
+occurred while waiting for a capture. The second experiment delivered
+a fresh correction on 217 of 267 presentations following a redraw,
+compared with zero of 304 in its paired control.
+
+- `fresh2` checks for a finished copy before and after claiming a
+  presentation slot on the full ring. If the newer image wins, the
+  correction and any claimed slot stay available for the normal path.
+  A busy slot defers the optional redraw without blocking on DXGI.
+  Fresh image uploads still use ordinary admission.
+- `join2` adds a bounded wait for the new image's own correction after
+  a redraw. It uses the existing Elastic Sync path only when enabled,
+  under readback pressure, with an idle producer and no unseen edit.
+  Predicted work must fit within 21 ms and the time remaining before
+  42 ms since Present. This reserves 8 ms of a nominal 50 ms interval
+  for composition and upload. A miss falls back to Async alignment.
+
+#### Confirmation with the observer off
+
+Clair Obscur, 2880 × 1800 HDR, Async B 320 → 384, Window WGC, Local
+Motion and Share CPU. Each series used three 20-second pairs with one
+five-second 32-copy GPU pulse per pass. Counts are totals. Rates and
+percentiles are means of the three per-run values. Compare within each
+series. All 20 measured passes, including eight diagnostics, had zero
+presentation timeouts and zero dropped game presents. One launch lost
+focus before any measurement and was restarted.
+
+| Series and policy | Game FPS | Game p99 ms | Overlay p99 ms | Gaps >80 / >100 ms | Correction age p50 ms | Fresh/s | CPU cores |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 · r12 | 29.23 | 41.06 | 87.62 | 26 / 6 | 98.46 | 18.66 | 0.68 |
+| 1 · Busy-slot check | 29.32 | 40.23 | 81.52 | 18 / 14 | 98.55 | 18.60 | 0.69 |
+| 2 · r12 | 28.91 | 41.77 | 76.39 | 17 / 4 | 97.68 | 18.83 | 0.69 |
+| 2 · Post-redraw wait | 28.72 | 48.01 | 94.73 | 31 / 14 | 83.72 | 18.85 | 0.63 |
+
+The first candidate deferred 14 redraws. The second matched 348 of
+352 attempted same-image corrections. It lowered median correction age
+and CPU use, but worsened both game and overlay tail latency. Both
+schedules remain restricted to logged development runs. The next
+useful experiment is to overlap inference with already unavoidable
+waiting, without extending the frame deadline to wait for the NPU.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.pace_game --pid <game-pid> --bundle results/r12/b --seconds 20 --gpu-pulse 32 --rounds 2 --arms watch2 fresh_watch2
+.\.venv\Scripts\python.exe -B -m scripts.slot_report results/pace-game/<run>
+.\.venv\Scripts\python.exe -B -m scripts.pace_game --pid <game-pid> --bundle results/r12/b --seconds 20 --gpu-pulse 32 --rounds 2 --arms watch2 join_watch2
+.\.venv\Scripts\python.exe -B -m scripts.slot_report results/pace-game/<run> --candidate join_watch2
+.\.venv\Scripts\python.exe -B -m scripts.pace_game --pid <game-pid> --bundle results/r12/b --seconds 20 --gpu-pulse 32 --rounds 3 --arms service2 join2
+.\.venv\Scripts\python.exe -B -m scripts.pacing_report results/pace-game/<run> --seconds 20 --rounds 3 --arms service2 join2
+```
+
+### Can inference finish while a presentation slot is busy?
+
+**Keep r12's `service2` schedule.** The timing-only `flow2` experiment
+replaces the early 2 ms allowance with a single zero-time check. A
+free slot is retained. Otherwise capture, Async inference and CPU
+composition can proceed, with the existing admission check before
+upload. No extra correction wait, queue entry, copy or deadline
+extension is added. The post-redraw join is disabled. This option
+is restricted to benchmark sessions.
+
+[Microsoft's DXGI guide](https://learn.microsoft.com/en-us/windows/uwp/gaming/reduce-latency-with-dxgi-1-3-swap-chains)
+describes the latency tradeoff at depth two. We kept that depth and
+left swap-chain access on the display thread. [Qualcomm's Windows on
+Snapdragon guide, p. 12](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/porting-games-to-windows-on-snapdragon.pdf#page=12)
+describes Adreno's unified memory architecture. We tested copy and
+shader pressure separately and reused the existing staging buffers.
+
+#### Synthetic DX11 results
+
+The emulated x64 test card ran at 2880 × 1800 HDR, Window WGC,
+Async B 320 → 384, Local Motion and Share CPU. These are synthetic
+results only. Each row shows **r12 → experiment** with the slot
+observer off. Trial order alternated. Rates and percentiles are means
+of per-run statistics. Gap counts are totals.
+
+| Load | Pairs × seconds per run | Target FPS | Target p99 ms | Overlay p99 ms | Gaps >100 ms | Request age p95 ms | Fresh/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Copy burst | 3 × 14 | 21.10 → 21.02 | 286.03 → 291.57 | 213.61 → 227.12 | 51 → 56 | 194.31 → 194.46 | 19.03 → 19.02 |
+| Shader burst | 2 × 14 | 21.28 → 21.03 | 250.09 → 316.67 | 217.00 → 231.55 | 28 → 31 | 171.99 → 195.26 | 19.31 → 18.92 |
+| Alternating load | 2 × 16 | 60.07 → 60.07 | 95.60 → 92.11 | 60.84 → 60.48 | 0 → 0 | 75.62 → 77.67 | 35.91 → 36.00 |
+
+The two burst tests add a five-second offscreen competitor per run.
+Both deliberately drive the target into long stalls. CPU usage fell
+slightly in these trials, but neither burst showed better tail latency.
+Alternating load produced similar rates with slightly older corrections.
+No presentation admission timed out.
+
+#### How much work actually overlapped?
+
+`watch2` and `flow_watch2` log each QNN host call separately for
+corrections taken by the display thread. The report matches a job to
+its original input across presents. It excludes time between passes
+and reports unknown slots separately. Host call durations include
+driver time. The slot observer records a wake, so these measurements
+can overestimate the time a slot was busy.
+
+| Traced load | Schedule | Matched jobs | QNN host ms | During own slot unavailability, ms | During late slot wait, ms | During CPU composition, ms |
+|---|---|---:|---:|---:|---:|---:|
+| Copy, 2 × 14 s | r12 | 504 | 8516 | 6.83 | 1.18 | 1704 |
+| Copy, 2 × 14 s | Experiment | 509 | 8595 | 10.14 | 1.72 | 1712 |
+| Light, 2 × 10 s | r12 | 1148 | 18072 | 0.33 | 0 | 7139 |
+| Light, 2 × 10 s | Experiment | 1146 | 18037 | 0 | 1.66 | 7059 |
+
+The overlap columns describe different windows and can intersect.
+A late wait starts when composition finishes and ends when a slot opens.
+None of the 3,307 observed jobs published by its own input's slot
+signal. In 73 of 75 copy-stress gaps over 100 ms the slot was already
+available when composition began. Across those 75 intervals, 73.3%
+of the elapsed time preceded HexEn acquiring the input it displayed,
+22.6% ran from acquisition to mapping and 4.1% followed mapping.
+These shares include time lost by the synthetic target itself.
+
+In a separate repeat of the two traced copy pairs, the harness kept
+the test card's Present return timestamps on the same QPC clock. This
+repeat produced **no gaps over 100 ms**. The competing GPU workload
+completed fewer batches, so the earlier long stalls remain unattributed.
+None of the additional 1,277 observed jobs beat its own slot signal.
+
+For a closer look at the repeat, `--synthetic --gap-ms 50` applies the
+same shorter threshold to both streams. Of 219 overlay gaps above
+50 ms, 206 included a mapped input. In those intervals, 3.72 of 5.81
+seconds before input acquisition coincided with gaps over 50 ms
+between the target's Present returns. This is correlation, separate
+from a measurement of when the game image reached the display. The
+next test should pair WGC arrival and acquisition timestamps with the
+target under matched levels of GPU pressure.
+
+To reproduce, run the following from the repository root. For the
+traced copy series use `watch2 flow_watch2` and two rounds in the first
+command. Run the report on each completed directory.
+
+```powershell
+$common = @('--schedule','async','--preset','2x_320_384','--hdr','auto')
+.\.venv\Scripts\python.exe -B -m scripts.pace_dx11 @common --scene bandwidth --gpu-pulse 768 --arms service2 flow2 --rounds 3 --seconds 14
+.\.venv\Scripts\python.exe -B -m scripts.pace_dx11 @common --scene bandwidth --shader-pulse 4 --arms service2 flow2 --rounds 2 --seconds 14
+.\.venv\Scripts\python.exe -B -m scripts.pace_dx11 @common --scene waves --arms service2 flow2 --rounds 2 --seconds 16
+.\.venv\Scripts\python.exe -B -m scripts.pace_dx11 @common --scene busy --arms watch2 flow_watch2 --rounds 2 --seconds 10
+.\.venv\Scripts\python.exe -B -m scripts.slot_report results/pace-dx11/<run> --synthetic
+```
+
 ### Waiting before submitting the next capture
 
 The scheduler trace showed long stretches where the display thread
@@ -1668,3 +2145,10 @@ Building directly on the cooperative `Share CPU` policy above:
    - Enables Hexagon V81 `DUTY_CYCLE_MODE` (`dcvsEnable=1, sleepDisable=0, min=SVS2, target/max=MAX`) between Async dispatches instead of holding `PERFORMANCE_MODE` voltage floors continuously.
    - Polls live Windows PDH / HWiNFO SoC watts and rolling QNN latency creep every 2 s during active enhancement (0 polls during parked Bypass), stepping cleanly across `Cool -> Warm (60 Hz NPU ceiling, 250 us FastRPC poll, Share CPU) -> Hot (45 Hz NPU ceiling, 0 us interrupt-driven FastRPC, Share CPU)` with 3 s dwell and hysteresis. Pass `--no-thermal-guard` to disable.
 4. **Guarded pan recovery & out-of-the-box Async launch defaults**: Live Async playback now defaults to `pan::Mode::Guarded` with confidence-weighted strength (`strength * aligned.weight`), and launching `HexEn.exe`, `HexEn.cmd`, or `HexEn.ps1` opens the cleaned control panel with full-screen enhancement immediately enabled in Async **Preset B `2x 320 → 384`**, **1.35× Boost**, **Local motion ON**, and **HUD Guard ON**.
+
+## Next-Generation Frame Pacing Roadmap (Phases 1–3)
+
+See [FRAME_PACING_ROADMAP.md](FRAME_PACING_ROADMAP.md) for the full Windows 11 / WDDM / DXGI / DirectComposition, Qualcomm Adreno X2-90 (UBWC / FlexRender / SGSR), and peer-project synthesis plus the three-phase engineering roadmap:
+
+- **Phase 1 (Implemented, opt-in)**: Adds independently switchable `--display-qos` (MMCSS `"Games"` + `HighQoS` on `run_worker` only, `qos2`), `--present-mailbox` (`Present1(0, 0)` on DWM-composed `FLIP_DISCARD`, `mailbox2`), and `--adaptive-stall` (source-period-scaled stall threshold + `IDCompositionDevice::GetFrameStatistics` VBlank phase snap, `adapt2`, `qos_adapt2`, `phase1_2`). Across 91 total sessions (`22` lock-screen `EcoQoS` + `69` unlocked across `bandwidth`, `gpu-pulse 768`, `shader-pulse 4`, `waves`, and `half-refresh`), all three flags completed with `0` waitable admission timeouts; `qos_adapt2` and `phase1_2` improved moderate/wave contention (`gap_p95` `-3.7%`, `>50 ms` `-14%` to `-35%`, `admission_p95` `0.00 ms`), whereas `service2` retained lower worst-1% tail (`gap_p99` and `target_p99`) during heavy GPU copy/compute saturation. All three Phase 1 flags are retained as opt-in CLI controls with `r12` `service2` preserved as default, advancing Phase 2 GPU composition as the primary tail-latency fix.
+- **r13** investigates correction-only display first, together with GPU passthrough, independent 320 and 384 proxy inputs and a shared HDR reconstruction shader. See the [display lab](R13_DISPLAY_LAB.md) for reproduction commands, limitations and measurements.

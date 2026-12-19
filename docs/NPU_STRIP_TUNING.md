@@ -1,5 +1,7 @@
 # Hexagon Swin strip autotuner
 
+This tuner changes schedules at conversion time. To pick an existing model for a game without rebuilding it, use [pipeline calibration](PIPELINE_TUNING.md).
+
 Use [compiler profiling and Q/K scheduling](V81_COMPILER_PROFILE.md) for `--profile`, `--optrace` and the bounded `--norm-budget` search. These diagnostics run separately from the clean promotion checks.
 
 The [fidelity lab](FIDELITY_LAB.md) adds fixed-input attention replay and independent A640 scaling tests. See the [signed V81 study](FIDELITY_RESULTS.md) for the tested sites, timing conditions and rejection reasons.

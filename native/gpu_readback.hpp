@@ -5,6 +5,9 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -133,6 +136,21 @@ struct QueueSample {
 };
 
 struct ReadbackStats {
+    struct Marker {
+        double begin_ms, end_ms, mapped_ms;
+        UINT64 first, last, hz;
+        DWORD thread, luid_low;
+        LONG luid_high;
+    };
+    std::vector<Marker> markers;
+    struct Completion {
+        double mapped_s, arrival_to_map, submit, signal, map, soc, npu, qnn, power_age;
+        int thermal, ac;
+    };
+    std::vector<Completion> completions;
+    uint64_t power_deferrals=0;
+    uint64_t handoffs=0, handoffs_held=0;
+    uint64_t redraws_deferred=0;
     std::vector<QueueSample> trace;
     unsigned trace_failures=0;
     uint64_t submitted=0, consumed=0, superseded=0, invalidated=0, busy=0, fallback=0;
@@ -160,7 +178,8 @@ struct ReadbackStats {
     struct LoadSample { double elapsed, request, wait; int state; };
     std::vector<LoadSample> load_trace;
     uint64_t proxy_reuses=0, proxy_checks=0, proxy_mismatches=0;
-    std::vector<double> gpu_ms, refresh_compose_ms, refresh_upload_ms;
+    uint64_t adaptive_stall_evals=0, adaptive_stall_extensions=0, adaptive_vblank_snaps=0;
+    std::vector<double> gpu_ms, refresh_compose_ms, refresh_upload_ms, adaptive_stall_delays;
 };
 
 // Diagnostic only, with exactly one staging slot. Submit every marker and
@@ -331,12 +350,57 @@ public:
 // Only gates optional redraws while another copy is pending. Never delay a
 // capture, a completed readback or the final still-image drain for this budget.
 struct RefreshBudget {
+    // Only replace an imminent repeat. Reserve eight milliseconds for
+    // composition and upload inside a 50 ms presentation interval.
+    static double join_budget(double elapsed,double predicted) {
+        const double room=std::min(21.,42.-elapsed);
+        return elapsed>=0 && predicted>0 && predicted<=room ? room : 0.;
+    }
+    // In a hot session let a marginally late copy win before doing another
+    // full-frame composition. A fresh sample and an actual power floor are
+    // required. The extra wait ends immediately on copy completion.
+    static bool power_limited(double now, double sample, double watts, int ac, bool hot) {
+        return hot && sample>0 && sample<=now && now-sample<3000 &&
+               (ac==0 || ac==1) && watts>=(ac ? 43. : 24.);
+    }
     double resume_ms=0;
     double tracked_request=0, tracked_present=0;
     unsigned tail=0;
     // Move optional redraws toward the midpoint after a long residual wait.
     int delay_for(int delay,bool balance) const {
         return balance && tail ? std::max(delay,50) : delay;
+    }
+    // Scale the stall-redraw threshold with the observed game frame period so
+    // 24-35 FPS titles do not fire premature 36 ms redraws right before normal
+    // frames arrive, while keeping 60-120 FPS at base_delay and preserving
+    // ample headroom below an 80 ms gap.
+    static int adaptive_delay_ms(int base_delay, double source_period_ms) {
+        if (base_delay<=0 || !(source_period_ms>0.)) return base_delay;
+        const int scaled=int(std::ceil(1.28*source_period_ms));
+        return std::clamp(std::max(base_delay,scaled),base_delay,56);
+    }
+    // Snap a positive stall-redraw wait within the same DWM VBlank window:
+    // if waking up to 4 ms later still finishes composition+upload before the
+    // exact same VBlank, give an in-flight GPU copy that extra slack to win
+    // cleanly without delaying which VBlank presents the redraw.
+    static double snap_remaining_to_vblank(double raw_left_ms, double elapsed_since_present_ms,
+                                           double compose_ms, double vblank_period_ms,
+                                           double next_vblank_rem_ms) {
+        if (!(raw_left_ms>0.) || !(vblank_period_ms>=4. && vblank_period_ms<=20.) ||
+            !(next_vblank_rem_ms>=0. && next_vblank_rem_ms<=25.)) {
+            return raw_left_ms;
+        }
+        const double finish_ms=raw_left_ms+std::clamp(compose_ms,2.,12.)+1.5;
+        double next_vb=next_vblank_rem_ms;
+        if (next_vb<finish_ms) {
+            const double steps=std::ceil((finish_ms-next_vb)/vblank_period_ms);
+            next_vb+=steps*vblank_period_ms;
+        }
+        const double slack=next_vb-finish_ms;
+        if (slack<1.5) return raw_left_ms;
+        const double headroom=std::max(0.,58.-(elapsed_since_present_ms+raw_left_ms));
+        const double extra=std::min({slack-0.5,4.,headroom});
+        return raw_left_ms+std::max(0.,extra);
     }
     void mapped(double request,double now,ReadbackStats& stats) {
         if (tail) --tail;
@@ -479,6 +543,41 @@ struct ReadbackStamp {
     double arrival=0, source=0, wait=0, acquire=0, copy=0;
     int x=0, y=0, w=0, h=0, crop_x=0, crop_y=0;
     double pre_wait=0;
+    double observed=-1;
+    double submit_start=0;
+    UINT64 first=0, last=0, hz=0;
+};
+
+// Optional independent CPU witness to the existing manual-reset GPU event.
+// No second GPU submission, no wait by the consumer. A missed observation
+// stays unknown. The serial prevents a late wake tagging a recycled slot.
+class CompletionProbe {
+    HANDLE stop=nullptr, arm=nullptr;
+    std::thread worker;
+    std::atomic<double> mark{0};
+public:
+    ~CompletionProbe() {
+        if (worker.joinable()) { SetEvent(stop); worker.join(); }
+        if (stop) CloseHandle(stop);
+        if (arm) CloseHandle(arm);
+    }
+    bool start(HANDLE ready, double (*clock)()) {
+        stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        arm=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if (!stop || !arm) return false;
+        worker=std::thread([this,ready,clock] {
+            HANDLE idle[]={stop,arm}, active[]={stop,ready};
+            while (WaitForMultipleObjects(2,idle,FALSE,INFINITE)==WAIT_OBJECT_0+1) {
+                double ticket=mark.load();
+                if (ticket>=0) continue;
+                if (WaitForMultipleObjects(2,active,FALSE,INFINITE)!=WAIT_OBJECT_0+1) break;
+                mark.compare_exchange_strong(ticket,clock());
+            }
+        });
+        return true;
+    }
+    void watch(uint64_t id) { mark.store(-double(id)); SetEvent(arm); }
+    double observed() const { return mark.load(); }
 };
 
 // Once a third of a block of actual waits time out, leave the original
@@ -576,7 +675,8 @@ class GpuReadback {
         HANDLE event=nullptr;
         uint64_t serial=0;
         ReadbackStamp stamp{};
-        ~Slot() { if (event) CloseHandle(event); }
+        std::unique_ptr<CompletionProbe> probe;
+        ~Slot() { probe.reset(); if (event) CloseHandle(event); }
     };
     Slot slots[2];
     Microsoft::WRL::ComPtr<IDXGIDevice2> queue;
@@ -585,7 +685,7 @@ class GpuReadback {
     bool automatic=false;
     bool full_copy=false, profile=false;
     ReadbackPressure pressure;
-    unsigned limited_streak=0;
+    unsigned limited_streak=0, handoff_hold=0;
     ReadbackStats& stats;
 public:
     RefreshBudget refresh_budget;
@@ -616,7 +716,8 @@ public:
     GpuReadback(const GpuReadback&)=delete;
     GpuReadback& operator=(const GpuReadback&)=delete;
 
-    void init(ID3D11Device* device, int requested, bool copy_whole=false, bool timing=false) {
+    void init(ID3D11Device* device, int requested, bool copy_whole=false, bool timing=false,
+              double (*observe)()=nullptr) {
         if (!requested) return;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf())))) {
             ++stats.fallback;
@@ -629,6 +730,10 @@ public:
         for (unsigned i=0;i<depth;++i) {
             slots[i].event=CreateEventW(nullptr,TRUE,FALSE,nullptr);
             if (!slots[i].event) { disable(); return; }
+            if (observe) {
+                slots[i].probe=std::make_unique<CompletionProbe>();
+                if (!slots[i].probe->start(slots[i].event,observe)) { disable(); return; }
+            }
             if (profile) {
                 D3D11_QUERY_DESC range{D3D11_QUERY_TIMESTAMP_DISJOINT,0}, tick{D3D11_QUERY_TIMESTAMP,0};
                 auto& s=slots[i];
@@ -646,10 +751,26 @@ public:
         return count;
     }
     bool full() const { return depth && pending()>=(pressure.limited() ? 1u : depth); }
+    // The completed slot still owns its texture until take(). Only borrow
+    // the other slot when the current copy has actually retired on the GPU.
+    bool can_handoff() const {
+        if (!limited() || depth!=2 || pending()!=1) return false;
+        for (const auto& slot:slots)
+            if (slot.serial>retired) return WaitForSingleObject(slot.event,0)==WAIT_OBJECT_0;
+        return false;
+    }
+    // Avoid placing the next copy ahead of the current upload when the
+    // presentation slot is not secured or the last GPU wait ran long.
+    bool allow_handoff(double now,bool admitted) const {
+        const double since=pending_since();
+        return admitted && !handoff_hold && since>0 && now>=since && now-since<65.;
+    }
     void observe(double readback_ms, double present_ms) {
         if (!automatic || !enabled()) return;
         const bool limited=pressure.limited();
         pressure.observe(readback_ms,present_ms);
+        if (readback_ms>=65. || present_ms>=8.) handoff_hold=6;
+        else if (handoff_hold) --handoff_hold;
         if (!limited && pressure.limited()) ++stats.backoffs;
         if (limited) ++stats.limited;
         // At 2880x1800 a spare FP16 surface retains 39.6 MiB of pixels.
@@ -691,6 +812,7 @@ public:
     // Never reset an event or reuse a texture while its copy is outstanding.
     void invalidate() {
         pressure={};
+        handoff_hold=0;
         load={};
         upload_gate.invalidate();
         limited_streak=0;
@@ -701,8 +823,9 @@ public:
     void disable() { invalidate(); depth=0; ++stats.fallback; }
 
     HRESULT submit(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Texture2D* src,
-                   const D3D11_BOX& box, ReadbackStamp stamp) {
-        if (full()) return E_UNEXPECTED;
+                   const D3D11_BOX& box, ReadbackStamp stamp, bool handoff=false) {
+        const bool turnover=full();
+        if (turnover && !(handoff && can_handoff())) return E_UNEXPECTED;
         Slot* dest=nullptr;
         for (unsigned i=0;i<depth;++i) if (!slots[i].serial) { dest=&slots[i]; break; }
         if (!dest) return E_UNEXPECTED;
@@ -743,7 +866,14 @@ public:
         if (FAILED(hr)) return hr;
         dest->stamp=stamp;
         dest->serial=++next;
+        if (dest->probe) dest->probe->watch(next);
         ++stats.submitted;
+        if (turnover) {
+            ++stats.handoffs;
+            // Reusing the spare restarts its idle clock. Without this, the
+            // alternating slots repeatedly free and allocate 39.6 MiB.
+            limited_streak=0;
+        }
         stats.peak=std::max(stats.peak,pending());
         return S_OK;
     }
@@ -778,14 +908,18 @@ public:
             if (ctx->GetData(newest->frequency.Get(),&clock,sizeof(clock),opts)==S_OK &&
                 !clock.Disjoint && clock.Frequency &&
                 ctx->GetData(newest->start.Get(),&a,sizeof(a),opts)==S_OK &&
-                ctx->GetData(newest->end.Get(),&b,sizeof(b),opts)==S_OK && b>=a)
+                ctx->GetData(newest->end.Get(),&b,sizeof(b),opts)==S_OK && b>=a) {
+                newest->stamp.first=a;
+                newest->stamp.last=b;
+                newest->stamp.hz=clock.Frequency;
                 stats.gpu_ms.push_back(double(b-a)*1000.0/double(clock.Frequency));
-            else ++stats.timing_missed;
+            } else ++stats.timing_missed;
         }
         const auto previous=retired;
         retired=newest->serial;
         newest->serial=0;
         stamp=newest->stamp;
+        if (newest->probe) stamp.observed=newest->probe->observed();
         last.Swap(newest->texture);
         ++stats.consumed;
         for (auto& s:slots) if (s.serial && s.serial<retired) {

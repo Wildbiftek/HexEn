@@ -2,6 +2,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cwchar>
@@ -39,26 +41,37 @@ struct GameLoad {
 using Microsoft::WRL::ComPtr;
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 2;
+    const bool probe = argc == 9 && !std::wcscmp(argv[1], L"probe");
+    if (argc != 2 && !probe) return 2;
+    const bool linear = probe && _wtoi(argv[7]) != 0;
+    const int stress = probe ? _wtoi(argv[8]) : 0;
     const bool pacing = std::wcscmp(argv[1], L"pacing") == 0;
     const bool mixed = std::wcscmp(argv[1], L"repeats")==0;
     const bool half = std::wcscmp(argv[1], L"half-refresh")==0;
-    const bool bandwidth = std::wcscmp(argv[1], L"bandwidth")==0;
-    const bool busy = mixed || half || bandwidth || std::wcscmp(argv[1], L"busy")==0;
-    const bool scroll = busy || std::wcscmp(argv[1], L"scroll") == 0;
+    const bool waves = std::wcscmp(argv[1], L"waves")==0;
+    const bool bandwidth = waves || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
+    const bool focus = std::wcscmp(argv[1], L"focus")==0;
+    const bool away = std::wcscmp(argv[1], L"away")==0;
+    const bool busy = focus || mixed || half || bandwidth || std::wcscmp(argv[1], L"busy")==0;
+    const bool scroll = busy || probe || std::wcscmp(argv[1], L"scroll") == 0;
     const bool flip = scroll || pacing || std::wcscmp(argv[1], L"flip") == 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const int w=scroll ? 2880 : 960, h=scroll ? 1800 : 540;
+    const int w=probe ? _wtoi(argv[2]) : scroll ? 2880 : 960;
+    const int h=probe ? _wtoi(argv[3]) : scroll ? 1800 : 540;
+    const int interval=probe ? _wtoi(argv[6]) : 1;
+    if (w<320 || h<180 || w>8192 || h>8192 || interval<1 || interval>4) return 2;
     RECT rect{0, 0, w, h};
     const DWORD style = flip ? WS_POPUP : WS_OVERLAPPEDWINDOW;
-    AdjustWindowRectEx(&rect, style, FALSE, WS_EX_NOACTIVATE);
-    HWND target = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"HexEn DX11 capture test", style,
-        scroll ? 0 : 80, scroll ? 0 : 70, rect.right-rect.left, rect.bottom-rect.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    const DWORD ex = (focus || away) ? WS_EX_APPWINDOW : WS_EX_NOACTIVATE;
+    AdjustWindowRectEx(&rect, style, FALSE, ex);
+    HWND target = CreateWindowExW(ex, L"STATIC", away ? L"HexEn focus control" : L"HexEn DX11 capture test", style,
+        probe ? _wtoi(argv[4]) : scroll ? 0 : 80, probe ? _wtoi(argv[5]) : scroll ? 0 : 70,
+        rect.right-rect.left, rect.bottom-rect.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!target) return 3;
     DXGI_SWAP_CHAIN_DESC desc{};
     desc.BufferDesc.Width = w;
     desc.BufferDesc.Height = h;
-    desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BufferDesc.Format = linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = 2;
     desc.SampleDesc.Count = 1;
@@ -72,6 +85,12 @@ int wmain(int argc, wchar_t** argv) {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &ctx)))
         return 4;
     ComPtr<ID3D11Texture2D> buffer;
+    ComPtr<ID3D11DeviceContext1> rects;
+    if (probe && FAILED(ctx.As(&rects))) return 9;
+    if (linear) {
+        ComPtr<IDXGISwapChain3> sc;
+        if (FAILED(chain.As(&sc)) || FAILED(sc->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) return 10;
+    }
     ComPtr<ID3D11RenderTargetView> view;
     if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer))) ||
         FAILED(device->CreateRenderTargetView(buffer.Get(), nullptr, &view))) return 5;
@@ -90,7 +109,15 @@ int wmain(int argc, wchar_t** argv) {
             pixels[size_t(y)*tex.Width+x]=0xff000000u | ((9+v+line)<<16) |
                 ((22+v+line)<<8) | (40+v+line);
         }
-        D3D11_SUBRESOURCE_DATA data{pixels.data(),tex.Width*4,0};
+        std::vector<unsigned short> fp;
+        if (linear) {
+            fp.reserve(pixels.size()*4);
+            for (unsigned p:pixels) {
+                for (int shift:{16,8,0}) fp.push_back(0x2100+((p>>shift)&255)*24);
+                fp.push_back(0x3c00);
+            }
+        }
+        D3D11_SUBRESOURCE_DATA data{linear ? (void*)fp.data() : (void*)pixels.data(),tex.Width*(linear?8u:4u),0};
         if (FAILED(device->CreateTexture2D(&tex,&data,&card))) return 7;
     }
     ComPtr<ID3D11Texture2D> scratch[2];
@@ -101,11 +128,12 @@ int wmain(int argc, wchar_t** argv) {
         d.Usage=D3D11_USAGE_DEFAULT;
         for (auto& s:scratch) if (FAILED(device->CreateTexture2D(&d,nullptr,&s))) return 8;
     }
-    ShowWindow(target, SW_SHOWNOACTIVATE);
+    ShowWindow(target, (focus || away) ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (focus || away) SetForegroundWindow(target);
     std::printf("%llu\n", (unsigned long long)(uintptr_t)target);
     std::fflush(stdout);
     GameLoad load;
-    if (busy) load.start();
+    if (probe ? stress!=0 : busy) load.start();
     LARGE_INTEGER freq{},stamp{};
     QueryPerformanceFrequency(&freq);
     std::vector<LONGLONG> starts;
@@ -113,7 +141,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto start = GetTickCount64();
     unsigned frame = 0;
     MSG msg{};
-    while (IsWindow(target) && GetTickCount64()-start < (busy ? 120000 : 30000)) {
+    while (IsWindow(target) && GetTickCount64()-start < (busy || probe || away ? 120000 : 30000)) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!IsWindow(target)) break;
         // A slow triangle wave gives the idle detector real, low-contrast changes.
@@ -138,18 +166,38 @@ int wmain(int argc, wchar_t** argv) {
                 // Dependent full-frame GPU copies. Keep the cost bounded and
                 // the final pixels identical to the scrolling card.
                 ctx->CopySubresourceRegion(scratch[0].Get(),0,0,0,0,card.Get(),0,&box);
-                for (int i=0;i<272;++i) ctx->CopyResource(scratch[1-i%2].Get(),scratch[i%2].Get());
+                // The waves fixture alternates low, sustained and transient
+                // pressure. Use even counts to keep the final image identical.
+                const auto phase_ms=elapsed%18000;
+                const int copies=!waves ? 272 : phase_ms<5000 ? 0 : phase_ms<9000 ? 272 :
+                                 phase_ms<14000 ? (phase_ms%1000<250 ? 848 : 464) : 0;
+                for (int i=0;i<copies;++i) ctx->CopyResource(scratch[1-i%2].Get(),scratch[i%2].Get());
                 ctx->CopyResource(buffer.Get(),scratch[0].Get());
             } else ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&box);
         } else ctx->ClearRenderTargetView(view.Get(), color);
-        if (FAILED(chain->Present(slow ? 4 : half ? 2 : 1,0))) return 6;
-        if (busy) {
+        if (probe) {
+            // Four known base levels under the blend chart and a 16-bit source ID.
+            for (int j=0;j<4;++j) {
+                const float v=j==0?.5f:j==1?.0625f:j==2?.875f:linear?1.5f:1.f;
+                const float c[]={v,v,v,1.f};
+                D3D11_RECT r{j*w/4,0,(j+1)*w/4,h/4};
+                rects->ClearView(view.Get(),c,&r,1);
+            }
+            for (unsigned j=0;j<16;++j) {
+                const float v=(frame>>j)&1 ? 1.f:0.f;
+                const float c[]={v,v,v,1.f};
+                D3D11_RECT r{LONG(j*4),h-4,LONG(j*4+4),h};
+                rects->ClearView(view.Get(),c,&r,1);
+            }
+        }
+        if (FAILED(chain->Present(slow || away ? 4 : half ? 2 : interval,0))) return 6;
+        if (busy || probe) {
             QueryPerformanceCounter(&stamp);
             starts.push_back(stamp.QuadPart);
         }
     }
     if (IsWindow(target)) DestroyWindow(target);
-    if (busy) {
+    if (busy || probe) {
         for (auto tick:starts) std::printf("%.6f\n",double(tick)/freq.QuadPart);
     }
     return 0;

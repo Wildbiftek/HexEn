@@ -1,5 +1,7 @@
 # HexEn — Bring Your Own DLSS 5 Weights (Public User Guide)
 
+**Already running r12?** Reuse the complete bundle in r13. Hybrid needs the 320 → 384 pair. Changing the swap chain does not require new weights or recompilation.
+
 ## Before you import
 
 HexEn is an independent overlay. Its [MIT license](../LICENSE) covers HexEn's code and documentation. NVIDIA software and weights, Qualcomm SDK components and game content remain subject to their own terms. See the [third-party notices](../NOTICE).

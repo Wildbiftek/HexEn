@@ -1,6 +1,19 @@
-# Neural input history · r10 development experiment
+# Neural history · what the player remembers
 
-**Keep T0 for ordinary use on both presets.** Both networks respond to the previous image. That establishes sensitivity, not a fidelity gain. In particular, forcing the same scene through Preset B repeatedly can make a still image shimmer. A moving foreground can also expose pixels for which a plausible match is wrong.
+**Start with T0.** With history off, the model doesn't borrow input
+detail from the preceding image. T4 mixes selected history into the next
+neural input. It has its own confidence test and a separate state for
+each pass. It cannot make an old correction arrive earlier.
+
+For a clean comparison, keep the compositor, game view, Local motion
+and output filter fixed. Check fine textures while stopped, then move
+past a doorway. Pay attention to the edge of the frame and the newly
+visible background. A change in lighting or shimmer is meaningful even
+when the frame counter stays steady.
+
+The original study below covers the input history variants. See
+[display alignment](ATTENTION_AND_TEMPORAL.md) for the separate step
+that places a completed correction on the current image.
 
 | Operation | Recommendation |
 |---|---|
@@ -14,7 +27,7 @@ T6 is a candidate for reducing false matches. No mode won across stability, deta
 
 ## Player controls
 
-Open **Insert → Tools → Neural history** in the r10 development build. The checkbox switches directly between T0 and T4 in both Sync and Async. The initial mix is 25%. Select any percentage to change the mix, including while off. Compact has a **History** checkbox showing the same value. To reset the recurrent state, switch off and on again. **History map** shows final-pass confidence and **Performance** restores the counters.
+Open **Insert → Tools → Neural history**. The checkbox switches directly between T0 and T4 in both Sync and Async. The initial mix is 25%. Select any percentage to change the mix, including while off. Compact has a **History** checkbox showing the same value. To reset the recurrent state, switch off and on again. **History map** shows final-pass confidence and **Performance** restores the counters.
 
 Regular launches save the switch and mix for Presets A and B separately in preferences and pinned game profiles. Older profiles start off at 25%. Use `--no-prefs` for a temporary trial. Existing unified bundles work without conversion.
 

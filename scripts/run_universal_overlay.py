@@ -185,6 +185,10 @@ SOURCES = [
     NATIVE_DIR / "hwinfo_power.hpp",
     NATIVE_DIR / "overlay_idle.hpp",
     NATIVE_DIR / "gpu_readback.hpp",
+    NATIVE_DIR / "wgc_capture.hpp",
+    NATIVE_DIR / "hybrid_shader.hpp",
+    NATIVE_DIR / "live_hybrid.hpp",
+    NATIVE_DIR / "regional_motion.hpp",
     NATIVE_DIR / "qnn_ion_shm.hpp",
     NATIVE_DIR / "qnn_partition.hpp",
     NATIVE_DIR / "qnn_dep_check.hpp",
@@ -639,6 +643,8 @@ def main() -> int:
     ap.add_argument("--pick", "--interactive", "-i", dest="pick", action="store_true", help="Open interactive window/monitor picker instead of defaulting to whole-screen Monitor 0")
     ap.add_argument("--active", action="store_true", help="Attach to currently focused foreground window after 2.5s")
     ap.add_argument("--native", action="store_true", help="Start in native full-resolution RGB JBU mode (default: fast RGB-gated NEON)")
+    ap.add_argument("--hybrid", action="store_true", help="Experimental HDR Window WGC Async 320 -> 384 GPU compositor")
+    ap.add_argument("--opaque-dxgi", action="store_true", help="Try exact-size opaque Hybrid for compatible HDR windows")
     ap.add_argument("--fast", action="store_true", help="Explicitly start in fast RGB-gated NEON mode (overrides saved pref)")
     ap.add_argument("--sync", action="store_true", help="Synchronous 0-frame-lag lockstep mode (zero motion separation even on fast whip-pans; ~60-65 FPS on teacher_pure)")
     deadline = ap.add_mutually_exclusive_group()
@@ -994,6 +1000,10 @@ def main() -> int:
     if args.start_on:
         cmd.append("--start-on")
     cmd += target_args
+    if args.hybrid:
+        cmd.append("--hybrid")
+    if args.opaque_dxgi:
+        cmd.append("--opaque-dxgi")
     if args.native:
         cmd.append("--native")
     elif args.fast:

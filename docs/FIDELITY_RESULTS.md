@@ -1,5 +1,7 @@
 # Signed V81 fidelity study
 
+Read these numbers alongside the tested graph, input and precision. For the separate error introduced by reusing lighting on a moving frame, see [the pan replay](R13_DISPLAY_LAB.md#pan-follow-up).
+
 See [the lab manual](FIDELITY_LAB.md) for the reproducible commands, input format and private reports. All figures below are local observations on a Snapdragon X2 Elite Extreme. They are neither frame times for the game nor promises about another machine.
 
 ## Decision

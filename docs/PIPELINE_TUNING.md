@@ -1,5 +1,11 @@
 # Calibrating Auto on the local machine
 
+**What Auto selects.** A calibration chooses from installed neural workloads. The optional Hybrid presenter requires a manually selected pair. Disable Auto when comparing the [two Hybrid presenters](../QUICKSTART.md#opaque-dxgi).
+
+The [r13 display lab](R13_DISPLAY_LAB.md) adds a separate, model-free
+`python -m scripts.tune_pipeline --screen-display results/display_lab/RUN`
+report. It cannot install a synthetic result or change the player.
+
 The pipeline tuner evaluates completed corrections on the installed graphs. It does not compile a ladder, change weights or switch Auto on. For graph scheduling, see [strip tuning](NPU_STRIP_TUNING.md).
 
 ## Run a calibration
@@ -280,7 +286,7 @@ Repeat the first command with seed 108, then run both seeds with `--bundle model
 
 ## Async input timing
 
-The r10 development build adds `--include-predictive` to `--compare-cadence` for a three-way comparison and measures the oldest 5% of accepted corrections by stage. See the [Slipstream trials](SLIPSTREAM.md#which-timing-works).
+The source harness supports `--include-predictive` to `--compare-cadence` for a three-way comparison and measures the oldest 5% of accepted corrections by stage. See the [Slipstream trials](SLIPSTREAM.md#which-timing-works).
 
 Use `--compare-cadence` to compare automatic timing with the [experimental timing policy](ATTENTION_AND_TEMPORAL.md#longer-inference-times). This requires uncapped Async with Local motion. Run order reverses in the second round. Each trial writes `comparison.md`, `comparison.json` and `runs.json` under `results/pipeline/run-*`. No profile can be installed from this comparison.
 

@@ -141,6 +141,8 @@ struct PanelHooks {
     std::function<void(HexEnTray::Action)> capture;
     std::function<void(int)> set_wgc_policy;
     std::function<bool()> get_stall;
+    std::function<int()> hybrid_state;
+    std::function<void()> toggle_hybrid;
     std::function<void(bool)> set_stall;
     std::function<overlay_extras::ImageTuning()> get_image;
     std::function<void(overlay_extras::ImageTuning)> set_image;
@@ -528,7 +530,7 @@ private:
         CycleHdr,
         CycleWhitePoint,
         CycleSurfaceLock,
-        ToggleLocalMotion, ShareCpu, StallRefresh,
+        ToggleLocalMotion, ShareCpu, StallRefresh, Hybrid,
         CycleXray,
         SnapPng,
         PinApp,
@@ -826,7 +828,11 @@ private:
             y+=31;
             info_top_=y;
             y+=104;
-            if (hooks_.get_stall && hooks_.set_stall) {
+            if (hooks_.hybrid_state && hooks_.toggle_hybrid && hooks_.get_stall && hooks_.set_stall) {
+                cell(BtnKind::StallRefresh,"Stall-aware refresh",0,2);
+                cell(BtnKind::Hybrid,"Hybrid GPU",1,2);
+                y+=30;
+            } else if (hooks_.get_stall && hooks_.set_stall) {
                 add(BtnKind::StallRefresh,"Stall-aware refresh",0,inner_w);
                 y+=30;
             }
@@ -980,6 +986,9 @@ private:
             }
             case BtnKind::WindowInterval:
                 if (hooks_.set_wgc_policy) hooks_.set_wgc_policy(b.param);
+                break;
+            case BtnKind::Hybrid:
+                hooks_.toggle_hybrid();
                 break;
             case BtnKind::StallRefresh:
                 hooks_.set_stall(!hooks_.get_stall());
@@ -1283,6 +1292,7 @@ private:
                 "|"+tel.arch_badge+"|t"+std::to_string(tel.thermal_state)+"|es"+std::to_string(int(tel.effective_share_cpu));
         if (page_==BtnKind::Capture && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (page_==BtnKind::Capture && hooks_.get_stall && hooks_.get_stall()) signature+="|stall";
+        if (page_==BtnKind::Capture && hooks_.hybrid_state) signature+="|gpu"+std::to_string(hooks_.hybrid_state());
         if (hooks_.get_image && !mini_mode_) {
             auto t=hooks_.get_image();
             signature += "|" + std::to_string(t.lighting) + "|" + std::to_string(t.color) +
@@ -1615,8 +1625,9 @@ private:
             const bool focus_check=b.kind==BtnKind::Foveation;
             const bool history_check=b.kind==BtnKind::InputHistory && b.param==history_toggle && !hooks_.history_lab;
             const bool stall_button=b.kind==BtnKind::StallRefresh;
-            const bool checkbox = stall_button || b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
-            const bool checked = stall_button ? hooks_.get_stall() : b.kind==BtnKind::ShareCpu ? hooks_.get_share_cpu() : history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
+            const bool hybrid_button=b.kind==BtnKind::Hybrid;
+            const bool checkbox = hybrid_button || stall_button || b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checked = hybrid_button ? hooks_.hybrid_state()!=0 : stall_button ? hooks_.get_stall() : b.kind==BtnKind::ShareCpu ? hooks_.get_share_cpu() : history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
                 motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
@@ -1945,7 +1956,16 @@ private:
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
                 if (b.kind == BtnKind::ShareCpu)
                     caption = tel.effective_share_cpu && !checked ? L"Share CPU (Auto)" : L"Share CPU";
-                if (stall_button) {
+                if (hybrid_button) {
+                    const int state=hooks_.hybrid_state();
+                    caption=state==3?L"Hybrid GPU opaque":state==2?L"Hybrid GPU active":state==1?L"Hybrid (CPU fallback)":L"Hybrid GPU";
+                    if (state==1) SetTextColor(dc,RGB(255,199,125));
+                }
+                if (stall_button && hooks_.hybrid_state && hooks_.toggle_hybrid) {
+                    const bool paused=is_sync || tiled || tel.is_dxgi || tel.capture_mode==2 || hooks_.hybrid_state()>=2;
+                    caption=checked && paused ? L"Refresh paused" : L"Stall-aware refresh";
+                    if (checked && paused) SetTextColor(dc,RGB(255,199,125));
+                } else if (stall_button) {
                     caption=L"Stall-aware refresh";
                     const bool paused=is_sync || tiled || tel.is_dxgi || tel.capture_mode==2;
                     text({b.rc.right-152,b.rc.top,b.rc.right-10,b.rc.bottom},
@@ -2067,6 +2087,7 @@ private:
                 case BtnKind::CurrentPreset: footer=L"Open the preset list"; break;
                 case BtnKind::ShareCpu: footer=L"Up to four display workers. Try Async in busy games."; break;
                 case BtnKind::StallRefresh: footer=L"Refresh lighting during a slow capture. Uses more CPU."; break;
+                case BtnKind::Hybrid: footer=L"HDR window, Async, Native, 320 → 384. Session only."; break;
                 case BtnKind::ToggleLocalMotion: footer=L"Align the last correction in Async"; break;
                 case BtnKind::Tools: footer=L"Neural history, motion, timing and power"; break;
                 case BtnKind::Models: footer=L"Switch the active model"; break;

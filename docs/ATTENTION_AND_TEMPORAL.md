@@ -1,5 +1,7 @@
 # Camera pans and Hexagon attention
 
+Follow a moving highlight through three distinct steps. Neural history conditions the input, output filtering smooths the correction, and display alignment places it on the latest image. A change at one step can affect the next two.
+
 [Neural history](NEURAL_HISTORY.md) covers input lanes 7–9 and the independent per-pass history used before inference. The display alignment experiments below address a separate stage.
 
 The [global attention options and Swin results](ATTENTION_MODES.md) extend
