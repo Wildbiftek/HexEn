@@ -547,6 +547,7 @@ Json stats_from_vec(std::vector<double> times) {
 using FlowInvoke = double(*)(void*,const char*,void**,const size_t*,size_t);
 using FlowTrial = int(*)(void*,FlowInvoke);
 #include "flow_lab.hpp"
+#include "neuflow_trial.hpp"
 extern "C" __declspec(dllexport) int flow_trial(const wchar_t* dir, FlowTrial trial) {
     const wchar_t* argv[]={L"flow_lab",dir,L"--bench-multi"};
     const int argc=3;
@@ -1044,16 +1045,26 @@ int wmain(int argc, wchar_t** argv) {
             const auto& g=*it->second;
             const auto inputs=g.in_ptrs.size();
             if(inputs+g.out_ptrs.size()!=n) return -2;
+            // A null first entry requests a checked borrow of this session's
+            // ION slots. Their lifetime ends when the trial callback returns.
+            if(!data || !bytes || !n) return -3;
+            const bool borrow=!data[0];
             for(size_t i=0;i<n;++i) {
-                if(!data[i] || bytes[i]!=(i<inputs?g.in_sizes[i]:g.out_sizes[i-inputs])) return -3;
+                if((!data[i])!=borrow || bytes[i]!=(i<inputs?g.in_sizes[i]:g.out_sizes[i-inputs])) return -3;
                 const auto& t=i<inputs?g.q_in[i]:g.q_out[i-inputs];
                 if(t.v1.memType!=QNN_TENSORMEMTYPE_MEMHANDLE) return -4;
             }
-            for(size_t i=0;i<inputs;++i) std::memcpy(g.in_ptrs[i],data[i],bytes[i]);
+            if(borrow) {
+                for(size_t i=0;i<n;++i) data[i]=i<inputs?g.in_ptrs[i]:g.out_ptrs[i-inputs];
+                return 0;
+            }
+            for(size_t i=0;i<inputs;++i)
+                if(g.in_ptrs[i]!=data[i]) std::memcpy(g.in_ptrs[i],data[i],bytes[i]);
             double start=now_ms();
             try { (*exec)(name,"flow_trial"); } catch(...) { return -5; }
             double ms=now_ms()-start;
-            for(size_t i=inputs;i<n;++i) std::memcpy(data[i],g.out_ptrs[i-inputs],bytes[i]);
+            for(size_t i=inputs;i<n;++i)
+                if(data[i]!=g.out_ptrs[i-inputs]) std::memcpy(data[i],g.out_ptrs[i-inputs],bytes[i]);
             return ms;
         };
         auto state=std::make_pair(&by_name,&exec_named);

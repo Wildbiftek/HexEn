@@ -42,6 +42,45 @@ int main() {
     assert(codes[25]==0 && codes[26]==32768 && codes[27]==32768 && codes[28]==32768);
     assert(!codes[29] && !codes[30] && !codes[31]);
     returnal_fast::ThreadPool pool(4);
+    // Centered roll on an odd-height target, fixed HUD and partial tiles.
+    {
+        using namespace hexen::midpoint;
+        constexpr int width=640,height=403;
+        auto frame=[](float t) {
+            Buffer out(width*height);
+            for(int y=0;y<height;++y) for(int x=0;x<width;++x) {
+                float u=(x-width/2)*std::cos(t)+(y-height/2)*std::sin(t);
+                float v=(y-height/2)*std::cos(t)-(x-width/2)*std::sin(t);
+                int l=112+32*std::sin(.13f*u)+24*std::cos(.19f*v)+12*std::sin(.22f*u-.15f*v);
+                if(y>=90 && y<96 && x<228) l=244;
+                out[y*width+x]=0xff000000u+0x10101u*l;
+            }
+            return out;
+        };
+        auto left=frame(-.026f),right=frame(.026f);
+        Buffer out(left.size());
+        assert(roll_hint(left,left,width,height)==0);
+        assert(std::abs(roll_hint(left,right,width,height)-.052f)<.002f);
+        assert(std::abs(roll_hint(right,left,width,height)+.052f)<.002f);
+        MotionStats stats;
+        assert(midpoint(left,right,out.data(),width,height,pool,nullptr,nullptr,nullptr,nullptr,nullptr,&stats));
+        assert(stats.rolls==1 && stats.tiles>100);
+        for(int y=90;y<96;++y) for(int x=0;x<228;++x) assert(out[y*width+x]==left[y*width+x]);
+        auto other=frame(0);
+        for(int i=0;i<width*height;++i) other[i]=left[(i+7)%(width*height)];
+        assert(!roll_hint(left,other,width,height));
+        // Exercise the same roll path with unclipped HDR endpoints.
+        std::vector<__fp16> p(out.size()*4),q(p.size()),dst(p.size()+8,-7);
+        for(size_t i=0;i<out.size();++i) {
+            p[4*i]=q[4*i]=-.25f;
+            p[4*i+1]=(left[i]&255)*.015625f;
+            q[4*i+1]=(right[i]&255)*.015625f;
+            p[4*i+2]=q[4*i+2]=4;
+        }
+        assert(midpoint(left,right,nullptr,width,height,pool,p.data(),q.data(),dst.data()));
+        for(size_t i=0;i<out.size();++i) assert(dst[4*i]==-.25f && dst[4*i+2]==4);
+        assert(dst[p.size()]==-7);
+    }
     constexpr int w=112,h=91;
     hexen::midpoint::History history;
     double gap=0;

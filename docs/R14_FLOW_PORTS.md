@@ -121,10 +121,94 @@ fallback scored 1.825. The rigid warp alone took roughly 2–3 ms when
 selected. Selection scores replay measured outputs. No live scheduling
 or frame deadline is assumed.
 
-Next test the rotation estimate as a proposal for the existing local
-matcher, so moving objects can retain local motion. Include off-center
-roll, zoom, scene cuts, stationary HUDs, Sync output and HDR. Check
-deadline misses and power in a moving game before enabling it.
+## Native integration
+
+The player now uses centered roll as a local motion proposal in standalone
+and Sync midpoints. The earlier analytic replay above rotated the entire
+background. The integrated matcher checks 8 × 8 blocks and falls back to
+the local search for unsupported motion. A valid pan takes precedence
+in ordinary matching. Cut rejection and the per-pixel disagreement guard
+still apply. The diagnostic logs count roll pairs and supported parent
+tiles. The regular player does not import the NeuFlow research DLL.
+
+| Actual player render, 960 × 600 | Previous matcher | With roll | With roll and NeuFlow proposals |
+|---|---:|---:|---:|
+| Development, 30 pairs | 2.688 | 1.836 | 1.851 |
+| Additional 14 pairs | 2.592 | 2.313 | 2.335 |
+
+For the eight original roll pairs, RGB error went from 6.151 to 2.956.
+For the six additional roll pairs it went from 2.975 to 2.324.
+Translation, combined motion, repetitive pans and the lighting cases
+retained their previous scores. Some small rotations still favored the
+previous matcher. The additional set was used during refinement, so it
+is no longer an independent estimate for the integrated algorithm.
+Tests cover reversed motion, a fixed HUD, odd height and partial edge tiles.
+The signed FP16 path also preserves highlights and negative channels.
+
+### Native NeuFlow v2 runner
+
+The 384-wide trial binds the existing 15 graphs directly to checked
+ION buffers. It shares the coarse correlation volume between initial
+matching and recurrent lookup, caches quantized GELU transfer tables,
+and keeps normalization, resampling and state updates on the CPU.
+The native adapter uses eight fine updates. It proposes a shift per
+tile and verifies it on the real guides before using it. Neither the
+model nor the full flow field is required by the shipping matcher.
+
+On the 44-pair synthetic replay, plain NEON field generation took
+23.69 ms median. Two runs of the first SME implementation took 21.47
+and 20.88 ms. Packing features in 32-column panels and reusing each
+load across four SME accumulators cut the field to 14.63 and 14.48 ms.
+Correlation alone fell from 7.39 and 7.24 ms to 2.10 and 1.88 ms.
+Using two workers gave similar field times (14.47 and 14.64 ms) and
+slightly slower total rendering. Keep the single-worker packed kernel
+in the trial. Both SME versions scored 5.496 and 1.372 with the common
+dense renderer. The earlier Python adapter scored 5.419 and 1.369.
+These implementations are close in this test and are not bit-exact.
+
+### Clair Obscur timing
+
+Standalone frame generation, 2880 × 1800 borderless HDR, timed window
+capture and PresentMon counters only. Each arm ran for ten seconds.
+The first comparison ran previous, roll, NeuFlow and then the reverse.
+Each row averages two runs. Source and overlay rates describe different
+processes. The overlay rate includes originals and generated images.
+
+| First comparison | Source submits/s | Overlay displayed/s | Processing ms/check |
+|---|---:|---:|---:|
+| Previous matcher | 24.77 | 35.90 | 7.03 |
+| With roll | 21.09 | 29.99 | 7.35 |
+| With roll and initial SME NeuFlow | 24.84 | 34.38 | 29.67 |
+
+No qualifying roll occurred during those game runs. They measure the
+cost of checking the scene. Source rates varied substantially, so the
+differences in displayed rate cannot be attributed to the matcher alone.
+Inspect camera roll, off-center turns, zoom, scene cuts and HUD stability
+visually before inferring a gameplay quality gain.
+
+After packing SME panels and moving the minimum-change test ahead of the
+angle search, a second session ran native, packed NeuFlow, packed NeuFlow,
+native. The game had restarted, and the test suite ran in the background
+during the second session. Treat these as separate, short comparisons.
+A lab session also hit a transient tensor parsing error before the packed
+comparison. The unchanged input loaded on retry and the six subsequent
+replay runs completed. The cause remains unconfirmed.
+
+| Final comparison | Source submits/s | Overlay displayed/s | Processing ms/check |
+|---|---:|---:|---:|
+| With roll | 25.16 | 36.23 | 9.27 |
+| With roll and packed SME NeuFlow | 22.49 | 32.44 | 32.63 |
+
+Across 321 packed estimates, the field cost averaged 21.52 ms including
+6.42 ms inside HTP calls and 3.57 ms for correlation. The first session
+averaged 8.77 ms for correlation over 322 estimates. The faster calculation
+did not translate into a cheaper full player check in these two sessions.
+The final comparison also saw no accepted roll. PresentMon reported no
+dropped overlay submissions in the measured windows. The player still
+superseded captures. That metric does not mean every source frame was
+displayed twice. No game frames were saved. These results support retaining
+the native path and testing a smaller motion estimator only on unresolved
+regions before considering a player option.
 
 ## Reproduction
 
@@ -155,6 +239,17 @@ $common = @('--arm-python', $armPython, '--width', '384', '--holdout')
 .\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports neu --source $neuRoot @common
 .\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports fast --source $checkpoints @common
 .\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports ifr --source $checkpoints @common
+```
+
+Add `--native-neu` to the 384-wide NeuFlow command for the ARM64 CPU
+and Hexagon comparison, including the separate benchmark player. It
+requires Windows SME support and 512-bit streaming vectors. The ordinary
+player has no dependency on the trial DLL. With the new numbered NeuFlow
+directory in `$neuRun` and the pre-roll player in `$before`, run this
+timing-only comparison on a focused HDR game window.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m scripts.pace_motion_game --pid $gamePid --baseline $before --neu $neuRun --seconds 10 --arms old-native native neu neu native old-native
 ```
 
 The output goes to a numbered directory under ignored

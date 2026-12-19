@@ -290,7 +290,9 @@ match fails. These motion estimates come from captured pixels. HexEn has
 no access to the game's internal velocity buffer. Leave Prediction off for
 the most consistent results. [Neural history](docs/NEURAL_HISTORY.md) acts
 before inference, so test it separately. These controls last for the session.
-See [replay and power results](docs/R14_EFFECT_GENERATION.md).
+A 2× preset runs two enhancement passes on one image. Adaptive can
+reuse an earlier correction on the next real game frame. These settings
+control different costs. See [replay and power results](docs/R14_EFFECT_GENERATION.md).
 
 ### Standalone frame generation
 
@@ -337,7 +339,10 @@ Return to Async for the Neural rate and Prediction controls.
 
 HexEn estimates one intermediate image between two finished frames on
 the CPU. Ordinary and learned motion now check for repeating patterns
-and sample fractional pans down to a quarter pixel. See the
+and sample fractional pans down to a quarter pixel. Standalone and Sync
+also check for camera roll around the screen center. Regions that disagree
+with the rotation keep their local motion. This happens automatically.
+See the
 [game tests and pipeline](docs/R14_MOTION_AND_ACCELERATORS.md). The second frame must finish before the intermediate image can
 appear. Expect additional input lag, especially during camera turns.
 Try a steady pan, moving characters and small HUD text. Turn it off if

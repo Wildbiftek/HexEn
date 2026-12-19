@@ -12,7 +12,7 @@ from scripts import fidelity_control as fc
 from scripts.bench_motion_htp import fractional
 from scripts.effect_replay import scene
 from scripts.flow_graph import lower
-from scripts.run_universal_overlay import COMPILER, build_overlay
+from scripts.run_universal_overlay import COMPILER, build_overlay, overlay_compile_command
 from scripts.tune_npu_strips import invoke, read, require, save
 
 
@@ -20,7 +20,10 @@ def bridge(root, sdk):
     out = root / "flow.dll"
     source = fc.ROOT / "native" / "teacher_v35_unified_bench.cpp"
     if not out.is_file() or out.stat().st_mtime < max(
-        source.stat().st_mtime, source.with_name("flow_lab.hpp").stat().st_mtime
+        *(
+            source.with_name(n).stat().st_mtime
+            for n in (source.name, "flow_lab.hpp", "neuflow_trial.hpp", "motion_sme.S")
+        )
     ):
         subprocess.run(
             [
@@ -36,6 +39,7 @@ def bridge(root, sdk):
                 "-Inative/third_party",
                 "-I" + str(sdk.parent.parent / "include/QNN"),
                 source,
+                source.with_name("motion_sme.S"),
                 "-o",
                 out,
                 "-lbcrypt",
@@ -259,7 +263,16 @@ def main():
     p.add_argument(
         "--holdout", action="store_true", help="Add 14 independent rotation and translation comparisons"
     )
+    p.add_argument(
+        "--native-neu",
+        action="store_true",
+        help="Build the separate trial player and compare NEON, SME and packed SME on V81",
+    )
     args = p.parse_args()
+    if args.native_neu and (
+        args.model != "neu" or args.width != 384 or args.levels not in (None, 8) or args.cpu_only
+    ):
+        p.error("--native-neu requires neu, --width 384, eight updates and a V81 device")
     with fc.device():
         benchmark(p, args)
 
@@ -296,7 +309,7 @@ def benchmark(p, args):
     require(detect_host_htp_arch() == "v81", "Local V81 required")
     lower(home)
     exe, env, lib = fc.tools()
-    bridge(root, lib)
+    dll = bridge(root, lib)
     invoke(exe, home, ["--compile-multi"], home / "compile.log", env)
     invoke(exe, home, ["--bench-multi", "80"], home / "bench.log", env)
     info = read(home / "bench.json")
@@ -305,6 +318,30 @@ def benchmark(p, args):
     subprocess.run([*cmd, "device"], env=env, check=True, timeout=360)
     report = summarize(read(home / "baseline.json"), read(home / "device.json"), args.model)
     save(home / "summary.json", report)
+    if args.native_neu:
+        subprocess.run(
+            [
+                args.arm_python.resolve(),
+                "-B",
+                Path(__file__).with_name("bench_neu_native.py"),
+                home,
+                "neon",
+                "sme",
+                "packed",
+                "dual",
+                "dual",
+                "packed",
+                "sme",
+                "neon",
+            ],
+            env=env,
+            check=True,
+            timeout=360,
+        )
+        command = overlay_compile_command(
+            COMPILER, fc.ROOT / "native" / "universal_hexagon_overlay.cpp", root / "neu_trial.exe"
+        )
+        subprocess.run([*command, "-DHEXEN_NEU_TRIAL", dll], cwd=fc.ROOT, check=True, timeout=240)
     for key in ("screen", "holdout"):
         if key in report:
             print(key, report[key])

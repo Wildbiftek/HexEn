@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include "returnal_fast_pool.hpp"
@@ -88,6 +89,84 @@ inline int difference(uint8x16_t a,uint8x16_t b) {
     return vaddlvq_u8(vabdq_u8(a,b));
 }
 
+inline void split_quarter(int q,int& whole,int& sign,bool& quarter) {
+    whole=(q+(q>0?1:-1))/4;
+    const int rest=q-4*whole;
+    sign=(rest>0)-(rest<0);
+    quarter=std::abs(rest)==1;
+}
+
+// Estimate centered roll between endpoints. The fit and the validation use
+// different landmarks. A translating foreground must not steer the camera.
+inline float roll_hint(const Buffer& a,const Buffer& b,int w,int h) {
+    if(w<192 || h<144 || w>4*h || h>4*w) return 0;
+    // Reject localized animation before any angular search. This is the
+    // same minimum-change condition as the independent validation below.
+    int baseline[4]={};
+    int quadrant=0;
+    for(int sx : {-1,1}) for(int sy : {-1,1}) {
+        int& still=baseline[quadrant++];
+        for(int i=0;i<6;++i) for(int j=1;j<=4;++j) {
+            int p=(sy*(j*h/10)+h/2)*w+sx*((80+68*i)*w/960)+w/2;
+            int e=0;
+            for(int k : {0,8,16}) e+=std::abs(int((a[p]>>k)&255)-int((b[p]>>k)&255));
+            still+=std::min(e,96);
+        }
+        if(still<144) return 0;
+    }
+    auto score=[&](float angle,bool verify) {
+        const float cs=std::cos(angle), sn=std::sin(angle);
+        auto error=[&](int x,int y) {
+            const int xx=int(cs*x-sn*y+w/2+.5f), yy=int(sn*x+cs*y+h/2+.5f);
+            if(unsigned(xx)>=unsigned(w) || unsigned(yy)>=unsigned(h)) return 96;
+            Pixel l=a[(y+h/2)*w+x+w/2], r=b[yy*w+xx];
+            int e=0;
+            for(int k : {0,8,16}) e+=std::abs(int((l>>k)&255)-int((r>>k)&255));
+            return std::min(e,96);
+        };
+        int sum=0;
+        if(!verify) {
+            for(int y=-5;y<=5;y+=2)
+                for(int x=-9;x<=9;x+=2) sum+=error(x*w*3/64,y*h*3/40);
+            return sum;
+        }
+        int index=0;
+        for(int sx : {-1,1}) for(int sy : {-1,1}) {
+            int rotated=0;
+            for(int i=0;i<6;++i) for(int j=1;j<=4;++j)
+                rotated+=error(sx*((80+68*i)*w/960),sy*(j*h/10));
+            if(rotated*2>baseline[index++]) return 0;
+        }
+        return 1;
+    };
+    int raw=score(0,false);
+    if(raw<60*6) return 0;
+    int best=raw;
+    float roll=0;
+    auto test=[&](float angle) {
+        int e=score(angle,false);
+        if(e<best) { best=e; roll=angle; }
+    };
+    for(int k=1;k<=20;++k) { test(.004f*k); test(-.004f*k); }
+    // On wide images refine even a zero coarse guess for sub-degree rolls.
+    float coarse=roll;
+    for(int k=1;k<=3;++k) { test(coarse+.001f*k); test(coarse-.001f*k); }
+    if(!roll || best*3>raw*2) return 0;
+    if(std::max(w,h)>1440) {
+        float center=roll;
+        for(int k : {-2,-1,1,2}) test(center+.00025f*k);
+    }
+    return score(roll,true)?roll:0;
+}
+
+inline Shift rotation_shift(float half_sine,int w,int h,int x,int y) {
+    Shift v;
+    split_quarter(int(std::round(4*half_sine*(h/2-y))),v.x,v.fx,v.quarter_x);
+    split_quarter(int(std::round(4*half_sine*(x-w/2))),v.y,v.fy,v.quarter_y);
+    v.filtered=true;
+    return v;
+}
+
 inline Shift pan_hint(const Buffer& a,const Buffer& b,int w,int h) {
     if(w<192 || h<144) return {};
     int points[16], n=0, raw=0;
@@ -145,15 +224,9 @@ inline Shift pan_hint(const Buffer& a,const Buffer& b,int w,int h) {
         bx=rx; by=ry; hx=ux; hy=uy;
     }
     if(runner<=best+n*8 || best*2>raw || best>n*72) return {};
-    auto split=[](int q,int& whole,int& sign,bool& quarter) {
-        whole=(q+(q>0?1:-1))/4;
-        const int rest=q-4*whole;
-        sign=(rest>0)-(rest<0);
-        quarter=std::abs(rest)==1;
-    };
     Shift result;
-    split(2*bx+hx,result.x,result.fx,result.quarter_x);
-    split(2*by+hy,result.y,result.fy,result.quarter_y);
+    split_quarter(2*bx+hx,result.x,result.fx,result.quarter_x);
+    split_quarter(2*by+hy,result.y,result.fy,result.quarter_y);
     result.filtered=best!=0 || hx || hy;
     // Reject a plausible period that is really an exposure ramp. Check
     // the proposed symmetric warp at held-out locations, including both
@@ -197,6 +270,12 @@ inline bool follows_pan(const Buffer& a,const Buffer& b,int w,int h,int x,int y,
     }
     return wins>=4 && aligned<6*12*3 && aligned*3+48<raw;
 }
+
+#ifdef HEXEN_NEU_TRIAL
+} // namespace hexen::midpoint
+#include "neu_player_trial.hpp"
+namespace hexen::midpoint {
+#endif
 
 // An extra half-pixel tap is used only for a supported residual. All
 // candidates have a two-pixel halo around BOTH endpoints.
@@ -401,7 +480,7 @@ inline float16x8_t sample16(const __fp16* p,int x,int y,bool qx=false,bool qy=fa
 
 // Select the sampling kernel once per tile. The ordinary integer path
 // never evaluates subpixel branches inside the NEON pixel loop.
-template<bool fractional>
+template<bool fractional,int span=tile>
 inline void draw_tile(const Buffer& a,const Buffer& b,Pixel* out,int w,int h,int x,int y,
                       const __fp16* prior,const __fp16* current,__fp16* hdr,Shift v) {
     const int fx=fractional?v.fx:0,fy=fractional?v.fy:0;
@@ -409,8 +488,8 @@ inline void draw_tile(const Buffer& a,const Buffer& b,Pixel* out,int w,int h,int
     if(!fractional && !offset) {
         // Both warp choices coincide. No need to read the motion guides
         // or build a disagreement mask for unshifted HDR pixels.
-        for(int j=y;j<std::min(h,y+tile);++j) {
-            const int end=j*w+std::min(w,x+tile);
+        for(int j=y;j<std::min(h,y+span);++j) {
+            const int end=j*w+std::min(w,x+span);
             if(hdr) {
                 for(int p=4*(j*w+x);p<4*end;p+=8) {
                     auto l=vld1q_f16(prior+p),r=vld1q_f16(current+p);
@@ -426,7 +505,7 @@ inline void draw_tile(const Buffer& a,const Buffer& b,Pixel* out,int w,int h,int
         }
         return;
     }
-    for(int j=y;j<std::min(h,y+tile);++j) for(int i=j*w+x;i<j*w+std::min(w,x+tile);i+=4) {
+    for(int j=y;j<std::min(h,y+span);++j) for(int i=j*w+x;i<j*w+std::min(w,x+span);i+=4) {
         auto left=vld1q_u32(a.data()+i), right=vld1q_u32(b.data()+i);
         auto l=sample8(a.data()+i-offset,-fx,-fy*w,v.quarter_x,v.quarter_y);
         auto r=sample8(b.data()+i+offset,fx,fy*w,v.quarter_x,v.quarter_y);
@@ -459,9 +538,13 @@ inline void draw_tile(const Buffer& a,const Buffer& b,Pixel* out,int w,int h,int
     }
 }
 
+struct MotionStats {
+    uint64_t checked=0,rolls=0,tiles=0;
+};
+
 inline bool midpoint(const Buffer& a,const Buffer& b,Pixel* out,int w,int h,returnal_fast::ThreadPool& pool,
                      const __fp16* prior=nullptr,const __fp16* current=nullptr,__fp16* hdr=nullptr,
-                     motion::Batch* network=nullptr,std::vector<Shift>* scratch=nullptr) {
+                     motion::Batch* network=nullptr,std::vector<Shift>* scratch=nullptr,MotionStats* stats=nullptr) {
     if(w<tile || h<tile || w%4 || a.size()!=size_t(w)*h || b.size()!=a.size()) return false;
     // Reject a widespread mismatch. Caller repeats the previous frame on cuts.
     int changed=0,n=0;
@@ -477,20 +560,70 @@ inline bool midpoint(const Buffer& a,const Buffer& b,Pixel* out,int w,int h,retu
     if(network && scratch) refine(*scratch,a,b,w,h,pool,*network);
     const bool field=scratch && !scratch->empty();
     const Shift pan=field ? Shift{} : pan_hint(a,b,w,h);
+    const bool check=!(pan.x || pan.y || pan.fx || pan.fy);
+    const float roll=check ? roll_hint(a,b,w,h) : 0.f;
+    const float sine=std::sin(roll*.5f);
+#ifdef HEXEN_NEU_TRIAL
+    auto* learned=trial;
+    if(learned && !roll) learned->infer(a,b,w,h);
+#endif
+    std::atomic<int> supported{0};
+    if(stats) { stats->checked+=check; stats->rolls+=roll!=0; }
     pool.compose_rows((h+tile-1)/tile,[&](int,int begin,int end) {
+        int count=0;
         for(int y=begin*tile;y<end*tile;y+=tile) for(int x=0;x<w;x+=tile) {
+            if(roll) {
+                // Validate small blocks independently. One partial tile on
+                // an edge should not discard a full row of camera motion.
+                Shift fallback;
+                bool searched=false, used=false;
+                for(int j=y;j<std::min(h,y+tile);j+=8) for(int i=x;i<std::min(w,x+tile);i+=8) {
+                    auto v=rotation_shift(sine,w,h,i+4,j+4);
+                    const int mx=std::abs(v.x)+std::abs(v.fx),my=std::abs(v.y)+std::abs(v.fy);
+                    int raw=0,fit=0;
+                    if(i>=mx && i+8+mx<=w && j>=my && j+8+my<=h) {
+                        for(int k : {1,4,6}) {
+                            int at=(j+k)*w+i+(k%5);
+                            const auto l=a.data()+at,r=b.data()+at;
+                            int d=v.y*w+v.x;
+                            raw+=difference(sample8(l,0,0),sample8(r,0,0));
+                            fit+=difference(sample8(l-d,-v.fx,-v.fy*w,v.quarter_x,v.quarter_y),
+                                            sample8(r+d,v.fx,v.fy*w,v.quarter_x,v.quarter_y));
+                        }
+                    }
+                    if(fit+24<raw && fit<360) used=true;
+                    else {
+                        if(!searched) {
+                            fallback=field ? (*scratch)[y/tile*((w+tile-1)/tile)+x/tile] :
+                                search(a.data(),b.data(),w,h,x,y);
+                            searched=true;
+                        }
+                        v=fallback;
+                    }
+                    draw_tile<true,8>(a,b,out,w,h,i,j,prior,current,hdr,v);
+                }
+                count+=used;
+                continue;
+            }
             const auto v=field ? (*scratch)[y/tile*((w+tile-1)/tile)+x/tile] :
-                follows_pan(a,b,w,h,x,y,pan) ? pan : search(a.data(),b.data(),w,h,x,y);
+                follows_pan(a,b,w,h,x,y,pan) ? pan :
+#ifdef HEXEN_NEU_TRIAL
+                learned ? learned->propose(a,b,w,h,x,y) :
+#endif
+                search(a.data(),b.data(),w,h,x,y);
             if(v.fx || v.fy) draw_tile<true>(a,b,out,w,h,x,y,prior,current,hdr,v);
             else draw_tile<false>(a,b,out,w,h,x,y,prior,current,hdr,v);
         }
+        if(count) supported.fetch_add(count,std::memory_order_relaxed);
     });
+    if(stats) stats->tiles+=supported.load();
     return true;
 }
 
 // The user can opt in independently of the lower-rate Async effect predictor.
 // One previous finished Sync frame. No unbounded history or lookahead queue.
 struct History {
+    MotionStats stats;
     motion::Batch* network=nullptr;
     std::vector<Shift> scratch;
     Buffer previous, guide;
@@ -525,7 +658,7 @@ struct History {
             std::memset(output.data()+count*(fp16?8:4),0,size_t(w)*2*(fp16?8:4));
             made=midpoint(previous,guide,reinterpret_cast<Pixel*>(output.data()),w,h,pool,
                           reinterpret_cast<const __fp16*>(prior_hdr.data()),src,
-                          fp16 ? reinterpret_cast<__fp16*>(output.data()) : nullptr,network,&scratch);
+                          fp16 ? reinterpret_cast<__fp16*>(output.data()) : nullptr,network,&scratch,&stats);
         }
         previous.swap(guide);
         if(fp16) {

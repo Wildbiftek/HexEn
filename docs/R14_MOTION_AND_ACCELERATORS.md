@@ -49,6 +49,13 @@ also test a shared motion proposal in the ordinary and learned paths.
 4. Keep the existing cut rejection and per-pixel safeguard for text and
    occlusions. Only send unresolved eligible tiles for optional refinement.
 
+A second camera proposal checks for centered roll when the translation
+estimate is unavailable. It searches about ±4.6 degrees between real
+frames, checks a second set of landmarks in each quadrant, then tests
+8 × 8 regions at quarter-pixel precision. Unverified regions fall back
+to ordinary 24 × 24 matching. Both standalone and Sync use the same
+guarded SDR or scRGB renderer. See the [follow-up](R14_FLOW_PORTS.md#native-integration).
+
 ### Accuracy checks
 
 Generated 2880 × 1800 repeating chart. Values are mean absolute RGB

@@ -2,6 +2,11 @@
 
 ## Unreleased · r14 Slip Angle
 
+- Standalone and Sync midpoints now detect centered camera roll from
+  the source pair and validate it on small blocks. Stationary content and
+  independently moving regions can keep their existing local matches.
+  The [V81 comparison](R14_FLOW_PORTS.md#native-integration) includes
+  packed SME correlation and timing-only Clair Obscur runs.
 - Added a [pretrained motion lab](R14_FLOW_PORTS.md) for RIFE Lite,
   NeuFlow v2, FastFlowNet and IFRNet-S on V81. It compares generated
   midpoints with the native matcher and tests a cheap rotation check.

@@ -44,6 +44,19 @@ def load_neu(src, h, w):
     return model
 
 
+def export_norm(model, home):
+    """Host-only affine parameters in the same layer order as the native runner."""
+    net = model.cross_attn_s16
+    params = []
+    for layer in net.layers:
+        for norm in (layer.norm1, layer.norm2):
+            params.extend((norm.weight, norm.bias))
+    norm = net.norm
+    scale = norm.weight / (norm.running_var + norm.eps).sqrt()
+    params.extend((scale, norm.bias - norm.running_mean * scale))
+    torch.cat(params).detach().contiguous().numpy().tofile(home / "norm.raw")
+
+
 class Neu:
     def __init__(self, g, m, levels):
         self.m = m
@@ -179,7 +192,10 @@ class Neu:
 def load(model, g, src, h, w, levels):
     sys.path.insert(0, str(src))
     if model == "neu":
-        return Neu(g, load_neu(src, h, w), levels)
+        net = load_neu(src, h, w)
+        if w == 384:
+            export_norm(net, g.home)
+        return Neu(g, net, levels)
     cls, checkpoint = {"fast": (Fast, "fastflownet_ft_mix.pth"), "ifr": (Ifr, "IFRNet_S_Vimeo90K.pth")}[model]
     return cls(g, torch.load(src / checkpoint, map_location="cpu", weights_only=True))
 

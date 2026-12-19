@@ -5906,6 +5906,7 @@ struct SessionTelemetry {
     MotionSession* motion_session=nullptr;
     uint64_t opaque_frames=0, opaque_fallbacks=0;
     uint64_t midpoint_frames=0, midpoint_checks=0, midpoint_errors=0;
+    hexen::midpoint::MotionStats midpoint_stats;
     double midpoint_ms=0;
 #ifdef HEXEN_SCANOUT_LAB
     Json scanout_log;
@@ -6495,7 +6496,7 @@ struct SessionTelemetry {
             {"host_effect",{{"steps",host_steps},{"deferred",host_deferred},{"predicted",host_predicted}}},
             {"htp_motion",motion_session?motion_session->report():Json(nullptr)},
             {"sync_frame_gen",{{"requested",st.sync_frame_gen.load()},{"submitted",midpoint_frames},
-              {"checks",midpoint_checks},{"failed",midpoint_errors},{"processing_ms",midpoint_ms}}},
+              {"checks",midpoint_checks},{"roll_pairs",midpoint_stats.rolls},{"roll_tiles",midpoint_stats.tiles},{"failed",midpoint_errors},{"processing_ms",midpoint_ms}}},
             {"effect_rate",hexen::rate_name(st.effect_rate.load())},{"effect_prediction",st.predict_effect.load()},
             {"presentation",hexen::output_name(st.output.load())},
             {"hybrid_requested",hexen::wants_gpu(st.output.load())},{"hybrid_check",st.hybrid_check},
@@ -9872,6 +9873,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         bool ready=midpoint_history.make(dst_bgra,cw,ch,frame_is_hdr,hdr_params.inv_white_scale,
                                                           gen,start,pool,gap);
                         ++sess_tel.midpoint_checks;
+                        sess_tel.midpoint_stats=midpoint_history.stats;
                         sess_tel.midpoint_ms+=now_ms()-start;
                         if (ready && query_dcomp_vblank(period,remaining) && gap>=2*period &&
                             st.enabled && st.should_capture && gen==st.target_generation.load() &&
@@ -16080,6 +16082,9 @@ static fs::path tray_first_run(bool& frames) {
 
 int wmain(int argc, wchar_t** argv) {
     fs::path motion_bundle;
+#ifdef HEXEN_NEU_TRIAL
+    fs::path neu_trial;
+#endif
     bool frame_gen_only=false, explicit_hwnd=false, explicit_title=false;
     bool neural_lab=false;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -16281,6 +16286,9 @@ int wmain(int argc, wchar_t** argv) {
             };
             if (arg == L"--frame-gen-only") frame_gen_only=true;
             else if (arg == L"--htp-motion") motion_bundle=need();
+#ifdef HEXEN_NEU_TRIAL
+            else if (arg == L"--neu-trial") neu_trial=need();
+#endif
             else if (arg == L"--config") hexagon_dir = need();
             else if (arg == L"--hwnd") { explicit_hwnd=true; target_hwnd = reinterpret_cast<HWND>(std::stoull(need())); }
             else if (arg == L"--title-match" || arg == L"--title") { explicit_title=true; title_match = utf8_from_wide(need()); }
@@ -16651,6 +16659,31 @@ int wmain(int argc, wchar_t** argv) {
 
         // Standalone returns before the normal player runtime selection.
         // Only an explicit V81 motion request needs the matching SDK DSP.
+#ifdef HEXEN_NEU_TRIAL
+        if(!neu_trial.empty()) {
+            if(!frame_gen_only || !motion_bundle.empty() || !hexagon_dir.empty() ||
+               (render_batch_spec.empty() && (!explicit_hwnd || !target_hwnd || session_seconds<1 ||
+                                              session_log_path.empty())))
+                throw std::runtime_error("NeuFlow requires a timed standalone window trial or generated replay");
+            select_player_runtime(false);
+            return hexen::midpoint::with_neu(neu_trial.c_str(),[&](auto& engine) {
+                int rc=!render_batch_spec.empty() ? standalone_frames::replay(render_batch_spec,{}) :
+                    standalone_frames::run(target_hwnd,nullptr,hdr_mode,session_seconds,session_log_path,true,{});
+                auto path=!render_batch_spec.empty() ?
+                    fs::path(read_json(render_batch_spec).at("report_json").get<std::string>()) : session_log_path;
+                if(rc) return rc;
+                auto report=read_json(path);
+                // The fixed trial makes 23 feedforward calls and eight
+                // recurrent updates per completed field.
+                report["npu_calls"]=31*engine.calls;
+                report["neu_trial"]={{"calls",engine.calls},{"htp_ms",engine.htp_ms},{"corr_ms",engine.corr_ms},
+                                     {"field_ms",engine.host_ms},{"tiles",engine.accepted.load()}};
+                std::ofstream stream(path);
+                stream<<report.dump(2);
+                return stream ? 0 : 1;
+            });
+        }
+#endif
         if(!motion_bundle.empty()) select_player_runtime(false);
         if (frame_gen_only && !render_batch_spec.empty())
             return standalone_frames::replay(render_batch_spec,motion_bundle);

@@ -50,7 +50,7 @@ inline int replay(const fs::path& spec_path,const fs::path& motion_bundle) {
         stamp+=33;
     }
     std::ofstream report(spec.at("report_json").get<std::string>());
-    report<<Json{{"frames",rows},{"htp_motion",motion?motion->report():Json(nullptr)}}.dump(2);
+    report<<Json{{"frames",rows},{"roll_pairs",estimator.stats.rolls},{"roll_tiles",estimator.stats.tiles},{"htp_motion",motion?motion->report():Json(nullptr)}}.dump(2);
     return report?0:1;
 }
 
@@ -326,6 +326,7 @@ inline int run(HWND input,HMONITOR monitor,int hdr_mode,int seconds,const fs::pa
                      {"htp_motion",motion?motion->report():Json(nullptr)},{"originals",originals},{"generated",generated},
                      {"elapsed_ms",now_ms()-begin},{"width",d.width},{"height",d.height},{"hdr",hdr},
                      {"superseded",dropped},{"admission_timeouts",d.stats.timeouts},
+                     {"roll_checks",d.history.stats.checked},{"roll_pairs",d.history.stats.rolls},{"roll_tiles",d.history.stats.tiles},
                      {"mean_motion_ms",cost/std::max(1,measured)}}.dump(2);
         if(!report) throw std::runtime_error("Write standalone timing report");
     }
