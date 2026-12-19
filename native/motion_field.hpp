@@ -9,13 +9,51 @@
 // Features and output scale are shared by both motion paths and the local
 // trainer. One row per tile. The caller always owns a usable CPU estimate.
 namespace hexen::motion {
+struct DeadlineBackoff {
+    int late=0, remaining=0;
+    double last=0;
+    uint64_t skipped=0;
+    void observe(bool on_time,double now) {
+        if(on_time || now-last>250 || now<last) late=remaining=0;
+        last=now;
+        if(on_time) return;
+        late=std::min(late+1,3);
+        remaining=late-1;
+    }
+    bool allow(double now) {
+        if(now-last>250 || now<last) late=remaining=0;
+        if(!remaining) return true;
+        --remaining;
+        ++skipped;
+        return false;
+    }
+};
+
 struct Batch {
+    DeadlineBackoff backoff;
     virtual ~Batch()=default;
     virtual uint16_t* begin(int count)=0;
     virtual const uint16_t* infer()=0;
-    // Pointwise networks may pack a sparse subset into the small grid.
-    // The caller tracks the destination tile independently of input order.
-    virtual bool select_small(const int*,int) { return false; }
+    // Scores come only from source pixels. Keep a stable raster-order map
+    // into the small pointwise graph, even for a field larger than 9216.
+    static constexpr int limit=512;
+    uint64_t examined=0, eligible=0, overflow=0;
+    template<class Score> int choose(int count,Score score) {
+        indices.clear();
+        examined+=count;
+        for(int k=0;k<count;++k) if(score(k)>0) indices.push_back(k);
+        eligible+=indices.size();
+        if(indices.size()>limit) {
+            overflow+=indices.size()-limit;
+            std::nth_element(indices.begin(),indices.begin()+limit,indices.end(),[&](int a,int b){
+                return score(a)>score(b) || (score(a)==score(b) && a<b);
+            });
+            indices.resize(limit);
+            std::sort(indices.begin(),indices.end());
+        }
+        if(indices.empty()) ++empty;
+        return int(indices.size());
+    }
     // Only the display thread owns the counters and compact row map.
     uint64_t accepted=0, pan_tiles=0, filtered_tiles=0, pan_frames=0, packed=0, empty=0;
     double pan_search_ms=0, pan_feature_ms=0, validate_ms=0;

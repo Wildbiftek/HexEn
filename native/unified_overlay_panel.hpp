@@ -146,6 +146,9 @@ struct PanelHooks {
     std::function<std::string()> active_output;
     std::function<bool()> gpu_active;
     std::function<void()> toggle_output;
+    std::function<bool()> can_auto_output,can_frame_gen,can_hdr;
+    std::function<bool()> can_refine, refine_tiles;
+    std::function<void()> toggle_tiles;
     std::function<hexen::Rate()> effect_rate;
     std::function<void()> cycle_rate;
     std::function<bool()> sync_frame_gen;
@@ -386,7 +389,15 @@ private:
 #ifdef HEXEN_PANEL_TESTS
     friend struct PanelProbe;
 #endif
-    bool capture_sync_layout_ = false;
+    bool capture_sync_layout_ = false, capture_tiles_layout_ = false;
+    bool tiles_available() const {
+        if(!hooks_.can_refine || !hooks_.can_refine() || !hooks_.refine_tiles || !hooks_.toggle_tiles) return false;
+        if(hooks_.get_sync && hooks_.get_sync())
+            return hooks_.sync_frame_gen && hooks_.sync_frame_gen() &&
+                   (!hooks_.can_frame_gen || hooks_.can_frame_gen());
+        return hooks_.effect_rate && (hooks_.effect_rate()==hexen::Rate::AdaptiveHalf ||
+            (hooks_.effect_rate()!=hexen::Rate::Full && hooks_.predict_effect && hooks_.predict_effect()));
+    }
     bool compact_ = false;
     foveated::Settings pending_focus_{};
     int capture_width_=0,capture_height_=0;
@@ -540,7 +551,7 @@ private:
         CycleHdr,
         CycleWhitePoint,
         CycleSurfaceLock,
-        ToggleLocalMotion, ShareCpu, StallRefresh, Output, EffectRate, Prediction, FrameGen,
+        ToggleLocalMotion, ShareCpu, StallRefresh, Output, EffectRate, Prediction, RefineTiles, FrameGen,
         CycleXray,
         SnapPng,
         PinApp,
@@ -853,13 +864,17 @@ private:
         }
         y=std::max(451,y+3);
         if (page_==BtnKind::Capture) {
+            capture_tiles_layout_=tiles_available();
             capture_sync_layout_=hooks_.get_sync && hooks_.get_sync();
             if(capture_sync_layout_ && hooks_.sync_frame_gen && hooks_.toggle_frame_gen) {
-                cell(BtnKind::FrameGen,"Sync frame gen",0,1);
+                cell(BtnKind::FrameGen,"Sync frame gen",0,capture_tiles_layout_?2:1);
+                if(capture_tiles_layout_) cell(BtnKind::RefineTiles,"Tiles",1,2);
             } else if(hooks_.effect_rate && hooks_.cycle_rate && hooks_.predict_effect && hooks_.toggle_prediction) {
                 const bool experiment=hooks_.effect_rate()!=hexen::Rate::Full;
-                cell(BtnKind::EffectRate,"Neural rate",0,experiment?2:1);
-                if (experiment) cell(BtnKind::Prediction,"Prediction",1,2);
+                const int cells=capture_tiles_layout_?3:experiment?2:1;
+                cell(BtnKind::EffectRate,"Neural rate",0,cells);
+                if(experiment) cell(BtnKind::Prediction,"Prediction",1,cells);
+                if(capture_tiles_layout_) cell(BtnKind::RefineTiles,"Tiles",2,3);
             }
         } else add(BtnKind::PinApp,"Pin App",0,inner_w);
         y_footer_=y+31;
@@ -1007,7 +1022,10 @@ private:
                 if (hooks_.set_wgc_policy) hooks_.set_wgc_policy(b.param);
                 break;
             case BtnKind::FrameGen:
-                hooks_.toggle_frame_gen();
+                if(!hooks_.can_frame_gen || hooks_.can_frame_gen()) hooks_.toggle_frame_gen();
+                break;
+            case BtnKind::RefineTiles:
+                if(tiles_available()) hooks_.toggle_tiles();
                 break;
             case BtnKind::Prediction:
                 hooks_.toggle_prediction();
@@ -1017,7 +1035,7 @@ private:
                 reflow();
                 return;
             case BtnKind::Output:
-                hooks_.toggle_output();
+                if(!hooks_.can_auto_output || hooks_.can_auto_output()) hooks_.toggle_output();
                 break;
             case BtnKind::StallRefresh:
                 hooks_.set_stall(!hooks_.get_stall());
@@ -1138,7 +1156,7 @@ private:
                     hooks_.set_hud_guard(!hooks_.get_hud_guard());
                 break;
             case BtnKind::CycleHdr:
-                if (hooks_.cycle_hdr_mode) hooks_.cycle_hdr_mode();
+                if (hooks_.cycle_hdr_mode && (!hooks_.can_hdr || hooks_.can_hdr())) hooks_.cycle_hdr_mode();
                 break;
             case BtnKind::CycleWhitePoint:
                 if (hooks_.cycle_white_point) hooks_.cycle_white_point();
@@ -1322,6 +1340,10 @@ private:
                 "|"+tel.arch_badge+"|t"+std::to_string(tel.thermal_state)+"|es"+std::to_string(int(tel.effective_share_cpu));
         if (page_==BtnKind::Capture && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (page_==BtnKind::Capture && hooks_.get_stall && hooks_.get_stall()) signature+="|stall";
+        if(hooks_.can_auto_output && !hooks_.can_auto_output()) signature+="|limited";
+        if(hooks_.can_frame_gen && !hooks_.can_frame_gen()) signature+="|noSyncGen";
+        if(capture_tiles_layout_ && hooks_.refine_tiles && hooks_.refine_tiles()) signature+="|tileNet";
+        if(hooks_.can_hdr && !hooks_.can_hdr()) signature+="|noHDR";
         if (page_==BtnKind::Capture && hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
         if (page_==BtnKind::Capture && hooks_.predict_effect && hooks_.predict_effect()) signature+="|predict";
         if (page_==BtnKind::Capture && hooks_.output) {
@@ -1675,19 +1697,27 @@ private:
                 label+="   ";
                 label+=hexen::output_name(hooks_.output());
                 if (hooks_.output()==hexen::Output::Auto) fg=RGB(135,224,247);
+                if(hooks_.can_auto_output && !hooks_.can_auto_output()) {label="Compatible only"; fg=muted;}
+            }
+            if(b.kind==BtnKind::RefineTiles) {
+                const bool on=hooks_.refine_tiles();
+                label=on?"Tiles  On":"Tiles  Off";
+                if(on) fg=RGB(135,224,247);
             }
             if (b.kind==BtnKind::FrameGen) {
                 const bool on=hooks_.sync_frame_gen();
-                label+=on ? "   On   /   experimental" : "   Off";
+                label+=on ? (capture_tiles_layout_?"   On":"   On   /   experimental") : "   Off";
                 if(on) fg=RGB(135,224,247);
+                if(hooks_.can_frame_gen && !hooks_.can_frame_gen()) {label="Frame gen unavailable"; fg=muted;}
             }
             if (b.kind==BtnKind::EffectRate || b.kind==BtnKind::Prediction) {
                 const auto rate=hooks_.effect_rate();
                 const bool paused=!local_motion || is_sync || is_auto || tiled || focused;
                 if(b.kind==BtnKind::EffectRate) {
                     label+="  ";
+                    if(capture_tiles_layout_) label="Rate  ";
                     label+=hexen::update_label(rate);
-                    if(paused && rate!=hexen::Rate::Full) {label="Adaptive paused"; fg=muted;}
+                    if(paused && rate!=hexen::Rate::Full) {label=std::string(hexen::update_label(rate))+" paused"; fg=muted;}
                     else if(rate!=hexen::Rate::Full) fg=RGB(135,224,247);
                 } else if(!hooks_.predict_effect()) label+="  Off";
                 else if(paused) {label+="  paused";fg=muted;}
@@ -1904,7 +1934,8 @@ private:
                 }
             } else if (b.kind == BtnKind::CycleHdr) {
                 const int hm = hooks_.get_hdr_mode ? std::clamp(hooks_.get_hdr_mode(), 0, 2) : 0;
-                if (hm == 1) {
+                if(hooks_.can_hdr && !hooks_.can_hdr()) {label="HDR unavailable"; fg=muted;}
+                else if (hm == 1) {
                     label = "HDR: ON";
                     bg = RGB(84, 58, 20);
                     bd = RGB(248, 196, 86);
@@ -2052,7 +2083,7 @@ private:
             }
             const bool bold_sel = (b.kind == BtnKind::Preset && b.param == cur_p) ||
                                   (b.kind == BtnKind::Family && b.param == cur_f);
-            const bool compact_btn = (b.kind==BtnKind::Output || b.kind==BtnKind::Prediction || b.kind==BtnKind::EffectRate || b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
+            const bool compact_btn = (b.kind==BtnKind::Output || b.kind==BtnKind::RefineTiles || b.kind==BtnKind::Prediction || b.kind==BtnKind::EffectRate || b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
                                       b.kind == BtnKind::CycleHdr || b.kind == BtnKind::CycleWhitePoint || b.kind == BtnKind::CycleSurfaceLock ||
                                       b.kind == BtnKind::CycleXray || b.kind == BtnKind::SnapPng ||
                                       b.kind == BtnKind::InputHistory || b.kind == BtnKind::PinApp);
@@ -2142,10 +2173,13 @@ private:
                 case BtnKind::CurrentPreset: footer=L"Open the preset list"; break;
                 case BtnKind::ShareCpu: footer=L"Up to four display workers. Try Async in busy games."; break;
                 case BtnKind::StallRefresh: footer=L"Refresh lighting during a slow capture. Uses more CPU."; break;
+                case BtnKind::RefineTiles: footer=L"V81 refines difficult tiles when time permits."; break;
                 case BtnKind::Prediction: footer=L"Experimental. Use two real keys at reduced rates."; break;
-                case BtnKind::FrameGen: footer=L"Between finished Sync frames. Adds input lag."; break;
-                case BtnKind::EffectRate: footer=L"Quality keeps edits fresh. Adaptive saves power."; break;
-                case BtnKind::Output: footer=L"Auto prefers opaque DXGI. Compatible uses CPU."; break;
+                case BtnKind::FrameGen: footer=hooks_.can_frame_gen && !hooks_.can_frame_gen() ?
+                    L"Needs a waitable two-slot presentation queue." : L"Between finished Sync frames. Adds input lag."; break;
+                case BtnKind::EffectRate: footer=L"Half+ alternates inference and warp. Refreshes on change."; break;
+                case BtnKind::Output: footer=hooks_.can_auto_output && !hooks_.can_auto_output() ?
+                    L"Auto requires X2, a recent Adreno driver and FP16." : L"Auto prefers opaque DXGI. Compatible uses CPU."; break;
                 case BtnKind::ToggleLocalMotion: footer=L"Align the last correction in Async"; break;
                 case BtnKind::Tools: footer=L"Neural history, motion, timing and power"; break;
                 case BtnKind::Models: footer=L"Switch the active model"; break;
@@ -2290,7 +2324,8 @@ private:
                         }
                         self->update_strips();
                         if (!self->compact_ && !self->mini_mode_ && self->page_==BtnKind::Capture &&
-                            self->hooks_.get_sync && self->capture_sync_layout_!=self->hooks_.get_sync())
+                            ((self->hooks_.get_sync && self->capture_sync_layout_!=self->hooks_.get_sync()) ||
+                             self->capture_tiles_layout_!=self->tiles_available()))
                             self->reflow();
                         if (self->build_paint_signature() != self->last_paint_sig_) {
                             InvalidateRect(hwnd, nullptr, FALSE);

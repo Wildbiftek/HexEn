@@ -22,15 +22,17 @@ HYBRID = {"cpu":["--presentation","compatible"],"auto-output":[],
           "early":["--hybrid-early"],
           "scanout":["--scanout"],
           "opaque":["--opaque-dxgi"],
-          **{rate:["--opaque-dxgi","--effect-rate",rate,"--effect-prediction"] for rate in ("half","quarter","adaptive")},
+          **{rate:["--opaque-dxgi","--effect-rate",rate,"--effect-prediction"] for rate in ("half","quarter","adaptive","adaptive-half")},
           **{rate+"-warp":["--opaque-dxgi","--effect-rate",rate,"--no-effect-prediction"]
-             for rate in ("half","quarter")},
-          **{"host-"+rate:["--effect-rate",rate,"--effect-prediction"] for rate in ("full","half","quarter","adaptive")},
+             for rate in ("half","quarter","adaptive-half")},
+          **{"host-"+rate:["--effect-rate",rate,"--effect-prediction"] for rate in ("full","half","quarter","adaptive","adaptive-half")},
           "opaque-fallback":["--opaque-dxgi","--fast"],
           "verify":["--hybrid-verify"], "fallback":["--hybrid","--fast"]}
 
 
-LEARNED={rate+"-htp":rate for rate in ("half","quarter","adaptive")}
+LEARNED={rate+"-htp":rate for rate in ("half","quarter","adaptive","adaptive-half")}
+LEARNED["adaptive-half-warp-htp"]="adaptive-half-warp"
+LEARNED["host-adaptive-half-htp"]="host-adaptive-half"
 HYBRID.update({k:HYBRID[v] for k,v in LEARNED.items()})
 
 
@@ -150,6 +152,9 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
     row={k:o[k] for k in ("overlay_presents_ok","overlay_gap_p95_ms","overlay_gap_p99_ms",
                           "overlay_gaps_over_25ms","overlay_gaps_over_50ms","compose_ms_p95",
                           "source_to_present_p95_ms","fresh_corrections_per_s","suppressed_edits")}
+    # WGC may supply usable timestamps for only a few frames during startup.
+    # Keep the denominator with the source-age percentile in summaries.
+    row.update({k:o.get(k) for k in ("source_age_samples","source_age_coverage","correction_age_p95_ms")})
     row["cpu_cores"]=info["process_cpu"]["pct_of_wall"]/100
     if learned:
         from scripts.bench_motion_htp import verify as check_htp
@@ -214,9 +219,9 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                 route=analyze(info)
                 q.require(route["presents"]==o["overlay_presents_ok"],"Missing composition submissions")
                 row.update({k:route[k] for k in ("independent","scanout","composed","unobserved","skipped")})
-            if arm in ("opaque","half","quarter","adaptive","half-warp","quarter-warp"):
+            if arm in ("opaque","half","quarter","adaptive","adaptive-half","half-warp","quarter-warp","adaptive-half-warp"):
                 if arm!="opaque":
-                    q.require(info["effect_rate"]==arm.split("-")[0] and
+                    q.require(info["effect_rate"]==arm.removesuffix("-warp") and
                               info["effect_prediction"]==(not arm.endswith("-warp")),
                               "Wrong effect cadence")
                     q.require(not arm.endswith("-warp") or h["predicted"]==0,"Prediction leaked into warp")
@@ -302,7 +307,7 @@ def main():
     parser.add_argument("--display-events",action="store_true",help="Separate PresentMon histories for synthetic compositor comparisons")
     parser.add_argument("--preset",default="1x_384")
     parser.add_argument("--history",action="store_true")
-    parser.add_argument("--htp-motion",type=Path,help="Motion bundle for half-htp, quarter-htp or adaptive-htp")
+    parser.add_argument("--htp-motion",type=Path,help="Motion bundle for a compositor ending in -htp")
     parser.add_argument("--sync-midpoints",action="store_true",
                         help="Compare finished Sync frames with and without interpolation")
     parser.add_argument("--schedule",choices=("sync","async"),default="async")

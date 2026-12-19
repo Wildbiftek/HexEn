@@ -1,11 +1,10 @@
 # AGENTS.md — AI Agent & Automation Runbook for **HexEn**
 
-**r13 release map.** The regular player keeps CPU composition by default.
-Hybrid uses Adreno for sampling and reconstruction and Hexagon for the
-neural passes. The opt-in `--opaque-dxgi` exception uses exact-size
-buffers only on eligible HDR window sessions. The padded presenter
-remains the fallback. [Display checks](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate)
-and the [manual](QUICKSTART.md#hybrid-gpu) describe the shipped behavior.
+**r14 release map.** Output Auto selects Hybrid reconstruction and opaque
+DXGI independently on eligible X2 sessions. Compatible keeps the padded
+CPU path. See the [profiles](docs/SNAPDRAGON_COMPATIBILITY.md) and
+[manual](QUICKSTART.md#hybrid-gpu). Standalone native frame generation
+runs without imported weights.
 The separate `--scanout` executable is a source lab build.
 
 > **HexEn** (*Hex*agon Neural Visual *En*hancer) is an independent overlay for Qualcomm Snapdragon X2 Elite and Elite Extreme on Windows 11 ARM64. It uses locally supplied DLSS 5 weights (**Preset B** `114.14M` and **Preset A** `145.76M`). See the [weight import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import).
@@ -26,7 +25,7 @@ HexEn keeps neural inference off Adreno shaders. Windows capture and presentatio
    - Register-direct `16→32` feature lift (`0.20–0.26 ms`), `vld4q_u16` minimax-polynomial sigmoid temporal decode (`0.16 ms`), `2880×1800` (`5.18 MP`) Surface-Match / 4-tap RGB-JBU composition (`0.93–1.82 ms`), single-pass sub-cell pan alignment, deadzoned NEON `Surface Lock`, `LocalMotion` consensus (`native/local_motion.hpp`), `White Point` conditioning, automatic `IsWow64Process2` PRISM `x64`/`x86` `Share CPU`, plus L1-hot HUD Guard, Neural X-Ray, and Cursor/Loupe overlays (`native/universal_teacher_engine.hpp`, `native/overlay_post_view.hpp`).
    - **Do NOT replace NEON pixel composition with SVE2 or SME**: On X2 EE, non-streaming SVE2 is `128-bit` (`2.4–2.9×` slower gather/scatter) and 18 cores share `2` physical SME units (`2.00×` scaling cap; `6.7–6.9×` slower on 8-thread streaming pixels).
 3. **Click-Through DirectComposition Overlay (`native/universal_hexagon_overlay.cpp`, `native/unified_overlay_panel.hpp`, `native/overlay_extras.hpp`, `native/hdr_pipeline.hpp`)**:
-   - Foreground launches start **ON** in playable Async `2x_320_384` (`1.35×` Boost, `LocalMotion` + `TemporalReprojection` + `Surface Lock: Balanced` ON by default); `--tray` starts paused.
+   - Foreground launches start **ON** in Async Quality (B on X2 `2x_320_384` at `1.35×` Boost, B on X Preview `1x_384` at `1.75×`, `LocalMotion` + `TemporalReprojection` + `Surface Lock: Balanced` ON by default); `--tray` starts paused.
    - **True 16-bit scRGB HDR (`--hdr auto|on|off`, `--hdr-white-nits <80..480>`, `Ctrl+Alt+R`, `Insert → Image → HDR`)**: Default `Auto` tracks Windows 11 "Use HDR" (`Win+Alt+B`) and "SDR content brightness" (`SDRWhiteLevel`) live per-monitor via `DisplayConfigGetDeviceInfo` (`type=15` distinguishing ACM WCG vs HDR, `type=11` `SDRWhiteLevel`) + fresh `IDXGIOutput6::GetDesc1()`. Runs end-to-end `DXGI_FORMAT_R16G16B16A16_FLOAT` (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`) across WGC (`DirectXPixelFormat_R16G16B16A16Float`), DXGI DesktopDup (`DuplicateOutput1` with `R16G16B16A16_FLOAT` + `R10G10B10A2_UNORM` ST.2084 PQ LUT), Oryon ARM64 FP16 NEON soft-knee perceptual proxy + 0-ULP-identity WCG/highlight-safe linear relighting, and `w × (h + 2)` DirectComposition swapchain.
    - 3-tier self-healing capture (`Window WGC → Monitor WGC → DXGI Desktop Duplication`), `WDA_EXCLUDEFROMCAPTURE` feedback immunity, driver-fenced full-subresource `UpdateSubresource` (never `D3D11_USAGE_DYNAMIC` + `MAP_WRITE_DISCARD` on Adreno WDDM), and **`w × (h + 2)`** MPO-disqualified swapchains with `Present1(1, 0)`.
 
@@ -126,7 +125,7 @@ Every compiled bundle is self-contained and relocatable:
 
 ### 3.5 Launching the Overlay Programmatically
 ```powershell
-# Default playable whole-screen Monitor 0 (Async 2x_320_384, 1.35x Boost, Surface Lock Balanced, auto PRISM Share CPU & Thermal Guard):
+# X2 default whole-screen Monitor 0 (Async 2x_320_384, 1.35x Boost, Surface Lock Balanced, auto PRISM Share CPU & Thermal Guard):
 .\HexEn.ps1
 
 # Explicit 0-lag Sync lockstep on Monitor 0:

@@ -1,6 +1,21 @@
 # HexEn change log
 
-## Unreleased · r14 Slip Angle
+## December 19, 2026 · Portable r14 Slip Angle
+
+**For players.** Try `HexEn-FrameGen.cmd` for standalone interpolation
+without weights. For neural lighting, bring your existing model folders.
+Fresh Preset B settings use two passes at 320 → 384 and 1.35× Boost
+on Snapdragon X2. Snapdragon X Preview gets a single 384 pass at
+1.75× Boost. Start in Async with Quality. Try Half+ from Capture.
+
+- Added [Half+](R14_HALF_PLUS.md) to the Neural rate cycle. It targets
+  alternating enhancement and motion warp, with early refresh on change.
+  The CPU ranks unresolved tiles for the optional V81 model, packs a
+  maximum of 512, rejects late results and backs off after repeated misses.
+- The [Snapdragon compatibility profiles](SNAPDRAGON_COMPATIBILITY.md)
+  filter mismatched models and gate Capture controls using the accelerator,
+  driver, texture support and presentation queue. The read-only probe also
+  reports CPU instruction flags and D3D11 format support.
 
 - Standalone and Sync midpoints now detect centered camera roll from
   the source pair and validate it on small blocks. Stationary content and

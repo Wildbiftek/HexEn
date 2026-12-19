@@ -1,6 +1,6 @@
 # HexEn — Bring Your Own DLSS 5 Weights (Public User Guide)
 
-**Already running r12?** Reuse the complete bundle in r13. Hybrid needs the 320 → 384 pair. Changing the swap chain does not require new weights or recompilation.
+**Already running r12 or r13?** Reuse the complete bundle in r14 on the same SoC. Hybrid needs the 320 → 384 pair. Changing the swap chain does not require new weights or recompilation.
 
 ## Before you import
 

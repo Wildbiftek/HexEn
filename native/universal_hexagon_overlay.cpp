@@ -2835,6 +2835,10 @@ struct ModelFamilyEntry {
 };
 
 struct OverlayState {
+    // Capability bits are refreshed when a capture device is created.
+    std::atomic<bool> allow_auto_output{false}, allow_sync_midpoints{true};
+    std::atomic<bool> allow_sparse_motion{false},refine_tiles{true};
+    std::atomic<bool> have_hdr_texture{false};
     fs::path motion_bundle;
     mutable std::atomic<bool> enhancement_active{false};
     std::atomic<int> neural_family{-1};
@@ -3553,7 +3557,8 @@ void load_presets_metadata(const fs::path& dir,
     out_presets.clear();
     out_sel_idx = 0;
     out_model_title = dir.filename().string();
-    const bool is_v73_host = (qnn_dep_check::detect_effective_host_htp_arch() == 73u);
+    const hexen::FeatureProfile host{qnn_dep_check::detect_effective_host_htp_arch()};
+    const bool is_v73_host = host.arch==73u;
     const char* arch_paren = is_v73_host ? " (V73)" : " (V81)";
     out_header_title = is_v73_host ? "HexEn · Hexagon V73" : "HexEn · Hexagon V81";
     if (!fs::exists(dir / "unified_manifest.json")) return;
@@ -3585,10 +3590,8 @@ void load_presets_metadata(const fs::path& dir,
         valid_h_by_idx.push_back(gm.at("valid").at(1).get<int>());
     }
     std::string want_id = !want_preset_id.empty() ? want_preset_id : um.value("default_preset", std::string(""));
-    // When no explicit preset is requested on a real-time bundle:
-    //   - Snapdragon X2 (V81, 80 TOPS): dramatic playable two-pass 2x_320_384 on Preset B (~14.8 ms / ~67 Hz Async) & 1x_384 on Preset A.
-    //   - Snapdragon X1 (V73, 45 TOPS Community Preview): smooth 60 Hz playable 1x_384 on Preset B (~15-17 ms) & 1x_320 on Preset A.
-    const bool prefer_playable_default = want_preset_id.empty() && !is_ref4k;
+    const auto playable_default = want_preset_id.empty() && !is_ref4k
+        ? host.initial_preset(ptag) : std::string{};
     int playable_default_idx = -1;
     auto is_redundant_ui_preset = [&](const std::string& pid) -> bool {
         if (show_all_presets || is_ref4k) return false;
@@ -3638,10 +3641,7 @@ void load_presets_metadata(const fs::path& dir,
                      ((pr.is_2x && pr.pass2_idx >= 0) ? gop_by_idx[size_t(pr.pass2_idx)] : 0.0);
         }
         if (pr.id == want_id) out_sel_idx = int(out_presets.size());
-        if (prefer_playable_default &&
-            (is_v73_host
-                ? ((ptag == "preset-b" && pr.id == "1x_384") || (ptag == "preset-a" && pr.id == "1x_320"))
-                : ((ptag == "preset-b" && pr.id == "2x_320_384") || (ptag == "preset-a" && pr.id == "1x_384")))) {
+        if (!playable_default.empty() && pr.id==playable_default) {
             playable_default_idx = int(out_presets.size());
         }
         out_presets.push_back(std::move(pr));
@@ -3693,9 +3693,16 @@ void discover_model_families(const fs::path& initial_dir,
         return p.filename().string().substr(0, 12);
     };
 
+    const hexen::FeatureProfile host{qnn_dep_check::detect_effective_host_htp_arch()};
     auto try_add = [&](const fs::path& cand, const std::string& explicit_lbl = "") -> int {
         if (cand.empty() || !fs::exists(cand / "context" / "context.bin") || !fs::exists(cand / "session.json")) return -1;
         std::error_code ec;
+        try {
+            auto target=read_json(cand/"session.json").value("target_htp_arch",std::string{});
+            if(target.empty() && fs::exists(cand/"unified_manifest.json"))
+                target=read_json(cand/"unified_manifest.json").value("target_htp_arch",std::string{});
+            if(!host.matches(qnn_dep_check::to_lower_copy(target))) return -1;
+        } catch(...) { return -1; }
         fs::path can = fs::weakly_canonical(cand, ec);
         if (ec) can = fs::absolute(cand);
         const std::string key = to_lower_ascii(can.string());
@@ -4358,6 +4365,10 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 }
                 case HK_HDR_CYCLE: {
+                    if(!st->have_hdr_texture) {
+                        st->set_toast("HDR requires FP16 texture and render support");
+                        break;
+                    }
                     const int nxt = (st->hdr_mode.load(std::memory_order_relaxed) + 1) % 3;
                     st->hdr_mode.store(nxt, std::memory_order_release);
                     refresh_os_hdr_state(*st, st->tracked_display, true);
@@ -4446,7 +4457,8 @@ struct DisplayAlignment {
                  const std::vector<float>& ref, const std::vector<float>& edit,
                  universal_teacher::ProxyView cur, bool enabled,
                  returnal_fast::ThreadPool& pool, bool measure, HybridStats* regions=nullptr,
-                 hexen::EffectPredictor* predictor=nullptr, double key_ms=0, double target_ms=0) {
+                 hexen::EffectPredictor* predictor=nullptr, double key_ms=0, double target_ms=0,
+                 hexen::EffectClock* clock=nullptr) {
         Result result;
         result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode,
                                              &result.recovered, &result.weight,
@@ -4509,8 +4521,13 @@ struct DisplayAlignment {
             field.observe(cur,engine.grid_w(),engine.grid_h(),target_ms,pool);
             ++path_guides;
         } else field.clear_path();
+        auto* refine=predictor?motion:nullptr;
+        if(clock && clock->mode==hexen::Rate::AdaptiveHalf) {
+            refine=motion && key_ms>=clock->reset_at && target_ms>key_ms && target_ms-key_ms<=120 &&
+                clock->claim_warp(target_ms) && motion->backoff.allow(hexen::motion::stamp()) ? motion : nullptr;
+        }
         if (field.build(ref, result.predicted?*result.predicted:edit, cur, engine.grid_w(), engine.grid_h(),
-                        result.dx, result.dy, pool, predictor?key_ms:0, target_ms,predictor?motion:nullptr))
+                        result.dx, result.dy, pool, predictor?key_ms:0, target_ms,refine))
             result.motion = &field;
         if (measure) {
             result.local_ms = now_ms() - t;
@@ -5903,6 +5920,7 @@ struct DisplayObserver {
 };
 
 struct SessionTelemetry {
+    Json capabilities;
     MotionSession* motion_session=nullptr;
     uint64_t opaque_frames=0, opaque_fallbacks=0;
     uint64_t midpoint_frames=0, midpoint_checks=0, midpoint_errors=0;
@@ -6493,6 +6511,10 @@ struct SessionTelemetry {
             {"join_after_redraw",st.join_after_redraw},
             {"overlap_inference",st.overlap_inference},
             {"display_qos",st.display_qos},
+            {"hardware",capabilities},
+            {"compatibility",{{"htp_arch",st.detected_htp_arch.load()},{"auto_output",st.allow_auto_output.load()},
+                {"sync_frame_gen",st.allow_sync_midpoints.load()},{"hdr_texture",st.have_hdr_texture.load()},
+                {"sparse_motion",st.allow_sparse_motion.load()},{"tiles_enabled",motion_session && st.refine_tiles.load()}}},
             {"host_effect",{{"steps",host_steps},{"deferred",host_deferred},{"predicted",host_predicted}}},
             {"htp_motion",motion_session?motion_session->report():Json(nullptr)},
             {"sync_frame_gen",{{"requested",st.sync_frame_gen.load()},{"submitted",midpoint_frames},
@@ -6933,18 +6955,37 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         log_hex_ready(model->hex, model->engine);
 
         std::unique_ptr<MotionSession> motion;
-        if (!st.motion_bundle.empty()) motion=std::make_unique<MotionSession>(st.motion_bundle,false,&st.enhancement_active);
+        qnn_dep_check::Ver4 npu_ver{},gpu_ver{};
+        std::string npu_driver,gpu_driver,description;
+        bool npu_ok=qnn_dep_check::query_best_class_driver(L"{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}",
+            "hexagon",npu_ver,npu_driver,description) && npu_ver>=qnn_dep_check::Ver4{30,0,230,10000};
+        bool gpu_ok=qnn_dep_check::query_best_class_driver(L"{4d36e968-e325-11ce-bfc1-08002be10318}",
+            "adreno",gpu_ver,gpu_driver,description) && gpu_ver>=qnn_dep_check::Ver4{32,0,181,0};
+        hexen::FeatureProfile profile{model->hex.detected_htp_arch,false,npu_ok,false};
+        st.allow_sparse_motion=profile.sparse_motion();
+        if(!st.motion_bundle.empty() && !profile.sparse_motion()) {
+            st.set_toast("Native motion • V81 driver required for refinement",4500);
+            std::fprintf(stderr,"[motion] Native fallback: V81 driver 30.0.230.10000+ required.\n");
+        }
+        if (profile.sparse_motion() && !st.motion_bundle.empty()) motion=std::make_unique<MotionSession>(st.motion_bundle,false,&st.enhancement_active);
         SessionTelemetry sess_tel;
         sess_tel.motion_session=motion.get();
         const bool sess_enabled = !st.session_log_path.empty();
         if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
         sess_tel.begin(sess_enabled);
+        sess_tel.capabilities={{"profile",profile.name()},{"adreno_driver",gpu_driver},{"npu_driver",npu_driver},
+            {"neon",bool(IsProcessorFeaturePresent(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE))},
+            {"fp16",bool(IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE))},
+            {"dotprod",bool(IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE))},
+            {"i8mm",bool(IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE))},
+            {"sve2",bool(IsProcessorFeaturePresent(PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE))},
+            {"sme",bool(IsProcessorFeaturePresent(PF_ARM_SME_INSTRUCTIONS_AVAILABLE))},
+            {"sme2",bool(IsProcessorFeaturePresent(PF_ARM_SME2_INSTRUCTIONS_AVAILABLE))}};
         int last_known_w = 0, last_known_h = 0;
         overlay_extras::NpuIdleTimer idle_timer;
 
         // Kept outside the D3D11/Capture recovery loop so Hexagon V81 stays hot across display mode switches!
         AsyncTeacherRunner pipe;
-        pipe.alignment.motion=motion.get();
         if (!st.test_synth_capture_active.load(std::memory_order_relaxed)) {
             pipe.alignment.pan_mode = pan::Mode::Guarded;
         }
@@ -6963,17 +7004,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         };
 
         bool opaque_failed=false;
+        bool waitable_supported=true;
         // Self-healing D3D11 + DirectComposition + Capture loop: survives fullscreen mode switches,
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
             try {
-                const auto wants_midpoints=[&] { return st.sync_frame_gen.load() && st.sync_mode.load(); };
+                auto readback=st.base_readback.effective(wants_stall());
+                st.allow_sync_midpoints=hexen::FeatureProfile::sync_midpoints(readback.queue,st.present_mailbox,waitable_supported);
+                if(!st.allow_sync_midpoints) st.sync_frame_gen=false;
+                const auto wants_midpoints=[&] { return st.allow_sync_midpoints && st.sync_frame_gen.load() && st.sync_mode.load(); };
                 const bool sync_interpolate=wants_midpoints();
                 hexen::midpoint::History midpoint_history;
-                midpoint_history.network=motion.get();
                 bool midpoint_failed=false;
                 double protect_real_until=0;
-                auto readback=st.base_readback.effective(wants_stall());
                 if (sync_interpolate && !readback.queue) readback.queue=2;
                 sess_tel.readback=readback;
                 ComPtr<ID3D11Device> device;
@@ -6990,8 +7033,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hr_check(device.As(&dxgi_dev), "IDXGIDevice1");
                 hr_check(dxgi_dev->GetAdapter(adapter.GetAddressOf()), "GetAdapter");
                 DXGI_ADAPTER_DESC capture_adapter{};
-                if (st.completion_probe)
-                    hr_check(adapter->GetDesc(&capture_adapter),"Capture adapter identity");
+                hr_check(adapter->GetDesc(&capture_adapter),"Capture adapter identity");
+                UINT format_caps=0;
+                constexpr UINT required=D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
+                                        D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+                profile.hdr_texture=SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_R16G16B16A16_FLOAT,&format_caps)) &&
+                                    (format_caps&required)==required;
+                profile.adreno_ready=gpu_ok && device->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_0 &&
+                    std::wstring(capture_adapter.Description).find(L"Adreno")!=std::wstring::npos;
+                st.have_hdr_texture=profile.hdr_texture;
+                st.allow_auto_output=profile.auto_output();
+                if(!profile.auto_output()) st.output=hexen::Output::Compatible;
                 const auto set_gpu_hint=[](IDXGIDevice1* target, INT requested) {
                     INT level=0;
                     hr_check(target->SetGPUThreadPriority(requested),"Set GPU scheduling hint");
@@ -7320,6 +7372,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             actual_hdr = false;
                         }
+                        if(sync_interpolate && !admission.event) {
+                            waitable_supported=false;
+                            st.allow_sync_midpoints=false;
+                            st.sync_frame_gen=false;
+                            st.set_toast("Frame gen off • no presentation slot",3500);
+                        }
                         opaque_chain=opaque;
                         swapchain_is_hdr = actual_hdr;
                         swapchain_want_hdr = want_hdr;
@@ -7378,6 +7436,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 };
 
                 while (!st.stop.load(std::memory_order_acquire)) {
+                    auto* active_motion=st.refine_tiles.load()?motion.get():nullptr;
+                    midpoint_history.network=active_motion;
+                    pipe.alignment.motion=active_motion;
                     st.worker_loop_wakeups.fetch_add(1, std::memory_order_relaxed);
                     if (readback.stall!=wants_stall() || sync_interpolate!=wants_midpoints()) {
                         // Frame-latency flags are fixed at swap-chain creation.
@@ -8934,7 +8995,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     st.regional_motion?&hs:nullptr,
                                     st.predict_effect && gpu->cadence.interval>1 &&
                                         cur_eff->capture_ms>=gpu->cadence.reset_at ? &gpu->predictor : nullptr,
-                                    cur_eff->capture_ms,gpu->last);
+                                    cur_eff->capture_ms,gpu->last,&gpu->cadence);
                                 gpu->generated=aligned.predicted;
                                 gpu->predicted_at=aligned.predicted?gpu->last:0;
                             }
@@ -9126,7 +9187,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             cur_p_ref, local_motion, pool, sess_enabled,nullptr,
                                             reduced && st.predict_effect && pipe.host_rate.clock.interval>1 &&
                                                 cur_eff->capture_ms>=pipe.host_rate.clock.reset_at ?
-                                                &pipe.host_rate.prediction : nullptr,cur_eff->capture_ms,t_frame0);
+                                                &pipe.host_rate.prediction : nullptr,cur_eff->capture_ms,t_frame0,
+                                            reduced?&pipe.host_rate.clock:nullptr);
                                         if(reduced && (cur_eff->capture_ms<pipe.host_rate.clock.cut_at ||
                                             t_frame0-cur_eff->capture_ms>160)) aligned.accept=false;
                                         if(reduced && !aligned.accept) pipe.host_rate.clock.urgent=true;
@@ -15723,6 +15785,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
            pnl.find_button("Prediction",prediction_rect) ||
            !press("Neural rate") || cadence_test!=hexen::Rate::Adaptive ||
            !press("Prediction") || !forecast_test || !press("Neural rate") ||
+           cadence_test!=hexen::Rate::AdaptiveHalf || !press("Neural rate") ||
            cadence_test!=hexen::Rate::Full || pnl.find_button("Prediction",prediction_rect))
             throw std::runtime_error("Neural rate and prediction controls failed");
         if (!press("Tools")) throw std::runtime_error("Tools tab missing");
@@ -16490,8 +16553,9 @@ int wmain(int argc, wchar_t** argv) {
                 if (value==L"half") effect_rate=hexen::Rate::Half;
                 else if (value==L"quarter") effect_rate=hexen::Rate::Quarter;
                 else if (value==L"adaptive") effect_rate=hexen::Rate::Adaptive;
+                else if (value==L"adaptive-half") effect_rate=hexen::Rate::AdaptiveHalf;
                 else if (value==L"full" || value==L"quality") effect_rate=hexen::Rate::Full;
-                else throw std::runtime_error("Expected --effect-rate quality|adaptive");
+                else throw std::runtime_error("Expected --effect-rate quality|adaptive|adaptive-half|half|quarter");
             }
             else if (arg == L"--sync-frame-gen") sync_frame_gen=true;
             else if (arg == L"--no-sync-frame-gen") sync_frame_gen=false;
@@ -16953,8 +17017,11 @@ int wmain(int argc, wchar_t** argv) {
         st.readback_whole=readback_whole;
         st.readback_profile=readback_profile;
         st.prefs_path = fs::path("results") / "universal_hexagon_overlay" / "overlay_prefs.json";
-        int boost_idx = 1;
-        if (has_boost_arg) {
+        const hexen::FeatureProfile startup{qnn_dep_check::detect_effective_host_htp_arch()};
+        int boost_idx = startup.initial_boost_index();
+        if (!has_boost_arg) {
+            boost = kBoostCycle[size_t(boost_idx)];
+        } else {
             for (int bi = 0; bi < int(kBoostCycle.size()); ++bi) {
                 if (std::fabs(boost - kBoostCycle[size_t(bi)]) < 0.05f) { boost_idx = bi; break; }
             }
@@ -17266,17 +17333,34 @@ int wmain(int argc, wchar_t** argv) {
             hooks.active_output=[&st] {
                 if (!st.enabled || !st.should_capture || !st.dcomp_ready)
                     return std::string("Waiting for picture");
-                std::string active=hexen::active_output(st.hybrid_active,st.opaque_active);
+                std::string active=st.detected_htp_arch.load()==73?"X  ":"X2  ";
+                active+=hexen::active_output(st.hybrid_active,st.opaque_active);
                 if (st.sync_mode && st.sync_frame_gen) active+="   Frame gen";
                 else if (!st.sync_mode && st.effect_rate.load()!=hexen::Rate::Full) {
                     const int interval=st.live_interval.load();
                     active+=interval>1 ? "   1/"+std::to_string(interval) : "   Full";
                 }
+                if(!st.motion_bundle.empty() && st.allow_sparse_motion && st.refine_tiles &&
+                   (st.sync_mode ? st.sync_frame_gen.load() : st.active_rate()==hexen::Rate::AdaptiveHalf)) active+="   Tiles";
                 return active;
             };
             hooks.gpu_active=[&st] { return st.hybrid_active.load(); };
             hooks.sync_frame_gen=[&st] { return st.sync_frame_gen.load(); };
+            hooks.can_refine=[&st] {
+                return !st.motion_bundle.empty() && st.allow_sparse_motion.load() &&
+                    (st.sync_mode || (st.active_rate()!=hexen::Rate::Full && !st.live_focus().enabled));
+            };
+            hooks.refine_tiles=[&st] { return st.refine_tiles.load(); };
+            hooks.toggle_tiles=[&st] {
+                if(!st.allow_sparse_motion || st.motion_bundle.empty()) return;
+                st.refine_tiles=!st.refine_tiles.load();
+                st.notify_worker();
+            };
+            hooks.can_hdr=[&st] { return st.have_hdr_texture.load(); };
+            hooks.can_frame_gen=[&st] { return st.allow_sync_midpoints.load(); };
+            hooks.can_auto_output=[&st] { return st.allow_auto_output.load(); };
             hooks.toggle_frame_gen=[&st] {
+                if(!st.allow_sync_midpoints) return;
                 st.sync_frame_gen=!st.sync_frame_gen.load();
                 st.invalidate_capture();
                 st.set_toast(st.sync_frame_gen?"Sync frame generation • extra latency":"Sync frame generation off");
@@ -17292,6 +17376,7 @@ int wmain(int argc, wchar_t** argv) {
                 st.notify_worker();
             };
             hooks.toggle_output=[&st] {
+                if(!st.allow_auto_output) return;
                 st.output=hexen::next_output(st.output.load());
                 st.invalidate_capture();
                 st.set_toast(st.output.load()==hexen::Output::Auto?"Automatic output":"Compatible CPU output");

@@ -2,16 +2,16 @@
   <img src="docs/images/hexen_logo.png" alt="HexEn — Hexagon Neural Visual Enhancer" width="100%" />
 </p>
 
-# HexEn r13 · Pit Crew player manual
+# HexEn r14 · Slip Angle player manual
 
 [Setup](#3-step-setup) · [Panel](#panel-guide) · [Image](#tuning-the-picture) · [Hybrid GPU](#hybrid-gpu) · [Opaque DXGI](#opaque-dxgi) · [Capture](#window-capture-timing) · [Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-**Source preview · frame generation without weights.** [Start standalone](#standalone-frame-generation)
-for a whole display or a single window. The r13 download predates this feature.
+**Frame generation without weights.** [Start standalone](#standalone-frame-generation)
+for a whole display or a single window. The portable launcher runs directly without Python or QAIRT in native standalone mode.
 
-**Upgrading from r12?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Pit Crew](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r13) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
+**Upgrading from r13?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Slip Angle](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261219-r14) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
-**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r14 source builds** default to **Output Auto** and **Neural rate Quality**. The r13 download uses CPU composition by default and offers Hybrid GPU as a session switch.
+**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r14 players** default to **Output Auto** on eligible X2 systems (**Compatible** otherwise) and **Neural rate Quality**.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
@@ -24,12 +24,12 @@ for a whole display or a single window. The r13 download predates this feature.
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261218-r13-pit-crew-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261219-r14-slip-angle-win-arm64.zip
 ```
 
 Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
-**Prerequisites on your PC:**
+**Prerequisites for neural enhancement**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) on **Snapdragon X2 Elite / X2 Elite Extreme** (Hexagon V81, `30.0.230.10000+` NPU & `32.0.181.0+` Adreno drivers) — or **Snapdragon X (1st-Gen X1 Elite / X1 Plus, Hexagon V73 — Community Preview)** with Qualcomm NPU driver `30.0.140.0+`.
 2. **Python 3.11 or newer** (3.12+ recommended). The launcher can create a local `.venv\` and install `numpy`, `Pillow` and `scipy` on first use. Package downloads require internet access.
 3. **Qualcomm AI Runtime SDK** (QAIRT 2.51.40 minimum, 2.53.0.261127 recommended). Install to `C:\Qualcomm\AIStack\QAIRT\<version>`, set `QAIRT_SDK_ROOT` or put the extracted SDK in `<HexEn>\qairt\<version>\`.
@@ -81,9 +81,13 @@ Canceling the picker leaves the X available. Use **Onboard-DLSS5.cmd** for advan
 
 Set your game to borderless windowed mode, then launch **`HexEn.exe`** or **`HexEn.cmd`** (or `.\HexEn.ps1`). HexEn immediately opens the control panel and enables full-screen neural enhancement on Monitor 0 with a dramatic, playable default:
 
-- **Preset B `2x 320 → 384`** (~14.8 ms / ~67 Hz fresh two-pass neural relighting on Hexagon V81)
-- **Async + Local Motion ON** (unblocked display refresh with guarded pan alignment)
-- **Strength 100% · Boost 1.35× · HUD Guard ON** (vivid lighting and AO pop while protecting bright UI text)
+| Fresh setup | Preset B | Preset A if used at startup | Boost | Output |
+|---|---|---|---|---|
+| Snapdragon X2 | 320 → 384, two passes | 384, one pass | 1.35× | Auto when supported |
+| Snapdragon X (Preview) | 384, one pass | 320, one pass | 1.75× | Compatible |
+
+Both start at 100% strength with **Async**, **Quality**, **Local motion** and **HUD Guard** on. The stronger single-pass Boost on X changes the lighting mix without a second neural pass. X defaults are a starting point pending hardware validation. Saved settings and explicit choices take precedence. Custom bundles can fall back to their own default. See the [profile checks](docs/SNAPDRAGON_COMPATIBILITY.md).
+
 - **Automatic PRISM `x64`/`x86` detection + Thermal SoC Guard** (automatically engages lock-free cooperative CPU sharing when an emulated game is active and runs Hexagon V81 Duty-Cycle / 60 Hz / 45 Hz thermal pacing under sustained load)
 
 Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during gameplay, **Ctrl+Alt+F8** to toggle Bypass, and **Ctrl+Alt+C** to cycle Split / Cursor Wipe / Neural Loupe. To pick a specific game window at launch, run `.\HexEn.ps1 --pick`.
@@ -91,7 +95,7 @@ Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during ga
 <a id="tray-mode"></a>
 ## Quiet tray mode
 
-In the development build, both normal interactive launches and quiet tray
+Both normal interactive launches and quiet tray
 launches put an X in the notification area. Look under **Show hidden icons**
 or press **Insert** to reopen the controls. Launching again reveals the
 existing player. Exit with **Ctrl+Alt+F12** before starting with different
@@ -116,7 +120,7 @@ Double-click **HexEn.exe** in a built development folder or **HexEn-Tray.cmd** i
 - Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. When multiple families are installed, switch with the model name at the top of the panel (**Models** in r8). Use **Image** to tune the picture, **Tools** for motion and comparisons, and **Capture** for recovery.
 - Press **Ctrl+Alt+F8** to toggle the full-screen effect. Click **Compact** for fewer controls. **Ctrl+Alt+N** collapses either layout to the status pill and brings it back. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
 - Launching tray mode again opens the existing panel. This does not install a Windows service or enable login startup. Use a normal unlocked desktop with Windows Explorer running.
-- Foreground launches (**HexEn.exe**, **HexEn.cmd**, `.\HexEn.ps1`) open the panel with full-screen enhancement **ON** in playable Async `2x 320 → 384` (`1.35×` Boost). Tray launches (**HexEn-Tray.cmd**, `.\HexEn.ps1 --tray`) start **paused** until you press **Ctrl+Alt+F8** or pass `.\HexEn.ps1 --tray --start-on`. Saved app profiles restore image settings without overriding a paused tray start. Timed benchmark runs keep their automatic start.
+- Foreground launches (**HexEn.exe**, **HexEn.cmd**, `.\HexEn.ps1`) open the panel with full-screen enhancement **ON** using the startup settings above. Tray launches (**HexEn-Tray.cmd**, `.\HexEn.ps1 --tray`) start **paused** until you press **Ctrl+Alt+F8** or pass `.\HexEn.ps1 --tray --start-on`. Saved app profiles restore image settings without overriding a paused tray start. Timed benchmark runs keep their automatic start.
 
 ## Completing Preset A
 
@@ -271,17 +275,32 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 <a id="hybrid-gpu-experimental-r13-source-builds"></a>
 ### Neural rate and prediction
 
-**r14 source builds.** Open **Insert → Capture**. Start with **Quality**.
+Open **Insert → Capture**. Start with **Quality**.
 It keeps the latest input available as soon as the neural worker can take
 it. If a model takes longer than one game frame, Local motion can reposition
 its correction on a newer capture. The fresh/s reading counts corrections,
 not game FPS.
 
-Click **Neural rate** for **Adaptive** when power matters. It can reduce
+**Half+** targets one fresh enhancement every other distinct capture.
+HexEn uses Local motion to align the previous correction on the intervening
+capture. A cut, large change or failed match requests a fresh update.
+When inference takes nearly two capture intervals, HexEn keeps the
+latest input available. A 120 ms ceiling limits the gap between offers.
+The source game still supplies every base frame.
+
+The **Neural rate** button cycles through **Quality → Adaptive → Half+**.
+Use **Adaptive** when power matters. It can reduce
 updates during steady motion and increase them after a change. Use manual
 Async with Local motion on and Foveated NR off. Look for older lighting on
 faces and along moving edges. The status line shows the actual output path
 and, in Adaptive, the current update interval.
+
+**Tiles** appears with a [local V81 motion bundle](docs/R14_FRAME_GENERATION.md#reproduce-from-a-source-checkout)
+on a supported X2. It toggles selective refinement for Half+, Adaptive
+with Prediction, or Sync frame generation. In Half+ it works with Prediction
+off. The normal player has no dependency on motion weights.
+[Compatibility profiles](docs/SNAPDRAGON_COMPATIBILITY.md) explain driver
+and hardware restrictions.
 
 **Prediction** appears only at reduced rates. This experimental option uses
 two real corrections to estimate how lighting is changing. Local motion can
@@ -302,12 +321,12 @@ standalone mode. Choose **Return to enhancement tray** to go back. If
 the first-run importer appears, choose **No** and use the same tray menu.
 
 To start directly with no other player running, double-click
-**HexEn-FrameGen.cmd** for the primary display. A recent native build can also run
+**HexEn-FrameGen.cmd** for the primary display. You can also run
 `HexEn.exe --frame-gen-only`. The default bypasses weight import and QNN.
 Developers on V81 can opt into [learned motion](docs/R14_FRAME_GENERATION.md#learned-motion-on-v81)
 with a locally built motion bundle. Standalone still needs no DLSS weights.
 In a source checkout, the launcher uses the usual Python build environment.
-A portable build with the new binary runs directly.
+The portable launcher runs directly.
 
 Click the tray icon or press **Ctrl+Alt+F8** to pause or resume. Right-click
 the icon for Exit or press **Ctrl+Alt+F12**. The standalone tray has no

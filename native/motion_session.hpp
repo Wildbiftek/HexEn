@@ -87,21 +87,10 @@ public:
         if(occupied()) return nullptr;
         packing_start=Clock::now();
         grid=n>512;
+        if(!grid) ++small_batches;
         auto& slot=hex.unified_graphs[grid];
         std::memset(slot.ion_in_u16,0,slot.in_bytes);
         return slot.ion_in_u16;
-    }
-    bool select_small(const int* rows,int n) override {
-        // Called only by the sole packer between begin and infer, while the
-        // worker is idle. ION slots are independent. Padding is never read
-        // by other rows (the model has only 1x1 convolutions and ReLUs).
-        if(grid!=1 || n<=0 || n>512) return false;
-        auto* src=hex.unified_graphs[1].ion_in_u16;
-        auto* dst=hex.unified_graphs[0].ion_in_u16;
-        for(int i=0;i<n;++i) std::memcpy(dst+32*i,src+32*rows[i],32*sizeof(uint16_t));
-        grid=0;
-        ++small_batches;
-        return true;
     }
     const uint16_t* infer() override {
         std::unique_lock<std::mutex> lock(mutex);
@@ -115,7 +104,9 @@ public:
         cv.wait_until(lock,deadline,[&]{return !running;});
         wait_ms+=elapsed(start);
         if(skipped) return nullptr;
-        if(running || failed || Clock::now()>=deadline) { ++expired; return nullptr; }
+        const bool timely=!running && !failed && Clock::now()<deadline;
+        backoff.observe(timely,hexen::motion::stamp());
+        if(!timely) { ++expired; return nullptr; }
         ++delivered;
         return hex.unified_graphs[grid].ion_out_u16;
     }
@@ -124,7 +115,7 @@ public:
         return Json{{"backend","QnnHtp"},{"arch",hex.detected_htp_arch},{"ion",true},
                     {"requests",requests},{"executed",executed},{"delivered",delivered},{"expired",expired},
                     {"deferred",deferred},{"busy",busy},{"oversized",oversized},{"accepted_tiles",accepted},{"failed",failed},
-                    {"small_batches",small_batches},{"pan_tiles",pan_tiles},{"filtered_tiles",filtered_tiles},{"pan_frames",pan_frames},{"empty",empty},{"packed",packed},
+                    {"backoff_skips",backoff.skipped},{"examined",examined},{"eligible",eligible},{"overflow",overflow},{"small_batches",small_batches},{"pan_tiles",pan_tiles},{"filtered_tiles",filtered_tiles},{"pan_frames",pan_frames},{"empty",empty},{"packed",packed},
                     {"pan_search_ms",pan_search_ms},{"pan_feature_ms",pan_feature_ms},
                     {"search_worker_ms",search_worker_ms},{"feature_worker_ms",feature_worker_ms},
                     {"validate_ms",validate_ms},

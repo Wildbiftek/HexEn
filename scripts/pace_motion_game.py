@@ -17,6 +17,7 @@ from scripts.tune_npu_strips import digest, require
 def run(root,args,env,hwnd,key,exe,arm):
     log=root/(key+".json")
     cmd=[exe,"--hwnd",str(hwnd),"--hdr","auto","--session-seconds",str(args.seconds),"--session-log",log]
+    rate="half" if args.effect=="adaptive-half" and arm in ("old-native","before") else args.effect
     if args.effect or args.sync:
         cmd+=["--config",fc.bundle(args.family),"--always-visible","--no-prefs","--hide-menu",
               "--no-auto-preset","--threads","8","--local-motion","--share-cpu",
@@ -26,7 +27,8 @@ def run(root,args,env,hwnd,key,exe,arm):
             if arm!="real":
                 cmd+=["--sync-frame-gen"]
         else:
-            cmd+=["--async","--opaque-dxgi","--effect-rate",args.effect,"--effect-prediction"]
+            cmd+=["--async","--opaque-dxgi","--effect-rate",rate,
+                  "--no-effect-prediction" if args.no_prediction else "--effect-prediction"]
     else:
         cmd+=["--frame-gen-only"]
     if arm=="neu":
@@ -79,8 +81,8 @@ def run(root,args,env,hwnd,key,exe,arm):
         start,stop=session["qpc_window"]
     elif args.effect:
         require(session["config"]["hdr_active"] and session["capture"]["actual"]=="Window WGC"
-                and session.get("opaque_frames",0)>0 and session["effect_rate"]==args.effect
-                and session["effect_prediction"],"Wrong effect route")
+                and session.get("opaque_frames",0)>0 and session["effect_rate"]==rate
+                and session["effect_prediction"]== (not args.no_prediction),"Wrong effect route")
         start,stop=session["qpc_window"]
     else:
         require(session["frame_gen_only"] and session["originals"]>10 and session["generated"]>0
@@ -102,7 +104,10 @@ def run(root,args,env,hwnd,key,exe,arm):
         return (d.get(kind) or {}).get("fps")
     mid=session.get("sync_frame_gen",{})
     step=mid["processing_ms"]/max(1,mid["checks"]) if args.sync else session.get("mean_motion_ms")
-    row=dict(key=key,player=digest(exe),source=fps("source","submitted"),
+    hybrid=session.get("hybrid",{})
+    host=session.get("host_effect",{})
+    row=dict(key=key,rate=rate,offers=hybrid.get("offers",0),skipped=hybrid.get("deferred",0)+host.get("deferred",0),
+             profile=session.get("compatibility"),player=digest(exe),source=fps("source","submitted"),
              displayed=fps("overlay","displayed"),drops=display["overlay"].get("dropped"),
              midpoints=mid.get("submitted"),step=step,fresh=session.get("overall",{}).get("fresh_corrections_per_s"),
              htp=info,neu=neu,roll_pairs=mid.get("roll_pairs",session.get("roll_pairs",0)),
@@ -121,8 +126,9 @@ def main():
     p.add_argument("--neu",type=Path,help="Local 384-wide NeuFlow run with adjacent benchmark executable")
     p.add_argument("--baseline",type=Path,required=True)
     route=p.add_mutually_exclusive_group()
-    route.add_argument("--effect",choices=["half","quarter"])
+    route.add_argument("--effect",choices=["half","quarter","adaptive-half"])
     route.add_argument("--sync",action="store_true",help="Compare finished enhanced frames")
+    p.add_argument("--no-prediction",action="store_true")
     p.add_argument("--family",choices=["a","b"],default="b")
     p.add_argument("--seconds",type=int,default=12)
     p.add_argument("--wait-focus",type=int,default=0)

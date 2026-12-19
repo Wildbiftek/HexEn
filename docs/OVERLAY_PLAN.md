@@ -1,6 +1,6 @@
 # HexEn panel and overlay behavior
 
-**Capture tab.** In r14 source builds, Output Auto selects the compositor and swap chain separately. Compatible selects the padded CPU path. The live readout distinguishes CPU from Hybrid and exact-size opaque DXGI from padded output. Windows controls hardware plane promotion. Quality is the default. Adaptive exposes Prediction and the actual update interval. See [player controls](../QUICKSTART.md#neural-rate-and-prediction).
+**Capture tab.** In r14, Output Auto selects the compositor and swap chain separately. Compatible selects the padded CPU path. The live readout distinguishes CPU from Hybrid and exact-size opaque DXGI from padded output. Windows controls hardware plane promotion. Quality is the default. Adaptive and Half+ expose Prediction and the actual update interval. A loaded V81 motion bundle adds a Tiles control in eligible modes. See the [hardware gates](SNAPDRAGON_COMPATIBILITY.md). See [player controls](../QUICKSTART.md#neural-rate-and-prediction).
 
 **When adding modes.** Keep the selectable states, transition logic and short display labels in [presentation_policy.hpp](../native/presentation_policy.hpp). Use the worker's active state in the readout. Exercise the option in the native panel click test, check the output eligibility matrix and update the player manual. Benchmark-only overrides stay out of the normal cycle.
 

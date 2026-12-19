@@ -23,32 +23,34 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r13 · PIT CREW](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r13)**
+**[GRAND PRIX r14 · SLIP ANGLE](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261219-r14)**
 
 ```text
-   PIT BOARD  13                           120 Hz
-   ───────────────────────────────────────────────
-   ADRENO     paints the track           ▓▓▓▓▓▓▓░
-   HEXAGON    works the light            ▓▓▓▓▓▓░░
-   ORYON      calls the changes          ▓▓▓░░░░░
-   ───────────────────────────────────────────────
-           [ FRAME READY ]   >>>   GO! GO! GO!
+      ╱╱  S L I P   A N G L E  ╱╱    STAGE 14
+     ╱   ░▒▓█  ──────┬──────  █▓▒░      ╲
+    ╱             ╭──┴──╮                ╲
+   ╱    ─────  ▐██│ ▒▓▒ │██▌  ─────       ╲
+  ╱              ╰─┬─┬─╯       ░▒▓██►      ╲
+ ╱    X    384     │ │    X2    320 → 384   ╲
+         [ INSERT COIN ]   [ PRESS INSERT ]
 ```
 
-Meet the **swap chain**, the fastest pit crew in this little arcade. One image is out on the track. Another is on the jacks. The instant Windows frees a buffer, the crew can roll the next finished picture into place. Nobody needs to carry an entire 2880 × 1800 HDR frame across the garage and back just to change the lighting.
+**Night stage. Wet cobbles. One torch.** Swing the camera past a stone archway and watch where the light lands. Hexagon paints the lighting. Oryon tracks the stones as they slide across the screen. The swap chain is your pit crew, rolling the next picture out as soon as Windows frees a slot.
 
-**Source preview · r14 Slip Angle** · [Output Auto](QUICKSTART.md#opaque-dxgi) puts the pit crew on duty for compatible HDR game windows, including CPU composition. [Quality](QUICKSTART.md#neural-rate-and-prediction) keeps the newest input ready for Hexagon. [Standalone frame generation](QUICKSTART.md#standalone-frame-generation) can run on a window or a whole display without imported weights. The button above still downloads r13.
+**Choose your machine.** Actually, the cart does that for you. Snapdragon X2 gets two passes at **320 → 384** with **1.35× Boost**. First-generation X gets one **384** pass with **1.75× Boost** for extra punch on a smaller budget. [See the starting grid](docs/SNAPDRAGON_COMPATIBILITY.md). X is a Community Preview.
 
-**Portable r13** · Turn on **Insert → Capture → Hybrid GPU** for a compatible HDR game window. Adreno prepares two small images, Hexagon does the neural work, and Adreno puts the result back on the current picture. The experimental [opaque DXGI option](QUICKSTART.md#opaque-dxgi) gives Windows a full-size image it can send straight to the display.
+**Three ways to take the corner**
 
-In four one-minute *Clair Obscur* runs, the system meter averaged **82.20 W with opaque output** and **84.25 W with regular Hybrid**. The SoC figures were nearly level. [Read the timing slips](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate) before betting your last quarter on a battery record.
+- **Light up the track.** Start with Quality. [Output Auto](QUICKSTART.md#opaque-dxgi) can put Adreno on reconstruction duty in eligible X2 HDR windows.
+- **Try a powerslide.** [Half+](docs/R14_HALF_PLUS.md) moves the previous lighting with the game between neural updates. In six short *Clair Obscur* runs, native Half+ averaged 11.66 fresh corrections/s versus 9.71 at fixed half rate. The game has its own frame clock.
+- **Run a bonus stage without weights.** Open [HexEn-FrameGen.cmd](QUICKSTART.md#standalone-frame-generation) to interpolate whole frames. For enhanced frames, try **Sync frame gen** in Capture. Interpolation adds latency and can leave double edges.
 
-Your models keep their grid positions. **No reimport required.** The usual CPU compositor still starts the race.
+Already driving r13? Bring your model folders along. **No reimport required.**
 
 > [!IMPORTANT]
-> **Before you download** · Windows 11 ARM64 on **Snapdragon X2 Elite / Elite Extreme** (Hexagon V81) or **Snapdragon X / X Plus / X Elite** (Hexagon V73 Community Preview), updated Hexagon NPU and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
+> **For neural enhancement** · Windows 11 ARM64 on **Snapdragon X2 Elite / Elite Extreme** (Hexagon V81) or **Snapdragon X / X Plus / X Elite** (Hexagon V73 Community Preview), updated Hexagon NPU and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
 >
-> **Bring your own weights.** You'll need a local `nvngx_dlssnr.dll` you're authorized to obtain, convert and use. HexEn reads it as data. [Import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) · [Setup and SHA-256 check](QUICKSTART.md#check-the-download)
+> **Bring your own weights for lighting.** You'll need a local `nvngx_dlssnr.dll` you're authorized to obtain, convert and use. HexEn reads it as data. [Import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) · [Setup and SHA-256 check](QUICKSTART.md#check-the-download)
 >
 > Pick the **win-arm64.zip** under [release assets](https://github.com/Wildbiftek/HexEn/releases/latest). The executables are **unsigned**. Check the published hash before extracting. Start with a **borderless windowed** game.
 
@@ -82,9 +84,9 @@ Still frames show changes to lighting and detail. For motion, FPS, frame times a
 
 ## Stage 1 · Start your engines
 
-1. **Check the machine.** Extract the portable folder and run **Check-System.cmd**. You'll need Windows 11 ARM64, a supported Snapdragon X2 system, Python 3.11+ and the Qualcomm QAIRT SDK. We tested with QAIRT 2.53. The portable build includes the native binaries. [Source builds](BUILD_AND_PUBLISHING.md) also need LLVM-MinGW.
+1. **Check the machine.** Extract the portable folder and run **Check-System.cmd**. You'll need Windows 11 ARM64, a supported Snapdragon X2 or X Preview system, Python 3.11+ and the Qualcomm QAIRT SDK. We tested with QAIRT 2.53. The portable build includes the native binaries. [Source builds](BUILD_AND_PUBLISHING.md) also need LLVM-MinGW.
 2. **Run HexEn-Tray.cmd.** Choose **Yes** when HexEn offers to import. If both presets are available, press **Enter** for **Preset B**. Leave the setup window open while the NPU models compile. This is the long part. Coffee is a reasonable dependency.
-3. **Take a lap.** Exit the tray instance with **Ctrl+Alt+F12** and run **HexEn.cmd**. A fresh setup starts with Async, B **2× 320 → 384** and **1.35× Boost**. Press **Insert** for controls and **Ctrl+Alt+F8** for Bypass. Prefer a quiet start? Stay with **HexEn-Tray.cmd** and turn the effect on when ready.
+3. **Take a lap.** Exit the tray instance with **Ctrl+Alt+F12** and run **HexEn.cmd**. A fresh setup starts with **Async + Quality** and the Preset B settings above. Press **Insert** for controls and **Ctrl+Alt+F8** for Bypass. Prefer a quiet start? Stay with **HexEn-Tray.cmd** and turn the effect on when ready.
 
 If you dismissed setup, look under the **^** beside the clock. **Import weights...** is always in the X's right-click menu. If you've added a second preset to a running overlay, exit and reopen the tray to refresh the model list.
 
@@ -104,7 +106,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Cycle 16-bit scRGB HDR (Auto / ON / OFF) | **Ctrl+Alt+R** or **Image** → **HDR** |
 | Spend more of the neural samples near the center | **Sync** → **1× 448** → **Fovea** → **Foveated NR** |
 | Track a moving subject between neural updates | **Async** → **B · 2× 512** → **Fovea** → **First pass · Balanced** + **Local motion** |
-| Try the new pit crew | [Hybrid GPU setup](QUICKSTART.md#hybrid-gpu) · HDR window and Async **320 → 384** |
+| Check the automatic pit crew | [Hybrid GPU setup](QUICKSTART.md#hybrid-gpu) · HDR window and Async **320 → 384** |
 | Recover a missing picture | **Capture** or the tray menu → **Retry capture** |
 | Stop HexEn entirely | **Ctrl+Alt+F12** |
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
@@ -211,7 +213,7 @@ We asked the profiler where the time went. Attention wanted half of it. Even if 
 
 HexEn uses your local DLSS 5 neural rendering weights in an independent image-space pipeline. It sees the captured image. It doesn't have the game's geometry, depth buffer or motion vectors. It doesn't provide frame generation. Hexagon runs inference in every player mode. Windows capture and presentation use graphics resources. Hybrid also uses Adreno shaders for sampling and reconstruction.
 
-Start with the [r13 field guide](docs/README.md) to find player settings, measurements and lab notebooks.
+Start with the [r14 field guide](docs/README.md) to find player settings, measurements and lab notebooks.
 
 - [How the CPU compositor works](docs/COMPOSITOR.md) and [how deadlines and idle power work](docs/NPU_DEADLINES.md)
 - [Attention modes and visual comparisons](docs/ATTENTION_MODES.md) and [temporal behavior](docs/ATTENTION_AND_TEMPORAL.md)

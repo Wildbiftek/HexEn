@@ -1,4 +1,4 @@
-# HexEn r13 · Field guide
+# HexEn r14 · Slip Angle field guide
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -20,12 +20,14 @@ A lower NPU time alone cannot predict what the display will show.
 
 ## Measure presentation and power
 
+- [Snapdragon X and X2 compatibility profiles](SNAPDRAGON_COMPATIBILITY.md)
+- [Half+ and selective tile results](R14_HALF_PLUS.md)
 - [Pretrained flow on V81, native timing and rotation checks](R14_FLOW_PORTS.md)
 - [Repeating textures, pretrained motion, SME, Hexagon and display hardware](R14_MOTION_AND_ACCELERATORS.md)
 - [Full-frame Sync, motion-guided effects and diffusion benchmarks](R14_FRAME_GENERATION.md)
 - [Clair Obscur, display gaps and the learned confidence study](R14_CLAIR_AND_CONFIDENCE.md)
 
-- [r14 development · motion, neural rate and two-keyframe prediction](R14_EFFECT_GENERATION.md)
+- [r14 · motion, neural rate and two-keyframe prediction](R14_EFFECT_GENERATION.md)
 - [Opaque DXGI experiments, hardware scanout and power](R13_DISPLAY_LAB.md)
 - [CPU composition, GPU reconstruction and foveated grids](COMPOSITOR.md)
 - [Game timing, readback and redraw experiments](GAME_PACING.md)

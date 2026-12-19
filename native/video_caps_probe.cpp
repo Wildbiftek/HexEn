@@ -12,6 +12,17 @@
 using Microsoft::WRL::ComPtr;
 
 int main() {
+    // Kernel-exposed flags, independent of the SoC name. Older Windows
+    // builds may report unavailable for a flag they do not understand.
+    std::printf("ARM64 NEON=%d FP16=%d DotProd=%d I8MM=%d SVE=%d SVE2=%d SME=%d SME2=%d\n",
+        IsProcessorFeaturePresent(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_SME_INSTRUCTIONS_AVAILABLE),
+        IsProcessorFeaturePresent(PF_ARM_SME2_INSTRUCTIONS_AVAILABLE));
     ComPtr<ID3D11Device> d;
     auto hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,nullptr);
@@ -22,6 +33,14 @@ int main() {
     DXGI_ADAPTER_DESC desc{};
     adapter->GetDesc(&desc);
     std::printf("adapter %ls driver vendor %x\n",desc.Description,desc.VendorId);
+    std::printf("D3D11 feature level %x\n",unsigned(d->GetFeatureLevel()));
+    for(auto fmt:{DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+        UINT caps=0;
+        if(SUCCEEDED(d->CheckFormatSupport(fmt,&caps)))
+            std::printf("  format %u texture=%d sample=%d target=%d typed_uav=%d\n",fmt,
+                !!(caps&D3D11_FORMAT_SUPPORT_TEXTURE2D),!!(caps&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE),
+                !!(caps&D3D11_FORMAT_SUPPORT_RENDER_TARGET),!!(caps&D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW));
+    }
     ComPtr<IDXGIOutput> output;
     ComPtr<IDXGIOutput6> screen;
     UINT flags=0;

@@ -25,12 +25,14 @@ public:
 // published grid so composition can keep its ordinary global translation.
 class LocalMotion {
     static constexpr int tile = 16;
-    struct Strip { int matches = 0, traced = 0, learned = 0; int packed = 0, exact = 0; };
+    struct Strip { int matches = 0, traced = 0, learned = 0; int exact = 0; };
     struct TileVec {
         float rx = 0.f;
         float ry = 0.f;
         float base = 0.f;
-        uint8_t state = 0; // 0=static/skip, 1=matched, 2=ambiguous_moving
+        uint8_t state=0; // static, matched, ambiguous, or traced
+        float priority=0;
+        int row=-1;
     };
     std::vector<Strip> strips_;
     std::vector<TileVec> grid_;
@@ -277,7 +279,6 @@ public:
         grid_.assign(size_t(rows)*size_t(cols),{});
         proxy_.resize(ref.size());
         edit_.resize(ref.size());
-        auto* features=network?network->begin(rows*cols):nullptr;
         // Pass 1: per-tile sub-pixel residual matching across the interior tile grid.
         pool.parallel_for([&](int band,int bands) {
             for (int s=band;s<rows;s+=bands) {
@@ -298,7 +299,7 @@ public:
                         if(history && trace(x,y,gx,gy,key,cols,stride,ref.data()+i,target,cell))
                             ++strips_[s].traced;
                     }
-                    if(features && cell.state && cell.state!=3) {
+                    if(network && cell.state && cell.state!=3) {
                         const int ax=int(std::round(cell.rx)),ay=int(std::round(cell.ry));
                         const float* anchor=ref.data()+i+ay*stride+ax*3;
                         const float center=sample_tile_cost(anchor,target,stride,0,0);
@@ -310,26 +311,40 @@ public:
                                                         tile*3*sizeof(float))) ++j;
                             if(j==tile) { ++strips_[s].exact; continue; }
                         }
-                        ++strips_[s].packed;
-                        hexen::motion::encode(features+32*(s*cols+tx),false,[&](int u,int v) {
-                            return (u || v ? sample_tile_cost(anchor,target,stride,u,v) : center)/48.f;
-                        });
+                        // Ignore near-perfect matches and gross occlusions. Ambiguous
+                        // motion has first claim on the limited residual budget.
+                        if(center>48*.004f && center<48*.10f)
+                            cell.priority=(cell.state==2?2.f:1.f)*std::min(center,48*.05f);
                     }
                 }
             }
         });
-        // Estimate current-to-key displacement on the two unenhanced guides.
-        // Score on an independent lattice, never on a generated image.
-        int populated=0;
-        if(features) {
+        const uint16_t* learned=nullptr;
+        if(network) {
             int exact=0;
-            for(auto& s:strips_) { populated+=s.packed; exact+=s.exact; }
-            network->packed+=populated;
+            for(auto& s:strips_) exact+=s.exact;
             network->pan_tiles+=exact;
             network->pan_frames+=exact>0;
-            network->empty+=!populated;
+            int n=network->choose(rows*cols,[&](int k){return grid_[k].priority;});
+            auto* features=n?network->begin(n):nullptr;
+            if(features) {
+                pool.compose_rows(n,[&](int,int first,int last){
+                    for(int row=first;row<last;++row) {
+                        const int k=network->indices[row],x=k%cols*tile,y=k/cols*tile;
+                        auto& cell=grid_[k];
+                        cell.row=row;
+                        const int ax=int(std::round(cell.rx)),ay=int(std::round(cell.ry));
+                        const auto* anchor=ref.data()+(y+ay)*stride+3*(x+ax);
+                        const auto* target=cur.data()+(y+gy)*stride+3*(x+gx);
+                        hexen::motion::encode(features+32*row,false,[&](int u,int v){
+                            return sample_tile_cost(anchor,target,stride,u,v)/48.f;
+                        });
+                    }
+                });
+                network->packed+=n;
+                learned=network->infer();
+            }
         }
-        const auto* learned=populated?network->infer():nullptr;
         // Pass 2: rescue ambiguous moving tiles using 3x3 valid-neighbor consensus
         // (eliminating single-tile on/off patch popping on periodic textures), then warp.
         pool.parallel_for([&](int band,int bands) {
@@ -396,9 +411,9 @@ public:
                             }
                         }
                     }
-                    if(learned && tv.state!=3) {
+                    if(learned && tv.row>=0) {
                         float u,v;
-                        if(hexen::motion::residual(learned+4*(s*cols+tx),u,v)) {
+                        if(hexen::motion::residual(learned+4*tv.row,u,v)) {
                             u+=std::round(tv.rx); v+=std::round(tv.ry);
                             auto cost=[&](float dx,float dy) {
                                 int ix=int(std::floor(dx)),iy=int(std::floor(dy));

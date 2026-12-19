@@ -5,12 +5,13 @@
 namespace hexen {
 // Count distinct completed capture pairs, never swap-chain slots, so redraws
 // cannot advance cadence or the model. Only the capture thread owns this state.
-enum class Rate { Full=1, Half=2, Quarter=4, Adaptive=0 };
+enum class Rate { Full=1, Half=2, Quarter=4, Adaptive=0, AdaptiveHalf=3 };
 inline const char* rate_name(Rate rate) {
     switch (rate) {
     case Rate::Half: return "half";
     case Rate::Quarter: return "quarter";
     case Rate::Adaptive: return "adaptive";
+    case Rate::AdaptiveHalf: return "adaptive-half";
     default: return "full";
     }
 }
@@ -21,6 +22,16 @@ struct EffectClock {
     double period=0;
     bool saturated=false;
     bool urgent=false;
+    double deferred_at=0, refined_at=0;
+    int recovery=0;
+
+    // Only the skipped capture is eligible for optional motion inference.
+    // Duplicate captures and redraws cannot submit another batch.
+    bool claim_warp(double stamp) {
+        if(mode!=Rate::AdaptiveHalf || stamp<=0 || stamp!=deferred_at || stamp<=refined_at) return false;
+        refined_at=stamp;
+        return true;
+    }
 
     bool take(double stamp,float change,Rate requested,double work=0) {
         if (!(stamp>0) || stamp<=previous || !std::isfinite(stamp)) return false;
@@ -28,7 +39,8 @@ struct EffectClock {
         const bool reset=!previous || requested!=mode || stamp-previous>150 || change>.32f;
         if(reset) {
             reset_at=stamp;
-            calm=pending=0;
+            calm=pending=recovery=0;
+            deferred_at=refined_at=0;
             interval=1;
             period=0;
             saturated=false;
@@ -38,7 +50,14 @@ struct EffectClock {
         }
         previous=stamp;
         mode=requested;
-        if(mode==Rate::Adaptive) {
+        if(mode==Rate::AdaptiveHalf) {
+            // One fresh correction then one warp on steady motion. Refresh
+            // through a cut, failed match or large change and its successor.
+            if(urgent || change>.12f) recovery=2;
+            saturated=period>0 && work>0 && work>=period*(saturated?1.72:1.92);
+            interval=reset || recovery || saturated ? 1 : 2;
+            if(recovery) --recovery;
+        } else if(mode==Rate::Adaptive) {
             if(urgent || change>.12f) { interval=1; calm=0; }
             else if(change>.035f) { interval=2; calm=0; }
             else if(++calm>=8) { interval=4; calm=8; }
@@ -51,6 +70,7 @@ struct EffectClock {
         // Even quarter rate must not hold a moving scene indefinitely at low FPS.
         bool offer=reset || urgent || ++pending>=interval || stamp-sent>=120;
         if(offer) { sent=stamp; pending=0; urgent=false; }
+        deferred_at=offer?0:stamp;
         return offer;
     }
 };

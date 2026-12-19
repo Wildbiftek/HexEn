@@ -127,7 +127,7 @@ def run(exe,env,bundle,out,case,seed,standalone):
                 total=job["htp_motion_total"]
                 stats=dict(total)
                 for k in ("delivered","executed","requests","deferred","busy","expired",
-                          "oversized","accepted_tiles","pack_ms","wait_ms","qnn_ms",
+                          "oversized","backoff_skips","examined","eligible","overflow","accepted_tiles","pack_ms","wait_ms","qnn_ms",
                           "pan_frames","pan_tiles","filtered_tiles","small_batches","packed","empty",
                           "search_worker_ms","feature_worker_ms","validate_ms",
                           "pan_search_ms","pan_feature_ms"):

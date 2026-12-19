@@ -16,7 +16,8 @@ window can use exact-size opaque DXGI with either CPU or Hybrid composition.
 readout are described in the [manual](../QUICKSTART.md#neural-rate-and-prediction).
 
 Quality offers every useful input to the latest-frame mailbox. Adaptive is
-the power option. It exposes experimental Prediction. The original fixed
+the power option. [Half+](R14_HALF_PLUS.md) favors alternating fresh
+corrections and warps with short recovery periods. It exposes experimental Prediction. The original fixed
 ratios and forced presentation routes are retained as diagnostic controls
 for reproducing the measurements below, outside the normal panel cycle.
 

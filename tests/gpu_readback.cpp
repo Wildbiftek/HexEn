@@ -55,9 +55,29 @@ int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--mask-bench")) return benchmark_masks();
     {
         using namespace hexen;
+        FeatureProfile x{73,true,false,true}, x2{81,true,true,true}, unknown{0,false,false,false};
+        assert(x.initial_boost_index()==2 && x.initial_preset("preset-b")=="1x_384");
+        assert(x.initial_preset("preset-a")=="1x_320");
+        assert(x2.initial_boost_index()==1 && x2.initial_preset("preset-b")=="2x_320_384");
+        assert(x2.initial_preset("preset-a")=="1x_384" && x2.initial_preset("custom").empty());
+        assert(unknown.initial_preset("preset-b")=="1x_384");
+        assert(!x.sparse_motion() && !x.auto_output() && x.matches("v73") && !x.matches("v81"));
+        assert(x2.sparse_motion() && x2.auto_output() && !x2.matches("v73") && x2.matches("v81"));
+        assert(!unknown.auto_output() && !unknown.sparse_motion() && unknown.matches(""));
+        x2.hdr_texture=false;
+        assert(!x2.auto_output() && x2.sparse_motion());
+        x2.hdr_texture=true; x2.adreno_ready=false;
+        assert(!x2.auto_output() && x2.sparse_motion());
+        x2.npu_ready=false;
+        assert(!x2.sparse_motion());
+        for(int q=-1;q<=2;++q) {
+            assert(FeatureProfile::sync_midpoints(q,false,true)==(q==0 || q==2));
+            assert(!FeatureProfile::sync_midpoints(q,true,true));
+            assert(!FeatureProfile::sync_midpoints(q,false,false));
+        }
         assert(next_output(Output::Auto)==Output::Compatible);
         assert(next_output(Output::Compatible)==Output::Auto);
-        assert(next_rate(Rate::Full)==Rate::Adaptive && next_rate(Rate::Adaptive)==Rate::Full);
+        assert(next_rate(Rate::Full)==Rate::Adaptive && next_rate(Rate::Adaptive)==Rate::AdaptiveHalf && next_rate(Rate::AdaptiveHalf)==Rate::Full);
         assert(next_rate(Rate::Quarter)==Rate::Full && next_rate(Rate::Half)==Rate::Full);
         for (auto p:{Output::Auto,Output::Compatible,Output::LabPadded,Output::LabOpaque})
             for(int mask=0;mask<64;++mask) {
@@ -77,6 +97,22 @@ int main(int argc,char** argv) {
             assert(clock.take(270,0,rate));
             assert(clock.take(500,0,rate) && clock.reset_at==500);
         }
+        EffectClock smart;
+        const auto mode=Rate::AdaptiveHalf;
+        for(int i=0;i<20;++i) {
+            const double at=10+i*20;
+            assert(smart.take(at,.015f,mode,18)==(i%2==0));
+            assert(smart.claim_warp(at)==bool(i%2));
+            assert(!smart.claim_warp(at));
+            assert(!smart.take(at,.4f,mode));
+        }
+        assert(smart.take(410,.14f,mode) && smart.take(430,.01f,mode));
+        assert(!smart.take(450,.01f,mode));
+        smart.urgent=true;
+        assert(smart.take(470,.01f,mode) && !smart.claim_warp(450));
+        assert(smart.take(490,.4f,mode) && smart.cut_at==490);
+        assert(smart.take(510,.01f,mode,60) && smart.saturated);
+        assert(!smart.take(530,.01f,mode,15) && !smart.saturated);
         EffectClock load;
         for(int i=1;i<=16;++i)
             assert(load.take(i*16,.05f,Rate::Adaptive,42));

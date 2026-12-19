@@ -1,4 +1,4 @@
-# Building and publishing HexEn · r13 Pit Crew
+# Building and publishing HexEn · r14 Slip Angle
 
 Start with the [player manual](QUICKSTART.md) for an extracted ZIP.
 The portable includes the ARM64 overlay and conversion tool. The source
@@ -7,14 +7,14 @@ Hybrid GPU and `--opaque-dxgi` without the optional Windows presentation
 headers. Keep the [scanout lab](docs/R13_DISPLAY_LAB.md#reproduction)
 and locally installed models out of release assets.
 
-### r13 release check
+### r14 release check
 
 1. Verify the source commit, run the unit suite and the health checks,
    then build in a fresh location with `--rebuild-native --zip`. The
    builder refuses to replace an existing output directory or ZIP.
 2. Extract the ZIP elsewhere. Check both ARM64 executables against
    `bin/BUILD_INFO.json`, the source hashes, runtime notices and the
-   launcher's `--hybrid` and `--opaque-dxgi` options. The ZIP has no
+   launcher's `--frame-gen-only` and `--effect-rate adaptive-half` options. Check that `HexEn-FrameGen.cmd` is included. The ZIP has no
    preconfigured models. Leave the three game comparisons on the web.
 3. Publish the ZIP and its matching SHA-256 file against the verified
    commit. Download both assets and verify the ZIP again. Keep the
@@ -23,7 +23,7 @@ and locally installed models out of release assets.
 ## GitHub landing page and release handoff
 
 - Use the existing wide logo for the README and upload [the 1280 by 640 social preview](docs/images/hexen_social_preview.png) in repository settings.
-- Lead with the tray import and default B 320 → 384 setup. Test the first launch from an extracted ZIP on a machine with no models. Cancel the picker, open Import weights from the X, and verify the app starts paused after conversion.
+- Lead with the tray import and [SoC-specific defaults](docs/SNAPDRAGON_COMPATIBILITY.md). Test the first launch from an extracted ZIP on a machine with no models. Cancel the picker, open Import weights from the X, and verify the app starts paused after conversion.
 - Put the audited Windows ARM64 ZIP at the top of the release notes, alongside its SHA-256 and the tested QAIRT version. Keep the source-build instructions separate from the player instructions. Extract before running.
 - If you add a visual comparison, capture an original test scene you can distribute. Match the camera, exposure and crop. Label the model, grid, pass count and whether the image is a live capture. Keep game footage and downloadable weights out of the repository.
 - Keep the agents' short hardware anecdotes next to their measurements. Link out to long diagnostics. For future performance updates record the backend, device, warm-up count and whether the timer includes frame presentation.

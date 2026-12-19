@@ -291,8 +291,11 @@ doesn't generate RGB, need game motion vectors or modify imported weights.
   after a 900 µs result budget. This excludes feature packing and can
   overshoot on a delayed CPU wake. Already submitted work can finish
   later. The player discards late fields and uses the native estimate.
-  Counts above 9,216 tiles, including full 4K midpoints, use native
-  matching. A missing or incompatible requested bundle is a startup error.
+  Current source builds rank residuals and send at most 512 tiles even
+  when the original field is larger. Earlier full-grid results below
+  describe the previous implementation. A missing or incompatible
+  requested bundle on a supported device is a startup error.
+  See [Half+ and sparse scheduling](R14_HALF_PLUS.md).
 
 ### Reproduce from a source checkout
 

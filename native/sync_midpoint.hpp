@@ -282,48 +282,61 @@ namespace hexen::midpoint {
 inline void refine(std::vector<Shift>& field, const Buffer& a,const Buffer& b,int w,int h,
                    returnal_fast::ThreadPool& pool, motion::Batch& model) {
     const int cols=(w+tile-1)/tile, rows=(h+tile-1)/tile;
-    if(cols*rows>9216) { model.begin(cols*rows); return; }
     const auto pan=pan_hint(a,b,w,h);
-    bool compact=pan.x || pan.y || pan.fx || pan.fy;
-    auto& indices=model.indices;
-    indices.clear();
+    const bool has_pan=pan.x || pan.y || pan.fx || pan.fy;
+    const auto& indices=model.indices;
     field.resize(cols*rows);
-    auto eligible=[&](int x,int y,const Shift& v) {
-        const int mx=std::abs(v.x)+2,my=std::abs(v.y)+2;
-        return x>=mx && y>=my && x+tile+mx<=w && y+tile+my<=h;
-    };
-    if(compact) {
-        // Verify globally proposed shifts per tile. Only unresolved
-        // interior tiles need rows in the pointwise motion network.
-        const auto start=motion::stamp();
-        pool.compose_rows(rows,[&](int,int first,int end) {
-            for(int row=first;row<end;++row) for(int col=0;col<cols;++col) {
-                const int x=col*tile,y=row*tile;
-                auto& v=field[row*cols+col];
-                if(follows_pan(a,b,w,h,x,y,pan)) {
-                    v=pan;
-                    v.exact=true;
-                } else v=search(a.data(),b.data(),w,h,x,y);
+    const auto start=motion::stamp();
+    pool.compose_rows(rows,[&](int,int first,int end) {
+        for(int row=first;row<end;++row) for(int col=0;col<cols;++col) {
+            int x=col*tile,y=row*tile;
+            auto& v=field[row*cols+col];
+            if(has_pan && follows_pan(a,b,w,h,x,y,pan)) {
+                v=pan;
+                v.exact=true;
+                continue;
             }
-        });
-        int skipped=0;
-        for(int k=0;k<cols*rows;++k) {
-            const auto& v=field[k];
-            if(v.exact) ++skipped;
-            else if(eligible(k%cols*tile,k/cols*tile,v)) indices.push_back(k);
+            v=search(a.data(),b.data(),w,h,x,y);
+            const int mx=std::abs(v.x)+2,my=std::abs(v.y)+2;
+            if(x<mx || y<my || x+tile+mx>w || y+tile+my>h) continue;
+            // Rank only textured residuals. Pure exposure changes, exact
+            // matches, HUD pixels and large mismatches stay on the CPU.
+            int d=v.y*w+v.x;
+            auto original=vdupq_n_u16(0),before=original,after=original;
+            for(int j=0;j<4;++j) {
+                int at=(y+1+j*6)*w+x+(j%2?4:15);
+                const auto l=sample8(a.data()+at-d,0,0);
+                const auto r=sample8(b.data()+at+d,0,0);
+                before=vpadalq_u8(before,l);
+                after=vpadalq_u8(after,r);
+                original=vpadalq_u8(original,vabdq_u8(l,r));
+            }
+            int drift=std::abs(int(vaddlvq_u16(before))-int(vaddlvq_u16(after)));
+            int error=vaddlvq_u16(original);
+            if(drift*4>=error*3 || error<48*2 || error>48*24) continue;
+            bool fixed=false;
+            for(int j=-4;j<tile+4 && !fixed;j+=4) {
+                for(int i=-4;i<=tile;i+=8) {
+                    int at=(y+j)*w+x+i;
+                    if(vminvq_u32(vceqq_u32(vld1q_u32(a.data()+at),vld1q_u32(b.data()+at)))) {
+                        fixed=true;
+                        break;
+                    }
+                }
+            }
+            if(!fixed) v.error=uint16_t(error);
         }
-        if(pan.filtered) model.filtered_tiles+=skipped;
-        else model.pan_tiles+=skipped;
-        model.pan_frames+=skipped>0;
-        model.pan_search_ms+=motion::stamp()-start;
-        if(indices.empty()) { ++model.empty; return; }
-    }
-    int slots=compact ? int(indices.size()) : cols*rows;
+    });
+    int skipped=0;
+    if(has_pan) for(auto& v:field) skipped+=v.exact;
+    if(pan.filtered) model.filtered_tiles+=skipped;
+    else model.pan_tiles+=skipped;
+    model.pan_frames+=skipped>0;
+    const int slots=model.choose(cols*rows,[&](int k){return field[k].error;});
+    model.pan_search_ms+=motion::stamp()-start;
+    if(!slots) return;
     auto* features=model.begin(slots);
-    if(!features) {
-        if(!compact) field.clear();
-        return;
-    }
+    if(!features) return;
     auto prepare=[&](int x,int y,Shift& v,uint16_t* dst) {
         auto cost=[&](int dx,int dy) {
             const int offset=(v.y+dy)*w+v.x+dx;
@@ -338,100 +351,30 @@ inline void refine(std::vector<Shift>& field, const Buffer& a,const Buffer& b,in
         };
         const float center=cost(0,0);
         if(center<.003f) return;
-        // A candidate can never pass final validation if the original
-        // disagreement is too small or dominated by a brightness shift.
-        // Test that necessary condition before constructing 24 more costs.
-        const int p=y*w+x,offset=v.y*w+v.x;
-        auto original=vdupq_n_u16(0),before=original,after=original;
-        for(int j=0;j<4;++j) {
-            const int at=p+(1+j*6)*w+(j%2?4:15);
-            const auto l=sample8(a.data()+at-offset,0,0);
-            const auto r=sample8(b.data()+at+offset,0,0);
-            before=vpadalq_u8(before,l);
-            after=vpadalq_u8(after,r);
-            original=vpadalq_u8(original,vabdq_u8(l,r));
-        }
-        const int drift=std::abs(int(vaddlvq_u16(before))-int(vaddlvq_u16(after)));
-        const int error=vaddlvq_u16(original);
-        if(drift*4>=error*3 || error*9<=96) return;
-        v.error=uint16_t(error);
-        // Sparse runs of exactly stationary pixels around an otherwise
-        // moving tile often mark captions or HUD. Keep the integer
-        // result here instead of pulling the boundary into the scene.
-        bool fixed=false;
-        for(int j=-4;j<tile+4 && !fixed;j+=4) {
-            for(int i=-4;i<=tile;i+=8) {
-                const int at=(y+j)*w+x+i;
-                if(vminvq_u32(vceqq_u32(vld1q_u32(a.data()+at),vld1q_u32(b.data()+at)))) {
-                    fixed=true;
-                    break;
-                }
-            }
-        }
-        if(fixed) return;
         v.candidate=true;
         motion::encode(dst,true,[&](int dx,int dy) {
             return dx || dy ? cost(dx,dy) : center;
         });
     };
-    if(compact) {
-        const auto start=motion::stamp();
-        pool.compose_rows(slots,[&](int,int first,int end) {
-            for(int idx=first;idx<end;++idx) {
-                const int k=indices[idx];
-                prepare(k%cols*tile,k/cols*tile,field[k],features+32*idx);
-            }
-        });
-        model.pan_feature_ms+=motion::stamp()-start;
-    } else {
-        // Search and encode one strip while its source pixels are hot.
-        // Per-strip clocks separate feature work from native search
-        // without timing inside a tile or synchronizing between phases.
-        std::atomic<uint64_t> search_us{0},feature_us{0};
-        pool.compose_rows(rows,[&](int,int first,int end) {
-            double matching=0,packing=0;
-            for(int row=first;row<end;++row) {
-                const double start=motion::stamp();
-                const int y=row*tile;
-                for(int col=0;col<cols;++col)
-                    field[row*cols+col]=search(a.data(),b.data(),w,h,col*tile,y);
-                const double split=motion::stamp();
-                for(int col=0;col<cols;++col) {
-                    int k=row*cols+col;
-                    if(eligible(col*tile,y,field[k])) prepare(col*tile,y,field[k],features+32*k);
-                }
-                matching+=split-start;
-                packing+=motion::stamp()-split;
-            }
-            search_us.fetch_add(uint64_t(matching*1000+.5),std::memory_order_relaxed);
-            feature_us.fetch_add(uint64_t(packing*1000+.5),std::memory_order_relaxed);
-        });
-        model.search_worker_ms+=search_us.load()*.001;
-        model.feature_worker_ms+=feature_us.load()*.001;
-    }
-    int active[512],packed=0;
-    for(int idx=0;idx<slots;++idx) {
-        if(!field[compact?indices[idx]:idx].candidate) continue;
-        if(packed<512) active[packed]=idx;
-        ++packed;
-    }
+    const auto encode_start=motion::stamp();
+    pool.compose_rows(slots,[&](int,int first,int end) {
+        for(int idx=first;idx<end;++idx) {
+            const int k=indices[idx];
+            prepare(k%cols*tile,k/cols*tile,field[k],features+32*idx);
+        }
+    });
+    model.pan_feature_ms+=motion::stamp()-encode_start;
+    int packed=0;
+    for(int k:indices) packed+=field[k].candidate;
     model.packed+=packed;
     if(!packed) { ++model.empty; return; }
-    if(slots>512 && packed<=512 && model.select_small(active,packed)) {
-        // active[] is increasing, so the old row map can be reduced in place.
-        if(!compact) indices.resize(packed);
-        for(int i=0;i<packed;++i) indices[i]=compact?indices[active[i]]:active[i];
-        indices.resize(packed);
-        compact=true;
-        slots=packed;
-    }
     if(auto* output=model.infer()) {
         const double validate=motion::stamp();
         std::atomic<int> accepted{0};
         auto check=[&](int,int first,int end) {
             int count=0;
             for(int idx=first;idx<end;++idx) {
-                const int i=compact?indices[idx]:idx;
+                const int i=indices[idx];
                 auto& v=field[i];
                 float dx,dy;
                 if(!v.candidate || !motion::residual(output+4*idx,dx,dy)) continue;

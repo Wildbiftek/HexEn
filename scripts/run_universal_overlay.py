@@ -654,9 +654,9 @@ def main() -> int:
                     help="Standalone WGC frame generation. No model or QAIRT required.")
     ap.add_argument("--sync-frame-gen",action=argparse.BooleanOptionalAction,default=None,
                     help="Experimental interpolation of finished Sync frames. Adds latency.")
-    ap.add_argument("--effect-rate",choices=("quality","full","half","quarter","adaptive"),
-                    metavar="{quality,adaptive}",
-                    help="Quality keeps the newest input available. Adaptive can save power in manual Async with Local motion.")
+    ap.add_argument("--effect-rate",choices=("quality","full","half","quarter","adaptive","adaptive-half"),
+                    metavar="{quality,adaptive,adaptive-half}",
+                    help="Manual Async with Local motion. Half+ (adaptive-half) targets every other capture and refreshes on changes.")
     ap.add_argument("--effect-prediction",action=argparse.BooleanOptionalAction,default=None,
                     help="Try experimental two-keyframe prediction at reduced rates")
     output = ap.add_mutually_exclusive_group()
@@ -712,7 +712,7 @@ def main() -> int:
     ap.add_argument("--no-prefs", action="store_true",
                     help="Disable loading/saving persistent UI preferences (overlay_prefs.json)")
     ap.add_argument("--strength", type=int, default=None, help="Initial effect strength 10..100 (default: saved pref or 100)")
-    ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.35)")
+    ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved preference, otherwise X 1.75 or X2 1.35)")
     ap.add_argument("--wgc-buffers",choices=(1,2,3),type=int,help="WGC frame pool capacity (default 2)")
     ap.add_argument("--wgc-interval", choices=("auto","system","1","adaptive","eco"),
                     help="Window WGC timing. auto requests 1 ms in Async, system uses Windows timing, 1 forces the request in both modes. Adaptive limits sustained high rates on battery, Eco also on AC.")

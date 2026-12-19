@@ -9,17 +9,6 @@
 struct MockField final : hexen::motion::Batch {
     std::vector<uint16_t> features,output;
     int calls=0;
-    std::vector<int> active;
-    bool select_small(const int* rows,int n) override {
-        assert(n>0 && n<=512 && features.size()>512*32);
-        active.assign(rows,rows+n);
-        for(int i=0;i<n;++i) {
-            assert(rows[i]>=0 && rows[i]*32+31<int(features.size()));
-            assert(features[rows[i]*32+28]==32768);
-            assert(!i || rows[i-1]<rows[i]);
-        }
-        return true;
-    }
     bool busy=false,late=true;
     uint16_t* begin(int n) override {
         if(busy) return nullptr;
@@ -34,6 +23,18 @@ struct MockField final : hexen::motion::Batch {
 };
 
 int main() {
+    hexen::motion::DeadlineBackoff guard;
+    guard.observe(false,100);
+    assert(guard.allow(130));
+    guard.observe(false,130);
+    assert(!guard.allow(160) && guard.allow(190));
+    guard.observe(false,190);
+    assert(!guard.allow(220) && !guard.allow(250) && guard.allow(280));
+    guard.observe(true,280);
+    assert(guard.allow(310) && guard.late==0 && guard.skipped==3);
+    guard.observe(false,320);
+    guard.observe(false,350);
+    assert(guard.allow(700) && !guard.late);
     // Check vectorized feature scaling including the 25th (scalar) cell.
     uint16_t codes[32];
     hexen::motion::encode(codes,true,[](int x,int y){return ((y+2)*5+x+2)*.03125f;});
@@ -123,7 +124,8 @@ int main() {
     assert(trial(a) && fake.calls==0 && a==actual);
     assert(hexen::midpoint::midpoint(a,b,expected.data(),w,h,pool));
     assert(trial(b) && fake.calls==1 && expected==actual);
-    assert(fake.features[32*6+28]==32768);
+    auto found=std::find(fake.indices.begin(),fake.indices.end(),6);
+    assert(found!=fake.indices.end() && fake.features[32*(found-fake.indices.begin())+28]==32768);
     fake.late=false;
     assert(trial(b) && fake.calls==2 && expected==actual && !fake.accepted);
     // An exactly stationary text stripe inside a moving tile: its
@@ -137,7 +139,7 @@ int main() {
     const int calls=fake.calls;
     fake.busy=true;
     assert(trial(b) && fake.calls==calls && expected==actual);
-    assert(scratch.empty());
+    assert(!scratch.empty()); // CPU field remains valid when the model is busy.
 
     // A signed, two-axis pan with odd displacement on either axis must
     // agree at both tap locations. A one-pixel mismatch invalidates only
@@ -208,8 +210,14 @@ int main() {
     MockField sparse;
     sparse.late=false;
     hexen::midpoint::refine(scratch,big,changed,sw,sh,pool,sparse);
-    assert(sparse.calls==1 && sparse.active.size()==1 && sparse.active[0]==18*32+7);
-    assert(sparse.indices==sparse.active && !sparse.accepted);
+    assert(sparse.calls==1 && sparse.indices.size()==1 && sparse.indices[0]==18*32+7);
+    assert(sparse.features.size()==32 && sparse.features[28]==32768 && !sparse.accepted);
+    MockField ranked;
+    assert(ranked.choose(1500,[](int i){return i%3?i:0;})==512);
+    assert(ranked.eligible==1000 && ranked.overflow==488 && ranked.indices.back()==1499);
+    assert(std::is_sorted(ranked.indices.begin(),ranked.indices.end()));
+    assert(ranked.choose(768,[](int){return 1;})==512 && ranked.indices.back()==511);
+    assert(!ranked.choose(92,[](int){return 0;}) && ranked.indices.empty());
     // Each observed translation fits the search radius while the two-hop
     // displacement exceeds it. The published edit must remain unchanged.
     universal_teacher::LocalMotion motion;
@@ -229,7 +237,10 @@ int main() {
     for(auto& x:lit) x+=.002f;
     const int earlier=fake.calls;
     motion.build(original,edit,lit,w,h,0,0,pool,0,0,&fake);
-    assert(fake.calls==earlier+1 && !fake.accepted && edit==original);
+    assert(fake.calls==earlier && !fake.accepted && edit==original);
+    for(auto& x:lit) x+=.006f;
+    motion.build(original,edit,lit,w,h,0,0,pool,0,0,&fake);
+    assert(fake.calls==earlier+1 && !fake.indices.empty() && edit==original);
     for(size_t i=28;i<fake.features.size();i+=32) assert(fake.features[i]==0);
     motion.observe(original,w,h,10,pool);
     motion.observe(middle,w,h,30,pool);

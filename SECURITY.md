@@ -1,6 +1,6 @@
 # Reporting a security issue in HexEn
 
-For an r13 report, include the release tag, Windows build and the
+For a release report, include the release tag, Windows build and the
 capture route. If a supposedly excluded overlay appears in a capture,
 describe which window was selected and whether Hybrid was enabled.
 Keep screenshots and full traces off public issue threads.
