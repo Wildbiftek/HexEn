@@ -62,11 +62,51 @@ def cadence(ticks, hz):
     return dict(fps=1000*len(gaps)/sum(gaps), intervals=dist(gaps))
 
 
+def gap_breakdown(displayed,delays,hz):
+    """Display gap = spacing of the two shown submissions + change in display delay.
+
+    Count gaps over 100 ms with 0.25 ms tolerance for clock noise at 120 Hz.
+    Neither component alone identifies GPU work, DWM, or a physical scanout.
+    """
+    long=[]
+    for i in range(1,len(displayed)):
+        gap=(displayed[i]-displayed[i-1])*1000/hz
+        if gap>100.25:
+            change=delays[i]-delays[i-1]
+            long.append((gap,gap-change,change))
+    return dict(over100=len(long),from_delay=sum(dt>submission for _,submission,dt in long),
+                displayed_ms=dist(g for g,_,_ in long),
+                shown_submission_ms=dist(s for _,s,_ in long),
+                delay_change_ms=dist(dt for _,_,dt in long))
+
+
+def completion_breakdown(displayed, delays, render, calls, hz):
+    """Split shown intervals using PresentMon's render completion estimate.
+
+    Present API duration overlaps the time to GPU completion. Never subtract
+    it twice. A missing or impossible completion invalidates this split only.
+    """
+    if any(t is None or not 0 <= t <= delay for t,delay in zip(render,delays)):
+        return None
+    residual=[d-g for d,g in zip(delays,render)]
+    spikes=[]
+    for i in range(1,len(displayed)):
+        gap=(displayed[i]-displayed[i-1])*1000/hz
+        if gap>100.25:
+            dg=render[i]-render[i-1]
+            dr=residual[i]-residual[i-1]
+            spikes.append(dict(gap_ms=gap, submission_ms=gap-dg-dr,
+                               completion_change_ms=dg, residual_change_ms=dr))
+    return dict(render_ms=dist(render), after_render_ms=dist(residual),
+                in_present_ms=dist(t for t in calls if t is not None), spikes=spikes)
+
+
 def events(rows, pid, window, hz):
     """Use complete single-chain histories only. Do not silently bridge missing records."""
     lo, hi = window
     frames, displayed, delays, modes, chains = [], [], [], Counter(), set()
     drops = 0
+    render, calls = [], []
     for row in rows:
         at = int(row["present_start_qpc"])
         if not lo <= at < hi:
@@ -87,14 +127,21 @@ def events(rows, pid, window, hz):
             if not math.isfinite(delay) or delay < 0:
                 raise ValueError("Invalid display delay")
             delays.append(delay)
+            for field,values in (("render_present_ms",render),("in_present_ms",calls)):
+                raw=row.get(field)
+                value=float(raw) if raw not in ("",None) else None
+                values.append(value if value is not None and math.isfinite(value) and value>=0 else None)
             displayed.append(at + delay*hz/1000)
     if len(chains) != 1 or len(frames) < 3:
         raise ValueError("Missing or ambiguous swap chain")
     coverage = (frames[-1]-frames[0])/(hi-lo)
     good = (coverage >= .8 and len(displayed)+drops == len(frames) and len(displayed) >= 3
             and displayed[-1]-displayed[0] >= .8*(hi-lo))
+    shown=cadence(displayed,hz) if good else None
     return dict(coverage=coverage, submitted=cadence(frames,hz), modes=dict(modes), dropped=drops,
-                displayed=cadence(displayed,hz) if good else None, display_delay=dist(delays))
+                displayed=shown, display_delay=dist(delays),
+                completion=completion_breakdown(displayed,delays,render,calls,hz) if shown else None,
+                long_gaps=gap_breakdown(displayed,delays,hz) if shown else None)
 
 
 def trace_summary(trace, session):

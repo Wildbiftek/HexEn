@@ -1,4 +1,5 @@
 #pragma once
+#include "presentation_policy.hpp"
 
 // Sleek Interactive Real-Time 1x & 2x Ladder + Model Family Switcher Control Panel for Universal Hexagon Overlay.
 // Features:
@@ -141,8 +142,16 @@ struct PanelHooks {
     std::function<void(HexEnTray::Action)> capture;
     std::function<void(int)> set_wgc_policy;
     std::function<bool()> get_stall;
-    std::function<int()> hybrid_state;
-    std::function<void()> toggle_hybrid;
+    std::function<hexen::Output()> output;
+    std::function<std::string()> active_output;
+    std::function<bool()> gpu_active;
+    std::function<void()> toggle_output;
+    std::function<hexen::Rate()> effect_rate;
+    std::function<void()> cycle_rate;
+    std::function<bool()> sync_frame_gen;
+    std::function<void()> toggle_frame_gen;
+    std::function<bool()> predict_effect;
+    std::function<void()> toggle_prediction;
     std::function<void(bool)> set_stall;
     std::function<overlay_extras::ImageTuning()> get_image;
     std::function<void(overlay_extras::ImageTuning)> set_image;
@@ -377,6 +386,7 @@ private:
 #ifdef HEXEN_PANEL_TESTS
     friend struct PanelProbe;
 #endif
+    bool capture_sync_layout_ = false;
     bool compact_ = false;
     foveated::Settings pending_focus_{};
     int capture_width_=0,capture_height_=0;
@@ -530,7 +540,7 @@ private:
         CycleHdr,
         CycleWhitePoint,
         CycleSurfaceLock,
-        ToggleLocalMotion, ShareCpu, StallRefresh, Hybrid,
+        ToggleLocalMotion, ShareCpu, StallRefresh, Output, EffectRate, Prediction, FrameGen,
         CycleXray,
         SnapPng,
         PinApp,
@@ -810,9 +820,10 @@ private:
             auto action=[&](int col,int count,HexEnTray::Action a,const char* label) {
                 cell(BtnKind::CaptureAction,label,col,count,int(a));
             };
-            action(0,3,HexEnTray::AutoCapture,"Auto");
-            action(1,3,HexEnTray::WindowsCapture,"WGC");
-            action(2,3,HexEnTray::Duplication,"DXGI");
+            add(BtnKind::CaptureAction,"Auto",0,76,int(HexEnTray::AutoCapture));
+            add(BtnKind::CaptureAction,"WGC",80,76,int(HexEnTray::WindowsCapture));
+            add(BtnKind::CaptureAction,"DXGI",160,76,int(HexEnTray::Duplication));
+            add(BtnKind::CaptureAction,"Retry capture",240,inner_w-240,int(HexEnTray::Retry));
             y+=33;
             action(0,2,HexEnTray::LockGame,"Lock in 3 seconds");
             action(1,2,HexEnTray::Monitor,"Whole display");
@@ -828,9 +839,9 @@ private:
             y+=31;
             info_top_=y;
             y+=104;
-            if (hooks_.hybrid_state && hooks_.toggle_hybrid && hooks_.get_stall && hooks_.set_stall) {
-                cell(BtnKind::StallRefresh,"Stall-aware refresh",0,2);
-                cell(BtnKind::Hybrid,"Hybrid GPU",1,2);
+            if (hooks_.output && hooks_.toggle_output && hooks_.get_stall && hooks_.set_stall) {
+                cell(BtnKind::Output,"Output",0,2);
+                cell(BtnKind::StallRefresh,"Stall-aware refresh",1,2);
                 y+=30;
             } else if (hooks_.get_stall && hooks_.set_stall) {
                 add(BtnKind::StallRefresh,"Stall-aware refresh",0,inner_w);
@@ -841,8 +852,16 @@ private:
         default: break;
         }
         y=std::max(451,y+3);
-        if (page_==BtnKind::Capture) add(BtnKind::CaptureAction,"Retry capture",0,inner_w,int(HexEnTray::Retry));
-        else add(BtnKind::PinApp,"Pin App",0,inner_w);
+        if (page_==BtnKind::Capture) {
+            capture_sync_layout_=hooks_.get_sync && hooks_.get_sync();
+            if(capture_sync_layout_ && hooks_.sync_frame_gen && hooks_.toggle_frame_gen) {
+                cell(BtnKind::FrameGen,"Sync frame gen",0,1);
+            } else if(hooks_.effect_rate && hooks_.cycle_rate && hooks_.predict_effect && hooks_.toggle_prediction) {
+                const bool experiment=hooks_.effect_rate()!=hexen::Rate::Full;
+                cell(BtnKind::EffectRate,"Neural rate",0,experiment?2:1);
+                if (experiment) cell(BtnKind::Prediction,"Prediction",1,2);
+            }
+        } else add(BtnKind::PinApp,"Pin App",0,inner_w);
         y_footer_=y+31;
         panel_h_=y_footer_+26;
     }
@@ -987,8 +1006,18 @@ private:
             case BtnKind::WindowInterval:
                 if (hooks_.set_wgc_policy) hooks_.set_wgc_policy(b.param);
                 break;
-            case BtnKind::Hybrid:
-                hooks_.toggle_hybrid();
+            case BtnKind::FrameGen:
+                hooks_.toggle_frame_gen();
+                break;
+            case BtnKind::Prediction:
+                hooks_.toggle_prediction();
+                break;
+            case BtnKind::EffectRate:
+                hooks_.cycle_rate();
+                reflow();
+                return;
+            case BtnKind::Output:
+                hooks_.toggle_output();
                 break;
             case BtnKind::StallRefresh:
                 hooks_.set_stall(!hooks_.get_stall());
@@ -1071,6 +1100,7 @@ private:
                 break;
             case BtnKind::ToggleSync:
                 if (hooks_.get_sync && hooks_.set_sync) hooks_.set_sync(!hooks_.get_sync());
+                if (page_==BtnKind::Capture) reflow();
                 break;
             case BtnKind::ToggleDeadline: {
                 const int hz = hooks_.get_deadline();
@@ -1292,7 +1322,14 @@ private:
                 "|"+tel.arch_badge+"|t"+std::to_string(tel.thermal_state)+"|es"+std::to_string(int(tel.effective_share_cpu));
         if (page_==BtnKind::Capture && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (page_==BtnKind::Capture && hooks_.get_stall && hooks_.get_stall()) signature+="|stall";
-        if (page_==BtnKind::Capture && hooks_.hybrid_state) signature+="|gpu"+std::to_string(hooks_.hybrid_state());
+        if (page_==BtnKind::Capture && hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
+        if (page_==BtnKind::Capture && hooks_.predict_effect && hooks_.predict_effect()) signature+="|predict";
+        if (page_==BtnKind::Capture && hooks_.output) {
+            signature+=std::string("|out")+hexen::output_name(hooks_.output());
+            if (hooks_.active_output) signature+=hooks_.active_output();
+            if (hooks_.effect_rate) signature+=hexen::update_label(hooks_.effect_rate());
+            signature+="|fresh"+std::to_string(int(tel.fresh_hz+.5));
+        }
         if (hooks_.get_image && !mini_mode_) {
             auto t=hooks_.get_image();
             signature += "|" + std::to_string(t.lighting) + "|" + std::to_string(t.color) +
@@ -1590,8 +1627,10 @@ private:
                 text({20,y+32,376,y+52},to_wide(std::string("Requested ")+modes[std::clamp(tel.capture_mode,0,2)]+
                      "    "+tel.capture_target),font_body_,muted);
                 text({20,y+52,376,y+72},to_wide(tel.capture_detail),font_body_,RGB(219,232,247));
-                text({20,y+72,376,y+92},to_wide(tel.capture_error.empty()?"No capture errors":"Last error   "+tel.capture_error),
-                    font_small_,tel.capture_error.empty()?muted:RGB(255,190,118));
+                std::string actual=hooks_.active_output?hooks_.active_output():"No capture errors";
+                if (is_on && tel.fresh_hz>0) actual+="     "+std::to_string(int(tel.fresh_hz+.5))+" fresh/s";
+                text({20,y+72,376,y+92},to_wide(tel.capture_error.empty()?actual:"Last error   "+tel.capture_error),
+                    font_small_,tel.capture_error.empty()?accent:RGB(255,190,118));
             }
         }
         const int deadline = hooks_.get_deadline ? hooks_.get_deadline() : 0;
@@ -1625,14 +1664,35 @@ private:
             const bool focus_check=b.kind==BtnKind::Foveation;
             const bool history_check=b.kind==BtnKind::InputHistory && b.param==history_toggle && !hooks_.history_lab;
             const bool stall_button=b.kind==BtnKind::StallRefresh;
-            const bool hybrid_button=b.kind==BtnKind::Hybrid;
-            const bool checkbox = hybrid_button || stall_button || b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
-            const bool checked = hybrid_button ? hooks_.hybrid_state()!=0 : stall_button ? hooks_.get_stall() : b.kind==BtnKind::ShareCpu ? hooks_.get_share_cpu() : history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
+            const bool checkbox = stall_button || b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checked = stall_button ? hooks_.get_stall() : b.kind==BtnKind::ShareCpu ? hooks_.get_share_cpu() : history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
                 motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
             COLORREF fg = RGB(225, 234, 248);
             std::string label = b.text;
+            if (b.kind==BtnKind::Output) {
+                label+="   ";
+                label+=hexen::output_name(hooks_.output());
+                if (hooks_.output()==hexen::Output::Auto) fg=RGB(135,224,247);
+            }
+            if (b.kind==BtnKind::FrameGen) {
+                const bool on=hooks_.sync_frame_gen();
+                label+=on ? "   On   /   experimental" : "   Off";
+                if(on) fg=RGB(135,224,247);
+            }
+            if (b.kind==BtnKind::EffectRate || b.kind==BtnKind::Prediction) {
+                const auto rate=hooks_.effect_rate();
+                const bool paused=!local_motion || is_sync || is_auto || tiled || focused;
+                if(b.kind==BtnKind::EffectRate) {
+                    label+="  ";
+                    label+=hexen::update_label(rate);
+                    if(paused && rate!=hexen::Rate::Full) {label="Adaptive paused"; fg=muted;}
+                    else if(rate!=hexen::Rate::Full) fg=RGB(135,224,247);
+                } else if(!hooks_.predict_effect()) label+="  Off";
+                else if(paused) {label+="  paused";fg=muted;}
+                else {label+="  On";fg=RGB(135,224,247);}
+            }
 
             if(b.kind==BtnKind::InputHistory) {
                 if(b.param==history_map) {
@@ -1956,13 +2016,8 @@ private:
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
                 if (b.kind == BtnKind::ShareCpu)
                     caption = tel.effective_share_cpu && !checked ? L"Share CPU (Auto)" : L"Share CPU";
-                if (hybrid_button) {
-                    const int state=hooks_.hybrid_state();
-                    caption=state==3?L"Hybrid GPU opaque":state==2?L"Hybrid GPU active":state==1?L"Hybrid (CPU fallback)":L"Hybrid GPU";
-                    if (state==1) SetTextColor(dc,RGB(255,199,125));
-                }
-                if (stall_button && hooks_.hybrid_state && hooks_.toggle_hybrid) {
-                    const bool paused=is_sync || tiled || tel.is_dxgi || tel.capture_mode==2 || hooks_.hybrid_state()>=2;
+                if (stall_button && hooks_.output && hooks_.toggle_output) {
+                    const bool paused=is_sync || tiled || tel.is_dxgi || tel.capture_mode==2 || (hooks_.gpu_active && hooks_.gpu_active());
                     caption=checked && paused ? L"Refresh paused" : L"Stall-aware refresh";
                     if (checked && paused) SetTextColor(dc,RGB(255,199,125));
                 } else if (stall_button) {
@@ -1997,7 +2052,7 @@ private:
             }
             const bool bold_sel = (b.kind == BtnKind::Preset && b.param == cur_p) ||
                                   (b.kind == BtnKind::Family && b.param == cur_f);
-            const bool compact_btn = (b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
+            const bool compact_btn = (b.kind==BtnKind::Output || b.kind==BtnKind::Prediction || b.kind==BtnKind::EffectRate || b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
                                       b.kind == BtnKind::CycleHdr || b.kind == BtnKind::CycleWhitePoint || b.kind == BtnKind::CycleSurfaceLock ||
                                       b.kind == BtnKind::CycleXray || b.kind == BtnKind::SnapPng ||
                                       b.kind == BtnKind::InputHistory || b.kind == BtnKind::PinApp);
@@ -2087,7 +2142,10 @@ private:
                 case BtnKind::CurrentPreset: footer=L"Open the preset list"; break;
                 case BtnKind::ShareCpu: footer=L"Up to four display workers. Try Async in busy games."; break;
                 case BtnKind::StallRefresh: footer=L"Refresh lighting during a slow capture. Uses more CPU."; break;
-                case BtnKind::Hybrid: footer=L"HDR window, Async, Native, 320 → 384. Session only."; break;
+                case BtnKind::Prediction: footer=L"Experimental. Use two real keys at reduced rates."; break;
+                case BtnKind::FrameGen: footer=L"Between finished Sync frames. Adds input lag."; break;
+                case BtnKind::EffectRate: footer=L"Quality keeps edits fresh. Adaptive saves power."; break;
+                case BtnKind::Output: footer=L"Auto prefers opaque DXGI. Compatible uses CPU."; break;
                 case BtnKind::ToggleLocalMotion: footer=L"Align the last correction in Async"; break;
                 case BtnKind::Tools: footer=L"Neural history, motion, timing and power"; break;
                 case BtnKind::Models: footer=L"Switch the active model"; break;
@@ -2231,6 +2289,9 @@ private:
                             self->hooks_.on_visible_tick();
                         }
                         self->update_strips();
+                        if (!self->compact_ && !self->mini_mode_ && self->page_==BtnKind::Capture &&
+                            self->hooks_.get_sync && self->capture_sync_layout_!=self->hooks_.get_sync())
+                            self->reflow();
                         if (self->build_paint_signature() != self->last_paint_sig_) {
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }

@@ -1,7 +1,7 @@
 #pragma once
 #include <d3dcompiler.h>
 #include "hybrid_shader.hpp"
-#include "regional_motion.hpp"
+#include "effect_cadence.hpp"
 
 // Include in the player after the DXGI/WinRT helpers. The capture thread
 // alone owns the immediate context and all resources in this object.
@@ -9,6 +9,7 @@ struct HybridStats {
     uint64_t frames = 0, submitted = 0, mapped = 0, skipped = 0, stale = 0, unedited = 0;
     uint64_t offers = 0, duplicate = 0, regional = 0, blocked = 0, masked = 0, copies = 0;
     uint64_t checked = 0, mismatches = 0, samples = 0, fallback = 0;
+    uint64_t deferred=0, predicted=0, reused=0, settled=0, refinements=0;
     float worst = 0;
     uint64_t faded=0, refined=0, phase_fits=0;
     uint64_t early_offers=0, early_wakes=0;
@@ -22,6 +23,8 @@ struct HybridStats {
                 {"faded", faded},
                 {"unedited", unedited},
                 {"offers", offers},
+                {"deferred",deferred},{"predicted",predicted},{"reused",reused},
+                {"settled",settled},{"gpu_refinements",refinements},
                 {"early_offers", early_offers},
                 {"early_wakes", early_wakes},
                 {"duplicate", duplicate},
@@ -70,7 +73,10 @@ struct LiveHybrid {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11Buffer> params, alignment;
-    Tex compact, owned;
+    Tex compact, owned, flow;
+    Target flow_target;
+    View flow_view;
+    double sampled_at=0;
     Target compact_target;
     View compact_view, owned_view, source;
     Grid guide, edit;
@@ -85,6 +91,11 @@ struct LiveHybrid {
     LiveHybrid(const LiveHybrid&) = delete;
     LiveHybrid& operator=(const LiveHybrid&) = delete;
     hexen::RegionGuard guard;
+    hexen::EffectClock cadence;
+    hexen::EffectPredictor predictor;
+    double predicted_at=0, uploaded_prediction=0;
+    const std::vector<float>* generated=nullptr;
+    bool awaiting_settle=false;
     std::vector<float> first, second, check1, check2;
     int width = 0, height = 0, cx = 0, cy = 0, preset = -1, family = -1;
     uint64_t generation = 0;
@@ -167,6 +178,9 @@ struct LiveHybrid {
         hr_check(device->CreateRenderTargetView(compact.Get(), nullptr, &compact_target),
                  "Hybrid proxy target");
         hr_check(device->CreateShaderResourceView(compact.Get(), nullptr, &compact_view), "Hybrid proxy SRV");
+        flow = texture(24,14,D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        hr_check(device->CreateRenderTargetView(flow.Get(),nullptr,&flow_target),"Hybrid motion target");
+        hr_check(device->CreateShaderResourceView(flow.Get(),nullptr,&flow_view),"Hybrid motion view");
         init_grid(guide);
         init_grid(edit);
         for (auto& slot : ring) {
@@ -191,7 +205,10 @@ struct LiveHybrid {
         generation = gen;
         white = scale;
         last = uploaded = last_mask_stamp = 0;
-        offered = ready = false;
+        offered = ready = awaiting_settle = false;
+        cadence={}; predictor.clear();
+        generated=nullptr;
+        sampled_at=stable_since=uploaded_prediction=predicted_at=0;
         owned.Reset();
         owned_view.Reset();
         for (auto& slot : ring) {
@@ -202,26 +219,29 @@ struct LiveHybrid {
     }
     void draw(Target& target, int action, Alignment a) {
         int w = action == 1 ? 384 : width, h = action == 1 ? 416 : height;
+        if (action==2) { w=24; h=14; }
         Settings s{width, height, w, h, action, 1, white, 1};
         ctx->UpdateSubresource(params.Get(), 0, nullptr, &s, 0, 0);
         ctx->UpdateSubresource(alignment.Get(), 0, nullptr, &a, 0, 0);
         ID3D11Buffer* cb[] = {params.Get(), alignment.Get()};
         ctx->PSSetConstantBuffers(0, 2, cb);
         ctx->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
-        D3D11_VIEWPORT vp{0, 0, float(w), float(h + (action == 1 ? 0 : 2)), 0, 1};
+        D3D11_VIEWPORT vp{0, 0, float(w), float(h + (action == 1 || action == 2 ? 0 : 2)), 0, 1};
         ctx->RSSetViewports(1, &vp);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(vs.Get(), nullptr, 0);
         ctx->PSSetShader(ps.Get(), nullptr, 0);
         ID3D11ShaderResourceView* inputs[] = {source.Get(), edit.view.Get(), guide.view.Get(),
-                                              action == 1 ? nullptr : compact_view.Get()};
-        ctx->PSSetShaderResources(0, 4, inputs);
+                                              action == 1 ? nullptr : compact_view.Get(),
+                                              action == 7 ? flow_view.Get() : nullptr};
+        ctx->PSSetShaderResources(0, 5, inputs);
         ctx->Draw(3, 0);
-        ID3D11ShaderResourceView* clear[4]{};
-        ctx->PSSetShaderResources(0, 4, clear);
+        ID3D11ShaderResourceView* clear[5]{};
+        ctx->PSSetShaderResources(0, 5, clear);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
     }
     void sample(ID3D11Texture2D* input, double stamp, double capture_lead) {
+        sampled_at=stamp;
         source.Reset();
         D3D11_TEXTURE2D_DESC desc{};
         input->GetDesc(&desc);
@@ -259,7 +279,7 @@ struct LiveHybrid {
     // Nonblocking, newest-ready handoff. Discard earlier completions only
     // after the current slot is mapped. Leave late slots alone.
     bool poll(universal_teacher::UniversalTeacherEngine& a, universal_teacher::UniversalTeacherEngine& b,
-              returnal_fast::ThreadPool& pool) {
+              returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
         Slot* found = nullptr;
         for (auto& slot : ring)
             if (slot.stamp) {
@@ -278,6 +298,22 @@ struct LiveHybrid {
         // The packed proxy is RGBA16F, the QNN frontend expects interleaved
         // RGB float values. The first and second grid pitches need not match.
         bool same = ready;
+        float change=0;
+        if (ready && rate!=hexen::Rate::Full) {
+            // Read only from the mapped texture. Never write combined memory.
+            int n=0;
+            for (int y=4;y<224;y+=9) {
+                auto src=(const __fp16*)((const BYTE*)m.pData+(192+y)*m.RowPitch);
+                for(int x=4+y%5;x<384;x+=11) {
+                    auto old=second.data()+3*(384*y+x);
+                    float diff=0;
+                    for(int k=0;k<3;++k) diff+=std::abs(old[k]-float(src[x*4+k]));
+                    change+=std::min(.5f,diff);
+                    ++n;
+                }
+            }
+            change/=n;
+        }
         for (int y = 0; y < 416; ++y) {
             int w = y < 192 ? 320 : 384;
             const auto* p = (const __fp16*)((const BYTE*)m.pData + y * m.RowPitch);
@@ -327,11 +363,22 @@ struct LiveHybrid {
                 slot.stamp = 0;
         ready = true;
         ++stats.mapped;
-        if (!same) {
-            offered = false;
-            stable_since = last;
-        } else
+        if (!same || rate!=cadence.mode) {
+            if (!same) stable_since=last;
+            offered=!cadence.take(last,change,rate,work);
+            awaiting_settle=offered;
+            if (cadence.reset_at==last) predictor.clear();
+            if (offered) ++stats.deferred;
+        } else {
             ++stats.duplicate;
+            // A stopped camera may have landed on a skipped image. Offer it once.
+            if (awaiting_settle && last-stable_since>=45) {
+                cadence.urgent=true;
+                offered=!cadence.take(last,0,rate,work);
+                awaiting_settle=false;
+                ++stats.settled;
+            }
+        }
         return true;
     }
     template <class Match>
@@ -341,7 +388,7 @@ struct LiveHybrid {
         if (!target)
             hr_check(device->CreateRenderTargetView(back, nullptr, &target), "Hybrid output");
         float age_weight = 1.f;
-        if (match.accept && effect) {
+        if (match.accept && effect && effect->capture_ms>=cadence.cut_at) {
             age_weight=hexen::hybrid_age_weight(now-effect->capture_ms,now-last,period,work,
                 effect->capture_ms>=stable_since,regions && local_motion);
             if (age_weight<=0) {
@@ -352,7 +399,7 @@ struct LiveHybrid {
             match.accept = false;
         if (match.accept) {
             auto row = [&](int y, bool colors) {
-                auto p = colors ? effect->proxy.data() : effect->edit.data();
+                auto p = colors ? effect->proxy.data() : (generated ? generated->data() : effect->edit.data());
                 return match.motion ? match.motion->row(p, y, 384 * 3, colors) : p + y * 384 * 3;
             };
             if (regions) {
@@ -364,7 +411,7 @@ struct LiveHybrid {
                 stats.masked += guard.cleared;
             }
             if (match.accept && ((regions && last_mask_stamp != stable_since) || match.motion || was_local ||
-                                 uploaded != effect->capture_ms)) {
+                                 uploaded_prediction!=predicted_at || uploaded != effect->capture_ms)) {
                 for (int y = 0; y < 224; ++y) {
                     auto e = row(y, false), g = row(y, true);
                     for (int x = 0; x < 384; x += 4) {
@@ -383,17 +430,28 @@ struct LiveHybrid {
                 }
                 ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, edit.data.data(), 384 * 8, 0);
                 ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, guide.data.data(), 384 * 8, 0);
+                uploaded_prediction=predicted_at;
                 uploaded = effect->capture_ms;
                 was_local = match.motion != nullptr;
                 last_mask_stamp = stable_since;
             }
         }
-        if (!match.accept)
+        if (!match.accept) {
             ++stats.unedited;
+            if (effect && cadence.mode!=hexen::Rate::Full) cadence.urgent=true;
+        } else if (generated) ++stats.predicted;
+        else if (effect->capture_ms<stable_since) ++stats.reused;
         bool cropped = source.Get() == owned_view.Get();
-        draw(target, match.accept ? 7 : 0,
-             {float(match.dx) + match.sub_dx, float(match.dy) + match.sub_dy, strength * match.weight,
-              age_weight, cropped ? 0 : cx, cropped ? 0 : cy, lock, int(regions) + 2 * int(hud)});
+        Alignment pose{float(match.dx)+match.sub_dx,float(match.dy)+match.sub_dy,strength*match.weight,
+                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)};
+        if (match.accept && regions && local_motion && sampled_at>last) {
+            ++stats.refinements;
+            draw(flow_target,2,pose);
+            pose.regional |= 4;
+        }
+        draw(target, match.accept ? 7 : 0, pose);
+        generated=nullptr;
+        predicted_at=0;
         source.Reset();
         ++stats.frames;
     }

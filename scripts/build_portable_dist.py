@@ -38,6 +38,7 @@ if str(ROOT) not in sys.path:
 ROOT_FILES: tuple[str, ...] = (
     "HexEn.cmd",
     "HexEn-Tray.cmd",
+    "HexEn-FrameGen.cmd",
     "HexEn.ps1",
     "Onboard-DLSS5.cmd",
     "Check-System.cmd",
@@ -114,7 +115,7 @@ def check_public_name(rel: str, *, repository: bool = False) -> None:
         raise RuntimeError(f"Private file in publication: {rel}")
     if repository and rel in README_ONLY_SHA256:
         return
-    if (rel not in PUBLIC_ART_SHA256 and rel not in {"LICENSE", "NOTICE", ".gitignore", ".gitattributes"}
+    if (rel not in PUBLIC_ART_SHA256 and rel not in {"LICENSE", "NOTICE", ".gitignore", ".gitattributes", "native/motion_sme.S"}
             and path.suffix.lower() not in TEXT_AUDIT_EXTS):
         raise RuntimeError(f"Unexpected public file type: {rel}")
 
@@ -181,6 +182,7 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
         "LICENSE",
         "HexEn.cmd",
         "HexEn-Tray.cmd",
+        "HexEn-FrameGen.cmd",
         *PUBLIC_ART_SHA256,
         "HexEn.ps1",
         "Onboard-DLSS5.cmd",
@@ -405,7 +407,7 @@ def stage_portable_dist(
     # 5. Active native C++17 sources + vendored MIT nlohmann/json (exclude native/archive/)
     max_native_mtime = 0.0
     for p in sorted((ROOT / "native").iterdir()):
-        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name=="hexen.ico"):
+        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name in {"hexen.ico","motion_sme.S"}):
             dst = out_dir / "native" / p.name
             _copy_file(p, dst)
             max_native_mtime = max(max_native_mtime, dst.stat().st_mtime)

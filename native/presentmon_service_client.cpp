@@ -68,6 +68,8 @@ constexpr std::array metrics{
     Metric{PM_METRIC_DROPPED_FRAMES, PM_DATA_TYPE_BOOL, std::nullopt, "dropped", sizeof(bool)},
 #ifdef HEXEN_PRESENT_MODE
     Metric{PM_METRIC_PRESENT_MODE, PM_DATA_TYPE_ENUM, std::nullopt, "present_mode", sizeof(PM_PRESENT_MODE)},
+    Metric{PM_METRIC_RENDER_PRESENT_LATENCY, PM_DATA_TYPE_DOUBLE, PM_UNIT_MILLISECONDS, "render_present_ms", sizeof(double)},
+    Metric{PM_METRIC_IN_PRESENT_API, PM_DATA_TYPE_DOUBLE, PM_UNIT_MILLISECONDS, "in_present_ms", sizeof(double)},
 #endif
 };
 
@@ -156,7 +158,7 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
     size_t total = 0;
     std::cout << "pid,qpc_frequency,present_start_qpc,swap_chain_index,between_presents_ms,until_displayed_ms,dropped"
 #ifdef HEXEN_PRESENT_MODE
-              << ",present_mode"
+              << ",present_mode,render_present_ms,in_present_ms"
 #endif
               << '\n'
               << std::setprecision(17);
@@ -197,7 +199,10 @@ int capture(HMODULE module, PM_SESSION_HANDLE session, uint32_t pid, uint32_t se
             }
             std::cout << ',' << static_cast<int>(dropped);
 #ifdef HEXEN_PRESENT_MODE
-            std::cout << ',' << int(value<PM_PRESENT_MODE>(row, query[5]));
+            std::cout << ',' << int(value<PM_PRESENT_MODE>(row, query[5])) << ',';
+            optional_time(value<double>(row, query[6]));
+            std::cout << ',';
+            optional_time(value<double>(row, query[7]));
 #endif
             std::cout << '\n';
         }

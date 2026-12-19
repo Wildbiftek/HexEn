@@ -52,6 +52,46 @@ class DisplayTests(unittest.TestCase):
         self.assertIsNone(events(self.rows,20,(0,1000),1000)["displayed"])
         self.assertEqual(route({"0":10},None),"unknown")
 
+    def test_submission_experiments_are_isolated(self):
+        from scripts.pace_game import verify_submission
+        admission=dict(attached=True, fallback=False, timeouts=0)
+        session=dict(present_queue=2, present_sync_interval=1, live_stages_ms=dict(admission=admission))
+        verify_submission(session,"quality")
+        verify_submission(dict(session,opaque_flush=True),"quality-flush")
+        immediate=dict(session,present_sync_interval=0,opaque_immediate=True)
+        verify_submission(immediate,"quality-immediate")
+        for extra in (dict(opaque_flush=True),dict(present_queue=1),dict(present_sync_interval=1),
+                      dict(live_stages_ms=dict(admission=dict(admission,timeouts=1)))):
+            with self.assertRaises(ValueError):
+                verify_submission(dict(immediate,**extra),"quality-immediate")
+
+    def test_shown_completion_split(self):
+        for row in self.rows:
+            row.update(render_present_ms="12",in_present_ms="3")
+        self.rows[1].update(dropped="1",until_displayed_ms="",render_present_ms="")
+        self.rows[2].update(until_displayed_ms="70",render_present_ms="54")
+        def trace():
+            return events(self.rows,20,(0,940),1000)
+        parts=trace()["completion"]
+        self.assertEqual(parts["render_ms"]["n"],9)
+        self.assertEqual(parts["after_render_ms"]["p50"],8)
+        self.assertEqual(parts["spikes"],[dict(gap_ms=250,submission_ms=200,
+                         completion_change_ms=42,residual_change_ms=8)])
+        for bad in ("", "nan", "-1", "71"):
+            self.rows[2]["render_present_ms"]=bad
+            self.assertIsNone(trace()["completion"])
+            self.assertIsNotNone(trace()["displayed"])
+
+    def test_long_gap_components_require_display_coverage(self):
+        self.rows[-1]["until_displayed_ms"]="140"
+        trace=events(self.rows,20,(0,940),1000)
+        tails=trace["long_gaps"]
+        self.assertEqual((tails["over100"],tails["from_delay"]),(1,1))
+        self.assertEqual(tails["shown_submission_ms"]["mean"],100)
+        self.assertEqual(tails["delay_change_ms"]["mean"],120)
+        self.rows[3]["until_displayed_ms"]=""
+        self.assertIsNone(events(self.rows,20,(0,940),1000)["long_gaps"])
+
     def test_incomplete_and_ambiguous(self):
         for field,bad in (("qpc_frequency",123),("pid",5),("present_start_qpc",1),
                           ("swap_chain_index",2),("between_presents_ms","nan"),("until_displayed_ms","nan")):

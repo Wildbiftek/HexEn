@@ -11,8 +11,9 @@
 class HexEnTray {
 public:
     enum Action { Panel = 1, Toggle, Mini, Previous, Next, Import, Exit, Reveal, Imported,
-                  Compact, Retry, LockGame, Monitor, AutoCapture, WindowsCapture, Duplication, DiagReport };
+                  Compact, Retry, LockGame, Monitor, AutoCapture, WindowsCapture, Duplication, DiagReport, SwitchPlayer };
     std::function<std::wstring()> capture_summary;
+    bool frame_gen_only=false;
     HexEnTray() = default;
     HexEnTray(const HexEnTray&) = delete;
     HexEnTray& operator=(const HexEnTray&) = delete;
@@ -129,7 +130,8 @@ private:
         data_.uCallbackMessage = notify;
         data_.hIcon = icon_;
         if (!data_.hIcon) data_.hIcon = LoadIconW(nullptr,MAKEINTRESOURCEW(32512));
-        lstrcpynW(data_.szTip,import_ ? L"HexEn   |   Import in progress" :
+        lstrcpynW(data_.szTip,frame_gen_only ? (active ? L"HexEn   |   Frame generation" : L"HexEn   |   Frame generation paused") :
+                 import_ ? L"HexEn   |   Import in progress" :
                  setup_ ? L"HexEn   |   Click to import weights" : active ? L"HexEn   |   Enabled" : L"HexEn   |   Paused",128);
         if (!Shell_NotifyIconW(op,&data_)) return false;
         if (op==NIM_ADD) {
@@ -150,7 +152,10 @@ private:
     void menu(POINT pt) {
         HMENU m = CreatePopupMenu();
         if (!m) return;
-        if (!setup_) {
+        if (frame_gen_only) {
+            AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"HexEn · Standalone frame generation");
+            AppendMenuW(m,MF_STRING,Toggle,enabled_->load() ? L"Pause frame generation\tCtrl+Alt+F8" : L"Resume frame generation\tCtrl+Alt+F8");
+        } else if (!setup_) {
             AppendMenuW(m,MF_STRING,Panel,L"Show or hide controls\tInsert");
             AppendMenuW(m,MF_STRING,Toggle,enabled_->load() ? L"Pause enhancement\tCtrl+Alt+F8" : L"Enable enhancement\tCtrl+Alt+F8");
             AppendMenuW(m,MF_STRING,Compact,L"Toggle compact controls");
@@ -170,9 +175,11 @@ private:
             AppendMenuW(m,MF_STRING,Next,L"Next preset");
             AppendMenuW(m,MF_SEPARATOR,0,nullptr);
         }
-        AppendMenuW(m,MF_STRING|(import_ ? MF_GRAYED : 0),Import,
+        AppendMenuW(m,MF_STRING|(import_ ? MF_GRAYED : 0),SwitchPlayer,
+                    frame_gen_only ? L"Return to enhancement tray..." : L"Frame generation only (primary display)");
+        if (!frame_gen_only) AppendMenuW(m,MF_STRING|(import_ ? MF_GRAYED : 0),Import,
                     import_ ? L"Import in progress..." : L"Import weights...");
-        AppendMenuW(m,MF_STRING,DiagReport,L"Copy diagnostic report (GitHub/forums)");
+        if (!frame_gen_only) AppendMenuW(m,MF_STRING,DiagReport,L"Copy diagnostic report (GitHub/forums)");
         AppendMenuW(m,MF_SEPARATOR,0,nullptr);
         AppendMenuW(m,MF_STRING,Exit,L"Exit HexEn\tCtrl+Alt+F12");
         if (pt.x==-1 && pt.y==-1) GetCursorPos(&pt);
@@ -181,7 +188,7 @@ private:
                                    pt.x,pt.y,window_,nullptr);
         DestroyMenu(m);
         PostMessageW(window_,WM_NULL,0,0);
-        if ((id>=Panel && id<=Exit) || (id>=Compact && id<=DiagReport)) send_(static_cast<Action>(id));
+        if ((id>=Panel && id<=Exit) || (id>=Compact && id<=SwitchPlayer)) send_(static_cast<Action>(id));
         else Shell_NotifyIconW(NIM_SETFOCUS,&data_);
     }
     static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

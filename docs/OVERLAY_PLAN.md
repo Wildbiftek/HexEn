@@ -1,6 +1,8 @@
 # HexEn panel and overlay behavior
 
-**Capture tab.** Hybrid GPU is a session switch. An opaque label means HexEn selected an exact-size buffer. It does not certify a hardware overlay plane. [Mode requirements](../QUICKSTART.md#hybrid-gpu) explain when the player falls back.
+**Capture tab.** In r14 source builds, Output Auto selects the compositor and swap chain separately. Compatible selects the padded CPU path. The live readout distinguishes CPU from Hybrid and exact-size opaque DXGI from padded output. Windows controls hardware plane promotion. Quality is the default. Adaptive exposes Prediction and the actual update interval. See [player controls](../QUICKSTART.md#neural-rate-and-prediction).
+
+**When adding modes.** Keep the selectable states, transition logic and short display labels in [presentation_policy.hpp](../native/presentation_policy.hpp). Use the worker's active state in the readout. Exercise the option in the native panel click test, check the output eligibility matrix and update the player manual. Benchmark-only overrides stay out of the normal cycle.
 
 **Player panel.** The full and Compact views own two capture-excluded windows. The [lens and ticker](../QUICKSTART.md#dockable-lens-and-ticker) both hide in mini mode. Each time the panel opens with full-screen enhancement off, the lens starts docked above the controls at 1×. Only the ticker restores its saved visibility. Use `--start-on` to enable full-screen output at launch.
 

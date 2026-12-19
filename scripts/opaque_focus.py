@@ -55,7 +55,7 @@ def switch(ui, current, other):
     until(lambda: ui.GetForegroundWindow() == other[0], 2, "Alt+Tab left the test pair")
 
 
-def run():
+def run(cpu=False):
     ui = ct.WinDLL("user32")
     ui.GetForegroundWindow.restype = ui.FindWindowExW.restype = ct.c_void_p
     path = fc.ROOT / "results" / "opaque" / str(time.time_ns())
@@ -69,7 +69,7 @@ def run():
         dest = path / "session.json"
         cmd = [overlay.EXE_PATH,"--config",fc.bundle("b"),"--hwnd",str(target[0]),"--no-prefs",
                "--hide-menu","--no-auto-preset","--threads","8","--async","--local-motion",
-               "--capture","wgc","--native","--preset","2x_320_384","--opaque-dxgi",
+               "--capture","wgc","--preset","1x_448" if cpu else "2x_320_384",
                "--session-seconds","14","--session-log",dest,"--presentation-probe"]
         timings = []
         with (path/"player.log").open("wb") as stream:
@@ -100,7 +100,8 @@ def run():
                     player.terminate()
                     player.wait(timeout=5)
         s = read(dest)
-        require(s["opaque_frames"]>50 and not s["opaque_fallbacks"] and not s["hybrid"]["cpu_frames"]
+        require(s["presentation"]=="Auto" and s["opaque_frames"]>50 and not s["opaque_fallbacks"]
+                and (bool(s["hybrid"]["frames"])!=cpu)
                 and s["capture"]["actual"]=="Window WGC", "Opaque route not maintained")
         print(timings, s["opaque_frames"], flush=True)
 
@@ -108,5 +109,5 @@ def run():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--switch-test-windows", action="store_true", required=True)
-    parser.parse_args()
-    run()
+    parser.add_argument("--cpu",action="store_true",help="Exercise automatic opaque CPU composition on 448")
+    run(parser.parse_args().cpu)

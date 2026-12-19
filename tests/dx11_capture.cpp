@@ -6,6 +6,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cmath>
 #include <cwchar>
 #include <vector>
 #include <atomic>
@@ -50,7 +51,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool half = std::wcscmp(argv[1], L"half-refresh")==0;
     const bool waves = std::wcscmp(argv[1], L"waves")==0;
     const bool bandwidth = waves || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
-    const bool focus = std::wcscmp(argv[1], L"focus")==0;
+    const bool fractional = std::wcscmp(argv[1], L"fractional")==0;
+    const bool focus = fractional || std::wcscmp(argv[1], L"focus")==0;
     const bool away = std::wcscmp(argv[1], L"away")==0;
     const bool busy = focus || mixed || half || bandwidth || std::wcscmp(argv[1], L"busy")==0;
     const bool scroll = busy || probe || std::wcscmp(argv[1], L"scroll") == 0;
@@ -103,6 +105,15 @@ int wmain(int argc, wchar_t** argv) {
         tex.MipLevels=tex.ArraySize=tex.SampleDesc.Count=1;
         std::vector<unsigned> pixels(size_t(tex.Width)*h);
         for (int y=0;y<h;++y) for (int x=0;x<int(tex.Width);++x) {
+            if(fractional) {
+                // Five pixels per source frame gives a 2.5 pixel midpoint.
+                // Integer cycles per 1024 pixels keep the wrap seamless.
+                const double phase=(x&1023)*(6.283185307179586/1024);
+                unsigned l=unsigned(105+25*std::sin(phase*17+y*.07)+
+                                      28*std::cos(phase*31-y*.14)+19*std::sin(phase*83+y*.11));
+                pixels[size_t(y)*tex.Width+x]=0xff000000u | ((l+24)<<16) | (l<<8) | (l-14);
+                continue;
+            }
             const unsigned u=(x+y/4)&1023;
             const unsigned v=((u/71)*13+(y/57)*7)%32;
             const unsigned line=(u%71<3 || y%57<3) ? 28 : 0;
@@ -159,7 +170,7 @@ int wmain(int argc, wchar_t** argv) {
         const float color[4]{.12f, .16f + phase*.006f, .29f + phase*.005f, 1.f};
         if (scroll) {
             // Submit a visually identical frame after every three moves.
-            const UINT x=((mixed ? frame-frame/4 : frame)*6)%1024;
+            const UINT x=((mixed ? frame-frame/4 : frame)*(fractional?5:6))%1024;
             ++frame;
             const D3D11_BOX box{x,0,0,x+UINT(w),UINT(h),1};
             if (bandwidth) {
@@ -190,7 +201,7 @@ int wmain(int argc, wchar_t** argv) {
                 rects->ClearView(view.Get(),c,&r,1);
             }
         }
-        if (FAILED(chain->Present(slow || away ? 4 : half ? 2 : interval,0))) return 6;
+        if (FAILED(chain->Present(slow || away || fractional ? 4 : half ? 2 : interval,0))) return 6;
         if (busy || probe) {
             QueryPerformanceCounter(&stamp);
             starts.push_back(stamp.QuadPart);

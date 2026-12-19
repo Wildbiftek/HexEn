@@ -15,6 +15,7 @@ from scripts.gpu_clock import clock_samples
 from scripts.readback_trace import samples, summarize
 from scripts.tune_npu_strips import ROOT, digest, read, require, save
 
+OPAQUE_TRIALS = {"quality-flush": "--opaque-flush", "quality-immediate": "--opaque-immediate"}
 SCANOUT_TESTS = {"hybrid-scanout", "hybrid-opaque"}
 
 
@@ -127,6 +128,31 @@ def focused_target(pid, seconds):
         time.sleep(.2)
 
 
+def verify_submission(session, arm):
+    admission=session["live_stages_ms"]["admission"]
+    require(session["present_queue"]==2 and admission["attached"] and not admission["fallback"]
+            and not admission["timeouts"] and session["present_sync_interval"]==int(arm!="quality-immediate")
+            and session.get("opaque_flush", False)==(arm=="quality-flush")
+            and session.get("opaque_immediate", False)==(arm=="quality-immediate"),
+            "Unexpected submission path or presentation timeout")
+
+
+def verify_quality(session, compatible):
+    """Check the player actually used the selected route throughout the comparison."""
+    frames = session["overall"]["overlay_presents_ok"]
+    require(session["effect_rate"]=="full" and not session["effect_prediction"]
+            and session["neural_variant"]==0 and session["config"]["native_mode"]
+            and session["config"]["hdr_active"] and session["capture"]["actual"]=="Window WGC"
+            and session["presentation"]==("Compatible" if compatible else "Auto")
+            and not session["opaque_fallbacks"] and frames>=20
+            and session["opaque_frames"]==(0 if compatible else frames),
+            "Unexpected HDR Quality route")
+    gpu = not compatible and session["config"]["preset"]=="2x_320_384"
+    h = session["hybrid"]
+    require((h["frames"]>=frames and not h["cpu_frames"]) if gpu else not h["frames"],
+            "Unexpected Quality compositor")
+
+
 def measure_arm(args, root, key, arm, env, rejected):
     # Only retry interrupted or invalid measurements, never a slow result.
     for attempt in range(args.retries + 1):
@@ -163,6 +189,12 @@ def run(args, root, key, arm, hwnd, env):
             cmd.append("--adaptive-share-cpu")
         if getattr(args, "presentation_probe", False) and not old:
             cmd.append("--presentation-probe")
+        # Keep named historical controls comparable after the automatic
+        # presenter became the default. The baseline can be an older player.
+        if arm in OPAQUE_TRIALS:
+            cmd.append(OPAQUE_TRIALS[arm])
+        elif not old and arm not in ("current","quality") and not arm.startswith("hybrid"):
+            cmd+=["--presentation","compatible"]
         if arm.startswith("hybrid"):
             cmd.append("--hybrid")
             if arm in SCANOUT_TESTS:
@@ -256,7 +288,7 @@ def run(args, root, key, arm, hwnd, env):
         hz=session["qpc_frequency"]
         window=dict(qpc_window=[lo+hz,hi-3*hz],qpc_frequency=hz)
         displays=dict(source=trace_summary(trace,window),**window)
-        if arm in SCANOUT_TESTS:
+        if arm in SCANOUT_TESTS or session.get("opaque_frames",0):
             game=check_covered_source(game, displays["source"])
         if managed:
             displays["whole_session_composition"]=composition
@@ -269,6 +301,12 @@ def run(args, root, key, arm, hwnd, env):
                 except (ValueError, KeyError, OSError) as error:
                     displays["audit"]=dict(unavailable=str(error))
         save(root/(key+".display.json"),displays)
+    if not paired and session.get("opaque_frames",0):
+        game=check_covered_source(game,{})
+    if arm in ("quality","compatible",*OPAQUE_TRIALS):
+        verify_quality(session,arm=="compatible")
+        if arm!="compatible":
+            verify_submission(session,arm)
     if arm.startswith("hybrid"):
         h=session["hybrid"]
         if arm=="hybrid-early":
@@ -288,7 +326,7 @@ def run(args, root, key, arm, hwnd, env):
                 "Hybrid inactive or interrupted: "+h["reason"])
     # Occluded game presents can vanish from PresentMon. Retain the independent
     # overlay measurements without filling in or certifying the game timings.
-    if arm not in SCANOUT_TESTS:
+    if arm not in SCANOUT_TESTS and not session.get("opaque_frames",0):
         require(game["status"]=="measured", game.get("reason","No game timing"))
     if args.gpu_pulse:
         require(pulse is not None and pulse.returncode == 0, "Incomplete GPU pulse")
@@ -301,6 +339,8 @@ def run(args, root, key, arm, hwnd, env):
                                              batches=batches, copies=args.gpu_pulse))
     stats = session.get("overall",{})
     return dict(key=key, arm=arm, renderer=game, composition=composition,
+                presentation=session.get("presentation"), effect_rate=session.get("effect_rate"),
+                opaque_frames=session.get("opaque_frames"), gpu_frames=session.get("hybrid",{}).get("frames"),
                 admission_failure=admission_failure, resolution=session.get("resolution"),
                 queue=summarize(samples(session)) if session.get("readback_trace") else None,
                 hdr=session.get("config",{}).get("hdr_active"),
@@ -336,10 +376,10 @@ def main():
     ap.add_argument("--audit-pan",action="store_true",help="Count coherent horizontal shifts per second on live captures")
     ap.add_argument("--display-events",action="store_true",help="Record independent PresentMon histories for the game and overlay")
     ap.add_argument("--presentation-probe",action="store_true",help="Log DXGI presentation IDs and media statistics for each Async Present1")
-    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
+    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","quality",*OPAQUE_TRIALS,"compatible","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
                     default=["off","baseline","current"])
     args = ap.parse_args()
-    if SCANOUT_TESTS.intersection(args.arms) and not args.display_events:
+    if (SCANOUT_TESTS | {"quality",*OPAQUE_TRIALS}).intersection(args.arms) and not args.display_events:
         ap.error("Opaque presenters require --display-events to check covered-source timing")
     if "hybrid-scanout" in args.arms:
         from scripts.composition_lab import PLAYER

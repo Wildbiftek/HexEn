@@ -541,7 +541,18 @@ Json stats_from_vec(std::vector<double> times) {
 
 } // namespace
 
+#ifdef HEXEN_FLOW_LAB
+// In-process research entry point. The callback may execute named graphs
+// synchronously only during this call. All buffers stay owned by this session.
+using FlowInvoke = double(*)(void*,const char*,void**,const size_t*,size_t);
+using FlowTrial = int(*)(void*,FlowInvoke);
+#include "flow_lab.hpp"
+extern "C" __declspec(dllexport) int flow_trial(const wchar_t* dir, FlowTrial trial) {
+    const wchar_t* argv[]={L"flow_lab",dir,L"--bench-multi"};
+    const int argc=3;
+#else
 int wmain(int argc, wchar_t** argv) {
+#endif
     try {
         if (argc < 3) {
             std::cerr << "Usage:\n"
@@ -1024,6 +1035,33 @@ int wmain(int argc, wchar_t** argv) {
                    tag);
         };
 
+#ifdef HEXEN_FLOW_LAB
+        if (!use_ion || !trial) throw std::runtime_error("Flow benchmark requires ION and a caller");
+        auto invoke=[](void* ctx,const char* name,void** data,const size_t* bytes,size_t n)->double {
+            auto& [map,exec]=*static_cast<std::pair<decltype(by_name)*,decltype(exec_named)*>*>(ctx);
+            auto it=map->find(name);
+            if(it==map->end()) return -1;
+            const auto& g=*it->second;
+            const auto inputs=g.in_ptrs.size();
+            if(inputs+g.out_ptrs.size()!=n) return -2;
+            for(size_t i=0;i<n;++i) {
+                if(!data[i] || bytes[i]!=(i<inputs?g.in_sizes[i]:g.out_sizes[i-inputs])) return -3;
+                const auto& t=i<inputs?g.q_in[i]:g.q_out[i-inputs];
+                if(t.v1.memType!=QNN_TENSORMEMTYPE_MEMHANDLE) return -4;
+            }
+            for(size_t i=0;i<inputs;++i) std::memcpy(g.in_ptrs[i],data[i],bytes[i]);
+            double start=now_ms();
+            try { (*exec)(name,"flow_trial"); } catch(...) { return -5; }
+            double ms=now_ms()-start;
+            for(size_t i=inputs;i<n;++i) std::memcpy(data[i],g.out_ptrs[i-inputs],bytes[i]);
+            return ms;
+        };
+        auto state=std::make_pair(&by_name,&exec_named);
+        int status=trial(&state,invoke);
+        ion_mgr.release();
+        rt.api.contextFree(context,nullptr);
+        return status;
+#endif
         auto has_named = [&](const std::string& name) -> bool {
             if (by_name.count(name)) return true;
             auto it_p = logical_by_name.find(name);

@@ -1,10 +1,12 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <arm_neon.h>
 #include <cmath>
 #include <cstring>
 #include <vector>
 #include "returnal_fast_pool.hpp"
+#include "motion_field.hpp"
 
 namespace universal_teacher {
 
@@ -23,7 +25,7 @@ public:
 // published grid so composition can keep its ordinary global translation.
 class LocalMotion {
     static constexpr int tile = 16;
-    struct Strip { int matches = 0; };
+    struct Strip { int matches = 0, traced = 0, learned = 0; int packed = 0, exact = 0; };
     struct TileVec {
         float rx = 0.f;
         float ry = 0.f;
@@ -33,7 +35,40 @@ class LocalMotion {
     std::vector<Strip> strips_;
     std::vector<TileVec> grid_;
     std::vector<float> proxy_, edit_;
-    int blocks_ = 0;
+    int blocks_ = 0, traced_ = 0;
+    struct Step {
+        double from=0, to=0;
+        std::vector<TileVec> vectors;
+    };
+    std::array<Step,6> path_;
+    std::vector<float> previous_;
+    int width_=0, height_=0, next_=0;
+    double stamp_=0;
+
+    // Walk the original guides backward. Sample the published edit only once,
+    // and only if the endpoint agrees with the inferred path.
+    bool trace(int x,int y,int gx,int gy,double key,int cols,int stride,
+               const float* ref,const float* target,TileVec& cell) const {
+        float u=float(x+gx+tile/2), v=float(y+gy+tile/2);
+        double t=stamp_;
+        int hops=0;
+        for(int i=0;i<6 && t>key;++i) {
+            const auto& step=path_[(next_+5-i)%6];
+            if(step.to!=t || step.from<key || !(u>=0 && v>=0 && u<width_ && v<height_)) return false;
+            const auto& delta=step.vectors[(int(v)/tile)*cols+int(u)/tile];
+            if(!delta.state) return false;
+            u+=delta.rx; v+=delta.ry;
+            t=step.from;
+            ++hops;
+        }
+        if(t!=key || hops<2) return false;
+        const int dx=int(std::lround(u))-x-tile/2, dy=int(std::lround(v))-y-tile/2;
+        if((!dx && !dy) || x+dx<0 || y+dy<0 || x+dx+tile>width_ || y+dy+tile>height_) return false;
+        const float cost=sample_tile_cost(ref,target,stride,dx,dy);
+        if(!(cost<std::min(48*.040f,cell.base*.55f))) return false;
+        cell={float(dx),float(dy),cell.base,3}; // Verified only for this tile. Never vote for a neighbor.
+        return true;
+    }
 
     static float sample_tile_cost(const float* ref, const float* cur, int stride, int x, int y) {
         const int offsets[] = {2*stride+6, 5*stride+27, 10*stride+6, 13*stride+27};
@@ -193,14 +228,46 @@ public:
         return match(ref,cur,stride,gx,gy,rx,ry);
     }
     int blocks() const { return blocks_; }
+    int traced() const { return traced_; }
+    void clear_path() {
+        stamp_=0; next_=0;
+        for(auto& step:path_) step.to=0;
+    }
+    void observe(ProxyView cur,int w,int h,double now,returnal_fast::ThreadPool& pool) {
+        if(w<48 || h<48 || cur.size()!=size_t(w)*h*3 || !(now>0)) { clear_path(); return; }
+        if(w!=width_ || h!=height_ || now<stamp_ || now-stamp_>70) clear_path();
+        if(stamp_==now) return;
+        if(stamp_) {
+            auto& step=path_[next_];
+            int cols=(w+tile-1)/tile,rows=(h+tile-1)/tile;
+            step.vectors.assign(cols*rows,{});
+            step.to=now; step.from=stamp_;
+            pool.parallel_for([&](int band,int bands) {
+                for(int ty=1+band;ty*tile+tile+9<=h;ty+=bands)
+                    for(int tx=1;tx*tile+tile+9<=w;++tx) {
+                        int p=3*(ty*tile*w+tx*tile);
+                        float dx=0,dy=0,base=0;
+                        auto& m=step.vectors[ty*cols+tx];
+                        if(match(previous_.data()+p,cur.data()+p,3*w,0,0,dx,dy,&base))
+                            m={dx,dy,base,1};
+                        else if(base<48*.014f) m.state=1;
+                    }
+            });
+            next_=(next_+1)%6;
+        }
+        previous_.assign(cur.data(),cur.data()+cur.size());
+        stamp_=now; width_=w; height_=h;
+    }
     const float* row(const float* original, int y, int stride, bool proxy) const {
         const float* p=strips_[y/tile].matches ? (proxy ? proxy_ : edit_).data() : original;
         return p+size_t(y)*stride;
     }
 
     bool build(const std::vector<float>& ref,const std::vector<float>& delta,
-               ProxyView cur,int w,int h,int gx,int gy,returnal_fast::ThreadPool& pool) {
-        blocks_=0;
+               ProxyView cur,int w,int h,int gx,int gy,returnal_fast::ThreadPool& pool,
+               double key=0,double now=0,hexen::motion::Batch* network=nullptr) {
+        blocks_=traced_=0;
+        const bool history=key>0 && stamp_==now && now>key && now-key<=150 && w==width_ && h==height_;
         if (w<48 || h<48 || ref.size()!=size_t(w)*h*3 || delta.size()!=ref.size() ||
             cur.size()!=ref.size()) return false;
         // An exact retained frame has zero residual in every tile.
@@ -210,6 +277,7 @@ public:
         grid_.assign(size_t(rows)*size_t(cols),{});
         proxy_.resize(ref.size());
         edit_.resize(ref.size());
+        auto* features=network?network->begin(rows*cols):nullptr;
         // Pass 1: per-tile sub-pixel residual matching across the interior tile grid.
         pool.parallel_for([&](int band,int bands) {
             for (int s=band;s<rows;s+=bands) {
@@ -227,10 +295,41 @@ public:
                         cell = {rx, ry, base, 1};
                     } else if (base >= 48*0.014f) {
                         cell = {0.f, 0.f, base, 2};
+                        if(history && trace(x,y,gx,gy,key,cols,stride,ref.data()+i,target,cell))
+                            ++strips_[s].traced;
+                    }
+                    if(features && cell.state && cell.state!=3) {
+                        const int ax=int(std::round(cell.rx)),ay=int(std::round(cell.ry));
+                        const float* anchor=ref.data()+i+ay*stride+ax*3;
+                        const float center=sample_tile_cost(anchor,target,stride,0,0);
+                        if(center==0 && cell.state==1 && ax==cell.rx && ay==cell.ry) {
+                            // The independent validation score is already zero
+                            // when all RGB rows agree. No model can beat it.
+                            int j=0;
+                            while(j<tile && !std::memcmp(anchor+j*stride,target+j*stride,
+                                                        tile*3*sizeof(float))) ++j;
+                            if(j==tile) { ++strips_[s].exact; continue; }
+                        }
+                        ++strips_[s].packed;
+                        hexen::motion::encode(features+32*(s*cols+tx),false,[&](int u,int v) {
+                            return (u || v ? sample_tile_cost(anchor,target,stride,u,v) : center)/48.f;
+                        });
                     }
                 }
             }
         });
+        // Estimate current-to-key displacement on the two unenhanced guides.
+        // Score on an independent lattice, never on a generated image.
+        int populated=0;
+        if(features) {
+            int exact=0;
+            for(auto& s:strips_) { populated+=s.packed; exact+=s.exact; }
+            network->packed+=populated;
+            network->pan_tiles+=exact;
+            network->pan_frames+=exact>0;
+            network->empty+=!populated;
+        }
+        const auto* learned=populated?network->infer():nullptr;
         // Pass 2: rescue ambiguous moving tiles using 3x3 valid-neighbor consensus
         // (eliminating single-tile on/off patch popping on periodic textures), then warp.
         pool.parallel_for([&](int band,int bands) {
@@ -246,7 +345,7 @@ public:
                     const int i=start+x*3;
                     const auto* target=cur.data()+((y+gy)*stride+3*(x+gx));
                     float rx = tv.rx, ry = tv.ry;
-                    bool use_tile = (tv.state == 1);
+                    bool use_tile = (tv.state == 1 || tv.state == 3);
                     if (tv.state == 2) {
                         float nrx[8], nry[8];
                         int ncnt = 0;
@@ -297,6 +396,32 @@ public:
                             }
                         }
                     }
+                    if(learned && tv.state!=3) {
+                        float u,v;
+                        if(hexen::motion::residual(learned+4*(s*cols+tx),u,v)) {
+                            u+=std::round(tv.rx); v+=std::round(tv.ry);
+                            auto cost=[&](float dx,float dy) {
+                                int ix=int(std::floor(dx)),iy=int(std::floor(dy));
+                                const float fx=dx-ix,fy=dy-iy;
+                                float e=0;
+                                for(int j=1;j<16;j+=4) for(int k=1;k<16;k+=4) {
+                                    int p=j*stride+3*k;
+                                    const float* a=ref.data()+i+p+iy*stride+3*ix;
+                                    for(int c=0;c<3;++c) {
+                                        float top=a[c]+(a[c+3]-a[c])*fx;
+                                        float bottom=a[c+stride]+(a[c+stride+3]-a[c+stride])*fx;
+                                        e+=std::abs(top+(bottom-top)*fy-target[p+c]);
+                                    }
+                                }
+                                return e;
+                            };
+                            if(std::abs(u)<=8 && std::abs(v)<=8 &&
+                               cost(u,v)<std::min(48*.04f,.9f*cost(use_tile?rx:0,use_tile?ry:0))) {
+                                use_tile=true; rx=u; ry=v;
+                                ++strips_[s].learned;
+                            }
+                        }
+                    }
                     if (!use_tile) continue;
                     if (strips_[s].matches++ == 0) {
                         std::memcpy(proxy_.data()+start,ref.data()+start,tile*stride*sizeof(float));
@@ -307,7 +432,7 @@ public:
                 }
             }
         });
-        for (auto s: strips_) blocks_+=s.matches;
+        for (auto s: strips_) { blocks_+=s.matches; traced_+=s.traced; if(network) network->accepted+=s.learned; }
         return blocks_>0;
     }
 };

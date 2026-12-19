@@ -27,7 +27,7 @@
 #include "hdr_pipeline.hpp"
 #include "universal_teacher_engine.hpp"
 #include "hybrid_shader.hpp"
-#include "regional_motion.hpp"
+#include "effect_cadence.hpp"
 
 namespace Capture = ABI::Windows::Graphics::Capture;
 namespace DirectX = ABI::Windows::Graphics::DirectX;
@@ -508,10 +508,11 @@ void replay(Device& d, Json& out) {
         bool accept;
         const universal_teacher::LocalMotion* motion;
     };
-    auto render = [&](const std::vector<__fp16>& src, Match& match) {
+    auto render = [&](const std::vector<__fp16>& src, Match& match, int lag=0, bool hold=false) {
         c->UpdateSubresource(base.Get(), 0, nullptr, src.data(), w * 8, 0);
-        effect.capture_ms = now_ms();
-        live.sample(base.Get(), effect.capture_ms, 0);
+        const double capture=hold ? live.last+1 : std::max(now_ms(),live.last+1);
+        if (!hold) effect.capture_ms=capture;
+        live.sample(base.Get(),capture,0);
         // Offline only. Synchronize the input using a blocking read of the
         // diagnostic target. The live player never uses this wait.
         c->CopyResource(mapped.Get(), output.Get());
@@ -520,7 +521,15 @@ void replay(Device& d, Json& out) {
         c->Unmap(mapped.Get(), 0);
         if (!live.poll(first, second, pool))
             throw std::runtime_error("No completed proxy");
-        live.finish(output.Get(), &effect, match, 1.35f, 1, true, false, effect.capture_ms, 16);
+        // Force one missed readback. Alignment sees the old guide while the
+        // GPU sees the new image. Both arms have identical CPU-side data.
+        if (lag) {
+            live.second=frozen.guide;
+            live.last-=16;
+            live.stable_since=live.last;
+            live.uploaded=0;
+        }
+        live.finish(output.Get(), &effect, match, 1.35f, 1, true, false, capture, 16,0,lag==2);
         c->CopyResource(mapped.Get(), output.Get());
         hr_check(c->Map(mapped.Get(), 0, D3D11_MAP_READ, 0, &m), "diagnostic output");
         std::vector<__fp16> result(src.size());
@@ -587,7 +596,39 @@ void replay(Device& d, Json& out) {
             hexen::RegionGuard::phase(frozen.guide.data(), current.data(), 384, 224, guarded.dx, guarded.dy,
                                       guarded.sub_dx, guarded.sub_dy);
         auto actual = render(moved, guarded);
-        Error held, warped, masked, clear, estimate, invalidRegion, guardedErr, guardedInvalid;
+        if (shift==12 && patch) {
+            // Poison only invalid edits, leaving guides and visibility intact.
+            // Even a fractional boundary sample must render identically.
+            Match edge=guarded;
+            edge.motion=nullptr;
+            edge.sub_dx=.4f;
+            // A held key must also follow a change in visibility.
+            Match zero{0,0,0,0,1,true,nullptr};
+            auto stationary=render(pixels,zero);
+            auto held=render(moved,edge,0,true);
+            if (!edge.accept || render(pixels,zero,0,true)!=stationary)
+                throw std::runtime_error("Hybrid held key retained the wrong mask");
+            auto clean=render(moved,edge);
+            if(held!=clean) throw std::runtime_error("Hybrid held key mismatch");
+            out["held_visibility_exact"]=true;
+            if (!edge.accept || live.guard.cleared==0)
+                throw std::runtime_error("Missing mixed visibility in edge trial");
+            for (int i=0;i<384*224;++i)
+                if (!live.guard.valid(i)) {
+                    effect.edit[3*i]=1;
+                    effect.edit[3*i+1]=-1;
+                    effect.edit[3*i+2]=1;
+                }
+            live.uploaded=0;
+            if (render(moved,edge)!=clean || !edge.accept)
+                throw std::runtime_error("Rejected lighting bled across a fractional edge");
+            out["invalid_edit_isolation"]=live.guard.cleared;
+            effect.edit=frozen.edit;
+        }
+        Match prior{0,0,0,0,1,true,nullptr};
+        auto lagged=render(moved,prior,1);
+        auto corrected=render(moved,prior,2);
+        Error delayed, residual, held, warped, masked, clear, estimate, invalidRegion, guardedErr, guardedInvalid;
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
                 const bool invalid = revealed(x, y);
@@ -596,6 +637,8 @@ void replay(Device& d, Json& out) {
                     auto j = origin(x, y) + k;
                     float ref = invalid ? moved[i] : fresh[i];
                     estimate.add(estimated[i], ref);
+                    delayed.add(lagged[i],ref);
+                    residual.add(corrected[i],ref);
                     guardedErr.add(actual[i], ref);
                     if (invalid)
                         guardedInvalid.add(actual[i], ref);
@@ -611,6 +654,8 @@ void replay(Device& d, Json& out) {
         return Json{{"shift_pixels", shift},
                     {"vertical_pixels", vertical},
                     {"new_patch", patch},
+                    {"delayed",delayed.result()},
+                    {"refined_delayed",residual.result()},
                     {"held", held.result()},
                     {"oracle_warp", warped.result()},
                     {"oracle_warp_and_clear", masked.result()},

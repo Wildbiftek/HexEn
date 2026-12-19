@@ -265,6 +265,14 @@ class PipelineTests(unittest.TestCase):
             self.skipTest("requires ARM64 Windows toolchain")
         self.compile_and_run("neural_history", COMPILER, ["-O3","-ffp-contract=off","-march=armv8.6-a+fp16"])
 
+    def test_sync_frames(self):
+        if os.name != "nt":
+            self.skipTest("requires ARM64 Windows toolchain")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        self.compile_and_run("sync_frames", COMPILER, ["-march=armv8.6-a+fp16"])
+
     def test_native_composition(self):
         if os.name != "nt":
             self.skipTest("requires ARM64 Windows toolchain")

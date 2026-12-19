@@ -60,6 +60,39 @@ float4 proxy(int2 p) {
 }
 Texture2D<float4> edits:register(t1);
 Texture2D<float4> guides:register(t2);
+#ifdef HEXEN_LIVE
+Texture2D<float4> residualFlow:register(t4);
+// The CPU fits the last completed proxy. Refine against this capture before
+// lighting it, without waiting for its readback. One vector per 16x16 tile.
+float4 refineMotion(int2 tile) {
+    int2 center=tile*16+8;
+    int2 prior=int2(round(displacement));
+    float best=1e5, runner=1e5, initial=0;
+    int2 chosen=0;
+    [loop] for(int i=-1;i<81;i++) {
+        int2 d=i<0 ? int2(0,0) : int2(i%9-4,i/9-4);
+        if(i==40) continue;
+        float cost=0;
+        [unroll] for(int j=0;j<9;j++) {
+            int2 p=center+int2(j%3-1,j/3-1)*6;
+            float3 now=currentProxy.Load(int3(p+int2(0,192),0)).rgb;
+            float4 ref=guides.Load(int3(p-prior-d,0));
+            float err=dot(abs(now-ref.rgb),float3(1,1,1));
+            cost+=ref.a>.5 ? min(.25,err) : .25;
+        }
+        if(i<0) {
+            initial=cost;
+            if(cost<.05) return 0;
+        }
+        cost+=.012*dot(abs(float2(d)),float2(1,1));
+        if(cost<best) {runner=best; best=cost; chosen=d;}
+        else runner=min(runner,cost);
+    }
+    // Ambiguity, occlusions and cuts never authorize a new displacement.
+    if(best>=.77*initial || best>.82 || runner-best<.020) return 0;
+    return float4(float2(prior+chosen)-displacement,0,0);
+}
+#endif
 float3 invCurve(float3 p) { return p*p*(.758+.242*p); }
 
 // Identical frozen 384 grid for the two outputs. 'prepared' applies the
@@ -73,6 +106,7 @@ float4 reconstruct(int2 p) {
 #ifdef HEXEN_LIVE
     int2 cell=clamp(int2(floor(coord+.5)),0,grid-1);
     coord-=displacement;
+    if(regional & 4) coord-=residualFlow.Load(int3(cell/16,0)).xy;
     if(any(coord<-.5) || any(coord>grid-.5)) return float4(base,1);
 #endif
     coord=clamp(coord,0,grid-1);
@@ -93,6 +127,8 @@ float4 reconstruct(int2 p) {
         float range=1/(1+dot(diff,diff));
         float2 spatial=lerp(1-fracXY,fracXY,float2(q));
 #ifdef HEXEN_LIVE
+        // Rejected taps must have no influence on range, hue or normalization.
+        if((regional & 1) && saved.a<.5) continue;
         mismatch=min(mismatch,dot(abs(now-saved.rgb),float3(1,1,1)));
         visible+=saved.a*spatial.x*spatial.y;
 #endif
@@ -102,6 +138,7 @@ float4 reconstruct(int2 p) {
         total+=wt;
     }
 #ifdef HEXEN_LIVE
+    if(total<=0) return float4(base,1);
     float conf=saturate(3.5*total)*(lockMode==2?best*best:lockMode?best:1);
     if(regional & 1) {
         // Validate on the actual image even when CPU alignment came from
@@ -138,6 +175,7 @@ float4 ps(float4 pos:SV_Position):SV_Target {
 #ifdef HEXEN_LIVE
     if(p.y>=outputSize.y) return 0;
     if(action==1) return proxy(p);
+    if(action==2) return refineMotion(p);
     if(action==0) return float4(image.Load(int3(p+origin,0)).rgb,1);
     return reconstruct(p);
 #else

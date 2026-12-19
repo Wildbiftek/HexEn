@@ -1,5 +1,49 @@
 # HexEn change log
 
+## Unreleased · r14 Slip Angle
+
+- Added a [pretrained motion lab](R14_FLOW_PORTS.md) for RIFE Lite,
+  NeuFlow v2, FastFlowNet and IFRNet-S on V81. It compares generated
+  midpoints with the native matcher and tests a cheap rotation check.
+  The player keeps its existing matcher. Supply checkpoints locally.
+
+- [Standalone frame generation](../QUICKSTART.md#standalone-frame-generation)
+  runs without imported weights on a WGC window or monitor. Use
+  `HexEn-FrameGen.cmd` or `--frame-gen-only`.
+- [Experimental V81 motion refinement](R14_FRAME_GENERATION.md#learned-motion-on-v81)
+  is available via `--htp-motion` for standalone and Sync midpoints
+  and lower-rate Async effect prediction. Train the small model locally
+  on generated data. The optional
+  matcher now verifies [integer pans](R14_FRAME_GENERATION.md#motion-preparation-and-clair-obscur)
+  per tile, rejects unusable corrections earlier and packs sparse
+  midpoint requests into the smaller graph.
+- [Repeating textures and fractional pans](R14_MOTION_AND_ACCELERATORS.md)
+  now use a shared camera estimate, quarter-pixel midpoint sampling and
+  local validation in both ordinary and learned frame generation. Includes
+  offline SME and Hexagon benchmarks and a Windows video capability probe.
+- [Frame generation experiments](R14_FRAME_GENERATION.md) keep finished
+  Sync interpolation separate from Async effect prediction. Both default
+  off. The timing lab now separates time to GPU completion from the
+  remaining delay before a reported display.
+
+- [Clair Obscur checks and learned confidence study](R14_CLAIR_AND_CONFIDENCE.md)
+  cover both automatic compositors. Hybrid computes visibility with a
+  verified NEON interior loop. The learning experiment stays offline.
+
+- [Neural rate and Prediction](../QUICKSTART.md#neural-rate-and-prediction)
+  are session controls for manual Async with Local motion. Quality is the
+  default. Adaptive exposes optional Prediction. Fixed ratios remain in the
+  test harness. Existing bundles work unchanged.
+- Output Auto prefers exact-size opaque DXGI for eligible HDR windows,
+  including CPU composition. Compatible selects the padded CPU path. Fresh
+  setups start in Native mode. Saved Fast preferences remain in effect.
+- Hybrid checks motion against the newest GPU capture and excludes
+  invalid guide samples before blending. The CPU compositor refines
+  accepted pans on Preset A 448 and 320 → 384.
+- [Replay, live pacing and power results](R14_EFFECT_GENERATION.md)
+  distinguish a fresh correction from a display update. Two-keyframe
+  prediction remains experimental.
+
 ## December 18, 2026 · Portable r13 Pit Crew
 
 **For players.** Start with the familiar CPU compositor. For an HDR game

@@ -188,6 +188,12 @@ SOURCES = [
     NATIVE_DIR / "wgc_capture.hpp",
     NATIVE_DIR / "hybrid_shader.hpp",
     NATIVE_DIR / "live_hybrid.hpp",
+    NATIVE_DIR / "effect_cadence.hpp",
+    NATIVE_DIR / "presentation_policy.hpp",
+    NATIVE_DIR / "sync_midpoint.hpp",
+    NATIVE_DIR / "motion_field.hpp",
+    NATIVE_DIR / "motion_session.hpp",
+    NATIVE_DIR / "standalone_frames.hpp",
     NATIVE_DIR / "regional_motion.hpp",
     NATIVE_DIR / "qnn_ion_shm.hpp",
     NATIVE_DIR / "qnn_partition.hpp",
@@ -642,9 +648,22 @@ def main() -> int:
     ap.add_argument("--monitor", nargs="?", const=0, type=int, default=None, help="Whole-screen monitor-wide mode (index, default 0 — also the default when no target flag is given)")
     ap.add_argument("--pick", "--interactive", "-i", dest="pick", action="store_true", help="Open interactive window/monitor picker instead of defaulting to whole-screen Monitor 0")
     ap.add_argument("--active", action="store_true", help="Attach to currently focused foreground window after 2.5s")
-    ap.add_argument("--native", action="store_true", help="Start in native full-resolution RGB JBU mode (default: fast RGB-gated NEON)")
-    ap.add_argument("--hybrid", action="store_true", help="Experimental HDR Window WGC Async 320 -> 384 GPU compositor")
-    ap.add_argument("--opaque-dxgi", action="store_true", help="Try exact-size opaque Hybrid for compatible HDR windows")
+    ap.add_argument("--native", action="store_true", help="Start in native full-resolution RGB JBU mode (default for new profiles)")
+    ap.add_argument("--htp-motion",type=Path,help="Use a local V81 residual-motion bundle (experimental)")
+    ap.add_argument("--frame-gen-only",action="store_true",
+                    help="Standalone WGC frame generation. No model or QAIRT required.")
+    ap.add_argument("--sync-frame-gen",action=argparse.BooleanOptionalAction,default=None,
+                    help="Experimental interpolation of finished Sync frames. Adds latency.")
+    ap.add_argument("--effect-rate",choices=("quality","full","half","quarter","adaptive"),
+                    metavar="{quality,adaptive}",
+                    help="Quality keeps the newest input available. Adaptive can save power in manual Async with Local motion.")
+    ap.add_argument("--effect-prediction",action=argparse.BooleanOptionalAction,default=None,
+                    help="Try experimental two-keyframe prediction at reduced rates")
+    output = ap.add_mutually_exclusive_group()
+    output.add_argument("--presentation", choices=("auto","compatible"),
+                        help="Auto prefers exact-size opaque DXGI for HDR windows. Compatible forces padded CPU output.")
+    output.add_argument("--hybrid", action="store_true", help=argparse.SUPPRESS)
+    output.add_argument("--opaque-dxgi", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--fast", action="store_true", help="Explicitly start in fast RGB-gated NEON mode (overrides saved pref)")
     ap.add_argument("--sync", action="store_true", help="Synchronous 0-frame-lag lockstep mode (zero motion separation even on fast whip-pans; ~60-65 FPS on teacher_pure)")
     deadline = ap.add_mutually_exclusive_group()
@@ -803,6 +822,41 @@ def main() -> int:
         wins = enumerate_windows()
         print_windows(wins)
         return 0
+
+    if args.frame_gen_only:
+        if sum((args.active,args.monitor is not None,args.hwnd is not None,args.title is not None))>1:
+            ap.error("Choose one frame-generation target")
+        if (args.pid is not None or args.config or args.pick or args.sync_frame_gen or args.capture=="dxgi" or args.measure_energy
+                or args.self_test or args.effect_rate or args.effect_prediction or args.tray):
+            ap.error("Standalone mode uses WGC. Select a title, window, active window or monitor.")
+        if args.session_seconds<0 or (args.session_log and args.session_seconds<=0):
+            ap.error("Use --session-seconds with --session-log")
+        if args.monitor is not None and args.monitor<0:
+            ap.error("Choose a nonnegative monitor index")
+        if args.title is not None and not args.title.strip():
+            ap.error("Provide a non-empty target title")
+        cmd=[str(build_overlay(force=args.rebuild)),"--frame-gen-only"]
+        if args.htp_motion:
+            cmd.extend(["--htp-motion",str(args.htp_motion.resolve())])
+        if args.start_off:
+            cmd.append("--start-off")
+        if args.active:
+            cmd.append("--active")
+        elif args.title:
+            cmd.extend(["--title-match",args.title])
+        elif args.hwnd is not None:
+            if args.hwnd<=0:
+                ap.error("Provide a valid window handle")
+            cmd.extend(["--hwnd",str(args.hwnd)])
+        else:
+            cmd.extend(["--monitor",str(args.monitor or 0)])
+        if args.hdr:
+            cmd.extend(["--hdr",args.hdr])
+        if args.session_seconds:
+            cmd.extend(["--session-seconds",str(args.session_seconds)])
+        if args.session_log:
+            cmd.extend(["--session-log",str(args.session_log.resolve())])
+        return subprocess.call(cmd)
 
     cfg_dir = args.config or resolve_default_bundle(args.model)
     if (args.tray and not args.config and args.model=="unified" and not args.build_only
@@ -1000,6 +1054,16 @@ def main() -> int:
     if args.start_on:
         cmd.append("--start-on")
     cmd += target_args
+    if args.htp_motion:
+        cmd.extend(["--htp-motion",str(args.htp_motion.resolve())])
+    if args.sync_frame_gen is not None:
+        cmd.append("--sync-frame-gen" if args.sync_frame_gen else "--no-sync-frame-gen")
+    if args.effect_rate:
+        cmd.extend(["--effect-rate",args.effect_rate])
+    if args.effect_prediction is not None:
+        cmd.append("--effect-prediction" if args.effect_prediction else "--no-effect-prediction")
+    if args.presentation:
+        cmd.extend(["--presentation",args.presentation])
     if args.hybrid:
         cmd.append("--hybrid")
     if args.opaque_dxgi:

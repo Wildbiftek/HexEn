@@ -212,7 +212,7 @@ if (-not $HasBundle -and (Test-Path (Join-Path $RepoRoot "models"))) {
     if ($AnyModel) { $HasBundle = $true }
 }
 
-$SkipOnboardFlags = @("--tray", "--build-tray", "--check-tray", "--power-info", "--build-only", "--list", "--help", "-h", "--config", "--model-dir", "--self-test")
+$SkipOnboardFlags = @("--frame-gen-only", "--tray", "--build-tray", "--check-tray", "--power-info", "--build-only", "--list", "--help", "-h", "--config", "--model-dir", "--self-test")
 $HasSkipOnboard = $false
 foreach ($f in $SkipOnboardFlags) {
     if ($CleanArgs -contains $f) { $HasSkipOnboard = $true; break }

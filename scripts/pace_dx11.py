@@ -12,16 +12,26 @@ from scripts.fidelity_control import q
 from scripts.presentation_modes import LOAD_MODES, MODES, PROBED, SLOT_PROBES, readback_args, trial_order, verify
 from scripts.pacing_report import load_coverage
 from scripts.gpu_clock import clock_samples
-from scripts.pace_game import build_pulse, power_samples, save_energy
+from scripts.pace_game import build_pulse, power_samples, save_energy, OPAQUE_TRIALS, verify_submission
 
 HOME = c.ROOT/"results"/"pace-dx11"
-HYBRID = {"cpu":[], "hybrid":["--hybrid"], "global":["--hybrid","--no-regional-motion"],
+HYBRID = {"cpu":["--presentation","compatible"],"auto-output":[],
+          **{k.replace("quality-", "auto-"):[v] for k,v in OPAQUE_TRIALS.items()},
+          "auto-fast":["--fast"], "auto-sdr":["--hdr","off"], "hybrid":["--hybrid"], "global":["--hybrid","--no-regional-motion"],
           "mailbox":["--hybrid","--present-mailbox"],
           "early":["--hybrid-early"],
           "scanout":["--scanout"],
           "opaque":["--opaque-dxgi"],
+          **{rate:["--opaque-dxgi","--effect-rate",rate,"--effect-prediction"] for rate in ("half","quarter","adaptive")},
+          **{rate+"-warp":["--opaque-dxgi","--effect-rate",rate,"--no-effect-prediction"]
+             for rate in ("half","quarter")},
+          **{"host-"+rate:["--effect-rate",rate,"--effect-prediction"] for rate in ("full","half","quarter","adaptive")},
           "opaque-fallback":["--opaque-dxgi","--fast"],
           "verify":["--hybrid-verify"], "fallback":["--hybrid","--fast"]}
+
+
+LEARNED={rate+"-htp":rate for rate in ("half","quarter","adaptive")}
+HYBRID.update({k:HYBRID[v] for k,v in LEARNED.items()})
 
 
 def fixture():
@@ -43,6 +53,9 @@ def intervals(stamps):
 
 
 def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,arm=None):
+    learned=arm in LEARNED
+    if learned:
+        arm=LEARNED[arm]
     desk=ct.WinDLL("user32")
     traces={}
     line=""
@@ -58,14 +71,22 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                  "--local-motion","--capture",args.capture,"--preset",args.preset,
                  "--session-seconds",str(args.seconds),"--session-log",dest,
                  "--adaptive-share-cpu" if adaptive else "--share-cpu" if share else "--no-share-cpu"]
+            if learned:
+                cmd.extend(["--htp-motion",args.htp_motion.resolve()])
+            if arm=="sync-gen":
+                cmd.append("--sync-frame-gen")
             if settle:
                 cmd.append("--settle-repeats")
             if args.compositors:
-                cmd+=["--native",*HYBRID[arm]]
+                if not arm.startswith("auto-"):
+                    cmd.append("--native")
+                cmd+=HYBRID[arm]
+            elif arm not in ("baseline","sync-gen","sync-real"):
+                cmd+=["--presentation","compatible"]
             if depth is not None:
                 cmd+=["--readback-depth",depth,"--present-queue",str(queue)]
                 cmd+=readback_args(arm,args.readback_profile)
-            if args.hdr:
+            if args.hdr and arm!="auto-sdr":
                 cmd+=["--hdr",args.hdr]
             if args.history:
                 cmd+=["--neural-history-"+args.family,"T4","--neural-strength","0.25"]
@@ -130,6 +151,18 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                           "overlay_gaps_over_25ms","overlay_gaps_over_50ms","compose_ms_p95",
                           "source_to_present_p95_ms","fresh_corrections_per_s","suppressed_edits")}
     row["cpu_cores"]=info["process_cpu"]["pct_of_wall"]/100
+    if learned:
+        from scripts.bench_motion_htp import verify as check_htp
+        check_htp(info["htp_motion"])
+        row.update({"motion_"+k:info["htp_motion"][k] for k in
+                    ("requests","deferred","executed","delivered","expired","busy","accepted_tiles","wait_ms","qnn_ms")})
+    if args.sync_midpoints:
+        status=info["sync_frame_gen"]
+        q.require(status["requested"]==(arm=="sync-gen") and not status["failed"]
+                  and (status["submitted"]>5 if arm=="sync-gen" else not status["submitted"]),
+                  "Sync interpolation inactive or failed")
+        row.update(midpoints=status["submitted"],midpoint_checks=status["checks"],
+                   midpoint_ms=status["processing_ms"]/max(1,status["checks"]))
     if traces:
         from scripts.display_lab import trace_summary
         # Restrict both histories to the same steady interval. The PM service
@@ -147,7 +180,27 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
         h=info["hybrid"]
         q.require(info["hybrid_requested"]==(arm!="cpu") and not info["live_stages_ms"]["admission"]["timeouts"],
                   "Wrong compositor configuration or presentation timeout")
-        if arm in ("cpu","fallback","opaque-fallback"):
+        if arm.startswith("auto-") or arm.startswith("host-"):
+            trial=arm.replace("auto-","quality-")
+            if trial in OPAQUE_TRIALS or arm=="auto-output":
+                verify_submission(info,"quality" if arm=="auto-output" else trial)
+            gpu=(arm=="auto-output" or trial in OPAQUE_TRIALS) and args.preset=="2x_320_384"
+            exact=arm!="auto-sdr"
+            q.require(info["presentation"]=="Auto" and bool(h["frames"])==gpu and
+                      info["opaque_frames"]==(o["overlay_presents_ok"] if exact else 0)
+                      and not info["opaque_fallbacks"],"Unexpected automatic presenter")
+            if gpu:
+                q.require(h["frames"]>h["unedited"] and h["gpu_refinements"]>0 and not h["cpu_frames"],
+                          "Automatic GPU reconstruction inactive")
+            row["opaque_frames"]=info["opaque_frames"]
+        if arm.startswith("auto-"):
+            row["npu_calls"]=info["counters"]["npu_calls"]
+        elif arm.startswith("host-"):
+            q.require(not h["frames"] and info["effect_rate"]==arm[5:] and
+                      (arm=="host-full" or info["host_effect"]["steps"]>0),"Host cadence inactive")
+            row.update(info["host_effect"])
+            row["npu_calls"]=info["counters"]["npu_calls"]
+        elif arm in ("cpu","fallback","opaque-fallback"):
             q.require(h["frames"]==0 and (arm=="cpu" or h["cpu_frames"]>0),"Missing CPU control")
             if arm=="opaque-fallback":
                 q.require(info["opaque_dxgi"] and info["opaque_frames"]==0, "Opaque output escaped fallback")
@@ -161,7 +214,14 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                 route=analyze(info)
                 q.require(route["presents"]==o["overlay_presents_ok"],"Missing composition submissions")
                 row.update({k:route[k] for k in ("independent","scanout","composed","unobserved","skipped")})
-            if arm=="opaque":
+            if arm in ("opaque","half","quarter","adaptive","half-warp","quarter-warp"):
+                if arm!="opaque":
+                    q.require(info["effect_rate"]==arm.split("-")[0] and
+                              info["effect_prediction"]==(not arm.endswith("-warp")),
+                              "Wrong effect cadence")
+                    q.require(not arm.endswith("-warp") or h["predicted"]==0,"Prediction leaked into warp")
+                row.update({k:h.get(k,0) for k in ("predicted","deferred","reused","settled","gpu_refinements")})
+                row["npu_calls"]=info["counters"]["npu_calls"]
                 q.require(info["opaque_dxgi"] and info["live_stages_ms"]["admission"]["attached"]
                           and info["opaque_frames"]==o["overlay_presents_ok"] and not info["opaque_fallbacks"],
                           "Opaque DXGI control did not attach")
@@ -242,17 +302,26 @@ def main():
     parser.add_argument("--display-events",action="store_true",help="Separate PresentMon histories for synthetic compositor comparisons")
     parser.add_argument("--preset",default="1x_384")
     parser.add_argument("--history",action="store_true")
+    parser.add_argument("--htp-motion",type=Path,help="Motion bundle for half-htp, quarter-htp or adaptive-htp")
+    parser.add_argument("--sync-midpoints",action="store_true",
+                        help="Compare finished Sync frames with and without interpolation")
     parser.add_argument("--schedule",choices=("sync","async"),default="async")
     parser.add_argument("--seconds",type=int,choices=range(4,91),default=8)
     parser.add_argument("--rounds",type=int,choices=range(1,9),default=2)
     parser.add_argument("--build-only",action="store_true")
     args=parser.parse_args()
-    if args.display_events and (not args.compositors or args.seconds<9):
+    if bool(args.htp_motion)!=bool(set(args.compositors or ()).intersection(LEARNED)):
+        parser.error("Pair --htp-motion with a learned compositor arm")
+    if args.sync_midpoints and (args.schedule!="sync" or args.compositors or args.baseline or args.arms
+                                or args.readback_depth or args.adaptive or args.readback_sweep):
+        parser.error("Use --schedule sync and no other comparison for --sync-midpoints")
+    if args.display_events and (not (args.compositors or args.sync_midpoints) or args.seconds<9):
         parser.error("Use --compositors and at least 9 seconds for displayed intervals")
     if args.compositors and (len(set(args.compositors))!=len(args.compositors) or args.baseline or
             args.arms or args.adaptive or args.readback_depth or args.readback_sweep or
-            args.schedule!="async" or args.preset!="2x_320_384" or args.capture=="dxgi"):
-        parser.error("Use unique compositor arms with Async WGC 2x_320_384")
+            args.schedule!="async" or args.capture=="dxgi" or
+            (args.preset!="2x_320_384" and not all(a.startswith(("host-","auto-")) or a=="cpu" for a in args.compositors))):
+        parser.error("Use unique Async WGC arms. Explicit Hybrid requires 2x_320_384.")
     if args.arms and SLOT_PROBES.intersection(args.arms) and not set(args.arms)<=SLOT_PROBES:
         parser.error("Compare slot observers only with other slot observers")
     if args.arms and PROBED.intersection(args.arms) and not set(args.arms)<=PROBED:
@@ -288,12 +357,14 @@ def main():
         labels={name:(args.player.resolve(),True) for name in (args.arms or ("immediate","ring","guarded"))}
     if args.compositors:
         labels={name:(args.player.resolve(),True) for name in args.compositors}
+    if args.sync_midpoints:
+        labels={name:(args.player.resolve(),True) for name in ("sync-real","sync-gen")}
     records={name:[] for name in labels}
     print(root.name,args.scene,args.schedule,args.family,args.preset,flush=True)
     with c.device(), power_samples(root,args.measure_energy) as power:
         args.power=power
         for n in range(args.rounds):
-            order=trial_order(list(labels),n) if args.arms or args.compositors else q.order(list(labels),n)
+            order=trial_order(list(labels),n) if args.arms or args.compositors or args.sync_midpoints else q.order(list(labels),n)
             for name in order:
                 exe,share=labels[name]
                 depth,queue=MODES.get(name,(None if name=="baseline" else args.readback_depth,0))

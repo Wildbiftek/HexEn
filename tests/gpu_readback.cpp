@@ -1,14 +1,106 @@
 #define NOMINMAX
 #include "gpu_readback.hpp"
-#include "regional_motion.hpp"
+#include "presentation_policy.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstring>
 #include <vector>
+#include <cstdio>
 
 using Microsoft::WRL::ComPtr;
 
-int main() {
+// Optional CPU-only timing fixture. Alternate order and verify every mask.
+static int benchmark_masks() {
+    constexpr int w=384,h=224;
+    std::vector<float> ref(3*w*h),cur(ref.size());
+    auto row=[&](int y) { return ref.data()+3*w*y; };
+    unsigned seed=17;
+    for (auto& c:ref) {
+        seed=1664525u*seed+1013904223u;
+        c=(seed>>24)/255.f;
+    }
+    hexen::RegionGuard a,b;
+    for(int stress:{0,1}) {
+        std::vector<double> scalar,neon;
+        for(int t=0;t<212;++t) {
+            const int dx=t%9-4,dy=t%5-2;
+            for(int y=0;y<h;++y)
+                for(int x=0;x<w;++x)
+                    for(int k=0;k<3;++k)
+                        cur[3*(w*y+x)+k]=ref[3*(w*((h+y-dy)%h)+(w+x-dx)%w)+k]+
+                            ((stress && x%96<16) ? .4f : .01f);
+            auto measure=[&](auto& times,auto run) {
+                using clock=std::chrono::steady_clock;
+                auto start=clock::now();
+                bool valid=run();
+                auto stop=clock::now();
+                if(t>=12) times.push_back(std::chrono::duration<double,std::micro>(stop-start).count());
+                return valid;
+            };
+            bool sa=false,sb=false;
+            auto control=[&]{sa=measure(scalar,[&]{return a.build<false>(row,cur.data(),w,h,dx,dy);});};
+            auto candidate=[&]{sb=measure(neon,[&]{return b.build(row,cur.data(),w,h,dx,dy);});};
+            if (t%2) {control(); candidate();} else {candidate(); control();}
+            if(sa!=sb || a.cleared!=b.cleared || a.visibility()!=b.visibility()) return 1;
+        }
+        std::sort(scalar.begin(),scalar.end());
+        std::sort(neon.begin(),neon.end());
+        std::printf("patches=%d samples=200 scalar_us median=%.2f p95=%.2f neon_us median=%.2f p95=%.2f\n",
+                    stress,scalar[99],scalar[189],neon[99],neon[189]);
+    }
+    return 0;
+}
+
+int main(int argc,char** argv) {
+    if(argc==2 && !std::strcmp(argv[1],"--mask-bench")) return benchmark_masks();
+    {
+        using namespace hexen;
+        assert(next_output(Output::Auto)==Output::Compatible);
+        assert(next_output(Output::Compatible)==Output::Auto);
+        assert(next_rate(Rate::Full)==Rate::Adaptive && next_rate(Rate::Adaptive)==Rate::Full);
+        assert(next_rate(Rate::Quarter)==Rate::Full && next_rate(Rate::Half)==Rate::Full);
+        for (auto p:{Output::Auto,Output::Compatible,Output::LabPadded,Output::LabOpaque})
+            for(int mask=0;mask<64;++mask) {
+                const bool gpu=mask&1;
+                const bool actual=exact_window(p,gpu,mask&2,mask&4,mask&8,mask&16,mask&32);
+                const bool allowed=(mask&62)==30 && (p==Output::Auto || (gpu && p==Output::LabOpaque));
+                assert(actual==allowed);
+            }
+        for(auto rate:{Rate::Full,Rate::Half,Rate::Quarter}) {
+            EffectClock clock;
+            for(int i=0;i<16;++i) {
+                assert(clock.take(1+16*i,0,rate)==(i%int(rate)==0));
+                assert(!clock.take(1+16*i,0,rate));
+            }
+            assert(clock.take(250,.45f,rate) && clock.reset_at==250);
+            clock.urgent=true;
+            assert(clock.take(270,0,rate));
+            assert(clock.take(500,0,rate) && clock.reset_at==500);
+        }
+        EffectClock load;
+        for(int i=1;i<=16;++i)
+            assert(load.take(i*16,.05f,Rate::Adaptive,42));
+        assert(load.interval==1 && load.saturated);
+        assert(!load.take(272,.05f,Rate::Adaptive,20));
+        assert(load.interval==2 && !load.saturated);
+        for(int i=18;i<=26;++i) load.take(i*16,.005f,Rate::Adaptive,42);
+        assert(load.interval==4 && !load.saturated);
+        HostCadence host;
+        std::vector<float> grid(3*384*224,.75f);
+        assert(!host.defer(grid,384,224,100,Rate::Quarter));
+        assert(host.defer(grid,384,224,116,Rate::Quarter));
+        std::fill(grid.begin(),grid.end(),.01f);
+        assert(!host.defer(grid,384,224,132,Rate::Quarter) && host.clock.cut_at==132);
+        host.reset();
+        assert(host.clock.cut_at==0 && !host.defer(grid,384,224,150,Rate::Full));
+        EffectClock adaptive;
+        for(int i=1;i<=12;++i) adaptive.take(i*12,.007f,Rate::Adaptive);
+        assert(adaptive.interval==4);
+        assert(adaptive.take(170,.18f,Rate::Adaptive) && adaptive.interval==1);
+        assert(adaptive.take(184,0,Rate::Quarter) && adaptive.reset_at==184);
+        assert(!adaptive.take(200,0,Rate::Quarter));
+        assert(adaptive.take(305,0,Rate::Quarter));
+    }
     {
         using hexen::hybrid_age_weight;
         assert(hybrid_age_weight(110,12,8,52,false,true)==1);
@@ -20,6 +112,25 @@ int main() {
         assert(hybrid_age_weight(800,12,8,52,true,true)==1);
         assert(hybrid_age_weight(1,12,8,NAN,false,true)==0);
         hexen::RegionGuard guard;
+        // Cover full and partial tiles, offscreen borders, nonfinite inputs,
+        // threshold ties and the 25/26-of-64 rejection boundary.
+        for(int width:{23,384}) {
+            const int height=27;
+            std::vector<float> a(width*height*3,.25f),b(a);
+            for (int n:{0,25,26,63}) {
+                b=a;
+                for(int i=0;i<n;++i) b[3*((i/8)*width+i%8)]+=1.f;
+                b[3*(width+9)]=NAN;
+                b[3*(width+16)]=.70f;
+                auto sample=[&](int y){ return a.data()+3*y*width; };
+                for(int dx:{-5,0,3}) for(int dy:{-1,0,4}) {
+                    hexen::RegionGuard scalar;
+                    bool expected=scalar.build<false>(sample,b.data(),width,height,dx,dy);
+                    assert(guard.build(sample,b.data(),width,height,dx,dy)==expected);
+                    assert(guard.cleared==scalar.cleared && guard.visibility()==scalar.visibility());
+                }
+            }
+        }
         constexpr int w=192,h=112;
         std::vector<float> ref(w*h*3);
         for (int i=0;i<w*h*3;++i) ref[i]=float((unsigned(i)*2654435761u>>24)&255)/255;
@@ -58,6 +169,20 @@ int main() {
             assert(hexen::RegionGuard::phase(ref.data(),current.data(),w,h,dx,dy,sx,sy));
             assert(std::abs(sx)<.03f && std::abs(sy)<.03f);
         }
+        hexen::EffectPredictor predictor;
+        std::vector<float> old(ref.size(),.02f), key(ref.size(),.03f), newer=ref, next=ref;
+        for(auto& c:newer) c+=.01f;
+        for(auto& c:next) c+=.02f;
+        assert(&predictor.apply(ref,old,w,h,10,20,newer.data(),0,0)==&old);
+        const auto& advanced=predictor.apply(newer,key,w,h,50,90,next.data(),0,0);
+        assert(advanced[0]>.03f && advanced[0]<=.03251f && key[0]==.03f);
+        const auto& reversed=predictor.apply(newer,key,w,h,50,91,ref.data(),0,0);
+        assert(reversed[0]<.03f && reversed[0]>=.02449f);
+        assert(predictor.apply(newer,key,w,h,50,94,newer.data(),0,0)==key);
+        assert(&predictor.apply(newer,key,w,h,50,205,next.data(),0,0)==&key);
+        predictor.clear();
+        assert(&predictor.apply(newer,key,w,h,50,90,next.data(),0,0)==&key);
+        assert(&predictor.apply(ref,old,w,h,75,74,next.data(),0,0)==&old);
         dx=21;
         assert(!hexen::RegionGuard::refine(ref.data(),current.data(),w,h,dx,dy));
     }

@@ -37,7 +37,9 @@
 
 Meet the **swap chain**, the fastest pit crew in this little arcade. One image is out on the track. Another is on the jacks. The instant Windows frees a buffer, the crew can roll the next finished picture into place. Nobody needs to carry an entire 2880 × 1800 HDR frame across the garage and back just to change the lighting.
 
-**New for r13** · Turn on **Insert → Capture → Hybrid GPU** for a compatible HDR game window. Adreno prepares two small images, Hexagon does the neural work, and Adreno puts the result back on the current picture. The experimental [opaque DXGI option](QUICKSTART.md#opaque-dxgi) gives Windows a full-size image it can send straight to the display.
+**Source preview · r14 Slip Angle** · [Output Auto](QUICKSTART.md#opaque-dxgi) puts the pit crew on duty for compatible HDR game windows, including CPU composition. [Quality](QUICKSTART.md#neural-rate-and-prediction) keeps the newest input ready for Hexagon. [Standalone frame generation](QUICKSTART.md#standalone-frame-generation) can run on a window or a whole display without imported weights. The button above still downloads r13.
+
+**Portable r13** · Turn on **Insert → Capture → Hybrid GPU** for a compatible HDR game window. Adreno prepares two small images, Hexagon does the neural work, and Adreno puts the result back on the current picture. The experimental [opaque DXGI option](QUICKSTART.md#opaque-dxgi) gives Windows a full-size image it can send straight to the display.
 
 In four one-minute *Clair Obscur* runs, the system meter averaged **82.20 W with opaque output** and **84.25 W with regular Hybrid**. The SoC figures were nearly level. [Read the timing slips](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate) before betting your last quarter on a battery record.
 

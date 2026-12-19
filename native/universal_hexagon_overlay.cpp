@@ -35,7 +35,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include "hybrid_shader.hpp"
-#include "regional_motion.hpp"
+#include "presentation_policy.hpp"
 #include <dxgi1_6.h>
 #include <dcomp.h>
 #include <roapi.h>
@@ -66,6 +66,7 @@ using Json = nlohmann::json;
 #define HEXEN_HDR_WIN32_QUERY 1
 #include "hdr_pipeline.hpp"
 #include "returnal_fast_pool.hpp"
+#include "sync_midpoint.hpp"
 #include "universal_v7_engine.hpp"
 #include "universal_v8_engine.hpp"
 #include "universal_teacher_engine.hpp"
@@ -437,6 +438,7 @@ struct HexagonSession {
     uint32_t cfg_poll_us = 1000u;
     std::atomic<uint32_t> cur_active_poll_us{0xFFFFFFFFu};
     // Optional session-owned accumulator. No additional clock reads in ordinary play.
+    std::atomic<bool>* enhancement_active = nullptr;
     std::atomic<uint64_t>* measured_graph_us = nullptr;
     uint64_t execution_serial = 0;  // Only the current inference owner executes graphs.
     std::atomic<uint64_t> reused_graph_calls{0};
@@ -559,7 +561,7 @@ private:
 public:
     explicit HexagonSession(const fs::path& hexagon_dir,
                             int override_rpc_polling_us = -1,
-                            int override_rpc_control_latency_us = -1) : HexagonSession() {
+                            int override_rpc_control_latency_us = -1, bool motion_only=false) : HexagonSession() {
         model_dir = hexagon_dir;
         const double t0 = now_ms();
         const Json cfg = read_json(hexagon_dir / "session.json");
@@ -620,8 +622,22 @@ public:
         if (!found) throw std::runtime_error("QNN system API mismatch");
 
         // Multi-graph Unified 1x + 2x Ladder path (unified_manifest.json)
-        if (fs::exists(hexagon_dir / "unified_manifest.json")) {
-            const Json um = read_json(hexagon_dir / "unified_manifest.json");
+        if (motion_only || fs::exists(hexagon_dir / "unified_manifest.json")) {
+            const Json um = read_json(hexagon_dir / (motion_only?"motion_manifest.json":"unified_manifest.json"));
+            if(motion_only) {
+                const auto& gs=um.at("graphs");
+                if (detected_htp_arch!=81 || um.value("format","")!="hexen_motion_v1" || gs.size()!=2)
+                    throw std::runtime_error("Invalid V81 motion bundle");
+                for(int i=0;i<2;++i) {
+                    const auto& g=gs.at(i);
+                    if(g.at("name")!=(i?"flow_9216":"flow_512") || g.contains("partition_graphs") ||
+                       g.at("field")!=(i?Json::array({96,96}):Json::array({32,16})) ||
+                       g.at("in_tensor")!="features" || g.at("out_tensor")!="motion" ||
+                       g.at("in_scale")!=1./32768 || g.at("out_scale")!=1./8192 ||
+                       g.at("in_zp")!=0 || g.at("out_zp")!=32768)
+                        throw std::runtime_error("Wrong motion tensor contract");
+                }
+            }
             is_unified = true;
             is_teacher = true;
             is_teacher_pure = true;
@@ -731,7 +747,7 @@ public:
                 if (pr.id == def_id) default_preset_idx = int(unified_presets.size());
                 unified_presets.push_back(std::move(pr));
             }
-            if (unified_graphs.empty() || unified_presets.empty()) {
+            if (unified_graphs.empty() || (!motion_only && unified_presets.empty())) {
                 throw std::runtime_error("unified_manifest.json contains no usable graphs/presets");
             }
 
@@ -773,12 +789,31 @@ public:
                     ng = info->contextBinaryInfoV1.numGraphs;
                     gs = info->contextBinaryInfoV1.graphs;
                 }
-                auto bind_one = [](Qnn_Tensor_t* arr, uint32_t cnt, const std::string& want, Qnn_Tensor_t& dst) {
+                unsigned motion_graphs=0;
+                auto bind_one = [motion_only](Qnn_Tensor_t* arr, uint32_t cnt, const std::string& want, Qnn_Tensor_t& dst) {
                     for (uint32_t i = 0; i < cnt; ++i) {
                         const char* nm = arr[i].version == QNN_TENSOR_VERSION_1 ? arr[i].v1.name : arr[i].v2.name;
                         const uint32_t tid = arr[i].version == QNN_TENSOR_VERSION_1 ? arr[i].v1.id : arr[i].v2.id;
-                        if (nm && want == nm) dst.v1.id = tid;
+                        if (nm && want == nm) {
+                            if (motion_only) {
+                                auto valid=[&](const auto& tensor) {
+                                    const auto& qp=tensor.quantizeParams;
+                                    const auto& scale=dst.v1.quantizeParams.scaleOffsetEncoding;
+                                    return cnt==1 && tensor.rank==4 && tensor.dimensions &&
+                                        std::equal(tensor.dimensions,tensor.dimensions+4,dst.v1.dimensions) &&
+                                        tensor.dataType==dst.v1.dataType &&
+                                        qp.quantizationEncoding==QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+                                        qp.scaleOffsetEncoding.scale==scale.scale &&
+                                        qp.scaleOffsetEncoding.offset==scale.offset;
+                                };
+                                if (!(arr[i].version==QNN_TENSOR_VERSION_1 ? valid(arr[i].v1) : valid(arr[i].v2)))
+                                    throw std::runtime_error("Incompatible V81 motion context tensor");
+                            }
+                            dst.v1.id = tid;
+                            return;
+                        }
                     }
+                    if(motion_only) throw std::runtime_error("Missing motion input or output");
                 };
                 for (uint32_t gi = 0; gi < ng; ++gi) {
                     const char* gnm = nullptr;
@@ -803,8 +838,11 @@ public:
                         auto& slot = unified_graphs[size_t(gname_to_idx[gnm])];
                         bind_one(gins, nins, slot.in_name, slot.q_in);
                         bind_one(gouts, nouts, slot.out_name, slot.q_out);
+                        if(motion_only) motion_graphs|=1u<<gname_to_idx[gnm];
                     }
                 }
+                if(motion_only && (ng!=2 || motion_graphs!=3))
+                    throw std::runtime_error("Missing motion graph in context");
             }
 
             qcheck(api.contextCreateFromBinary(backend, nullptr, nullptr, bin.data(), bin.size(), &context, nullptr),
@@ -814,7 +852,10 @@ public:
                 else qcheck(api.graphRetrieve(context, slot.name.c_str(), &slot.handle), ("graphRetrieve:" + slot.name).c_str());
             }
             graph = unified_graphs[0].handle;
-            init_perf(opts, override_rpc_polling_us, override_rpc_control_latency_us);
+            // Motion must not pin a second BURST vote when enhancement idles.
+            if(!motion_only) init_perf(opts, override_rpc_polling_us, override_rpc_control_latency_us);
+            else if (override_rpc_polling_us>=0)
+                init_perf(Json{{"dcvs_burst",false},{"hmx_timeout_us",0}},override_rpc_polling_us,-1);
             if (opts.value("zero_copy_ion", true) && ion_mgr.init(api, context)) {
                 for (auto& slot : unified_graphs) {
                     slot.in_bytes = size_t(slot.field_h) * size_t(slot.field_w) * 32u * sizeof(uint16_t);
@@ -1113,6 +1154,13 @@ public:
         const double start_ms = measured_graph_us ? now_ms() : 0.0;
         bool aborted = false;
         size_t stages_ran = 0;
+        // Only the primary worker executes enhancement. Never wait for
+        // optional motion work before submitting its next graph.
+        struct GraphScope {
+            std::atomic<bool>* flag;
+            explicit GraphScope(std::atomic<bool>* f):flag(f) { if(flag) flag->store(true); }
+            ~GraphScope() { if(flag) flag->store(false); }
+        } active(enhancement_active);
         const auto rc = slot.partition
             ? slot.partition->execute_abortable(api, std::forward<AbortPred>(should_abort), &aborted, &stages_ran, &tin, &tout)
             : api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr);
@@ -1587,6 +1635,8 @@ private:
         power_audit.options.push_back(PowerOptionAudit{"ADAPTIVE_POLLING_TIME", true, false, 0, "disabled", 0, false});
     }
 };
+
+#include "motion_session.hpp"
 
 // Defer waking V81 until cache lookup has proved a graph must run.
 // Both a partial mixed-pair hit and a tiled reference still need active votes.
@@ -2785,6 +2835,8 @@ struct ModelFamilyEntry {
 };
 
 struct OverlayState {
+    fs::path motion_bundle;
+    mutable std::atomic<bool> enhancement_active{false};
     std::atomic<int> neural_family{-1};
     // Preferences are owned by the UI thread. Workers only read neural::command.
     overlay_extras::HistoryPreferences history;
@@ -2998,13 +3050,19 @@ struct OverlayState {
     bool overlap_inference=false;
     bool prefer_copy=false;
     bool display_qos=false, present_mailbox=false, adaptive_stall=false;
-    bool presentation_probe=false;
+    bool presentation_probe=false, opaque_flush=false, opaque_immediate=false;
 #ifdef HEXEN_SCANOUT_LAB
     bool scanout=false;
 #endif
-    bool opaque_dxgi=false;
+    std::atomic<hexen::Output> output{hexen::Output::Auto};
     std::atomic<bool> opaque_active{false};
-    std::atomic<bool> hybrid{false}, hybrid_active{false};
+    std::atomic<bool> hybrid_active{false};
+    std::atomic<int> live_interval{1};
+    std::atomic<hexen::Rate> effect_rate{hexen::Rate::Full};
+    std::atomic<bool> predict_effect{false}, sync_frame_gen{false};
+    hexen::Rate active_rate() const {
+        return local_motion.load() && regional_motion && !auto_preset.load() ? effect_rate.load() : hexen::Rate::Full;
+    }
     bool hybrid_check=false, regional_motion=true, hybrid_early=false;
     std::atomic<bool> display_mmcss_active{false};
     bool readback_whole=false, readback_profile=false;
@@ -3904,7 +3962,7 @@ void sync_overlay_window(OverlayState& st) {
     if (prev_sc != should_show) {
         // An Alt+Tab out and back can complete while a present is pending.
         // Require a fresh image before making an opaque surface visible again.
-        if (st.opaque_dxgi && !should_show) st.invalidate_capture();
+        if ((st.opaque_active || hexen::wants_opaque(st.output.load())) && !should_show) st.invalidate_capture();
         else st.notify_worker();
     }
     update_track_timer_interval(st, ov, mon_mode, target, title_needle, should_show);
@@ -4356,9 +4414,11 @@ static void cached_frame_idle(overlay_extras::NpuIdleTimer& idle, bool hit,
 // Only the display consumer touches this scratch. The producer's proxy and
 // edit stay immutable even when several display ticks share the same result.
 struct DisplayAlignment {
+    hexen::motion::Batch* motion=nullptr;
     universal_teacher::LocalMotion field;
     hexen::RejectionHistory cuts;
     pan::Mode pan_mode=pan::Mode::Off;
+    bool refine_host=false;
     std::atomic<bool> prefer_fresh{false};
     std::atomic<uint64_t> hard_cut_epoch{0};
     // Skipping alignment during a preset change must never carry scratch
@@ -4368,6 +4428,8 @@ struct DisplayAlignment {
         int dx = 0, dy = 0;
         float sub_dx = 0.0f, sub_dy = 0.0f;
         const universal_teacher::LocalMotion* motion = nullptr;
+        double prediction_ms=0;
+        const std::vector<float>* predicted=nullptr;
         double local_ms = 0;
         bool recovered=false;
         float weight=1.f;
@@ -4375,26 +4437,29 @@ struct DisplayAlignment {
         Reason reason=Reason::Grid; // A grid switch skips align() altogether.
     };
     std::vector<double> costs;
-    uint64_t frames = 0, applied = 0;
+    uint64_t frames = 0, applied = 0, path_tiles=0, path_guides=0;
     float smooth_weight = 1.0f;
 
-    void reset_stats() { costs.clear(); frames = applied = 0; smooth_weight = 1.0f; }
+    void reset_stats() { costs.clear(); frames = applied = path_tiles = path_guides = 0; field.clear_path(); smooth_weight = 1.0f; }
 
     Result align(const universal_teacher::UniversalTeacherEngine& engine,
                  const std::vector<float>& ref, const std::vector<float>& edit,
                  universal_teacher::ProxyView cur, bool enabled,
-                 returnal_fast::ThreadPool& pool, bool measure, HybridStats* regions=nullptr) {
+                 returnal_fast::ThreadPool& pool, bool measure, HybridStats* regions=nullptr,
+                 hexen::EffectPredictor* predictor=nullptr, double key_ms=0, double target_ms=0) {
         Result result;
         result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode,
                                              &result.recovered, &result.weight,
                                              &result.sub_dx, &result.sub_dy);
         const bool regional=enabled && regions && ref.size()==cur.size() &&
             ref.size()==size_t(engine.grid_w())*engine.grid_h()*3;
-        if (result.accept && regional &&
+        const bool phase_check=regional || (refine_host && enabled && !regions &&
+            ref.size()==cur.size() && ref.size()==size_t(engine.grid_w())*engine.grid_h()*3);
+        if (result.accept && phase_check &&
             hexen::RegionGuard::refine(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
                                       result.dx,result.dy)) {
             result.sub_dx=result.sub_dy=0;
-            ++regions->refined;
+            if (regions) ++regions->refined;
         } else if (!result.accept && regional &&
             hexen::RegionGuard::recover(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
                                        result.dx,result.dy)) {
@@ -4404,10 +4469,11 @@ struct DisplayAlignment {
             result.sub_dx=result.sub_dy=0;
             ++regions->regional;
         }
-        if (regional && result.accept && (result.dx || result.dy) &&
+        if (phase_check && result.accept && (result.dx || result.dy) &&
             hexen::RegionGuard::phase(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
-                                      result.dx,result.dy,result.sub_dx,result.sub_dy))
-            ++regions->phase_fits;
+                                      result.dx,result.dy,result.sub_dx,result.sub_dy)) {
+            if (regions) ++regions->phase_fits;
+        }
         if (!result.accept) {
             const size_t expected=size_t(engine.grid_w())*engine.grid_h()*3;
             result.reason=ref.size()!=expected || cur.size()!=expected
@@ -4426,14 +4492,31 @@ struct DisplayAlignment {
             result.weight = smooth_weight;
         }
         prefer_fresh.store(cuts.observe(result.accept), std::memory_order_relaxed);
-        if (!result.accept || !enabled) return result;
+        if (!result.accept || !enabled) {
+            if (predictor) predictor->clear();
+            field.clear_path();
+            return result;
+        }
+        if (predictor) {
+            const double start=measure?now_ms():0;
+            auto& rgb=predictor->apply(ref,edit,engine.grid_w(),engine.grid_h(),key_ms,target_ms,
+                                       cur.data(),result.dx,result.dy);
+            if (&rgb!=&edit) result.predicted=&rgb;
+            if (measure) result.prediction_ms=now_ms()-start;
+        }
         const double t = measure ? now_ms() : 0.0;
-        if (field.build(ref, edit, cur, engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool))
+        if (predictor) {
+            field.observe(cur,engine.grid_w(),engine.grid_h(),target_ms,pool);
+            ++path_guides;
+        } else field.clear_path();
+        if (field.build(ref, result.predicted?*result.predicted:edit, cur, engine.grid_w(), engine.grid_h(),
+                        result.dx, result.dy, pool, predictor?key_ms:0, target_ms,predictor?motion:nullptr))
             result.motion = &field;
         if (measure) {
             result.local_ms = now_ms() - t;
             ++frames;
             if (result.motion) ++applied;
+            path_tiles+=field.traced();
             if (costs.size() < 20000) costs.push_back(result.local_ms);
         }
         return result;
@@ -4442,6 +4525,7 @@ struct DisplayAlignment {
 
 struct AsyncTeacherRunner {
     DisplayAlignment alignment;
+    hexen::HostCadence host_rate;
     // The display is the sole submitter. Its ProxyView expires before the
     // next submission. During that interval the unified worker only reads
     // input elements and swaps allocations between pending, in-flight and
@@ -4701,6 +4785,7 @@ struct AsyncTeacherRunner {
             {"fresh_effects_consumed", con_n},
             {"local_motion_frames", alignment.frames},
             {"local_motion_applied", alignment.applied},
+            {"source_motion_guides",alignment.path_guides},{"source_motion_tiles",alignment.path_tiles},
             {"local_motion_ms_median", percentile(alignment.costs, 0.50)},
             {"local_motion_ms_p95", percentile(alignment.costs, 0.95)},
             {"input_history",history_stats},
@@ -5511,6 +5596,7 @@ struct AsyncTeacherRunner {
     }
 
     void flush() {
+        host_rate.reset();
         if (!started) return;
         std::unique_lock<std::mutex> lk(mu);
         pause_req = true;
@@ -5528,6 +5614,7 @@ struct AsyncTeacherRunner {
         disp_seq = 0;
         late_skip = late_misses = 0;
         alignment.cuts = {};
+        alignment.field.clear_path();
         alignment.smooth_weight = 1.0f;
         alignment.prefer_fresh.store(false, std::memory_order_relaxed);
         next_expected_work_ms.store(0.0, std::memory_order_relaxed);
@@ -5560,6 +5647,7 @@ struct AsyncTeacherRunner {
         disp_edit.clear();
         disp_proxy.clear();
         alignment.cuts={};
+        alignment.field.clear_path();
         alignment.smooth_weight=1.0f;
         alignment.prefer_fresh.store(false,std::memory_order_relaxed);
         next_expected_work_ms.store(0.0, std::memory_order_relaxed);
@@ -5815,11 +5903,15 @@ struct DisplayObserver {
 };
 
 struct SessionTelemetry {
+    MotionSession* motion_session=nullptr;
     uint64_t opaque_frames=0, opaque_fallbacks=0;
+    uint64_t midpoint_frames=0, midpoint_checks=0, midpoint_errors=0;
+    double midpoint_ms=0;
 #ifdef HEXEN_SCANOUT_LAB
     Json scanout_log;
 #endif
     HybridStats hybrid;
+    uint64_t host_deferred=0,host_predicted=0,host_steps=0;
     // Record only in explicit Async benchmark sessions. Correlate by call
     // boundaries, never by the order in which PresentMon emits events.
     uint32_t chain_epoch=0;
@@ -6400,16 +6492,23 @@ struct SessionTelemetry {
             {"join_after_redraw",st.join_after_redraw},
             {"overlap_inference",st.overlap_inference},
             {"display_qos",st.display_qos},
-            {"hybrid_requested",st.hybrid.load()},{"hybrid_check",st.hybrid_check},
+            {"host_effect",{{"steps",host_steps},{"deferred",host_deferred},{"predicted",host_predicted}}},
+            {"htp_motion",motion_session?motion_session->report():Json(nullptr)},
+            {"sync_frame_gen",{{"requested",st.sync_frame_gen.load()},{"submitted",midpoint_frames},
+              {"checks",midpoint_checks},{"failed",midpoint_errors},{"processing_ms",midpoint_ms}}},
+            {"effect_rate",hexen::rate_name(st.effect_rate.load())},{"effect_prediction",st.predict_effect.load()},
+            {"presentation",hexen::output_name(st.output.load())},
+            {"hybrid_requested",hexen::wants_gpu(st.output.load())},{"hybrid_check",st.hybrid_check},
             {"hybrid_early",st.hybrid_early},
-            {"regional_motion",st.hybrid && st.regional_motion},{"hybrid",hybrid.report()},
+            {"regional_motion",hexen::wants_gpu(st.output.load()) && st.regional_motion},{"hybrid",hybrid.report()},
             {"display_mmcss_active",st.display_mmcss_active.load(std::memory_order_relaxed)},
             {"present_mailbox",st.present_mailbox},
+            {"opaque_flush",st.opaque_flush}, {"opaque_immediate",st.opaque_immediate},
             {"presentation_samples",presentation_samples},
 #ifdef HEXEN_SCANOUT_LAB
             {"scanout",scanout_log},
 #endif
-            {"opaque_dxgi",st.opaque_dxgi},{"opaque_frames",opaque_frames},{"opaque_fallbacks",opaque_fallbacks},
+            {"opaque_dxgi",hexen::wants_opaque(st.output.load())},{"opaque_frames",opaque_frames},{"opaque_fallbacks",opaque_fallbacks},
             {"display_samples",display_samples},
             {"adaptive_stall",st.adaptive_stall},
             {"readback_profile",st.readback_profile},{"readback_whole",st.readback_whole},
@@ -6425,7 +6524,8 @@ struct SessionTelemetry {
             {"live_stages_ms",stage_report()},
             {"calibrated_auto",st.calibrated_idx.load()>=0},
             {"calibrated_frames",calibrated_frames},
-            {"present_sync_interval", (st.present_mailbox && !st.sync_mode.load(std::memory_order_relaxed)) ? 0 : 1},
+            {"present_sync_interval", ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
+                                       !st.sync_mode.load(std::memory_order_relaxed)) ? 0 : 1},
             {"config", {
                 {"enabled", st.enabled.load(std::memory_order_relaxed)},
                 {"sync_mode", st.sync_mode.load(std::memory_order_relaxed)},
@@ -6592,6 +6692,7 @@ struct WorkerModel {
 
     WorkerModel(const fs::path& dir, const OverlayState& st, int w, int h)
         : hex(dir, st.rpc_polling_us, st.rpc_control_latency_us), engine(hex) {
+        if(!st.motion_bundle.empty()) hex.enhancement_active=&st.enhancement_active;
         if ((st.use_prefs || st.benchmark_calibration) && hex.is_unified)
             governor.load(fs::path("results")/"pipeline"/(hex.pipeline_key+".json"),hex.pipeline_key,hex.unified_presets);
         engine.set_temporal_sigmoid_skip(st.temporal_sigmoid_skip.load(std::memory_order_relaxed));
@@ -6830,7 +6931,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         };
         log_hex_ready(model->hex, model->engine);
 
+        std::unique_ptr<MotionSession> motion;
+        if (!st.motion_bundle.empty()) motion=std::make_unique<MotionSession>(st.motion_bundle,false,&st.enhancement_active);
         SessionTelemetry sess_tel;
+        sess_tel.motion_session=motion.get();
         const bool sess_enabled = !st.session_log_path.empty();
         if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
         sess_tel.begin(sess_enabled);
@@ -6839,6 +6943,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
         // Kept outside the D3D11/Capture recovery loop so Hexagon V81 stays hot across display mode switches!
         AsyncTeacherRunner pipe;
+        pipe.alignment.motion=motion.get();
         if (!st.test_synth_capture_active.load(std::memory_order_relaxed)) {
             pipe.alignment.pan_mode = pan::Mode::Guarded;
         }
@@ -6861,7 +6966,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
             try {
-                const auto readback=st.base_readback.effective(wants_stall());
+                const auto wants_midpoints=[&] { return st.sync_frame_gen.load() && st.sync_mode.load(); };
+                const bool sync_interpolate=wants_midpoints();
+                hexen::midpoint::History midpoint_history;
+                midpoint_history.network=motion.get();
+                bool midpoint_failed=false;
+                double protect_real_until=0;
+                auto readback=st.base_readback.effective(wants_stall());
+                if (sync_interpolate && !readback.queue) readback.queue=2;
                 sess_tel.readback=readback;
                 ComPtr<ID3D11Device> device;
                 ComPtr<ID3D11DeviceContext> ctx;
@@ -7082,7 +7194,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                 bool opaque_chain=false;
                 auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h, bool want_hdr,
-                                                        DXGI_FORMAT src_fmt, bool opaque) {
+                                                        DXGI_FORMAT src_fmt, bool opaque, bool gpu_output) {
                     if (src_fmt == DXGI_FORMAT_UNKNOWN) src_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
                     const bool sc_mode_changed = !swapchain || (want_hdr != swapchain_want_hdr) ||
                                                  opaque!=opaque_chain;
@@ -7094,7 +7206,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         return;
                     }
 #endif
-                    const bool stg_changed = (!staging && !opaque_chain) || size_changed ||
+                    // Changing the compositor can change staging requirements
+                    // without changing the swap chain (e.g. A448 -> 320/384).
+                    const bool need_host=!(opaque && gpu_output);
+                    const bool stg_changed = (bool(staging)!=need_host) || size_changed ||
                                              staging_fmt!=src_fmt || opaque!=opaque_chain;
                     if (!sc_mode_changed && !size_changed && !stg_changed) return;
                     if (cur_w > 0 && size_changed) {
@@ -7160,6 +7275,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     };
 
                     if (sc_mode_changed) {
+                        midpoint_history.reset();
                         if (opaque || opaque_chain) {
                             if (st.dcomp_ready.exchange(false))
                                 PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
@@ -7238,7 +7354,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                     // No full-image CPU transfer in opaque Hybrid. Allocate on
                     // fallback, including a failed attempt to create the chain.
-                    if (opaque_chain) {
+                    if (opaque_chain && gpu_output) {
                         std::vector<uint8_t>().swap(dst_bgra);
                         return;
                     }
@@ -7254,15 +7370,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
                         hr_check(device->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()), "Create staging texture");
                     }
-                    // Only the padded presenter uploads CPU images. Keep two
-                    // transparent rows for its full-subresource upload.
+                    // Retain two transparent guard rows on the CPU. The full
+                    // subresource upload reads only the actual buffer height.
                     const size_t bpp = swapchain_is_hdr ? 8u : 4u;
                     dst_bgra.assign(size_t(w) * size_t(h + 2) * bpp, 0);
                 };
 
                 while (!st.stop.load(std::memory_order_acquire)) {
                     st.worker_loop_wakeups.fetch_add(1, std::memory_order_relaxed);
-                    if (readback.stall!=wants_stall()) {
+                    if (readback.stall!=wants_stall() || sync_interpolate!=wants_midpoints()) {
                         // Frame-latency flags are fixed at swap-chain creation.
                         // Rebind graphics on the owner thread, keeping QNN resident.
                         pipe.flush();
@@ -7617,7 +7733,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     };
                     // After a stall redraw the next capture is already on the GPU.
                     // Drain that copy before waiting for a slot to upload its output.
-                    const bool defer=readback.stall && readbacks.refresh_budget.defer(readbacks.pending(),st.sync_mode.load());
+                    // With Sync generation, two queued flips can cover the next
+                    // inference. Reserve the slot only once there is something to upload.
+                    const bool defer=sync_interpolate || (readback.stall &&
+                        readbacks.refresh_budget.defer(readbacks.pending(),st.sync_mode.load()));
 #ifdef HEXEN_SCANOUT_LAB
                     // Wait before capture. A late buffer must never hold a WGC surface.
                     if (scanout && !scanout_back && scanout->acquire(50,scanout_back,scanout_view)!=WAIT_OBJECT_0)
@@ -7903,7 +8022,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (wait==WAIT_FAILED) readbacks.disable();
                         } else if (gpu && gpu->wake && gpu->wake_queue && pipe.started && hex.is_unified &&
-                                   st.hybrid && st.enabled && !st.sync_mode && !st.record_samples &&
+                                   hexen::wants_gpu(st.output.load()) && st.enabled && !st.sync_mode && !st.record_samples &&
                                    gpu->generation==gen && gpu->family==loaded_family_idx &&
                                    requested_preset(false)==gpu->preset && !latch_still_mode) {
                             // Prefer a ready game image. At most one proxy wake per
@@ -7915,10 +8034,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ++sess_tel.hybrid.early_wakes;
                                 const auto& pair=hex.unified_presets[gpu->preset];
                                 if (gen==st.target_generation.load() && st.should_capture && st.enabled &&
-                                    !st.sync_mode && st.hybrid && !wgc.signal->closed.load() &&
+                                    !st.sync_mode && hexen::wants_gpu(st.output.load()) && !wgc.signal->closed.load() &&
                                     requested_preset(false)==gpu->preset &&
                                     gpu->poll(*engine.unified_engines[size_t(pair.pass1_idx)],
-                                              *engine.unified_engines[size_t(pair.pass2_idx)],pool) && !gpu->offered) {
+                                              *engine.unified_engines[size_t(pair.pass2_idx)],pool,st.active_rate(),pipe.next_expected_work_ms.load()) && !gpu->offered) {
                                     {
                                         std::lock_guard<std::mutex> lock(pipe.mu);
                                         if (pipe.err) std::rethrow_exception(pipe.err);
@@ -8171,17 +8290,25 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             ch = std::clamp(tr.height, 16, std::max(16, avail_h - cy));
 
                             if (cw != cur_w || ch != cur_h || want_hdr != swapchain_want_hdr) pipe.flush();
-                            auto configure_output=[&](bool hybrid_eligible) {
-                                bool try_opaque=st.opaque_dxgi && !opaque_failed && hybrid_eligible &&
-                                    !active_is_dxgi && !capture_is_monitor_space && !wgc_monitor_fallback &&
-                                    !st.monitor_mode.load() && frame && want_hdr && td.Format==LiveHybrid::format &&
-                                    !st.record_samples.load() && !st.present_mailbox && readback.queue==2;
-                                if (try_opaque) {
-                                    DWORD affinity=0;
-                                    try_opaque=GetWindowDisplayAffinity(ov_hwnd,&affinity) &&
-                                               affinity==WDA_EXCLUDEFROMCAPTURE;
+                            const auto policy=st.output.load();
+                            const bool hdr_window=!active_is_dxgi && !capture_is_monitor_space &&
+                                !wgc_monitor_fallback && !st.monitor_mode && frame && want_hdr &&
+                                td.Format==LiveHybrid::format;
+                            const bool normal_output=st.enabled && (!st.sync_mode || sync_interpolate) && !st.split_present &&
+                                !st.record_samples && !latch_still_mode && !st.legacy_async_copy;
+                            DWORD affinity=0;
+                            const bool excluded=hexen::wants_opaque(policy) && hdr_window && normal_output &&
+                                GetWindowDisplayAffinity(ov_hwnd,&affinity) && affinity==WDA_EXCLUDEFROMCAPTURE;
+                            auto configure_output=[&](bool gpu_output) {
+                                bool exact=hexen::exact_window(policy,gpu_output,hdr_window,normal_output,
+                                    !st.present_mailbox && readback.queue==2,excluded,opaque_failed);
+                                if (swapchain && (exact!=opaque_chain ||
+                                    (exact && gpu_output!=bool(gpu)))) {
+                                    pipe.flush();
+                                    prev_src_sig.clear();
+                                    has_valid_staging=false;
                                 }
-                                ensure_swapchain_and_staging(ov_hwnd,cw,ch,want_hdr,td.Format,try_opaque);
+                                ensure_swapchain_and_staging(ov_hwnd,cw,ch,want_hdr,td.Format,exact,gpu_output);
                             };
                             last_known_w = cw;
                             last_known_h = ch;
@@ -8197,12 +8324,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (st.first_frame_ms.load() < 0)
                                 st.first_frame_ms.store(arrived - st.capture_started_ms.load());
 
-                            if (st.hybrid || gpu) {
+                            if (hexen::wants_gpu(policy) || gpu) {
                                 const int index=requested_preset(false);
                                 auto& hs=sess_tel.hybrid;
                                 const auto focus=st.live_focus();
                                 const char* unsupported=nullptr;
-                                if (!st.hybrid) unsupported="disabled";
+                                if (!hexen::wants_gpu(policy)) unsupported="disabled";
                                 else if (!hex.is_unified || !hex.is_teacher || index<0 ||
                                     index>=int(hex.unified_presets.size()) ||
                                     hex.unified_presets[index].id!="2x_320_384")
@@ -8239,7 +8366,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         has_valid_staging=false;
                                         try {
                                             if (!gpu) gpu=std::make_unique<LiveHybrid>(device.Get(),ctx.Get(),hs,
-                                                st.hybrid_check,st.opaque_dxgi ? &warm_shaders : nullptr);
+                                                st.hybrid_check,hexen::wants_opaque(policy) ? &warm_shaders : nullptr);
                                             gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
                                             if (st.hybrid_early) gpu->enable_wake();
                                             hs.reason.clear();
@@ -8252,7 +8379,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu_frame=!hybrid_failed;
                                 }
                                 if (!gpu_frame) {
-                                    if (opaque_chain) configure_output(false);
+                                    if (opaque_chain && !staging) configure_output(false);
                                     if (!hybrid_failed && unsupported) hs.reason=unsupported;
                                     ++hs.fallback;
                                     if (gpu) {
@@ -8267,7 +8394,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (sess_enabled) copy_at=now_ms();
                                 const auto& pair=hex.unified_presets[gpu->preset];
                                 gpu->poll(*engine.unified_engines[size_t(pair.pass1_idx)],
-                                          *engine.unified_engines[size_t(pair.pass2_idx)],pool);
+                                          *engine.unified_engines[size_t(pair.pass2_idx)],pool,st.active_rate(),pipe.next_expected_work_ms.load());
                                 gpu->sample(src_tex.Get(),t_frame0,capture_lead);
                                 staged_source=gpu->last;
                                 mapped_at=last_frame_ms=now_ms();
@@ -8485,6 +8612,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open,
                         neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()
                     };
+                    if (pipe.host_rate.clock.previous &&
+                        (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || !local_motion || gpu_frame ||
+                         st.active_rate()==hexen::Rate::Full))
+                        pipe.host_rate.reset();
                     if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || (prev_src_sig.empty() && !gpu_frame)) {
                         if (hex.is_unified && (engine.foveated_preset>=0 ||
                                                (cur_cfg_key.foveation.enabled && (sync_now || foveated::first_only(cur_cfg_key.foveation.pair))))) {
@@ -8510,6 +8641,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int dispatched_preset = engine.foveated_preset>=0 ? engine.foveated_preset : active_preset_cur;
                     if (engine.foveated_preset>=0)
                         active_preset_tag += "_fov_" + engine.working(dispatched_preset).id;
+                    // Only the two host workloads that improved both spatial and
+                    // temporal replay error. Do not apply uniform phase to foveated input.
+                    pipe.alignment.refine_host=!gpu_frame && !using_test_synth && hex.is_unified &&
+                        hex.unified_preset_tag=="preset-a" && engine.foveated_preset<0 &&
+                        (active_preset_tag=="1x_448" || active_preset_tag=="2x_320_384");
                     const int sig_step_y = std::max(1, std::min(8, ch));
                     const int sig_step_x = std::max(1, std::min(8, cw));
                     const size_t sig_ny = size_t((ch + sig_step_y - 1) / sig_step_y);
@@ -8606,6 +8742,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (!sync_now && cur_cfg_key.foveation.preview && !prev_cfg_key.foveation.preview)
                         pixels_unchanged=false;
                     const bool snap_pending = st.snapshot_requested.load(std::memory_order_relaxed);
+                    if (sync_interpolate && (!(cur_cfg_key==prev_cfg_key) || pixels_unchanged || lens_only ||
+                        !sync_now || !st.enabled || using_test_synth || recording)) midpoint_history.reset();
                     const bool frame_is_still = pixels_unchanged && (cur_cfg_key == prev_cfg_key) && !snap_pending &&
                         (!lens_open || st.lens_feed.available.load()) && (lens_only || st.dcomp_ready.load() || using_test_synth);
                     const bool view_only_recompose = pixels_unchanged && !frame_is_still && first_present_committed && !recording;
@@ -8751,6 +8889,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         const double ds_ms = pack_ms;
 
+                        int update_interval=1;
                         bool have_edit = false;
                         bool shift_precomputed = false;
                         DisplayAlignment::Result aligned;
@@ -8762,6 +8901,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         uint64_t disp_step_bytes = 0;
                         if (gpu_frame) {
                             auto& hs=sess_tel.hybrid;
+                            update_interval=gpu->cadence.interval;
                             const bool send=gpu->ready && !gpu->offered;
                             {
                                 std::lock_guard<std::mutex> lock(pipe.mu);
@@ -8790,16 +8930,35 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (have_edit) {
                                 aligned=pipe.alignment.align(*engine.unified_engines[size_t(disp_gidx)],
                                     cur_eff->proxy,cur_eff->edit,gpu->second,local_motion,pool,sess_enabled,
-                                    st.regional_motion?&hs:nullptr);
+                                    st.regional_motion?&hs:nullptr,
+                                    st.predict_effect && gpu->cadence.interval>1 &&
+                                        cur_eff->capture_ms>=gpu->cadence.reset_at ? &gpu->predictor : nullptr,
+                                    cur_eff->capture_ms,gpu->last);
+                                gpu->generated=aligned.predicted;
+                                gpu->predicted_at=aligned.predicted?gpu->last:0;
                             }
                             shift_precomputed=true;
                         } else if (can_nocopy_cur_proxy) {
-                            const bool micro_activity_skip_submit =
+                            const bool reduced=hex.is_unified && local_motion &&
+                                st.active_rate()!=hexen::Rate::Full && !st.auto_preset && st.calibrated_idx<0 &&
+                                !recording && !using_test_synth && !lens_only && !latch_still_mode &&
+                                engine.foveated_preset<0 && !engine.working(cur_preset).is_tile_ref;
+                            bool defer=false;
+                            if (reduced && !pixels_unchanged) {
+                                const auto& e=*engine.unified_engines[size_t(out_gidx_for_cur)];
+                                defer=pipe.host_rate.defer(mixed_res_2x?pipe.disp_proxy2_scratch:pipe.disp_proxy_scratch,
+                                                           e.grid_w(),e.grid_h(),t_frame0,st.active_rate(),
+                                                           pipe.next_expected_work_ms.load());
+                                update_interval=pipe.host_rate.clock.interval;
+                                ++sess_tel.host_steps;
+                                if (defer) ++sess_tel.host_deferred;
+                            } else if (!reduced && pipe.host_rate.clock.previous) pipe.host_rate.reset();
+                            const bool micro_activity_skip_submit = defer || (!reduced &&
                                 !pixels_unchanged && sig_changed_samples > 0 &&
                                 (sig_changed_samples * 125 < total_sig_samples) && sig_max_diff <= 28 &&
                                 st.thermal_guard.load(std::memory_order_relaxed) &&
                                 !recording && !using_test_synth && pipe.disp_seq > 0 &&
-                                (t_frame0 - last_micro_npu_dispatch_ms) < 33.3;
+                                (t_frame0 - last_micro_npu_dispatch_ms) < 33.3);
                             const bool elastic_live_disp = st.elastic_sync.load(std::memory_order_relaxed) &&
                                 hex.is_unified && !micro_activity_skip_submit &&
                                 (st.force_elastic_sync || (!recording && !using_test_synth));
@@ -8963,7 +9122,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 auto align = [&] {
                                     if (!hex.is_unified || disp_gidx == out_gidx_for_cur) {
                                         aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
-                                            cur_p_ref, local_motion, pool, sess_enabled);
+                                            cur_p_ref, local_motion, pool, sess_enabled,nullptr,
+                                            reduced && st.predict_effect && pipe.host_rate.clock.interval>1 &&
+                                                cur_eff->capture_ms>=pipe.host_rate.clock.reset_at ?
+                                                &pipe.host_rate.prediction : nullptr,cur_eff->capture_ms,t_frame0);
+                                        if(reduced && (cur_eff->capture_ms<pipe.host_rate.clock.cut_at ||
+                                            t_frame0-cur_eff->capture_ms>160)) aligned.accept=false;
+                                        if(reduced && !aligned.accept) pipe.host_rate.clock.urgent=true;
+                                        if(aligned.accept && aligned.predicted) ++sess_tel.host_predicted;
                                     } else if (st.temporal_reprojection || local_motion) aligned.accept = false;
                                 };
                                 const bool overlap = !micro_activity_skip_submit && local_motion && hex.is_unified;
@@ -9085,6 +9251,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
 
+                        st.live_interval.store(update_interval,std::memory_order_relaxed);
                         if (!have_edit && !gpu_frame) {
                             if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
                             if (quiescent_drain_only) {
@@ -9098,7 +9265,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double t3 = now_ms();
                         if (!gpu_frame) {
                             auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
-                            const std::vector<float>& eff_edit = legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
+                            const std::vector<float>& eff_edit = aligned.predicted ? *aligned.predicted :
+                                legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
                             const std::vector<float>& eff_proxy = legacy_cp_disp ? pipe.disp_proxy : cur_eff->proxy;
                             if (!shift_precomputed && (!hex.is_unified || disp_gidx == out_gidx_for_cur)) {
                                 // finish_effect publishes the unmodified output-grid sample.
@@ -9273,13 +9441,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     comp_ms=now_ms()-tp0;
                                     if (gen!=st.target_generation.load() || !st.should_capture.load() || !st.enabled.load()) continue;
                                 } else {
+                                    if (opaque_chain && (gen!=st.target_generation.load() ||
+                                        !st.should_capture.load() || !st.enabled.load())) continue;
                                     upload_ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
                                 }
                                 if (mark_gate && !st.gate_after_present) readbacks.mark_upload();
                             }
                             if (sess_enabled || readback.depth==-1) present_at=now_ms();
+                            // Isolate submission timing without changing chain geometry, queue depth
+                            // or capture. A fallback always uses its ordinary presentation policy.
+                            const bool trial=opaque_chain && !st.sync_mode.load(std::memory_order_relaxed);
+                            if (trial && st.opaque_flush) upload_ctx->Flush();
                             const UINT present_sync_interval =
-                                (recording || (st.present_mailbox && !st.sync_mode.load(std::memory_order_relaxed))) ? 0u : 1u;
+                                (recording || (trial && st.opaque_immediate) ||
+                                 (st.present_mailbox && !st.sync_mode.load(std::memory_order_relaxed))) ? 0u : 1u;
                             const bool probe=st.presentation_probe && sess_enabled &&
                                              sess_tel.presentation_samples.size()<90000;
                             LARGE_INTEGER begin_call{},end_call{};
@@ -9303,7 +9478,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     m.PresentCount,m.PresentRefreshCount,m.SyncRefreshCount,
                                     m.SyncQPCTime.QuadPart,int(m.CompositionMode)});
                             }
-                            if (phr==S_OK && opaque_chain && gpu_frame) ++sess_tel.opaque_frames;
+                            if (phr==S_OK && opaque_chain) ++sess_tel.opaque_frames;
                             admission.presented();
                             const double tp1_chk = now_ms();
                             if (phr==S_OK && st.gate_hybrid && async_readback && first_present_committed)
@@ -9685,7 +9860,40 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                     if(!using_test_synth) ctx->Unmap(staging.Get(), 0);
 
+                    // Delay the real key only through DXGI's bounded flip interval.
+                    // Never sleep the inference worker to manufacture an intermediate frame.
+                    if (sync_interpolate && !midpoint_failed && !lens_only && !recording &&
+                        !admission.recovering && t_frame0>=protect_real_until &&
+                        !using_test_synth && !reuse_sync_edit && !view_only_recompose && !pixels_unchanged &&
+                        admission.event && readback.queue==2 && st.enabled && st.should_capture &&
+                        gen==st.target_generation.load() && first_present_committed && !was_present_occluded) {
+                        double gap=0, period=0, remaining=0;
+                        const auto start=now_ms();
+                        bool ready=midpoint_history.make(dst_bgra,cw,ch,frame_is_hdr,hdr_params.inv_white_scale,
+                                                          gen,start,pool,gap);
+                        ++sess_tel.midpoint_checks;
+                        sess_tel.midpoint_ms+=now_ms()-start;
+                        if (ready && query_dcomp_vblank(period,remaining) && gap>=2*period &&
+                            st.enabled && st.should_capture && gen==st.target_generation.load() &&
+                            wants_midpoints() && admission.try_redraw()) {
+                            const UINT hold=UINT(std::clamp(std::lround(.5*gap/period),1L,2L));
+                            ComPtr<ID3D11Texture2D> middle;
+                            hr_check(swapchain->GetBuffer(0,IID_PPV_ARGS(middle.GetAddressOf())),"Midpoint buffer");
+                            upload_ctx->UpdateSubresource(middle.Get(),0,nullptr,midpoint_history.output.data(),
+                                                          UINT(dst_pitch),0);
+                            const auto intermediate=swapchain->Present1(hold,0,&present_params);
+                            admission.presented();
+                            if (intermediate==S_OK) ++sess_tel.midpoint_frames;
+                            else {
+                                midpoint_history.reset();
+                                ++sess_tel.midpoint_errors;
+                                if (FAILED(intermediate)) midpoint_failed=true;
+                            }
+                        }
+                    } else midpoint_history.reset();
                     if (!lens_only && !using_test_synth) admission.acquire(sess_enabled,sess_tel.start_ms,true);
+                    if (opaque_chain && (gen!=st.target_generation.load() ||
+                        !st.should_capture || !st.enabled || !wants_midpoints())) continue;
                     const double tp0 = now_ms();
                     if (!lens_only && !using_test_synth) {
                         ComPtr<ID3D11Texture2D> back;
@@ -9695,6 +9903,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (sess_enabled) present_at=now_ms();
                     const HRESULT phr = (lens_only || using_test_synth) ? S_OK : swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
                     if (!lens_only && !using_test_synth) admission.presented();
+                    if (phr==S_OK && opaque_chain) ++sess_tel.opaque_frames;
+                    if (phr!=S_OK || admission.recovering) midpoint_history.reset();
+                    if (sync_interpolate && admission.recovering) protect_real_until=now_ms()+500;
                     const double tp1 = now_ms();
                     if (lens_only) {
                         publish_lens();
@@ -11986,7 +12197,9 @@ int run_verify_geometry(const fs::path& hexagon_dir, const fs::path& out_json,
     return all_ok ? 0 : 1;
 }
 
-int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int threads) {
+int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int threads,
+                     const fs::path& motion_bundle) {
+    std::unique_ptr<MotionSession> motion;
     const Json spec = read_json(spec_path);
     const int W = spec.value("width", 2880);
     const int H = spec.value("height", 1800);
@@ -11999,6 +12212,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
     if (!hex.is_unified) {
         throw std::runtime_error("--render-batch requires a unified multi-graph ladder bundle");
     }
+    if(!motion_bundle.empty()) motion=std::make_unique<MotionSession>(motion_bundle);
     returnal_fast::ThreadPool pool(threads);
     auto eng_uptr = std::make_unique<AnyStudentEngine>(hex);
     auto& engine = *eng_uptr;
@@ -12027,6 +12241,10 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         const bool reset_per_frame = job.value("reset_temporal_per_frame", true);
         // Optional async cadence simulation (source_fps=60, async_cadence_fps=45, npu_latency_ms=17.3)
         DisplayAlignment alignment;
+        if(job.value("htp_motion",false)) {
+            if(!motion) throw std::runtime_error("Missing --htp-motion bundle");
+            alignment.motion=motion.get();
+        }
         const bool local_motion = job.value("local_motion", false);
         overlay_extras::OverlayPostView view;
         view.image = overlay_extras::read_image(job);
@@ -12104,6 +12322,12 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             std::vector<float> proxy;
         };
         std::vector<ReadyEdit> scheduled;
+        hexen::EffectPredictor prediction;
+        const bool predict=job.value("effect_prediction",false);
+        if(job.value("guarded_pan",false)) alignment.pan_mode=pan::Mode::Guarded;
+        alignment.refine_host=job.value("refine_host",false);
+        if(predict && (study || async_cadence_fps<=0))
+            throw std::runtime_error("Effect prediction requires a regular async batch");
         double next_npu_free_ms = 0.0;
         double last_infer_start_ms = -1e9;
         const double min_iv_ms = (async_cadence_fps > 0.0) ? (1000.0 / async_cadence_fps) : 0.0;
@@ -12112,6 +12336,8 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         Json job_frames = Json::array();
         int fidx = 0;
         for (const auto& fj : job.at("frames")) {
+            double prediction_ms=0;
+            bool generated=false;
             const fs::path in_p = fj.at("in_bgra").get<std::string>();
             const fs::path out_p = study ? fs::path{} : fs::path(fj.at("out_bgra").get<std::string>());
             {
@@ -12147,7 +12373,9 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             } else {
                 const double frame_t_ms = double(fidx) * (1000.0 / source_fps);
                 // Launch an NPU job on this frame if NPU is free and cadence interval satisfied
-                if (frame_t_ms >= next_npu_free_ms - 1e-6 &&
+                // Optional deterministic offer mask for quality studies. The
+                // worker still cannot accept another key while busy.
+                if (fj.value("offer",true) && frame_t_ms >= next_npu_free_ms - 1e-6 &&
                     (frame_t_ms - last_infer_start_ms) >= min_iv_ms - 1e-6) {
                     engine.run_unified_infer_sync(pidx, src_buf.data(), W, H, pitch, temporal, pool,
                                                   p_ms, q_ms, d_ms, npu_c,
@@ -12186,10 +12414,13 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                             if (a.weight<1.f) ++trial.blended;
                         }
                     } else {
-                        aligned = alignment.align(eo, chosen->proxy, chosen->edit, cur_proxy,
-                                                  local_motion, pool, true);
+                        aligned = alignment.align(eo,chosen->proxy,chosen->edit,cur_proxy,local_motion,pool,true,
+                            nullptr,predict?&prediction:nullptr,1+chosen->src_idx*1000./source_fps,1+frame_t_ms);
+                        generated=aligned.predicted!=nullptr;
+                        prediction_ms=aligned.prediction_ms;
+                        const auto& edit=generated?*aligned.predicted:chosen->edit;
                         const double t0 = now_ms();
-                        eo.compose_edit(chosen->edit, chosen->proxy, src_buf.data(), pitch,
+                        eo.compose_edit(edit, chosen->proxy, src_buf.data(), pitch,
                                         dst_buf.data(), pitch, strength, boost, use_native,
                                         aligned.dx, aligned.dy, pool, 0, tuning, aligned.accept, aligned.motion,
                                         aligned.sub_dx, aligned.sub_dy);
@@ -12240,6 +12471,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             job_frames.push_back({
                 {"frame_idx", fidx},
                 {"edit_src_idx", used_src_idx},
+                {"prediction_ms",prediction_ms},{"predicted",generated && aligned.accept},
                 {"age_frames", used_src_idx < 0 || !aligned.accept ? Json(nullptr) : Json(fidx - used_src_idx)},
                 {"suppressed_edit", !aligned.accept},
                 {"local_blocks", aligned.motion ? aligned.motion->blocks() : 0},
@@ -12294,6 +12526,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             {"async_cadence_fps", async_cadence_fps},
             {"frames", job_frames},
         });
+        if (alignment.motion) results.back()["htp_motion_total"]=motion->report();
         if (study) results.back()["pan_comparison"]=std::move(comparison);
     }
     Json rep = {{"status", "ok"}, {"width", W}, {"height", H}, {"jobs", results}};
@@ -15438,6 +15671,19 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         hooks.set_sync = [&](bool v) { sync_state.store(v, std::memory_order_release); };
         hooks.get_deadline = [&]() { return test_hz; };
         hooks.set_deadline = [&](int hz) { test_hz = hz; };
+        auto cadence_test=hexen::Rate::Full;
+        bool forecast_test=false;
+        auto test_output=hexen::Output::Auto;
+        hooks.output=[&] { return test_output; };
+        hooks.active_output=[] { return std::string("CPU / opaque DXGI"); };
+        hooks.gpu_active=[] { return false; };
+        hooks.toggle_output=[&] { test_output=hexen::next_output(test_output); };
+        hooks.get_stall=[] { return true; };
+        hooks.set_stall=[](bool) {};
+        hooks.effect_rate=[&] { return cadence_test; };
+        hooks.cycle_rate=[&] { cadence_test=hexen::next_rate(cadence_test); };
+        hooks.predict_effect=[&] { return forecast_test; };
+        hooks.toggle_prediction=[&] { forecast_test=!forecast_test; };
         hooks.get_telemetry = [&]() {
             unified_panel::PanelTelemetry t;
             t.fps = 0.0; t.npu_ms = qm;
@@ -15469,6 +15715,14 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             SendMessageW(pnl.hwnd(),WM_LBUTTONUP,0,pos);
             return true;
         };
+        RECT prediction_rect{};
+        if(!press("Capture") || !press("Output") || test_output!=hexen::Output::Compatible ||
+           !press("Output") || test_output!=hexen::Output::Auto ||
+           pnl.find_button("Prediction",prediction_rect) ||
+           !press("Neural rate") || cadence_test!=hexen::Rate::Adaptive ||
+           !press("Prediction") || !forecast_test || !press("Neural rate") ||
+           cadence_test!=hexen::Rate::Full || pnl.find_button("Prediction",prediction_rect))
+            throw std::runtime_error("Neural rate and prediction controls failed");
         if (!press("Tools")) throw std::runtime_error("Tools tab missing");
         const auto before_rate=pnl.debug_paint_signature();
         RECT rate_rc{}, toggle_rc{};
@@ -15783,7 +16037,7 @@ static void handle_native_diagnostic_popup(const fs::path& root,
 
 // A clean installation has no model to open yet. Keep a minimal tray
 // available even after a canceled file picker or a failed conversion.
-static fs::path tray_first_run() {
+static fs::path tray_first_run(bool& frames) {
     HexEnTray tray;
     if (!tray.claim()) {
         std::fprintf(stderr,"[tray] existing instance requested\n");
@@ -15794,6 +16048,7 @@ static fs::path tray_first_run() {
     fs::path ready;
     tray.start(paused,[&](HexEnTray::Action action) {
         if (action==HexEnTray::Exit) done=true;
+        else if (action==HexEnTray::SwitchPlayer) { frames=true; done=true; }
         else if (action==HexEnTray::DiagReport) {
             qnn_dep_check::DiagnosticContext dctx;
             dctx.stage = "tray_setup";
@@ -15810,7 +16065,7 @@ static fs::path tray_first_run() {
     if (MessageBoxW(nullptr,L"HexEn needs your local weights before it can enhance a game.\n\n"
                             L"Choose nvngx_dlssnr.dll or its ZIP. HexEn reads it locally and builds a model for this PC. "
                             L"Start with Preset B for speed.\n\n"
-                            L"Import now? You can also right-click the X and choose Import weights later.",
+                            L"Import now? Choose No and right-click the X for frame generation without weights.",
                     L"Welcome to HexEn",MB_YESNO|MB_ICONINFORMATION)==IDYES && !done)
         tray.import_weights(tray_root());
     MSG msg{};
@@ -15821,7 +16076,11 @@ static fs::path tray_first_run() {
     return ready;
 }
 
+#include "standalone_frames.hpp"
+
 int wmain(int argc, wchar_t** argv) {
+    fs::path motion_bundle;
+    bool frame_gen_only=false, explicit_hwnd=false, explicit_title=false;
     bool neural_lab=false;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -15869,7 +16128,10 @@ int wmain(int argc, wchar_t** argv) {
     bool overlap_inference=false;
     bool prefer_copy=false;
     int display_qos_override=-1, present_mailbox_override=-1, adaptive_stall_override=-1;
-    bool presentation_probe=false;
+    bool presentation_probe=false, opaque_flush=false, opaque_immediate=false;
+    hexen::Rate effect_rate=hexen::Rate::Full;
+    bool predict_effect=false, sync_frame_gen=false;
+    bool compatible=false;
     bool hybrid=false,hybrid_check=false,regional=true,hybrid_early=false,opaque_test=false;
 #ifdef HEXEN_SCANOUT_LAB
     bool scanout_test=false;
@@ -15915,7 +16177,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string title_match;
     CaptureBackend capture_backend = CaptureBackend::Auto;
     bool force_borderless = false;
-    bool native_mode = false;
+    bool native_mode = true;
     bool has_native_arg = false;
     bool sync_mode = false;
     bool has_sync_arg = false;
@@ -16017,9 +16279,11 @@ int wmain(int argc, wchar_t** argv) {
                 if (i + 1 >= argc) throw std::runtime_error("Missing value for argument");
                 return std::wstring(argv[++i]);
             };
-            if (arg == L"--config") hexagon_dir = need();
-            else if (arg == L"--hwnd") target_hwnd = reinterpret_cast<HWND>(std::stoull(need()));
-            else if (arg == L"--title-match") title_match = utf8_from_wide(need());
+            if (arg == L"--frame-gen-only") frame_gen_only=true;
+            else if (arg == L"--htp-motion") motion_bundle=need();
+            else if (arg == L"--config") hexagon_dir = need();
+            else if (arg == L"--hwnd") { explicit_hwnd=true; target_hwnd = reinterpret_cast<HWND>(std::stoull(need())); }
+            else if (arg == L"--title-match" || arg == L"--title") { explicit_title=true; title_match = utf8_from_wide(need()); }
             else if (arg == L"--capture") {
                 const std::string m = to_lower_ascii(utf8_from_wide(need()));
                 if (m == "auto") capture_backend = CaptureBackend::Auto;
@@ -16213,6 +16477,24 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--join-after-redraw") join_after_redraw=true;
             else if (arg == L"--overlap-inference") overlap_inference=true;
             else if (arg == L"--display-qos") display_qos_override=1;
+            else if (arg == L"--effect-rate") {
+                const auto value=need();
+                if (value==L"half") effect_rate=hexen::Rate::Half;
+                else if (value==L"quarter") effect_rate=hexen::Rate::Quarter;
+                else if (value==L"adaptive") effect_rate=hexen::Rate::Adaptive;
+                else if (value==L"full" || value==L"quality") effect_rate=hexen::Rate::Full;
+                else throw std::runtime_error("Expected --effect-rate quality|adaptive");
+            }
+            else if (arg == L"--sync-frame-gen") sync_frame_gen=true;
+            else if (arg == L"--no-sync-frame-gen") sync_frame_gen=false;
+            else if (arg == L"--effect-prediction") predict_effect=true;
+            else if (arg == L"--no-effect-prediction") predict_effect=false;
+            else if (arg == L"--presentation") {
+                const auto value=need();
+                if (value!=L"auto" && value!=L"compatible")
+                    throw std::runtime_error("Expected --presentation auto|compatible");
+                compatible=value==L"compatible";
+            }
             else if (arg == L"--hybrid") hybrid=true;
             else if (arg == L"--hybrid-verify") hybrid=hybrid_check=true;
 #ifdef HEXEN_SCANOUT_LAB
@@ -16223,6 +16505,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-regional-motion") regional=false;
             else if (arg == L"--no-display-qos") display_qos_override=0;
             else if (arg == L"--present-mailbox") present_mailbox_override=1;
+            else if (arg == L"--opaque-flush") opaque_flush=true;
+            else if (arg == L"--opaque-immediate") opaque_immediate=true;
             else if (arg == L"--presentation-probe") presentation_probe=true;
             else if (arg == L"--no-present-mailbox") present_mailbox_override=0;
             else if (arg == L"--adaptive-stall") adaptive_stall_override=1;
@@ -16365,6 +16649,25 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        // Standalone returns before the normal player runtime selection.
+        // Only an explicit V81 motion request needs the matching SDK DSP.
+        if(!motion_bundle.empty()) select_player_runtime(false);
+        if (frame_gen_only && !render_batch_spec.empty())
+            return standalone_frames::replay(render_batch_spec,motion_bundle);
+        if (frame_gen_only) {
+            if ((explicit_hwnd && !target_hwnd) || (explicit_title && title_match.empty()) ||
+                (monitor_mode && (monitor_index<0 || monitor_index>=GetSystemMetrics(SM_CMONITORS))))
+                throw std::runtime_error("Invalid standalone window or monitor");
+            if (capture_backend==CaptureBackend::Dxgi || sync_frame_gen || !hexagon_dir.empty() ||
+                int(active_mode)+int(monitor_mode)+int(explicit_hwnd)+int(explicit_title)>1)
+                throw std::runtime_error("Standalone mode uses WGC with one target and no model configuration");
+            if (active_mode) { Sleep(2500); target_hwnd=GetForegroundWindow(); }
+            if (!title_match.empty() && !target_hwnd)
+                target_hwnd=find_window_by_title_substr(to_lower_ascii(title_match),nullptr);
+            const bool whole=monitor_mode || (!active_mode && title_match.empty() && !target_hwnd);
+            return standalone_frames::run(target_hwnd,whole?get_monitor_by_index(monitor_index):nullptr,
+                                          hdr_mode,session_seconds,session_log_path,start_on,motion_bundle);
+        }
         if (diag_report_only) {
             qnn_dep_check::DiagnosticContext dctx;
             dctx.stage = "cli_diag";
@@ -16388,7 +16691,8 @@ int wmain(int argc, wchar_t** argv) {
             if (argc == 1) FreeConsole();
             hexagon_dir = tray_default_bundle();
             if (hexagon_dir.empty()) {
-                hexagon_dir=tray_first_run();
+                hexagon_dir=tray_first_run(frame_gen_only);
+                if (frame_gen_only) return standalone_frames::switch_player(true);
                 if (hexagon_dir.empty()) return 0;
             }
             if (!explicit_threads) {
@@ -16465,7 +16769,7 @@ int wmain(int argc, wchar_t** argv) {
             return run_verify_async_zerocopy(hexagon_dir, verify_zerocopy_out, verify_frame_bgra, threads);
         }
         if (!render_batch_spec.empty()) {
-            return run_render_batch(hexagon_dir, render_batch_spec, threads);
+            return run_render_batch(hexagon_dir, render_batch_spec, threads,motion_bundle);
         }
         if (replay_pan_recovery!=pan::Mode::Off && (bench_replay_list.empty() || !local_motion || sync_mode))
             throw std::runtime_error("--replay-pan-recovery requires Async Local motion replay");
@@ -16745,11 +17049,14 @@ int wmain(int argc, wchar_t** argv) {
         st.cooldown_wake=!manual_readback || cooldown_wake;
         st.service_budget=!manual_readback || service_budget;
         st.display_qos=display_qos_override>=0 ? (display_qos_override!=0) : false;
-        st.hybrid=hybrid; st.hybrid_check=hybrid_check; st.regional_motion=regional;
+        st.motion_bundle=motion_bundle;
+        st.effect_rate=effect_rate; st.predict_effect=predict_effect; st.sync_frame_gen=sync_frame_gen;
+        st.output=hybrid ? (opaque_test?hexen::Output::LabOpaque:hexen::Output::LabPadded) :
+            compatible?hexen::Output::Compatible:hexen::Output::Auto;
+        st.hybrid_check=hybrid_check; st.regional_motion=regional;
         if ((hybrid_early || presentation_probe) && (session_log_path.empty() || session_seconds<=0 || sync_mode))
             throw std::runtime_error("Hybrid wake and presentation probes require a timed Async session log");
         st.hybrid_early=hybrid_early;
-        st.opaque_dxgi=opaque_test;
 #ifdef HEXEN_SCANOUT_LAB
         st.scanout=scanout_test;
         if (scanout_test && (session_log_path.empty() || session_seconds<=0 || session_seconds>90 ||
@@ -16758,6 +17065,12 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("Scanout requires a timed, no-prefs Hybrid benchmark");
 #endif
         st.present_mailbox=present_mailbox_override>=0 ? (present_mailbox_override!=0) : false;
+        if ((opaque_flush || opaque_immediate) &&
+            (session_log_path.empty() || session_seconds<=0 || use_prefs || sync_mode || interactive_tray ||
+             hybrid || compatible || st.split_present || present_mailbox_override>0 || (opaque_flush && opaque_immediate)))
+            throw std::runtime_error("Opaque experiments require a timed, no-prefs Auto Async session");
+        st.opaque_flush=opaque_flush;
+        st.opaque_immediate=opaque_immediate;
         st.presentation_probe=presentation_probe;
         st.adaptive_stall=adaptive_stall_override>=0 ? (adaptive_stall_override!=0) : false;
         st.stall_requested.store(stall_override<0 ? (!manual_readback && st.saved_stall) : stall_override!=0);
@@ -16916,14 +17229,39 @@ int wmain(int argc, wchar_t** argv) {
                 save_overlay_prefs(st);
             };
             hooks.get_stall=[&st] { return st.stall_requested.load(); };
-            hooks.hybrid_state=[&st] {
-                return !st.hybrid.load()?0:!st.hybrid_active.load()?1:st.opaque_active.load()?3:2;
+            hooks.output=[&st] { return st.output.load(); };
+            hooks.active_output=[&st] {
+                if (!st.enabled || !st.should_capture || !st.dcomp_ready)
+                    return std::string("Waiting for picture");
+                std::string active=hexen::active_output(st.hybrid_active,st.opaque_active);
+                if (st.sync_mode && st.sync_frame_gen) active+="   Frame gen";
+                else if (!st.sync_mode && st.effect_rate.load()!=hexen::Rate::Full) {
+                    const int interval=st.live_interval.load();
+                    active+=interval>1 ? "   1/"+std::to_string(interval) : "   Full";
+                }
+                return active;
             };
-            hooks.toggle_hybrid=[&st] {
-                bool on=!st.hybrid.load();
-                st.hybrid.store(on);
+            hooks.gpu_active=[&st] { return st.hybrid_active.load(); };
+            hooks.sync_frame_gen=[&st] { return st.sync_frame_gen.load(); };
+            hooks.toggle_frame_gen=[&st] {
+                st.sync_frame_gen=!st.sync_frame_gen.load();
+                st.invalidate_capture();
+                st.set_toast(st.sync_frame_gen?"Sync frame generation • extra latency":"Sync frame generation off");
+            };
+            hooks.effect_rate=[&st] { return st.effect_rate.load(); };
+            hooks.predict_effect=[&st] { return st.predict_effect.load(); };
+            hooks.toggle_prediction=[&st] {
+                st.predict_effect=!st.predict_effect.load();
                 st.notify_worker();
-                st.set_toast(on?"Hybrid: HDR window, Async Native 320 -> 384":"CPU composition");
+            };
+            hooks.cycle_rate=[&st] {
+                st.effect_rate=hexen::next_rate(st.effect_rate.load());
+                st.notify_worker();
+            };
+            hooks.toggle_output=[&st] {
+                st.output=hexen::next_output(st.output.load());
+                st.invalidate_capture();
+                st.set_toast(st.output.load()==hexen::Output::Auto?"Automatic output":"Compatible CPU output");
             };
             hooks.set_stall=[&st](bool on) {
                 st.saved_stall=on;
@@ -17170,7 +17508,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (st.shortcut_failures.load()) status += " | Shortcut unavailable";
                 return std::wstring(status.begin(),status.end());
             };
-            st.tray.start(st.enabled, [&st,ov_hwnd](HexEnTray::Action action) {
+            st.tray.start(st.enabled, [&st,ov_hwnd,&frame_gen_only](HexEnTray::Action action) {
                 int key = 0;
                 switch (action) {
                     case HexEnTray::Reveal:
@@ -17233,6 +17571,7 @@ int wmain(int argc, wchar_t** argv) {
                         MessageBoxW(nullptr,L"Your new weights are ready. Exit HexEn and reopen the tray to refresh the model list.",
                                     L"HexEn",MB_ICONINFORMATION);
                         return;
+                    case HexEnTray::SwitchPlayer: frame_gen_only=true; key=HK_EXIT; break;
                     case HexEnTray::Exit: key = HK_EXIT; break;
                 }
                 PostMessageW(ov_hwnd, WM_HOTKEY, key, 0);
@@ -17419,6 +17758,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             handle_native_diagnostic_popup(tray_root(), dctx, tray_mode && !selftest, true);
         }
+        if(frame_gen_only && st.worker_error.empty()) return standalone_frames::switch_player(true);
         return st.worker_error.empty() ? 0 : 1;
     } catch (const std::exception& ex) {
         qnn_dep_check::DiagnosticContext dctx;

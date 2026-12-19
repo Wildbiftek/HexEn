@@ -1,5 +1,9 @@
 # Neural history · what the player remembers
 
+The r14 [Prediction control](R14_EFFECT_GENERATION.md) changes the lighting
+presented between neural updates. It never supplies input to T4. Test one
+control at a time so moving-edge errors have a clear cause.
+
 **Start with T0.** With history off, the model doesn't borrow input
 detail from the preceding image. T4 mixes selected history into the next
 neural input. It has its own confidence test and a separate state for

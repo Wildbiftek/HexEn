@@ -1,0 +1,166 @@
+# Pretrained motion on Hexagon V81
+
+**Keep the native matcher as the player default.** The lab runs four
+pretrained models on a local Snapdragon X2 Elite Extreme. None earned
+a general replacement. The strongest low-cost lead was a source-only
+test for rotation around the center of the screen.
+
+## What was compared
+
+The native control uses the real standalone `--render-batch` path. Each
+comparison uses the same two generated 960 × 600 BGRA8 endpoints and a
+held-out true midpoint. The learned paths estimate motion on 384 × 240
+guides padded to 384 × 256 and sample the original endpoints at full
+resolution. A common disagreement check protects stationary pixels and
+falls back to a blend if the two warped source colors diverge. The test
+scores the fields and masks with this renderer. It omits IFRNet's RGB
+residual and RIFE's rendered frame.
+
+* Twelve separate pairs calibrate activation ranges. No fitting or
+  checkpoint training occurs.
+* Thirty development pairs cover lighting and occlusion, fractional
+  translation with independent foreground motion, repetitive pans in
+  both directions and a rotating background behind a moving rectangle.
+* Fourteen more pairs change the texture, foreground, HUD and motion.
+  Six use different roll angles, four combine roll and translation and
+  four translate without roll. The selector was fixed before this test.
+
+Mean absolute RGB error uses the 0–255 scale and equal weight per pair.
+Lower is better. The two sets deliberately have different motion mixes.
+
+| Motion source | Development | Additional 14 | Repeating pans | First rotations |
+|---|---:|---:|---:|---:|
+| Native | 2.688 | 2.592 | 1.483 | 6.151 |
+| RIFE Lite, 4 stages | 4.344 | 4.853 | 1.968 | 11.082 |
+| RIFE Lite, 3 stages | 3.934 | 4.809 | 2.005 | 10.808 |
+| NeuFlow v2, 8 fine updates | 5.419 | 1.369 | 17.891 | 1.720 |
+| FastFlowNet | 8.301 | 4.697 | 20.382 | 8.865 |
+| IFRNet-S | 3.597 | 3.078 | 8.861 | 1.952 |
+| Native with analytic roll on accepted pairs | 1.567 | 1.825 | 1.483 | 1.948 |
+
+NeuFlow did well with mixed motion on the new texture but made large
+errors on repetitive pans. Cutting its fine updates to two raised the
+development mean to 7.798. For RIFE the third stage gave a useful
+tradeoff on fractional movement, scoring 1.674 against 3.003 for four
+stages and 2.038 for native. The fourth stage improved repetitive pans.
+
+## Cost on the test machine
+
+Median milliseconds on the development pairs. HTP time sums the actual
+interleaved graph calls for each pair before taking the median. It omits
+buffer copies at the bridge. The host model column includes those calls,
+quantization, transfers and Python/PyTorch operations between graphs.
+It excludes endpoint preparation and final full-resolution rendering.
+The C++ column measures from input BGRA buffers to the generated buffer
+including all host work and device calls. For RIFE and IFRNet-S it is
+a separate native evaluation of the same quantized graphs.
+
+| Path | HTP via Python | Host model with HTP | Complete C++ |
+|---|---:|---:|---:|
+| Native matcher | — | — | about 0.5 |
+| RIFE Lite, 4 | 2.61 | 62.69 | 18.13 |
+| RIFE Lite, 3 | 1.92 | 34.10 | 13.38 |
+| NeuFlow v2, 8 | 5.67 | 46.89 | — |
+| FastFlowNet | 2.29 | 33.80 | — |
+| IFRNet-S | 5.25 | 25.23 | 15.26 |
+
+These are local synthetic SDR measurements. They exclude capture, game
+workload, the enhancement network, presentation and display delay. The
+two missing native implementations still use CPU PyTorch between HTP
+stages. Their model times alone exceeded the native control. Timings
+vary with host load and power state. No game FPS, HDR fidelity or energy
+claim follows from them.
+
+## What worked
+
+* **RIFE Lite.** One encoder called twice and four successive refinement
+  graphs. A 4 × 4 stride-two transpose convolution becomes four 3 × 3
+  phase filters and a depth-to-space operation. CPU warps use only the
+  source samples needed by the next level. The complete adapter checks
+  normalized flow and mask against ONNX Runtime on four pairs.
+* **NeuFlow v2.** Fifteen partitions include convolutions, projected
+  attention, softmax, recurrent refinement and the upsampling network.
+  Layer normalization, GELU, correlation lookup and convex upsampling
+  stay on the host. Splitting sensitive input filters into a coarse W8
+  convolution and a W8 remainder reduced median flow deviation from
+  1.459 to 0.060 guide pixels at width 192 with two fine updates.
+* **FastFlowNet.** Fold channel shuffles into expanded three-group
+  kernels. Construct the 53 sparse correlations and resample on the host.
+  Both endpoint estimators use one backward field projected halfway under
+  constant velocity. Their numbers include the limitations of that
+  conversion.
+* **IFRNet-S.** Reuse a four-output feature pyramid for both endpoints.
+  Varying signed activation slopes gave large errors in the direct PReLU
+  lowering. Express the negative branch with diagonal pointwise filters.
+  Median deviation fell from 9.887 to 0.062 guide pixels at width 192.
+  The C++ decoder samples the quantized pyramid directly.
+
+The width-192 ablations used the first 22 non-rotation pairs.
+Deviations compare quantized and floating-point **fields**, separately
+from the midpoint image quality scores. The floating-point adapters for
+FastFlowNet and IFRNet-S were also checked on a shifted random pair
+against locally adapted upstream inference code. Maximum differences
+were below 0.00003. The CPU reference used a PyTorch correlation in
+place of the CUDA extension and exposed IFRNet's flows before RGB synthesis.
+
+## A cheaper rotation path
+
+Search a sparse grid for centered rotation within roughly ±4.6 degrees
+between endpoints, then refine the leading estimate. Require a large
+improvement over the unshifted pair on separate samples in all four
+quadrants. The check uses the two inputs only, with no model or target
+image. It took about 0.08 ms and selected 8/30 and 6/14 pairs. It declined
+the combined translations. It also declined 56 identical and 56 mismatched
+pairs in separate checks.
+
+The lab compares selecting a learned result and directly warping by
+opposite half angles. With native fallback, the first set scored 1.568
+for selective IFRNet-S and 1.506 for selective NeuFlow. On the extra
+pairs those scores became 3.130 and 1.970. Direct rotation with the same
+fallback scored 1.825. The rigid warp alone took roughly 2–3 ms when
+selected. Selection scores replay measured outputs. No live scheduling
+or frame deadline is assumed.
+
+Next test the rotation estimate as a proposal for the existing local
+matcher, so moving objects can retain local motion. Include off-center
+roll, zoom, scene cuts, stationary HUDs, Sync output and HDR. Check
+deadline misses and power in a moving game before enabling it.
+
+## Reproduction
+
+Use the source checkout, the V81 SDK, the ARM64 native toolchain and
+a separate ARM64 Python with NumPy, PyTorch and ONNX Runtime. The main
+environment needs NumPy and ONNX. Supply local checkpoints and reviewed
+source only. The benchmark executes the NeuFlow Python definition.
+No weights are fetched or bundled.
+
+* [RIFE 4.22 Lite](https://github.com/hzwer/Practical-RIFE) needs the
+  self-contained five-input ONNX export with the two flow concatenations
+  and sigmoid named in `rife_weights`. The lab can expose these intermediate
+  outputs on a private working copy.
+* [NeuFlow v2](https://github.com/neufieldrobotics/NeuFlow_v2) uses the
+  source directory containing `NeuFlow/neuflow.py` and
+  [model.safetensors](https://huggingface.co/Study-is-happy/neuflow-v2)
+  at revision `79ae2f4589456d4d369aaef4955c7db5918c3436`.
+  The test used a local `NeuFlow/offline.py` with the Hub mixin removed.
+* [FastFlowNet](https://github.com/ltkong218/FastFlowNet) uses
+  `fastflownet_ft_mix.pth`. [IFRNet-S](https://github.com/ltkong218/IFRNet)
+  uses the [Vimeo90K checkpoint mirror](https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/tag/models)
+  named `IFRNet_S_Vimeo90K.pth`. Both load as tensor-only state dictionaries.
+
+```powershell
+$common = @('--arm-python', $armPython, '--width', '384', '--holdout')
+.\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports rife --source $rifeOnnx @common
+.\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports rife --source $rifeOnnx --levels 3 @common
+.\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports neu --source $neuRoot @common
+.\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports fast --source $checkpoints @common
+.\.venv\Scripts\python.exe -B -m scripts.bench_flow_ports ifr --source $checkpoints @common
+```
+
+The output goes to a numbered directory under ignored
+`results/flow-lab/validation` or `results/flow-lab/turn` without the extra
+pairs. Inspect `summary.json`, `baseline.json`, `prepare.json` and
+`device.json`. The driver lints every graph before compilation, checks
+the HTP power vote and ION bindings and fails if hardware calls are
+missing. `--cpu-only` ends after preparation and the native control.
+Keep the entire working directory private. It includes model-derived data.

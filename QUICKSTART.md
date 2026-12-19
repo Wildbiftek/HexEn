@@ -6,9 +6,12 @@
 
 [Setup](#3-step-setup) · [Panel](#panel-guide) · [Image](#tuning-the-picture) · [Hybrid GPU](#hybrid-gpu) · [Opaque DXGI](#opaque-dxgi) · [Capture](#window-capture-timing) · [Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
+**Source preview · frame generation without weights.** [Start standalone](#standalone-frame-generation)
+for a whole display or a single window. The r13 download predates this feature.
+
 **Upgrading from r12?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Pit Crew](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261218-r13) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
-**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. The standard player uses Oryon for composition and Hexagon for inference. Stall-aware refresh starts on for Async Windows Graphics Capture. Hybrid GPU and opaque DXGI are optional. Start with a borderless window.
+**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r14 source builds** default to **Output Auto** and **Neural rate Quality**. The r13 download uses CPU composition by default and offers Hybrid GPU as a session switch.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
@@ -266,48 +269,123 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 **Capture** shows the requested mode, current route, age of the latest frame and present, and last error. Choose **Retry capture** after a stall. **Lock in 3 seconds** gives you time to focus the game. **Whole display** uses the target's monitor. You can also right-click the tray icon for these actions. Try **Auto** first. **DXGI** is an explicit fallback and can produce feedback on some displays.
 
 <a id="hybrid-gpu-experimental-r13-source-builds"></a>
+### Neural rate and prediction
+
+**r14 source builds.** Open **Insert → Capture**. Start with **Quality**.
+It keeps the latest input available as soon as the neural worker can take
+it. If a model takes longer than one game frame, Local motion can reposition
+its correction on a newer capture. The fresh/s reading counts corrections,
+not game FPS.
+
+Click **Neural rate** for **Adaptive** when power matters. It can reduce
+updates during steady motion and increase them after a change. Use manual
+Async with Local motion on and Foveated NR off. Look for older lighting on
+faces and along moving edges. The status line shows the actual output path
+and, in Adaptive, the current update interval.
+
+**Prediction** appears only at reduced rates. This experimental option uses
+two real corrections to estimate how lighting is changing. Local motion can
+also follow a tile through up to six recent source updates when the direct
+match fails. These motion estimates come from captured pixels. HexEn has
+no access to the game's internal velocity buffer. Leave Prediction off for
+the most consistent results. [Neural history](docs/NEURAL_HISTORY.md) acts
+before inference, so test it separately. These controls last for the session.
+See [replay and power results](docs/R14_EFFECT_GENERATION.md).
+
+### Standalone frame generation
+
+Right-click the HexEn tray icon and choose **Frame generation only
+(primary display)**. HexEn closes the enhancement session and reopens in
+standalone mode. Choose **Return to enhancement tray** to go back. If
+the first-run importer appears, choose **No** and use the same tray menu.
+
+To start directly with no other player running, double-click
+**HexEn-FrameGen.cmd** for the primary display. A recent native build can also run
+`HexEn.exe --frame-gen-only`. The default bypasses weight import and QNN.
+Developers on V81 can opt into [learned motion](docs/R14_FRAME_GENERATION.md#learned-motion-on-v81)
+with a locally built motion bundle. Standalone still needs no DLSS weights.
+In a source checkout, the launcher uses the usual Python build environment.
+A portable build with the new binary runs directly.
+
+Click the tray icon or press **Ctrl+Alt+F8** to pause or resume. Right-click
+the icon for Exit or press **Ctrl+Alt+F12**. The standalone tray has no
+model controls. Start the target app before selecting a title. A window
+target pauses on loss of focus. A monitor target follows the whole desktop.
+
+```powershell
+.\HexEn-FrameGen.cmd --active
+.\HexEn-FrameGen.cmd --title "Clair Obscur"
+.\HexEn-FrameGen.cmd --monitor 0
+```
+
+**Active** gives you 2.5 seconds to focus the target. Use windowed or
+borderless content that Windows Graphics Capture can see. Protected video
+and exclusive fullscreen can be unavailable. Start with a lower frame
+rate source on a high refresh display. Midpoints add delay and can produce
+double edges. Pause if motion gets worse. No frames are saved.
+
+For an enhanced input, use the regular player and select **Sync frame gen**
+below. For lower-rate lighting on the latest originals, use **Async →
+Capture → Neural rate → Adaptive → Prediction**. The three routes operate
+independently. Do not stack players.
+
+### Sync frame generation
+
+Switch to **Sync** and open **Capture → Sync frame gen**. This separate
+session switch defaults to **Off**. The launcher accepts `--sync --sync-frame-gen`.
+Return to Async for the Neural rate and Prediction controls.
+
+HexEn estimates one intermediate image between two finished frames on
+the CPU. Ordinary and learned motion now check for repeating patterns
+and sample fractional pans down to a quarter pixel. See the
+[game tests and pipeline](docs/R14_MOTION_AND_ACCELERATORS.md). The second frame must finish before the intermediate image can
+appear. Expect additional input lag, especially during camera turns.
+Try a steady pan, moving characters and small HUD text. Turn it off if
+you see doubled edges, uneven movement or a drop in fresh corrections.
+The rate counters continue to measure real updates. Generated images
+are optional and do not count as extra neural passes.
+
+Frame generation needs the two-slot presentation queue and a capture width
+divisible by four. It skips long gaps, likely cuts and unavailable slots.
+It stays out of the loupe-only path. See [timing and image tests](docs/R14_FRAME_GENERATION.md).
+
 ### Hybrid GPU
 
-Try Hybrid if CPU composition competes with your game. Adreno prepares
-the input grids and applies the latest correction. Hexagon runs the model.
-The regular CPU path is still available at any time.
+In r14, **Output Auto** chooses the compositor. For **Hybrid**, use an HDR
+game in a borderless window. Select **Capture → Lock in 3 seconds**, then
+focus the game. Choose **Async**, **Native** and **2× 320 → 384**. Keep
+Local motion on. Disable Auto preset selection, Foveated NR, split views
+and custom tuning for this comparison. Native is the initial choice on a
+clean setup. Saved Fast preferences and game profiles are respected.
 
-1. Enable Windows HDR. Use a borderless window. In **Capture**, lock
-   onto that window using **Lock in 3 seconds**. Switch to the game
-   before the countdown ends. Whole-display capture uses the CPU path.
-2. Select **Async**, **Native**, **2× 320 → 384** and **Local motion**.
-   Use a bundle with that pair. Turn off Auto, Foveated NR, split views
-   and custom image tuning. HDR HUD Guard, Boost and Strength can stay on.
-3. Open **Insert → Capture → Hybrid GPU**. **Hybrid GPU active** confirms
-   GPU composition. **Hybrid (CPU fallback)** means the current settings
-   need CPU composition. Turn Hybrid off to restore CPU composition and
-   stall-aware redraws. This switch lasts for the session.
-
-Local motion checks pan estimates across the picture. When a wall slides
-out of view, lighting can disappear locally from the newly exposed area.
-An old result or a cut can still cause a full-frame bypass.
+Adreno samples the two input grids and applies lighting to the latest
+capture. The model runs on Hexagon. Other grids, Fast mode and CPU image
+tools use Oryon for composition. CPU composition can use the same opaque
+output. Stall-aware refresh applies to eligible CPU captures.
 
 ### Opaque DXGI
 
-Exit the existing player first. From the extracted folder, run the command
-below with part of your game's window title. This opts into Hybrid and
-requests an exact-size, opaque swap chain for one session.
+**Output Auto** asks for an exact-size opaque swap chain in eligible
+HDR game windows for Async or Sync frame generation. Windows chooses the actual display plane. HexEn
+checks capture exclusion and hides on focus loss. Whole-display capture,
+SDR, ordinary Sync and unsupported configurations retain the padded path.
+Choose **Output Compatible** for the previous padded CPU route.
+
+Quit the previous player with **Ctrl+Alt+F12** before a command-line test.
+Replace the title with part of your game's window title.
 
 ```powershell
-.\HexEn.cmd --title "Clair Obscur" --preset 2x_320_384 --capture wgc --hdr auto --async --native --local-motion --no-auto-preset --no-prefs --opaque-dxgi
+.\HexEn.cmd --title "Clair Obscur" --preset 2x_320_384 --capture wgc --hdr auto --async --native --local-motion --no-auto-preset --no-prefs
 ```
 
-**Hybrid GPU opaque** confirms the buffer choice. Windows decides whether
-to use a hardware plane. Keep the default two-slot queue and presentation
-interval. If capture exclusion cannot be verified or a required setting
-changes, HexEn uses the padded presenter. On Alt+Tab, it hides the overlay
-and waits for a fresh frame on return.
+With r14, the status line should read **Hybrid / opaque DXGI** when eligible.
+Try **1× 448** for **CPU / opaque DXGI**. Add `--presentation compatible`
+to compare with the padded route. For a blank screen or feedback, press
+**Ctrl+Alt+F8** to bypass or **Ctrl+Alt+F12** to quit.
 
-**Compare the same scene.** Replace `--opaque-dxgi` with `--hybrid` for
-ordinary Hybrid. Remove the flag for CPU composition. If lighting trails
-a moving subject, compare with **Neural history** off, then try a single
-pass on the CPU path. For a blank screen or feedback, press **Ctrl+Alt+F8**
-to bypass or **Ctrl+Alt+F12** to quit. See the [measured limits](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate).
+**Using the r13 download?** Choose **Capture → Hybrid GPU** for padded
+Hybrid or add `--opaque-dxgi` to the command above for opaque Hybrid.
+[Read the r13 measurements](docs/R13_DISPLAY_LAB.md#opaque-dxgi-candidate).
 
 ### Window capture timing
 

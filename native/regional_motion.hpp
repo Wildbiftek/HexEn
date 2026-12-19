@@ -163,7 +163,8 @@ class RegionGuard {
         return true;
     }
 
-    template <class Row> bool build(Row guide, const float* current, int w, int h, int dx, int dy) {
+    template <bool vector_rows=true, class Row>
+    bool build(Row guide, const float* current, int w, int h, int dx, int dy) {
         if (!current || w <= 0 || h <= 0)
             return false;
         keep.assign(size_t(w) * h, 1);
@@ -172,6 +173,30 @@ class RegionGuard {
             for (int tx = 0; tx < w; tx += edge) {
                 int x1 = std::min(w, tx + edge), y1 = std::min(h, ty + edge);
                 int mismatch = 0;
+#ifdef __aarch64__
+                // A full interior tile has no border holes. Preserve the scalar
+                // (|r|+|g|)+|b| order and count NaN as a mismatch.
+                if constexpr (vector_rows) {
+                    if (x1-tx==edge && tx+dx>=0 && x1+dx<=w && ty+dy>=0 && y1+dy<=h) {
+                        uint32x4_t bad=vdupq_n_u32(0);
+                        for (int y=ty;y<y1;++y) {
+                            auto ref=guide(y)+3*tx;
+                            auto cur=current+3*((y+dy)*w+tx+dx);
+                            for (int offset:{0,12}) {
+                                auto a=vld3q_f32(ref+offset), b=vld3q_f32(cur+offset);
+                                auto rg=vaddq_f32(vabdq_f32(a.val[0],b.val[0]),vabdq_f32(a.val[1],b.val[1]));
+                                auto rgb=vaddq_f32(rg,vabdq_f32(a.val[2],b.val[2]));
+                                bad=vsubq_u32(bad,vmvnq_u32(vcltq_f32(rgb,vdupq_n_f32(.45f))));
+                            }
+                        }
+                        if (5*vaddvq_u32(bad)>=unsigned(2*edge*(y1-ty))) {
+                            for (int y=ty;y<y1;++y) std::fill_n(&keep[y*w+tx],edge,0);
+                            cleared+=edge*(y1-ty);
+                        }
+                        continue;
+                    }
+                }
+#endif
                 for (int y = ty; y < y1; ++y) {
                     auto ref = guide(y);
                     for (int x = tx; x < x1; ++x) {
@@ -195,6 +220,7 @@ class RegionGuard {
             }
         return cleared * 3 < w * h;
     }
+    const std::vector<unsigned char>& visibility() const { return keep; }
     bool valid(size_t i) const { return i < keep.size() && keep[i]; }
 #ifdef __aarch64__
     float16x4_t alpha(size_t i) const {
