@@ -820,6 +820,7 @@ def qnn_search(args,target):
                 break
             executed_cohorts.append(plans)
             if not saved_cohorts:
+                cohorts_file.parent.mkdir(parents=True, exist_ok=True)
                 q.save(cohorts_file, {
                     "source": key, "target": target, "target_arch": arch, "runs": eff_runs,
                     "aa_control": bool(getattr(args, "aa_control", False)),
