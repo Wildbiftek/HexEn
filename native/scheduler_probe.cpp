@@ -27,6 +27,9 @@ std::map<DWORD,ULONGLONG> players;
 std::map<ULONGLONG,std::pair<DWORD,DWORD>> contexts;
 struct Row { LONGLONG tick; DWORD pid,tid,kind,context,seq,detail; };
 std::vector<Row> rows;
+DWORD target_pid=0;
+bool include_dwm=false;
+bool gpu_only=false;
 bool overflow=false;
 
 bool discover() {
@@ -36,6 +39,8 @@ bool discover() {
     std::vector<DWORD> ids;
     if (Process32FirstW(h,&p)) do {
         if (!_wcsicmp(p.szExeFile,L"universal_hexagon_overlay.exe")
+            || (target_pid && p.th32ProcessID==target_pid)
+            || (include_dwm && !_wcsicmp(p.szExeFile,L"dwm.exe"))
 #ifdef HEXEN_CARD
             || !_wcsicmp(p.szExeFile, HEXEN_CARD) || !_wcsicmp(p.szExeFile, HEXEN_PULSE)
 #endif
@@ -55,7 +60,7 @@ bool discover() {
         else ++it;
     }
 #ifndef HEXEN_CARD
-    if (!ids.empty()) {
+    if (!gpu_only && !ids.empty()) {
         h=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
         if (h!=INVALID_HANDLE_VALUE) {
             THREADENTRY32 t{sizeof(t)};
@@ -179,7 +184,17 @@ struct Session {
 // Only send numeric records to the invoking user's local anonymous-security
 // pipe. No privileged file writes. The caller cannot issue commands.
 int wmain(int argc,wchar_t** argv) {
-    if (argc!=2 || wcslen(argv[1])!=32 || wcsspn(argv[1],L"0123456789abcdef")!=32) return 1;
+    if (argc<2 || argc>4 || wcslen(argv[1])!=32 || wcsspn(argv[1],L"0123456789abcdef")!=32) return 1;
+    if (argc>=3) {
+        if (!argv[2][0] || wcsspn(argv[2],L"0123456789")!=wcslen(argv[2])) return 1;
+        target_pid=wcstoul(argv[2],nullptr,10);
+        if (!target_pid) return 1;
+        gpu_only=true;
+    }
+    if (argc==4) {
+        if (_wcsicmp(argv[3],L"dwm")!=0) return 1;
+        include_dwm=true;
+    }
     const auto name=std::wstring(L"\\\\.\\pipe\\HexEnTiming-")+argv[1];
     HANDLE out=CreateFileW(name.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
                            SECURITY_SQOS_PRESENT|SECURITY_ANONYMOUS,nullptr);
@@ -195,7 +210,8 @@ int wmain(int argc,wchar_t** argv) {
     const ULONG c=ERROR_NOT_SUPPORTED;
     const auto g=gpu.start(false);
 #else
-    auto c=cpu.start(true), g=gpu.start(false);
+    const ULONG c=gpu_only ? ERROR_NOT_SUPPORTED : cpu.start(true);
+    const auto g=gpu.start(false);
 #endif
     bool ok=send("start,"+std::to_string(freq.QuadPart)+","+std::to_string(c)+","+std::to_string(g)+"\n");
     auto started=GetTickCount64(),last=started;

@@ -398,6 +398,14 @@ def parser():
     action.add_argument("--install",action="store_true",help="Use qualified measurements in Auto after restarting")
     action.add_argument("--install-report",type=Path,help="Install a previously validated report.json")
     action.add_argument("--list",action="store_true")
+    action.add_argument("--gpu-sched-lab",choices=["quick","full","replay","report"],
+                        help="Run or summarize HexEn's integrated GPU scheduling, bridge, and Vulkan qualification lab")
+    action.add_argument("--graphics-install",type=Path,metavar="REPORT_JSON",
+                        help="Install a live-qualified companion graphics scheduling profile without altering Auto")
+    action.add_argument("--graphics-rollback",type=str,metavar="PROFILE_KEY",
+                        help="Restore the .bak snapshot of an installed companion graphics scheduling profile")
+    p.add_argument("--graphics-home",type=Path,default=None,
+                   help="Override directory for companion graphics scheduling profiles")
     return p
 
 
@@ -606,6 +614,97 @@ def screen_renderers(folder):
                 installable=False,scope="Synthetic target and overlay submissions only")
 
 
+def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
+    rows = []
+    if soc_dir.is_dir():
+        for p in sorted(soc_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            rows.append((p.stem, data))
+    print("HexEn GPU Scheduling & Vulkan Qualification Lab")
+    print(f"SoC cache directory: {soc_dir}")
+    print(f"Cached reports found: {len(rows)}")
+    for stem, data in rows:
+        kind = data.get("kind") or ("queue_lanes" if "summary" in data and "dx11" in str(data) else "soc_study")
+        inst = data.get("installable", False)
+        plat = data.get("platform") or {}
+        os_build = plat.get("os_build", "-")
+        hz = plat.get("primary_hz", "-")
+        ac = plat.get("ac", "-")
+        detail = ""
+        if kind == "capability_report":
+            caps = data.get("capabilities") or {}
+            vk = caps.get("vulkan_native") or {}
+            tl = caps.get("vulkan_translation_layers") or []
+            detail = f"vk_native={vk.get('api_decoded', 'none')} translation_layers={len(tl)}"
+        elif kind == "preempt_report":
+            cmp_p = (data.get("comparisons") or {}).get("priority") or {}
+            detail = f"priority_arms={len(cmp_p)} elevated_lab={data.get('elevated_priority', False)}"
+        elif kind == "bridge_report":
+            edges = data.get("edges") or {}
+            zc = [k for k, v in edges.items() if isinstance(v, dict) and v.get("verified_zero_copy")]
+            detail = f"verified_zero_copy={','.join(zc) or 'none'}"
+        elif kind == "vulkan_ext_report":
+            feats = data.get("features") or {}
+            detail = f"qcom_ip={feats.get('qcom_image_processing')} tile_heap={feats.get('qcom_tile_memory_heap')} flow={feats.get('nv_optical_flow')}"
+        elif data.get("winner"):
+            w = data["winner"]
+            detail = f"lab_winner={w.get('label', w.get('arm', '-'))}"
+        print(f"  - [{kind}] {stem[:12]}.. os={os_build} hz={hz} ac={ac} installable={inst} {detail}".rstrip())
+    installed = []
+    if graphics_home.is_dir():
+        for p in sorted(graphics_home.glob("*.json")):
+            try:
+                prof = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if "policy" in prof and "scope" in prof:
+                installed.append(p.name)
+    print(f"Companion graphics profiles ({graphics_home}): {installed or 'none installed (default Auto untouched)'}")
+    print("Unlocked-desktop live verification commands (run manually when display is unlocked):")
+    print("  1. python -B -m scripts.graphics_lab --panel --wgc --auto-vulkan --cache")
+    print("  2. python -B -m scripts.pace_game --exe <Game.exe> --seconds 30 --rounds 2")
+    print("  3. python -B -m scripts.display_lab --seconds 15 --rounds 2")
+    print("  4. python -B -m scripts.collect_scheduler --elevate --seconds 10")
+    print("  5. .\\HexEn.ps1 --tune-pipeline --gpu-sched-lab report")
+
+
+def run_gpu_sched_lab(mode: str, graphics_home: Path | None = None):
+    soc_dir = ROOT / "results" / "soc"
+    home = graphics_home or HOME
+    py = [sys.executable, "-B", "-m"]
+    if mode == "report":
+        _summarize_soc_cache(soc_dir, home)
+        return
+    if mode == "replay":
+        cmds = [
+            py + ["scripts.graphics_lab", "--panel", "--auto-vulkan", "--cache"],
+            py + ["scripts.queue_lanes", "--auto"],
+            py + ["scripts.display_lab", "--replay"],
+        ]
+    elif mode == "quick":
+        cmds = [
+            py + ["scripts.graphics_lab", "--panel", "--auto-vulkan", "--cache"],
+            py + ["scripts.preempt_lab", "--seconds", "1.5", "--rounds", "1"],
+            py + ["scripts.gpu_htp_bridge_lab", "--warmup", "1", "--rounds", "6"],
+            py + ["scripts.vulkan_ext_lab", "--seconds", "1.5"],
+        ]
+    else:  # full
+        cmds = [
+            py + ["scripts.graphics_lab", "--panel", "--auto-vulkan", "--cache"],
+            py + ["scripts.queue_lanes", "--auto"],
+            py + ["scripts.preempt_lab", "--seconds", "2.5", "--rounds", "2"],
+            py + ["scripts.gpu_htp_bridge_lab"],
+            py + ["scripts.vulkan_ext_lab", "--seconds", "2.0"],
+            py + ["scripts.display_lab", "--replay"],
+        ]
+    for cmd in cmds:
+        subprocess.run(cmd, cwd=ROOT, check=True)
+    _summarize_soc_cache(soc_dir, home)
+
+
 def main():
     args=parser().parse_args()
     if args.screen_soc:
@@ -618,6 +717,20 @@ def main():
     if args.screen_display:
         from scripts.display_report import analyze
         print(json.dumps(analyze(args.screen_display),indent=2,allow_nan=False))
+        return
+    if args.gpu_sched_lab:
+        run_gpu_sched_lab(args.gpu_sched_lab, graphics_home=args.graphics_home)
+        return
+    if args.graphics_install:
+        from scripts.soc_scope import install_graphics_profile
+        dest = install_graphics_profile(json.loads(args.graphics_install.read_bytes()),
+                                        home=args.graphics_home or HOME)
+        print(f"Installed companion graphics profile {dest.name} (Auto default unchanged).")
+        return
+    if args.graphics_rollback:
+        from scripts.soc_scope import rollback_graphics_profile
+        dest = rollback_graphics_profile(args.graphics_rollback, home=args.graphics_home or HOME)
+        print(f"Rolled back companion graphics profile {dest.name}.")
         return
     if args.compare_history and (args.compare_cadence or args.compare_pans or args.pan_recovery or
                                  args.install or args.install_report or args.max_qnn_ms is not None or

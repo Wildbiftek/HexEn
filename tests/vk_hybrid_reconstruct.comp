@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform PC {
+    uvec2 dst_size;
+    uvec2 grid_size;
+    float boost;
+    float strength;
+} pc;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D src_img;
+layout(set = 0, binding = 1, rgba16f) readonly uniform image2D guide_img;
+layout(set = 0, binding = 2, rgba16f) readonly uniform image2D edit_img;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D dst_img;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_size.x || gid.y >= pc.dst_size.y) return;
+    vec4 src = imageLoad(src_img, ivec2(gid));
+    vec2 gcoord = ((vec2(gid) + 0.5) / vec2(pc.dst_size)) * vec2(pc.grid_size) - 0.5;
+    ivec2 base = ivec2(floor(gcoord));
+    vec2 f = clamp(gcoord - vec2(base), vec2(0.0), vec2(1.0));
+    ivec2 gmax = ivec2(pc.grid_size) - 1;
+
+    vec4 guide_acc = vec4(0.0);
+    vec4 delta_acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int dy = 0; dy <= 1; ++dy) {
+        float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+            ivec2 p = clamp(base + ivec2(dx, dy), ivec2(0), gmax);
+            vec4 g = imageLoad(guide_img, p);
+            vec4 e = imageLoad(edit_img, p);
+            float luma_diff = dot(abs(src.rgb - g.rgb), vec3(0.299, 0.587, 0.114));
+            float w = wx * wy * exp(-luma_diff * 8.0);
+            delta_acc += w * (e - g);
+            wsum += w;
+        }
+    }
+    vec4 corr = (wsum > 1e-6) ? (delta_acc / wsum) : vec4(0.0);
+    // Zero-edit identity: when edit == guide, corr == 0 identically -> src preserved bit-for-bit including negative & >1.0 scRGB
+    vec4 outv = src + pc.boost * pc.strength * corr;
+    outv.a = src.a;
+    imageStore(dst_img, ivec2(gid), outv);
+}

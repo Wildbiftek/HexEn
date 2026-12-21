@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint y_start;
+    uint rows_in_slab;
+    uint out_y0;
+    uint out_rows;
+    uint seed;
+    uint pad;
+} pc;
+
+layout(set = 0, binding = 0) writeonly buffer OutBuf {
+    vec4 dst[];
+};
+
+vec4 eval_stage1(uint x, uint y) {
+    vec2 p = vec2(x, y) / vec2(max(1u, pc.width), max(1u, pc.height));
+    return vec4(sin(p.x * 19.0 + float(pc.seed) * 0.1),
+                cos(p.y * 13.0 + float(pc.seed) * 0.2),
+                (p.x - p.y) * 1.5,
+                1.0);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.width * pc.height;
+    if (idx >= total) return;
+    uint y = idx / pc.width;
+    uint x = idx - y * pc.width;
+    uint xm = (x > 0u) ? (x - 1u) : 0u;
+    uint xp = (x + 1u < pc.width) ? (x + 1u) : (pc.width - 1u);
+    uint ym = (y > 0u) ? (y - 1u) : 0u;
+    uint yp = (y + 1u < pc.height) ? (y + 1u) : (pc.height - 1u);
+    vec4 acc = eval_stage1(xm, y) + 2.0 * eval_stage1(x, y) + eval_stage1(xp, y)
+             + eval_stage1(x, ym) + eval_stage1(x, yp);
+    dst[idx] = acc * (1.0 / 6.0);
+}

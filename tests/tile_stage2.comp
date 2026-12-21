@@ -1,0 +1,43 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint y_start;      // slab top global row
+    uint rows_in_slab;
+    uint out_y0;       // global row start of destination strip
+    uint out_rows;     // number of valid output rows in this strip
+    uint seed;
+    uint pad;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer TransientBuf {
+    vec4 mid[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer OutBuf {
+    vec4 dst[];
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.width * pc.out_rows;
+    if (idx >= total) return;
+    uint strip_y = idx / pc.width;
+    uint x = idx - strip_y * pc.width;
+    uint y = pc.out_y0 + strip_y;
+
+    uint xm = (x > 0u) ? (x - 1u) : 0u;
+    uint xp = (x + 1u < pc.width) ? (x + 1u) : (pc.width - 1u);
+    uint ym = (y > 0u) ? (y - 1u) : 0u;
+    uint yp = (y + 1u < pc.height) ? (y + 1u) : (pc.height - 1u);
+
+    uint ly  = y  - pc.y_start;
+    uint lym = ym - pc.y_start;
+    uint lyp = yp - pc.y_start;
+
+    vec4 acc = mid[ly * pc.width + xm] + 2.0 * mid[ly * pc.width + x] + mid[ly * pc.width + xp]
+             + mid[lym * pc.width + x] + mid[lyp * pc.width + x];
+    dst[y * pc.width + x] = acc * (1.0 / 6.0);
+}

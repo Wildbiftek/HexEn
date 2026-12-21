@@ -10,6 +10,7 @@
 #include <vector>
 #include <functional>
 #include <iostream>
+#include <fstream>
 #include <string>
 #include <stdexcept>
 #include "json.hpp"
@@ -39,7 +40,16 @@ struct Lifetime {
     auto fn = reinterpret_cast<PFN_##fn>(vkGetDeviceProcAddr(device, #fn));                                  \
     if (!fn)                                                                                                 \
     throw std::runtime_error(#fn)
-int main() {
+int main(int argc, char** argv) {
+    bool extended = false;
+    double contend_seconds = 0.0;
+    std::string ready_file;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--extended") extended = true;
+        else if (a == "--contend-seconds" && i + 1 < argc) contend_seconds = std::clamp(std::atof(argv[++i]), 0.2, 30.0);
+        else if (a == "--ready-file" && i + 1 < argc) ready_file = argv[++i];
+    }
     Json log;
     try {
         Lifetime life;
@@ -71,6 +81,7 @@ int main() {
         std::vector<VkPhysicalDevice> devices(n);
         CHECK(vkEnumeratePhysicalDevices(instance, &n, devices.data()));
         VkPhysicalDevice pd{};
+        bool cal_khr = false;
         for (auto d : devices) {
             VkPhysicalDeviceProperties2 prop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             vkGetPhysicalDeviceProperties2(d, &prop);
@@ -79,11 +90,16 @@ int main() {
             CHECK(vkEnumerateDeviceExtensionProperties(d, nullptr, &n, nullptr));
             std::vector<VkExtensionProperties> ext(n);
             CHECK(vkEnumerateDeviceExtensionProperties(d, nullptr, &n, ext.data()));
-            for (auto &e : ext)
-                if (std::string(e.extensionName) == "VK_NV_optical_flow")
-                    pd = d;
-            if (pd)
+            bool has_of = false, has_cal = false;
+            for (auto &e : ext) {
+                if (std::string(e.extensionName) == "VK_NV_optical_flow") has_of = true;
+                if (std::string(e.extensionName) == "VK_KHR_calibrated_timestamps") has_cal = true;
+            }
+            if (has_of) {
+                pd = d;
+                cal_khr = has_cal;
                 break;
+            }
         }
         if (!pd)
             throw std::runtime_error("No native Qualcomm Vulkan 1.3 optical flow device");
@@ -136,17 +152,18 @@ int main() {
         vkGetPhysicalDeviceFeatures2(pd, &ff);
         if (!sync.synchronization2 || !flow.opticalFlow)
             throw std::runtime_error("feature disabled");
+        std::vector<const char *> dev_exts{VK_NV_OPTICAL_FLOW_EXTENSION_NAME};
+        if (cal_khr) dev_exts.push_back("VK_KHR_calibrated_timestamps");
         float priority = 0.5f;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qi.queueFamilyIndex = family;
         qi.queueCount = 1;
         qi.pQueuePriorities = &priority;
-        const char *extension = VK_NV_OPTICAL_FLOW_EXTENSION_NAME;
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &sync};
         di.queueCreateInfoCount = 1;
         di.pQueueCreateInfos = &qi;
-        di.enabledExtensionCount = 1;
-        di.ppEnabledExtensionNames = &extension;
+        di.enabledExtensionCount = uint32_t(dev_exts.size());
+        di.ppEnabledExtensionNames = dev_exts.data();
         VkDevice device{};
         LOAD(vkCreateDevice);
         CHECK(vkCreateDevice(pd, &di, nullptr, &device));
@@ -346,20 +363,21 @@ int main() {
             float x, y;
             const char *tag = "translation";
         };
+        std::vector<Fixture> fixtures = {{0, 0}, {4, 0}, {-4, 0}, {0, 6}, {0, -6}, {8, -4}, {-8, 4},
+                                         {0, 0}, {3.5f, -1.25f}, {-2.75f, 1.5f}, {5, -2, "rotation"},
+                                         {5, 0, "foreground"}, {6, 0, "repeat"}};
+        if (extended) {
+            fixtures.push_back({5, -3, "hud_static"});
+            fixtures.push_back({0, 0, "scene_cut"});
+            fixtures.push_back({4, 2, "weak_texture"});
+            fixtures.push_back({0.375f, -0.625f, "subpixel"});
+        }
+        if (contend_seconds > 0.0) {
+            fixtures.resize(1);
+            fixtures[0] = {4, -2, "translation"};
+        }
         log["direction"] = "reference to input, source pixels";
-        for (auto fixture : std::vector<Fixture>{{0, 0},
-                                                 {4, 0},
-                                                 {-4, 0},
-                                                 {0, 6},
-                                                 {0, -6},
-                                                 {8, -4},
-                                                 {-8, 4},
-                                                 {0, 0},
-                                                 {3.5f, -1.25f},
-                                                 {-2.75f, 1.5f},
-                                                 {5, -2, "rotation"},
-                                                 {5, 0, "foreground"},
-                                                 {6, 0, "repeat"}}) {
+        for (auto fixture : fixtures) {
             float dx = fixture.x, dy = fixture.y;
             const char *name = fixture.tag;
             std::string scene = name;
@@ -372,20 +390,67 @@ int main() {
                     return Point{x + 4, y - 2};
                 return Point{x - dx, y - dy};
             };
-            auto texture = [&](int u, int v) {
+            auto texture = [&](int u, int v, int pass) {
                 int a = scene == "repeat" ? u % 8 : u;
+                if (scene == "scene_cut" && pass == 1) return sample(a + 777, v + 333);
+                if (scene == "weak_texture") return 120 + (sample(a, v) & 7);
                 return (sample(a / 4, v / 4) * 3 + sample(a, v)) / 4;
             };
             for (int y = 0; y < int(H); y++)
                 for (int x = 0; x < int(W); x++)
                     for (int i = 0; i < 2; i++) {
+                        if (scene == "hud_static" && x >= 24 && x < 180 && y >= 20 && y < 76) {
+                            bytes[i * W * H + y * W + x] = uint8_t(((x * 7 + y * 13) & 127) + 64);
+                            continue;
+                        }
                         auto q = i ? reference(x, y) : Point{float(x), float(y)};
                         int u = int(std::floor(q.x + 64)), v = int(std::floor(q.y + 64));
                         float r = q.x + 64 - u, t = q.y + 64 - v;
                         bytes[i * W * H + y * W + x] = uint8_t(
-                            std::lround((1 - t) * ((1 - r) * texture(u, v) + r * texture(u + 1, v)) +
-                                        t * ((1 - r) * texture(u, v + 1) + r * texture(u + 1, v + 1))));
+                            std::lround((1 - t) * ((1 - r) * texture(u, v, i) + r * texture(u + 1, v, i)) +
+                                        t * ((1 - r) * texture(u, v + 1, i) + r * texture(u + 1, v + 1, i))));
                     }
+            if (contend_seconds > 0.0) {
+                for (int w = 0; w < 4; ++w) {
+                    CHECK(vkResetFences(device, 1, &fence));
+                    CHECK(vkQueueSubmit(q, 1, &submit, fence));
+                    CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull));
+                }
+                if (!ready_file.empty()) { LARGE_INTEGER rts_qpc{}; QueryPerformanceCounter(&rts_qpc); std::ofstream rf(ready_file); rf << rts_qpc.QuadPart << "\n"; }
+                LARGE_INTEGER t0{}, tnow{};
+                QueryPerformanceCounter(&t0);
+                const LONGLONG dur = LONGLONG(contend_seconds * double(freq.QuadPart));
+                std::vector<double> rts;
+                while (true) {
+                    QueryPerformanceCounter(&tnow);
+                    if (tnow.QuadPart - t0.QuadPart >= dur) break;
+                    LARGE_INTEGER s0{}, s1{};
+                    QueryPerformanceCounter(&s0);
+                    CHECK(vkResetFences(device, 1, &fence));
+                    CHECK(vkQueueSubmit(q, 1, &submit, fence));
+                    if (vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull) != VK_SUCCESS) {
+                        std::cerr << "Vulkan queue timeout; terminating isolated probe" << std::endl;
+                        std::_Exit(3);
+                    }
+                    QueryPerformanceCounter(&s1);
+                    rts.push_back(1000. * (s1.QuadPart - s0.QuadPart) / freq.QuadPart);
+                }
+                QueryPerformanceCounter(&tnow);
+                std::sort(rts.begin(), rts.end());
+                auto pct = [&](double p) { return rts.empty() ? 0.0 : rts[std::min(rts.size() - 1, size_t(std::ceil(p * rts.size())) - 1)]; };
+                double wall_s = double(tnow.QuadPart - t0.QuadPart) / double(freq.QuadPart);
+                log["contend"] = {
+                    {"seconds", wall_s},
+                    {"iters", rts.size()},
+                    {"executions_per_s", wall_s > 0 ? double(rts.size()) / wall_s : 0.0},
+                    {"roundtrip_p50_ms", pct(0.50)},
+                    {"roundtrip_p95_ms", pct(0.95)},
+                    {"roundtrip_p99_ms", pct(0.99)},
+                    {"roundtrip_max_ms", rts.empty() ? 0.0 : rts.back()},
+                };
+                std::cout << log.dump(2) << std::endl;
+                return 0;
+            }
             LARGE_INTEGER a, z;
             QueryPerformanceCounter(&a);
             CHECK(vkResetFences(device, 1, &fence));

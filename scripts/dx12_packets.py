@@ -32,9 +32,8 @@ def read_trace(path):
     raise ValueError("Missing trailer")
 
 
-def packet(events):
-    # DMA Start can repeat when a preempted packet resumes. Keep first
-    # dispatch, last completion and original queue time, never sum spans.
+def packet_spans(events):
+    """Parse one sequence's DxgKrnl packet into full DMA slice spans without double counting."""
     fields = defaultdict(list)
     for t, kind, flag in sorted(events):
         fields[kind].append((t, flag))
@@ -43,11 +42,189 @@ def packet(events):
         return None
     queued, retired = fields[178][0][0], fields[180][0][0]
     prev = queued
+    spans = []
     for i, ((begin, _), (end, preempted)) in enumerate(zip(fields[175], fields[176])):
-        if not prev <= begin <= end <= retired or bool(preempted) != (i+1 < len(fields[175])):
+        if not prev <= begin <= end <= retired or bool(preempted) != (i + 1 < len(fields[175])):
             return None
+        spans.append((begin, end, bool(preempted)))
         prev = end
-    return queued, fields[175][0][0], prev, len(fields[175])-1
+    return dict(
+        queued=queued,
+        dispatch=spans[0][0],
+        stop=prev,
+        preemptions=len(spans) - 1,
+        spans=spans,
+    )
+
+
+def packet(events):
+    # DMA Start can repeat when a preempted packet resumes. Keep first
+    # dispatch, last completion and original queue time, never sum spans.
+    info = packet_spans(events)
+    if not info:
+        return None
+    return info["queued"], info["dispatch"], info["stop"], info["preemptions"]
+
+
+def _merge_intervals(intervals):
+    cleaned = sorted((float(a), float(b)) for a, b in intervals if b > a)
+    if not cleaned:
+        return []
+    merged = [cleaned[0]]
+    for a, b in cleaned[1:]:
+        if a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def union_duration(intervals):
+    """Exact non-double-counted total duration across overlapping intervals."""
+    return sum(b - a for a, b in _merge_intervals(intervals))
+
+
+def intersection_duration(intervals_a, intervals_b):
+    """Exact overlapping duration between two interval collections."""
+    ma = _merge_intervals(intervals_a)
+    mb = _merge_intervals(intervals_b)
+    i = j = 0
+    total = 0.0
+    while i < len(ma) and j < len(mb):
+        lo = max(ma[i][0], mb[j][0])
+        hi = min(ma[i][1], mb[j][1])
+        if hi > lo:
+            total += hi - lo
+        if ma[i][1] < mb[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def classify_preemption(probe_interval, producer_packets, tol=0.25):
+    """Distinguish confirmed mid-DMA preemption, concurrent execution, and ordinary queue ordering."""
+    p_start, p_end = probe_interval
+    if p_end < p_start:
+        return dict(classification="inconclusive", interruption_ms=None)
+    valid = [p for p in producer_packets if p and p.get("spans")]
+    if not valid:
+        return dict(classification="inconclusive", interruption_ms=None)
+
+    for p in valid:
+        spans = p["spans"]
+        for idx in range(len(spans) - 1):
+            b0, e0, pre0 = spans[idx]
+            b1, _e1, _pre1 = spans[idx + 1]
+            if pre0 and b0 <= p_start + tol and e0 <= p_end + tol and b1 >= p_start - tol and b1 >= e0:
+                return dict(
+                    classification="verified_preemption",
+                    interruption_ms=max(0.0, round(e0 - p_start, 4)),
+                )
+
+    probe_span = [(p_start, p_end)]
+    for p in valid:
+        if intersection_duration(probe_span, [(b, e) for b, e, _ in p["spans"]]) > 0.01:
+            return dict(classification="concurrent_engine", interruption_ms=None)
+
+    for p in valid:
+        if p["stop"] <= p_start + tol or p["dispatch"] >= p_end - tol:
+            return dict(classification="ordinary_queue_order", interruption_ms=None)
+
+    return dict(classification="inconclusive", interruption_ms=None)
+
+
+def attribute_stalls(frames, rival_dma_spans=(), prior_hexen_spans=(), display_times_ms=()):
+    """Non-double-counted stall buckets, >40ms post-HexEn markers, and separate >80ms delay vs gap counts."""
+    rival_merged = _merge_intervals(rival_dma_spans)
+    prior_merged = _merge_intervals(prior_hexen_spans)
+    rows = []
+    marker_over_40 = 0
+    marker_over_40_rival_work = 0
+    delay_over_80 = 0
+
+    for idx, f in enumerate(frames):
+        sub = float(f["submit_ms"])
+        enq = f.get("enqueue_ms")
+        dma0 = f.get("first_dma_ms")
+        mk = f.get("marker_ms")
+        rend = float(f["render_end_ms"])
+        disp = float(f["display_ms"])
+        anchor = float(f.get("notify_ms", sub))
+        prior_end = float(f.get("prior_hexen_end_ms", sub))
+        ind_mk = f.get("independent_marker_ms")
+
+        intervals = []
+        enq_to_dma = max(0.0, float(dma0) - float(enq)) if (enq is not None and dma0 is not None) else 0.0
+        if enq is not None and dma0 is not None and float(dma0) > float(enq):
+            intervals.append((float(enq), float(dma0)))
+        dma_to_mk = max(0.0, float(mk) - float(dma0)) if (dma0 is not None and mk is not None) else 0.0
+        if dma0 is not None and mk is not None and float(mk) > float(dma0):
+            intervals.append((float(dma0), float(mk)))
+        cmd_span = max(0.0, rend - float(mk)) if mk is not None else max(0.0, rend - sub)
+        if rend > (float(mk) if mk is not None else sub):
+            intervals.append((float(mk) if mk is not None else sub, rend))
+        disp_wait = max(0.0, disp - rend)
+        if disp > rend:
+            intervals.append((rend, disp))
+
+        win = [(sub, disp)]
+        rival_ov = intersection_duration(win, rival_merged)
+        prior_ov = intersection_duration(win, prior_merged)
+        for lo, hi in rival_merged:
+            ilo, ihi = max(sub, lo), min(disp, hi)
+            if ihi > ilo:
+                intervals.append((ilo, ihi))
+        for lo, hi in prior_merged:
+            ilo, ihi = max(sub, lo), min(disp, hi)
+            if ihi > ilo:
+                intervals.append((ilo, ihi))
+
+        total = max(0.0, disp - sub)
+        known_u = union_duration(intervals)
+        unknown = max(0.0, total - known_u)
+        e2e_delay = max(0.0, disp - anchor)
+        if e2e_delay > 80.0:
+            delay_over_80 += 1
+
+        if ind_mk is not None:
+            after_prior = float(ind_mk) - max(sub, prior_end)
+            if after_prior > 40.0:
+                marker_over_40 += 1
+                if intersection_duration([(max(sub, prior_end), float(ind_mk))], rival_merged) > 0.1:
+                    marker_over_40_rival_work += 1
+
+        rows.append(dict(
+            index=idx,
+            frame_id=f.get("frame_id", idx),
+            total_submit_to_display_ms=round(total, 4),
+            notify_to_display_ms=round(e2e_delay, 4),
+            enqueue_to_first_dma_ms=round(enq_to_dma, 4),
+            dma_to_marker_ms=round(dma_to_mk, 4),
+            cmdlist_span_ms=round(cmd_span, 4),
+            rival_overlap_ms=round(rival_ov, 4),
+            prior_hexen_overlap_ms=round(prior_ov, 4),
+            display_wait_ms=round(disp_wait, 4),
+            unknown_ms=round(unknown, 4),
+        ))
+
+    ordered_by_delay = sorted(rows, key=lambda r: r["notify_to_display_ms"])
+    med_row = ordered_by_delay[len(ordered_by_delay) // 2] if ordered_by_delay else None
+    p95_row = ordered_by_delay[max(0, (95 * len(ordered_by_delay) + 99) // 100 - 1)] if ordered_by_delay else None
+    worst_10 = list(reversed(ordered_by_delay[-10:]))
+
+    disp_seq = sorted(float(t) for t in display_times_ms)
+    gaps = [b - a for a, b in zip(disp_seq, disp_seq[1:])]
+    long_gap_over_80 = sum(1 for g in gaps if g > 80.0)
+
+    return dict(
+        frames=len(rows),
+        independent_marker_over_40ms_after_prior=marker_over_40,
+        independent_marker_over_40ms_with_rival_work=marker_over_40_rival_work,
+        slow_display_delay_over_80ms=delay_over_80,
+        long_display_gap_over_80ms=long_gap_over_80,
+        timelines=dict(median=med_row, p95=p95_row, worst_10=worst_10),
+    )
 
 
 def classify(marker, target, rivals):

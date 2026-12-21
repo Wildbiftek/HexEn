@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint n_words;
+    uint seed;
+    uint dst_word_offset;
+    uint pad;
+} pc;
+
+layout(set = 0, binding = 0) buffer OutBuf {
+    uint dst[];
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_words) return;
+    // Exact integer LCG pair matching the CPU RAW control pattern: zero float drift, zero CPU memcpy.
+    uint a0 = (i * 2u + 0u + pc.seed * 131u) * 2654435761u;
+    uint a1 = (i * 2u + 1u + pc.seed * 131u) * 2654435761u;
+    uint u0 = 24000u + ((a0 >> 16) & 16383u);
+    uint u1 = 24000u + ((a1 >> 16) & 16383u);
+    dst[pc.dst_word_offset + i] = (u0 & 0xFFFFu) | ((u1 & 0xFFFFu) << 16);
+}

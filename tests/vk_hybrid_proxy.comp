@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform PC {
+    uvec2 src_size;
+    uvec2 grid_size;
+} pc;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D src_img;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D proxy_img;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.grid_size.x || gid.y >= pc.grid_size.y) return;
+    // Active image fit coordinates preserving scRGB (negative & >1.0) values accurately
+    vec2 scale = vec2(pc.src_size) / vec2(pc.grid_size);
+    vec2 center = (vec2(gid) + 0.5) * scale;
+    ivec2 c0 = clamp(ivec2(floor(center - vec2(0.5))), ivec2(0), ivec2(pc.src_size) - 1);
+    ivec2 c1 = clamp(c0 + ivec2(1, 0), ivec2(0), ivec2(pc.src_size) - 1);
+    ivec2 c2 = clamp(c0 + ivec2(0, 1), ivec2(0), ivec2(pc.src_size) - 1);
+    ivec2 c3 = clamp(c0 + ivec2(1, 1), ivec2(0), ivec2(pc.src_size) - 1);
+    vec4 avg = 0.25 * (imageLoad(src_img, c0) + imageLoad(src_img, c1) +
+                       imageLoad(src_img, c2) + imageLoad(src_img, c3));
+    imageStore(proxy_img, ivec2(gid), avg);
+}

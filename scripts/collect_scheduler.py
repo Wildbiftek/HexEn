@@ -30,7 +30,7 @@ def build(fixtures=None):
     return target
 
 
-def collect(target, output, elevate, ready=None):
+def collect(target, output, elevate, ready=None, extra_args=()):
     kernel = ct.WinDLL("kernel32", use_last_error=True)
     shell = ct.WinDLL("shell32", use_last_error=True)
     kernel.CreateNamedPipeW.restype = wt.HANDLE
@@ -42,7 +42,8 @@ def collect(target, output, elevate, ready=None):
     handle = wt.HANDLE(pipe)
     try:
         # Only the separately compiled native ETW reader requests elevation.
-        code = shell.ShellExecuteW(None, "runas" if elevate else "open", str(target), token, str(HOME), 0)
+        params = " ".join([token, *(str(x) for x in extra_args)])
+        code = shell.ShellExecuteW(None, "runas" if elevate else "open", str(target), params, str(HOME), 0)
         if not code or code <= 32:
             raise RuntimeError(f"Scheduler probe launch failed ({code})")
         if not kernel.ConnectNamedPipe(handle, None) and ct.get_last_error() != 535:
@@ -88,6 +89,34 @@ def synthetic_gpu(output, card, pulse):
                 pass
             if last != b"end,0,0,0,0,0\n":
                 raise RuntimeError("Incomplete scheduler trace")
+
+
+@contextmanager
+def live_gpu(output, game_pid, include_dwm=False, elevate=True):
+    """Bounded opt-in GPU-only ETW DxgKrnl session correlating HexEn and one target PID."""
+    pid_int = int(game_pid)
+    if pid_int <= 0:
+        raise ValueError("Invalid target game PID")
+    exe = build()
+    extra = (str(pid_int), "dwm") if include_dwm else (str(pid_int),)
+    ready = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(collect, exe, output, elevate, ready, extra)
+        while not ready.wait(.2):
+            if reader.done():
+                reader.result()
+                raise RuntimeError("Missing scheduler header")
+        with output.open("rb") as stream:
+            if not stream.readline().endswith(b",50,0\n"):
+                raise RuntimeError("GPU scheduler unavailable")
+        yield
+        reader.result()
+        with output.open("rb") as stream:
+            last = None
+            for last in stream:
+                pass
+            if last != b"end,0,0,0,0,0\n":
+                raise RuntimeError("Incomplete live scheduler trace")
 
 
 def main():

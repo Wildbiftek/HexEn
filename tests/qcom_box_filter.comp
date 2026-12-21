@@ -1,0 +1,20 @@
+#version 450
+#extension GL_QCOM_image_processing : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform PC {
+    uvec2 dst_size;
+    vec2 box_size;
+    vec2 inv_dst;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D dst_img;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_size.x || gid.y >= pc.dst_size.y) return;
+    vec2 uv = (vec2(gid) + 0.5) * pc.inv_dst;
+    vec4 val = textureBoxFilterQCOM(src_tex, uv, pc.box_size);
+    imageStore(dst_img, ivec2(gid), val);
+}

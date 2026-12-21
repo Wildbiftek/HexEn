@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint y_start;      // clamped start row including top halo (>= 0)
+    uint rows_in_slab; // number of rows materialized in transient slab
+    uint out_y0;       // unused in stage1
+    uint out_rows;     // unused in stage1
+    uint seed;
+    uint pad;
+} pc;
+
+layout(set = 0, binding = 0) writeonly buffer TransientBuf {
+    vec4 mid[];
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.width * pc.rows_in_slab;
+    if (idx >= total) return;
+    uint local_y = idx / pc.width;
+    uint x = idx - local_y * pc.width;
+    uint y = pc.y_start + local_y;
+    vec2 p = vec2(x, y) / vec2(max(1u, pc.width), max(1u, pc.height));
+    mid[idx] = vec4(sin(p.x * 19.0 + float(pc.seed) * 0.1),
+                    cos(p.y * 13.0 + float(pc.seed) * 0.2),
+                    (p.x - p.y) * 1.5,
+                    1.0);
+}

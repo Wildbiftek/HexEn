@@ -1,0 +1,22 @@
+#version 450
+#extension GL_QCOM_image_processing : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform PC {
+    uvec2 grid_size;
+    uvec2 block_size;
+    ivec2 ref_offset;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D tgt_tex;
+layout(set = 0, binding = 1) uniform sampler2D ref_tex;
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D out_sad;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.grid_size.x || gid.y >= pc.grid_size.y) return;
+    uvec2 tcoord = gid * pc.block_size + uvec2(16u, 16u);
+    uvec2 rcoord = uvec2(ivec2(tcoord) + pc.ref_offset);
+    vec4 s = textureBlockMatchSADQCOM(tgt_tex, tcoord, ref_tex, rcoord, pc.block_size);
+    imageStore(out_sad, ivec2(gid), vec4(s.x, 0.0, 0.0, 0.0));
+}
