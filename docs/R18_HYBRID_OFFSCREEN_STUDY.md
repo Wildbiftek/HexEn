@@ -83,6 +83,29 @@ All Split Wipe `1` (50%) and `4` (Cursor at `x=911`) checks reported `split_raw_
 
 ---
 
+## Measured Hexagon V81 NPU Bundle Latencies (Post-Commit)
+
+After committing the verified changes locally (`bd421f2`), both local unified NPU bundles were benchmarked on Hexagon V81 with `teacher_v35_unified_bench.exe --bench-multi 10` (`QAIRT 2.53.0.261127` with `QAIRT_SDK_ROOT` + `ADSP_LIBRARY_PATH` set to `lib/hexagon-v81/unsigned`, matching `sdk_htp_environment`; bare shells without `ADSP_LIBRARY_PATH` fail `openSessionForPriority` with `0x80000406`). Both bundles initialized with `zero_copy_ion=YES`:
+
+| Bundle (`models/`) | Size / Load | Graph / Chain | NPU Median (ms) | NPU p95 (ms) | Spill (MB) | Offscreen `2880x1800` GPU p50 Pair |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `dlss5_presetb_unified` | `363.5 MB` / `1316.9 ms` | `g_320` | `6.366` | `6.388` | `0.000` | — |
+| `dlss5_presetb_unified` | — | `g_384` (`1x_384`) | `8.847` | `8.917` | `5.000` | `+ 0.987 ms` (SDR) |
+| `dlss5_presetb_unified` | — | `g_448` (`1x_448`) | `10.586` | `10.821` | `16.875` | `+ 1.513 ms` (HDR) |
+| `dlss5_presetb_unified` | — | `g_512` | `14.061` | `14.143` | `13.562` | — |
+| `dlss5_presetb_unified` | — | `g_640` | `21.483` | `21.734` | `28.312` | — |
+| `dlss5_presetb_unified` | — | `Chain g_320->g_384` (`p1+p2`) | `15.224` (`6.427+8.785`) | — | — | `+ 2.413 ms` (HDR) / `+ 1.043 ms` (SDR) |
+| `dlss5_preseta_unified` | `610.9 MB` / `2774.0 ms` | `g_320` | `21.011` | `21.095` | `10.938` | — |
+| `dlss5_preseta_unified` | — | `g_384` | `29.284` | `29.383` | `5.500` | — |
+| `dlss5_preseta_unified` | — | `g_448` (`1x_448`) | `35.956` | `36.131` | `7.938` | `+ 1.513 ms` (HDR) |
+| `dlss5_preseta_unified` | — | `g_512` | `47.461` | `47.868` | `14.500` | — |
+| `dlss5_preseta_unified` | — | `g_640` (7 stages) | `78.663` | `79.219` | `0.000` | — |
+| `dlss5_preseta_unified` | — | `Chain g_320->g_384` (`p1+p2`) | `50.532` (`21.151+29.467`) | — | — | `+ 2.413 ms` (HDR) / `+ 1.043 ms` (SDR) |
+
+Additional Preset B chains measured in the same run: `g_320->g_320 = 12.628 ms`, `g_384->g_384 = 17.428 ms`, `g_384->g_512 = 22.863 ms`, `g_512->g_512 = 28.263 ms`, `g_384->g_640 = 30.531 ms`, `g_512->g_640 = 36.164 ms`. Preset A additional chains: `g_320->g_320 = 42.229 ms`, `g_384->g_384 = 58.467 ms`, `g_384->g_512 = 76.211 ms`, `g_512->g_512 = 94.096 ms`, `g_384->g_640 = 108.117 ms`, `g_512->g_640 = 126.347 ms`.
+
+---
+
 ## Offscreen Verification Summary
 
 Commands run and observed passing in `HexEn`:
