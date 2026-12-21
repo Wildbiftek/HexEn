@@ -1,5 +1,6 @@
 """Paired Windows ARM64 player pacing against a local, emulated x64 DX11 test card."""
 import argparse
+from contextlib import nullcontext
 import ctypes as ct
 from pathlib import Path
 import math
@@ -12,10 +13,12 @@ from scripts.fidelity_control import q
 from scripts.presentation_modes import LOAD_MODES, MODES, PROBED, SLOT_PROBES, readback_args, trial_order, verify
 from scripts.pacing_report import load_coverage
 from scripts.gpu_clock import clock_samples
-from scripts.pace_game import build_pulse, power_samples, save_energy, OPAQUE_TRIALS, verify_submission
+from scripts.pace_game import build_pulse, power_samples, thermal_samples, save_energy, OPAQUE_TRIALS, verify_submission
+from scripts.presentation_modes import RENDERER_TRIALS, passthrough_control, verify_renderer
 
 HOME = c.ROOT/"results"/"pace-dx11"
-HYBRID = {"cpu":["--presentation","compatible"],"auto-output":[],
+HYBRID = {**RENDERER_TRIALS,
+          "cpu":["--presentation","compatible"],"auto-output":[],"auto-dx12":["--presentation","dx12"],
           **{k.replace("quality-", "auto-"):[v] for k,v in OPAQUE_TRIALS.items()},
           "auto-fast":["--fast"], "auto-sdr":["--hdr","off"], "hybrid":["--hybrid"], "global":["--hybrid","--no-regional-motion"],
           "mailbox":["--hybrid","--present-mailbox"],
@@ -83,6 +86,12 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                 if not arm.startswith("auto-"):
                     cmd.append("--native")
                 cmd+=HYBRID[arm]
+                if getattr(args,"dx12_queue_trace",False):
+                    cmd.append("--dx12-dispatch-probe" if args.dx12_dispatch_probe else "--dx12-queue-trace")
+                if getattr(args,"panel","hidden")!="hidden":
+                    cmd.append("--show-menu")
+                    if args.panel=="summary":
+                        cmd.append("--mini-panel")
             elif arm not in ("baseline","sync-gen","sync-real"):
                 cmd+=["--presentation","compatible"]
             if depth is not None:
@@ -109,13 +118,24 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                             command=[args.pulse_exe,str(args.gpu_pulse)]
                             if args.shader_pulse:
                                 command.append("shader")
-                            out=subprocess.check_output(command,timeout=9,
-                                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                            elif args.pulse_flush16:
+                                command.append("flush16")
+                            with subprocess.Popen(command, stdout=subprocess.PIPE,
+                                                  creationflags=subprocess.CREATE_NO_WINDOW) as pulse:
+                                try:
+                                    out,_=pulse.communicate(timeout=9)
+                                except subprocess.TimeoutExpired:
+                                    pulse.kill()
+                                    raise
+                                q.require(pulse.returncode==0, "Pressure pulse failed")
+                                if args.scheduler_gpu:
+                                    q.save(dest.with_suffix(".roles.json"),
+                                           dict(source=game.pid,overlay=player.pid,pulse=pulse.pid))
                             first,last,hz,batches=map(int,out.split())
                             q.require(hz>0 and 5*hz<=last-first<=6*hz and batches>0,"Invalid pressure pulse")
                             q.save(dest.with_suffix(".pulse.json"),dict(start=first,end=last,frequency=hz,
                                 batches=batches,copies=0 if args.shader_pulse else args.gpu_pulse,
-                                dispatches=args.shader_pulse))
+                                dispatches=args.shader_pulse,flush16=args.pulse_flush16))
                         q.require(player.wait(timeout=args.seconds+50)==0,"Overlay failed, check session log")
                     finally:
                         if player.poll() is None:
@@ -147,7 +167,8 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
     q.require(info["resolution"]==[2880,1800] and info["capture"]["actual"] in routes
               and (args.hdr not in ("off","on") or info["config"]["hdr_active"]==(args.hdr=="on"))
               and info["config"]["sync_mode"]==(args.schedule=="sync") and info["share_cpu"]==share and info["settle_repeats"]==settle
-              and info["counters"]["npu_calls"]>4 and o["overlay_gap_samples"]>20,
+              and (info["counters"]["npu_calls"]==0 if passthrough_control(arm) else info["counters"]["npu_calls"]>4)
+              and o["overlay_gap_samples"]>20,
               "Incomplete run or invalid capture route")
     row={k:o[k] for k in ("overlay_presents_ok","overlay_gap_p95_ms","overlay_gap_p99_ms",
                           "overlay_gaps_over_25ms","overlay_gaps_over_50ms","compose_ms_p95",
@@ -183,22 +204,37 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
             row[tag+"_display_p99"]=shown["intervals"]["p99"] if shown else None
     if args.compositors:
         h=info["hybrid"]
-        q.require(info["hybrid_requested"]==(arm!="cpu") and not info["live_stages_ms"]["admission"]["timeouts"],
+        gate=info["live_stages_ms"]["admission"]
+        q.require(info["hybrid_requested"]==(arm!="cpu") and (arm in RENDERER_TRIALS or not gate["timeouts"]),
                   "Wrong compositor configuration or presentation timeout")
         if arm.startswith("auto-") or arm.startswith("host-"):
             trial=arm.replace("auto-","quality-")
-            if trial in OPAQUE_TRIALS or arm=="auto-output":
-                verify_submission(info,"quality" if arm=="auto-output" else trial)
-            gpu=(arm=="auto-output" or trial in OPAQUE_TRIALS) and args.preset=="2x_320_384"
+            if trial in OPAQUE_TRIALS or arm in ("auto-output","auto-dx12"):
+                verify_submission(info,"quality" if arm in ("auto-output","auto-dx12") else trial)
+            gpu=(arm in ("auto-output","auto-dx12") or trial in OPAQUE_TRIALS) and args.preset=="2x_320_384"
             exact=arm!="auto-sdr"
-            q.require(info["presentation"]=="Auto" and bool(h["frames"])==gpu and
+            q.require(info["presentation"]==("DX12" if arm=="auto-dx12" else "Auto") and bool(h["frames"])==gpu and
                       info["opaque_frames"]==(o["overlay_presents_ok"] if exact else 0)
                       and not info["opaque_fallbacks"],"Unexpected automatic presenter")
             if gpu:
                 q.require(h["frames"]>h["unedited"] and h["gpu_refinements"]>0 and not h["cpu_frames"],
                           "Automatic GPU reconstruction inactive")
+            if arm in ("auto-output","auto-dx12") and gpu:
+                q.require(info["release_overlap"] and not info["dx12_failed"] and
+                          info["overlap_frames"]==h["frames"]==h["dx12_frames"]==h["direct_inputs"]
+                          and not h["dx12_input_bytes"] and not h["local_copies"] and
+                          h["balance"]["forecasts"]>0 and h["slot_checks"]>0,
+                          "Default Overlap did not run on direct HDR input")
+            if not gpu:
+                q.require(not info.get("overlap_frames",0),"Overlap escaped its eligibility checks")
             row["opaque_frames"]=info["opaque_frames"]
-        if arm.startswith("auto-"):
+        if arm in RENDERER_TRIALS:
+            verify_renderer(info,arm)
+            row.update(direct_inputs=h.get("direct_inputs",0),timeouts=gate["timeouts"],
+                       admission_failure=bool(gate["fallback"] or gate["timeouts"]))
+            row.update({k:h[k] for k in ("dx12_input_bytes","dx12_busy","dx12_frames","frames","unedited","early_wakes","early_offers")})
+            row["npu_calls"]=info["counters"]["npu_calls"]
+        elif arm.startswith("auto-"):
             row["npu_calls"]=info["counters"]["npu_calls"]
         elif arm.startswith("host-"):
             q.require(not h["frames"] and info["effect_rate"]==arm[5:] and
@@ -287,9 +323,17 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--player",type=Path,default=overlay.EXE_PATH)
+    parser.add_argument("--dx12-queue-trace",action="store_true",help="Collect calibrated DX12 and capture timings")
+    parser.add_argument("--dx12-dispatch-probe",action="store_true",help="Add a source-independent marker to queue tracing")
+    parser.add_argument("--scheduler-gpu", action="store_true",
+                        help="Request UAC once for a GPU-only packet trace of the synthetic processes")
+    parser.add_argument("--thermal-samples",action="store_true",
+                        help="Sample Windows thermal zones and processor performance limits once per second")
     parser.add_argument("--measure-energy",action="store_true",help="Record power and gross energy per correction")
     parser.add_argument("--gpu-clock", action="store_true", help="Log WDDM engine frequency by QPC")
     parser.add_argument("--gpu-pulse",type=int,default=0,help="Five seconds of independent GPU pressure")
+    parser.add_argument("--pulse-flush16",action="store_true",
+                        help="Synthetic control only. Flush each 16 copies within the pressure batch")
     parser.add_argument("--shader-pulse",type=int,default=0,choices=range(1,17),
                         help="Synthetic only, compute dispatches per offscreen batch")
     parser.add_argument("--readback-depth",choices=("0","1","2","auto"),help="Test player only")
@@ -304,6 +348,8 @@ def main():
     parser.add_argument("--family",choices=("a","b"),default="b")
     parser.add_argument("--compositors",nargs="+",choices=HYBRID,
                         help="Live model, synthetic window. Use --schedule async --preset 2x_320_384")
+    parser.add_argument("--panel",choices=("hidden","summary","graph"),default="hidden",
+                        help="Compare panel cost under an identical compositor workload")
     parser.add_argument("--display-events",action="store_true",help="Separate PresentMon histories for synthetic compositor comparisons")
     parser.add_argument("--preset",default="1x_384")
     parser.add_argument("--history",action="store_true")
@@ -315,6 +361,13 @@ def main():
     parser.add_argument("--rounds",type=int,choices=range(1,9),default=2)
     parser.add_argument("--build-only",action="store_true")
     args=parser.parse_args()
+    args.dx12_queue_trace |= args.dx12_dispatch_probe
+    if args.dx12_queue_trace and {"dx12-direct-clock-"+kind for kind in ("compute","adaptive","backoff","predict","overlap")}.intersection(args.compositors or ()):
+        parser.error("The direct queue timestamp set cannot span the compute proxy")
+    if args.dx12_queue_trace and (not args.compositors or not all(a.startswith("dx12") for a in args.compositors)):
+        parser.error("Queue profiling requires DX12 compositors")
+    if args.dx12_queue_trace and not args.display_events:
+        parser.error("Use --display-events for queue attribution")
     if bool(args.htp_motion)!=bool(set(args.compositors or ()).intersection(LEARNED)):
         parser.error("Pair --htp-motion with a learned compositor arm")
     if args.sync_midpoints and (args.schedule!="sync" or args.compositors or args.baseline or args.arms
@@ -333,18 +386,26 @@ def main():
         parser.error("Compare completion probes only with other instrumented schedules")
     if args.gpu_clock and not set(args.arms or ()).intersection(PROBED):
         parser.error("Use an instrumented schedule with --gpu-clock")
+    if args.pulse_flush16 and (args.gpu_pulse<=16 or args.shader_pulse):
+        parser.error("Flushing requires a copy pulse larger than 16")
     if args.shader_pulse:
         if args.gpu_pulse:
             parser.error("Select one pressure source")
         args.gpu_pulse=args.shader_pulse
+    if args.panel!="hidden" and not args.compositors:
+        parser.error("Panel comparisons require --compositors")
     if args.gpu_pulse:
-        if not args.arms or not 1<=args.gpu_pulse<=768 or args.seconds<14:
+        renderer_pulse=bool(args.compositors) and set(args.compositors)<=set(RENDERER_TRIALS)
+        if not (args.arms or renderer_pulse) or not 1<=args.gpu_pulse<=768 or args.seconds<14:
             parser.error("GPU pulse needs named schedules, 1-768 copies and at least 14 seconds")
         args.pulse_exe=build_pulse()
     if args.arms and (args.readback_sweep or len(set(args.arms))!=len(args.arms)):
         parser.error("Select distinct arms without --readback-sweep")
     if (args.readback_sweep or args.arms) and (args.baseline or args.readback_depth or args.adaptive or args.schedule!="async"):
         parser.error("Readback sweep requires Async and a single player with no other comparison flags")
+    if args.scheduler_gpu and (not args.dx12_dispatch_probe or not args.gpu_pulse or
+                               args.rounds*len(args.compositors)*(args.seconds+5)>125):
+        parser.error("GPU scheduler trials need a pulse, dispatch probes and a short series")
     target=fixture()
     if args.build_only:
         return
@@ -366,7 +427,11 @@ def main():
         labels={name:(args.player.resolve(),True) for name in ("sync-real","sync-gen")}
     records={name:[] for name in labels}
     print(root.name,args.scene,args.schedule,args.family,args.preset,flush=True)
-    with c.device(), power_samples(root,args.measure_energy) as power:
+    trace=nullcontext()
+    if args.scheduler_gpu:
+        from scripts.collect_scheduler import synthetic_gpu
+        trace=synthetic_gpu(root/"scheduler.csv",target,args.pulse_exe)
+    with c.device(), trace, thermal_samples(root,args.thermal_samples), power_samples(root,args.measure_energy) as power:
         args.power=power
         for n in range(args.rounds):
             order=trial_order(list(labels),n) if args.arms or args.compositors or args.sync_midpoints else q.order(list(labels),n)
@@ -376,7 +441,9 @@ def main():
                 row=run(target,exe,root/f"{n}-{name}.json",env,args,share,name=="wait",name=="adaptive",depth,queue,name)
                 records[name].append(row)
                 print(name,{k:round(v,2) for k,v in row.items() if v is not None},flush=True)
-                q.save(root/"summary.json",dict(samples=records,scene=args.scene,seconds=args.seconds,
+                q.save(root/"summary.json",dict(samples=records,scene=args.scene,seconds=args.seconds,rounds=args.rounds,
+                       panel=args.panel,pulse=args.gpu_pulse,shader=args.shader_pulse,family=args.family,
+                       flush16=args.pulse_flush16,
                        target=q.digest(target),players={k:q.digest(v[0]) for k,v in labels.items()}))
 
 

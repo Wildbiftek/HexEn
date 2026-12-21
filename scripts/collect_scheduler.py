@@ -5,22 +5,32 @@ import os
 from pathlib import Path
 import subprocess
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import threading
 from ctypes import wintypes as wt
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = ROOT / "results" / "scheduler"
 
 
-def build():
+def build(fixtures=None):
     from scripts.run_universal_overlay import COMPILER
     HOME.mkdir(parents=True, exist_ok=True)
-    target = HOME / "hexen_scheduler.exe"
+    target = HOME / ("hexen_fixture_gpu.exe" if fixtures else "hexen_scheduler.exe")
+    flags = []
+    if fixtures:
+        import re
+        for name, path in zip(("card", "pulse"), fixtures, strict=True):
+            if not re.fullmatch(name+r"-[0-9a-f]{16}\.exe", path.name):
+                raise ValueError("Unexpected fixture")
+            flags.append(f'-DHEXEN_{name.upper()}=L"{path.name}"')
     subprocess.run([COMPILER, "-std=c++17", "-O2", "-static", "-municode", "-D_WIN32_WINNT=0x0A00",
-                    ROOT / "native" / "scheduler_probe.cpp", "-o", target, "-ladvapi32"], check=True)
+                    *flags, ROOT / "native" / "scheduler_probe.cpp", "-o", target, "-ladvapi32"], check=True)
     return target
 
 
-def collect(target, output, elevate):
+def collect(target, output, elevate, ready=None):
     kernel = ct.WinDLL("kernel32", use_last_error=True)
     shell = ct.WinDLL("shell32", use_last_error=True)
     kernel.CreateNamedPipeW.restype = wt.HANDLE
@@ -48,10 +58,36 @@ def collect(target, output, elevate):
                     print(data.splitlines()[0].decode(), flush=True)
                 stream.write(data)
                 stream.flush()
+                if ready is not None:
+                    ready.set()
             if ct.get_last_error() != 109:
                 raise ct.WinError(ct.get_last_error())
     finally:
         kernel.CloseHandle(handle)
+
+
+@contextmanager
+def synthetic_gpu(output, card, pulse):
+    """One short GPU-only ETW session across a bounded synthetic series."""
+    exe = build((card, pulse))
+    ready = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(collect, exe, output, True, ready)
+        while not ready.wait(.2):
+            if reader.done():
+                reader.result()
+                raise RuntimeError("Missing scheduler header")
+        with output.open("rb") as stream:
+            if not stream.readline().endswith(b",50,0\n"):
+                raise RuntimeError("GPU scheduler unavailable")
+        yield
+        reader.result()
+        with output.open("rb") as stream:
+            last = None
+            for last in stream:
+                pass
+            if last != b"end,0,0,0,0,0\n":
+                raise RuntimeError("Incomplete scheduler trace")
 
 
 def main():

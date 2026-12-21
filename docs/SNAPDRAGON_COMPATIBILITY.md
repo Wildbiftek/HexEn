@@ -1,5 +1,7 @@
 # Snapdragon compatibility profiles
 
+**r15 Double Clutch.** Auto and DX12 select Overlap on eligible X2 systems with an opaque FP16 Hybrid window, capture exclusion, stall-aware refresh and two presentation slots. X / V73 keeps Compatible. The native Vulkan results apply only to the tested X2 driver. [See activation rules and probe limits](R15_PIPELINE.md#choose-a-rendering-path).
+
 The player selects a profile at startup and checks the actual D3D11 device
 again after capture recovery. **Compatible** keeps CPU composition and
 the padded DirectComposition swapchain. An inactive control can still
@@ -12,7 +14,7 @@ show its current state. Hover over Output or Sync frame gen for the reason.
 | Preset B startup | V73 bundle, 384 single pass, 1.75× Boost | V81 bundle, 320 → 384, 1.35× Boost |
 | Preset A startup | 320 single pass, 1.75× Boost | 384 single pass, 1.35× Boost |
 | Manual Async, Local motion, Half+ | Native CPU warp, preview | Native warp. Optional V81 tile refinement with a matching local bundle and driver. |
-| Output | Compatible only in this profile | Auto or Compatible if the Adreno checks pass. Otherwise Compatible only. |
+| Output | Compatible only in this profile | Auto, DX12, DX11 or Compatible if the Adreno checks pass. Otherwise Compatible only. |
 | HDR controls | Require FP16 textures, sampling and rendering | Same checks. Actual scRGB swapchain creation and color-space support are checked separately. |
 | Standalone and Sync frame generation | Native NEON motion, preview. No V81 bundle. | Native NEON motion. Optional small V81 residual model. |
 | Sync midpoints | Require a waitable two-slot queue, no mailbox | Same. The default queue can be promoted to two slots on demand. |

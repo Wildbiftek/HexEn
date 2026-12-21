@@ -9,8 +9,9 @@ import subprocess
 import time
 
 from scripts import fidelity_control as fc, run_universal_overlay as overlay
-from scripts.presentation_modes import MODES, PROBED, SLOT_PROBES, readback_args, trial_order, verify
+from scripts.presentation_modes import RENDERER_TRIALS, verify_renderer, MODES, PROBED, SLOT_PROBES, readback_args, trial_order, verify
 from scripts.qnn_game_trace import GameTrace
+from scripts.presentation_modes import passthrough_control
 from scripts.gpu_clock import clock_samples
 from scripts.readback_trace import samples, summarize
 from scripts.tune_npu_strips import ROOT, digest, read, require, save
@@ -191,7 +192,11 @@ def run(args, root, key, arm, hwnd, env):
             cmd.append("--presentation-probe")
         # Keep named historical controls comparable after the automatic
         # presenter became the default. The baseline can be an older player.
-        if arm in OPAQUE_TRIALS:
+        if arm in RENDERER_TRIALS:
+            cmd.extend(RENDERER_TRIALS[arm])
+            if getattr(args,"dx12_queue_trace",False):
+                cmd.append("--dx12-dispatch-probe" if args.dx12_dispatch_probe else "--dx12-queue-trace")
+        elif arm in OPAQUE_TRIALS:
             cmd.append(OPAQUE_TRIALS[arm])
         elif not old and arm not in ("current","quality") and not arm.startswith("hybrid"):
             cmd+=["--presentation","compatible"]
@@ -257,7 +262,8 @@ def run(args, root, key, arm, hwnd, env):
             save_energy(dest, session, args.power)
         require(session["config"]["enabled"] and session["config"]["preset"] == args.preset
                 and not session["config"]["sync_mode"] and session["config"]["local_motion"]
-                and session["counters"]["npu_calls"] > 4, "Invalid overlay run")
+                and (session["counters"]["npu_calls"] == 0 if passthrough_control(arm)
+                     else session["counters"]["npu_calls"] > 4), "Invalid overlay run")
         if arm in MODES:
             try:
                 verify(session, *MODES[arm], arm, args.readback_profile)
@@ -303,6 +309,10 @@ def run(args, root, key, arm, hwnd, env):
         save(root/(key+".display.json"),displays)
     if not paired and session.get("opaque_frames",0):
         game=check_covered_source(game,{})
+    if arm in RENDERER_TRIALS:
+        verify_renderer(session, arm)
+        gate = session["live_stages_ms"]["admission"]
+        admission_failure = bool(gate["fallback"] or gate["timeouts"])
     if arm in ("quality","compatible",*OPAQUE_TRIALS):
         verify_quality(session,arm=="compatible")
         if arm!="compatible":
@@ -359,6 +369,8 @@ def run(args, root, key, arm, hwnd, env):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pid",type=int,required=True)
+    ap.add_argument("--dx12-queue-trace",action="store_true",help="Collect calibrated DX12 and capture timings")
+    ap.add_argument("--dx12-dispatch-probe",action="store_true",help="Add a source-independent marker to queue tracing")
     ap.add_argument("--gpu-clock", action="store_true", help="Log WDDM engine frequency by QPC")
     ap.add_argument("--thermal-samples",action="store_true",help="Collect thermal zone and processor limits once per second")
     ap.add_argument("--measure-energy",action="store_true",help="Record native power rails and per-session gross energy")
@@ -376,10 +388,15 @@ def main():
     ap.add_argument("--audit-pan",action="store_true",help="Count coherent horizontal shifts per second on live captures")
     ap.add_argument("--display-events",action="store_true",help="Record independent PresentMon histories for the game and overlay")
     ap.add_argument("--presentation-probe",action="store_true",help="Log DXGI presentation IDs and media statistics for each Async Present1")
-    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","quality",*OPAQUE_TRIALS,"compatible","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
+    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","quality",*RENDERER_TRIALS,*OPAQUE_TRIALS,"compatible","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
                     default=["off","baseline","current"])
     args = ap.parse_args()
-    if (SCANOUT_TESTS | {"quality",*OPAQUE_TRIALS}).intersection(args.arms) and not args.display_events:
+    args.dx12_queue_trace |= args.dx12_dispatch_probe
+    if args.dx12_queue_trace and {"dx12-direct-clock-"+kind for kind in ("compute","adaptive","backoff","predict","overlap")}.intersection(args.arms):
+        parser.error("The direct queue timestamp set cannot span the compute proxy")
+    if args.dx12_queue_trace and not all(a.startswith("dx12") for a in args.arms):
+        ap.error("Queue profiling requires DX12 arms")
+    if (SCANOUT_TESTS | {"quality",*OPAQUE_TRIALS,*RENDERER_TRIALS}).intersection(args.arms) and not args.display_events:
         ap.error("Opaque presenters require --display-events to check covered-source timing")
     if "hybrid-scanout" in args.arms:
         from scripts.composition_lab import PLAYER
@@ -408,6 +425,9 @@ def main():
     root.mkdir(parents=True)
     print(root.name,flush=True)
     env=fc.sdk_htp_environment(fc.resolve_runtime_sdk()[0])
+    if set(args.arms).intersection(RENDERER_TRIALS):
+        save(root/"renderer_run.json", dict(player=digest(overlay.EXE_PATH), arms=args.arms,
+                                           rounds=args.rounds, seconds=args.seconds))
     rows, rejected=[], []
     with fc.device(), thermal_samples(root,args.thermal_samples), clock_samples(root/"clock.json", args.gpu_clock), \
             power_samples(root,args.measure_energy) as power:

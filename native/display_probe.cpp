@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <d3d11on12.h>
 #include <d3dcompiler.h>
 #include <dcomp.h>
 #include <dxgi1_6.h>
@@ -23,6 +26,7 @@
 #include <vector>
 #include "json.hpp"
 #include "correction_cadence.hpp"
+#include "gpu_readback.hpp"
 #define HEXEN_HDR_WIN32_QUERY 1
 #include "hdr_pipeline.hpp"
 #include "universal_teacher_engine.hpp"

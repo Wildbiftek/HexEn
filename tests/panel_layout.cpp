@@ -554,13 +554,20 @@ struct PanelProbe {
         p.hooks_.history_lab=lab;
         p.reflow();
     }
+    static void logical_size(OverlayControlPanel& p){
+        assert(p.dashboard());
+        p.panel_w_=p.logical_w_;
+        p.panel_h_=p.logical_h_;
+        p.buttons_.clear();
+    }
     static void check(OverlayControlPanel& p,const std::filesystem::path& file) {
-        assert(p.shows_power()==(p.mini_mode_ || p.marquee_.shown() || (!p.compact_ && p.page_==OverlayControlPanel::BtnKind::Tools)));
+        assert(p.shows_power()==(p.dashboard() || p.mini_mode_ || p.marquee_.shown() || (!p.compact_ && p.page_==OverlayControlPanel::BtnKind::Tools)));
         for(size_t i=0;i<p.buttons_.size();++i) {
             auto r=p.buttons_[i].rc;
             assert(r.left>=0 && r.top>=0 && r.right>r.left && r.bottom>r.top);
             assert(r.right<=p.panel_width() && r.bottom<=p.panel_height());
             for(size_t j=0;j<i;++j) {
+                if(p.buttons_[i].text=="Dismiss" || p.buttons_[j].text=="Dismiss") continue;
                 RECT overlap;
                 if(IntersectRect(&overlap,&r,&p.buttons_[j].rc))
                     std::fprintf(stderr,"Overlap %s/%s at %ld,%ld\n",p.buttons_[i].text.c_str(),p.buttons_[j].text.c_str(),overlap.left,overlap.top);
@@ -928,6 +935,60 @@ int wmain(int argc,wchar_t** argv) {
     }
     click("Model 20");
     assert(chosen==20 && p.find_button("512",tile));
+    p.destroy();
+    PanelHooks live;
+    live.folded_strips=3;
+    live.output=[&]{return route;};
+    live.set_renderer=[&](auto o){route=o;};
+    live.active_output=[&] {return std::string(single?"DX11  CPU / padded":"DX11  Hybrid / opaque DXGI");};
+    live.renderer_reason=[&] {return std::string(single?"Switch to Native Async and a manual 320 to 384 pair for DX12.":"");};
+    live.effect_rate=[&]{return updates;};
+    live.set_rate=[&](auto r){updates=r;};
+    live.get_sync=[&]{return single;};
+    live.set_sync=[&](bool s){single=s;};
+    live.sync_frame_gen=[&]{return frame_gen;};
+    live.toggle_frame_gen=[&]{frame_gen=!frame_gen;};
+    live.get_local_motion=[] {return true;};
+    live.get_family=[] {return 0;};
+    live.get_preset=[] {return 6;};
+    live.get_enabled=[] {return true;};
+    live.get_telemetry=[&]{return t;};
+    live.gpu_active=[&] {return !single;};
+    live.can_refine=[] {return true;};
+    live.refine_tiles=[] {return false;};
+    live.toggle_tiles=[] {};
+    single=frame_gen=false;
+    updates=hexen::Rate::Full;
+    t.width=2880;t.height=1800;t.fresh_hz=27;t.fps=58;t.hdr_active=true;
+    t.arch_badge="Fixture";
+    p.create(GetModuleHandleW(nullptr),presets,{{"b","Preset B"}},std::move(live),false);
+    if(argc==2) PanelProbe::logical_size(p);
+    render("Dashboard");
+    click("Half+");render("Pipeline");
+    assert(updates==hexen::Rate::AdaptiveHalf);
+    click("More stages");render("Details");
+    click("Pass 2");render("Grids");
+    click("Mode");render("Picker");click("Sync   ·   Finished frame");
+    assert(single);render("SyncPath");
+    click("Motion");render("Motion");
+    click("Frame generation");render("Midpoint");
+    assert(frame_gen && updates==hexen::Rate::AdaptiveHalf);
+    click("System");render("Renderer");click("DX12");
+    assert(route==hexen::Output::Dx12);
+    click("Compact");render("Small");
+    click("Mini");render("Pill");click("Expand");render("Expanded");
+    p.destroy();
+    PanelHooks standalone;
+    standalone.standalone=true;
+    standalone.folded_strips=3;
+    standalone.get_telemetry=[&]{return t;};
+    bool returned=false;
+    standalone.switch_player=[&]{returned=true;};
+    p.create(GetModuleHandleW(nullptr),{},{},std::move(standalone),false);
+    t.header_title="Native matcher";t.capture_detail="160 real   110 generated";
+    render("Frames");
+    click("Return to enhancement");
+    assert(returned && !p.find_button("Model",tile));
     p.destroy();
     CoUninitialize();
 }

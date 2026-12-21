@@ -18,7 +18,8 @@ static long long tick() {
 
 int main(int argc, char** argv) {
     const bool shader=argc==3 && std::strcmp(argv[2],"shader")==0;
-    if (argc!=2 && !shader) return 2;
+    const bool sliced=argc==3 && std::strcmp(argv[2],"flush16")==0;
+    if (argc!=2 && !shader && !sliced) return 2;
     const int copies=std::atoi(argv[1]);
     // Only the synthetic harness opts into a longer batch. Preserve the
     // game limit and keep at most one batch in flight in both modes.
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
         for (int i=0;i<copies;++i) {
             if (shader) context->Dispatch(256,256,1);
             else context->CopyResource(tex[1-i%2].Get(),tex[i%2].Get());
+            // Same dependent copies, one final fence and one outstanding batch.
+            // Flush only changes the producer's submission granularity.
+            if (sliced && (i+1)%16==0 && i+1<copies) context->Flush();
         }
         context->End(done.Get());
         context->Flush();

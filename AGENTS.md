@@ -1,7 +1,7 @@
 # AGENTS.md — AI Agent & Automation Runbook for **HexEn**
 
-**r14 release map.** Output Auto selects Hybrid reconstruction and opaque
-DXGI independently on eligible X2 sessions. Compatible keeps the padded
+**r15 release map.** Output Auto and DX12 select [Overlap](docs/R15_PIPELINE.md#choose-a-rendering-path)
+for eligible X2 HDR Hybrid windows. DX11 remains available. Compatible keeps the padded
 CPU path. See the [profiles](docs/SNAPDRAGON_COMPATIBILITY.md) and
 [manual](QUICKSTART.md#hybrid-gpu). Standalone native frame generation
 runs without imported weights.

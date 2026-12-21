@@ -7,6 +7,7 @@
 #include <d3d12video.h>
 #include <dxgi1_6.h>
 #include <cstdio>
+#include <cstdint>
 #include <initializer_list>
 
 using Microsoft::WRL::ComPtr;
@@ -82,6 +83,37 @@ int main() {
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12VideoDevice> v;
     hr=D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&dev));
+    if(SUCCEEDED(hr)) {
+        auto id=dev->GetAdapterLuid();
+        std::printf("LUID %llu\n",(uint64_t(uint32_t(id.HighPart))<<32)|id.LowPart);
+        D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+        if(SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,&arch,sizeof arch)))
+            std::printf("UMA %d coherent %d tile_based %d\n",arch.UMA,arch.CacheCoherentUMA,arch.TileBasedRenderer);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS18 valid{};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 tier{};
+        HRESULT query=dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS18,&valid,sizeof valid);
+        HRESULT support=dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,&tier,sizeof tier);
+        std::printf("RenderPasses query=%08lx valid=%d tier=%d\n",query,SUCCEEDED(query)&&valid.RenderPassesValid,
+                    SUCCEEDED(support)?int(tier.RenderPassesTier):-1);
+        for(auto type:{D3D12_COMMAND_LIST_TYPE_DIRECT,D3D12_COMMAND_LIST_TYPE_COPY,D3D12_COMMAND_LIST_TYPE_COMPUTE}) {
+            D3D12_COMMAND_QUEUE_DESC q{};q.Type=type;
+            ComPtr<ID3D12CommandQueue> queue;
+            HRESULT status=dev->CreateCommandQueue(&q,IID_PPV_ARGS(&queue));
+            UINT64 hz=0;
+            if(SUCCEEDED(status)) queue->GetTimestampFrequency(&hz);
+            std::printf("Queue %u create=%08lx timestamp_hz=%llu\n",unsigned(type),status,hz);
+            if (type==D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY priority{type,D3D12_COMMAND_QUEUE_PRIORITY_HIGH,FALSE};
+                HRESULT support=dev->CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY,&priority,sizeof priority);
+                q.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+                ComPtr<ID3D12CommandQueue> trial;
+                HRESULT created=SUCCEEDED(support) && priority.PriorityForTypeIsSupported
+                    ? dev->CreateCommandQueue(&q,IID_PPV_ARGS(&trial)) : E_NOTIMPL;
+                std::printf("Direct high priority query=%08lx supported=%d create=%08lx actual=%d\n",
+                            support,priority.PriorityForTypeIsSupported,created,trial?trial->GetDesc().Priority:-1);
+            }
+        }
+    }
     if(SUCCEEDED(hr)) hr=dev.As(&v);
     std::printf("D3D12 video device hr=%08lx\n",hr);
     if(FAILED(hr)) return 0;

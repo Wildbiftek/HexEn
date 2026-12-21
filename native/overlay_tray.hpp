@@ -154,6 +154,7 @@ private:
         if (!m) return;
         if (frame_gen_only) {
             AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"HexEn · Standalone frame generation");
+            AppendMenuW(m,MF_STRING,Panel,L"Show or hide controls\tInsert");
             AppendMenuW(m,MF_STRING,Toggle,enabled_->load() ? L"Pause frame generation\tCtrl+Alt+F8" : L"Resume frame generation\tCtrl+Alt+F8");
         } else if (!setup_) {
             AppendMenuW(m,MF_STRING,Panel,L"Show or hide controls\tInsert");

@@ -1,5 +1,51 @@
 # Game pacing and Preset A experiments
 
+The [Clair Obscur admission trials](R15_PIPELINE.md#clair-obscur-admission-and-source-starvation)
+led to the r15 default of offering a completed proxy during any busy slot wait on eligible DX12 windows. Most slow frames waited after submission. The motion-guided
+fallback remains a generated replay experiment.
+
+The [predictive admission study](R15_PIPELINE.md#predictive-admission-and-sustained-power)
+separates stalls before a capture notification from DXGI slot delays.
+Use the timed DX12 modes to compare recovery and sustained power.
+
+The [live adaptive scheduling study](R15_PIPELINE.md#clair-obscur-and-adaptive-proxy-scheduling)
+compares combined graphics, split graphics and asynchronous compute in Clair
+Obscur. Fixed compute delivered the freshest corrections. The timed adaptive
+trial monitors how quickly neural inputs become usable and how often frames
+are submitted. Auto remains unchanged.
+
+The [synthetic GPU packet study](R15_PIPELINE.md#synthetic-gpu-packet-ordering)
+joins Windows scheduler events with actual DX12 timestamps. Under copy pressure
+the compute proxy improved displayed cadence and reduced correction age.
+These are generated-window results. Auto remains unchanged.
+
+**r15 graphics experiments.** [Clair Obscur and the direct capture trial](R15_PIPELINE.md#clair-obscur--window-wgc-and-presentation-latency) show why Auto remains unchanged. Ordinary DX12 delivered more frames with longer display delay. Splitting submission reduced fresh corrections in gameplay. Direct capture removed the full-frame crop copy, but still stalled under severe synthetic pressure.
+
+The [DX12 queue study](R15_PIPELINE.md#where-the-gpu-time-went) matched 2,385 submissions
+to Windows display histories in Clair Obscur. Most long delays accumulated before the
+first DX12 GPU marker. The timed high-priority queue did not reliably improve delivery.
+
+The [independent queue probe and scheduling trials](R15_PIPELINE.md#contention-and-submission-timing)
+found 57 of 69 paired slow direct frames still waiting over 40 ms after the preceding
+HexEn render had finished. The game also had outstanding renders during those waits.
+Selective early proxy submission and brief pre-capture delays remain experiments.
+The shorter confirmation reversed the initial throughput gain.
+
+The [capture-ready timing study](R15_PIPELINE.md#preparing-proxies-before-capture)
+covered 3,521 displayed frames. Preparing proxy grids early saved about 0.18 ms
+on the capture thread. Waiting to select the newest prepared pair recovered
+freshness, but the game and overlay still had longer tail delays. In 488 of 494
+slow frames, over 40 ms elapsed between Present return and reported render
+completion. Keep the normal handoff while investigating that interval.
+
+The [DX12 passthrough controls](R15_PIPELINE.md#dx12-passthrough-and-queue-isolation)
+reproduced long waits with a single crop copy and zero measured NPU calls. Across
+the paired game runs all 135 frames over 80 ms spanned two or more reported game
+render completions. Isolating the 11On12 capture queue from rendering helped
+some runs but did not reliably protect game frame times. Use the render-order
+report for timing correlations only. Game Present order cannot establish GPU
+packet scheduling order.
+
 ## Which clock matters in r13?
 
 The game submits an image, HexEn receives a capture, Hexagon finishes

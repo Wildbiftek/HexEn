@@ -58,6 +58,13 @@ float4 proxy(int2 p) {
     float3 s=(top+bottom)*.25;
     return float4(hdrMode?percept(s):s,1);
 }
+#ifdef HEXEN_COMPUTE_PROXY
+RWTexture2D<float4> compactOutput:register(u0);
+[numthreads(8,8,1)]
+void csProxy(uint3 id:SV_DispatchThreadID) {
+    compactOutput[id.xy]=proxy(int2(id.xy));
+}
+#endif
 Texture2D<float4> edits:register(t1);
 Texture2D<float4> guides:register(t2);
 #ifdef HEXEN_LIVE
@@ -170,8 +177,50 @@ float4 reconstruct(int2 p) {
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);
 }
+#ifdef HEXEN_REPLAY_WARP
+// One translation from an immutable, finished FP16 image. Both the
+// destination and the entire bilinear footprint need valid tiles.
+bool canMove(int2 p) {
+    int2 cell=(p*2+1)*int2(384,224)/(2*sourceSize);
+    return guides.Load(int3(cell,0)).a>.5;
+}
+float4 bridgeView(int2 p) {
+    float2 q=p-displacement;
+    int2 a=int2(floor(q));
+    float4 frozen=image.Load(int3(p+origin,0));
+    if(any(a<0) || any(a+1>=sourceSize) || !canMove(p)) return frozen;
+    if(!canMove(a) || !canMove(a+int2(1,0)) ||
+       !canMove(a+int2(0,1)) || !canMove(a+1)) return frozen;
+    float2 b=frac(q);
+    a+=origin;
+    return lerp(lerp(image.Load(int3(a,0)),image.Load(int3(a+int2(1,0),0)),b.x),
+                lerp(image.Load(int3(a+int2(0,1),0)),image.Load(int3(a+1,0)),b.x),b.y);
+}
+// Isolated B -> C pass. The base is the original HDR texture, never a
+// reprojected image. Synthetic constants occupy the replay's pose registers.
+float4 lateView(int2 p) {
+    float2 center=(sourceSize-1)*.5;
+    float2 v=p-center;
+    float sy,cy,sp,cp;
+    sincos(displacement.x,sy,cy); sincos(displacement.y,sp,cp);
+    float f=editGain;
+    float z=cy*f-sy*v.x;
+    float depth=sp*v.y+cp*z;
+    float2 q=center+float2(cy*v.x+sy*f,cp*v.y-sp*z)*(f/max(.4*f,depth));
+    if(depth<=.4*f || any(q<0) || any(q>=sourceSize-1))
+        return image.Load(int3(p,0));
+    int2 a=int2(q);
+    float2 b=frac(q);
+    return lerp(lerp(image.Load(int3(a,0)),image.Load(int3(a+int2(1,0),0)),b.x),
+                lerp(image.Load(int3(a+int2(0,1),0)),image.Load(int3(a+1,0)),b.x),b.y);
+}
+#endif
 float4 ps(float4 pos:SV_Position):SV_Target {
     int2 p=int2(pos.xy);
+#ifdef HEXEN_REPLAY_WARP
+    if(action==9) return lateView(p);
+    if(action==10) return bridgeView(p);
+#endif
 #ifdef HEXEN_LIVE
     if(p.y>=outputSize.y) return 0;
     if(action==1) return proxy(p);

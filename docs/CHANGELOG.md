@@ -1,5 +1,25 @@
 # HexEn change log
 
+## December 21, 2026 · Portable r15 Double Clutch
+
+**The pit crew found time between frames.** Auto and DX12 start a ready
+lighting job while the swap chain is busy. Press Insert and open System
+to see the active renderer. Choose DX11 or Compatible to roll back.
+Existing r14 model folders work without conversion.
+
+- The native pipeline panel puts the controls beside their processing
+  stages. Diagnostics → All controls opens the detailed tabs. Standalone
+  frame generation has a separate view and still runs without weights.
+- [DX12 Overlap](R15_PIPELINE.md#choose-a-rendering-path) uses direct
+  window capture, split graphics or asynchronous compute for the two
+  neural inputs and a guarded wait for a presentation slot. Unsupported
+  settings retain their DX11 paths. Snapdragon X Preview stays on Compatible.
+- In the [six-run Clair Obscur confirmation](R15_PIPELINE.md#clair-obscur-admission-and-source-starvation),
+  p95 correction age was 56 ms with Overlap and 106 ms with Adaptive.
+  Long display intervals remain possible. Motion extrapolation during
+  missing captures stays in synthetic replay.
+
+
 ## December 19, 2026 · Portable r14 Slip Angle
 
 **For players.** Try `HexEn-FrameGen.cmd` for standalone interpolation

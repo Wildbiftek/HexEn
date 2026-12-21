@@ -281,6 +281,405 @@ class PipelineTests(unittest.TestCase):
             self.skipTest("requires ARM64 Windows toolchain")
         self.compile_and_run("compose_native", COMPILER, ["-O3","-ffp-contract=off","-march=armv8.6-a+fp16"])
 
+    def test_renderer_scope_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            row=dict.fromkeys(("target_p99","overlay_gap_p95_ms","overlay_gap_p99_ms",
+                               "correction_age_p95_ms","fresh_corrections_per_s","cpu_cores",
+                               "dx12_busy","early_offers"),1)
+            row["frames"]=42
+            arms=("dx11","dx12","dx12-direct")
+            report=dict(scene="fixture",seconds=8,players=dict.fromkeys(arms,"same"),
+                        samples={k:[row,row] for k in arms})
+            (root/"summary.json").write_text(json.dumps(report))
+            for arm in arms:
+                direct=arm=="dx12-direct"
+                d=dict(presentation=arm.split("-")[0].upper(),dx12_failed=False,opaque_fallbacks=0,opaque_frames=42,
+                       hybrid_early=False,hardware={"profile":"X2"},resolution=[2880,1800],
+                       pipeline_key="one",config=dict(preset="pair",native_mode=True,hdr_active=True),effect_rate="full",
+                       present_queue=2,present_sync_interval=1,direct_wgc=direct,
+                       live_stages_ms=dict(admission=dict(attached=1,timeouts=0,fallback=0)),
+                       overall={"overlay_presents_ok":42},capture={"actual":"Window WGC","retries":0},
+                       hybrid=dict(frames=42,cpu_frames=0,unedited=2,gpu_refinements=40,dx12_frames=42 if arm!="dx11" else 0,
+                                   direct_inputs=42 if direct else 0,dx12_input_bytes=0,local_copies=0))
+                for i in range(2):
+                    path=root/f"{i}-{arm}.json"
+                    path.write_text(json.dumps(d))
+            self.assertFalse(pipeline.screen_renderers(root)["installable"])
+            for patch in (dict(dx12_failed=True), dict(pipeline_key="different"),dict(hardware={"profile":"X"}),
+                          dict(direct_wgc=False),dict(hybrid={**d["hybrid"],"direct_inputs":41}),
+                          dict(hybrid={**d["hybrid"],"dx12_input_bytes":4096}),
+                          dict(live_stages_ms=dict(admission=dict(attached=1,timeouts=1,fallback=1)))):
+                path.write_text(json.dumps({**d,**patch}))
+                with self.assertRaises(ValueError):
+                    pipeline.screen_renderers(root)
+
+    def test_renderer_display_history(self):
+        from scripts.renderer_report import display_metrics, records
+        hist=dict(fps=24, intervals=dict(p99=83))
+        history=dict(source=dict(coverage=.99,submitted=hist,displayed=None),
+                     overlay=dict(coverage=.99,displayed=hist,display_delay=dict(n=200,p95=55)))
+        self.assertEqual(display_metrics(history)["displayed_fps"],24)
+        missing={**history,"source":dict(unavailable="gap")}
+        self.assertIsNone(display_metrics(missing,synthetic=True)["source_submit_fps"])
+        self.assertIsNone(display_metrics(history,overlay_only=True)["source_submit_fps"])
+        self.assertIsNone(display_metrics(missing,overlay_only=True)["source_submit_p99_ms"])
+        with self.assertRaises(ValueError):
+            display_metrics(missing)
+        history["overlay"]["coverage"]=.5
+        with self.assertRaises(ValueError):
+            display_metrics(history,overlay_only=True)
+        with self.assertRaises(ValueError):
+            display_metrics(history)
+        arms=["dx11","dx12-direct"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            rows=[dict(arm=a,key=f"{i}-{a}") for i,order in enumerate([arms,arms[::-1]]) for a in order]
+            self.assertEqual(len(records(root,rows)[0]),4)
+            for invalid in (rows[:-1],rows[::-1],rows+[rows[0]]):
+                with self.assertRaises(ValueError):
+                    records(root,invalid)
+            rows[2]["key"]="1-dx12-direct-retry1"
+            self.assertEqual(len(records(root,rows)[0]),4)
+
+    def test_direct_capture_queue_and_ownership(self):
+        from scripts.presentation_modes import verify_renderer
+        session=dict(presentation="DX12",present_queue=1,present_sync_interval=1,
+                     dx12_failed=False,hybrid_early=False,direct_wgc=True,effect_rate="full",
+                     opaque_frames=31,opaque_fallbacks=0,overall=dict(overlay_presents_ok=31),
+                     config=dict(native_mode=True,hdr_active=True),capture=dict(actual="Window WGC"),
+                     hybrid=dict(frames=31,dx12_frames=31,cpu_frames=0,unedited=1,gpu_refinements=30,
+                                 direct_inputs=31,dx12_input_bytes=0,local_copies=0),
+                     live_stages_ms=dict(admission=dict(attached=1,fallback=1,timeouts=1)))
+        verify_renderer(session,"dx12-direct-one")
+        base=dict(session,present_queue=2,capture_clock=True,
+                  hybrid=dict(session["hybrid"],capture_clock_ms=[[0,1,2,3]]*31))
+        balance=dict(graphics=13,compute=18,trials=1,kept=1,rejected=0,
+                     observations=[12,17],unavailable=0)
+        switched=dict(base,hybrid_early=True,split_proxy=True,adaptive_proxy=True,
+                      hybrid=dict(base["hybrid"],balance=balance))
+        verify_renderer(switched,"dx12-direct-clock-adaptive")
+        forecast=dict(balance,forecasts=30,pressure=10,late_slots=8,hits=7,
+                      withheld=1,extensions=0,max_hold=36)
+        trial=dict(switched,predictive=True,long_backoff=True,
+                   hybrid=dict(switched["hybrid"],balance=forecast,slot_checks=8,
+                               slot_wakes=6,slot_prepared=5,slot_offers=3))
+        verify_renderer(trial,"dx12-direct-clock-predict")
+        broad=dict(trial,all_slot_waits=True,hybrid=dict(trial["hybrid"],slot_checks=30))
+        verify_renderer(broad,"dx12-direct-clock-overlap")
+        with self.assertRaises(ValueError):
+            verify_renderer(broad,"dx12-direct-clock-predict")
+        limited=dict(trial,predictive=False,hybrid=dict(base["hybrid"],
+                     balance=dict(balance,max_hold=36,extensions=0,forecasts=0)))
+        verify_renderer(limited,"dx12-direct-clock-backoff")
+        for invalid in (dict(hits=9),dict(pressure=7),dict(extensions=2),
+                        dict(withheld=2),dict(max_hold=288),dict(forecasts=0)):
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(trial,hybrid=dict(trial["hybrid"],balance=dict(forecast,**invalid))),
+                                "dx12-direct-clock-predict")
+        with self.assertRaises(ValueError):
+            verify_renderer(trial,"dx12-direct-clock-backoff")
+        for invalid in (dict(graphics=11),dict(trials=0),dict(unavailable=1),
+                        dict(observations=[12,20])):
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(switched,hybrid=dict(base["hybrid"],balance=dict(balance,**invalid))),
+                                "dx12-direct-clock-adaptive")
+        with self.assertRaises(ValueError):
+            verify_renderer(switched,"dx12-direct-clock-split")
+        for tag, options in (("above",dict(gpu_above=True)),
+                             ("compute",dict(compute_proxy=True,split_proxy=True,hybrid_early=True)),
+                             ("hwnd",dict(hwnd_flip=True)),
+                             ("zero",dict(opaque_immediate=True,present_sync_interval=0))):
+            arm="dx12-direct-clock-"+tag
+            verify_renderer(dict(base,**options),arm)
+            with self.assertRaises(ValueError):
+                verify_renderer(base,arm)
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(base,**options),"dx12-direct-clock")
+        with self.assertRaises(ValueError):
+            verify_renderer(session,"dx12-direct")
+        with self.assertRaises(ValueError):
+            verify_renderer({**session,"present_queue":2},"dx12-direct-high")
+        verify_renderer({**session,"present_queue":2,"hybrid":{**session["hybrid"],"dx12_priority":100}},
+                        "dx12-direct-high")
+        scheduled=dict(session,present_queue=2,dx12_schedule="paced",
+                       hybrid=dict(session["hybrid"],submission=dict(checks=30,pending=6,hot=20,
+                                                                     delayed=4,splits=0)))
+        verify_renderer(scheduled,"dx12-direct-paced")
+        with self.assertRaises(ValueError):
+            verify_renderer(scheduled,"dx12-direct")
+        with self.assertRaises(ValueError):
+            verify_renderer(dict(scheduled,dx12_schedule="rush"),"dx12-direct-rush")
+        with self.assertRaises(ValueError):
+            verify_renderer(dict(scheduled,hybrid=session["hybrid"]),"dx12-direct-paced")
+        stage=dict(session,present_queue=2,capture_clock=True,proxy_prime=True,
+                   proxy_stage=True,hybrid_early=True,hybrid=dict(session["hybrid"],
+                   capture_clock_ms=[[0,1,2,3]]*31,slot_checks=28,slot_wakes=6,slot_prepared=5,
+                   slot_offers=0,early_offers=0,early_wakes=12,staged_pairs=10,staged_used=9))
+        verify_renderer(stage,"dx12-direct-stage")
+        for changes in (dict(early_offers=1),dict(staged_used=11),dict(slot_wakes=4),
+                        dict(capture_clock_ms=[])):
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(stage,hybrid=dict(stage["hybrid"],**changes)),"dx12-direct-stage")
+        with self.assertRaises(ValueError):
+            verify_renderer(stage,"dx12-direct-prime")
+        for tag,key in (("blit","blits"),("draw","plain_draws"),("proxy","proxy_only")):
+            trial="dx12-direct-clock-"+tag
+            h=dict(session["hybrid"],gpu_refinements=0,unedited=31,offers=0,mapped=0,
+                   submitted=31 if tag=="proxy" else 0,capture_clock_ms=[[0,1,2,3]]*31)
+            h[key]=31
+            control=dict(session,present_queue=2,capture_clock=True,hybrid=h,counters=dict(npu_calls=0),
+                         overall=dict(overlay_presents_ok=31,fresh_corrections=0,qnn_ms_med=0))
+            verify_renderer(control,trial)
+            isolated=dict(h,isolated_queue=True,capture_queue_priority=0,dx12_priority=100)
+            verify_renderer(dict(control,hybrid=isolated),trial+"-isolated-high")
+            with self.assertRaises(ValueError):
+                verify_renderer(control,"dx12-direct-clock")
+            with self.assertRaises(ValueError):
+                verify_renderer(control,trial+"-isolated")
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(control,counters=dict(npu_calls=1)),trial)
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(control,hybrid=dict(h,offers=1)),trial)
+            with self.assertRaises(ValueError):
+                verify_renderer(dict(control,hybrid=dict(isolated,capture_queue_priority=100)),
+                                trial+"-isolated-high")
+        session["hybrid"]["local_copies"]=1
+        with self.assertRaises(ValueError):
+            verify_renderer(session,"dx12-direct-one")
+
+    def test_synthetic_dma(self):
+        from scripts.dx12_packets import read_trace,packet,classify
+        rows=[(1,178,0),(2,175,0),(3,176,1),(4,175,0),(20,176,0),(21,180,0)]
+        self.assertEqual(packet(rows[::-1]),(1,2,20,1))
+        self.assertIsNone(packet(rows[:-1]))
+        self.assertIsNone(packet(rows+[rows[1]]))
+        self.assertIsNone(packet(rows[:2]+[(3,176,0)]+rows[3:]))
+        result=classify(19.5,packet(rows),[(0,1,19,0),(1.25,1.5,5,0)])
+        self.assertTrue(result["older_ended_near"])
+        self.assertTrue(result["newer_dispatched_first"])
+        self.assertEqual(result["dispatched_to_gpu_ms"],17.5)
+        with self.assertRaises(ValueError):
+            classify(22,packet(rows),[])
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"test.csv"
+            path.write_text("start,1000,50,0\nend,0,1,0,0,0\n")
+            with self.assertRaises(ValueError):
+                read_trace(path)
+
+    def test_source_render_order(self):
+        from scripts.renderer_report import render_order, source_finishes
+        from scripts.dx12_residence import marker_after_game
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"game.csv"
+            header="pid,qpc_frequency,present_start_qpc,swap_chain_index,render_present_ms\n"
+            lines=["7,1000,10,1,60\n","7,1000,50,1,50\n","7,1000,120,1,20\n"]
+            p.write_text(header+"".join(lines))
+            source=source_finishes(p,1000,0,200,"6")
+            # Include a later game submission that finishes first, an
+            # isolated gap and an interval outside the source coverage.
+            s=render_order(source,[(20,102),(75,110),(5,110)])
+            self.assertEqual(s,dict(over_80_ordered=2,over_80_later_game_first=1,
+                                    over_80_multiple=1,over_80_within_3=1))
+            self.assertEqual(render_order(source,[(50,100)])["over_80_later_game_first"],0)
+            tied = render_order([(10,15),(60,100),(110,120)], [(50,100)])
+            self.assertEqual(tied["over_80_later_game_first"], 0)
+            ends=sorted((end,begin) for begin,end in source)
+            self.assertEqual(marker_after_game(ends,20,102,100.4),100.4-100)
+            self.assertEqual(marker_after_game(ends,20,102,40),-60)
+            self.assertIsNone(marker_after_game(ends,50,110,109))
+            self.assertIsNone(marker_after_game(ends,20,100,99))
+            for invalid in (lines[::-1],lines+[lines[-1]],[lines[0].replace(",60",",nan")]):
+                p.write_text(header+"".join(invalid))
+                with self.assertRaises(ValueError):
+                    source_finishes(p,1000,0,200,"6")
+
+    def test_capture_ready_join(self):
+        from scripts.renderer_report import capture_metrics
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"trial.overlay.csv"
+            rows=[[t-18,t-3,t-2,t] for t in range(1010,3510,100)]
+            rows[3][0]=0  # callback changed while taking the newest frame
+            s=dict(qpc_frequency=1000,qpc_window=[0,6600],hybrid=dict(capture_clock_ms=rows))
+            header="pid,qpc_frequency,present_start_qpc,swap_chain_index,dropped,until_displayed_ms\n"
+            lines=[f"5,1000,{r[3]},1,0,60\n" for r in rows]
+            lines[0]="5,1000,1010,1,1,\n"
+            path.write_text(header+"".join(lines))
+            result=capture_metrics(s,path)
+            self.assertEqual((result["matched"],result["displayed"],result["stable"]),(25,24,23))
+            self.assertEqual(result["ready_to_display"]["p95"],78)
+            self.assertEqual(result["ready_to_acquire"]["p99"],16)
+            self.assertEqual(result["acquire_to_display"]["p50"],62)
+            self.assertEqual(result["acquire_to_present"]["p95"],2)
+            self.assertEqual(result["over_80"],0)
+            self.assertEqual((result["submit_gaps_100"],result["gaps_with_notice"],
+                              result["gaps_90_before_notice"]),(24,23,0))
+            rows[1][0]=rows[1][3]-4
+            self.assertEqual(capture_metrics(s,path)["gaps_90_before_notice"],1)
+            rows[1][0]=rows[1][3]-18
+            extended=dict(s,qpc_window=[0,11000])
+            pulse=dict(start=1200,end=6200,frequency=1000)
+            self.assertEqual(capture_metrics(extended,path,pulse=pulse)["matched"],23)
+            sparse=capture_metrics(extended,path,pulse=dict(pulse,start=2200,end=7200))
+            self.assertEqual(sparse["displayed"],13)
+            self.assertIsNone(sparse["ready_to_display"]["p95"])
+            with self.assertRaises(ValueError):
+                capture_metrics(s,path,pulse=pulse)
+            with self.assertRaises(ValueError):
+                capture_metrics(extended,path,pulse=dict(pulse,frequency=1001))
+            path.write_text(header+"".join(lines).replace(",60\n",",180\n"))
+            slow=capture_metrics(s,path)
+            self.assertEqual((slow["over_80"],slow["over_80_post_90"]),(23,23))
+            self.assertEqual(slow["over_80_timed"],0)
+            data=[x.rstrip()+",5,155\n" for x in lines]
+            data[-1]=data[-1].replace(",5,155",",15,10")
+            path.write_text(header.rstrip()+",in_present_ms,render_present_ms\n"+
+                            "".join(data).replace(",60,",",180,"))
+            timed=capture_metrics(s,path)
+            self.assertEqual((timed["over_80_timed"],timed["over_80_render_40"],timed["over_80_display_40"]),
+                             (23,22,1))
+            path.write_text(header+"".join(lines))
+            for i,bad in [(0,rows[4][0]),(0,rows[5][2]),(1,float("nan")),(2,rows[5][3]+1)]:
+                saved=rows[5][i]
+                rows[5][i]=bad
+                with self.assertRaises(ValueError):
+                    capture_metrics(s,path)
+                rows[5][i]=saved
+            for invalid in [lines[3:],lines[::-1],lines+[lines[-1]],
+                            [x.replace(",60",",-1") for x in lines],
+                            [lines[0].replace("5,1000","6,1000"),*lines[1:]]]:
+                path.write_text(header+"".join(invalid))
+                with self.assertRaises(ValueError):
+                    capture_metrics(s,path)
+
+    def test_bridge_room(self):
+        from scripts.renderer_report import bridge_windows
+        def test(*ticks):
+            return tuple(bridge_windows([[t,t,t,t+1] for t in ticks],1,501).values())
+        self.assertEqual(test(10,50,90,140),(1,0,0))
+        self.assertEqual(test(10,50,90,145),(1,1,0))
+        self.assertEqual(test(10,50,90,148),(1,1,1))
+        self.assertEqual(test(10,50,90,0,200),(0,0,0))
+        self.assertEqual(test(10,25,65,160),(0,0,0))
+        self.assertEqual(test(10,70,130,250),(0,0,0))
+
+    def test_source_gap_clock(self):
+        from scripts.renderer_report import source_gaps
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"fixture.csv"
+            header="pid,qpc_frequency,present_start_qpc,swap_chain_index\n"
+            records="".join(f"2,1000,{t},1\n" for t in (100,300,200,500))
+            path.write_text(header+records)
+            result=source_gaps(path,1000,"1",[(1,110),(105,301),(310,499),(400,501)])
+            self.assertEqual(result,dict(source_bracketed=2,source_gap_90=1,source_within_5=2))
+            for hz,pid in ((2000,"1"),(1000,"2")):
+                with self.assertRaises(ValueError):
+                    source_gaps(path,hz,pid,[])
+            path.write_text(header+records+records)
+            with self.assertRaises(ValueError):
+                source_gaps(path,1000,"1",[])
+
+    def test_dx12_fence_bounds(self):
+        from scripts.dx12_residence import stages, dominant
+        raw=[10,80,.2,11,85,86,0,86,88,12]
+        s=stages(raw,False)
+        self.assertEqual((s["submit_to_gpu"],s["fence_observed"],s["post_fence_min"]),(74,70,5))
+        self.assertEqual((s["proxy"],s["reconstruction"]),(1,2))
+        self.assertEqual(dominant(dict(s,after_last_marker=5)),"before_fence_observed")
+        self.assertEqual(dominant(dict(s,after_last_marker=99)),"after_last_marker")
+        probed=stages([*raw,9,71],False)
+        self.assertEqual((probed["dispatch"],probed["prior_queue"],probed["remaining_after_probe"]),(62,60,14))
+        self.assertEqual(stages([*raw,9,10],True)["remaining_after_probe"],74)
+        with self.assertRaises(ValueError):
+            stages([*raw,9,86],True)
+        self.assertNotIn("fence_observed",stages(raw,True))
+        raw[1]=87
+        self.assertEqual(stages(raw,False)["post_fence_min"],0)
+        raw[1]=-1
+        self.assertNotIn("post_fence_min",stages(raw,False))
+        for index,value in [(4,9),(5,84),(6,13),(8,85),(8,float("nan"))]:
+            broken=raw.copy()
+            broken[index]=value
+            with self.assertRaises(ValueError):
+                stages(broken,False)
+
+    def test_dx12_prior_list_overlap(self):
+        from scripts.dx12_residence import queue_overlap
+        current=[10,-1,-1,12,81,82,0,83,84,13,9,78]
+        for first,done,expected in [(2,4,(0,0,66)), (4,34,(0,22,44)),
+                                    (25,27,(13,2,51)), (76,78.1,(64,2,0))]:
+            prev=[1,-1,-1,2,first,first,0,first,done,3]
+            result=queue_overlap(prev,current)
+            self.assertEqual(tuple(result[k] for k in ("previous_wait","previous_span","clear_queue_delay")),expected)
+            self.assertEqual(sum(expected)+3,69)
+            self.assertNotIn("clear_queue_delay",queue_overlap(prev,current[:10]))
+        self.assertFalse(queue_overlap(current,current))
+
+    def test_queue_trace_display_join(self):
+        from scripts.dx12_residence import analyze
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch("scripts.presentation_modes.verify_renderer"):
+            session=Path(tmp)/"trial.json"
+            events=session.with_suffix(".overlay.csv")
+            rows=[[t,t+85,1,t+1,t+87,t+88,0,t+88,t+90,t+2] for t in range(1000,3000,100)]
+            info=dict(qpc_window=[0,6000],qpc_frequency=1000,
+                      hybrid=dict(frames=20,dx12_queue_ms=rows),live_stages_ms=dict(admission=dict(timeouts=1)))
+            session.write_text(json.dumps(info))
+            header="pid,qpc_frequency,present_start_qpc,swap_chain_index,dropped,until_displayed_ms\n"
+            lines=[f"5,1000,{r[-1]},1,0,94\n" for r in rows]
+            events.write_text(header+"".join(lines))
+            result=analyze(session,"dx12")
+            self.assertEqual(result["over_80_dominant"],{"before_fence_observed":20})
+            self.assertEqual(result["steady"]["after_last_marker"]["mean"],6)
+            self.assertEqual(result["over_80_probed"],0)
+            info["hybrid"]["dx12_queue_ms"]=[r+[r[0]-1,r[0]+76] for r in rows]
+            session.write_text(json.dumps(info))
+            result=analyze(session,"dx12")
+            self.assertEqual(result["over_80_prior_majority"],20)
+            self.assertEqual(result["over_80_clear_above_40"],19)
+            self.assertEqual(result["over_80_previous_finished"],19)
+            self.assertEqual(result["over_80_previous_span_above_40"],0)
+            info["hybrid"]["dx12_queue_ms"].reverse()
+            session.write_text(json.dumps(info))
+            self.assertEqual(result,analyze(session,"dx12"))
+            source=session.with_suffix(".csv")
+            source.write_text(header+"".join(lines))
+            bad_source=analyze(session,"dx12")
+            self.assertEqual(bad_source["source_status"],"invalid source timeline")
+            self.assertEqual(bad_source["over_80_source_compared"],0)
+            self.assertEqual(bad_source["matched"],20)
+            source.write_text(header.rstrip()+",render_present_ms\n"+"".join(
+                line.replace("5,1000","8,1000").rstrip()+",80\n" for line in lines))
+            events.write_text(header.rstrip()+",render_present_ms\n"+"".join(
+                line.rstrip()+",90\n" for line in lines))
+            self.assertEqual(analyze(session,"dx12")["over_80_source_above_40"],19)
+            for bad in (lines[3:],lines[::-1],lines+[lines[-1]],[x.replace(",94",",2") for x in lines]):
+                events.write_text(header+"".join(bad))
+                with self.assertRaises(ValueError):
+                    analyze(session,"dx12")
+
+    def test_pending_source_intervals(self):
+        from scripts.dx12_residence import pending_intervals, overlap_ms
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"game.csv"
+            header="pid,qpc_frequency,present_start_qpc,swap_chain_index,render_present_ms\n"
+            lines=["7,1000,10,1,50\n","7,1000,20,1,50\n","7,1000,80,1,12\n"]
+            source.write_text(header+"".join(lines))
+            spans=pending_intervals(source,1000,"5")
+            self.assertEqual(spans,[(10,70),(80,92)])
+            self.assertEqual(overlap_ms(spans,30,85),45)
+            self.assertEqual(overlap_ms(spans,64,46),0)
+            self.assertEqual(overlap_ms(spans,1,9),0)
+            for hz,pid in [(999,"5"),(1000,"7")]:
+                with self.assertRaises(ValueError):
+                    pending_intervals(source,hz,pid)
+            source.write_text(header+"".join(lines[::-1]))
+            with self.assertRaises(ValueError):
+                pending_intervals(source,1000,"5")
+
+    def test_frame_pipeline(self):
+        self.compile_and_run("frame_pipeline")
+
     def test_panel_layout(self):
         if os.name != "nt":
             self.skipTest("Win32 panel")

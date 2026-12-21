@@ -23,19 +23,26 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r14 · SLIP ANGLE](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261219-r14)**
+**[GRAND PRIX r15 · DOUBLE CLUTCH](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r15)**
 
 ```text
-      ╱╱  S L I P   A N G L E  ╱╱    STAGE 14
-     ╱   ░▒▓█  ──────┬──────  █▓▒░      ╲
-    ╱             ╭──┴──╮                ╲
-   ╱    ─────  ▐██│ ▒▓▒ │██▌  ─────       ╲
-  ╱              ╰─┬─┬─╯       ░▒▓██►      ╲
- ╱    X    384     │ │    X2    320 → 384   ╲
-         [ INSERT COIN ]   [ PRESS INSERT ]
+     ░▒▓█  H E X E N   •   S T A G E   1 5  █▓▒░
+       __                                    __
+   ___/  ╲___    D O U B L E  C L U T C H   /  ╲___
+  ╱   ╲__╱   ╲_____________________________╱╲__╱   ╲
+  ╲___╱  ╲___╱                             ╲___╱  ╲___╱
+
+  DX12      ├─ PRESENT ─┤░░ WAIT ░░├─ NEXT FRAME ─►
+  HEXAGON                ├─ LIGHTING ─┤
+                         ▲
+                   FOUND SOME TIME!
 ```
 
-**Night stage. Wet cobbles. One torch.** Swing the camera past a stone archway and watch where the light lands. Hexagon paints the lighting. Oryon tracks the stones as they slide across the screen. The swap chain is your pit crew, rolling the next picture out as soon as Windows frees a slot.
+**Lap 15. Midnight. The pit crew has stolen a stopwatch.** Windows is still finding a place to put the next picture. The old crew waits for the green light. The new crew leans over the wall and yells *“Hexagon! You're up!”*
+
+**DX12 Overlap** lets Hexagon get to work on the next lighting correction while the swap chain is busy. On eligible X2 HDR windows, **Output Auto** does the shifting for you. Press **Insert → System** to see what's actually running. Click a stage on the [new pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel) to tune it.
+
+**Time attack · Clair Obscur** — In our [final six short runs](docs/R15_PIPELINE.md#clair-obscur-admission-and-source-starvation), Overlap delivered **23.30 fresh lighting corrections/s** against Adaptive's **18.70**. The slow end of correction age fell from **106 to 56 ms** at the 95th percentile. Game FPS has its own stopwatch. Big display gaps still happen.
 
 **Choose your machine.** Actually, the cart does that for you. Snapdragon X2 gets two passes at **320 → 384** with **1.35× Boost**. First-generation X gets one **384** pass with **1.75× Boost** for extra punch on a smaller budget. [See the starting grid](docs/SNAPDRAGON_COMPATIBILITY.md). X is a Community Preview.
 
@@ -45,7 +52,7 @@
 - **Try a powerslide.** [Half+](docs/R14_HALF_PLUS.md) moves the previous lighting with the game between neural updates. In six short *Clair Obscur* runs, native Half+ averaged 11.66 fresh corrections/s versus 9.71 at fixed half rate. The game has its own frame clock.
 - **Run a bonus stage without weights.** Open [HexEn-FrameGen.cmd](QUICKSTART.md#standalone-frame-generation) to interpolate whole frames. For enhanced frames, try **Sync frame gen** in Capture. Interpolation adds latency and can leave double edges.
 
-Already driving r13? Bring your model folders along. **No reimport required.**
+Already driving r14? Bring your model folders along. **No reimport required.**
 
 > [!IMPORTANT]
 > **For neural enhancement** · Windows 11 ARM64 on **Snapdragon X2 Elite / Elite Extreme** (Hexagon V81) or **Snapdragon X / X Plus / X Elite** (Hexagon V73 Community Preview), updated Hexagon NPU and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -58,7 +65,7 @@ Flip open a benchmark magazine. CPU lap times. GPU lap times. Where's the key to
 
 On the Snapdragon X2 Elite Extreme, the Hexagon NPU packs [**80 TOPS** of rated INT8 compute](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3). A game can have Adreno screaming down the straight while Hexagon sits in the pits listening to the race on the radio.
 
-**Player 3, you're up.** Adreno draws the game. Hexagon lights a captured frame. Oryon tracks movement and, by default, blends the latest correction. One SoC firing on all pistons! They still share memory and a power budget, so the crew watches frame age, heat and watts as closely as the stopwatch.
+**Player 3, you're up.** Adreno draws the game. Hexagon lights a captured frame. Oryon tracks movement. Adreno or Oryon blends the latest correction. One SoC firing on all pistons! They still share memory and a power budget, so the crew watches frame age, heat and watts as closely as the stopwatch.
 
 <p align="center">
   <a href="docs/images/hexen_grand_prix.svg"><img src="docs/images/hexen_grand_prix.svg" alt="HexEn Grand Prix demo disk 01. An ASCII racer heads into a neon sunset. One player, three engines. Press Insert." width="840" /></a>
@@ -92,7 +99,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 
 ## Stage 2 · Know your controls
 
-**At the wheel.** The [panel](QUICKSTART.md#panel-guide) keeps Effect, Sync, Auto and Split in reach as you change tabs. Right-click a slider to reset it.
+**At the wheel.** Follow the arrows on the [pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel). **Diagnostics → All controls** brings back the detailed tabs. Right-click a slider to reset it.
 
 **Your first mission** is to find a torchlit doorway. Open **Split**, stand half in shadow and toggle **Ctrl+Alt+F8**. Watch the light on the stone. Now whip the camera around. Congratulations, you've found the hard part.
 
@@ -213,7 +220,7 @@ We asked the profiler where the time went. Attention wanted half of it. Even if 
 
 HexEn uses your local DLSS 5 neural rendering weights in an independent image-space pipeline. It sees the captured image. It doesn't have the game's geometry, depth buffer or motion vectors. It doesn't provide frame generation. Hexagon runs inference in every player mode. Windows capture and presentation use graphics resources. Hybrid also uses Adreno shaders for sampling and reconstruction.
 
-Start with the [r14 field guide](docs/README.md) to find player settings, measurements and lab notebooks.
+Start with the [r15 field guide](docs/README.md) to find player settings, measurements and lab notebooks.
 
 - [How the CPU compositor works](docs/COMPOSITOR.md) and [how deadlines and idle power work](docs/NPU_DEADLINES.md)
 - [Attention modes and visual comparisons](docs/ATTENTION_MODES.md) and [temporal behavior](docs/ATTENTION_AND_TEMPORAL.md)

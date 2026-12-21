@@ -190,6 +190,157 @@ def readback_args(arm, profile=False):
     return args
 
 
+RENDERER_TRIALS = {arm: ["--presentation", arm.split("-")[0], *flags]
+                   for arm, flags in (("dx11", []), ("dx12", ["--dx12-reference"]), ("dx12-split", ["--proxy-split"]),
+                                      ("dx11-wake", ["--proxy-wake"]), ("dx12-wake", ["--proxy-wake"]))}
+RENDERER_TRIALS["dx12-direct"] = ["--presentation", "dx12", "--direct-wgc"]
+RENDERER_TRIALS["dx12-direct-split"] = [*RENDERER_TRIALS["dx12-direct"], "--proxy-split"]
+RENDERER_TRIALS["dx12-direct-one"] = [*RENDERER_TRIALS["dx12-direct"], "--readback-stall", "--present-queue", "1"]
+RENDERER_TRIALS["dx12-direct-wake"] = [*RENDERER_TRIALS["dx12-direct"], "--proxy-wake"]
+RENDERER_TRIALS["dx12-direct-high"] = [*RENDERER_TRIALS["dx12-direct"], "--dx12-high"]
+RENDERER_TRIALS["dx12-high"] = [*RENDERER_TRIALS["dx12"], "--dx12-high"]
+RENDERER_TRIALS["dx12-direct-pool1"] = [*RENDERER_TRIALS["dx12-direct"], "--wgc-buffers", "1"]
+RENDERER_TRIALS["dx12-direct-pool1-wake"] = [*RENDERER_TRIALS["dx12-direct-pool1"], "--proxy-wake"]
+RENDERER_TRIALS["dx12-direct-high-wake"] = [*RENDERER_TRIALS["dx12-direct-high"], "--proxy-wake"]
+for _route in ("dx12", "dx12-direct"):
+    for _trial,_flags in (("clock",[]), ("clock-wake",["--proxy-wake"]),
+                          ("stage",["--proxy-stage"]),
+                          ("prime",["--proxy-prime"]), ("prime-split",["--proxy-prime","--proxy-split"])):
+        RENDERER_TRIALS[f"{_route}-{_trial}"]=[*RENDERER_TRIALS[_route],"--capture-clock",*_flags]
+    for _policy in ("paced", "rush"):
+        RENDERER_TRIALS[f"{_route}-{_policy}"] = [*RENDERER_TRIALS[_route], f"--dx12-{_policy}"]
+
+
+PASSTHROUGH = {"blit":"blits", "draw":"plain_draws", "proxy":"proxy_only"}
+
+
+def passthrough_control(arm):
+    return next((field for tag,field in PASSTHROUGH.items() if tag in arm.split("-")),None) if arm in RENDERER_TRIALS else None
+
+
+for _tag in ("", "-blit", "-draw", "-proxy"):
+    for _suffix in ("", "-isolated", "-isolated-high"):
+        _flags = (["--dx12-"+_tag[1:]] if _tag else [])
+        if _suffix:
+            _flags.append("--dx12-isolate")
+        if _suffix.endswith("-high"):
+            _flags.append("--dx12-high")
+        RENDERER_TRIALS["dx12-direct-clock"+_tag+_suffix] = [
+            *RENDERER_TRIALS["dx12-direct"], "--capture-clock", *_flags]
+
+
+RENDERER_TRIALS["dx12-direct-clock-hwnd"] = [*RENDERER_TRIALS["dx12-direct-clock"], "--dx12-hwnd"]
+for _variant in ("split","compute","adaptive","backoff","predict","overlap"):
+    RENDERER_TRIALS["dx12-direct-clock-"+_variant] = [
+        *RENDERER_TRIALS["dx12-direct-clock"], "--proxy-split" if _variant=="split" else "--dx12-"+_variant]
+
+for _base in ("dx12-direct-clock", "dx12-direct-clock-isolated"):
+    for _tail, _options in (("-above", ["--dx12-above"]),
+                            ("-zero", ["--opaque-immediate"]),
+                            ("-one", ["--readback-stall", "--present-queue", "1"]),
+                            ("-zero-one", ["--opaque-immediate", "--readback-stall", "--present-queue", "1"])):
+        RENDERER_TRIALS[_base+_tail] = [*RENDERER_TRIALS[_base], *_options]
+
+
+def verify_renderer(info, arm):
+    h = info["hybrid"]
+    backend = arm.split("-")[0]
+    # A queue timeout is a measured failure. Keep the slow run in the
+    # comparison, flag it in the summary and never retry it as a focus loss.
+    gate = info["live_stages_ms"]["admission"]
+    depth = 1 if arm.endswith("-one") else 2
+    buffers = 1 if "-pool1" in arm else 2
+    if info["live_stages_ms"].get("capture_buffers",2)!=buffers or info.get("wgc_buffers",2)!=buffers:
+        raise ValueError("Unexpected WGC pool depth")
+    immediate = "-zero" in arm
+    if not (info["present_queue"] == depth and gate["attached"] and info["present_sync_interval"] == int(not immediate) and
+            bool(info.get("opaque_immediate")) == immediate and not info.get("opaque_flush")):
+        raise ValueError("Wrong renderer queue")
+    direct = "-direct" in arm
+    isolated = "-isolated" in arm
+    if info.get("gpu_above",False) != arm.endswith("-above"):
+        raise ValueError("Unexpected WDDM scheduling class")
+    overlap=arm.endswith("-overlap")
+    if info.get("all_slot_waits",False)!=overlap:
+        raise ValueError("Unexpected slot overlap policy")
+    predict=overlap or arm.endswith("-predict")
+    backoff=predict or arm.endswith("-backoff")
+    adaptive=backoff or arm.endswith("-adaptive")
+    if info.get("predictive",False)!=predict or info.get("long_backoff",False)!=backoff:
+        raise ValueError("Unexpected admission policy")
+    if info.get("adaptive_proxy",False)!=adaptive:
+        raise ValueError("Unexpected adaptive proxy mode")
+    if adaptive:
+        stats=h["balance"]
+        if backoff and (stats["max_hold"] not in (0,36,72,144) or
+                        not 0<=stats["extensions"]<=gate["timeouts"]):
+            raise ValueError("Inconsistent timeout backoff")
+        if backoff and not predict and stats["forecasts"]:
+            raise ValueError("Unexpected slot forecast")
+        if predict and (not stats["forecasts"] or
+                not 0<=stats["hits"]<=stats["pressure"]<=stats["forecasts"] or
+                not stats["hits"]<=stats["late_slots"]<=stats["forecasts"] or
+                not 0<=stats["withheld"]<=gate["timeouts"] or
+                not 0<=h["slot_offers"]<=h["slot_prepared"]<=h["slot_wakes"]<=h["slot_checks"]<=stats["forecasts" if overlap else "pressure"]):
+            raise ValueError("Inconsistent predictive admission")
+        if (stats["unavailable"] or stats["graphics"]+stats["compute"]!=h["direct_inputs"] or
+                not stats["graphics"] or len(stats["observations"])!=2 or
+                any(not 0<=n<=stats[k] for n,k in zip(stats["observations"],("graphics","compute"))) or
+                stats["kept"]+stats["rejected"]>stats["trials"] or
+                stats.get("timeout_exits",0)>gate["timeouts"]):
+            raise ValueError("Incomplete adaptive proxy run")
+    if (h.get("isolated_queue",False)!=isolated or
+            (isolated and h.get("capture_queue_priority")!=0)):
+        raise ValueError("Unexpected 11on12 queue topology")
+    control=passthrough_control(arm)
+    if any(h.get(field,0)!=(h["frames"] if field==control else 0) for field in PASSTHROUGH.values()):
+        raise ValueError("Mixed or missing passthrough draws")
+    if control:
+        if (h["unedited"]!=h["frames"] or h["mapped"] or h["offers"] or h["gpu_refinements"] or
+                h["submitted"]!=(h["frames"] if control=="proxy_only" else 0) or
+                info["counters"]["npu_calls"] or info["overall"]["fresh_corrections"] or info["overall"]["qnn_ms_med"]):
+            raise ValueError("Unexpected work in passthrough")
+    elif h["frames"]<=h["unedited"] or not h["gpu_refinements"]:
+        raise ValueError("Missing reconstruction")
+    stage = arm.endswith("-stage")
+    prime = "-prime" in arm or stage
+    clock = prime or "-clock" in arm
+    if info.get("proxy_prime",False)!=prime or info.get("capture_clock",False)!=clock:
+        raise ValueError("Unexpected capture timing or preparation policy")
+    if clock and len(h.get("capture_clock_ms",[])) < .95 * h["frames"]:
+        raise ValueError("Missing capture readiness clocks")
+    if prime and not (h.get("slot_checks",0)>0 and
+                      0<=h["slot_offers"]<=h["slot_prepared"]<=h["slot_wakes"]<=h["slot_checks"]):
+        raise ValueError("Missing or inconsistent proxy preparation counters")
+    if info.get("proxy_stage",False)!=stage or (stage and
+            (h["early_offers"] or not 0<=h["staged_used"]<=h["staged_pairs"]<=h["early_wakes"])):
+        raise ValueError("Unexpected staged proxy handoff")
+    policy = arm.rsplit("-",1)[-1] if arm.endswith(("-paced","-rush")) else "off"
+    counters = h.get("submission", {})
+    if info.get("dx12_schedule","off") != policy:
+        raise ValueError("Unexpected DX12 submission schedule")
+    if policy != "off":
+        if (not 0 < counters.get("checks",0) <= h["frames"] or
+                not 0 <= counters["pending"] <= counters["checks"] or
+                not 0 <= counters["delayed"] + counters["splits"] <= counters["hot"] <= counters["checks"] or
+                counters["splits" if policy=="paced" else "delayed"]):
+            raise ValueError("Missing or inconsistent submission scheduling")
+    if not (h.get("dx12_priority",0) == (100 if "-high" in arm else 0) and
+            info.get("direct_wgc", False) == direct and
+            (not direct or (h["direct_inputs"] >= h["frames"] and not h["dx12_input_bytes"] and not h["local_copies"])) and
+            info["hybrid_early"] == (prime or adaptive or arm.endswith(("-wake", "-split","-compute"))) and
+            info.get("split_proxy", False) == (adaptive or arm.endswith(("-split","-compute"))) and
+            info.get("compute_proxy", False) == arm.endswith("-compute") and
+            info.get("hwnd_flip", False) == arm.endswith("-hwnd") and
+            info["presentation"] == backend.upper() and not info["dx12_failed"] and
+            h["frames"] >= 20 and not h["cpu_frames"] and
+            h["dx12_frames"] == (h["frames"] if backend == "dx12" else 0) and
+            info["opaque_frames"] == info["overall"]["overlay_presents_ok"] and not info["opaque_fallbacks"] and
+            info["config"]["native_mode"] and info["config"]["hdr_active"] and
+            info["capture"]["actual"] == "Window WGC" and info["effect_rate"] == "full"):
+        raise ValueError("Renderer comparison fell back or missed reconstruction")
+
+
 def trial_order(arms, index):
     """Mirror each pair, then rotate by two to spread warm-up and late slowdown."""
     offset = (2 * (index // 2)) % len(arms)

@@ -1,4 +1,4 @@
-# HexEn r14 · Slip Angle field guide
+# HexEn r15 · Double Clutch field guide
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -8,6 +8,8 @@ For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
 
 ## Play and troubleshoot
+
+- [Follow a frame through the pipeline and check DX12 Overlap](R15_PIPELINE.md)
 
 - [How a captured frame becomes a neural correction](HEXEN_PROJECT_BRIEF.md)
 - [Import authorized local weights and choose a bundle](BYO_DLSS5_GUIDE.md)

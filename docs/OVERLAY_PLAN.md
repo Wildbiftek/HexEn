@@ -1,6 +1,8 @@
 # HexEn panel and overlay behavior
 
-**Capture tab.** In r14, Output Auto selects the compositor and swap chain separately. Compatible selects the padded CPU path. The live readout distinguishes CPU from Hybrid and exact-size opaque DXGI from padded output. Windows controls hardware plane promotion. Quality is the default. Adaptive and Half+ expose Prediction and the actual update interval. A loaded V81 motion bundle adds a Tiles control in eligible modes. See the [hardware gates](SNAPDRAGON_COMPATIBILITY.md). See [player controls](../QUICKSTART.md#neural-rate-and-prediction).
+**r15 Double Clutch.** [The native pipeline panel](R15_PIPELINE.md) is now the enhancement player's front page. Stage selection opens the inspector. System selects the renderer, Diagnostics opens the detailed editors and Insert opens standalone controls. The older tab map below describes the detailed controls.
+
+**Capture tab.** Output Auto selects DX12 Overlap for qualifying HDR Hybrid windows and otherwise checks DX11 composition and presentation separately. Compatible selects the padded CPU path. The live readout distinguishes CPU from Hybrid and exact-size opaque DXGI from padded output. Windows controls hardware plane promotion. Quality is the default. Adaptive and Half+ expose Prediction and the actual update interval. A loaded V81 motion bundle adds a Tiles control in eligible modes. See the [hardware gates](SNAPDRAGON_COMPATIBILITY.md). See [player controls](../QUICKSTART.md#neural-rate-and-prediction).
 
 **When adding modes.** Keep the selectable states, transition logic and short display labels in [presentation_policy.hpp](../native/presentation_policy.hpp). Use the worker's active state in the readout. Exercise the option in the native panel click test, check the output eligibility matrix and update the player manual. Benchmark-only overrides stay out of the normal cycle.
 

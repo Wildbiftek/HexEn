@@ -1,13 +1,13 @@
-# Building and publishing HexEn · r14 Slip Angle
+# Building and publishing HexEn · r15 Double Clutch
 
 Start with the [player manual](QUICKSTART.md) for an extracted ZIP.
 The portable includes the ARM64 overlay and conversion tool. The source
 checkout adds tests and experimental tools. The normal build supports
-Hybrid GPU and `--opaque-dxgi` without the optional Windows presentation
+DX12 Overlap, DX11 Hybrid and `--opaque-dxgi` without the optional Windows presentation
 headers. Keep the [scanout lab](docs/R13_DISPLAY_LAB.md#reproduction)
 and locally installed models out of release assets.
 
-### r14 release check
+### r15 release check
 
 1. Verify the source commit, run the unit suite and the health checks,
    then build in a fresh location with `--rebuild-native --zip`. The

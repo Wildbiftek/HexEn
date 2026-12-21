@@ -389,6 +389,8 @@ def parser():
     p.add_argument("--tolerance",type=float,default=.25)
     p.add_argument("--rail",choices=["auto","NPU","SOC"],default="auto")
     action = p.add_mutually_exclusive_group()
+    action.add_argument("--screen-renderers",type=Path,metavar="RUN_DIRECTORY",
+                        help="Audit a matched pace_dx11 renderer run. Never installs a graphics policy.")
     action.add_argument("--screen-display",type=Path,metavar="RUN_DIRECTORY",
                         help="Summarize a synthetic display_lab series without loading models or installing a profile")
     action.add_argument("--install",action="store_true",help="Use qualified measurements in Auto after restarting")
@@ -562,8 +564,51 @@ def pan_table(report):
     return "\n".join(lines)
 
 
+def screen_renderers(folder):
+    """Screen submission and freshness only. These clocks cannot establish scanout latency."""
+    report=json.loads((folder/"summary.json").read_bytes())
+    arms=report["samples"]
+    from scripts.presentation_modes import RENDERER_TRIALS, verify_renderer
+    allowed=set(RENDERER_TRIALS)
+    if not 2<=len(arms) or not set(arms)<=allowed or not {"dx11","dx11-wake"}.intersection(arms):
+        raise ValueError("Include a DX11 control and only renderer arms")
+    counts={len(samples) for samples in arms.values()}
+    if len(counts)!=1 or min(counts)<2 or len({report["players"][key] for key in arms})!=1:
+        raise ValueError("Need matched repeated runs of one executable")
+    common=None
+    rows={}
+    for arm,samples in arms.items():
+        for i,row in enumerate(samples):
+            record=json.loads((folder/f"{i}-{arm}.json").read_bytes())
+            h=record["hybrid"]
+            verify_renderer(record,arm)
+            gate=record["live_stages_ms"]["admission"]
+            if gate["timeouts"] or gate["fallback"]:
+                raise ValueError(f"Presentation failure for {arm} round {i}")
+            if (row["frames"]!=h["frames"] or record["capture"]["retries"]):
+                raise ValueError(f"Unqualified or mixed renderer for {arm} round {i}")
+            scope=(record["hardware"],record["resolution"],record["config"],record["pipeline_key"],
+                   record["capture"]["actual"],record["effect_rate"],record.get("camera_fov",0),
+                   len((h.get("dx12_queue_ms") or [[]])[0]),record.get("capture_clock",False))
+            if common is not None and scope!=common:
+                raise ValueError("Mismatched device, bundle, scene settings or motion")
+            common=scope
+        fields=("target_p99","overlay_gap_p95_ms","overlay_gap_p99_ms","correction_age_p95_ms",
+                "fresh_corrections_per_s","cpu_cores","dx12_busy","early_offers")
+        rows[arm]={k:round(statistics.median(s[k] for s in samples),3) for k in fields}
+        rows[arm]["worst_p99_ms"]=round(max(s["overlay_gap_p99_ms"] for s in samples),3)
+    return dict(scene=report["scene"],panel=report.get("panel","hidden"),pulse=report.get("pulse",0),
+                shader=report.get("shader",0),family=report.get("family"),rounds=min(counts),
+                seconds=report["seconds"],hardware=common[0],
+                size=common[1],preset=common[2]["preset"],pipeline_key=common[3],median=rows,
+                installable=False,scope="Synthetic target and overlay submissions only")
+
+
 def main():
     args=parser().parse_args()
+    if args.screen_renderers:
+        print(json.dumps(screen_renderers(args.screen_renderers),indent=2,allow_nan=False))
+        return
     if args.screen_display:
         from scripts.display_report import analyze
         print(json.dumps(analyze(args.screen_display),indent=2,allow_nan=False))

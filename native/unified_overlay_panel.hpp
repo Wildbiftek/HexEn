@@ -1,5 +1,5 @@
 #pragma once
-#include "presentation_policy.hpp"
+#include "frame_pipeline.hpp"
 
 // Sleek Interactive Real-Time 1x & 2x Ladder + Model Family Switcher Control Panel for Universal Hexagon Overlay.
 // Features:
@@ -112,6 +112,7 @@ inline int lens_preset(const std::vector<LadderPreset>& presets,int selected) {
 }
 
 struct PanelHooks {
+    bool standalone=false;
     LensFeed* lens_feed=nullptr;
     int folded_strips=startup_folds(0);
     std::function<void(int)> save_folds;
@@ -129,6 +130,7 @@ struct PanelHooks {
     std::function<void()> cycle_boost;
     std::function<int()> get_split;
     std::function<void()> cycle_split;
+    std::function<void(int)> set_split;
     std::function<int()> get_family;
     std::function<void(int)> set_family;
     std::function<int()> get_preset;
@@ -145,7 +147,12 @@ struct PanelHooks {
     std::function<hexen::Output()> output;
     std::function<std::string()> active_output;
     std::function<bool()> gpu_active;
-    std::function<void()> toggle_output;
+    std::function<void()> toggle_output, switch_player;
+    std::function<void(hexen::Output)> set_renderer;
+    std::function<std::string()> renderer_reason;
+    std::function<void(hexen::Rate)> set_rate;
+    std::function<int()> camera_fov;
+    std::function<void()> cycle_camera;
     std::function<bool()> can_auto_output,can_frame_gen,can_hdr;
     std::function<bool()> can_refine, refine_tiles;
     std::function<void()> toggle_tiles;
@@ -200,6 +207,9 @@ public:
                 bool show_initially, int init_x = 24, int init_y = 24,
                 HWND owner_hwnd = nullptr, bool stop_timer_when_hidden = true,
                 bool start_mini = false, bool start_compact = false) {
+        classic_=false;
+        selected_=Step::Rate;
+        tab_=0;
         presets_ = presets;
         page_=BtnKind::Presets;
         families_ = families;
@@ -260,6 +270,7 @@ public:
     }
 
     void destroy() {
+        dashboard_surface_.release();
         lens_.destroy();
         marquee_.destroy();
         if (hwnd_) {
@@ -282,7 +293,7 @@ public:
     void show(bool vis) {
         if (!hwnd_) return;
         if (vis && !visible_) {
-            folded_=startup_folds(folded_,hooks_.get_enabled && hooks_.get_enabled());
+            folded_=hooks_.standalone?3:startup_folds(folded_,hooks_.get_enabled && hooks_.get_enabled());
             lens_.scale=1;
             lens_.set_docked(true);
             reflow();
@@ -426,7 +437,7 @@ private:
         if(hooks_.save_folds) hooks_.save_folds(folded_);
     }
     bool shows_power() const {
-        return mini_mode_ || marquee_.shown() || (!compact_ && page_==BtnKind::Tools);
+        return dashboard() || mini_mode_ || marquee_.shown() || (!compact_ && page_==BtnKind::Tools);
     }
     void update_strips() {
         if (!marquee_.shown() && !lens_.shown()) return;
@@ -487,7 +498,8 @@ private:
             LensShape::fit(panel_w_,lens_.scale,area.right-area.left,lens_room(area));
         const int overhang=glass.cx ? LensShape::anchor(glass.cx)-panel_w_/2 : 0;
         const int right=glass.cx ? glass.cx-panel_w_-overhang : 0;
-        const int keep=mini_mode_ ? panel_h_ : restore ? panel_h_+reserved_tail() : parked_h;
+        const int keep=mini_mode_ ? panel_h_ : restore ? panel_h_+reserved_tail() :
+            dashboard()?MulDiv(panel_h_,60,logical_h_):parked_h;
         r.left=std::max(area.left+std::max(0,overhang),std::min(r.left,area.right-panel_w_-std::max(0,right)));
         r.top=std::max(area.top+glass.cy,std::min(r.top,area.bottom-keep));
         r.right=r.left+panel_w_;
@@ -530,7 +542,7 @@ private:
     static constexpr UINT_PTR kRefreshTimerId = 201;
 
     enum class BtnKind {
-        Close, InputHistory,
+        Close, InputHistory, Navigate, Dashboard,
         ToggleMini,
         Compact, FoldStrip, DockLens, Raise, StepPreset, CurrentPreset, Presets, Image, Capture, CaptureAction, WindowInterval,
         Slider, ResetImage, StoreImage, RestoreImage,
@@ -577,10 +589,18 @@ private:
         std::string sub;
     };
 
+    #include "pipeline_panel.hpp"
+
     void layout_buttons() {
+        if (dashboard()) { layout_dashboard(); return; }
         info_top_=0;
         layout_controls();
         if(mini_mode_) return;
+        if(hooks_.set_renderer) {
+            buttons_.erase(std::remove_if(buttons_.begin(),buttons_.end(),
+                [](const Button& b){return b.kind==BtnKind::Models;}),buttons_.end());
+            buttons_.push_back({{63,5,160,29},BtnKind::Dashboard,0,"Pipeline",""});
+        }
         for(auto& b:buttons_) if(b.rc.top>=grip_top) OffsetRect(&b.rc,0,grip_h);
         for(auto& h:headings_) h.first+=grip_h;
         if(!IsRectEmpty(&rc_deadline_status_)) OffsetRect(&rc_deadline_status_,0,grip_h);
@@ -947,6 +967,14 @@ private:
         if (idx < 0 || idx >= int(buttons_.size())) return;
         const auto b = buttons_[size_t(idx)];
         switch (b.kind) {
+            case BtnKind::Dashboard: classic_=false;page_=BtnKind::Presets;reflow();return;
+            case BtnKind::Navigate: {
+                auto action=navigation_.at(b.param);
+                action();
+                last_paint_sig_.clear();
+                repaint();
+                return;
+            }
             case BtnKind::InputHistory:
                 if(b.param==history_map) { history_map_visible_=!history_map_visible_; reflow(); return; }
                 if(hooks_.get_history && hooks_.set_history) {
@@ -1187,11 +1215,11 @@ private:
         if (param==9) return 75;
         return param>=7 ? -hi : param>=5 ? 20 : param==0 ? 10 : 0;
     }
-    int track_left(const Button& b) const { return b.rc.left + ((b.param>=5 && b.param<=8) ? 58 : compact_ ? 66 : 112); }
+    int track_left(const Button& b) const { if(dashboard()) return b.rc.left; return b.rc.left + ((b.param>=5 && b.param<=8) ? 58 : compact_ ? 66 : 112); }
     void update_drag(int x) {
         if (drag_<0 || drag_>=int(buttons_.size())) return;
         const auto& b=buttons_[size_t(drag_)];
-        const int left=track_left(b), width=b.rc.right-48-left;
+        const int left=track_left(b), width=std::max(1,int(b.rc.right)-(dashboard()?0:48)-left);
         const int hi=slider_max(b.param,pending_focus_), minval=slider_min(b.param,hi);
         apply_slider(b,minval+MulDiv(std::clamp(x-left,0,width),hi-minval,width));
     }
@@ -1346,7 +1374,14 @@ private:
         if(hooks_.can_hdr && !hooks_.can_hdr()) signature+="|noHDR";
         if (page_==BtnKind::Capture && hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
         if (page_==BtnKind::Capture && hooks_.predict_effect && hooks_.predict_effect()) signature+="|predict";
-        if (page_==BtnKind::Capture && hooks_.output) {
+        if (dashboard()) {
+            signature+=tel.capture_status+tel.capture_detail;
+            if(hooks_.predict_effect && hooks_.predict_effect()) signature+="|predict";
+            if(hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
+            if(hooks_.refine_tiles && hooks_.refine_tiles()) signature+="|tiles";
+            if(hooks_.active_output)signature+=hooks_.active_output();
+        }
+        if ((dashboard() || page_==BtnKind::Capture) && hooks_.output) {
             signature+=std::string("|out")+hexen::output_name(hooks_.output());
             if (hooks_.active_output) signature+=hooks_.active_output();
             if (hooks_.effect_rate) signature+=hexen::update_label(hooks_.effect_rate());
@@ -1377,6 +1412,7 @@ private:
     }
 
     void paint(HDC screen_dc) {
+        if(dashboard()){paint_dashboard(screen_dc);return;}
         HDC dc = CreateCompatibleDC(screen_dc);
         HBITMAP bmp = CreateCompatibleBitmap(screen_dc, panel_w_, panel_h_);
         HGDIOBJ old_bmp = SelectObject(dc, bmp);
@@ -2231,19 +2267,22 @@ private:
                 if (self->mini_mode_) {
                     return (self->hit_test(pt) < 0) ? HTCAPTION : HTCLIENT;
                 }
-                if (pt.y >= 0 && pt.y < parked_h && self->hit_test(pt) < 0) {
+                if (pt.y >= 0 && pt.y < (self->dashboard()?MulDiv(self->panel_h_,51,self->logical_h_):parked_h) && self->hit_test(pt) < 0) {
                     return HTCAPTION; // Drag anywhere in title bar
                 }
                 return HTCLIENT;
             }
             case WM_NCLBUTTONDBLCLK:
-                if (wp == HTCAPTION) {
+                if (wp == HTCAPTION && !self->hooks_.standalone) {
                     const bool nm = !self->mini_mode_;
                     self->set_mini_mode(nm);
                     if (self->hooks_.set_mini) self->hooks_.set_mini(nm);
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wp, lp);
+            case WM_DPICHANGED:
+                if(self->dashboard()) self->reflow();
+                return 0;
             case WM_MOUSEMOVE: {
                 POINT pt{short(LOWORD(lp)), short(HIWORD(lp))};
                 if (self->drag_>=0) { self->update_drag(pt.x); return 0; }
@@ -2323,7 +2362,7 @@ private:
                             self->hooks_.on_visible_tick();
                         }
                         self->update_strips();
-                        if (!self->compact_ && !self->mini_mode_ && self->page_==BtnKind::Capture &&
+                        if (!self->dashboard() && !self->compact_ && !self->mini_mode_ && self->page_==BtnKind::Capture &&
                             ((self->hooks_.get_sync && self->capture_sync_layout_!=self->hooks_.get_sync()) ||
                              self->capture_tiles_layout_!=self->tiles_available()))
                             self->reflow();

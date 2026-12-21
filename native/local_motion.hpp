@@ -7,6 +7,7 @@
 #include <vector>
 #include "returnal_fast_pool.hpp"
 #include "motion_field.hpp"
+#include "camera_alignment.hpp"
 
 namespace universal_teacher {
 
@@ -90,7 +91,7 @@ class LocalMotion {
     // sample row covers four consecutive RGB pixels with three vector loads.
     static bool match(const float* ref, const float* cur, int stride,
                       int gx, int gy, float& rx, float& ry, float* out_base = nullptr,
-                      bool allow_zero_subpx = true) {
+                      bool allow_zero_subpx = true, int seed_x=0,int seed_y=0) {
         float32x4_t samples[12];
         const int offsets[] = {2*stride+6, 5*stride+27, 10*stride+6, 13*stride+27};
         for (int i=0; i<4; ++i)
@@ -120,6 +121,9 @@ class LocalMotion {
             if (v<best) { second=best; best=v; bx=x; by=y; }
             else second=std::min(second,v);
         };
+        // Camera proposes a source offset. Local evidence must still win
+        // against the baseline and stationary foreground, including ties.
+        if(seed_x || seed_y) test(seed_x,seed_y);
         test(gx,gy);  // Stationary foreground during a camera pan.
         if (best > 0.001f) {
             for (int y=-8;y<=8;y+=4)
@@ -267,7 +271,8 @@ public:
 
     bool build(const std::vector<float>& ref,const std::vector<float>& delta,
                ProxyView cur,int w,int h,int gx,int gy,returnal_fast::ThreadPool& pool,
-               double key=0,double now=0,hexen::motion::Batch* network=nullptr) {
+               double key=0,double now=0,hexen::motion::Batch* network=nullptr,
+               const hexen::camera::Rotation* camera=nullptr) {
         blocks_=traced_=0;
         const bool history=key>0 && stamp_==now && now>key && now-key<=150 && w==width_ && h==height_;
         if (w<48 || h<48 || ref.size()!=size_t(w)*h*3 || delta.size()!=ref.size() ||
@@ -292,7 +297,15 @@ public:
                     const auto* target=cur.data()+((y+gy)*stride+3*(x+gx));
                     float rx=0.f, ry=0.f, base=0.f;
                     auto& cell = grid_[size_t(s)*size_t(cols)+size_t(tx)];
-                    if (match(ref.data()+i,target,stride,gx,gy,rx,ry,&base,(gx != 0 || gy != 0))) {
+                    int sx=0,sy=0;
+                    if(camera) {
+                        const float u=x+(tile-1)*.5f,v=y+(tile-1)*.5f;
+                        auto q=camera->source(u+gx,v+gy);
+                        if(std::abs(q.x-u)<=8 && std::abs(q.y-v)<=8) {
+                            sx=int(std::round(q.x-u)); sy=int(std::round(q.y-v));
+                        }
+                    }
+                    if (match(ref.data()+i,target,stride,gx,gy,rx,ry,&base,(gx != 0 || gy != 0),sx,sy)) {
                         cell = {rx, ry, base, 1};
                     } else if (base >= 48*0.014f) {
                         cell = {0.f, 0.f, base, 2};

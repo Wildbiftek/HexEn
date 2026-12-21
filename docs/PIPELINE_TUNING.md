@@ -1,5 +1,12 @@
 # Calibrating Auto on the local machine
 
+**r15 renderer screening.** Use `--screen-renderers <run-directory>` on paired graphics trials from `scripts.pace_dx11`. The report checks device, player, configuration and effective routes. Graphics results stay separate from installed neural quality profiles. [Reproduction commands](R15_PIPELINE.md#reproduce-from-the-source-checkout).
+
+For paired `pace_game` or `pace_dx11` runs with `--display-events`, use
+`python -m scripts.renderer_report <run-directory>`. This diagnostic retains
+timeouts and reports Windows display events separately from submissions.
+The tuning screen rejects presentation failures even after the queue recovers.
+
 **What Auto selects.** A calibration chooses from installed neural workloads. The optional Hybrid presenter requires a manually selected pair. Disable Auto when comparing the [two Hybrid presenters](../QUICKSTART.md#opaque-dxgi).
 
 The [r13 display lab](R13_DISPLAY_LAB.md) adds a separate, model-free

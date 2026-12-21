@@ -5,17 +5,53 @@
 
 // Include in the player after the DXGI/WinRT helpers. The capture thread
 // alone owns the immediate context and all resources in this object.
+#include "dx12_hybrid.hpp"
 struct HybridStats {
+    hexen::ProxyRouter::Stats balance;
+    hexen::SubmissionWindow::Stats window;
+    Dx12QueueTrace::Rows queue_rows;
+    // QPC milliseconds: stable WGC callback (zero if ambiguous), drain
+    // start/end and CPU Present. No additional GPU work for these clocks.
+    std::vector<std::array<double,4>> capture_clock;
+    double seen_callback=0, slot_work_ms=0;
+    uint64_t slot_checks=0, slot_wakes=0, slot_prepared=0, slot_offers=0;
+    uint64_t staged_pairs=0, staged_used=0;
+    int queue_priority=0;
+    bool isolated=false;
+    int capture_priority=0;
+    uint64_t blits=0,plain_draws=0,proxy_only=0;
+    uint64_t overlap_frames=0, dx12_frames=0, dx12_bytes=0, dx12_pressure=0, direct_inputs=0;
     uint64_t frames = 0, submitted = 0, mapped = 0, skipped = 0, stale = 0, unedited = 0;
     uint64_t offers = 0, duplicate = 0, regional = 0, blocked = 0, masked = 0, copies = 0;
     uint64_t checked = 0, mismatches = 0, samples = 0, fallback = 0;
     uint64_t deferred=0, predicted=0, reused=0, settled=0, refinements=0;
     float worst = 0;
+    uint64_t camera_attempts=0,camera_fits=0;
     uint64_t faded=0, refined=0, phase_fits=0;
     uint64_t early_offers=0, early_wakes=0;
     std::string reason;
     Json report() const {
-        return {{"frames", frames},
+        return {{"dx12_queue_ms",queue_rows},{"dx12_priority",queue_priority},
+                {"balance",{{"graphics",balance.graphics},{"compute",balance.compute},
+                            {"trials",balance.trials},{"kept",balance.kept},{"rejected",balance.rejected},
+                            {"quiet",balance.quiet},{"slow",balance.slow},{"resets",balance.resets},
+                            {"no_gain",balance.no_gain},{"lost_cadence",balance.lost_cadence},
+                            {"extensions",balance.extensions},{"held",balance.held},{"max_hold",balance.max_hold},
+                            {"forecasts",balance.forecasts},{"pressure",balance.pressure},{"hits",balance.hits},
+                            {"late_slots",balance.late_slots},{"withheld",balance.withheld},
+                            {"timeout_exits",balance.timeout_exits},{"initial_wait_ms",balance.initial_wait},
+                            {"initial_period_ms",balance.initial_period},
+                            {"unavailable",balance.unavailable},{"observations",balance.observations},
+                            {"wait_ms",balance.wait_ms}}},
+                {"isolated_queue",isolated},{"capture_queue_priority",capture_priority},
+                {"blits",blits},{"plain_draws",plain_draws},{"proxy_only",proxy_only},
+                {"capture_clock_ms",capture_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
+                {"staged_pairs",staged_pairs},{"staged_used",staged_used},
+                {"slot_prepared",slot_prepared},{"slot_offers",slot_offers},{"slot_work_ms",slot_work_ms},
+                {"submission",{{"checks",window.checks},{"pending",window.pending},{"hot",window.hot},
+                               {"delayed",window.delayed},{"splits",window.splits},{"misses",window.misses},
+                               {"total_ms",window.total_ms},{"max_ms",window.max_ms}}},
+                {"dx12_frames",dx12_frames},{"dx12_input_bytes",dx12_bytes},{"direct_inputs",direct_inputs},{"dx12_busy",dx12_pressure},{"frames", frames},
                 {"submitted", submitted},
                 {"mapped", mapped},
                 {"skipped", skipped},
@@ -30,7 +66,7 @@ struct HybridStats {
                 {"duplicate", duplicate},
                 {"regional_recoveries", regional},
                 {"pan_refinements", refined},
-                {"pan_phase_fits", phase_fits},
+                {"pan_phase_fits", phase_fits},{"camera_attempts",camera_attempts},{"camera_fits",camera_fits},
                 {"regional_rejects", blocked},
                 {"masked_cells", masked},
                 {"local_copies", copies},
@@ -67,6 +103,7 @@ struct LiveHybrid {
         View view;
         std::vector<__fp16> data;
     };
+    Dx12Hybrid* dx=nullptr;
     ID3D11Device* device;
     ID3D11DeviceContext* ctx;
     HybridStats& stats;
@@ -76,7 +113,24 @@ struct LiveHybrid {
     Tex compact, owned, flow;
     Target flow_target;
     View flow_view;
-    double sampled_at=0;
+    double sampled_at=0,dx_lead=-1;
+    bool capture(ID3D11Texture2D* input,double stamp,double capture_lead,Dx12Hybrid::Lease* lease=nullptr) {
+        if(!dx) { sample(input,stamp,capture_lead); return true; }
+        if(!dx->begin(input,cx,cy,lease)) {++stats.dx12_pressure;return false;}
+        // Discard unread history only for the retired slot we just acquired.
+        ring[dx->pending].stamp=0;
+        if(dx->split_proxy)
+            dx->render(nullptr,Settings{width,height,width,height,0,1,white,1},Alignment{},false,false,
+                       nullptr,nullptr,true);
+        sampled_at=stamp;
+        dx_lead=capture_lead;
+        if (dx->interop) ++stats.direct_inputs;
+        else {
+            ++stats.copies;
+            stats.dx12_bytes+=uint64_t(width)*height*8;
+        }
+        return true;
+    }
     Target compact_target;
     View compact_view, owned_view, source;
     Grid guide, edit;
@@ -97,6 +151,7 @@ struct LiveHybrid {
     const std::vector<float>* generated=nullptr;
     bool awaiting_settle=false;
     std::vector<float> first, second, check1, check2;
+    hexen::ProxyStage staged;
     int width = 0, height = 0, cx = 0, cy = 0, preset = -1, family = -1;
     uint64_t generation = 0;
     float white = 0;
@@ -130,20 +185,18 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    void compile_shaders() {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
-        HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // Returned blobs keep their COM vtables in the compiler module.
+        static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dll)
             throw std::runtime_error("No system D3DCompiler 47");
-        struct Release {
-            HMODULE h;
-            ~Release() { FreeLibrary(h); }
-        } release{dll};
         auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(dll, "D3DCompile"));
         if (!compile)
             throw std::runtime_error("No D3DCompile");
         auto build = [&](const char* entry, const char* profile) {
-            D3D_SHADER_MACRO defines[] = {{"HEXEN_LIVE", "1"}, {nullptr, nullptr}};
+            D3D_SHADER_MACRO defines[] = {{"HEXEN_LIVE", "1"},
+                {profile[0]=='c'?"HEXEN_COMPUTE_PROXY":nullptr,"1"}, {nullptr, nullptr}};
             ComPtr<ID3DBlob> shader, error;
             HRESULT hr = compile(
                 hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defines, nullptr, entry, profile,
@@ -154,13 +207,24 @@ struct LiveHybrid {
             return shader;
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");
+        if (cs) *cs=build("csProxy","cs_5_0");
+        return {v,p};
+    }
+    void compile_shaders() {
+        auto [v,p]=bytecode();
         hr_check(device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs),
                  "Hybrid VS");
         hr_check(device->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &ps),
                  "Hybrid PS");
     }
-    LiveHybrid(ID3D11Device* dev, ID3D11DeviceContext* c, HybridStats& counters, bool check, Shaders* cache=nullptr)
+    LiveHybrid(ID3D11Device* dev, ID3D11DeviceContext* c, HybridStats& counters, bool check, Shaders* cache=nullptr, Dx12Hybrid* renderer=nullptr)
         : device(dev), ctx(c), stats(counters), verify(check) {
+        dx=renderer;
+        if (dx) {
+            first.resize(320*192*3);second.resize(384*224*3);
+            guide.data.resize(384*224*4);edit.data.resize(384*224*4);
+            return;
+        }
         if (cache && cache->vs && cache->ps) {
             vs=cache->vs;
             ps=cache->ps;
@@ -257,7 +321,7 @@ struct LiveHybrid {
             source = owned_view;
             ++stats.copies;
         }
-        bool cropped = source.Get() == owned_view.Get();
+        bool cropped = dx || source.Get() == owned_view.Get();
         draw(compact_target, 1, {0, 0, 0, 0, cropped ? 0 : cx, cropped ? 0 : cy, 0, 0});
         for (auto& slot : ring)
             if (!slot.stamp) {
@@ -281,6 +345,27 @@ struct LiveHybrid {
     bool poll(universal_teacher::UniversalTeacherEngine& a, universal_teacher::UniversalTeacherEngine& b,
               returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
         Slot* found = nullptr;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if(dx) {
+            // A switch may leave different fences in flight. A larger value
+            // on the other timeline never authorizes a readback.
+            const auto direct=dx->selection || !dx->compute ? dx->retired() : 0;
+            const auto asyncDone=dx->compute ? dx->proxy_done->GetCompletedValue() : 0;
+            if (asyncDone==UINT64_MAX) throw std::runtime_error("DX12 proxy device removed");
+            for(int i=0;i<3;++i) {
+                const auto& s=dx->ring[i];
+                if(ring[i].stamp && s.proxy<=(s.async_proxy?asyncDone:direct) && (!found || ring[i].stamp>found->stamp))
+                    found=ring+i;
+            }
+            if(!found) return false;
+            if (dx->selection) {
+                const auto& s=dx->ring[found-ring];
+                dx->router.observe(s.generation,s.submitted,s.delta,
+                                   Dx12QueueTrace::clock_ms()-s.submitted,*dx->selection);
+            }
+            m.pData=dx->ring[found-ring].mapped;
+            m.RowPitch=Dx12Hybrid::pitch;
+        } else {
         for (auto& slot : ring)
             if (slot.stamp) {
                 auto hr = ctx->GetData(slot.event.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
@@ -290,11 +375,11 @@ struct LiveHybrid {
             }
         if (!found)
             return false;
-        D3D11_MAPPED_SUBRESOURCE m{};
         auto hr = ctx->Map(found->input.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
             return false;
         hr_check(hr, "Hybrid proxy map");
+        }
         // The packed proxy is RGBA16F, the QNN frontend expects interleaved
         // RGB float values. The first and second grid pitches need not match.
         bool same = ready;
@@ -336,7 +421,7 @@ struct LiveHybrid {
                 }
             }
         }
-        ctx->Unmap(found->input.Get(), 0);
+        if(!dx) ctx->Unmap(found->input.Get(), 0);
         if (verify) {
             auto status = ctx->Map(found->control.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
             hr_check(status, "Hybrid control map");
@@ -381,11 +466,23 @@ struct LiveHybrid {
         }
         return true;
     }
+    void passthrough(IDXGISwapChain1* chain, ID3D12Resource* borrowed) {
+        if (!dx || !borrowed || dx->work==Dx12Hybrid::Work::Full)
+            throw std::runtime_error("Missing direct passthrough source");
+        dx->render(chain,Settings{width,height,width,height,0,1,white,1},Alignment{},
+                   false,false,nullptr,nullptr,false,borrowed);
+        if (dx->work==Dx12Hybrid::Work::Blit) ++stats.blits;
+        else if (dx->work==Dx12Hybrid::Work::Draw) ++stats.plain_draws;
+        else { ++stats.proxy_only; ++stats.submitted; }
+        ++stats.unedited;
+        ++stats.dx12_frames;
+        ++stats.frames;
+    }
     template <class Match>
     void finish(ID3D11Texture2D* back, const universal_teacher::PublishedEffect* effect, Match& match,
                 float strength, int lock, bool regions, bool hud, double now, double period,
-                double work=0, bool local_motion=false, Target target={}) {
-        if (!target)
+                double work=0, bool local_motion=false, Target target={},IDXGISwapChain1* chain=nullptr) {
+        if (!dx && !target)
             hr_check(device->CreateRenderTargetView(back, nullptr, &target), "Hybrid output");
         float age_weight = 1.f;
         if (match.accept && effect && effect->capture_ms>=cadence.cut_at) {
@@ -428,8 +525,8 @@ struct LiveHybrid {
                         vst4_f16(guide.data.data() + 4 * pos, b);
                     }
                 }
-                ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, edit.data.data(), 384 * 8, 0);
-                ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, guide.data.data(), 384 * 8, 0);
+                if(!dx) ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, edit.data.data(), 384 * 8, 0);
+                if(!dx) ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, guide.data.data(), 384 * 8, 0);
                 uploaded_prediction=predicted_at;
                 uploaded = effect->capture_ms;
                 was_local = match.motion != nullptr;
@@ -444,12 +541,23 @@ struct LiveHybrid {
         bool cropped = source.Get() == owned_view.Get();
         Alignment pose{float(match.dx)+match.sub_dx,float(match.dy)+match.sub_dy,strength*match.weight,
                        age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)};
-        if (match.accept && regions && local_motion && sampled_at>last) {
-            ++stats.refinements;
-            draw(flow_target,2,pose);
-            pose.regional |= 4;
+        const bool refine=match.accept && regions && local_motion && sampled_at>last;
+        if(refine) ++stats.refinements;
+        if(dx) {
+            int slot=dx->pending;
+            dx->render(chain,Settings{width,height,width,height,0,1,white,1},pose,match.accept,refine,
+                       edit.data.data(),guide.data.data());
+            // Event is a hint only. poll() rechecks the completed fence.
+            if(wake && wake_queue && FAILED(dx->proxy_fence(slot)->SetEventOnCompletion(dx->ring[slot].proxy,wake)))
+                wake_queue.Reset();
+            ring[slot].stamp=sampled_at;
+            ring[slot].lead=dx_lead;
+            ++stats.submitted;
+            ++stats.dx12_frames;
+        } else {
+            if(refine){draw(flow_target,2,pose);pose.regional|=4;}
+            draw(target,match.accept ? 7 : 0,pose);
         }
-        draw(target, match.accept ? 7 : 0, pose);
         generated=nullptr;
         predicted_at=0;
         source.Reset();

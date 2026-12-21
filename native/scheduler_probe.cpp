@@ -1,5 +1,6 @@
 // Short-lived ETW timing probe. Elevate this binary only, never the player.
-// Nothing from other processes is written to disk. No ETL, stacks, paths,
+// The optional GPU-only build also recognises the two named synthetic fixtures.
+// Nothing from unrelated processes is written to disk. No ETL, stacks, paths,
 // GPU handles, command lines, pixels or general event payloads are stored.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -34,7 +35,11 @@ bool discover() {
     PROCESSENTRY32W p{sizeof(p)};
     std::vector<DWORD> ids;
     if (Process32FirstW(h,&p)) do {
-        if (!_wcsicmp(p.szExeFile,L"universal_hexagon_overlay.exe")) ids.push_back(p.th32ProcessID);
+        if (!_wcsicmp(p.szExeFile,L"universal_hexagon_overlay.exe")
+#ifdef HEXEN_CARD
+            || !_wcsicmp(p.szExeFile, HEXEN_CARD) || !_wcsicmp(p.szExeFile, HEXEN_PULSE)
+#endif
+        ) ids.push_back(p.th32ProcessID);
     } while (Process32NextW(h,&p));
     CloseHandle(h);
     std::lock_guard<std::mutex> guard(lock);
@@ -49,6 +54,7 @@ bool discover() {
         if (!players.count(it->second)) it=owners.erase(it);
         else ++it;
     }
+#ifndef HEXEN_CARD
     if (!ids.empty()) {
         h=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
         if (h!=INVALID_HANDLE_VALUE) {
@@ -59,6 +65,7 @@ bool discover() {
             CloseHandle(h);
         }
     }
+#endif
     return !ids.empty();
 }
 void WINAPI record(EVENT_RECORD* ev) {
@@ -94,7 +101,11 @@ void WINAPI record(EVENT_RECORD* ev) {
         std::lock_guard<std::mutex> guard(lock);
         ULONGLONG context=0;
         std::memcpy(&context,bytes,width);
-        if (id==178 && players.count(head.ProcessId)) {
+        if (id==178 && !players.count(head.ProcessId)) {
+            contexts.erase(context);
+            return;
+        }
+        if (id==178) {
             auto& key=contexts[context];
             static DWORD serial=0;
             if (key.first!=head.ProcessId) key={head.ProcessId,++serial};
@@ -108,8 +119,9 @@ void WINAPI record(EVENT_RECORD* ev) {
         if (it==contexts.end() || !players.count(it->second.first)) return;
         const auto [pid,alias]=it->second;
         if (id==178 && head.ProcessId!=pid) return;
-        emit(pid,id==178 ? head.ThreadId : 0,id,alias,u32(pos),
-             id==180 && ev->UserDataLength>=pos+12 ? (u32(pos+4)|u32(pos+8)) : 0);
+        DWORD detail=id==180 && ev->UserDataLength>=pos+12 ? (u32(pos+4)|u32(pos+8)) : 0;
+        if (id==176 && ev->UserDataLength>=pos+8) detail=u32(pos+4);
+        emit(pid,id==178 ? head.ThreadId : 0,id,alias,u32(pos),detail);
     }
 }
 struct Session {
@@ -179,7 +191,12 @@ int wmain(int argc,wchar_t** argv) {
     Session cpu,gpu;
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
+#ifdef HEXEN_CARD
+    const ULONG c=ERROR_NOT_SUPPORTED;
+    const auto g=gpu.start(false);
+#else
     auto c=cpu.start(true), g=gpu.start(false);
+#endif
     bool ok=send("start,"+std::to_string(freq.QuadPart)+","+std::to_string(c)+","+std::to_string(g)+"\n");
     auto started=GetTickCount64(),last=started;
     bool seen=false;

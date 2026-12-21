@@ -189,6 +189,12 @@ SOURCES = [
     NATIVE_DIR / "hybrid_shader.hpp",
     NATIVE_DIR / "live_hybrid.hpp",
     NATIVE_DIR / "effect_cadence.hpp",
+    NATIVE_DIR / "frame_pipeline.hpp",
+    NATIVE_DIR / "pipeline_panel.hpp",
+    NATIVE_DIR / "dx12_hybrid.hpp",
+    NATIVE_DIR / "dx12_queue_trace.hpp",
+    NATIVE_DIR / "submission_window.hpp",
+    NATIVE_DIR / "camera_alignment.hpp",
     NATIVE_DIR / "presentation_policy.hpp",
     NATIVE_DIR / "sync_midpoint.hpp",
     NATIVE_DIR / "motion_field.hpp",
@@ -288,6 +294,7 @@ def overlay_compile_command(compiler: Path, source: Path, output: Path) -> list[
         "-lbcrypt",
         "-lpsapi",
         "-ld3d11",
+        "-ld3d12",
         "-ldxgi",
         "-ldcomp",
         "-ldwmapi",
@@ -660,8 +667,19 @@ def main() -> int:
     ap.add_argument("--effect-prediction",action=argparse.BooleanOptionalAction,default=None,
                     help="Try experimental two-keyframe prediction at reduced rates")
     output = ap.add_mutually_exclusive_group()
-    output.add_argument("--presentation", choices=("auto","compatible"),
+    ap.add_argument("--camera-fov", type=int, choices=range(50,116), metavar="50..115",
+                        help="Experimental Hybrid Local motion camera seed, horizontal degrees")
+    output.add_argument("--presentation", choices=("auto","compatible","dx11","dx12"),
                         help="Auto prefers exact-size opaque DXGI for HDR windows. Compatible forces padded CPU output.")
+    router = ap.add_mutually_exclusive_group()
+    router.add_argument("--dx12-backoff", action="store_true",
+                        help="Timed adaptive DX12 with longer cooldowns for clustered timeouts.")
+    router.add_argument("--dx12-overlap", action="store_true",
+                        help="Timed predictive DX12 control. Offer a ready proxy during any busy slot wait.")
+    router.add_argument("--dx12-predict", action="store_true",
+                        help="Timed adaptive DX12 with predictive slot admission and timeout backoff.")
+    router.add_argument("--dx12-adaptive", action="store_true",
+                        help="Timed DX12 lab. Select split graphics or async compute for the neural inputs.")
     output.add_argument("--hybrid", action="store_true", help=argparse.SUPPRESS)
     output.add_argument("--opaque-dxgi", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--fast", action="store_true", help="Explicitly start in fast RGB-gated NEON mode (overrides saved pref)")
@@ -788,6 +806,9 @@ def main() -> int:
     ap.add_argument("--self-test", nargs="?", const=str(OUT_DIR / "selftest_report.json"), default=None,
                     help="Run live automated silicon + DWM self-test and write JSON report")
     args = ap.parse_args()
+    if (args.dx12_adaptive or args.dx12_backoff or args.dx12_predict or args.dx12_overlap) and (args.presentation!="dx12" or not args.session_log or
+                               args.session_seconds<=0 or args.sync or not args.no_prefs):
+        ap.error("Adaptive DX12 needs --presentation dx12 --no-prefs --session-log and positive --session-seconds in Async")
     if args.start_on and args.start_off:
         ap.error("--start-on conflicts with --start-off")
     if args.tray and (args.self_test is not None or args.session_log or args.session_seconds or args.measure_energy):
@@ -1062,8 +1083,13 @@ def main() -> int:
         cmd.extend(["--effect-rate",args.effect_rate])
     if args.effect_prediction is not None:
         cmd.append("--effect-prediction" if args.effect_prediction else "--no-effect-prediction")
+    if getattr(args,"camera_fov",None):
+        cmd.extend(["--camera-fov",str(args.camera_fov)])
     if args.presentation:
         cmd.extend(["--presentation",args.presentation])
+    for policy in ("adaptive","backoff","predict","overlap"):
+        if getattr(args,"dx12_"+policy,False):
+            cmd.extend(["--direct-wgc","--capture-clock","--dx12-"+policy])
     if args.hybrid:
         cmd.append("--hybrid")
     if args.opaque_dxgi:

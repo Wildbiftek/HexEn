@@ -170,6 +170,7 @@ inline int run(HWND input,HMONITOR monitor,int hdr_mode,int seconds,const fs::pa
     bool back_to_player=false;
     Window w;
     std::atomic<bool> enabled{start_on};
+    unified_panel::OverlayControlPanel panel;
     HexEnTray tray;
     if(!seconds && !tray.claim()) return 0;
     w.create();
@@ -178,14 +179,14 @@ inline int run(HWND input,HMONITOR monitor,int hdr_mode,int seconds,const fs::pa
         tray.start(enabled,[&](HexEnTray::Action action) {
             if(action==HexEnTray::Exit) w.quit=true;
             if(action==HexEnTray::SwitchPlayer) { back_to_player=true; w.quit=true; }
-            if(action==HexEnTray::Toggle || action==HexEnTray::Panel) {
+            if(action==HexEnTray::Panel) panel.toggle();
+            if(action==HexEnTray::Toggle) {
                 enabled=!enabled.load();
                 tray.refresh();
             }
-            if(action==HexEnTray::Reveal)
-                MessageBoxW(nullptr,L"Frame generation is running. Click the HexEn tray icon to pause or resume.",
-                            L"HexEn",MB_OK|MB_ICONINFORMATION);
+            if(action==HexEnTray::Reveal) panel.show(true);
         });
+        RegisterHotKey(w.hwnd,3,MOD_NOREPEAT,VK_INSERT);
         RegisterHotKey(w.hwnd,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F8);
         RegisterHotKey(w.hwnd,2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F12);
     }
@@ -206,6 +207,24 @@ inline int run(HWND input,HMONITOR monitor,int hdr_mode,int seconds,const fs::pa
     size_t dropped=0, originals=0, generated=0;
     double last=0, cost=0, check_mode=0;
     int measured=0;
+    if(!seconds) {
+        unified_panel::PanelHooks controls;
+        controls.standalone=true;
+        controls.folded_strips=3;
+        controls.get_enabled=[&]{return enabled.load();};
+        controls.set_enabled=[&](bool on){enabled=on;tray.refresh();};
+        controls.switch_player=[&]{back_to_player=true;w.quit=true;};
+        controls.get_telemetry=[&]{
+            unified_panel::PanelTelemetry t;
+            t.width=d.width;t.height=d.height;t.hdr_active=hdr;
+            t.capture_status=monitor?"Whole display":"Window capture";
+            t.capture_detail=std::to_string(originals)+" real    "+std::to_string(generated)+" generated";
+            t.total_ms=cost/std::max(1,measured);
+            t.header_title=motion?"V81 tile refinement":"Native matcher";
+            return t;
+        };
+        panel.create(GetModuleHandleW(nullptr),{},{},std::move(controls),false);
+    }
     RECT shown{};
     auto hide=[&] {
         if(IsWindowVisible(w.hwnd)) ShowWindow(w.hwnd,SW_HIDE);
@@ -219,6 +238,7 @@ inline int run(HWND input,HMONITOR monitor,int hdr_mode,int seconds,const fs::pa
         MSG msg{};
         while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
             if(msg.message==WM_QUIT) w.quit=true;
+            else if(msg.message==WM_HOTKEY && msg.wParam==3) panel.toggle();
             else if(msg.message==WM_HOTKEY && msg.wParam==2) w.quit=true;
             else if(msg.message==WM_HOTKEY && msg.wParam==1) {enabled=!enabled.load(); tray.refresh();}
             else {TranslateMessage(&msg); DispatchMessageW(&msg);}
@@ -330,6 +350,7 @@ inline int run(HWND input,HMONITOR monitor,int hdr_mode,int seconds,const fs::pa
                      {"mean_motion_ms",cost/std::max(1,measured)}}.dump(2);
         if(!report) throw std::runtime_error("Write standalone timing report");
     }
+    panel.destroy();
     if(back_to_player) {
         capture.stop();
         tray.close();

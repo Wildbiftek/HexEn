@@ -44,6 +44,12 @@ int main() try {
     if (has("VK_EXT_swapchain_colorspace"))
         enabled.push_back("VK_EXT_swapchain_colorspace");
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    auto version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(get(nullptr,"vkEnumerateInstanceVersion"));
+    uint32_t loader=VK_API_VERSION_1_0;
+    if(version) check(version(&loader));
+    app.apiVersion=std::min(loader,uint32_t(VK_API_VERSION_1_2));
+    ci.pApplicationInfo=&app;
     ci.enabledExtensionCount = uint32_t(enabled.size());
     ci.ppEnabledExtensionNames = enabled.data();
     check(vkCreateInstance(&ci, nullptr, &instance));
@@ -81,6 +87,57 @@ int main() try {
             supported |= bool(ok);
         }
         Json info = {{"name", properties.deviceName}, {"present", supported}};
+        info["vendor"]=properties.vendorID;
+        info["device"]=properties.deviceID;
+        info["loader"]=loader;
+        info["driver"]=properties.driverVersion;
+        info["api"]=properties.apiVersion;
+        uint32_t count=0;
+        vkGetPhysicalDeviceQueueFamilyProperties(dev,&count,nullptr);
+        std::vector<VkQueueFamilyProperties> queues(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(dev,&count,queues.data());
+        for(auto &q:queues)
+            info["queues"].push_back({{"flags",q.queueFlags},{"count",q.queueCount},{"timestamp_bits",q.timestampValidBits}});
+        check(vkEnumerateDeviceExtensionProperties(dev,nullptr,&n,nullptr));
+        extensions.resize(n);
+        check(vkEnumerateDeviceExtensionProperties(dev,nullptr,&n,extensions.data()));
+        for(auto key:{"VK_NV_optical_flow","VK_QCOM_image_processing","VK_QCOM_image_processing2",
+                      "VK_QCOM_image_processing3","VK_QCOM_tile_memory_heap","VK_KHR_external_memory_win32",
+                      "VK_KHR_external_semaphore_win32"}) info["advertised"][key]=has(key);
+        if(app.apiVersion>=VK_API_VERSION_1_1 && properties.apiVersion>=VK_API_VERSION_1_1) {
+            PROC(vkGetPhysicalDeviceProperties2);
+            PROC(vkGetPhysicalDeviceFeatures2);
+            VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&id};
+            vkGetPhysicalDeviceProperties2(dev,&p);
+            if(id.deviceLUIDValid) { uint64_t luid; memcpy(&luid,id.deviceLUID,8); info["luid"]=luid; }
+            info["uuid"]=std::vector<uint8_t>(id.deviceUUID,id.deviceUUID+VK_UUID_SIZE);
+            VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+#ifdef VK_NV_optical_flow
+            if(has("VK_NV_optical_flow")){
+                VkPhysicalDeviceOpticalFlowFeaturesNV flow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV};
+                f.pNext=&flow;
+                vkGetPhysicalDeviceFeatures2(dev,&f);
+                info["optical_flow"]=bool(flow.opticalFlow);
+            }
+#endif
+#ifdef VK_QCOM_image_processing
+            if(has("VK_QCOM_image_processing")){
+                VkPhysicalDeviceImageProcessingFeaturesQCOM ip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM};
+                f.pNext=&ip;
+                vkGetPhysicalDeviceFeatures2(dev,&f);
+                info["block_match"]=bool(ip.textureBlockMatch);
+            }
+#endif
+#ifdef VK_QCOM_tile_memory_heap
+            if(has("VK_QCOM_tile_memory_heap")){
+                VkPhysicalDeviceTileMemoryHeapFeaturesQCOM tile{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM};
+                f.pNext=&tile;
+                vkGetPhysicalDeviceFeatures2(dev,&f);
+                info["tile_memory"]=bool(tile.tileMemoryHeap);
+            }
+#endif
+        }
         if (supported) {
             VkSurfaceCapabilitiesKHR caps{};
             check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev, surface, &caps));
@@ -97,9 +154,12 @@ int main() try {
                     f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
                     info["fp16_scrgb"] = true;
             }
-            check(vkEnumerateDeviceExtensionProperties(dev, nullptr, &n, nullptr));
-            extensions.resize(n);
-            check(vkEnumerateDeviceExtensionProperties(dev, nullptr, &n, extensions.data()));
+            info["usage"]=caps.supportedUsageFlags;
+            PROC(vkGetPhysicalDeviceSurfacePresentModesKHR);
+            check(vkGetPhysicalDeviceSurfacePresentModesKHR(dev,surface,&n,nullptr));
+            std::vector<VkPresentModeKHR> modes(n);
+            check(vkGetPhysicalDeviceSurfacePresentModesKHR(dev,surface,&n,modes.data()));
+            for(auto mode:modes) info["present_modes"].push_back(int(mode));
             info["swapchain"] = has("VK_KHR_swapchain");
             info["external_memory_win32"] = has("VK_KHR_external_memory_win32");
         }

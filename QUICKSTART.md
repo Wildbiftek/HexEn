@@ -2,16 +2,20 @@
   <img src="docs/images/hexen_logo.png" alt="HexEn — Hexagon Neural Visual Enhancer" width="100%" />
 </p>
 
-# HexEn r14 · Slip Angle player manual
+# HexEn r15 · Double Clutch player manual
+
+**Press Insert** to see the frame pipeline. Click a stage to edit it. **System** shows the requested and active renderers. Choose **Diagnostics → All controls** for the detailed tabs used throughout this manual. **Pipeline** takes you back. [See the illustrated walkthrough](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel).
+
+**DX12 Overlap is automatic** for [eligible HDR windows](#hybrid-gpu) on X2. It starts the next neural correction while Windows is busy presenting. Use **System → DX11** to compare or **Compatible** for padded CPU output. The new scheduling choice is independent of frame generation and the neural rate.
 
 [Setup](#3-step-setup) · [Panel](#panel-guide) · [Image](#tuning-the-picture) · [Hybrid GPU](#hybrid-gpu) · [Opaque DXGI](#opaque-dxgi) · [Capture](#window-capture-timing) · [Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
 **Frame generation without weights.** [Start standalone](#standalone-frame-generation)
 for a whole display or a single window. The portable launcher runs directly without Python or QAIRT in native standalone mode.
 
-**Upgrading from r13?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Slip Angle](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261219-r14) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
+**Upgrading from r14?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Double Clutch](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r15) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
-**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r14 players** default to **Output Auto** on eligible X2 systems (**Compatible** otherwise) and **Neural rate Quality**.
+**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r15 players** default to **Output Auto** on eligible X2 systems (**Compatible** otherwise) and **Neural rate Quality**.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
@@ -24,7 +28,7 @@ for a whole display or a single window. The portable launcher runs directly with
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261219-r14-slip-angle-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261221-r15-double-clutch-win-arm64.zip
 ```
 
 Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
@@ -375,7 +379,7 @@ It stays out of the loupe-only path. See [timing and image tests](docs/R14_FRAME
 
 ### Hybrid GPU
 
-In r14, **Output Auto** chooses the compositor. For **Hybrid**, use an HDR
+In r15, **System → Auto** selects DX12 Overlap when eligible. For **Hybrid**, use an HDR
 game in a borderless window. Select **Capture → Lock in 3 seconds**, then
 focus the game. Choose **Async**, **Native** and **2× 320 → 384**. Keep
 Local motion on. Disable Auto preset selection, Foveated NR, split views
@@ -402,7 +406,11 @@ Replace the title with part of your game's window title.
 .\HexEn.cmd --title "Clair Obscur" --preset 2x_320_384 --capture wgc --hdr auto --async --native --local-motion --no-auto-preset --no-prefs
 ```
 
-With r14, the status line should read **Hybrid / opaque DXGI** when eligible.
+Open **System** and look for **DX12 Overlap** with **Hybrid / opaque DXGI**.
+Keep stall-aware refresh on. Overlap needs a two-slot opaque swap chain and
+working capture exclusion. **DX12** also selects Overlap when eligible.
+If a device or presentation failure switches the player to DX11, select
+Auto or DX12 again to retry. An explicit DX11 preference remains in force.
 Try **1× 448** for **CPU / opaque DXGI**. Add `--presentation compatible`
 to compare with the padded route. For a blank screen or feedback, press
 **Ctrl+Alt+F8** to bypass or **Ctrl+Alt+F12** to quit.

@@ -27,11 +27,16 @@ struct FeatureProfile {
         return target.empty() || !arch || (arch==73 && target=="v73") || (arch==81 && target=="v81");
     }
 };
-// Public choices are Auto and Compatible. The last two values preserve
-// reproducible r13 comparison arms without adding extra player switches.
-enum class Output { Auto, Compatible, LabPadded, LabOpaque };
+// Auto keeps the release policy. Explicit APIs are independent of the two
+// historical geometry trials and retain capability checks.
+enum class Output { Auto, Compatible, LabPadded, LabOpaque, Dx11, Dx12 };
 inline bool wants_gpu(Output p) { return p!=Output::Compatible; }
-inline bool wants_opaque(Output p) { return p==Output::Auto || p==Output::LabOpaque; }
+inline bool wants_opaque(Output p) { return p==Output::Auto || p==Output::LabOpaque || p==Output::Dx11 || p==Output::Dx12; }
+inline Output saved_output(std::string value) {
+    if(value=="DX11") return Output::Dx11;
+    if(value=="DX12") return Output::Dx12;
+    return value=="Compatible" ? Output::Compatible : Output::Auto;
+}
 inline Output next_output(Output p) {
     return p==Output::Compatible ? Output::Auto : Output::Compatible;
 }
@@ -42,6 +47,8 @@ inline bool exact_window(Output p,bool gpu,bool hdr_window,bool async_single,
 }
 inline const char* output_name(Output p) {
     switch(p) {
+        case Output::Dx11: return "DX11";
+        case Output::Dx12: return "DX12";
         case Output::Compatible: return "Compatible";
         case Output::LabPadded: return "Padded test";
         case Output::LabOpaque: return "Opaque test";

@@ -57,6 +57,9 @@ ROOT_FILES: tuple[str, ...] = (
 # Only these reviewed raster files may ship. Check the bytes as well as
 # the name so overwriting a logo with a capture cannot silently pass.
 PUBLIC_ART_SHA256 = {
+    # Native panel fixtures. Generated with synthetic telemetry only.
+    "docs/images/r15-pipeline.png": "0408055e8fed38be845424da15510d76b7944cf9395c667e1c546ef828df1ddf",
+    "docs/images/r15-midpoint.png": "bb48a20f99278623e1a601311132f4cced440e1bbc774e1948c08aae151cafe5",
     "docs/images/hexen_logo.png": "f6436abd645bbbdf03999ba58a5ec2f36664d52d2fbc7e8e4a997c918e3dc823",
     "docs/images/hexen_logo_wordmark.png": "5b897a41cd8375f76b7da79a734f3b4f9c80f81bce29407ccf696e2dc5568eef",
     "docs/images/hexen_social_preview.png": "664621c9bbc6cacfc3da453997f2ba930e15a957a67f9d0d1ef745ff33df6643",
