@@ -1,4 +1,8 @@
-# HexEn r15 · Double Clutch field guide
+# HexEn field guide
+
+[Team Orders](R17_COOPERATIVE.md) combines the r16 latency work and r17
+cooperative rendering trials in one candidate. [Double Clutch](R15_PIPELINE.md)
+remains the published player.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -22,6 +26,7 @@ A lower NPU time alone cannot predict what the display will show.
 
 ## Measure presentation and power
 
+- [r18 · offscreen Adreno X2-90 autotuner, dirty upload skipping and generalized Hybrid GPU](R18_HYBRID_OFFSCREEN_STUDY.md)
 - [Snapdragon X and X2 compatibility profiles](SNAPDRAGON_COMPATIBILITY.md)
 - [Half+ and selective tile results](R14_HALF_PLUS.md)
 - [Pretrained flow on V81, native timing and rotation checks](R14_FLOW_PORTS.md)

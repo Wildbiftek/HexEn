@@ -2,7 +2,7 @@
 // A single batch may be outstanding. The parent also stops us on focus loss.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <d3d11.h>
+#include "../native/hexen_cooperative.hpp"
 #include <d3dcompiler.h>
 #include <cstring>
 #include <wrl/client.h>
@@ -17,7 +17,9 @@ static long long tick() {
 }
 
 int main(int argc, char** argv) {
-    const bool shader=argc==3 && std::strcmp(argv[2],"shader")==0;
+    const int group=argc==3 && std::strcmp(argv[2],"shader-one")==0 ? 1 :
+                    argc==3 && std::strcmp(argv[2],"shader-pair")==0 ? 2 : 0;
+    const bool shader=group || (argc==3 && std::strcmp(argv[2],"shader")==0);
     const bool sliced=argc==3 && std::strcmp(argv[2],"flush16")==0;
     if (argc!=2 && !shader && !sliced) return 2;
     const int copies=std::atoi(argv[1]);
@@ -65,6 +67,10 @@ int main(int argc, char** argv) {
         context->CSSetShader(kernel.Get(),nullptr,0);
         context->CSSetUnorderedAccessViews(0,1,dest.GetAddressOf(),nullptr);
     }
+    // Keep the same four kernels and final completion check per batch.
+    // A smaller group bounds in-flight work on the competing producer.
+    hexen::coop::Dx11 limiter;
+    if (group && (copies!=4 || !limiter.start(context.Get(),{unsigned(group),1,1000}))) return 9;
     D3D11_QUERY_DESC query{D3D11_QUERY_EVENT,0};
     ComPtr<ID3D11Query> done;
     if (FAILED(device->CreateQuery(&query,&done))) return 6;
@@ -81,6 +87,8 @@ int main(int argc, char** argv) {
             // Same dependent copies, one final fence and one outstanding batch.
             // Flush only changes the producer's submission granularity.
             if (sliced && (i+1)%16==0 && i+1<copies) context->Flush();
+            // The final group already has the shared end-of-batch query.
+            if (group && i<copies-group && limiter.step()!=hexen::coop::Status::active) return 11;
         }
         context->End(done.Get());
         context->Flush();

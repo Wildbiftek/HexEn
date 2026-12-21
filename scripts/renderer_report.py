@@ -89,13 +89,15 @@ def source_gaps(path,hz,overlay_pid,intervals):
     return dict(source_bracketed=covered, source_gap_90=overlap, source_within_5=near)
 
 
-def bridge_windows(clocks,start,end):
+def bridge_windows(clocks,start,end,shown=None):
     """Optimistic timing-only replay. No claim that a flip or motion is safe.
 
+    The optional display join asks whether the real base was already
+    visible at that instant. Drops count as unseen, missing joins as unknown.
     Only prior notifications set the target. The next one is used exclusively
     to score available time. Never interpolate a missing or unstable callback.
     """
-    eligible=late=room=0
+    eligible=late=room=measured=visible=0
     for i in range(2,len(clocks)-1):
         a,b,c,d=(row[0] for row in clocks[i-2:i+2])
         if not start<=a<b<c<d<end:
@@ -109,8 +111,16 @@ def bridge_windows(clocks,start,end):
         eligible+=1
         late+=d>due
         room+=d>=due+8
-    return dict(bridge_stable=eligible,bridge_due=late,bridge_room_8=room)
+        if shown is not None and d>=due+8 and clocks[i][3] in shown:
+            measured+=1
+            visible+=shown[clocks[i][3]]<=due
+    result=dict(bridge_stable=eligible,bridge_due=late,bridge_room_8=room)
+    if shown is not None:
+        result.update(bridge_matched=measured,bridge_base_visible=visible)
+    return result
 
+
+STAGES = ("present_call","pending_render","display_tail")
 
 def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
     """Pair CPU Present calls to the same chain's display records, one-to-one.
@@ -129,6 +139,7 @@ def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
             raise ValueError("Pressure interval outside display coverage")
         start,end=a,b
     times,delays,completion,chains=[],[],[],set()
+    shown_modes={}
     with path.open(encoding="utf-8-sig",newline="") as fp:
         for r in csv.DictReader(fp):
             t=int(r["present_start_qpc"])*1000/hz
@@ -142,10 +153,15 @@ def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
             delay=None if r["dropped"]=="1" else float(r["until_displayed_ms"])
             if delay is not None and (delay<0 or not math.isfinite(delay)):
                 raise ValueError("Invalid Present-to-display delay")
+            if delay is not None:
+                mode=r.get("present_mode") or "unknown"
+                shown_modes[mode]=shown_modes.get(mode,0)+1
             delays.append(delay)
             completion.append((r.get("in_present_ms"),r.get("render_present_ms")))
     ready,acquired,wait,cpu,post_share=[],[],[],[],[]
     slow_render,slow_display,slow=[],[],[]
+    shown={}
+    stages={name:[] for name in STAGES}
     gaps=known=0
     before_notice=[]
     previous=last_ready=matched=eligible=displayed=0
@@ -173,6 +189,7 @@ def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
             continue
         matched+=1
         t,delay=times[index],delays[index]
+        shown[call]=math.inf if delay is None else t+delay
         index+=1
         if delay is None:
             continue
@@ -184,15 +201,19 @@ def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
             wait.append(taken-notice)
             if ready[-1]>80:
                 post_share.append(delay/ready[-1])
-                inside,rendered=completion[index-1]
-                if inside and rendered:
-                    inside,rendered=float(inside),float(rendered)
-                    if (math.isfinite(inside) and inside>=0 and math.isfinite(rendered)
-                            and 0<=rendered<=delay+.25):
-                        # Render can finish before Present returns. Only
-                        # count the residual that survives the return.
-                        slow_render.append(max(0,min(delay,rendered)-inside))
-                        slow_display.append(max(0,delay-max(inside,rendered)))
+            inside,rendered=completion[index-1]
+            if inside and rendered:
+                inside,rendered=float(inside),float(rendered)
+                if (math.isfinite(inside) and inside>=0 and math.isfinite(rendered)
+                        and 0<=rendered<=delay+.25):
+                    # Intersect each stage with [Present entry, display].
+                    # Rendering can finish before the CPU returns.
+                    stages["present_call"].append(min(delay,inside))
+                    stages["pending_render"].append(max(0,min(delay,rendered)-inside))
+                    stages["display_tail"].append(max(0,delay-max(inside,rendered)))
+                    if ready[-1]>80:
+                        slow_render.append(stages["pending_render"][-1])
+                        slow_display.append(stages["display_tail"][-1])
                         slow.append((t,t+rendered))
     if (len(chains)!=1 or matched<.95*max(len(times),eligible) or
             len(ready)<.9*max(displayed,sum(v is not None for v in delays))):
@@ -203,13 +224,16 @@ def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
         # A heavily starved source can still have a complete matched trace.
         # Retain throughput; do not report latency tails on a handful of frames.
         return dict(displayed=displayed, ready_to_display=dict.fromkeys(("p50","p95","p99")))
-    order=bridge_windows(info["hybrid"]["capture_clock_ms"],start,end)
+    order=bridge_windows(info["hybrid"]["capture_clock_ms"],start,end,shown)
     if source_path is not None:
         source=source_finishes(source_path,hz,lo,hi,next(iter(chains))[0])
         order.update(render_order(source,slow))
     if gap_path is not None:
         order.update(source_gaps(gap_path,hz,next(iter(chains))[0],before_notice))
-    return dict(**order,calls=eligible,matched=matched,displayed=displayed,stable=len(ready),
+    timed=len(stages["pending_render"])
+    parts={k:dist(v) if timed>=max(20,.9*len(ready)) else dict.fromkeys(("p50","p95","p99"))
+           for k,v in stages.items()}
+    return dict(**order,**parts,shown_modes=shown_modes,stage_samples=timed,calls=eligible,matched=matched,displayed=displayed,stable=len(ready),
                 submit_gaps_100=gaps,gaps_with_notice=known,gaps_90_before_notice=len(before_notice),
                 over_80=len(post_share),over_80_post_90=sum(x>=.9 for x in post_share),
                 over_80_timed=len(slow_render),over_80_render_40=sum(x>40 for x in slow_render),
@@ -353,13 +377,18 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
                 total["sparse_pulses"]=total.get("sparse_pulses",0)+int(hot["displayed"]<20)
                 for p in ("p50","p95","p99"):
                     row[f"pulse_ready_{p}_ms"]=hot["ready_to_display"][p]
+                    for stage in STAGES:
+                        row[f"pulse_{stage}_{p}_ms"]=hot.get(stage,{}).get(p)
+                total["pulse_stage_samples"]=total.get("pulse_stage_samples",0)+hot.get("stage_samples",0)
+            total.setdefault("shown_modes",[]).append(timing["shown_modes"])
             if order:
                 for name in ("over_80_ordered","over_80_multiple","over_80_later_game_first","over_80_within_3"):
                     total[name]=total.get(name,0)+timing[name]
-            for metric in ("ready_to_display","ready_to_acquire","acquire_to_display","acquire_to_present"):
+            for metric in ("ready_to_display","ready_to_acquire","acquire_to_display","acquire_to_present",*STAGES):
                 for percentile in ("p50","p95","p99"):
                     row[f"{metric}_{percentile}_ms"]=timing[metric][percentile]
-            for name in ("matched","calls","displayed","stable","bridge_stable","bridge_due","bridge_room_8",
+            for name in ("matched","calls","displayed","stable","stage_samples","bridge_stable","bridge_due","bridge_room_8",
+                         "bridge_matched","bridge_base_visible",
                          "submit_gaps_100","gaps_with_notice",
                          "gaps_90_before_notice","over_80","over_80_post_90",
                          "over_80_timed","over_80_render_40","over_80_display_40"):
@@ -386,6 +415,98 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
                 session_only=session_only,rounds=len(samples)//len(metrics),median_of_runs=metrics,totals=totals,installable=False)
 
 
+SHADER_GROUPS = ("shader","shader-pair","shader-one")
+PRODUCERS = ("bandwidth","bandwidth-flush","bandwidth-slices","bandwidth-fine")
+
+
+def producer_report(folder):
+    """Only compare complete mirrored sets with a common displayed flip mode."""
+    study=load(folder/"producer.json")
+    arm=study["arm"]
+    rounds=study["rounds"]
+    vk_key=None
+    scenes=SHADER_GROUPS if "pulse_exe" in study else PRODUCERS
+    if "vulkan" in study:
+        from scripts.vulkan_producer import GROUPS,identity
+        lane=study["vulkan"]
+        if lane not in ("main","async","both") or "pulse_exe" not in study:
+            raise ValueError("Invalid Vulkan measurement scope")
+        scenes=[s for s in GROUPS if lane=="both" or s.startswith("vk-"+lane+"-")]
+    if "duel" in study:
+        if study["duel"] not in scenes[1:]:
+            raise ValueError("Unsupported producer policy")
+        scenes=[scenes[0],study["duel"]]
+    expected=[(i,k) for i in range(rounds) for k in trial_order(list(scenes),i)]
+    if (arm!="dx12-direct-clock-overlap" or rounds<2 or rounds%2 or
+            [(r["trial"],r["scene"]) for r in study["samples"]]!=expected):
+        raise ValueError("Incomplete or reordered producer study")
+    samples=[]
+    modes=set()
+    scope=None
+    for entry in study["samples"]:
+        i,scene=entry["trial"],entry["scene"]
+        path=folder/f"{i}-{scene}.json"
+        info=load(path)
+        verify_renderer(info,arm)
+        current=[info[k] for k in ("hardware","resolution","config","pipeline_key")]
+        if info["capture"]["retries"] or (scope is not None and scope!=current):
+            raise ValueError("Inconsistent renderer settings")
+        scope=current
+        history=load(path.with_suffix(".display.json"))
+        hz=info["qpc_frequency"]
+        lo,hi=info["qpc_window"]
+        if history["qpc_window"]!=[lo+hz,hi-3*hz] or history["qpc_frequency"]!=hz:
+            raise ValueError("Mismatched producer trace")
+        stats=display_metrics(history,synthetic=True,overlay_only=True)
+        burst=None
+        if "pulse_exe" in study:
+            burst=load(path.with_suffix(".pulse.json"))
+            if "vulkan" in study:
+                evidence=burst.get("vulkan") or {}
+                keys=("device","driver","family","flags","checksum")
+                if set(evidence)!=set(keys) or identity(scene,[evidence[k] for k in keys])!=evidence:
+                    raise ValueError("Incomplete Vulkan evidence")
+                key=(evidence["device"],evidence["driver"],evidence["checksum"])
+                if vk_key and key!=vk_key:
+                    raise ValueError("Vulkan driver, device or pixel mismatch")
+                vk_key=key
+            elif burst.get("vulkan"):
+                raise ValueError("Unexpected Vulkan evidence")
+            if (burst["shader_group"]!=scene or burst["dispatches"]!=4 or burst["copies"]
+                    or burst["batches"]<=0 or burst["frequency"]!=hz
+                    or not 5*hz<=burst["end"]-burst["start"]<=6*hz):
+                raise ValueError("Mismatched shader workload")
+        timing=capture_metrics(info,path.with_suffix(".overlay.csv"),pulse=burst)
+        if timing["displayed"]<20:
+            raise ValueError("Insufficient producer study samples")
+        modes.update(timing["shown_modes"])
+        samples.append(dict(trial=i,scene=scene,modes=timing["shown_modes"],
+                            target_fps=entry["metrics"]["target_fps"],
+                            target_p99_ms=entry["metrics"]["target_p99"],
+                            displayed_fps=stats["displayed_fps"],gap_p99_ms=stats["displayed_p99_ms"],
+                            fresh=info["overall"]["fresh_corrections_per_s"],
+                            age_ms=info["overall"]["correction_age_p95_ms"],
+                            timeouts=info["live_stages_ms"]["admission"]["timeouts"],
+                            soc_w=entry["soc_w"],dropped=history["overlay"]["dropped"],
+                            pending_ms=timing["pending_render"]["p95"],
+                            tail_ms=timing["display_tail"]["p95"],
+                            ready_ms=timing["ready_to_display"]["p95"]))
+        if burst:
+            seconds=(burst["end"]-burst["start"])/hz
+            samples[-1].update(pulse_fps=timing["displayed"]/seconds,dispatches_s=4*burst["batches"]/seconds)
+    consistent=len(modes)==1 and "unknown" not in modes
+    summary={}
+    if consistent:
+        for scene in scenes:
+            rows=[r for r in samples if r["scene"]==scene]
+            summary[scene]={k:round(median(r[k] for r in rows),3)
+                            for k in rows[0] if k not in ("scene","trial","modes","timeouts","dropped")
+                            and all(r[k] is not None for r in rows)}
+            for k in ("timeouts","dropped"):
+                summary[scene][k]=sum(r[k] for r in rows)
+    return dict(common_mode=consistent,vulkan_key=vk_key,samples=samples,summary=summary,installable=False)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder",type=Path)
@@ -398,5 +519,11 @@ if __name__ == "__main__":
     parser.add_argument("--render-order",action="store_true",
                         help="Correlate slow overlay frames with game render completions")
     args=parser.parse_args()
-    print(json.dumps(compare(args.folder,overlay_only=args.overlay_only,order=args.render_order,session_only=args.session_only,
-                             source_clock=args.source_gaps),indent=2,allow_nan=False))
+    if (args.folder/"producer.json").is_file():
+        if args.source_gaps or args.render_order or args.session_only:
+            parser.error("Producer studies use source Present returns and full overlay timing")
+        report=producer_report(args.folder)
+    else:
+        report=compare(args.folder,overlay_only=args.overlay_only,order=args.render_order,
+                       session_only=args.session_only,source_clock=args.source_gaps)
+    print(json.dumps(report,indent=2,allow_nan=False))

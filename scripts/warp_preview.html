@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HexEn · Motion warp replay</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#0c1017;color:#eef4fa}
+body{max-width:1200px;margin:5vh auto;padding:0 3vw}
+h1{font-size:clamp(28px,4vw,50px);letter-spacing:-.04em;margin:.25em 0}
+small,output{color:#baff64;font:600 14px monospace;letter-spacing:.05em}
+p{color:#b8c6d6;line-height:1.5;max-width:78ch}
+section,nav{display:flex;gap:14px;flex-wrap:wrap;margin:22px 0;align-items:center}
+select,button{font:inherit;background:#182230;border:1px solid #465468;border-radius:6px;padding:8px;cursor:pointer}
+button{background:#baff64;color:#0c1017;font-weight:700;min-width:100px}
+label{display:flex;gap:8px;align-items:center}
+figure{margin:0;flex:1 1 300px}
+canvas{display:block;width:100%;image-rendering:pixelated}
+figcaption{display:flex;justify-content:space-between;align-items:center;padding:10px 0}
+input{accent-color:#baff64;flex:1}
+footer{border-top:1px solid #384456;color:#99adc5;padding-top:18px}
+</style>
+<small>HEXEN &nbsp; / &nbsp; MOTION LAB &nbsp; + &nbsp; 384 × 224</small>
+<h1>One frame into the future</h1>
+<p>Watch the same three frames build a prediction. The fourth frame is hidden from the estimator. Change what happens next and see where motion warp helps or overshoots.</p>
+<nav>
+<label>Pan <select id="pan"><option>Right 2.5 px</option><option>Left 4 px</option></select></label>
+<label>Next frame <select id="next"><option>Keep moving</option><option>Stop</option><option>Reverse</option></select></label>
+<label>Warp <select id="gain"><option>Full step</option><option>Half step</option></select></label>
+<label><input type="checkbox" id="actor" checked>Moving object</label>
+<label><input type="checkbox" id="mask">Tint eligible tiles</label>
+</nav>
+<section>
+<figure><canvas width="384" height="224"></canvas><figcaption>Hold last frame <output id="held"></output></figcaption></figure>
+<figure><canvas width="384" height="224"></canvas><figcaption>Motion warp <output id="warp"></output></figcaption></figure>
+<figure><canvas width="384" height="224"></canvas><figcaption>Reference <output id="ref"></output></figcaption></figure>
+</section>
+<nav><button id="play">Play</button><input type="range" min="0" max="3" value="3" id="time" aria-label="Frame"><output id="label"></output></nav>
+<p id="summary" aria-live="polite"></p>
+<footer>Native CPU replay · Generated test pattern · Mean absolute error on an 8-bit scale. Lower is better. The striped bar is stationary. Tile tint is excluded from scoring. Playback is slowed for inspection.</footer>
+<script>
+const raw=atob("@PLANES@"), n=384*224, el=id=>document.getElementById(id);
+const canvases=Array.from(document.querySelectorAll('canvas'),c=>c.getContext('2d'));
+function show(){
+ const f=Number(el('time').value), scene=2*Number(el('actor').checked)+el('pan').selectedIndex;
+ const base=scene*9*n, target=6+el('next').selectedIndex;
+ const ids=f===3?[2,4-el('gain').selectedIndex,target]:[f,f,f];
+ const scores=ids.map((id,k)=>{
+  const ctx=canvases[k], img=ctx.createImageData(384,224);
+  let sum=0;
+  for(let i=0;i<n;i++){
+   const l=raw.charCodeAt(base+id*n+i);
+   sum+=Math.abs(l-raw.charCodeAt(base+ids[2]*n+i));
+   const tint=k===1 && f===3 && el('mask').checked && raw.charCodeAt(base+5*n+i);
+   img.data[4*i]=tint?l*.65:l; img.data[4*i+1]=tint?l*.7+76:l;
+   img.data[4*i+2]=tint?l*.65:l; img.data[4*i+3]=255;
+  }
+  ctx.putImageData(img,0,0);
+  return sum/n;
+ });
+ el('held').value=f===3?scores[0].toFixed(2):'';
+ el('warp').value=f===3?scores[1].toFixed(2):'';
+ el('ref').value=f===3?'Withheld':'Observed';
+ el('label').value=f===3?'04 / Test':'0'+(f+1)+' / Real';
+ const diff=scores[0]-scores[1];
+ el('summary').textContent=f<3?'All views use the same real history.':(diff>0?'Warp':'Hold')+' wins by '+Math.abs(diff).toFixed(2)+' levels per pixel. '+['Look for the edges of the moving object.','The estimator could not see the stop coming.','The prediction continues in the old direction.'][el('next').selectedIndex];
+}
+let timer;
+function stop(){clearInterval(timer);timer=null;el('play').textContent='Play'}
+el('play').onclick=()=>{
+ if(timer){stop();return}
+ el('play').textContent='Pause';
+ const tick=()=>{el('time').value=(Number(el('time').value)+1)%4;show()};
+ tick();timer=setInterval(tick,650);
+};
+document.oninput=e=>{stop();if(e.target!==el('time'))el('time').value=3;show()};
+show();
+</script>
+</html>

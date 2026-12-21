@@ -84,6 +84,14 @@ struct LiveHybrid {
     using View = ComPtr<ID3D11ShaderResourceView>;
     using Target = ComPtr<ID3D11RenderTargetView>;
     static constexpr auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    DXGI_FORMAT output_fmt = format;
+    int grid1_w = 320, grid1_h = 192, grid2_w = 384, grid2_h = 224;
+    int compact_w = 384, compact_h = 416, flow_w = 24, flow_h = 14;
+    bool has_first() const { return grid1_w > 0 && grid1_h > 0; }
+    bool is_hdr() const { return output_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT; }
+    bool matches_layout(int g1w, int g1h, int g2w, int g2h, DXGI_FORMAT fmt) const {
+        return grid1_w == g1w && grid1_h == g1h && grid2_w == g2w && grid2_h == g2h && output_fmt == fmt;
+    }
     struct Slot {
         Tex input, control;
         ComPtr<ID3D11Query> event;
@@ -109,7 +117,7 @@ struct LiveHybrid {
     HybridStats& stats;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3D11Buffer> params, alignment;
+    ComPtr<ID3D11Buffer> params, alignment, grid_view;
     Tex compact, owned, flow;
     Target flow_target;
     View flow_view;
@@ -120,14 +128,14 @@ struct LiveHybrid {
         // Discard unread history only for the retired slot we just acquired.
         ring[dx->pending].stamp=0;
         if(dx->split_proxy)
-            dx->render(nullptr,Settings{width,height,width,height,0,1,white,1},Alignment{},false,false,
-                       nullptr,nullptr,true);
+            dx->render(nullptr,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
+                       Alignment{},false,false,nullptr,nullptr,true);
         sampled_at=stamp;
         dx_lead=capture_lead;
         if (dx->interop) ++stats.direct_inputs;
         else {
             ++stats.copies;
-            stats.dx12_bytes+=uint64_t(width)*height*8;
+            stats.dx12_bytes+=uint64_t(width)*height*(is_hdr()?8u:4u);
         }
         return true;
     }
@@ -150,10 +158,11 @@ struct LiveHybrid {
     double predicted_at=0, uploaded_prediction=0;
     const std::vector<float>* generated=nullptr;
     bool awaiting_settle=false;
-    std::vector<float> first, second, check1, check2;
+    std::vector<float> first, second, check1, check2, tune_scratch;
     hexen::ProxyStage staged;
     int width = 0, height = 0, cx = 0, cy = 0, preset = -1, family = -1;
-    uint64_t generation = 0;
+    uint64_t generation = 0, grid_version = 0;
+    overlay_extras::ImageTuning uploaded_image{};
     float white = 0;
     bool verify = false, ready = false, offered = false;
     double last = 0, lead = -1, stable_since = 0;
@@ -161,12 +170,12 @@ struct LiveHybrid {
     bool was_local = false;
     double last_mask_stamp = 0;
 
-    Tex texture(int w, int h, UINT binding = 0) {
+    Tex texture(int w, int h, UINT binding = 0, DXGI_FORMAT fmt = format) {
         D3D11_TEXTURE2D_DESC d{};
         d.Width = w;
         d.Height = h;
         d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
-        d.Format = format;
+        d.Format = fmt;
         d.BindFlags = binding;
         if (!binding) {
             d.Usage = D3D11_USAGE_STAGING;
@@ -177,15 +186,15 @@ struct LiveHybrid {
         return t;
     }
     void init_grid(Grid& grid) {
-        grid.texture = texture(384, 224, D3D11_BIND_SHADER_RESOURCE);
+        grid.texture = texture(grid2_w, grid2_h, D3D11_BIND_SHADER_RESOURCE);
         hr_check(device->CreateShaderResourceView(grid.texture.Get(), nullptr, &grid.view), "Hybrid grid");
-        grid.data.resize(384 * 224 * 4);
+        grid.data.resize(size_t(grid2_w) * grid2_h * 4);
     }
     struct Shaders {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -208,6 +217,7 @@ struct LiveHybrid {
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");
         if (cs) *cs=build("csProxy","cs_5_0");
+        if (resolve) *resolve=build("csResolve","cs_5_0");
         return {v,p};
     }
     void compile_shaders() {
@@ -217,12 +227,30 @@ struct LiveHybrid {
         hr_check(device->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &ps),
                  "Hybrid PS");
     }
-    LiveHybrid(ID3D11Device* dev, ID3D11DeviceContext* c, HybridStats& counters, bool check, Shaders* cache=nullptr, Dx12Hybrid* renderer=nullptr)
+    LiveHybrid(ID3D11Device* dev, ID3D11DeviceContext* c, HybridStats& counters, bool check,
+               Shaders* cache=nullptr, Dx12Hybrid* renderer=nullptr,
+               int g1_w=320, int g1_h=192, int g2_w=384, int g2_h=224, DXGI_FORMAT out_fmt=format)
         : device(dev), ctx(c), stats(counters), verify(check) {
         dx=renderer;
         if (dx) {
-            first.resize(320*192*3);second.resize(384*224*3);
-            guide.data.resize(384*224*4);edit.data.resize(384*224*4);
+            g1_w = int(dx->grid1_w); g1_h = int(dx->grid1_h);
+            g2_w = int(dx->grid2_w); g2_h = int(dx->grid2_h);
+            out_fmt = dx->fmt;
+        }
+        output_fmt = out_fmt;
+        grid1_w = g1_w; grid1_h = g1_h;
+        grid2_w = g2_w; grid2_h = g2_h;
+        compact_w = std::max(grid1_w, grid2_w);
+        compact_h = grid1_h + grid2_h;
+        flow_w = (grid2_w + 15) / 16;
+        flow_h = (grid2_h + 15) / 16;
+        if (grid2_w <= 0 || grid2_h <= 0 || (grid2_w % 8) || (has_first() && (grid1_w <= 0 || grid1_h <= 0 || (grid1_w % 8))))
+            throw std::runtime_error("Hybrid grid dimensions must be 8-aligned");
+        if (dx) {
+            if (has_first()) first.resize(size_t(grid1_w) * grid1_h * 3);
+            second.resize(size_t(grid2_w) * grid2_h * 3);
+            guide.data.resize(size_t(grid2_w) * grid2_h * 4);
+            edit.data.resize(size_t(grid2_w) * grid2_h * 4);
             return;
         }
         if (cache && cache->vs && cache->ps) {
@@ -238,26 +266,28 @@ struct LiveHybrid {
         b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         hr_check(device->CreateBuffer(&b, nullptr, &params), "Hybrid parameters");
         hr_check(device->CreateBuffer(&b, nullptr, &alignment), "Hybrid alignment");
-        compact = texture(384, 416, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        hr_check(device->CreateBuffer(&b, nullptr, &grid_view), "Hybrid grid view");
+        compact = texture(compact_w, compact_h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
         hr_check(device->CreateRenderTargetView(compact.Get(), nullptr, &compact_target),
                  "Hybrid proxy target");
         hr_check(device->CreateShaderResourceView(compact.Get(), nullptr, &compact_view), "Hybrid proxy SRV");
-        flow = texture(24,14,D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        flow = texture(flow_w, flow_h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
         hr_check(device->CreateRenderTargetView(flow.Get(),nullptr,&flow_target),"Hybrid motion target");
         hr_check(device->CreateShaderResourceView(flow.Get(),nullptr,&flow_view),"Hybrid motion view");
         init_grid(guide);
         init_grid(edit);
         for (auto& slot : ring) {
-            slot.input = texture(384, 416);
+            slot.input = texture(compact_w, compact_h);
             D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
             hr_check(device->CreateQuery(&desc, &slot.event), "Hybrid readiness");
         }
-        first.resize(320 * 192 * 3);
-        second.resize(384 * 224 * 3);
+        if (has_first()) first.resize(size_t(grid1_w) * grid1_h * 3);
+        second.resize(size_t(grid2_w) * grid2_h * 3);
     }
     bool matches(int w, int h, int x, int y, int index, int model, uint64_t gen, float scale) const {
+        const float eff_scale = is_hdr() ? scale : 1.f;
         return width == w && height == h && x == cx && y == cy && preset == index && family == model &&
-               gen == generation && white == scale;
+               gen == generation && white == eff_scale;
     }
     void configure(int w, int h, int x, int y, int index, int model, uint64_t gen, float scale) {
         width = w;
@@ -267,9 +297,11 @@ struct LiveHybrid {
         preset = index;
         family = model;
         generation = gen;
-        white = scale;
+        white = is_hdr() ? scale : 1.f;
         last = uploaded = last_mask_stamp = 0;
+        uploaded_image = {};
         offered = ready = awaiting_settle = false;
+        if (dx) dx->invalidate_grids();
         cadence={}; predictor.clear();
         generated=nullptr;
         sampled_at=stable_since=uploaded_prediction=predicted_at=0;
@@ -278,17 +310,21 @@ struct LiveHybrid {
         for (auto& slot : ring) {
             slot.stamp = 0;
             if (verify)
-                slot.control = texture(w, h);
+                slot.control = texture(w, h, 0, output_fmt);
         }
     }
-    void draw(Target& target, int action, Alignment a) {
-        int w = action == 1 ? 384 : width, h = action == 1 ? 416 : height;
-        if (action==2) { w=24; h=14; }
-        Settings s{width, height, w, h, action, 1, white, 1};
+    void draw(Target& target, int action, Alignment a, int split_mode = 0, int split_x = 0) {
+        int w = action == 1 ? compact_w : width, h = action == 1 ? compact_h : height;
+        if (action==2) { w=flow_w; h=flow_h; }
+        const int hdr_flag = is_hdr() ? 1 : 0;
+        const float hdr_white = is_hdr() ? white : 1.f;
+        Settings s{width, height, w, h, action, hdr_flag, hdr_white, 1};
+        Dx12Hybrid::GridView gv{grid1_w, grid1_h, grid2_w, grid2_h, split_x, split_mode, 0, 0};
         ctx->UpdateSubresource(params.Get(), 0, nullptr, &s, 0, 0);
         ctx->UpdateSubresource(alignment.Get(), 0, nullptr, &a, 0, 0);
-        ID3D11Buffer* cb[] = {params.Get(), alignment.Get()};
-        ctx->PSSetConstantBuffers(0, 2, cb);
+        ctx->UpdateSubresource(grid_view.Get(), 0, nullptr, &gv, 0, 0);
+        ID3D11Buffer* cb[] = {params.Get(), alignment.Get(), grid_view.Get()};
+        ctx->PSSetConstantBuffers(0, 3, cb);
         ctx->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
         D3D11_VIEWPORT vp{0, 0, float(w), float(h + (action == 1 || action == 2 ? 0 : 2)), 0, 1};
         ctx->RSSetViewports(1, &vp);
@@ -313,7 +349,7 @@ struct LiveHybrid {
         if (!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
             FAILED(device->CreateShaderResourceView(input, nullptr, &source))) {
             if (!owned) {
-                owned = texture(width, height, D3D11_BIND_SHADER_RESOURCE);
+                owned = texture(width, height, D3D11_BIND_SHADER_RESOURCE, output_fmt);
                 hr_check(device->CreateShaderResourceView(owned.Get(), nullptr, &owned_view),
                          "Hybrid source view");
             }
@@ -344,6 +380,10 @@ struct LiveHybrid {
     // after the current slot is mapped. Leave late slots alone.
     bool poll(universal_teacher::UniversalTeacherEngine& a, universal_teacher::UniversalTeacherEngine& b,
               returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
+        return poll(&a, b, pool, rate, work);
+    }
+    bool poll(universal_teacher::UniversalTeacherEngine* a, universal_teacher::UniversalTeacherEngine& b,
+              returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
         Slot* found = nullptr;
         D3D11_MAPPED_SUBRESOURCE m{};
         if(dx) {
@@ -364,7 +404,7 @@ struct LiveHybrid {
                                    Dx12QueueTrace::clock_ms()-s.submitted,*dx->selection);
             }
             m.pData=dx->ring[found-ring].mapped;
-            m.RowPitch=Dx12Hybrid::pitch;
+            m.RowPitch=dx->compact_pitch;
         } else {
         for (auto& slot : ring)
             if (slot.stamp) {
@@ -387,22 +427,23 @@ struct LiveHybrid {
         if (ready && rate!=hexen::Rate::Full) {
             // Read only from the mapped texture. Never write combined memory.
             int n=0;
-            for (int y=4;y<224;y+=9) {
-                auto src=(const __fp16*)((const BYTE*)m.pData+(192+y)*m.RowPitch);
-                for(int x=4+y%5;x<384;x+=11) {
-                    auto old=second.data()+3*(384*y+x);
+            for (int y=4;y<grid2_h;y+=9) {
+                auto src=(const __fp16*)((const BYTE*)m.pData+(grid1_h+y)*m.RowPitch);
+                for(int x=4+y%5;x<grid2_w;x+=11) {
+                    auto old=second.data()+3*(grid2_w*y+x);
                     float diff=0;
                     for(int k=0;k<3;++k) diff+=std::abs(old[k]-float(src[x*4+k]));
                     change+=std::min(.5f,diff);
                     ++n;
                 }
             }
-            change/=n;
+            change/=std::max(1,n);
         }
-        for (int y = 0; y < 416; ++y) {
-            int w = y < 192 ? 320 : 384;
+        for (int y = 0; y < compact_h; ++y) {
+            const bool is_p1 = has_first() && y < grid1_h;
+            int w = is_p1 ? grid1_w : grid2_w;
             const auto* p = (const __fp16*)((const BYTE*)m.pData + y * m.RowPitch);
-            auto* q = y < 192 ? first.data() + y * 320 * 3 : second.data() + (y - 192) * 384 * 3;
+            auto* q = is_p1 ? first.data() + size_t(y) * grid1_w * 3 : second.data() + size_t(y - grid1_h) * grid2_w * 3;
             for (int x = 0; x < w; x += 8) {
                 auto v = vld4q_f16(p + 4 * x);
                 for (int half = 0; half < 2; ++half) {
@@ -425,8 +466,17 @@ struct LiveHybrid {
         if (verify) {
             auto status = ctx->Map(found->control.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
             hr_check(status, "Hybrid control map");
-            a.downsample_proxy_pair_rgba16f((const BYTE*)m.pData, m.RowPitch, check1, b, check2, 1.f / white,
-                                            pool);
+            if (is_hdr()) {
+                if (has_first() && a)
+                    a->downsample_proxy_pair_rgba16f((const BYTE*)m.pData, m.RowPitch, check1, b, check2, 1.f / white, pool);
+                else
+                    b.downsample_proxy_rgba16f((const BYTE*)m.pData, m.RowPitch, check2, 1.f / white, pool);
+            } else {
+                if (has_first() && a)
+                    a->downsample_proxy_pair((const BYTE*)m.pData, m.RowPitch, check1, b, check2, pool);
+                else
+                    b.downsample_proxy((const BYTE*)m.pData, m.RowPitch, check2, pool);
+            }
             ctx->Unmap(found->control.Get(), 0);
             auto compare = [&](const auto& lhs, const auto& rhs) {
                 if (lhs.size() != rhs.size())
@@ -437,7 +487,7 @@ struct LiveHybrid {
                     stats.worst = std::max(stats.worst, std::abs(lhs[i] - rhs[i]));
                 }
             };
-            compare(first, check1);
+            if (has_first()) compare(first, check1);
             compare(second, check2);
             ++stats.checked;
         }
@@ -469,7 +519,7 @@ struct LiveHybrid {
     void passthrough(IDXGISwapChain1* chain, ID3D12Resource* borrowed) {
         if (!dx || !borrowed || dx->work==Dx12Hybrid::Work::Full)
             throw std::runtime_error("Missing direct passthrough source");
-        dx->render(chain,Settings{width,height,width,height,0,1,white,1},Alignment{},
+        dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},Alignment{},
                    false,false,nullptr,nullptr,false,borrowed);
         if (dx->work==Dx12Hybrid::Work::Blit) ++stats.blits;
         else if (dx->work==Dx12Hybrid::Work::Draw) ++stats.plain_draws;
@@ -481,7 +531,8 @@ struct LiveHybrid {
     template <class Match>
     void finish(ID3D11Texture2D* back, const universal_teacher::PublishedEffect* effect, Match& match,
                 float strength, int lock, bool regions, bool hud, double now, double period,
-                double work=0, bool local_motion=false, Target target={},IDXGISwapChain1* chain=nullptr) {
+                double work=0, bool local_motion=false, Target target={},IDXGISwapChain1* chain=nullptr,
+                overlay_extras::ImageTuning image={}, int split_mode=0, int split_x=0) {
         if (!dx && !target)
             hr_check(device->CreateRenderTargetView(back, nullptr, &target), "Hybrid output");
         float age_weight = 1.f;
@@ -495,12 +546,13 @@ struct LiveHybrid {
         } else
             match.accept = false;
         if (match.accept) {
+            const int gw = grid2_w, gh = grid2_h;
             auto row = [&](int y, bool colors) {
                 auto p = colors ? effect->proxy.data() : (generated ? generated->data() : effect->edit.data());
-                return match.motion ? match.motion->row(p, y, 384 * 3, colors) : p + y * 384 * 3;
+                return match.motion ? match.motion->row(p, y, gw * 3, colors) : p + size_t(y) * gw * 3;
             };
             if (regions) {
-                if (!guard.build([&](int y) { return row(y, true); }, second.data(), 384, 224, match.dx,
+                if (!guard.build([&](int y) { return row(y, true); }, second.data(), gw, gh, match.dx,
                                  match.dy)) {
                     match.accept = false;
                     ++stats.blocked;
@@ -508,11 +560,23 @@ struct LiveHybrid {
                 stats.masked += guard.cleared;
             }
             if (match.accept && ((regions && last_mask_stamp != stable_since) || match.motion || was_local ||
-                                 uploaded_prediction!=predicted_at || uploaded != effect->capture_ms)) {
-                for (int y = 0; y < 224; ++y) {
-                    auto e = row(y, false), g = row(y, true);
-                    for (int x = 0; x < 384; x += 4) {
-                        int pos = y * 384 + x;
+                                 uploaded_prediction!=predicted_at || uploaded != effect->capture_ms ||
+                                 !(uploaded_image == image))) {
+                const bool tuned = image.active();
+                if (tuned) tune_scratch.resize(size_t(gw) * 4 + 32);
+                const float* base_edit = generated ? generated->data() : effect->edit.data();
+                for (int y = 0; y < gh; ++y) {
+                    const float* g = row(y, true);
+                    const float* e = nullptr;
+                    if (tuned) {
+                        universal_teacher::UniversalTeacherEngine::tune_edit_row(
+                            base_edit, g, match.motion, gw, gh, y, image, tune_scratch.data());
+                        e = tune_scratch.data();
+                    } else {
+                        e = row(y, false);
+                    }
+                    for (int x = 0; x < gw; x += 4) {
+                        int pos = y * gw + x;
                         auto ed = vld3q_f32(e + 3 * x);
                         auto gd = vld3q_f32(g + 3 * x);
                         float16x4x4_t a{}, b{};
@@ -525,12 +589,14 @@ struct LiveHybrid {
                         vst4_f16(guide.data.data() + 4 * pos, b);
                     }
                 }
-                if(!dx) ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, edit.data.data(), 384 * 8, 0);
-                if(!dx) ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, guide.data.data(), 384 * 8, 0);
+                if(!dx) ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, edit.data.data(), gw * 8, 0);
+                if(!dx) ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, guide.data.data(), gw * 8, 0);
                 uploaded_prediction=predicted_at;
                 uploaded = effect->capture_ms;
+                uploaded_image = image;
                 was_local = match.motion != nullptr;
                 last_mask_stamp = stable_since;
+                if (!++grid_version) ++grid_version;
             }
         }
         if (!match.accept) {
@@ -545,8 +611,9 @@ struct LiveHybrid {
         if(refine) ++stats.refinements;
         if(dx) {
             int slot=dx->pending;
-            dx->render(chain,Settings{width,height,width,height,0,1,white,1},pose,match.accept,refine,
-                       edit.data.data(),guide.data.data());
+            dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
+                       pose,match.accept,refine,edit.data.data(),guide.data.data(),false,nullptr,
+                       grid_version,split_x,split_mode);
             // Event is a hint only. poll() rechecks the completed fence.
             if(wake && wake_queue && FAILED(dx->proxy_fence(slot)->SetEventOnCompletion(dx->ring[slot].proxy,wake)))
                 wake_queue.Reset();
@@ -556,7 +623,7 @@ struct LiveHybrid {
             ++stats.dx12_frames;
         } else {
             if(refine){draw(flow_target,2,pose);pose.regional|=4;}
-            draw(target,match.accept ? 7 : 0,pose);
+            draw(target,match.accept ? 7 : 0,pose,split_mode,split_x);
         }
         generated=nullptr;
         predicted_at=0;

@@ -367,6 +367,14 @@ class PipelineTests(unittest.TestCase):
         verify_renderer(trial,"dx12-direct-clock-predict")
         broad=dict(trial,all_slot_waits=True,hybrid=dict(trial["hybrid"],slot_checks=30))
         verify_renderer(broad,"dx12-direct-clock-overlap")
+        verify_renderer(dict(broad,pack_graphics=True),"dx12-direct-clock-pack-overlap")
+        verify_renderer(dict(broad,present_queue=1),"dx12-direct-clock-one-overlap")
+        compute=dict(broad,compute_proxy=True,adaptive_proxy=False)
+        verify_renderer(compute,"dx12-direct-clock-fixed-overlap")
+        verify_renderer(dict(compute,resolve_compute=True),"dx12-direct-clock-resolve-overlap")
+        for variant in ("resolve","fixed","pack","one","isolated-high"):
+            with self.assertRaises(ValueError):
+                verify_renderer(broad,"dx12-direct-clock-"+variant+"-overlap")
         with self.assertRaises(ValueError):
             verify_renderer(broad,"dx12-direct-clock-predict")
         limited=dict(trial,predictive=False,hybrid=dict(base["hybrid"],
@@ -494,6 +502,54 @@ class PipelineTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     source_finishes(p,1000,0,200,"6")
 
+    def test_producer_report_keeps_mixed_modes_separate(self):
+        from scripts.renderer_report import producer_report, PRODUCERS
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch("scripts.renderer_report.verify_renderer"), \
+                patch("scripts.renderer_report.capture_metrics") as timing:
+            root=Path(tmp)
+            info=dict(hardware={},resolution=[2880,1800],config={},pipeline_key="test",capture=dict(retries=0),
+                      qpc_frequency=1000,qpc_window=[0,12000],
+                      live_stages_ms=dict(admission=dict(timeouts=0)),
+                      overall=dict(fresh_corrections_per_s=30,correction_age_p95_ms=35))
+            history=dict(qpc_frequency=1000,qpc_window=[1000,9000],source={},
+                         overlay=dict(dropped=1,coverage=1,displayed=dict(fps=30,intervals=dict(p99=42)),
+                                      display_delay=dict(n=240,p95=22)))
+            study=dict(rounds=2,arm="dx12-direct-clock-overlap",samples=[])
+            path=root/"producer.json"
+            for i,scenes in enumerate((PRODUCERS, reversed(PRODUCERS))):
+                for scene in scenes:
+                    (root/f"{i}-{scene}.json").write_text(json.dumps(info))
+                    (root/f"{i}-{scene}.display.json").write_text(json.dumps(history))
+                    study["samples"].append(dict(trial=i,scene=scene,soc_w=None,
+                                                metrics=dict(target_fps=32,target_p99=34)))
+            path.write_text(json.dumps(study))
+            stage=dict(p95=8)
+            timing.return_value=dict(displayed=240,shown_modes={"8":240},pending_render=stage,
+                                     display_tail=stage,ready_to_display=dict(p95=16))
+            summary=producer_report(root)["summary"]
+            self.assertEqual(summary["bandwidth"]["dropped"],2)
+            self.assertEqual(summary["bandwidth-fine"]["ready_ms"],16)
+            duel=dict(study,duel="bandwidth-fine",samples=[
+                row for row in study["samples"] if row["scene"] in ("bandwidth","bandwidth-fine")])
+            path.write_text(json.dumps(duel))
+            self.assertEqual(set(producer_report(root)["summary"]),{"bandwidth","bandwidth-fine"})
+            path.write_text(json.dumps(dict(duel,duel="bandwidth")))
+            with self.assertRaises(ValueError):
+                producer_report(root)
+            path.write_text(json.dumps(study))
+            timing.return_value["shown_modes"]={"4":10,"8":230}
+            self.assertFalse(producer_report(root)["summary"])
+            study["pulse_exe"]="shader"
+            path.write_text(json.dumps(study))
+            with self.assertRaises(ValueError):
+                producer_report(root)
+            del study["pulse_exe"]
+            study["samples"].pop()
+            path.write_text(json.dumps(study))
+            with self.assertRaises(ValueError):
+                producer_report(root)
+
     def test_capture_ready_join(self):
         from scripts.renderer_report import capture_metrics
         with tempfile.TemporaryDirectory() as tmp:
@@ -507,6 +563,7 @@ class PipelineTests(unittest.TestCase):
             path.write_text(header+"".join(lines))
             result=capture_metrics(s,path)
             self.assertEqual((result["matched"],result["displayed"],result["stable"]),(25,24,23))
+            self.assertEqual(result["shown_modes"],{"unknown":24})
             self.assertEqual(result["ready_to_display"]["p95"],78)
             self.assertEqual(result["ready_to_acquire"]["p99"],16)
             self.assertEqual(result["acquire_to_display"]["p50"],62)
@@ -531,6 +588,7 @@ class PipelineTests(unittest.TestCase):
             slow=capture_metrics(s,path)
             self.assertEqual((slow["over_80"],slow["over_80_post_90"]),(23,23))
             self.assertEqual(slow["over_80_timed"],0)
+            self.assertIsNone(slow["pending_render"]["p95"])
             data=[x.rstrip()+",5,155\n" for x in lines]
             data[-1]=data[-1].replace(",5,155",",15,10")
             path.write_text(header.rstrip()+",in_present_ms,render_present_ms\n"+
@@ -538,6 +596,9 @@ class PipelineTests(unittest.TestCase):
             timed=capture_metrics(s,path)
             self.assertEqual((timed["over_80_timed"],timed["over_80_render_40"],timed["over_80_display_40"]),
                              (23,22,1))
+            self.assertEqual(timed["stage_samples"],23)
+            self.assertEqual([timed[k]["p50"] for k in
+                              ("present_call","pending_render","display_tail")],[5,150,25])
             path.write_text(header+"".join(lines))
             for i,bad in [(0,rows[4][0]),(0,rows[5][2]),(1,float("nan")),(2,rows[5][3]+1)]:
                 saved=rows[5][i]
@@ -602,6 +663,24 @@ class PipelineTests(unittest.TestCase):
             broken[index]=value
             with self.assertRaises(ValueError):
                 stages(broken,False)
+
+    def test_post_submission_partition(self):
+        from scripts.dx12_residence import post_submit
+        row=[10,-1,-1,12,21,22,13,83,84,14]
+        parts=post_submit(row,14,3,72,81)
+        self.assertEqual(tuple(parts.values()),(3,4,1,61,1,2,9))
+        self.assertEqual(sum(parts.values()),81)
+        self.assertEqual(tuple(post_submit(row,14,80,72,81).values()),(80,0,0,0,0,0,1))
+        for render in (45,82,float("nan")):
+            with self.assertRaises(ValueError):
+                post_submit(row,14,3,render,81)
+
+    def test_bridge_requires_displayed_base(self):
+        from scripts.renderer_report import bridge_windows
+        rows=[[t,t,t,t+1] for t in (10,30,50,95)]
+        for time,ready in ((75,1),(76,0),(float("inf"),0)):
+            result=bridge_windows(rows,1,100,{51:time})
+            self.assertEqual((result["bridge_matched"],result["bridge_base_visible"]),(1,ready))
 
     def test_dx12_prior_list_overlap(self):
         from scripts.dx12_residence import queue_overlap

@@ -96,7 +96,8 @@ Get-Counter -Counter $counters -SampleInterval 1 -Continuous -ErrorAction Silent
 
 def build_pulse():
     source = ROOT / "tests/gpu_pulse.cpp"
-    target = ROOT / "results/pace-game" / ("pulse-" + digest(source)[:16] + ".exe")
+    target = ROOT / "results/pace-game" / (
+        "pulse-" + digest(source)[:16] + "-" + digest(ROOT/"native/hexen_cooperative.hpp")[:16] + ".exe")
     target.parent.mkdir(exist_ok=True, parents=True)
     if not target.is_file():
         subprocess.run([overlay.COMPILER, "-O2", "-std=c++17", "-static", source, "-o", target,
@@ -392,8 +393,9 @@ def main():
                     default=["off","baseline","current"])
     args = ap.parse_args()
     args.dx12_queue_trace |= args.dx12_dispatch_probe
-    if args.dx12_queue_trace and {"dx12-direct-clock-"+kind for kind in ("compute","adaptive","backoff","predict","overlap")}.intersection(args.arms):
-        parser.error("The direct queue timestamp set cannot span the compute proxy")
+    if args.dx12_dispatch_probe and any(a.endswith(("-compute","-adaptive","-backoff","-predict","-overlap"))
+                                         for a in args.arms):
+        ap.error("Independent direct marker cannot precede a compute proxy")
     if args.dx12_queue_trace and not all(a.startswith("dx12") for a in args.arms):
         ap.error("Queue profiling requires DX12 arms")
     if (SCANOUT_TESTS | {"quality",*OPAQUE_TRIALS,*RENDERER_TRIALS}).intersection(args.arms) and not args.display_events:

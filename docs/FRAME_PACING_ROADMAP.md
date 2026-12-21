@@ -1,4 +1,11 @@
-# HexEn r13 frame pacing roadmap
+# HexEn frame pacing roadmap
+
+**Combined release candidate.** [r17 Team Orders](R17_COOPERATIVE.md)
+joins the [r16 latency experiments](R16_LATENCY.md) and motion replay with
+opt-in producer helpers, Vulkan scheduling and SoC-specific tuning. [r15 Overlap](R15_PIPELINE.md#clair-obscur-admission-and-source-starvation)
+remains the default on eligible sessions.
+
+## r13 design and results
 
 **Shipped in Pit Crew** · CPU composition remains the default. Hybrid GPU
 and opaque DXGI are optional. See the [player controls](../QUICKSTART.md#hybrid-gpu)

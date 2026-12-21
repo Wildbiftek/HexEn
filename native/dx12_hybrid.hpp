@@ -6,9 +6,19 @@
 struct Dx12Hybrid {
     enum class Work { Full, Blit, Draw, Proxy };
     Work work=Work::Full;
+    bool pack_graphics=false;
     using Resource = ComPtr<ID3D12Resource>;
-    static constexpr auto fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    static constexpr UINT slots = 3, pitch = 384 * 8, gridBytes = pitch * 224;
+    static constexpr auto kGridFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    static constexpr UINT slots = 3;
+    struct GridView {
+        int g1_w, g1_h, g2_w, g2_h, split_x, split_mode, pad0, pad1;
+    };
+    static_assert(sizeof(GridView) == 32);
+    DXGI_FORMAT fmt = kGridFmt;
+    UINT grid1_w = 320, grid1_h = 192, grid2_w = 384, grid2_h = 224;
+    UINT compact_w = 384, compact_h = 416, flow_w = 24, flow_h = 14;
+    UINT compact_pitch = 384 * 8, grid_pitch = 384 * 8, grid_bytes = 384 * 8 * 224;
+    static constexpr UINT pitch = 384 * 8, gridBytes = 384 * 8 * 224;
     struct Slot {
         Resource base, compact, flow, edit, guide, upload, read;
         ComPtr<ID3D11Texture2D> capture;
@@ -17,7 +27,7 @@ struct Dx12Hybrid {
         ComPtr<ID3D12CommandAllocator> compute_alloc;
         ComPtr<ID3D12GraphicsCommandList> compute_list;
         BYTE *write = nullptr, *mapped = nullptr;
-        uint64_t done = 0, input = 0, proxy = 0;
+        uint64_t done = 0, input = 0, proxy = 0, grid_version = 0;
         bool async_proxy=false;
         unsigned generation=0;
         double submitted=0, delta=0;
@@ -28,14 +38,17 @@ struct Dx12Hybrid {
     ComPtr<ID3D12CommandQueue> compute;
     ComPtr<ID3D12Fence> proxy_done;
     ComPtr<ID3D12RootSignature> compute_root;
-    ComPtr<ID3D12PipelineState> compute_pso;
+    ComPtr<ID3D12PipelineState> compute_pso, resolve_pso;
+    // Only the compute queue touches this scratch texture, in submission order.
+    Resource scratch;
+    UINT64 scratch_read=0;
     hexen::ProxyRouter router;
     hexen::ProxyRouter::Stats* selection=nullptr;
     ID3D12Fence* proxy_fence(UINT i) const {
         return ring[i].async_proxy ? proxy_done.Get() : completed.Get();
     }
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12PipelineState> pso, output_pso;
     ComPtr<ID3D12Fence> completed, acquired;
     ComPtr<ID3D11Fence> ready;
     ComPtr<ID3D11DeviceContext4> capture_ctx;
@@ -205,14 +218,15 @@ struct Dx12Hybrid {
         check(b->Map(0, upload ? &none : nullptr, reinterpret_cast<void **>(ptr)), "map");
         return b;
     }
-    Resource texture(UINT w, UINT h, bool shared = false, bool render = false, bool uav = false) {
+    Resource texture(UINT w, UINT h, bool shared = false, bool render = false, bool uav = false,
+                     bool common = false, DXGI_FORMAT tfmt = kGridFmt) {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
         d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         d.Width = w;
         d.Height = h;
-        d.Format = fmt;
+        d.Format = tfmt;
         d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
         d.Flags = shared   ? D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
                                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
@@ -221,7 +235,7 @@ struct Dx12Hybrid {
         if (uav) d.Flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         Resource t;
         check(dev->CreateCommittedResource(&hp, shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &d,
-                                           shared || uav ? D3D12_RESOURCE_STATE_COMMON
+                                           shared || uav || common ? D3D12_RESOURCE_STATE_COMMON
                                                   : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                            nullptr, IID_PPV_ARGS(&t)),
               "texture");
@@ -229,16 +243,16 @@ struct Dx12Hybrid {
     }
     void pipeline(ID3DBlob *vs, ID3DBlob *ps) {
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
-        D3D12_ROOT_PARAMETER param[3]{};
-        for (UINT i = 0; i < 2; i++) {
+        D3D12_ROOT_PARAMETER param[4]{};
+        for (UINT i = 0; i < 3; i++) {
             param[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             param[i].Constants = {i, 0, 8};
             param[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         }
-        param[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        param[2].DescriptorTable = {1, &range};
-        param[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rs{3, param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        param[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param[3].DescriptorTable = {1, &range};
+        param[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs{4, param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> data, error;
         check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &data, &error), "serialize");
         check(
@@ -260,25 +274,32 @@ struct Dx12Hybrid {
         b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         p.NumRenderTargets = 1;
-        p.RTVFormats[0] = fmt;
+        p.RTVFormats[0] = kGridFmt;
         check(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pso)), "PSO");
+        if (fmt == kGridFmt) output_pso = pso;
+        else {
+            p.RTVFormats[0] = fmt;
+            check(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&output_pso)), "output PSO");
+        }
     }
-    void compute_pipeline(ID3DBlob *cs) {
+    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve) {
         if (!interop) throw std::runtime_error("Compute proxy requires direct WGC");
         D3D12_COMMAND_QUEUE_DESC desc{};
         desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
         check(dev->CreateCommandQueue(&desc,IID_PPV_ARGS(&compute)), "compute queue");
         check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&proxy_done)), "compute fence");
-        D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0},
+        D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,resolve?5u:1u,0,0,0},
                                          {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0}};
-        D3D12_ROOT_PARAMETER params[4]{};
-        for (UINT n=0;n<2;++n) {
+        D3D12_ROOT_PARAMETER params[5]{};
+        for (UINT n=0;n<3;++n) {
             params[n].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[n].Constants={n,0,8};
-            params[n+2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            params[n+2].DescriptorTable={1,&ranges[n]};
         }
-        D3D12_ROOT_SIGNATURE_DESC rs{4,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        for (UINT n=0;n<2;++n) {
+            params[n+3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[n+3].DescriptorTable={1,&ranges[n]};
+        }
+        D3D12_ROOT_SIGNATURE_DESC rs{5,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob,err;
         check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&err),"compute root");
         check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),
@@ -287,12 +308,26 @@ struct Dx12Hybrid {
         p.pRootSignature=compute_root.Get();
         p.CS={cs->GetBufferPointer(),cs->GetBufferSize()};
         check(dev->CreateComputePipelineState(&p,IID_PPV_ARGS(&compute_pso)), "compute proxy PSO");
+        if (resolve) {
+            if (selection) throw std::runtime_error("Resolve needs fixed compute");
+            p.CS={resolve->GetBufferPointer(),resolve->GetBufferSize()};
+            check(dev->CreateComputePipelineState(&p,IID_PPV_ARGS(&resolve_pso)), "compute resolve PSO");
+        }
     }
     Dx12Hybrid(IDXGIAdapter *adapter, ID3D11Device *capture, ID3D11DeviceContext *ctx, UINT w, UINT h,
                ID3DBlob *vs, ID3DBlob *ps, ID3D12CommandQueue *direct=nullptr,bool high=false,
-               bool isolate=false, ID3DBlob* cs=nullptr, hexen::ProxyRouter::Stats* stats=nullptr)
-        : selection(stats), width(w), height(h) {
+               bool isolate=false, ID3DBlob* cs=nullptr, hexen::ProxyRouter::Stats* stats=nullptr,
+               ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
+               DXGI_FORMAT output_fmt=kGridFmt)
+        : fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
+          compact_w(std::max(g1_w, g2_w)), compact_h(g1_h + g2_h),
+          flow_w((g2_w + 15u) / 16u), flow_h((g2_h + 15u) / 16u),
+          compact_pitch((compact_w * 8u + 255u) & ~255u),
+          grid_pitch((g2_w * 8u + 255u) & ~255u),
+          grid_bytes(grid_pitch * g2_h),
+          selection(stats), width(w), height(h) {
         if (stats && !cs) throw std::runtime_error("Missing adaptive compute shader");
+        if (!grid2_w || !grid2_h) throw std::runtime_error("Invalid DX12 grid");
         ComPtr<ID3D11Device5> bridge;
         check(ctx->QueryInterface(IID_PPV_ARGS(&capture_ctx)), "D3D11 context");
         if (direct) {
@@ -311,24 +346,29 @@ struct Dx12Hybrid {
         }
         check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)), "completion");
         pipeline(vs, ps);
-        if (cs) compute_pipeline(cs);
-        heap(srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots * (cs?16:15), true);
-        heap(rtv, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots * 3, false);
+        if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
+        if (cs) compute_pipeline(cs,resolve);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        heap(srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots * (resolve?17:cs?16:15)+UINT(resolve!=nullptr), true);
+        if (resolve) {
+            scratch=texture(w,h,false,false,true,false,fmt);
+            dev->CreateUnorderedAccessView(scratch.Get(),nullptr,nullptr,cpu(srv.Get(),17*slots,si));
+        }
+        heap(rtv, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots * 3, false);
         ri = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         for (UINT i = 0; i < slots; ++i) {
             auto &s = ring[i];
             if (!interop) {
-                s.base = texture(w, h, true);
+                s.base = texture(w, h, true, false, false, false, fmt);
                 share(s.base.Get(),
                       [&](HANDLE v) { return bridge->OpenSharedResource1(v, IID_PPV_ARGS(&s.capture)); });
             }
-            s.compact = texture(384, 416, false, !cs || selection, cs!=nullptr);
-            s.flow = texture(24, 14, false, true);
-            s.edit = texture(384, 224);
-            s.guide = texture(384, 224);
-            s.upload = buffer(2 * gridBytes, true, &s.write);
-            s.read = buffer(pitch * 416, false, &s.mapped);
+            s.compact = texture(compact_w, compact_h, false, !cs || selection, cs!=nullptr);
+            s.flow = texture(flow_w, flow_h, false, !resolve, resolve!=nullptr);
+            s.edit = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
+            s.guide = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
+            s.upload = buffer(2 * grid_bytes, true, &s.write);
+            s.read = buffer(compact_pitch * compact_h, false, &s.mapped);
             if (cs) {
                 dev->CreateUnorderedAccessView(s.compact.Get(),nullptr,nullptr,cpu(srv.Get(),15*slots+i,si));
                 constexpr auto type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -338,9 +378,10 @@ struct Dx12Hybrid {
                 check(s.compute_list->Close(),"close proxy");
             }
             if (!cs || selection) dev->CreateRenderTargetView(s.compact.Get(), nullptr, target(3 * i));
-            dev->CreateRenderTargetView(s.flow.Get(), nullptr, target(3 * i + 1));
+            if (resolve)
+                dev->CreateUnorderedAccessView(s.flow.Get(),nullptr,nullptr,cpu(srv.Get(),16*slots+i,si));
+            else dev->CreateRenderTargetView(s.flow.Get(), nullptr, target(3 * i + 1));
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-            desc.Format = fmt;
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             desc.Texture2D.MipLevels = 1;
@@ -348,9 +389,11 @@ struct Dx12Hybrid {
                 ID3D12Resource *inputs[] = {s.base.Get(), pass ? s.edit.Get() : nullptr,
                                             pass ? s.guide.Get() : nullptr, pass ? s.compact.Get() : nullptr,
                                             pass == 2 ? s.flow.Get() : nullptr};
-                for (UINT k = 0; k < 5; ++k)
+                for (UINT k = 0; k < 5; ++k) {
+                    desc.Format = (k == 0) ? fmt : kGridFmt;
                     dev->CreateShaderResourceView(inputs[k], &desc,
                                                   cpu(srv.Get(), 15 * i + 5 * pass + k, si));
+                }
             }
             check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.allocator)),
                   "allocator");
@@ -377,6 +420,9 @@ struct Dx12Hybrid {
             CloseHandle(event);
         }
     }
+    void invalidate_grids() {
+        for (auto &s : ring) s.grid_version = 0;
+    }
     uint64_t retired() {
         auto n = completed->GetCompletedValue();
         if (n == UINT64_MAX)
@@ -388,14 +434,28 @@ struct Dx12Hybrid {
         b.Transition = {t, 0, from, to};
         s.list->ResourceBarrier(1, &b);
     }
-    static D3D12_TEXTURE_COPY_LOCATION location(ID3D12Resource *r, UINT rows = 0, UINT offset = 0) {
+    static D3D12_TEXTURE_COPY_LOCATION location(ID3D12Resource *r, UINT w = 0, UINT rows = 0,
+                                                UINT row_pitch = 0, UINT offset = 0, DXGI_FORMAT lfmt = kGridFmt) {
         D3D12_TEXTURE_COPY_LOCATION l{};
         l.pResource = r;
         if (rows) {
             l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            l.PlacedFootprint = {offset, {fmt, 384, rows, 1, pitch}};
+            l.PlacedFootprint = {offset, {lfmt, w, rows, 1, row_pitch}};
         }
         return l;
+    }
+    GridView grid_view(int split_x = 0, int split_mode = 0) const {
+        return {int(grid1_w), int(grid1_h), int(grid2_w), int(grid2_h), split_x, split_mode, 0, 0};
+    }
+    void write_upload_grid(BYTE* dst, const void* src) const {
+        const UINT src_pitch = grid2_w * 8u;
+        if (grid_pitch == src_pitch) {
+            std::memcpy(dst, src, size_t(src_pitch) * grid2_h);
+            return;
+        }
+        const auto* sp = static_cast<const BYTE*>(src);
+        for (UINT y = 0; y < grid2_h; ++y)
+            std::memcpy(dst + size_t(y) * grid_pitch, sp + size_t(y) * src_pitch, src_pitch);
     }
     bool begin(ID3D11Texture2D *src, UINT x, UINT y, Lease* lease=nullptr) {
         pending = -1;
@@ -415,7 +475,7 @@ struct Dx12Hybrid {
                     td.Format!=fmt || td.ArraySize!=1 || td.SampleDesc.Count!=1 ||
                     !(td.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
                     (td.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_GDI_COMPATIBLE)))
-                    throw std::runtime_error("DX12 direct input needs a valid FP16 Window WGC region");
+                    throw std::runtime_error("DX12 direct input needs a valid Window WGC region");
                 // Bind the decision to this retired slot before checkout.
                 // The device, chain and other in-flight frames stay untouched.
                 s.async_proxy=bool(compute);
@@ -426,6 +486,9 @@ struct Dx12Hybrid {
                     s.generation=router.epoch;
                     s.submitted=now;
                 }
+                // Split compute retains its independent early fence. On
+                // graphics, pack proxy and draw into one ordered submission.
+                if (pack_graphics) split_proxy=s.async_proxy;
                 check(interop->UnwrapUnderlyingResource(src,s.async_proxy ? compute.Get() : queue.Get(),
                                                          IID_PPV_ARGS(&lease->image)), "borrow WGC");
                 lease->src=src;
@@ -475,25 +538,30 @@ struct Dx12Hybrid {
         pose.cy=s.origin_y;
         cmd->SetComputeRoot32BitConstants(0,8,&params,0);
         cmd->SetComputeRoot32BitConstants(1,8,&pose,0);
+        auto gv=grid_view();
+        cmd->SetComputeRoot32BitConstants(2,8,&gv,0);
         auto table=srv->GetGPUDescriptorHandleForHeapStart();
         table.ptr+=si*15*i;
-        cmd->SetComputeRootDescriptorTable(2,table);
+        cmd->SetComputeRootDescriptorTable(3,table);
         table=srv->GetGPUDescriptorHandleForHeapStart();
         table.ptr+=si*(15*slots+i);
-        cmd->SetComputeRootDescriptorTable(3,table);
+        cmd->SetComputeRootDescriptorTable(4,table);
         auto transition=[&](D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
             D3D12_RESOURCE_BARRIER b{};
             b.Transition={s.compact.Get(),0,before,after};
             cmd->ResourceBarrier(1,&b);
         };
+        if (trace) trace->compute_mark(cmd,i,0);
         transition(D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cmd->Dispatch(384/8,416/8,1);
+        cmd->Dispatch((compact_w+7)/8,(compact_h+7)/8,1);
         transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        auto from=location(s.compact.Get()),to=location(s.read.Get(),416);
+        auto from=location(s.compact.Get()),to=location(s.read.Get(),compact_w,compact_h,compact_pitch);
         cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
         transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+        if (trace) trace->compute_mark(cmd,i,1);
         check(cmd->Close(),"close proxy list");
         ID3D12CommandList* lists[]={cmd};
+        if (trace) trace->submitting(i,false,true);
         compute->ExecuteCommandLists(1,lists);
         check(compute->Signal(proxy_done.Get(),serial),"retire compute");
         s.proxy=serial;
@@ -503,10 +571,109 @@ struct Dx12Hybrid {
         check(queue->Signal(completed.Get(),serial),"retire joined proxy");
         s.done=serial;
     }
+    // Lab only. DXGI rejects swapchain UAVs on this adapter. Resolve
+    // into one FP16 UAV. Only the owning direct queue touches the back buffer.
+    template <class Settings, class Pose>
+    void resolve_compute(UINT i,Settings params,Pose pose,bool accepted,bool refine,
+                         const void* edits,const void* guides,ID3D12Resource* back,
+                         uint64_t grid_version=0) {
+        auto& s=ring[i];
+        if (!s.async_proxy || s.proxy!=serial || !split_proxy || schedule)
+            throw std::runtime_error("Resolve needs current compute proxy");
+        ++serial;
+        auto* cmd=s.compute_list.Get();
+        // Append to the proxy allocator. Reset only after the slot retires.
+        check(cmd->Reset(s.compute_alloc.Get(),resolve_pso.Get()),"reset resolve");
+        cmd->SetComputeRootSignature(compute_root.Get());
+        ID3D12DescriptorHeap* heaps[]={srv.Get()};
+        cmd->SetDescriptorHeaps(1,heaps);
+        constexpr auto common=D3D12_RESOURCE_STATE_COMMON;
+        constexpr auto dest=D3D12_RESOURCE_STATE_COPY_DEST;
+        constexpr auto src=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        constexpr auto uav=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        auto transition=[&](ID3D12Resource* t,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b) {
+            D3D12_RESOURCE_BARRIER bar{};
+            bar.Transition={t,0,a,b};
+            cmd->ResourceBarrier(1,&bar);
+        };
+        if (trace) trace->compute_mark(cmd,i,2);
+        if (accepted && (!grid_version || s.grid_version!=grid_version)) {
+            auto upload=[&](ID3D12Resource* t,const void* data,UINT offset) {
+                write_upload_grid(s.write+offset,data);
+                transition(t,common,dest);
+                auto a=location(s.upload.Get(),grid2_w,grid2_h,grid_pitch,offset),b=location(t);
+                cmd->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+                transition(t,dest,common);
+            };
+            upload(s.edit.Get(),edits,0);
+            upload(s.guide.Get(),guides,grid_bytes);
+            s.grid_version=grid_version;
+        }
+        pose.cx=s.origin_x;
+        pose.cy=s.origin_y;
+        auto gv=grid_view();
+        auto dispatch=[&](UINT action,UINT w,UINT h,UINT table,UINT output) {
+            params.out_width=w;
+            params.out_height=h;
+            params.action=action;
+            cmd->SetComputeRoot32BitConstants(0,8,&params,0);
+            cmd->SetComputeRoot32BitConstants(1,8,&pose,0);
+            cmd->SetComputeRoot32BitConstants(2,8,&gv,0);
+            auto a=srv->GetGPUDescriptorHandleForHeapStart(),b=a;
+            a.ptr+=si*(15*i+5*table);
+            b.ptr+=si*output;
+            cmd->SetComputeRootDescriptorTable(3,a);
+            cmd->SetComputeRootDescriptorTable(4,b);
+            cmd->Dispatch((w+7)/8,(h+7)/8,1);
+        };
+        if (refine) {
+            transition(s.flow.Get(),common,uav);
+            dispatch(2,flow_w,flow_h,1,16*slots+i);
+            transition(s.flow.Get(),uav,common);
+            pose.regional|=4;
+        }
+        transition(scratch.Get(),common,uav);
+        dispatch(accepted?7:0,width,height,2,17*slots);
+        transition(scratch.Get(),uav,src);
+        if (trace) trace->compute_mark(cmd,i,3);
+        check(cmd->Close(),"close resolve");
+        ID3D12CommandList* lists[]={cmd};
+        if (scratch_read) check(compute->Wait(completed.Get(),scratch_read),"reuse scratch");
+        if (trace) trace->submitting(i,true,false);
+        compute->ExecuteCommandLists(1,lists);
+        check(compute->Signal(proxy_done.Get(),serial),"finish resolve");
+        check(queue->Wait(proxy_done.Get(),serial),"join resolve");
+        check(s.allocator->Reset(),"reset copy allocator");
+        cmd=s.list.Get();
+        check(cmd->Reset(s.allocator.Get(),nullptr),"reset copy");
+        transition(back,common,dest);
+        cmd->CopyResource(back,scratch.Get());
+        transition(scratch.Get(),src,common);
+#ifdef HEXEN_DX12_REPLAY
+        if (!snapshot) {
+            const UINT out_bpp = (fmt == kGridFmt) ? 8u : 4u;
+            stride=(width*out_bpp+255u)&~255u;
+            snapshot=buffer(stride*height,false,&pixels);
+        }
+        transition(back,dest,src);
+        auto a=location(back),b=location(snapshot.Get(),width,height,stride,0,fmt);
+        cmd->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+        transition(back,src,common);
+#else
+        transition(back,dest,common);
+#endif
+        check(cmd->Close(),"close copy");
+        lists[0]=cmd;
+        queue->ExecuteCommandLists(1,lists);
+        scratch_read=serial;
+        check(queue->Signal(completed.Get(),serial),"retire resolve");
+        s.done=serial;
+    }
     template <class Settings, class Pose>
     void render(IDXGISwapChain1 *chain, Settings params, Pose pose, bool accepted, bool refine,
                 const void *edits, const void *guides, bool proxy_only = false,
-                ID3D12Resource* borrowed=nullptr) {
+                ID3D12Resource* borrowed=nullptr, uint64_t grid_version=0,
+                int split_x=0, int split_mode=0) {
         if (pending < 0)
             throw std::runtime_error("DX12 missing source");
         const bool blit=work==Work::Blit;
@@ -519,13 +686,18 @@ struct Dx12Hybrid {
             compact_compute(i,params,pose);
             return;
         }
-        if (compute && (!split_proxy || work!=Work::Full || trace))
-            throw std::runtime_error("Compute proxy needs a split frame without direct timestamps");
+        if (compute && ((!split_proxy && (!pack_graphics || s.async_proxy)) || work!=Work::Full))
+            throw std::runtime_error("Compute proxy needs a split frame");
         ComPtr<IDXGISwapChain3> swap;
         Resource back;
         if (!proxy_only) {
             check(chain->QueryInterface(IID_PPV_ARGS(&swap)), "flip chain");
             check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "back buffer");
+            if (resolve_pso) {
+                resolve_compute(i,params,pose,accepted,refine,edits,guides,back.Get(),grid_version);
+                pending=-1;
+                return;
+            }
             if (!blit) dev->CreateRenderTargetView(back.Get(), nullptr, target(3 * i + 2));
         }
         // A split frame appends a second command list to this allocator.
@@ -540,6 +712,7 @@ struct Dx12Hybrid {
             cmd->SetDescriptorHeaps(1, heaps);
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
+        auto gv = grid_view(split_x, split_mode);
         auto draw = [&](UINT pass, int w, int h, int action, Pose a) {
             // Original crops are already rebased. Direct t0 is the full
             // capture surface, including the non-client window border.
@@ -558,7 +731,8 @@ struct Dx12Hybrid {
             table.ptr += si * (15 * i + 5 * pass);
             cmd->SetGraphicsRoot32BitConstants(0, 8, &params, 0);
             cmd->SetGraphicsRoot32BitConstants(1, 8, &a, 0);
-            cmd->SetGraphicsRootDescriptorTable(2, table);
+            cmd->SetGraphicsRoot32BitConstants(2, 8, &gv, 0);
+            cmd->SetGraphicsRootDescriptorTable(3, table);
             cmd->DrawInstanced(3, 1, 0, 0);
         };
         constexpr auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -583,9 +757,9 @@ struct Dx12Hybrid {
             // following list's implicit read promotion decays at Execute.
             const auto initial=selection ? D3D12_RESOURCE_STATE_COMMON : read;
             barrier(s, s.compact.Get(), initial, rt);
-            draw(0, 384, 416, 1, Pose{});
+            draw(0, compact_w, compact_h, 1, Pose{});
             barrier(s, s.compact.Get(), rt, copy);
-            auto src = location(s.compact.Get()), dst = location(s.read.Get(), 416);
+            auto src = location(s.compact.Get()), dst = location(s.read.Get(), compact_w, compact_h, compact_pitch);
             cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             barrier(s, s.compact.Get(), copy, initial);
             if (trace) trace->mark(cmd,i,1);
@@ -601,20 +775,21 @@ struct Dx12Hybrid {
             ++serial;
         }
         if (trace) trace->mark(cmd,i,2);
-        if (accepted) {
+        if (accepted && (!grid_version || s.grid_version != grid_version)) {
             auto upload = [&](ID3D12Resource *t, const void *data, UINT off) {
-                std::memcpy(s.write + off, data, gridBytes);
+                write_upload_grid(s.write + off, data);
                 barrier(s, t, read, D3D12_RESOURCE_STATE_COPY_DEST);
-                auto a = location(s.upload.Get(), 224, off), b = location(t);
+                auto a = location(s.upload.Get(), grid2_w, grid2_h, grid_pitch, off), b = location(t);
                 cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
                 barrier(s, t, D3D12_RESOURCE_STATE_COPY_DEST, read);
             };
             upload(s.edit.Get(), edits, 0);
-            upload(s.guide.Get(), guides, gridBytes);
+            upload(s.guide.Get(), guides, grid_bytes);
+            s.grid_version = grid_version;
         }
         if (refine) {
             barrier(s, s.flow.Get(), read, rt);
-            draw(1, 24, 14, 2, pose);
+            draw(1, flow_w, flow_h, 2, pose);
             barrier(s, s.flow.Get(), rt, read);
             pose.regional |= 4;
         }
@@ -628,6 +803,7 @@ struct Dx12Hybrid {
             auto dst=location(back.Get()),src=location(borrowed);
             cmd->CopyTextureRegion(&dst,0,0,0,&src,&box);
         } else {
+            if (output_pso.Get() != pso.Get()) cmd->SetPipelineState(output_pso.Get());
             int outputAction = accepted ? 7 : 0;
 #ifdef HEXEN_DX12_REPLAY
             if (pose.regional == -1)
@@ -639,13 +815,12 @@ struct Dx12Hybrid {
         }
 #ifdef HEXEN_DX12_REPLAY
         if (!snapshot) {
-            stride = (width * 8 + 255) & ~255u;
+            const UINT out_bpp = (fmt == kGridFmt) ? 8u : 4u;
+            stride = (width * out_bpp + 255u) & ~255u;
             snapshot = buffer(stride * height, false, &pixels);
         }
         barrier(s, back.Get(), outputState, copy);
-        auto a = location(back.Get()), b = location(snapshot.Get(), height);
-        b.PlacedFootprint.Footprint.Width = width;
-        b.PlacedFootprint.Footprint.RowPitch = stride;
+        auto a = location(back.Get()), b = location(snapshot.Get(), width, height, stride, 0, fmt);
         cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
         barrier(s, back.Get(), copy, present);
 #else

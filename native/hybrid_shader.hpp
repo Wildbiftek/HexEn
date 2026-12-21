@@ -13,9 +13,15 @@ cbuffer Alignment : register(b1) {
     float2 displacement; float editGain; float ageWeight;
     int2 origin; int lockMode; int regional;
 };
+cbuffer GridView : register(b2) {
+    int2 grid1; int2 grid2;
+    int splitX; int splitMode; int2 viewPad;
+};
 Texture2D<float4> currentProxy:register(t3);
 #else
 static const int2 origin=int2(0,0);
+static const int2 grid1=int2(320,192);
+static const int2 grid2=int2(384,224);
 #endif
 float4 vs(uint i:SV_VertexID):SV_Position {
     return float4(i==2?3:-1,i==1?3:-1,0,1);
@@ -41,11 +47,14 @@ float3 perceptRN(float3 v) {
         max(0,halfRN(halfRN(halfRN(1.138)*halfRN(sqrt(t)))-halfRN(.138)*t)));
 }
 float4 proxy(int2 p) {
-    // Mixed B 320 -> 384. Quarter-cell taps on each original source grid.
-    bool first=p.y<192;
-    int2 grid=first?int2(320,192):int2(384,224);
-    if(first && p.x>=320) return 0;
-    if(!first) p.y-=192;
+    // Quarter-cell taps on each configured source grid.
+    bool first=grid1.y>0 && p.y<grid1.y;
+    int2 grid=first?grid1:grid2;
+    if(first && p.x>=grid1.x) return 0;
+    if(!first) {
+        p.y-=grid1.y;
+        if(p.x>=grid2.x || p.y>=grid2.y) return 0;
+    }
     int2 bound=sourceSize*grid.yx;
     int2 fit=min(grid,(bound+sourceSize.yx/2)/sourceSize.yx);
     p=clamp(p-(grid-fit)/2,0,fit-1);
@@ -62,6 +71,7 @@ float4 proxy(int2 p) {
 RWTexture2D<float4> compactOutput:register(u0);
 [numthreads(8,8,1)]
 void csProxy(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=uint(max(grid1.x,grid2.x)) || id.y>=uint(grid1.y+grid2.y)) return;
     compactOutput[id.xy]=proxy(int2(id.xy));
 }
 #endif
@@ -72,7 +82,7 @@ Texture2D<float4> residualFlow:register(t4);
 // The CPU fits the last completed proxy. Refine against this capture before
 // lighting it, without waiting for its readback. One vector per 16x16 tile.
 float4 refineMotion(int2 tile) {
-    int2 center=tile*16+8;
+    int2 center=min(tile*16+8,grid2-7);
     int2 prior=int2(round(displacement));
     float best=1e5, runner=1e5, initial=0;
     int2 chosen=0;
@@ -81,8 +91,8 @@ float4 refineMotion(int2 tile) {
         if(i==40) continue;
         float cost=0;
         [unroll] for(int j=0;j<9;j++) {
-            int2 p=center+int2(j%3-1,j/3-1)*6;
-            float3 now=currentProxy.Load(int3(p+int2(0,192),0)).rgb;
+            int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
+            float3 now=currentProxy.Load(int3(p+int2(0,grid1.y),0)).rgb;
             float4 ref=guides.Load(int3(p-prior-d,0));
             float err=dot(abs(now-ref.rgb),float3(1,1,1));
             cost+=ref.a>.5 ? min(.25,err) : .25;
@@ -102,12 +112,23 @@ float4 refineMotion(int2 tile) {
 #endif
 float3 invCurve(float3 p) { return p*p*(.758+.242*p); }
 
-// Identical frozen 384 grid for the two outputs. 'prepared' applies the
+// Identical configured grid for the outputs. 'prepared' applies the
 // constant gain once on Oryon. In the raw variant the shader owns gain.
 float4 reconstruct(int2 p) {
     float3 base=image.Load(int3(p+origin,0)).rgb;
-    float3 nativeP=percept(base);
-    int2 grid=int2(384,224);
+#ifdef HEXEN_LIVE
+    if(splitMode>=1 && splitMode<=4 && splitX>0 && splitX<outputSize.x) {
+        if(p.x==splitX-1)
+            return hdrMode ? float4(float3(.007,.009,.015)*white,1)
+                           : float4(20./255.,24./255.,32./255.,1);
+        if(p.x==splitX)
+            return hdrMode ? float4(float3(.085,.700,1.)*white,1)
+                           : float4(82./255.,218./255.,1.,1);
+        if(p.x<splitX) return float4(base,1);
+    }
+#endif
+    float3 nativeP=hdrMode ? percept(base) : base;
+    int2 grid=grid2;
     int2 fit=min(grid,(sourceSize*grid.yx+sourceSize.yx/2)/sourceSize.yx);
     float2 coord=(grid-fit)/2+(p+.5)*(float2(fit)/sourceSize)-.5;
 #ifdef HEXEN_LIVE
@@ -122,7 +143,7 @@ float4 reconstruct(int2 p) {
     float total=0,best=0;
     float3 sum=0;
 #ifdef HEXEN_LIVE
-    float3 now=currentProxy.Load(int3(cell+int2(0,192),0)).rgb;
+    float3 now=currentProxy.Load(int3(cell+int2(0,grid1.y),0)).rgb;
     float mismatch=3;
     float visible=0;
 #endif
@@ -163,16 +184,30 @@ float4 reconstruct(int2 p) {
 #else
     delta=lerp(lum.xxx,delta,conf)*conf;
 #endif
-    float peak=clamp(max(max(base.x,base.y),base.z)/white,0,512);
-    float gain=peak<=1?1:min(2,sqrt(peak))/(1+.35*(peak-1));
-    float3 relit=max(min(0,base),base+white*gain*(invCurve(max(0,nativeP+delta))-invCurve(nativeP)));
+    float peak=hdrMode ? clamp(max(max(base.x,base.y),base.z)/white,0,512)
+                       : max(max(base.x,base.y),base.z);
+    float3 relit;
+    if(hdrMode) {
+        float gain=peak<=1?1:min(2,sqrt(peak))/(1+.35*(peak-1));
+        relit=max(min(0,base),base+white*gain*(invCurve(max(0,nativeP+delta))-invCurve(nativeP)));
+    } else {
+        relit=saturate(base+delta);
+    }
 #ifdef HEXEN_LIVE
-    // Same bright/neutral text roll-off as OverlayPostView's HDR path.
+    // Same bright/neutral text roll-off as OverlayPostView's HDR/SDR paths.
     if(regional & 2) {
-        float mn=max(0,min(min(base.x,base.y),base.z)/white);
-        float neutral=saturate((.25-max(0,peak-mn))/.20);
-        float protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
-        relit=lerp(relit,base,.88*protect);
+        if(hdrMode) {
+            float mn=max(0,min(min(base.x,base.y),base.z)/white);
+            float neutral=saturate((.25-max(0,peak-mn))/.20);
+            float protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
+            relit=lerp(relit,base,.88*protect);
+        } else if(peak>205./255.) {
+            float mn=min(min(base.x,base.y),base.z);
+            float wb=saturate((peak-205./255.)*(255./42.));
+            float wn=saturate((48./255.-(peak-mn))*(255./36.));
+            float wp=saturate((peak-238./255.)*(255./17.));
+            relit=lerp(relit,base,.88*max(wb*wn,wp));
+        }
     }
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);
@@ -181,7 +216,7 @@ float4 reconstruct(int2 p) {
 // One translation from an immutable, finished FP16 image. Both the
 // destination and the entire bilinear footprint need valid tiles.
 bool canMove(int2 p) {
-    int2 cell=(p*2+1)*int2(384,224)/(2*sourceSize);
+    int2 cell=(p*2+1)*grid2/(2*sourceSize);
     return guides.Load(int3(cell,0)).a>.5;
 }
 float4 bridgeView(int2 p) {
@@ -257,6 +292,18 @@ float4 ps(float4 pos:SV_Position):SV_Target {
     return ref?float4(P+(1-a)*I,1):float4(P,a);
 #endif
 }
+#if defined(HEXEN_COMPUTE_PROXY) && defined(HEXEN_LIVE)
+[numthreads(8,8,1)]
+void csResolve(uint3 id:SV_DispatchThreadID) {
+    if (any(id.xy>=uint2(outputSize))) return;
+    int2 p=int2(id.xy);
+    float4 value;
+    if(action==2) value=refineMotion(p);
+    else if(action==0) value=float4(image.Load(int3(p+origin,0)).rgb,1);
+    else value=reconstruct(p);
+    compactOutput[id.xy]=value;
+}
+#endif
 )lab";
 
 }

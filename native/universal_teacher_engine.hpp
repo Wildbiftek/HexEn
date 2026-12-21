@@ -1707,13 +1707,10 @@ public:
                        strength_scale, boost, edge_aware_jbu, 0, 0, pool, split_x, post_view);
     }
 
-private:
-    // Filter a signed, already motion-aligned row as it enters the compositor
-    // cache. Each band owns one RGB row and a padded vertical luma row.
-    // No full-grid copy, extra thread-pool dispatch or mutation of history.
-    void tune_row(const float* edit, const float* src, const LocalMotion* motion, int y,
-                  overlay_extras::ImageTuning t, float* dst) const {
-        const int w=grid_w_, stride=3*w;
+public:
+    static void tune_edit_row(const float* edit, const float* src, const LocalMotion* motion,
+                              int w, int h, int y, overlay_extras::ImageTuning t, float* dst) {
+        const int stride=3*w;
         const float color = .01f*t.color, detail = .01f*t.detail;
         const float low = .01f*(int(t.lighting) - int(t.detail));
         const float guard = .01f*t.highlights;
@@ -1728,7 +1725,7 @@ private:
         float* mid = dst+stride+1;
         if (low != 0) {
             const auto* up = row(std::max(0,y-1));
-            const auto* down = row(std::min(grid_h_-1,y+1));
+            const auto* down = row(std::min(h-1,y+1));
             int x=0;
             for (; x+4<=w; x+=4) {
                 const auto a=luma4(vld3q_f32(up+3*x)), b=luma4(vld3q_f32(p+3*x)), c=luma4(vld3q_f32(down+3*x));
@@ -1769,6 +1766,15 @@ private:
                 dst[3*x+k]=value-std::max(value,0.f)*protect;
             }
         }
+    }
+
+private:
+    // Filter a signed, already motion-aligned row as it enters the compositor
+    // cache. Each band owns one RGB row and a padded vertical luma row.
+    // No full-grid copy, extra thread-pool dispatch or mutation of history.
+    void tune_row(const float* edit, const float* src, const LocalMotion* motion, int y,
+                  overlay_extras::ImageTuning t, float* dst) const {
+        tune_edit_row(edit, src, motion, grid_w_, grid_h_, y, t, dst);
     }
 
 public:

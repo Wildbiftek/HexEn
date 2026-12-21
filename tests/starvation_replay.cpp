@@ -1,11 +1,16 @@
 #include "starvation_fixture.hpp"
 #include <chrono>
+#include <string>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
 #include <cstdio>
 #include <cassert>
 using namespace hexen::replay;
 using namespace fixture;
 struct Error {double hold=0, warp=0, hud_error=0;};
-Error score(const Image& c,const Image& truth,const Bridge& b,Step s,float gain) {
+Error score(const Image& c,const Image& truth,const Bridge& b,Step s,float gain,Image* output=nullptr) {
     Error e;
     for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
         int i=y*w+x;
@@ -18,6 +23,7 @@ Error score(const Image& c,const Image& truth,const Bridge& b,Step s,float gain)
             const float lo=c[(k+w)*3]*(a+1-q)+c[(k+w+1)*3]*(q-a);
             moved=hi*(d+1-r)+lo*(r-d);
         }
+        if(output) (*output)[i]=moved;
         e.hold+=std::abs(v-truth[i*3]);
         e.warp+=std::abs(moved-truth[i*3]);
         if(hud(x,y)) e.hud_error+=std::abs(moved-v);
@@ -26,12 +32,39 @@ Error score(const Image& c,const Image& truth,const Bridge& b,Step s,float gain)
     e.warp/=w*h;
     return e;
 }
-int main() {
+// Optional visual replay. The withheld target is used only to score
+// the prediction, never by the estimator. Emit grayscale planes on stdout.
+int main(int argc,char** argv) {
     std::setbuf(stdout,nullptr);
     Bridge b;
     auto test=[&](const Image& a,const Image& prev,const Image& current,double time=110) {
         return b.predict({a,1,0},{prev,1,33},{current,1,66},time);
     };
+    if (argc==2 && std::string(argv[1])=="--preview") {
+#ifdef _WIN32
+        if (_setmode(_fileno(stdout),_O_BINARY)==-1) return 4;
+#endif
+        std::vector<unsigned char> plane(w*h);
+        auto emit=[&](const auto& src,int stride,float gain) {
+            for(int i=0;i<w*h;++i)
+                plane[i]=static_cast<unsigned char>(std::clamp(std::round(gain*src[i*stride]),0.f,255.f));
+            return std::fwrite(plane.data(),1,plane.size(),stdout)==plane.size();
+        };
+        for(int scene:{0,3}) for(float rate:{2.5f,-4.f}) {
+            auto a=frame(0,scene),p=frame(rate,scene,-2),c=frame(2*rate,scene,-4);
+            auto step=test(a,p,c);
+            if(!step.valid) return 2;
+            if(!emit(a,3,255)||!emit(p,3,255)||!emit(c,3,255)) return 3;
+            for(float gain:{.5f,1.f}) {
+                Image output(w*h);
+                score(c,c,b,step,gain,&output);
+                if(!emit(output,1,255)) return 3;
+            }
+            if(!emit(b.mask,1,255)) return 3;
+            for(int next:{3,2,1}) if(!emit(frame(rate*next,scene,-6),3,255)) return 3;
+        }
+        return 0;
+    }
     for (float rate : {3.f,2.5f,-4.f}) {
         for(int scene:{0,3}) {
             auto a=frame(0,scene),p=frame(rate,scene,-2),c=frame(2*rate,scene,-4);

@@ -2,7 +2,13 @@
   <img src="docs/images/hexen_logo.png" alt="HexEn — Hexagon Neural Visual Enhancer" width="100%" />
 </p>
 
-# HexEn r15 · Double Clutch player manual
+# HexEn player manual
+
+**Testing the combined r17 Team Orders candidate?** Extract it into a new
+folder and copy your r15 model bundles into `models`. Use the same controls
+as r15. The [cooperative helpers and Vulkan trials](docs/R17_COOPERATIVE.md)
+are for developers who own the application's rendering loop. No Vulkan SDK
+is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 
 **Press Insert** to see the frame pipeline. Click a stage to edit it. **System** shows the requested and active renderers. Choose **Diagnostics → All controls** for the detailed tabs used throughout this manual. **Pipeline** takes you back. [See the illustrated walkthrough](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel).
 

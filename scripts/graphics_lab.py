@@ -42,6 +42,7 @@ def main():
 
     check("native/video_caps_probe.cpp", ["d3d11", "d3d12", "dxgi"])
     check("tests/frame_pipeline.cpp")
+    check("tests/cooperative.cpp", ["d3d11","d3d12"])
     check("tests/starvation_replay.cpp")
     check("tests/dx12_replay.cpp", ["dxgi", "d3d11", "d3d12", "d3dcompiler"])
     if args.wgc:

@@ -32,6 +32,7 @@
 #include "universal_teacher_engine.hpp"
 #include "hybrid_shader.hpp"
 #include "effect_cadence.hpp"
+#include "submission_window.hpp"
 
 namespace Capture = ABI::Windows::Graphics::Capture;
 namespace DirectX = ABI::Windows::Graphics::DirectX;

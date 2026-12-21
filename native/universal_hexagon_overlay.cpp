@@ -3086,7 +3086,7 @@ struct OverlayState {
     bool queue_trace=false,dx12_high=false,dispatch_probe=false;
     hexen::SubmissionWindow::Mode submission=hexen::SubmissionWindow::Off;
     Dx12Hybrid::Work dx12_work=Dx12Hybrid::Work::Full;
-    bool isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
+    bool pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false;
     std::atomic<bool> display_mmcss_active{false};
@@ -6576,7 +6576,7 @@ struct SessionTelemetry {
             {"direct_wgc",st.direct_wgc || hybrid.overlap_frames>0},
             {"overlap_frames",hybrid.overlap_frames},{"release_overlap",st.release_overlap},
             {"capture_clock",st.capture_clock},{"proxy_prime",st.proxy_prime},{"gpu_above",st.gpu_above},
-            {"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
+            {"pack_graphics",st.pack_graphics},{"resolve_compute",st.resolve_compute},{"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
             {"predictive",st.predictive || hybrid.overlap_frames>0},{"long_backoff",st.long_backoff || hybrid.overlap_frames>0},
             {"all_slot_waits",st.all_slot_waits || hybrid.overlap_frames>0},
             {"proxy_stage",st.proxy_stage},
@@ -7417,6 +7417,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         probe_media.Reset();
                         swapchain.Reset();
                         dx12_chain=want_dx12;
+                        bool chain_ready = false;
                         bool actual_hdr = false;
 #ifdef HEXEN_SCANOUT_LAB
                         if (st.scanout) {
@@ -7424,31 +7425,41 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 throw std::runtime_error("Scanout test requires FP16 WGC");
                             scanout=std::make_unique<CompositionQueue>();
                             scanout->create(device.Get(),dcomp_dev.Get(),w,h,src_fmt,true,true,sess_tel.scanout_log);
+                            chain_ready=true;
                             actual_hdr=true;
                         } else
 #endif
-                        if (opaque) {
-                            // Keep the normal waitable queue. If this driver cannot
-                            // attach it, retry using the regular padded HDR path.
-                            actual_hdr=create_chain(DXGI_FORMAT_R16G16B16A16_FLOAT,true,UINT(std::abs(readback.queue)));
-                            if (!actual_hdr) {
-                                if(want_dx12) throw std::runtime_error("DX12 opaque chain unavailable");
-                                opaque=false;
-                                opaque_failed=true;
-                                ++sess_tel.opaque_fallbacks;
+                        {
+                            if (opaque) {
+                                // Keep the normal waitable queue. If this driver cannot
+                                // attach it, retry using the regular padded path.
+                                if (want_hdr) {
+                                    chain_ready=actual_hdr=create_chain(DXGI_FORMAT_R16G16B16A16_FLOAT,true,UINT(std::abs(readback.queue)));
+                                } else {
+                                    chain_ready=create_chain(DXGI_FORMAT_B8G8R8A8_UNORM,false,UINT(std::abs(readback.queue)));
+                                    actual_hdr=false;
+                                }
+                                if (!chain_ready) {
+                                    if(want_dx12) throw std::runtime_error("DX12 opaque chain unavailable");
+                                    opaque=false;
+                                    opaque_failed=true;
+                                    ++sess_tel.opaque_fallbacks;
+                                }
                             }
-                        }
-                        if (!actual_hdr && want_hdr && create_comp_swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
-                            actual_hdr = true;
-                        } else if (!actual_hdr) {
-                            if (want_hdr && !quiet_logs) {
-                                std::fprintf(stderr, "[overlay] HDR scRGB swapchain unavailable on adapter; falling back to BGRA8 SDR.\n");
-                                std::fflush(stderr);
+                            if (!chain_ready && want_hdr && create_comp_swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
+                                chain_ready = true;
+                                actual_hdr = true;
+                            } else if (!chain_ready) {
+                                if (want_hdr && !quiet_logs) {
+                                    std::fprintf(stderr, "[overlay] HDR scRGB swapchain unavailable on adapter; falling back to BGRA8 SDR.\n");
+                                    std::fflush(stderr);
+                                }
+                                if (!create_comp_swapchain(DXGI_FORMAT_B8G8R8A8_UNORM, false)) {
+                                    throw std::runtime_error("CreateSwapChainForComposition failed");
+                                }
+                                chain_ready = true;
+                                actual_hdr = false;
                             }
-                            if (!create_comp_swapchain(DXGI_FORMAT_B8G8R8A8_UNORM, false)) {
-                                throw std::runtime_error("CreateSwapChainForComposition failed");
-                            }
-                            actual_hdr = false;
                         }
                         if(sync_interpolate && !admission.event) {
                             waitable_supported=false;
@@ -7852,9 +7863,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         pipe.pause_req=false;
                         if (st.proxy_stage && gpu->staged.take(gpu->last,pipe.pending_proxy,pipe.pending_proxy2)) {
                             ++sess_tel.hybrid.staged_used;
-                        } else {
+                        } else if (gpu->has_first()) {
                             pipe.pending_proxy=gpu->first;
                             pipe.pending_proxy2=gpu->second;
+                        } else {
+                            pipe.pending_proxy=gpu->second;
+                            pipe.pending_proxy2.clear();
                         }
                         pipe.pending_preset=gpu->preset;
                         pipe.stamp_pending(gpu->last,gpu->last,st.pair_policy);
@@ -7878,12 +7892,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (!proxy_eligible()) return;
                         const double start=slot ? now_ms() : 0;
                         const auto& pair=hex.unified_presets[gpu->preset];
-                        if (gpu->poll(*engine.unified_engines[size_t(pair.pass1_idx)],
-                                      *engine.unified_engines[size_t(pair.pass2_idx)],pool,st.active_rate(),
+                        const bool mixed_pair=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
+                        const int out_pidx=(pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
+                        if (gpu->poll(mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
+                                      *engine.unified_engines[size_t(out_pidx)],pool,st.active_rate(),
                                       pipe.next_expected_work_ms.load())) {
                             stats.slot_prepared+=slot;
                             if (!gpu->offered && st.proxy_stage) {
-                                gpu->staged.prepare(gpu->last,gpu->first,gpu->second);
+                                if (gpu->has_first()) gpu->staged.prepare(gpu->last,gpu->first,gpu->second);
+                                else gpu->staged.prepare(gpu->last,gpu->second,gpu->first);
                                 ++stats.staged_pairs;
                             } else if (!gpu->offered && proxy_eligible()) {
                                 {
@@ -8518,16 +8535,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                             if (cw != cur_w || ch != cur_h || want_hdr != swapchain_want_hdr) pipe.flush();
                             const auto policy=st.output.load();
-                            const bool hdr_window=!active_is_dxgi && !capture_is_monitor_space &&
-                                !wgc_monitor_fallback && !st.monitor_mode && frame && want_hdr &&
-                                td.Format==LiveHybrid::format;
+                            const bool eligible_window_fmt=
+                                (want_hdr && td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                                (!want_hdr && td.Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+                            const bool target_window=!active_is_dxgi && !capture_is_monitor_space &&
+                                !wgc_monitor_fallback && !st.monitor_mode && frame && eligible_window_fmt;
                             const bool normal_output=st.enabled && (!st.sync_mode || sync_interpolate) && !st.split_present &&
                                 !st.record_samples && !latch_still_mode && !st.legacy_async_copy;
                             DWORD affinity=0;
-                            const bool excluded=hexen::wants_opaque(policy) && hdr_window && normal_output &&
+                            const bool excluded=hexen::wants_opaque(policy) && target_window && normal_output &&
                                 GetWindowDisplayAffinity(ov_hwnd,&affinity) && affinity==WDA_EXCLUDEFROMCAPTURE;
-                            auto configure_output=[&](bool gpu_output) {
-                                bool exact=hexen::exact_window(policy,gpu_output,hdr_window,normal_output,
+                            auto configure_output=[&](bool gpu_output, UINT g1_w=320, UINT g1_h=192,
+                                                      UINT g2_w=384, UINT g2_h=224,
+                                                      DXGI_FORMAT out_fmt=DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                                bool exact=hexen::exact_window(policy,gpu_output,target_window,normal_output,
                                     !st.present_mailbox && (readback.queue==2 || (readback.queue==1 &&
                                         direct_capture && policy==hexen::Output::Dx12 && !st.dx12_failed)),
                                     excluded,opaque_failed);
@@ -8535,18 +8556,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu_output,exact,st.dx12_failed.load()};
                                 const bool use12=route.dx12() && !st.hybrid_check &&
                                     (overlap || (policy==hexen::Output::Dx12 && !st.release_overlap));
-                                if(bool(dx12)!=use12 || (dx12 && (dx12->width!=UINT(cw) || dx12->height!=UINT(ch)))) {
+                                const bool dx12_changed=bool(dx12)!=use12 ||
+                                    (dx12 && (dx12->width!=UINT(cw) || dx12->height!=UINT(ch) || dx12->fmt!=out_fmt ||
+                                              dx12->grid1_w!=g1_w || dx12->grid1_h!=g1_h ||
+                                              dx12->grid2_w!=g2_w || dx12->grid2_h!=g2_h));
+                                if(dx12_changed) {
                                     gpu.reset();
                                     dx12.reset();
                                     if(use12) {
                                         try {
                                             auto make_renderer=[&](bool compute) {
-                                                ComPtr<ID3DBlob> cs;
-                                                auto [v,p]=LiveHybrid::bytecode(compute?std::addressof(cs):nullptr);
+                                                ComPtr<ID3DBlob> cs,resolve;
+                                                auto [v,p]=LiveHybrid::bytecode(compute?std::addressof(cs):nullptr,
+                                                    st.resolve_compute?std::addressof(resolve):nullptr);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
                                                     cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
                                                     st.isolate_queue,cs.Get(),compute && (overlap || st.adaptive_proxy) ?
-                                                        &sess_tel.hybrid.balance : nullptr);
+                                                        &sess_tel.hybrid.balance : nullptr,resolve.Get(),
+                                                    g1_w,g1_h,g2_w,g2_h,out_fmt);
                                                 if (bool(r->compute)!=compute) throw std::runtime_error("Wrong proxy queue");
                                                 return r;
                                             };
@@ -8557,6 +8584,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 ++sess_tel.hybrid.balance.unavailable;
                                                 dx12=make_renderer(false);
                                             }
+                                            dx12->pack_graphics=st.pack_graphics;
                                             dx12->work=st.dx12_work;
                                             if (overlap || st.long_backoff) dx12->router.timeouts=sess_tel.admission.timeouts;
                                             sess_tel.hybrid.isolated=direct_capture && dx12->queue.Get()!=direct_capture.Get();
@@ -8609,30 +8637,43 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 auto& hs=sess_tel.hybrid;
                                 const auto focus=st.live_focus();
                                 const char* unsupported=nullptr;
+                                int g1_w = 0, g1_h = 0, g2_w = 0, g2_h = 0;
+                                bool mixed_pair = false;
+                                int out_pidx = -1;
                                 if (!hexen::wants_gpu(policy)) unsupported="disabled";
                                 else if (!hex.is_unified || !hex.is_teacher || index<0 ||
-                                    index>=int(hex.unified_presets.size()) ||
-                                    hex.unified_presets[index].id!="2x_320_384")
-                                    unsupported="requires unified 320 -> 384";
-                                else if (hex.unified_presets[index].pass1_idx<0 ||
-                                         hex.unified_presets[index].pass2_idx<0 ||
-                                         engine.unified_engines.at(hex.unified_presets[index].pass1_idx)->grid_w()!=320 ||
-                                         engine.unified_engines.at(hex.unified_presets[index].pass1_idx)->grid_h()!=192 ||
-                                         engine.unified_engines.at(hex.unified_presets[index].pass2_idx)->grid_w()!=384 ||
-                                         engine.unified_engines.at(hex.unified_presets[index].pass2_idx)->grid_h()!=224)
-                                    unsupported="grid dimensions do not match";
-                                else if (active_is_dxgi || capture_is_monitor_space || !frame || cw<384 || ch<224 ||
-                                         !want_hdr || td.Format!=LiveHybrid::format)
-                                    unsupported="requires FP16 HDR Window WGC";
-                                else if (!st.enabled.load() || st.sync_mode.load() || requested_passes(false)!=1 ||
-                                         !st.native_mode.load() || st.legacy_async_copy.load() ||
-                                         st.split_present || st.calibrated_idx.load()>=0)
-                                    unsupported="use manual Native Async with one capture device";
-                                else if (focus.enabled || focus.preview || focus.outline ||
-                                         st.split_mode.load() || st.xray_mode.load() || st.image.load().active() ||
-                                         st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
-                                         st.record_samples.load() || latch_still_mode)
-                                    unsupported="turn off Foveation, image adjustments, comparisons and recording";
+                                         index>=int(hex.unified_presets.size()) ||
+                                         hex.unified_presets[index].is_tile_ref ||
+                                         hex.unified_presets[index].pass1_idx<0)
+                                    unsupported="requires non-tiled unified teacher preset";
+                                else {
+                                    const auto& pair = hex.unified_presets[index];
+                                    mixed_pair = pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
+                                    out_pidx = (pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
+                                    if (out_pidx<0 || out_pidx>=int(engine.unified_engines.size()) ||
+                                        pair.pass1_idx>=int(engine.unified_engines.size()))
+                                        unsupported="preset graph unavailable";
+                                    else {
+                                        g1_w = mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)]->grid_w() : 0;
+                                        g1_h = mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)]->grid_h() : 0;
+                                        g2_w = engine.unified_engines[size_t(out_pidx)]->grid_w();
+                                        g2_h = engine.unified_engines[size_t(out_pidx)]->grid_h();
+                                        if (g2_w<=0 || g2_h<=0 || (g2_w % 8) || (mixed_pair && (g1_w<=0 || g1_h<=0 || (g1_w % 8))))
+                                            unsupported="grid dimensions require 8-cell alignment";
+                                        else if (active_is_dxgi || capture_is_monitor_space || !frame || cw<g2_w || ch<g2_h ||
+                                                 !eligible_window_fmt)
+                                            unsupported="requires HDR FP16 or SDR BGRA8 Window WGC";
+                                        else if (!st.enabled.load() || st.sync_mode.load() || requested_passes(false)!=1 ||
+                                                 !st.native_mode.load() || st.legacy_async_copy.load() ||
+                                                 st.split_present || st.calibrated_idx.load()>=0)
+                                            unsupported="use manual Native Async with one capture device";
+                                        else if (focus.enabled || focus.preview || focus.outline ||
+                                                 st.split_mode.load()==5 || st.xray_mode.load() ||
+                                                 st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
+                                                 st.record_samples.load() || latch_still_mode)
+                                            unsupported="turn off Foveation, Loupe, X-Ray and recording";
+                                    }
+                                }
                                 st.hybrid_blocker=unsupported;
                                 const hexen::pipeline::Renderer candidate{policy,st.allow_auto_output.load(),
                                     !unsupported && !hybrid_failed, excluded && !st.present_mailbox && !opaque_failed,
@@ -8641,18 +8682,27 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (request_overlap!=overlap) {
                                     // A direct capture device that loses the expected window format
                                     // must not alternate indefinitely with a working DX11 device.
-                                    if (overlap && (!hdr_window && want_hdr && !st.monitor_mode))
+                                    if (overlap && (!target_window && !st.monitor_mode))
                                         st.dx12_failed=true;
                                     close_winrt(frame);
                                     dxgi_dup.release_frame();
                                     continue;
                                 }
-                                configure_output(!unsupported && !hybrid_failed);
-                                if (!unsupported && !swapchain_is_hdr) unsupported="requires HDR presentation";
+                                configure_output(!unsupported && !hybrid_failed, UINT(g1_w), UINT(g1_h),
+                                                 UINT(g2_w), UINT(g2_h), td.Format);
+                                if (!unsupported && want_hdr!=swapchain_is_hdr)
+                                    unsupported=want_hdr ? "requires HDR presentation" : "requires SDR presentation";
                                 const float nits=st.hdr_white_nits_override>0 ? st.hdr_white_nits_override :
                                     float(st.os_sdr_white_nits.load());
                                 const float scale=hexen_hdr::HdrSurfaceParams::from_nits(nits).sdr_white_scale;
                                 if (!unsupported && !hybrid_failed) {
+                                    if (gpu && !gpu->matches_layout(g1_w, g1_h, g2_w, g2_h, td.Format)) {
+                                        pipe.flush();
+                                        readbacks.invalidate();
+                                        prev_src_sig.clear();
+                                        has_valid_staging=false;
+                                        gpu.reset();
+                                    }
                                     if (!gpu || !gpu->matches(cw,ch,cx,cy,index,loaded_family_idx,gen,scale)) {
                                         pipe.flush();
                                         readbacks.invalidate();
@@ -8660,7 +8710,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         has_valid_staging=false;
                                         try {
                                             if (!gpu) gpu=std::make_unique<LiveHybrid>(device.Get(),ctx.Get(),hs,
-                                                st.hybrid_check,hexen::wants_opaque(policy) ? &warm_shaders : nullptr,dx12.get());
+                                                st.hybrid_check,hexen::wants_opaque(policy) ? &warm_shaders : nullptr,
+                                                dx12.get(),g1_w,g1_h,g2_w,g2_h,td.Format);
                                             gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
                                             if (overlap || st.hybrid_early) gpu->enable_wake();
                                             hs.reason.clear();
@@ -8702,8 +8753,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (sess_enabled) copy_at=now_ms();
                                 if (st.dx12_work==Dx12Hybrid::Work::Full) {
                                     const auto& pair=hex.unified_presets[gpu->preset];
-                                    gpu->poll(*engine.unified_engines[size_t(pair.pass1_idx)],
-                                              *engine.unified_engines[size_t(pair.pass2_idx)],pool,st.active_rate(),pipe.next_expected_work_ms.load());
+                                    const bool mixed_pair=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
+                                    const int out_pidx=(pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
+                                    gpu->poll(mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
+                                              *engine.unified_engines[size_t(out_pidx)],pool,st.active_rate(),pipe.next_expected_work_ms.load());
                                 }
                                 if (dx12 && dx12->selection)
                                     dx12->router.admission(sess_tel.admission.timeouts,*dx12->selection,
@@ -8980,10 +9033,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (gpu_frame) {
                         // UI state can change during capture. Drop the input
                         // instead of sending a missing map to CPU composition.
-                        if (lens_only || !use_native || sync_now || recording || split_mode_cur || xray_mode_cur ||
-                            pv.image.active() || passes!=1 || dispatched_preset!=gpu->preset ||
+                        if (lens_only || !use_native || sync_now || recording || split_mode_cur==5 || xray_mode_cur ||
+                            passes!=1 || dispatched_preset!=gpu->preset ||
                             cur_cfg_key.foveation.enabled || engine.foveated_preset>=0 ||
-                            hdr_params.sdr_white_scale!=gpu->white || gen!=st.target_generation.load()) {
+                            (gpu->is_hdr() && hdr_params.sdr_white_scale!=gpu->white) ||
+                            gen!=st.target_generation.load()) {
                             gpu->source.Reset();
                             hr_check(borrowed.release(),"Return cancelled WGC input");
                             close_winrt(frame); continue;
@@ -9243,7 +9297,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (send) pipe.cv_in.notify_one();
                             have_edit=gpu->ready && cur_eff && cur_eff->out_gidx==disp_gidx &&
-                                cur_eff->proxy.size()==384*224*3 && cur_eff->edit.size()==384*224*3;
+                                cur_eff->proxy.size()==size_t(gpu->grid2_w)*gpu->grid2_h*3 &&
+                                cur_eff->edit.size()==size_t(gpu->grid2_w)*gpu->grid2_h*3;
                             aligned.accept=false;
                             if (have_edit) {
                                 aligned=pipe.alignment.align(*engine.unified_engines[size_t(disp_gidx)],
@@ -9757,7 +9812,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     else gpu->finish(back.Get(),have_edit?cur_eff.get():nullptr,aligned,
                                                 boost*strength/255.f,pv.surface_lock,st.regional_motion,hud_guard_cur,
                                                 now_ms(),elastic_ctrl.source_period_ms(),
-                                                front_ms+hex_ms+back_ms,local_motion,scanout_view,swapchain.Get());
+                                                front_ms+hex_ms+back_ms,local_motion,scanout_view,swapchain.Get(),
+                                                pv.image,split_mode_cur,split_x);
                                     hr_check(borrowed.release(),"Return WGC input");
                                     close_winrt(frame);
                                     comp_ms=now_ms()-tp0;
@@ -16476,8 +16532,9 @@ int wmain(int argc, wchar_t** argv) {
     bool reference_dx12=false;
     bool hybrid=false,hybrid_check=false,regional=true,hybrid_early=false,opaque_test=false,split_proxy=false,direct_wgc=false;
     auto submission=hexen::SubmissionWindow::Off;
+    bool fixed_compute=false;
     auto dx12_work=Dx12Hybrid::Work::Full;
-    bool isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
+    bool pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false;
     bool queue_trace=false,dx12_high=false,dispatch_probe=false;
@@ -16900,6 +16957,9 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-reference") reference_dx12=true;
             else if (arg == L"--dx12-isolate") isolate_queue=true;
             else if (arg == L"--dx12-above") gpu_above=true;
+            else if (arg == L"--dx12-pack") pack_graphics=true;
+            else if (arg == L"--dx12-fixed") fixed_compute=true;
+            else if (arg == L"--dx12-resolve") fixed_compute=resolve_compute=true;
             else if (arg == L"--dx12-compute") compute_proxy=split_proxy=hybrid_early=true;
             else if (arg == L"--dx12-adaptive") adaptive_proxy=split_proxy=hybrid_early=true;
             else if (arg == L"--dx12-backoff" || arg == L"--dx12-predict" || arg == L"--dx12-overlap") {
@@ -17513,7 +17573,8 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("DX12 scheduling trials require ordinary priority and no fixed split or wake");
         st.submission=submission;
         if ((dx12_work!=Dx12Hybrid::Work::Full || isolate_queue) &&
-            (!direct_wgc || !capture_clock || hybrid_early || split_proxy || hybrid_check ||
+            (!direct_wgc || !capture_clock || ((hybrid_early || split_proxy) &&
+             !(all_slot_waits && dx12_work==Dx12Hybrid::Work::Full)) || hybrid_check ||
              submission!=hexen::SubmissionWindow::Off))
             throw std::runtime_error("Choose direct WGC and capture clock without scheduling overrides");
         st.dx12_work=dx12_work;
@@ -17531,11 +17592,17 @@ int wmain(int argc, wchar_t** argv) {
         st.release_overlap=!(reference_dx12 || hybrid || hybrid_check || hybrid_early || split_proxy ||
             presentation_probe || capture_clock || direct_wgc || queue_trace || dx12_high ||
             opaque_flush || opaque_immediate || submission!=hexen::SubmissionWindow::Off);
-        if ((compute_proxy || adaptive_proxy) && (!direct_wgc || !capture_clock || queue_trace || proxy_prime ||
-                              dx12_high || gpu_above || hwnd_flip || (compute_proxy && adaptive_proxy) ||
+        if ((compute_proxy || adaptive_proxy) && (!direct_wgc || !capture_clock || dispatch_probe || proxy_prime ||
+                              (dx12_high && !(all_slot_waits && isolate_queue)) || gpu_above || hwnd_flip || (compute_proxy && adaptive_proxy) ||
                               (compute_proxy && session_seconds>90)))
             throw std::runtime_error("Compute proxy requires timed direct DX12 without other queue probes");
-        st.compute_proxy=compute_proxy;
+        if (pack_graphics && fixed_compute) throw std::runtime_error("Choose one DX12 schedule");
+        st.pack_graphics=pack_graphics;
+        if ((fixed_compute || pack_graphics) && (!all_slot_waits || !adaptive_proxy || dx12_high || isolate_queue || session_seconds>90))
+            throw std::runtime_error("DX12 routing requires a timed standard Overlap trial of at most 90 seconds");
+        st.resolve_compute=resolve_compute;
+        st.compute_proxy=compute_proxy || fixed_compute;
+        if (fixed_compute) adaptive_proxy=false;
         st.adaptive_proxy=adaptive_proxy;
         st.predictive=predictive;
         st.all_slot_waits=all_slot_waits;

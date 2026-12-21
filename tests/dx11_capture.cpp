@@ -2,7 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
-#include <d3d11_1.h>
+#include "../native/hexen_cooperative.hpp"
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cstdio>
@@ -50,7 +50,12 @@ int wmain(int argc, wchar_t** argv) {
     const bool mixed = std::wcscmp(argv[1], L"repeats")==0;
     const bool half = std::wcscmp(argv[1], L"half-refresh")==0;
     const bool waves = std::wcscmp(argv[1], L"waves")==0;
-    const bool bandwidth = waves || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
+    const bool capped = std::wcscmp(argv[1], L"bandwidth-30")==0;
+    const bool shallow = std::wcscmp(argv[1], L"bandwidth-wait")==0;
+    const bool fine = std::wcscmp(argv[1], L"bandwidth-fine")==0;
+    const bool slices = fine || std::wcscmp(argv[1], L"bandwidth-slices")==0;
+    const bool flush = slices || std::wcscmp(argv[1], L"bandwidth-flush")==0;
+    const bool bandwidth = flush || capped || shallow || waves || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
     const bool fractional = std::wcscmp(argv[1], L"fractional")==0;
     const bool focus = fractional || std::wcscmp(argv[1], L"focus")==0;
     const bool away = std::wcscmp(argv[1], L"away")==0;
@@ -80,12 +85,27 @@ int wmain(int argc, wchar_t** argv) {
     desc.Windowed = TRUE;
     desc.OutputWindow = target;
     desc.SwapEffect = flip ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
+    if (shallow) desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     ComPtr<IDXGISwapChain> chain;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &ctx)))
         return 4;
+    // Synthetic producer controls only. Neither affects the player or a game.
+    HANDLE ready=nullptr, timer=nullptr;
+    hexen::coop::Dx11 limiter;
+    if (slices && !limiter.start(ctx.Get(),{fine?17u:34u,2,1000})) return 15;
+    if (shallow) {
+        ComPtr<IDXGISwapChain2> sc;
+        if (FAILED(chain.As(&sc)) || FAILED(sc->SetMaximumFrameLatency(1)) ||
+            !(ready=sc->GetFrameLatencyWaitableObject())) return 11;
+    }
+    if (capped) {
+        timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                     TIMER_MODIFY_STATE|SYNCHRONIZE);
+        if (!timer) return 12;
+    }
     ComPtr<ID3D11Texture2D> buffer;
     ComPtr<ID3D11DeviceContext1> rects;
     if (probe && FAILED(ctx.As(&rects))) return 9;
@@ -150,11 +170,25 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<LONGLONG> starts;
     starts.reserve(20000);
     const auto start = GetTickCount64();
+    LONGLONG next=0;
     unsigned frame = 0;
     MSG msg{};
     while (IsWindow(target) && GetTickCount64()-start < (busy || probe || away ? 120000 : 30000)) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!IsWindow(target)) break;
+        if (ready && WaitForSingleObject(ready,1000)!=WAIT_OBJECT_0) return 13;
+        if (timer) {
+            QueryPerformanceCounter(&stamp);
+            if (next>stamp.QuadPart) {
+                LARGE_INTEGER due{};
+                due.QuadPart=-1-(next-stamp.QuadPart)*10000000/freq.QuadPart;
+                if (!SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE) ||
+                    WaitForSingleObject(timer,1000)!=WAIT_OBJECT_0) return 14;
+                QueryPerformanceCounter(&stamp);
+            }
+            // No catch-up burst after a missed deadline.
+            next=stamp.QuadPart+freq.QuadPart/30;
+        }
         // A slow triangle wave gives the idle detector real, low-contrast changes.
         int phase = int((GetTickCount64()-start)/32%100);
         if (phase>50) phase=100-phase;
@@ -182,7 +216,14 @@ int wmain(int argc, wchar_t** argv) {
                 const auto phase_ms=elapsed%18000;
                 const int copies=!waves ? 272 : phase_ms<5000 ? 0 : phase_ms<9000 ? 272 :
                                  phase_ms<14000 ? (phase_ms%1000<250 ? 848 : 464) : 0;
-                for (int i=0;i<copies;++i) ctx->CopyResource(scratch[1-i%2].Get(),scratch[i%2].Get());
+                for (int i=0;i<copies;++i) {
+                    ctx->CopyResource(scratch[1-i%2].Get(),scratch[i%2].Get());
+                    // Same 272 copies. Flush controls submission granularity,
+                    // fences independently bound the producer's lead to two batches.
+                    if (slices) {
+                        if (limiter.step(i+1==copies)!=hexen::coop::Status::active) return 16;
+                    } else if (flush && (i+1)%34==0) ctx->Flush();
+                }
                 ctx->CopyResource(buffer.Get(),scratch[0].Get());
             } else ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&box);
         } else ctx->ClearRenderTargetView(view.Get(), color);
@@ -207,6 +248,8 @@ int wmain(int argc, wchar_t** argv) {
             starts.push_back(stamp.QuadPart);
         }
     }
+    if (timer) CloseHandle(timer);
+    if (ready) CloseHandle(ready);
     if (IsWindow(target)) DestroyWindow(target);
     if (busy || probe) {
         for (auto tick:starts) std::printf("%.6f\n",double(tick)/freq.QuadPart);

@@ -21,15 +21,18 @@ def dist(values):
 def stages(row, direct):
     start, fence, copy, submit, first, proxy, second, render, done, present = row[:10]
     if (not all(map(math.isfinite, row)) or not 0 < start <= submit <= present
-            or not submit-.25 <= first <= proxy <= render <= done
+            or not submit-.25 <= first <= proxy or proxy > render+.25 or render>done
             or (second and not submit <= second <= min(present,render+.25))):
         raise ValueError("Invalid calibrated marker order")
     # A wake is an upper bound for completion. Subtract only the part
     # overlapping the queued list. Don't charge a delayed witness twice.
     delay = max(0, first-submit)
     result = dict(prepare=submit-start, submit_to_gpu=delay, proxy=proxy-first,
-                  inter_pass=render-proxy, reconstruction=done-render,
-                  gpu_span=done-first, checkout_to_done=done-start)
+                  inter_pass=max(0,render-proxy), reconstruction=done-render,
+                  gpu_span=max(0,done-first), checkout_to_done=max(0,done-start))
+    if second:
+        result.update(render_queue=max(0,render-max(second,proxy)),
+                      cpu_after_proxy=max(0,second-proxy))
     if len(row)==12:
         queued,marker=row[10:]
         if not (0<queued<=start and queued-.25<=marker<=first):
@@ -136,6 +139,28 @@ def overlap_ms(spans, start, end):
     return total
 
 
+def post_submit(row, at, present_ms, render_ms, delay):
+    """Clip wall-clock spans to one displayed Present, with no double counting.
+
+    Markers contain scheduling and preemption as well as execution. Completion
+    may precede the CPU return. A compute resolve also has a final direct copy.
+    """
+    if not all(math.isfinite(x) and x>=0 for x in (at,present_ms,render_ms,delay)):
+        raise ValueError("Invalid presentation timing")
+    if render_ms>delay+.25 or row[8]>at+render_ms+.25:
+        raise ValueError("GPU markers exceed completion")
+    end=at+delay
+    last=at
+    spans={}
+    for key,t in (("call",at+present_ms),("first_wait",row[4]),("proxy",row[5]),
+                  ("handoff",row[7]),("draw",row[8]),("completion",at+render_ms),
+                  ("display",end)):
+        t=max(last,min(t,end))
+        spans[key]=t-last
+        last=t
+    return spans
+
+
 def dominant(sample):
     """Longest of the non-overlapping intervals after CPU submission.
 
@@ -205,6 +230,7 @@ def analyze(path, arm):
                     source_status="observed intervals only"
             except (KeyError,ValueError,OverflowError,csv.Error):
                 source_status="invalid source timeline"
+    partitions=[]
     groups={"steady":[],"display_over_80":[],"gpu_over_25":[]}
     matched=0
     invalid=0
@@ -248,6 +274,17 @@ def analyze(path, arm):
                     delay=float(item["until_displayed_ms"])
                     if not math.isfinite(delay) or delay<0 or at+delay<row[8]-.25:
                         raise ValueError("Invalid display delay")
+                    if item.get("in_present_ms") and item.get("render_present_ms"):
+                        try:
+                            parts=post_submit(row,at,float(item["in_present_ms"]),
+                                              float(item["render_present_ms"]),delay)
+                        except ValueError:
+                            # Count incomplete clock joins separately. Never drop
+                            # a real display interval from the primary result.
+                            pass
+                        else:
+                            partitions.append((delay,parts))
+                            result.update({"post_"+k:v for k,v in parts.items()})
                     result["display_delay"]=delay
                     result["after_last_marker"]=at+delay-row[8]
                     if delay>80:
@@ -269,7 +306,11 @@ def analyze(path, arm):
     slow=groups["display_over_80"]
     verified=[s for s in slow if "prior_queue" in s]
     paired=[s for s in verified if "clear_queue_delay" in s]
+    slow_parts=[s for ms,s in partitions if ms>=40]
     return dict(valid=total,invalid=invalid,matched=matched,source_status=source_status,
+                displayed=sum("display_delay" in s for s in groups["steady"]),
+                partitioned=len(partitions), post_40=len(slow_parts),
+                post_40_dominant=dict(Counter(max(s,key=s.get) for s in slow_parts)),
                 over_80_paired=len(paired),
                 over_80_source_compared=sum("source_outstanding" in s for s in paired),
                 over_80_after_render_above_40=sum(s.get("after_prior_render_complete",0)>40 for s in paired),

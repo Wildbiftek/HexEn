@@ -778,6 +778,16 @@ before the next callback and just **43** had at least 8 ms left. These
 are possible openings before motion, GPU and slot checks. No virtual
 frame was displayed during these tests.
 
+**Try it visually.** From a source checkout with the native toolchain, run
+the commands below. Select a continuous pan, a sudden stop or a reversal.
+The fourth plane is held out of the estimator. The [r16 results](R16_LATENCY.md)
+explain how often a real presentation leaves room to use it.
+
+```powershell
+& .\.venv\Scripts\python.exe -B -m scripts.warp_preview
+Invoke-Item .\results\warp\index.html
+```
+
 **Motion replay.** [Bridge](../native/starvation_replay.hpp) fits two
 displacements from three immutable real guides. It refines fractional
 motion with a two-axis gradient fit and rejects unstable motion, repeat

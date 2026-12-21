@@ -144,7 +144,7 @@ struct Renderer {
         if (failed)
             return "DX12 failed. Use DX11 or retry after changing the driver.";
         if (!hybrid)
-            return "Use Native Async, manual 320 to 384, HDR window and standard image controls.";
+            return "Use Native Async, unified preset, Window WGC and standard post view.";
         if (!exact)
             return "Needs capture exclusion and a two-slot opaque HDR window.";
         return nullptr;

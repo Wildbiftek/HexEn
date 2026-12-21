@@ -4,9 +4,17 @@
 // The capture fence witness includes its CPU wake latency. DX11 ticks are
 // useful only for duration; never assume DX11 and DX12 share a clock origin.
 struct Dx12QueueTrace {
+    // The proxy may run on another engine. Never use direct-queue
+    // calibration for compute ticks or resolve across command queues.
+    struct AsyncClock {
+        ComPtr<ID3D12QueryHeap> heap;
+        ComPtr<ID3D12Resource> result;
+        UINT64 *ticks=nullptr,hz=0,gpu=0,cpu=0;
+    } async;
     struct Sample {
+        bool resolve=false;
         double begin=0, submit=0, second=0, present=0, probe=0;
-        UINT64 gpu=0, cpu=0;
+        UINT64 gpu=0, cpu=0, async_gpu=0, async_cpu=0;
     };
     struct Slot {
         Sample sample;
@@ -54,6 +62,15 @@ struct Dx12QueueTrace {
         BYTE* ptr=nullptr;
         result=r.buffer(d.Count*sizeof(UINT64),false,&ptr);
         ticks=reinterpret_cast<UINT64*>(ptr);
+        if (r.compute) {
+            if (dispatch) throw std::runtime_error("Independent marker requires direct proxy");
+            Renderer::check(r.compute->GetTimestampFrequency(&async.hz),"compute clock frequency");
+            if (!async.hz) throw std::runtime_error("Missing compute clock");
+            d.Count=12;
+            Renderer::check(r.dev->CreateQueryHeap(&d,IID_PPV_ARGS(&async.heap)),"compute timing heap");
+            async.result=r.buffer(d.Count*sizeof(UINT64),false,&ptr);
+            async.ticks=reinterpret_cast<UINT64*>(ptr);
+        }
         if (dispatch) for (UINT i=0;i<3;++i) {
             auto& s=slots[i];
             constexpr auto type=D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -93,6 +110,11 @@ struct Dx12QueueTrace {
                 copy=double(b-a)*1000./f.Frequency;
         }
         auto gpu_ms=[&](UINT k) {
+            if (m.async_cpu && (k%4<2 || m.resolve)) {
+                auto t=async.ticks[k];
+                return t ? double(m.async_cpu)*1000./frequency() +
+                           (double(t)-double(m.async_gpu))*1000./async.hz : -1.;
+            }
             auto t=ticks[k];
             return t ? double(m.cpu)*1000./frequency() + (double(t)-double(m.gpu))*1000./gpuHz : -1.;
         };
@@ -108,6 +130,8 @@ struct Dx12QueueTrace {
         auto& s=slots[i];
         if (clock_ms()-last>1000 || !cpu) {
             Renderer::check(r.queue->GetClockCalibration(&gpu,&cpu),"GPU calibration");
+            if (async.heap)
+                Renderer::check(r.compute->GetClockCalibration(&async.gpu,&async.cpu),"compute calibration");
             last=clock_ms();
         }
         s.sample={};
@@ -136,11 +160,22 @@ struct Dx12QueueTrace {
         ctx->End(slots[i].after.Get());
         ctx->End(slots[i].disjoint.Get());
     }
+    void compute_mark(ID3D12GraphicsCommandList* cmd,UINT i,UINT point) {
+        auto& m=slots[i].sample;
+        m.async_gpu=async.gpu;
+        m.async_cpu=async.cpu;
+        m.resolve=point>=2;
+        const UINT index=4*i+point;
+        cmd->EndQuery(async.heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
+        if (point%2) cmd->ResolveQueryData(async.heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index-1,2,
+                                          async.result.Get(),(index-1)*sizeof(UINT64));
+    }
     void mark(ID3D12GraphicsCommandList* cmd, UINT i, UINT index) {
         cmd->EndQuery(heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,i*4+index);
     }
     void resolve(ID3D12GraphicsCommandList* cmd, UINT i) {
-        cmd->ResolveQueryData(heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,i*4,4,result.Get(),i*4*sizeof(UINT64));
+        const UINT skip=slots[i].sample.async_cpu ? 2 : 0;
+        cmd->ResolveQueryData(heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,i*4+skip,4-skip,result.Get(),(i*4+skip)*sizeof(UINT64));
     }
     void submitting(UINT i,bool second,bool proxy) {
         auto& s=slots[i].sample;

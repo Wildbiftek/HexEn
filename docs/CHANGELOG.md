@@ -1,5 +1,18 @@
 # HexEn change log
 
+## Unreleased · r17 Team Orders (combined r16 and r17)
+
+- Measure capture-ready to displayed latency and separate CPU Present,
+  pending GPU work and the final display wait. Compare experimental DX12
+  schedules and replay camera motion on a synthetic scene offline.
+- Opt into bounded submissions in a cooperative DX11, DX12 or Vulkan
+  renderer. The existing player continues to use Overlap where eligible.
+- Screen mirrored GPU scheduling studies locally by machine and workload.
+  Validate offscreen challengers against the displayed path before use.
+  See the [release notes and lab manual](R17_COOPERATIVE.md).
+- Existing bundles still work. No extra driver, hook or player preference
+  is needed. Vulkan tools are optional for developers.
+
 ## December 21, 2026 · Portable r15 Double Clutch
 
 **The pit crew found time between frames.** Auto and DX12 start a ready

@@ -402,6 +402,13 @@ def stage_portable_dist(
     _copy_file(ROOT / "scripts" / "mode_history.html", out_dir / "scripts" / "mode_history.html")
     _copy_file(ROOT / "scripts" / "fidelity_v1.json", out_dir / "scripts" / "fidelity_v1.json")
 
+    # Only sources needed for the documented, optional renderer lab.
+    _copy_file(ROOT / "scripts/warp_preview.html", out_dir / "scripts/warp_preview.html")
+    for name in ("cooperative.cpp", "dx11_capture.cpp", "dx12_replay.cpp", "frame_pipeline.cpp",
+                 "gpu_pulse.cpp", "panel_layout.cpp", "producer.comp", "queue_lanes.cpp",
+                 "starvation_fixture.hpp", "starvation_replay.cpp", "vulkan_producer.cpp"):
+        _copy_file(ROOT / "tests" / name, out_dir / "tests" / name)
+
     # 4. Clean nrprobe/*.py
     for p in sorted((ROOT / "nrprobe").iterdir()):
         if p.is_file() and p.suffix.lower() == ".py":

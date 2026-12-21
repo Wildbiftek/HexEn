@@ -389,6 +389,8 @@ def parser():
     p.add_argument("--tolerance",type=float,default=.25)
     p.add_argument("--rail",choices=["auto","NPU","SOC"],default="auto")
     action = p.add_mutually_exclusive_group()
+    action.add_argument("--screen-soc",type=Path,metavar="RUN_DIRECTORY",
+                        help="Rank a mirrored producer or offscreen queue study and cache a machine-specific lab decision")
     action.add_argument("--screen-renderers",type=Path,metavar="RUN_DIRECTORY",
                         help="Audit a matched pace_dx11 renderer run. Never installs a graphics policy.")
     action.add_argument("--screen-display",type=Path,metavar="RUN_DIRECTORY",
@@ -606,6 +608,10 @@ def screen_renderers(folder):
 
 def main():
     args=parser().parse_args()
+    if args.screen_soc:
+        from scripts.soc_scope import cache
+        print(json.dumps(cache(args.screen_soc),indent=2,allow_nan=False))
+        return
     if args.screen_renderers:
         print(json.dumps(screen_renderers(args.screen_renderers),indent=2,allow_nan=False))
         return

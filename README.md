@@ -23,6 +23,13 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
+**[IN THE GARAGE · r17 TEAM ORDERS](docs/R17_COOPERATIVE.md)**
+The flag drops. Adreno gets a 272-copy freight train. The pit wall calls
+for batches of 17 and a two-batch lead. On our generated track the overlay
+went from 78 dropped frames to zero across two measured windows.
+This trick takes a willing renderer. The combined r16 + r17 candidate
+keeps Overlap for games and puts the new controls in the developer kit.
+
 **[GRAND PRIX r15 · DOUBLE CLUTCH](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r15)**
 
 ```text
