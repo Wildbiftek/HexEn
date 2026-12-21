@@ -88,6 +88,8 @@ struct PanelTelemetry {
     bool os_hdr_enabled = false;
     int sdr_white_nits = 240;
     std::string toast_text;
+    std::string calibrated_objective;
+    std::string calibrated_fallback_reason;
 };
 
 // The ticker is persistent. Opening the panel chooses preview or full screen.

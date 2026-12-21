@@ -211,8 +211,9 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
 
 
 def comparable_rail(runs, requested):
-    """Use one sensor and one rail across every arm and round."""
-    for name in (["SOC", "NPU"] if requested == "auto" else [requested]):
+    """Use one sensor and one rail across every arm and round. Never silently substitute NPU for explicit SOC."""
+    order = ["SOC", "NPU"] if requested == "auto" else [requested]
+    for name in order:
         readings = [(r.get("rails", {}).get(name) or {}) for r in runs]
         sources = {v.get("source") for v in readings}
         if len(sources) != 1 or not all(sources):
@@ -237,13 +238,58 @@ def delivery_limits(group, args):
     return reasons
 
 
+def pareto_frontier(rows, *, use_rail=True):
+    """Compute Pareto dominance across (error, age, mj[, -fresh]) among qualified candidates."""
+    eligible = [r for r in rows if r.get("eligible")]
+    def _obj_vec(r):
+        vals = [float(r["error"]), float(r["age"])]
+        if use_rail and r.get("mj") is not None:
+            vals.append(float(r["mj"]))
+        else:
+            vals.append(-float(r["fresh"]))
+        return vals
+    for r in rows:
+        if not r.get("eligible"):
+            r["pareto_optimal"] = False
+            r["dominated_by"] = []
+            continue
+        rv = _obj_vec(r)
+        dom_by = []
+        for other in eligible:
+            if other is r:
+                continue
+            ov = _obj_vec(other)
+            if all(a <= b + 1e-12 for a, b in zip(ov, rv)) and any(a < b - 1e-9 for a, b in zip(ov, rv)):
+                dom_by.append(Arm(**other["arm"]).label())
+        r["pareto_optimal"] = not dom_by
+        r["dominated_by"] = sorted(dict.fromkeys(dom_by))
+    return [r for r in rows if r.get("pareto_optimal")]
+
+
+def _pick_stock_baseline(row, good):
+    arm = row["arm"]
+    same_family = [
+        x for x in good
+        if x["arm"]["pair"] == "off"
+        and x["arm"]["preset"] == arm["preset"]
+        and x["arm"]["mode"] == arm["mode"]
+        and x["arm"].get("deadline", 0) == arm.get("deadline", 0)
+        and x["arm"].get("cap", 0) == arm.get("cap", 0)
+    ]
+    if same_family:
+        return min(same_family, key=lambda x: (x["error"], x["age"]))
+    return None
+
+
 def summarize(runs, args):
-    """Only rank comparable power measurements. No missing value becomes a zero."""
+    """Rank qualified candidates under selected objective with Pareto frontier & stock noise-tie guard."""
     groups = {}
     for run in runs:
         groups.setdefault(Arm(**run["arm"]),[]).append(run)
     if len({(r["key"],r["ac"]) for r in runs})!=1:
         raise ValueError("Model, runtime or AC state changed during calibration")
+    objective = getattr(args, "objective", "balanced") or "balanced"
+    noise_pct = float(getattr(args, "energy_noise_pct", 3.0) or 0.0)
     rail = comparable_rail(runs,args.rail)
     rows = []
     for arm,group in groups.items():
@@ -253,8 +299,47 @@ def summarize(runs, args):
         if not all(math.isfinite(r[k]) and r[k] >= 0 for r in group for k in keys):
             raise ValueError("Invalid measurements")
         row = {k: statistics.median(r[k] for r in group) for k in keys}
-        row.update(arm=asdict(arm),work=group[0]["work"],rounds=len(group),rail=rail,
-                   mj=statistics.median(r["rails"][rail]["gross_mj_per_fresh"] for r in group) if rail else None)
+        rail_source = group[0]["rails"][rail]["source"] if rail else None
+        mj_val = statistics.median(r["rails"][rail]["gross_mj_per_fresh"] for r in group) if rail else None
+        dfpj_vals = []
+        attrs = set()
+        if rail:
+            for r in group:
+                rr = r["rails"][rail]
+                attrs.add(rr.get("display_attribution") or r.get("display_attribution") or "fresh_output_proxy")
+                if rr.get("displayed_fresh_per_j") is not None:
+                    dfpj_vals.append(float(rr["displayed_fresh_per_j"]))
+                elif rr.get("gross_fresh_per_j") is not None:
+                    dfpj_vals.append(float(rr["gross_fresh_per_j"]))
+                else:
+                    dfpj_vals.append(1000.0 / float(rr["gross_mj_per_fresh"]))
+        fresh_per_j = round(1000.0 / mj_val, 4) if (mj_val and mj_val > 0) else None
+        disp_fresh_per_j = round(statistics.median(dfpj_vals), 4) if dfpj_vals else fresh_per_j
+        disp_attr = next(iter(attrs)) if len(attrs) == 1 else ("fresh_output_proxy" if rail else "unavailable")
+
+        inc_vals = [r["incremental"]["incremental_mj_per_fresh"] for r in group
+                    if isinstance(r.get("incremental"), dict) and r["incremental"].get("incremental_mj_per_fresh") is not None]
+        inc_rel = all(r["incremental"].get("reliable") for r in group if isinstance(r.get("incremental"), dict))
+        inc_reasons = sorted({rs for r in group if isinstance(r.get("incremental"), dict)
+                              for rs in r["incremental"].get("unreliable_reasons", [])})
+        inc_mj = round(statistics.median(inc_vals), 4) if len(inc_vals) == len(group) and inc_vals else None
+
+        row.update(
+            arm=asdict(arm),
+            work=group[0]["work"],
+            rounds=len(group),
+            rail=rail,
+            rail_source=rail_source,
+            rail_warning=("Using NPU rail fallback because SOC rail was unavailable" if (args.rail == "auto" and rail == "NPU") else None),
+            mj=mj_val,
+            fresh_per_j=fresh_per_j,
+            displayed_fresh_per_j=disp_fresh_per_j,
+            display_attribution=disp_attr,
+            incremental_mj=inc_mj,
+            incremental_reliable=inc_rel if inc_mj is not None else False,
+            incremental_reasons=inc_reasons,
+            objective=objective,
+        )
         # A fixed error region prevents a smaller protected area from gaming the metric.
         row["error"] = .50*row["center"] + .25*row["rim"] + .25*row["temporal"]
         # Apply the graph budget before ranking. A fast median must not hide
@@ -279,15 +364,52 @@ def summarize(runs, args):
                 r["reasons"].append(f'error {r["error"]:.4f} > {limit:.4f}')
                 r["eligible"] = False
         good = [r for r in rows if r["eligible"]]
+    pareto_frontier(rows, use_rail=bool(rail))
     for r in rows:
         def relative(k):
             return r[k]/max(.001,min(x[k] for x in good))
-        r["score"]=None
+        r["score"] = None
+        r["within_noise_of_stock"] = False
         if r["eligible"]:
-            r["score"] = (.40*relative("error") + .20*relative("age") + .10*relative("cpu")
-                          + .10*max(x["fresh"] for x in good)/r["fresh"]
-                          + (.20*relative("mj") if rail else 0))
-    return sorted(rows,key=lambda r:(not r["eligible"],r["score"] or 0,r["error"]))
+            if objective == "performance":
+                r["score"] = (.35*relative("age") + .30*relative("qnn") + .20*relative("error")
+                              + .10*relative("cpu") + (.05*relative("mj") if rail else 0))
+            elif objective == "efficiency":
+                if rail and r.get("displayed_fresh_per_j") and r["displayed_fresh_per_j"] > 0:
+                    best_dfpj = max(x["displayed_fresh_per_j"] for x in good if x.get("displayed_fresh_per_j"))
+                    r["score"] = (.55*(best_dfpj / r["displayed_fresh_per_j"])
+                                  + .25*relative("error") + .20*relative("age"))
+                else:
+                    r["score"] = (.40*relative("error") + .30*relative("age")
+                                  + .20*max(x["fresh"] for x in good)/r["fresh"] + .10*relative("cpu"))
+            else:  # balanced
+                r["score"] = (.40*relative("error") + .20*relative("age") + .10*relative("cpu")
+                              + .10*max(x["fresh"] for x in good)/r["fresh"]
+                              + (.20*relative("mj") if rail else 0))
+            stock_ref = _pick_stock_baseline(r, good) if r["arm"]["pair"] != "off" and rail and noise_pct > 0 else None
+            if stock_ref and stock_ref["mj"] and r["mj"]:
+                gain_pct = 100.0 * (stock_ref["mj"] - r["mj"]) / stock_ref["mj"]
+                if -noise_pct <= gain_pct < noise_pct and r["error"] >= stock_ref["error"] - 1e-4:
+                    r["within_noise_of_stock"] = True
+                    r["score"] = max(r["score"], (stock_ref["score"] if stock_ref.get("score") is not None else r["score"]) + 0.02)
+        r["tradeoff"] = {
+            "objective": objective,
+            "rail": rail,
+            "rail_source": r.get("rail_source"),
+            "gross_mj_per_fresh": r.get("mj"),
+            "incremental_mj_per_fresh": r.get("incremental_mj"),
+            "incremental_reliable": r.get("incremental_reliable"),
+            "fresh_per_j": r.get("fresh_per_j"),
+            "displayed_fresh_per_j": r.get("displayed_fresh_per_j"),
+            "display_attribution": r.get("display_attribution"),
+            "age_p95_ms": r.get("age"),
+            "error": r.get("error"),
+            "qnn_ms": r.get("qnn"),
+            "pareto_optimal": r.get("pareto_optimal"),
+            "dominated_by": r.get("dominated_by"),
+            "within_noise_of_stock": r.get("within_noise_of_stock"),
+        }
+    return sorted(rows,key=lambda r:(not r["eligible"], r.get("within_noise_of_stock", False), r["score"] or 0, r["error"]))
 
 
 def tiered_rows(runs, args):
@@ -308,6 +430,23 @@ def tiered_rows(runs, args):
             [r for r in rows if Arm(**r["arm"]) not in selected])
 
 
+def rollback_profile(key: str, home=HOME) -> Path:
+    """Restore the .json.bak snapshot of an installed Auto profile atomically."""
+    if not (isinstance(key, str) and key.isascii() and key.isdigit() and len(key) <= 20):
+        raise ValueError("Invalid calibration profile key")
+    bak = home / f"{key}.json.bak"
+    dst = home / f"{key}.json"
+    if not bak.is_file():
+        raise FileNotFoundError(f"Missing backup profile: {bak}")
+    payload = bak.read_bytes()
+    json.loads(payload)
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        staged = Path(tmp) / "restore"
+        staged.write_bytes(payload)
+        staged.replace(dst)
+    return dst
+
+
 def install(report, home=HOME):
     """Install only measured choices. Manual preferences stay separate."""
     key, ac, settings = report["key"], report["ac"], report["settings"]
@@ -322,6 +461,7 @@ def install(report, home=HOME):
     if settings["seconds"] < 6 or settings["rounds"] < 2:
         raise ValueError("Installation requires at least two rounds of six seconds or longer")
     rows = []
+    first_eligible = None
     for row in report["rows"]:
         if row["eligible"] and row["rounds"] == settings["rounds"]:
             limit = settings.get("max_qnn_ms")
@@ -329,11 +469,19 @@ def install(report, home=HOME):
                 raise ValueError("Missing or over-budget QNN p95")
             if not row["rail"]:
                 raise ValueError("No common power rail. Repeat with longer sampling windows")
+            if first_eligible is None:
+                first_eligible = row
             rows.append(dict(asdict(Arm(**row["arm"])), age=row["age"]))
     if not 1 <= len(rows) <= 256:
         raise ValueError("Installation requires 1 to 256 qualified configurations")
+    objective = report.get("objective") or settings.get("objective") or "balanced"
+    rail_name = report.get("rail") or (first_eligible or {}).get("rail")
+    tradeoff = report.get("tradeoff") or (first_eligible or {}).get("tradeoff") or {}
     profile = dict(version=1, key=key, ac=ac, rows=rows,
+                   objective=objective, rail=rail_name, tradeoff=tradeoff,
                    **{k:settings[k] for k in ("boost","native","reproject","max_age","max_reject","hz")})
+    if report.get("model_fingerprint"):
+        profile["model_fingerprint"] = report["model_fingerprint"]
     home.mkdir(parents=True, exist_ok=True)
     destination = home/f"{key}.json"
     with tempfile.TemporaryDirectory(dir=home) as tmp:
@@ -388,6 +536,14 @@ def parser():
     p.add_argument("--max-reject",type=float,default=.05)
     p.add_argument("--tolerance",type=float,default=.25)
     p.add_argument("--rail",choices=["auto","NPU","SOC"],default="auto")
+    p.add_argument("--objective",choices=["performance","balanced","efficiency"],default="balanced",
+                   help="Auto selection objective within quality, rate and pacing budgets")
+    p.add_argument("--interleave-bypass",action="store_true",
+                   help="Measure a matched bypass baseline each round for incremental SoC energy")
+    p.add_argument("--energy-noise-pct",type=float,default=3.0,
+                   help="Prefer stock control when energy difference lies inside this noise band")
+    p.add_argument("--profile-home",type=Path,default=None,
+                   help="Override profile output/install directory (keeps active results/pipeline untouched)")
     action = p.add_mutually_exclusive_group()
     action.add_argument("--screen-soc",type=Path,metavar="RUN_DIRECTORY",
                         help="Rank a mirrored producer or offscreen queue study and cache a machine-specific lab decision")
@@ -397,6 +553,8 @@ def parser():
                         help="Summarize a synthetic display_lab series without loading models or installing a profile")
     action.add_argument("--install",action="store_true",help="Use qualified measurements in Auto after restarting")
     action.add_argument("--install-report",type=Path,help="Install a previously validated report.json")
+    action.add_argument("--rollback-profile",type=str,metavar="PROFILE_KEY",
+                        help="Restore .json.bak of an Auto profile key")
     action.add_argument("--list",action="store_true")
     action.add_argument("--gpu-sched-lab",choices=["quick","full","replay","report"],
                         help="Run or summarize HexEn's integrated GPU scheduling, bridge, and Vulkan qualification lab")
@@ -738,6 +896,11 @@ def main():
         dest = rollback_graphics_profile(args.graphics_rollback, home=args.graphics_home or HOME)
         print(f"Rolled back companion graphics profile {dest.name}.")
         return
+    if args.rollback_profile:
+        home = args.profile_home.resolve() if args.profile_home else HOME
+        dest = rollback_profile(args.rollback_profile, home=home)
+        print(f"Rolled back Auto profile {dest.name}.")
+        return 0
     if args.compare_history and (args.compare_cadence or args.compare_pans or args.pan_recovery or
                                  args.install or args.install_report or args.max_qnn_ms is not None or
                                  not 0<args.history_strength<=1 or len(history_modes(args))<2):
@@ -752,14 +915,15 @@ def main():
     if (args.pan_recovery or args.compare_pans) and (args.install or args.install_report or args.mode!="async" or args.motion!="on"):
         raise ValueError("Pan recovery requires Async Local motion and cannot be installed")
     if args.install_report:
-        install(json.loads(args.install_report.read_bytes()))
+        home = args.profile_home.resolve() if args.profile_home else HOME
+        install(json.loads(args.install_report.read_bytes()), home=home)
         return
     if args.max_qnn_ms is not None and (not 0 < args.max_qnn_ms <= 500 or args.compare_cadence or args.compare_pans):
         raise ValueError("Use a QNN budget in (0, 500] ms on a ranked calibration")
     if args.min_fps is None:
         args.min_fps=args.hz*.95
     if (not (0<args.max_age<=500 and 0<=args.max_reject<=1 and 0<args.min_fps<=args.hz
-             and 0<args.min_fresh<=args.hz and 0<=args.tolerance<=255)
+             and 0<args.min_fresh<=args.hz and 0<=args.tolerance<=255 and args.energy_noise_pct>=0)
             or args.rounds<1 or args.seconds<2 or not 1<=args.warmup<=60 or not 15<=args.hz<=240
             or not .25<=args.boost<=3 or any(not 20<=s<=75 for s in args.centers)
             or any(not 4<=t<=8 for t in args.threads) or any(not 0<=v<=240 for v in args.caps)
@@ -779,22 +943,49 @@ def main():
             print(a.label())
         return
     from scripts.run_universal_overlay import build_overlay, resolve_runtime_sdk, sdk_htp_environment
-    from scripts.benchmark_sustained_session import TelemetrySampler
+    from scripts.benchmark_sustained_session import TelemetrySampler, incremental_soc_energy
+    import hashlib
     exe=build_overlay()
     sdk,_=resolve_runtime_sdk()
     env=sdk_htp_environment(sdk) if sdk else None
-    HOME.mkdir(exist_ok=True,parents=True)
-    folder=Path(tempfile.mkdtemp(prefix="run-",dir=HOME))
+    profile_home = args.profile_home.resolve() if args.profile_home else HOME
+    profile_home.mkdir(exist_ok=True,parents=True)
+    folder=Path(tempfile.mkdtemp(prefix="run-",dir=profile_home))
     modes = (history_modes(args) if args.compare_history else cadence_modes(args)
              if args.compare_cadence else PAN_MODES if args.compare_pans else (None,))
     per_round = len(arms)*len(modes)
-    print(f"{folder.relative_to(ROOT)}: {per_round} candidates x {args.rounds} rounds",flush=True)
+    print(f"{folder.relative_to(ROOT) if folder.is_relative_to(ROOT) else folder}: {per_round} candidates x {args.rounds} rounds (objective={args.objective})",flush=True)
     def launch(cmd):
         with (folder/"last.log").open("w") as log:
             subprocess.run([exe,"--config",args.bundle,*cmd],cwd=ROOT,check=True,env=env,
                            timeout=max(180,args.warmup+args.seconds+45),stdout=log,stderr=subprocess.STDOUT)
+    def measure_bypass(listing_path, preset_id, round_idx, snaps_fn):
+        b_report = listing_path.parent / f"bypass_r{round_idx+1}.json"
+        b_cmd = [
+            "--bench-sustained-replay", listing_path,
+            "--preset", preset_id,
+            "--threads", str(args.threads[0]),
+            "--async", "--start-off",
+            "--native" if args.native else "--fast",
+            "--boost", str(args.boost),
+            "--session-log", b_report,
+            "--session-seconds", str(args.seconds),
+            "--warmup-seconds", str(args.warmup),
+            "--replay-hz", str(args.hz),
+            "--no-synth-pan",
+        ]
+        launch(b_cmd)
+        b_data = json.loads(b_report.read_bytes())
+        b_report.unlink()
+        if (b_data.get("counters") or {}).get("npu_calls", 0) != 0:
+            raise ValueError("Bypass baseline executed NPU calls")
+        from scripts.benchmark_sustained_session import window_power
+        b_data["correction_energy"] = {"window_power": window_power(snaps_fn(), b_data["wall_window_epoch_ms"])}
+        return b_data
+
     sampler=TelemetrySampler(native_exe=exe)
     runs=[]
+    bypass_runs=[]
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         listing,ref=prepare(Path(tmp),args,launch)
         sampler.start()
@@ -802,27 +993,64 @@ def main():
             sampler.wait_for_first_sample()
             plan = list(itertools.product(arms, modes))
             for n in range(args.rounds):
+                b_data = None
+                if args.interleave_bypass and n % 2 == 0:
+                    b_data = measure_bypass(listing, arms[0].preset, n, sampler.snapshot_samples)
+                    bypass_runs.append(dict(round=n+1, elapsed_s=b_data.get("elapsed_s"),
+                                            window_power=b_data["correction_energy"]["window_power"],
+                                            npu_calls=b_data["counters"]["npu_calls"]))
+                round_runs = []
                 for arm,mode in (plan if n%2==0 else reversed(plan)):
                     r=measure(arm,args,listing,ref,launch,sampler,mode)
                     r["round"]=n+1
+                    round_runs.append(r)
                     runs.append(r)
                     (folder/"runs.json").write_text(json.dumps(runs,indent=2,allow_nan=False))
                     print(arm.label(),mode or r["pan_mode"],round(r["fresh"],2),round(r["age"],2),
                           f'{r["reject"]:.1%} suppressed',
                           {k:int(v["gross_mj_per_fresh"]) for k,v in r["rails"].items()},flush=True)
+                if args.interleave_bypass and n % 2 == 1:
+                    b_data = measure_bypass(listing, arms[0].preset, n, sampler.snapshot_samples)
+                    bypass_runs.append(dict(round=n+1, elapsed_s=b_data.get("elapsed_s"),
+                                            window_power=b_data["correction_energy"]["window_power"],
+                                            npu_calls=b_data["counters"]["npu_calls"]))
+                if b_data is not None:
+                    rail_inc = "SOC" if args.rail in ("auto", "SOC") else args.rail
+                    for rr in round_runs:
+                        fake_active = {
+                            "resolution": rr.get("resolution") or [2880, 1800],
+                            "elapsed_s": args.seconds,
+                            "wall_window_epoch_ms": [0, int(args.seconds * 1000)],
+                            "overall": {"fresh_corrections": max(1.0, rr["fresh"] * args.seconds), "game_fps_avg": rr["fps"]},
+                            "correction_energy": {"window_power": rr["rails"]},
+                        }
+                        if "SOC" not in rr["rails"] and args.rail == "auto" and "NPU" in rr["rails"]:
+                            eff_r = "NPU"
+                        else:
+                            eff_r = rail_inc
+                        rr["incremental"] = incremental_soc_energy(fake_active, None, b_data, None, rail=eff_r)
+                    (folder/"runs.json").write_text(json.dumps(runs,indent=2,allow_nan=False))
         finally:
             sampler.stop()
     if args.compare_history or args.compare_pans or args.compare_cadence:
         report=dict(key=runs[0]["key"], ac=runs[0]["ac"], comparison=comparison_rows(runs,args),
-                    settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list")})
+                    settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list","profile_home")})
         (folder/"comparison.json").write_text(json.dumps(report,indent=2,allow_nan=False))
         table=history_table if args.compare_history else cadence_table if args.compare_cadence else pan_table
         (folder/"comparison.md").write_text(table(report),encoding="utf8")
         print("Measurement only. See comparison.md for results.")
         return
     rows=tiered_rows(runs,args)
+    ctx_bin = args.bundle/"context/context.bin"
+    model_fp = hashlib.sha256(ctx_bin.read_bytes()).hexdigest()[:16] if ctx_bin.is_file() else None
+    top_row = rows[0] if rows else {}
     report=dict(key=runs[0]["key"],ac=runs[0]["ac"],rows=rows,
-                settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list")})
+                objective=args.objective,
+                rail=top_row.get("rail"),
+                tradeoff=top_row.get("tradeoff") or {},
+                bypass_runs=bypass_runs,
+                **({"model_fingerprint": model_fp} if model_fp else {}),
+                settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list","profile_home")})
     (folder/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
     if args.max_qnn_ms is not None:
         print(f"QNN p95 limit {args.max_qnn_ms:g} ms per round, including both passes")
@@ -839,13 +1067,14 @@ def main():
         return 2
     for row in rows:
         energy = f"{row['mj']:.1f} mJ" if row["rail"] else "energy unavailable"
+        pareto_tag = " [Pareto]" if row.get("pareto_optimal") else ""
         status = f"fallback {row['fallback_age']:g} ms" if "fallback_age" in row else (
             "pass" if row["eligible"] else "excluded")
-        print(Arm(**row["arm"]).label(), status,
+        print(Arm(**row["arm"]).label(), status + pareto_tag,
               f"{row['fresh']:.2f} fresh/s, p95 {row['age']:.2f} ms, error {row['error']:.3f}, {energy}")
-    print("Best measured configuration:",Arm(**rows[0]["arm"]).label(),rows[0]["rail"] or "energy unavailable")
+    print("Best measured configuration:",Arm(**rows[0]["arm"]).label(),f"objective={args.objective}",rows[0]["rail"] or "energy unavailable")
     if args.install:
-        install(report)
+        install(report, home=profile_home)
 
 
 if __name__=="__main__":

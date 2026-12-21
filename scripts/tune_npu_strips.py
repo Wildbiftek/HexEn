@@ -152,8 +152,14 @@ def load_graph(src):
 
 
 def apply_plan(nodes, tensors, plan, src=None):
+    if "transforms" in plan:
+        require(src is not None, "Transform plans require source graph directory")
+        require("kt_notrans5d" not in plan["transforms"] or bool(str(plan.get("changed_premise") or "").strip()), "Rank-5 kt_notrans5d requires explicit changed_premise in PGO")
+        from scripts.dragonfly_study import apply_transform
+        width = int(tensors[0][9]) if tensors and len(tensors[0]) > 9 else int(src.name.split("_")[-1])
+        apply_transform(nodes, tensors, "+".join(plan["transforms"]), width, src)
     for block, step in plan.items():
-        if block in ("windows","norm"):
+        if block in ("windows", "norm", "transforms", "partition", "changed_premise"):
             continue
         if block == "ffn":
             npu_ffn.transform(nodes, tensors, step)
@@ -166,7 +172,7 @@ def apply_plan(nodes, tensors, plan, src=None):
     if "norm" in plan:
         from scripts.npu_norm import rewrite
         require(src is not None and not ("windows" in plan or "ffn" in plan), "Unsupported normalization plan")
-        rewrite(nodes,tensors,plan["norm"],read(src/"axis_scales.json"))
+        rewrite(nodes, tensors, plan["norm"], read(src / "axis_scales.json"))
     require(len(nodes) < 8000, "Schedule exceeds the strip tuner node budget")
 
 
@@ -373,11 +379,15 @@ def check_plan(src, trial, plan):
     require(static_inputs(src, old_t) == static_inputs(trial, new_t), "Changed static tensor bindings")
     require((src / "axis_scales.json").read_bytes() == (trial / "axis_scales.json").read_bytes(),
             "Changed per-axis scales")
-    if "norm" in plan:
+    if "norm" in plan or "transforms" in plan:
         with tempfile.TemporaryDirectory(dir=trial.parent) as tmp:
             other=Path(tmp)
             emit_graph(src,other,plan)
-            require(load_graph(other)==(new_n,new_t),"Normalization plan or encoding changed")
+            require(load_graph(other)==(new_n,new_t),"Transform plan or encoding changed")
+        if "transforms" in plan:
+            from scripts.dragonfly_v81 import lint_graph
+            lint = lint_graph(new_n, new_t, opt_level=3 if "640" not in src.name or "preseta" not in str(src).lower() else 2)
+            require(lint["ok"], f"Transform lint failed: {lint['findings']}")
     if "windows" in plan:
         # Rebuild from the immutable source, including ID compaction and all quantizers.
         from scripts.npu_windows import verify
@@ -392,7 +402,7 @@ def check_plan(src, trial, plan):
             if before != after:
                 fp32_strip_check(before, after, width)
     for block in plan:
-        if block in ("windows","norm") or block in plan.get("windows", {}):
+        if block in ("windows", "norm", "transforms", "partition", "changed_premise") or block in plan.get("windows", {}):
             continue
         if block == "ffn":
             npu_ffn.verify(old_n, old_t, new_n, new_t, plan[block])
@@ -456,17 +466,26 @@ def compile_trial(bundle, target, home, key, plan, exe, env):
     blocks = ("b00", TARGETS[target][2])
     strips = {}
     for b in blocks:
-        if b in plan.get("windows", {}) or plan.get("norm",{}).get(b)=="packed":
-            strips[b] = [int(tensors[n["outputs"][0]][8])
-                         for n in nodes if n["name"].startswith(b + "_h0s") and n["name"].endswith("_sc")]
+        if "transforms" in plan or b in plan.get("windows", {}) or plan.get("norm",{}).get(b)=="packed":
             width = inspect_block(*load_graph(src), b)[3]
-            strips[b] = [v // width for v in strips[b]]
+            sc_rows = [int(tensors[n["outputs"][0]][8])
+                       for n in nodes if n["name"].startswith(b + "_h0s") and n["name"].endswith("_sc")]
+            if sc_rows and all(v >= width and v % width == 0 for v in sc_rows):
+                strips[b] = [v // width for v in sc_rows]
+            else:
+                try:
+                    strips[b] = inspect_block(nodes, tensors, b)[2]
+                except (StopIteration, ValueError):
+                    strips[b] = [inspect_block(*load_graph(src), b)[2][0]]
         else:
             strips[b] = inspect_block(nodes, tensors, b)[2]
     score = {n["name"]: tensors[n["outputs"][0]] for n in nodes
              if n["name"].startswith(blocks) and n["name"].endswith("_sc")}
-    peak = {b: max(math.prod(map(int, t[7:11])) * int(t[2]) // 8
-                   for name, t in score.items() if name.startswith(b + "_h0s")) for b in blocks}
+    peak = {b: max((math.prod(map(int, t[7:11])) * int(t[2]) // 8
+                    for name, t in score.items() if name.startswith(b + "_h0")), default=0) for b in blocks}
+    if not peak.get(blocks[0]):
+        peak = {b: max((math.prod(map(int, t[7:11])) * int(t[2]) // 8
+                        for name, t in score.items() if name.startswith(b + "_")), default=0) for b in blocks}
     parity = "exact" if plan else "control"
     if plan == {"ffn": {"early_skip": True}}:
         parity = "reorder only"

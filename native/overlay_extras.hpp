@@ -229,6 +229,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         reset_query();
         last_npu_w_ = last_soc_w_ = last_system_w_ = -1;
+        last_gpu_w_ = last_mem_w_ = last_infra_w_ = last_cpu0_w_ = last_cpu1_w_ = last_cpu2_w_ = -1;
         last_sample_ms_ = retry_after_ms_ = retry_hw_ms_ = 0;
         hw_ = {};
         source_mask_ = 0;
@@ -249,6 +250,7 @@ public:
         // Never publish the last successful sample after a failed query.
         last_sample_ms_ = now;
         npu = soc = last_npu_w_ = last_soc_w_ = last_system_w_ = -1;
+        last_gpu_w_ = last_mem_w_ = last_infra_w_ = last_cpu0_w_ = last_cpu1_w_ = last_cpu2_w_ = -1;
         ++poll_count_;
         sample_pdh(now, npu, soc, force);
         source_mask_ = 0;
@@ -283,6 +285,13 @@ public:
         add("SOC",2,last_soc_w_);
         if (session_) {
             add("SYSTEM", 0, last_system_w_);
+            add("GPU", 0, last_gpu_w_);
+            add("MEMORY", 0, last_mem_w_);
+            add("INFRA", 0, last_infra_w_);
+            add("CPU_CLUSTER_0", 0, last_cpu0_w_);
+            add("CPU_CLUSTER_1", 0, last_cpu1_w_);
+            add("CPU_CLUSTER_2", 0, last_cpu2_w_);
+            sample["rail_units"] = "mW";
             sample_battery(sample);
         }
         return sample;
@@ -341,7 +350,15 @@ private:
             };
             add(L"\\Energy Meter(NPU)\\Power", c_npu_);
             add(L"\\Energy Meter(SOC)\\Power", c_soc_);
-            if (session_) add(L"\\Energy Meter(SYSTEM)\\Power", c_system_);
+            if (session_) {
+                add(L"\\Energy Meter(SYSTEM)\\Power", c_system_);
+                add(L"\\Energy Meter(GPU)\\Power", c_gpu_);
+                add(L"\\Energy Meter(MEMORY)\\Power", c_mem_);
+                add(L"\\Energy Meter(INFRA)\\Power", c_infra_);
+                add(L"\\Energy Meter(CPU_CLUSTER_0)\\Power", c_cpu0_);
+                add(L"\\Energy Meter(CPU_CLUSTER_1)\\Power", c_cpu1_);
+                add(L"\\Energy Meter(CPU_CLUSTER_2)\\Power", c_cpu2_);
+            }
         }
         const auto collected = PdhCollectQueryData(query_);
         if (collected != ERROR_SUCCESS || (!c_npu_ && !c_soc_ && !c_system_)) {
@@ -368,7 +385,15 @@ private:
         };
         npu = watts(c_npu_);
         soc = watts(c_soc_);
-        if (session_) last_system_w_ = watts(c_system_);
+        if (session_) {
+            last_system_w_ = watts(c_system_);
+            last_gpu_w_ = watts(c_gpu_);
+            last_mem_w_ = watts(c_mem_);
+            last_infra_w_ = watts(c_infra_);
+            last_cpu0_w_ = watts(c_cpu0_);
+            last_cpu1_w_ = watts(c_cpu1_);
+            last_cpu2_w_ = watts(c_cpu2_);
+        }
         if (npu >= 0 || soc >= 0 || last_system_w_ >= 0) return true;
         reset_query();
         retry_after_ms_ = now + 30000;
@@ -387,10 +412,11 @@ private:
     PDH_HCOUNTER c_npu_ = nullptr;
     PDH_HCOUNTER c_soc_ = nullptr;
     PDH_HCOUNTER c_system_ = nullptr;
+    PDH_HCOUNTER c_gpu_ = nullptr, c_mem_ = nullptr, c_infra_ = nullptr, c_cpu0_ = nullptr, c_cpu1_ = nullptr, c_cpu2_ = nullptr;
     void reset_query() {
         if (query_) PdhCloseQuery(query_);
         query_ = nullptr;
-        c_npu_ = c_soc_ = c_system_ = nullptr;
+        c_npu_ = c_soc_ = c_system_ = c_gpu_ = c_mem_ = c_infra_ = c_cpu0_ = c_cpu1_ = c_cpu2_ = nullptr;
         primed_ = false;
     }
     DWORD status_ = ERROR_SUCCESS;
@@ -399,6 +425,7 @@ private:
     double last_sample_ms_ = 0.0;
     double last_npu_w_ = -1.0;
     double last_soc_w_ = -1.0;
+    double last_gpu_w_ = -1.0, last_mem_w_ = -1.0, last_infra_w_ = -1.0, last_cpu0_w_ = -1.0, last_cpu1_w_ = -1.0, last_cpu2_w_ = -1.0;
     uint64_t poll_count_ = 0;
 };
 

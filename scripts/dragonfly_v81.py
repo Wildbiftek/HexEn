@@ -249,7 +249,7 @@ def _tensor_bytes(t: list[str]) -> int:
 
 
 def _params_map(node: dict) -> dict:
-    return {p["name"]: p.get("values", p.get("value")) for p in node.get("params", [])}
+    return {p.get("name", f"param_{i}"): p.get("values", p.get("value")) for i, p in enumerate(node.get("params", [])) if isinstance(p, dict)}
 
 
 def crouton_d32_bytes(dims: tuple[int, ...], bits: int) -> int:

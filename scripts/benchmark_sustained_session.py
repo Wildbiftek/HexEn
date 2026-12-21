@@ -274,6 +274,68 @@ def integrate_rail_energy_j(
 
 
 POWER_RAILS = ("NPU", "SOC", "SYSTEM", "BATTERY")
+EXTENDED_POWER_RAILS = ("GPU", "MEMORY", "INFRA", "CPU_CLUSTER_0", "CPU_CLUSTER_1", "CPU_CLUSTER_2")
+ALL_POWER_RAILS = (*POWER_RAILS, *EXTENDED_POWER_RAILS)
+
+
+def integrate_energy_counter_j(
+    samples: list[dict[str, object]],
+    counter_key: str,
+    window_epoch_ms: tuple[float, float] | None = None,
+    wrap_max: float | None = None,
+) -> dict[str, float | int | str]:
+    """Difference cumulative energy counters (J) with monotonic reset & wraparound handling."""
+    unit_scale = {"j": 1.0, "mj": 1e-3, "uj": 1e-6}
+    pts: list[tuple[float, int, float]] = []
+    for idx, s in enumerate(samples):
+        ts = s.get("rail_ts", {}).get(counter_key, s.get("ts"))
+        counters = s.get("energy_counters")
+        raw = counters.get(counter_key) if isinstance(counters, dict) else s.get(counter_key)
+        if not (isinstance(ts, (int, float)) and math.isfinite(ts)):
+            continue
+        if not (isinstance(raw, (int, float)) and math.isfinite(raw) and raw >= 0):
+            continue
+        ts_ms = float(ts)
+        if window_epoch_ms is not None:
+            if ts_ms < float(window_epoch_ms[0]) - 250.0 or ts_ms > float(window_epoch_ms[1]) + 250.0:
+                continue
+        unit = str((s.get("counter_units") or {}).get(counter_key, "J")).strip().lower()
+        pts.append((ts_ms * 0.001, idx, float(raw) * unit_scale.get(unit, 1.0)))
+
+    pts.sort(key=lambda x: (x[0], x[1]))
+    if len(pts) < 2:
+        return {"samples": len(pts), "energy_j": 0.0, "mean_w": 0.0, "covered_s": 0.0, "resets": 0, "unit": "J"}
+
+    total_j = 0.0
+    covered_s = 0.0
+    resets = 0
+    prev_t, _, prev_v = pts[0]
+    for cur_t, _, cur_v in pts[1:]:
+        dt = cur_t - prev_t
+        if dt <= 0.0:
+            prev_t, prev_v = cur_t, cur_v
+            continue
+        if cur_v >= prev_v:
+            delta_j = cur_v - prev_v
+        else:
+            resets += 1
+            if wrap_max is not None and wrap_max > prev_v:
+                delta_j = (float(wrap_max) - prev_v) + cur_v
+            else:
+                # Counter reset to 0 mid-interval; accumulate only post-reset monotonic energy.
+                delta_j = cur_v
+        total_j += max(0.0, delta_j)
+        covered_s += dt
+        prev_t, prev_v = cur_t, cur_v
+    mean_w = (total_j / covered_s) if covered_s > 1e-6 else 0.0
+    return {
+        "samples": len(pts),
+        "energy_j": round(total_j, 6),
+        "mean_w": round(mean_w, 4),
+        "covered_s": round(covered_s, 3),
+        "resets": resets,
+        "unit": "J",
+    }
 
 
 def window_power(samples, window):
@@ -287,7 +349,7 @@ def window_power(samples, window):
     if len(ac_states) > 1:
         return {}
     rails = {}
-    for name in POWER_RAILS:
+    for name in ALL_POWER_RAILS:
         # An AC transition or charging interval cannot be bridged by interpolation.
         if name == "BATTERY" and (not rows or any(s.get("ac") is not False or
                 s.get("discharging") is not True for s in rows)):
@@ -309,16 +371,82 @@ def window_power(samples, window):
         stats = integrate_rail_energy_j(list(points.values()), name, target_duration_s=seconds)
         if stats["covered_s"] < 0.8 * seconds or stats["mean_w"] <= 0:
             continue
-        rails[name] = {**stats, "source": next(iter(sources)), "ac": next(iter(ac_states), None)}
+        rails[name] = {
+            **stats,
+            "source": next(iter(sources)),
+            "ac": next(iter(ac_states), None),
+            "units": {"mean_w": "W", "peak_w": "W", "energy_j": "J"},
+        }
     return rails
+
+
+def work_accounting_summary(session: dict) -> dict[str, object]:
+    """Separate fresh 2-pass logical corrections from cached reuse, repeated presents, and drops."""
+    ov = session.get("overall") or {}
+    counters = session.get("counters") or {}
+    cfg = session.get("config") or {}
+    renderer = session.get("renderer") or {}
+    stages = session.get("live_stages_ms") or {}
+    admission = stages.get("admission") or {}
+    fresh = ov.get("fresh_corrections")
+    distinct = ov.get("distinct_enhanced_presents")
+    presents_ok = ov.get("overlay_presents_ok")
+    npu_calls = counters.get("npu_calls")
+    reused_calls = counters.get("reused_graph_calls")
+    returned = counters.get("returned_corrections")
+    repeated = (
+        max(0, int(presents_ok) - int(distinct))
+        if isinstance(presents_ok, int) and isinstance(distinct, int)
+        else None
+    )
+    discarded = (
+        max(0, int(returned) - int(fresh))
+        if isinstance(returned, int) and isinstance(fresh, int)
+        else None
+    )
+    timeouts = ov.get("timeouts") if ov.get("timeouts") is not None else admission.get("timeouts")
+    drops = renderer.get("dropped") if renderer else ov.get("drops")
+    preset_id = str(cfg.get("preset") or "")
+    return {
+        "fresh_corrections": fresh,
+        "two_pass_single_correction": bool(preset_id.startswith("2x_")) if preset_id else None,
+        "distinct_enhanced_presents": distinct,
+        "cached_reuse": reused_calls,
+        "repeated_presents": repeated,
+        "submitted_npu_calls": npu_calls,
+        "discarded_outputs": discarded,
+        "suppressed_edits": ov.get("suppressed_edits"),
+        "timeouts": timeouts,
+        "drops": drops,
+    }
 
 
 def correction_energy(session: dict, samples: list[dict]) -> dict:
     """Keep a bypass power baseline even when there are no fresh corrections."""
-    fresh = session["overall"].get("fresh_corrections")
-    distinct = session["overall"].get("distinct_enhanced_presents")
-    result = {"fresh_corrections": fresh, "rails": {}, "window_power": {},
-              "status": "unavailable", "reason": "Invalid session time window"}
+    ov = session["overall"]
+    fresh = ov.get("fresh_corrections")
+    distinct = ov.get("distinct_enhanced_presents")
+    matched_displayed = ov.get("displayed_fresh_corrections") or (session.get("renderer") or {}).get("displayed_fresh_corrections")
+    if isinstance(matched_displayed, (int, float)) and matched_displayed > 0:
+        display_attr = "matched_display_id"
+        disp_count = float(matched_displayed)
+    elif fresh:
+        display_attr = "fresh_output_proxy"
+        disp_count = float(fresh)
+    else:
+        display_attr = "unavailable"
+        disp_count = None
+
+    result = {
+        "fresh_corrections": fresh,
+        "display_attribution": display_attr,
+        "work_accounting": work_accounting_summary(session),
+        "overlapping_rails_non_additive": True,
+        "rails": {},
+        "window_power": {},
+        "status": "unavailable",
+        "reason": "Invalid session time window",
+    }
     start, end = session["wall_window_epoch_ms"]
     duration = (end - start) / 1000
     if duration <= 0 or abs(session["elapsed_s"] - duration) > 0.25:
@@ -333,28 +461,147 @@ def correction_energy(session: dict, samples: list[dict]) -> dict:
         result["reason"] = "No fresh corrections"
         return result
     for name, stats in rails.items():
-        row = {**stats, "gross_mj_per_fresh": round(1000 * stats["energy_j"] / fresh, 4)}
+        e_j = float(stats["energy_j"])
+        row = {
+            **stats,
+            "gross_mj_per_fresh": round(1000 * e_j / fresh, 4),
+            "gross_fresh_per_j": round(fresh / e_j, 4) if e_j > 0 else None,
+            "display_attribution": display_attr,
+        }
         if distinct and distinct >= fresh:
-            row["gross_mj_per_distinct"] = round(1000 * stats["energy_j"] / distinct, 4)
+            row["gross_mj_per_distinct"] = round(1000 * e_j / distinct, 4)
+        if disp_count and e_j > 0:
+            dfpj = round(disp_count / e_j, 4)
+            gmj_d = round(1000 * e_j / disp_count, 4)
+            row["displayed_fresh_per_j"] = dfpj
+            if display_attr == "matched_display_id":
+                row["gross_mj_per_displayed_fresh"] = gmj_d
+            else:
+                row["displayed_fresh_per_j_proxy"] = dfpj
+                row["gross_mj_per_displayed_fresh_proxy"] = gmj_d
         result["rails"][name] = row
     result["status"] = "measured"
     del result["reason"]
     return result
 
 
+def _mean_temp_c(session: dict) -> float | None:
+    if isinstance(session.get("thermal_max_zone_c_mean"), (int, float)):
+        return float(session["thermal_max_zone_c_mean"])
+    st = ((session.get("system_telemetry") or {}).get("overall") or {}).get("thermal_max_zone_c_mean")
+    return float(st) if isinstance(st, (int, float)) else None
+
+
+def _session_fps(session: dict) -> float | None:
+    ren = session.get("renderer") or {}
+    if ren.get("status") == "measured" and isinstance(ren.get("fps"), (int, float)) and ren["fps"] > 0:
+        return float(ren["fps"])
+    ov_fps = (session.get("overall") or {}).get("game_fps_avg")
+    return float(ov_fps) if isinstance(ov_fps, (int, float)) and ov_fps > 0 else None
+
+
+def incremental_soc_energy(
+    active_session: dict,
+    active_samples: list[dict] | None,
+    bypass_session: dict,
+    bypass_samples: list[dict] | None = None,
+    *,
+    rail: str = "SOC",
+    max_fps_drift_pct: float = 5.0,
+    max_temp_drift_c: float = 5.0,
+) -> dict[str, object]:
+    """Subtract matched interleaved bypass watts from active rail energy, flagging divergence cleanly."""
+    reasons: list[str] = []
+    if (bypass_session.get("counters") or {}).get("npu_calls", 0):
+        reasons.append("bypass_had_npu_calls")
+    if active_session.get("resolution") != bypass_session.get("resolution"):
+        reasons.append("resolution_mismatch")
+    ren_a = active_session.get("renderer") or {}
+    ren_b = bypass_session.get("renderer") or {}
+    if ren_a.get("status") == ren_b.get("status") == "measured" and ren_a.get("pid") != ren_b.get("pid"):
+        reasons.append("renderer_pid_mismatch")
+
+    a_start, a_end = active_session.get("wall_window_epoch_ms", [0, 0])
+    active_s = (a_end - a_start) / 1000.0 if a_end > a_start else float(active_session.get("elapsed_s") or 0.0)
+    fresh = (active_session.get("overall") or {}).get("fresh_corrections")
+    if not (isinstance(fresh, (int, float)) and fresh > 0):
+        reasons.append("no_fresh_corrections")
+
+    if active_samples is not None and a_end > a_start:
+        a_wp = window_power(active_samples, (a_start, a_end))
+    else:
+        a_wp = (active_session.get("correction_energy") or {}).get("window_power") or {}
+    b_start, b_end = bypass_session.get("wall_window_epoch_ms", [0, 0])
+    if bypass_samples is not None and b_end > b_start:
+        b_wp = window_power(bypass_samples, (b_start, b_end))
+    else:
+        b_wp = (bypass_session.get("correction_energy") or {}).get("window_power") or {}
+
+    a_rail = a_wp.get(rail)
+    b_rail = b_wp.get(rail)
+    if not a_rail or not b_rail:
+        reasons.append(f"missing_{rail}_rail")
+    elif (a_rail.get("source"), a_rail.get("ac")) != (b_rail.get("source"), b_rail.get("ac")):
+        reasons.append("sensor_or_ac_mismatch")
+
+    a_fps, b_fps = _session_fps(active_session), _session_fps(bypass_session)
+    if a_fps and b_fps:
+        fps_drift_pct = abs(a_fps - b_fps) * 100.0 / b_fps
+        if fps_drift_pct > max_fps_drift_pct:
+            reasons.append(f"workload_fps_drift_{fps_drift_pct:.2f}pct")
+    a_temp, b_temp = _mean_temp_c(active_session), _mean_temp_c(bypass_session)
+    if a_temp is not None and b_temp is not None:
+        dt_c = abs(a_temp - b_temp)
+        if dt_c > max_temp_drift_c:
+            reasons.append(f"thermal_drift_{dt_c:.2f}C")
+
+    delta_w = None
+    inc_mj = None
+    negative = False
+    if a_rail and b_rail:
+        delta_w = float(a_rail["mean_w"]) - float(b_rail["mean_w"])
+        if fresh and active_s > 0:
+            inc_mj = round(1000.0 * delta_w * active_s / float(fresh), 4)
+            negative = inc_mj < 0
+
+    bypass_work = {
+        "capture_route": (bypass_session.get("capture") or {}).get("actual") or "replay_host",
+        "present_sync_interval": bypass_session.get("present_sync_interval"),
+        "bypass_npu_calls": (bypass_session.get("counters") or {}).get("npu_calls", 0),
+        "bypass_elapsed_s": bypass_session.get("elapsed_s"),
+    }
+    return {
+        "status": "measured" if (inc_mj is not None and not reasons) else ("unreliable" if inc_mj is not None else "unavailable"),
+        "rail": rail,
+        "source": (a_rail or {}).get("source"),
+        "ac": (a_rail or {}).get("ac"),
+        "active_mean_w": (a_rail or {}).get("mean_w"),
+        "bypass_mean_w": (b_rail or {}).get("mean_w"),
+        "delta_watts": round(delta_w, 4) if delta_w is not None else None,
+        "active_s": round(active_s, 3),
+        "fresh_corrections": fresh,
+        "incremental_mj_per_fresh": inc_mj,
+        "negative_estimate": negative,
+        "reliable": len(reasons) == 0 and inc_mj is not None,
+        "unreliable_reasons": reasons,
+        "bypass_work_retained": bypass_work,
+    }
+
+
 def compare_to_bypass(arms):
     """Pair only within a round. Reverse-order rounds can finish bypass last."""
     pairs = {}
     for key, data in arms.items():
-        if data["arm"] == "bypass":
+        if data["arm"] in ("bypass", "bypass_park", "bypass_relax_power"):
             continue
         reference = next((r for r in arms.values() if r["round"] == data["round"]
-                          and r.get("variant") == data.get("variant") and r["arm"] == "bypass"), None)
+                          and r.get("variant") == data.get("variant")
+                          and r["arm"] in ("bypass", "bypass_park", "bypass_relax_power")), None)
         if not reference or reference["counters"]["npu_calls"]:
             continue
         if data.get("resolution") != reference.get("resolution"):
             continue
-        pair = {"rail_delta": {}}
+        pair = {"rail_delta": {}, "incremental_rails": {}}
         game = data.get("renderer") or {}
         base = reference.get("renderer") or {}
         if (game.get("status") == base.get("status") == "measured" and
@@ -369,8 +616,16 @@ def compare_to_bypass(arms):
             if not prior or (rail["source"], rail["ac"]) != (prior["source"], prior["ac"]):
                 continue
             delta = rail["mean_w"] - prior["mean_w"]
-            pair["rail_delta"][name] = dict(source=rail["source"], watts=round(delta, 4),
-                mj_per_fresh=round(1000 * delta / fresh_rate, 4) if fresh_rate else None)
+            inc = incremental_soc_energy(data, None, reference, None, rail=name)
+            pair["rail_delta"][name] = dict(
+                source=rail["source"],
+                watts=round(delta, 4),
+                mj_per_fresh=round(1000 * delta / fresh_rate, 4) if fresh_rate else None,
+                negative_estimate=delta < 0,
+                reliable=inc["reliable"],
+                unreliable_reasons=inc["unreliable_reasons"],
+            )
+            pair["incremental_rails"][name] = inc
         if pair["rail_delta"] or "game_p95_delta_ms" in pair:
             pairs[key] = pair
     return pairs
@@ -1039,6 +1294,19 @@ def session_table(summary):
         for arm, values in summary["paired_work"].items():
             for metric, value in values.items():
                 lines.append(f"| {arm} | {metric} | {value['pairs']} | {value['delta']:+.3f} |")
+    ext_rows = [
+        (key, data) for key, data in summary["arms"].items()
+        if any(r in (data.get("correction_energy") or {}).get("window_power", {}) for r in EXTENDED_POWER_RAILS)
+    ]
+    if ext_rows:
+        lines.extend(["", "## Extended SoC sub-rails (non-additive reference only)", "",
+                      "Mean watts from Windows PDH. Overlapping sub-rails must NEVER be summed with SOC.", "",
+                      "| Run | GPU W | Memory W | Infra W | CPU0 W | CPU1 W | CPU2 W |",
+                      "|---|---:|---:|---:|---:|---:|---:|"])
+        for key, data in ext_rows:
+            wp = data["correction_energy"]["window_power"]
+            vals = [fmt((wp.get(r) or {}).get("mean_w")) for r in EXTENDED_POWER_RAILS]
+            lines.append("| " + " | ".join([key, *vals]) + " |")
     return "\n".join(lines + [""] + sorted(notes)) + "\n"
 
 

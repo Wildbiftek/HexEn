@@ -742,6 +742,17 @@ void paint_dashboard(HDC screen) {
                     line(414, y + 34, 765, y + 34, border);
                     y += 36;
                 }
+                if (!tel.calibrated_objective.empty() || !tel.calibrated_fallback_reason.empty()) {
+                    const std::string cal_val = !tel.calibrated_objective.empty()
+                        ? (tel.calibrated_fallback_reason.empty() || tel.calibrated_fallback_reason == "none"
+                               ? tel.calibrated_objective
+                               : tel.calibrated_objective + " · " + tel.calibrated_fallback_reason)
+                        : tel.calibrated_fallback_reason;
+                    label(414, y, 210, 30, "Calibration");
+                    label(630, y, 135, 30, cal_val, 1, lime, DT_RIGHT);
+                    line(414, y + 30, 765, y + 30, border);
+                    y += 32;
+                }
                 y += 9;
                 option("Ticker", "Usage tips and counters", !(folded_ & 2), K::FoldStrip, 2);
                 option("Pin app", tel.current_app_exe, tel.current_app_pinned, K::PinApp);

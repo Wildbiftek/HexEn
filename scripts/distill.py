@@ -100,17 +100,76 @@ class HostPeak:
 
 
 def compiler_key(source, exe):
-    return identity([source, hashes([exe]+[ROOT/"scripts"/name for name in
-                     ("npu_windows.py","npu_ffn.py","tune_npu_strips.py")])])
+    files = ("npu_windows.py", "npu_ffn.py", "tune_npu_strips.py",
+             "distill_pgo.py", "distilled_transforms.py", "dragonfly_study.py", "dragonfly_v81.py")
+    return identity([source, hashes([exe] + [ROOT / "scripts" / name for name in files])])
 
 
-def build_trial(root, target, bundle, key, plan, exe, env):
+AUTO_ENERGY_RUNS = {
+    "b384": 1400, "b448": 1050, "b512": 850, "b640": 550,
+    "a384": 400, "a448": 320, "a512": 240, "a640": 100,
+}
+
+
+def detect_device_arch(dev_info=None):
+    info = dev_info if dev_info is not None else device()
+    drivers = info.get("drivers") or []
+    if any("QnnHtpV81StubDrv.dll" in entry for entry in drivers if isinstance(entry, dict)):
+        return "v81"
+    return "v73"
+
+
+def resolve_target_arch(requested="auto", dev_info=None, *, allow_mismatch=False):
+    from scripts import dragonfly_v81 as df
+    detected = detect_device_arch(dev_info)
+    arch = detected if requested == "auto" else str(requested)
+    if requested != "auto" and arch != detected and not allow_mismatch:
+        raise ValueError(f"Requested --arch {arch} does not match detected hardware {detected}")
+    return arch, (df.V81_TARGET if arch == "v81" else df.V73_TARGET)
+
+
+def open_native_sampler(wait_s=5.0, prime_s=2.5):
+    import time
+    from scripts.benchmark_sustained_session import TelemetrySampler
+    from scripts.run_universal_overlay import build_overlay
+    try:
+        overlay_exe = build_overlay()
+    except Exception as exc:
+        return None, f"overlay_build_failed: {exc}"
+    sampler = TelemetrySampler(native_exe=overlay_exe)
+    sampler.start()
+    if not sampler.wait_for_first_sample(timeout_s=wait_s):
+        sampler.stop()
+        return None, "PDH power stream produced no samples"
+    deadline = time.monotonic() + prime_s
+    while time.monotonic() < deadline:
+        snaps = sampler.snapshot_samples()
+        if any(k in (s.get("power_mw") or {}) for s in snaps for k in ("SOC", "NPU")):
+            return sampler, None
+        time.sleep(0.15)
+    sampler.stop()
+    return None, "PDH power rails (SOC/NPU) unavailable"
+
+
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def build_trial(root, target, bundle, key, plan, exe, env, *, retry_failed=False, cache_name="build", cache_extra=None):
     from scripts import tune_npu_strips as q
-    cache = Store(root/target/"build",dict(backend="qnn", source=key, target=target))
+    cache = Store(root/target/cache_name, dict(backend="qnn", source=key, target=target, **(cache_extra or {})))
     row = cache.record(plan)
     home = cache.root/row["key"]
     if row["status"] == "failed":
-        raise RuntimeError(row["reason"])
+        if not retry_failed:
+            raise RuntimeError(row["reason"])
+        pending = home/"ctx"/"pending.json"
+        if pending.is_file():
+            pending.unlink()
+        row = dict(spec=row["spec"], key=row["key"], status="pending", rounds=[])
+        cache.save(row)
     try:
         if row["status"]=="compiled":
             info = q.compile_trial(bundle,target,home/"ctx",key,plan,exe,env)
@@ -312,39 +371,76 @@ def paired(store, rows, count, run, rank):
     return pick
 
 
-def qnn_round(args,target,bundle,info,key,plans,exe,env,common):
-    from scripts import tune_npu_strips as q
-    from scripts.benchmark_sustained_session import TelemetrySampler, sample_system_telemetry_once
+def qnn_round(args,target,bundle,info,key,plans,exe,env,common,*,sampler=None,obs_store=None,profile_evidence=None,proposal_meta=None,target_spec=None):
+    from scripts import distill_pgo as pgo, dragonfly_v81 as df, tune_npu_strips as q
     import tempfile
     from concurrent.futures import ThreadPoolExecutor
-    group = dict(common, cohort=plans)
-    store = Store(args.output/target/"runs",group)
-    rows = {"stock":store.record({}), **{identity(p)[:12]:store.record(p) for p in plans}}
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    aa_enabled = bool(getattr(args, "aa_control", False))
+    t_spec = target_spec or df.V81_TARGET
+    opt = q.opt_level(target)
+    arm_specs = {
+        "stock": dict(run_variant={}, compile_plan={}, cache_name="build", cache_extra=None, is_aa=False),
+    }
+    if aa_enabled:
+        arm_specs["aa_control"] = dict(
+            run_variant={"aa_control": True}, compile_plan={}, cache_name="aa_build",
+            cache_extra={"aa_control": True}, is_aa=True,
+        )
+    for p in plans:
+        arm_specs[identity(p)[:12]] = dict(run_variant=p, compile_plan=p, cache_name="build", cache_extra=None, is_aa=False)
+    group = dict(common, cohort=plans, aa_control=aa_enabled)
+    cohort_id = identity(group)
+    store = Store(args.output/target/"runs", group)
+    rows = {lbl: store.record(spec["run_variant"]) for lbl, spec in arm_specs.items()}
+    if retry_failed:
+        for lbl, row in list(rows.items()):
+            if row["status"] == "failed":
+                rows[lbl] = dict(spec=row["spec"], key=row["key"], status="pending", rounds=[])
+                store.save(rows[lbl])
     if all(r["status"]!="pending" for r in rows.values()):
         for label,row in rows.items():
             if row["status"]=="failed":
                 continue
-            plan = row["spec"]["variant"]
-            cache = Store(args.output/target/"build",dict(backend="qnn",source=key,target=target))
-            home = cache.root/cache.record(plan)["key"]/"ctx"
-            q.require(q.read(home/"receipt.json")==q.receipt(home,key,plan),
+            spec = arm_specs[label]
+            c_plan = spec["compile_plan"]
+            c_extra = spec["cache_extra"] or {}
+            cache = Store(args.output/target/spec["cache_name"], dict(backend="qnn", source=key, target=target, **c_extra))
+            home = cache.root/cache.record(c_plan)["key"]/"ctx"
+            q.require(q.read(home/"receipt.json")==q.receipt(home,key,c_plan),
                       "Changed compilation, refusing to reuse timings")
         return rows
     paths = {}
+    max_disk_gb = getattr(args, "max_disk_gb", None)
     def compile_one(label):
         row = rows[label]
         if row["status"]=="failed":
             return
-        plan = row["spec"]["variant"]
+        spec = arm_specs[label]
+        c_plan = spec["compile_plan"]
+        c_extra = spec["cache_extra"] or {}
+        cache = Store(args.output/target/spec["cache_name"], dict(backend="qnn", source=key, target=target, **c_extra))
+        cached_row = cache.record(c_plan)
+        if max_disk_gb is not None and cached_row["status"] != "compiled":
+            if _dir_bytes(args.output) >= max_disk_gb * (1024 ** 3):
+                raise RuntimeError(f"Exceeded --max-disk-gb={max_disk_gb:g} before compiling {label}")
         try:
-            path,stats = build_trial(args.output,target,bundle,key,plan,exe,env)
-            src = path/"graph" if plan else bundle/"graphs"/info["name"]
-            stats["cost"] = estimate(*q.load_graph(src),common["profile"])
+            path,stats = build_trial(
+                args.output, target, bundle, key, c_plan, exe, env,
+                retry_failed=retry_failed, cache_name=spec["cache_name"], cache_extra=spec["cache_extra"],
+            )
+            src = path/"graph" if c_plan else bundle/"graphs"/info["name"]
+            nodes_g, tensors_g = q.load_graph(src)
+            stats["cost"] = estimate(nodes_g, tensors_g, common["profile"])
+            stats["precompile"] = pgo.extract_precompile_features(nodes_g, tensors_g, target_spec=t_spec, opt_level=opt)
+            stats["compile_plan"] = c_plan
+            stats["plan_id"] = identity({"target": target, "plan": c_plan})
+            stats["artifact_id"] = identity({"target": target, "source": key, "plan": c_plan, "arm": label})
             paths[label] = path
             row.update(stats)
             store.save(row)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            if label=="stock":
+            if label in ("stock", "aa_control"):
                 raise
             store.fail(row,exc)
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -368,39 +464,306 @@ def qnn_round(args,target,bundle,info,key,plans,exe,env,common):
                                rejected=["raw output mismatch"],track="approximate")
                     from scripts.distill_quality import raw_errors
                     row["error"] = raw_errors(folder/"installed",folder/name,len(inputs),info)
-                    if name=="stock":
-                        raise RuntimeError("Control differs from installed output")
+                    if name in ("stock", "aa_control"):
+                        raise RuntimeError(f"Control arm {name} differs from installed output")
                 store.save(row)
             except (RuntimeError,ValueError,OSError,subprocess.SubprocessError) as exc:
-                if name=="stock":
+                if name in ("stock", "aa_control"):
                     raise
                 store.fail(row,exc)
     active = {k:r for k,r in rows.items() if "exact" in r and (r["exact"] or args.time_rejected) and r["status"]!="failed"}
-    available = sample_system_telemetry_once().get("power_mw",{})
-    sampler = TelemetrySampler() if any(k in available for k in ("NPU","SOC")) else None
+    own_sampler = False
+    eff_sampler = sampler
+    energy_reason = getattr(args, "_energy_unavailable_reason", None)
+    if eff_sampler is None and active:
+        eff_sampler, energy_reason = open_native_sampler()
+        own_sampler = eff_sampler is not None
     def timed(label,i):
         with HostPeak() as peak:
-            sample = q.measure(exe,env,paths[label],info["name"],args.runs,i,sampler)
+            sample = q.measure(exe,env,paths[label],info["name"],common["runs"],i,eff_sampler)
         sample["host_peak_bytes"] = peak.peak
         return sample
     try:
-        if sampler:
-            sampler.start()
-            sampler.wait_for_first_sample()
         paired(store,active,args.rounds,timed,q.rank)
     finally:
-        if sampler:
-            sampler.stop()
+        if own_sampler and eff_sampler is not None:
+            eff_sampler.stop()
+
+    if "aa_control" in rows and "stock" in rows and rows["stock"].get("rounds") and rows["aa_control"].get("rounds"):
+        aa_row, st_row = rows["aa_control"], rows["stock"]
+        if len(aa_row["rounds"]) == len(st_row["rounds"]):
+            aa_ev = evidence(st_row["rounds"], aa_row["rounds"])
+            if st_row.get("p95_ms") and aa_row.get("p95_ms"):
+                aa_ev["p95_pct"] = 100.0 * (aa_row["p95_ms"] - st_row["p95_ms"]) / st_row["p95_ms"]
+            if st_row.get("soc_mj") and aa_row.get("soc_mj"):
+                aa_ev["soc_mj_pct"] = 100.0 * (aa_row["soc_mj"] - st_row["soc_mj"]) / st_row["soc_mj"]
+            if st_row.get("npu_mj") and aa_row.get("npu_mj"):
+                aa_ev["npu_mj_pct"] = 100.0 * (aa_row["npu_mj"] - st_row["npu_mj"]) / st_row["npu_mj"]
+            aa_row["aa_delta"] = aa_ev
+            store.save(aa_row)
+
+    manifest_dir = args.output/target/"manifests"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    obs_target = obs_store or pgo.ObservationStore(args.output)
+    arch_tag = common.get("target_arch", f"v{t_spec.arch}")
+    prof_id = (profile_evidence or {}).get("profile_id")
+    for label, row in rows.items():
+        if row["status"] == "pending":
+            continue
+        meta_arm = arm_specs[label]
+        c_plan = meta_arm["compile_plan"]
+        pmeta = (proposal_meta or {}).get(label) or {}
+        if c_plan:
+            m_obj = pgo.plan_to_manifest(
+                c_plan, target,
+                reason=pmeta.get("reason", "qnn_search candidate"),
+                bottleneck=pmeta.get("bottleneck", ""),
+                source_sha256=key,
+                changed_premise=getattr(args, "changed_premise", "") or "",
+                target_arch=arch_tag,
+            )
+            q.save(manifest_dir/f"{label}.json", m_obj)
+        if row.get("soc_mj") is None and energy_reason:
+            row["energy_unavailable_reason"] = energy_reason
+            store.save(row)
+        missing = []
+        if row.get("soc_mj") is None:
+            missing.append("soc_mj")
+        if row.get("npu_mj") is None:
+            missing.append("npu_mj")
+        if not row.get("precompile"):
+            missing.append("precompile_features")
+        joined = pgo.join_profile_evidence(
+            {"spill_bytes": row.get("spill_bytes"), "binary_bytes": row.get("binary_bytes"), "compile_s": row.get("compile_s")},
+            bench_rounds=row.get("rounds"),
+        )
+        obs_target.append({
+            "observation_id": identity({"pgo_run": row["key"], "target": target, "arm": label}),
+            "provenance": "pgo_run",
+            "target": target,
+            "target_arch": arch_tag,
+            "bundle_id": key,
+            "cohort_id": cohort_id,
+            "plan_id": row.get("plan_id") or identity({"target": target, "plan": c_plan}),
+            "artifact_id": row.get("artifact_id") or identity({"target": target, "source": key, "plan": c_plan, "arm": label}),
+            "profile_id": prof_id,
+            "plan": pgo.canonical_plan(c_plan, info),
+            "is_aa_control": meta_arm["is_aa"],
+            "status": row.get("status"),
+            "exact": row.get("exact"),
+            "median_ms": row.get("median_ms"),
+            "p95_ms": row.get("p95_ms"),
+            "spill_bytes": row.get("spill_bytes"),
+            "binary_bytes": row.get("binary_bytes"),
+            "compile_s": row.get("compile_s"),
+            "soc_mj": row.get("soc_mj"),
+            "npu_mj": row.get("npu_mj"),
+            "speedup_pct": row.get("speedup_pct"),
+            "paired": row.get("paired"),
+            "aa_delta": row.get("aa_delta"),
+            "rejected": row.get("rejected") or [],
+            "track": row.get("track"),
+            "precompile": row.get("precompile") or row.get("cost") or {},
+            "profile": profile_evidence if prof_id else joined,
+            "incomplete_fields": missing,
+            "reason": row.get("reason") or pmeta.get("reason"),
+            "energy_unavailable_reason": row.get("energy_unavailable_reason"),
+        })
     return rows
 
 
-def qnn_search(args,target):
+def _write_qnn_pgo_summary(out_dir: Path, target: str, history_rows: list[dict], profile_evidence, a640_audit=None) -> None:
     from scripts import tune_npu_strips as q
+    dedup = {}
+    for row in history_rows:
+        dedup[row["key"]] = row
+    all_rows = list(dedup.values())
+    payload = {
+        "target": target,
+        "profile_id": (profile_evidence or {}).get("profile_id"),
+        "a640_audit": a640_audit,
+        "records": [
+            {
+                "key": r.get("key"),
+                "plan": r.get("compile_plan", r.get("spec", {}).get("variant")),
+                "status": r.get("status"),
+                "exact": r.get("exact"),
+                "median_ms": r.get("median_ms"),
+                "p95_ms": r.get("p95_ms"),
+                "spill_bytes": r.get("spill_bytes"),
+                "binary_bytes": r.get("binary_bytes"),
+                "compile_s": r.get("compile_s"),
+                "soc_mj": r.get("soc_mj"),
+                "npu_mj": r.get("npu_mj"),
+                "speedup_pct": r.get("speedup_pct"),
+                "paired": r.get("paired"),
+                "aa_delta": r.get("aa_delta"),
+                "rejected": r.get("rejected"),
+                "reason": r.get("reason"),
+                "energy_unavailable_reason": r.get("energy_unavailable_reason"),
+            }
+            for r in all_rows
+        ],
+    }
+    q.save(out_dir/"pgo_summary.json", payload)
+    lines = [f"# PGO QNN Search Summary · {target}", ""]
+    if profile_evidence and profile_evidence.get("profile_id"):
+        lines.append(f"- Optrace profile: `{profile_evidence['profile_id']}` (confidence={profile_evidence.get('confidence')})")
+    if a640_audit:
+        lines.append(f"- A640 Partition Audit: {a640_audit['stage_count']} stages, monolith O=3 forbidden, DAG predicted={a640_audit['dag_cost']['predicted_ms']:.3f} ms")
+    lines.extend(["", "| Key | Plan | Status | Median ms | p95 ms | Spill MiB | SoC mJ | NPU mJ | Decision / Rejects |", "|---|---|---|---:|---:|---:|---:|---:|---|"])
+    def fmt(v, d=3):
+        return f"{v:.{d}f}" if isinstance(v, (int, float)) else "-"
+    for r in payload["records"]:
+        spill = f"{r['spill_bytes']/2**20:.3f}" if isinstance(r.get("spill_bytes"), (int, float)) else "-"
+        note = ", ".join(r["rejected"]) if r.get("rejected") else (r.get("reason") or ("aa_control" if r["plan"] == {"aa_control": True} else r["status"]))
+        if r.get("aa_delta"):
+            note += f" (AA med={r['aa_delta'].get('median_pct', 0):+.2f}%)"
+        lines.append(f"| `{str(r['key'])[:10]}` | `{r['plan']}` | {r['status']} | {fmt(r.get('median_ms'))} | {fmt(r.get('p95_ms'))} | {spill} | {fmt(r.get('soc_mj'))} | {fmt(r.get('npu_mj'))} | {note} |")
+    (out_dir/"pgo_summary.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
+
+
+def qnn_search(args,target):
+    import time
+    from scripts import distill_pgo as pgo, tune_npu_strips as q
     from scripts.convert_dlss5_weights import ensure_unified_compiler
     from nrprobe.dependency_check import resolve_runtime_sdk,sdk_htp_environment
     _,width,decoder = q.TARGETS[target]
     bundle = ROOT/f"models/dlss5_preset{target[0]}_unified"
     info = q.graph_info(bundle,target)
+    src_graph = bundle/"graphs"/info["name"]
+    opt = q.opt_level(target)
+    premise = str(getattr(args, "changed_premise", "") or "")
+    dry_run = bool(getattr(args, "dry_run", False))
+    explain = bool(getattr(args, "explain", False))
+    dev_info = device()
+    arch, target_spec = resolve_target_arch(getattr(args, "arch", "auto"), dev_info, allow_mismatch=dry_run)
+
+    obs_store = pgo.ObservationStore(args.output)
+    if getattr(args, "import_history", False) and not getattr(args, "_history_imported", False):
+        imp = obs_store.import_legacy(distill_root=ROOT/"results/distill", profile_root=getattr(args, "profile_dir", None))
+        args._history_imported = True
+        print(f"[pgo] Imported legacy history: {imp}", flush=True)
+
+    trace_dir = pgo._match_optrace_dir(getattr(args, "profile_dir", None), target)
+    profile_evidence = pgo.join_profile_evidence(trace_folder=trace_dir) if trace_dir else None
+
+    a640_audit = None
+    if target == "a640":
+        a640_audit = pgo.audit_a640_partitioned(bundle, target_spec=target_spec)
+        (args.output/target).mkdir(parents=True, exist_ok=True)
+        q.save(args.output/target/"a640_partition_audit.json", a640_audit)
+        obs_store.append({
+            "observation_id": identity({"a640_audit": a640_audit["partition_graphs"], "bundle": a640_audit["bundle"]}),
+            "provenance": "partition_audit",
+            "target": "a640",
+            "target_arch": arch,
+            "bundle_id": bundle.name,
+            "cohort_id": None,
+            "plan_id": None,
+            "artifact_id": None,
+            "profile_id": (profile_evidence or {}).get("profile_id"),
+            "plan": {"partition": a640_audit["schedule"]},
+            "status": "audited",
+            "exact": True,
+            "incomplete_fields": ["median_ms", "soc_mj", "npu_mj"],
+            "a640_audit": a640_audit,
+        })
+        print(
+            f"[pgo] a640 partitioned audit: {a640_audit['stage_count']} stages, "
+            f"ION={a640_audit['ion_audit']['allocated_ion_bytes']/2**20:.2f} MiB, "
+            f"DAG={a640_audit['dag_cost']['predicted_ms']:.2f} ms (monolith O=3 forbidden)",
+            flush=True,
+        )
+
+    plan_manifest = getattr(args, "plan_manifest", None)
+    use_ranker = bool(getattr(args, "use_ranker", False))
+    explore_frac = float(getattr(args, "explore_frac", 0.25))
+    rng_seed = int(getattr(args, "rng_seed", 3108))
+    retry_failed = bool(getattr(args, "retry_failed", False))
+
+    if plan_manifest:
+        m_obj = q.read(plan_manifest)
+        unpacked_plan, m_meta = pgo.manifest_to_plan(m_obj, target=target, opt_level=opt)
+        if premise and not unpacked_plan.get("changed_premise"):
+            unpacked_plan = pgo.canonical_plan({**unpacked_plan, "changed_premise": premise}, info)
+        pgo.validate_plan_preconditions(unpacked_plan, target=target, opt_level=opt, changed_premise=premise)
+        proposal_pack = {
+            "target": target,
+            "target_arch": arch,
+            "profile_id": (profile_evidence or {}).get("profile_id"),
+            "profile_confidence": (profile_evidence or {}).get("confidence", "unknown"),
+            "ranker": {"active": False, "fallback_reason": "plan_manifest_override"},
+            "candidates": [{
+                "plan": unpacked_plan,
+                "plan_id": identity({"target": target, "plan": unpacked_plan}),
+                "kind": "manifest",
+                "bottleneck": m_meta.get("bottleneck", "manifest"),
+                "reason": m_meta.get("reason", "Loaded from replayable manifest"),
+                "features": pgo.extract_precompile_features(*q.load_graph(src_graph), target_spec=target_spec, opt_level=opt),
+            }],
+        }
+    elif args.seed:
+        raw_seeds = [pgo.canonical_plan({**p, **({"changed_premise": premise} if premise else {})}, info) for p in q.read(args.seed)]
+        valid_seeds = []
+        for sp in list({identity(p): p for p in raw_seeds if p}.values()):
+            pgo.validate_plan_preconditions(sp, target=target, opt_level=opt, changed_premise=premise)
+            valid_seeds.append({
+                "plan": sp,
+                "plan_id": identity({"target": target, "plan": sp}),
+                "kind": "seed",
+                "bottleneck": "user_seed",
+                "reason": "Explicit user seed",
+                "features": pgo.extract_precompile_features(*q.load_graph(src_graph), target_spec=target_spec, opt_level=opt),
+            })
+        proposal_pack = {
+            "target": target,
+            "target_arch": arch,
+            "profile_id": (profile_evidence or {}).get("profile_id"),
+            "profile_confidence": (profile_evidence or {}).get("confidence", "unknown"),
+            "ranker": {"active": False, "fallback_reason": "seed_override"},
+            "candidates": valid_seeds[:args.budget],
+        }
+    else:
+        proposal_pack = pgo.propose_candidates(
+            target, src_graph, info,
+            profile_evidence=profile_evidence,
+            store=obs_store,
+            budget=args.budget,
+            beam_width=args.beam,
+            explore_frac=explore_frac,
+            rng_seed=rng_seed,
+            use_ranker=use_ranker,
+            retry_failed=retry_failed,
+            changed_premise=premise,
+            target_spec=target_spec,
+        )
+
+    if explain or dry_run:
+        pm = (profile_evidence or {}).get("metrics") or {}
+        rk = proposal_pack.get("ranker") or {}
+        print(
+            f"[pgo] target={target} arch={arch} O={opt} profile={proposal_pack.get('profile_id') or 'none'} "
+            f"conf={proposal_pack.get('profile_confidence')} qk_tax={pm.get('profile_qk_layout_tax_pct')} "
+            f"hvx_only={pm.get('profile_hvx_only_pct')} l2_workers={pm.get('profile_l2norm_mean_workers')}",
+            flush=True,
+        )
+        print(f"[pgo] ranker={rk}", flush=True)
+        for idx_c, cand in enumerate(proposal_pack["candidates"], 1):
+            sc = cand["features"]["scalars"]
+            extra = f" ranker={cand['ranker_pred']}" if "ranker_pred" in cand else ""
+            print(
+                f"  [{idx_c}] ({cand['kind']}) bottleneck={cand['bottleneck']} plan={cand['plan']} "
+                f"pred={sc['predicted_ms']:.2f}ms score={sc['dragonfly_composite_score']:.2f} "
+                f"over_vtcm={sc['ir_over_vtcm_mib']:.2f}MiB{extra}\n"
+                f"      reason: {cand['reason']}",
+                flush=True,
+            )
+    if dry_run:
+        (args.output/target).mkdir(parents=True, exist_ok=True)
+        q.save(args.output/target/"pgo_dry_run.json", proposal_pack)
+        return []
+
     lib = resolve_runtime_sdk(bundle_dir=bundle)[0]
     exe = ensure_unified_compiler(lib)
     env = sdk_htp_environment(lib)
@@ -409,54 +772,107 @@ def qnn_search(args,target):
     if args.frames_list:
         fixtures = [q.digest(args.frames_list.parent/line.strip()) for line in
                     args.frames_list.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
-    common = dict(backend="qnn",target=target, passes=1,source=key,device=device(),
-                  profile=PROFILES["v81"],runtime=lib.parents[1].name,fixtures=fixtures,
-                  evaluator=hashes([Path(__file__),Path(__file__).with_name("distill_quality.py")]),
-                  runs=args.runs,rounds=args.rounds,time_rejected=args.time_rejected,
-                  schedule=info.get("schedule"),precision="installed",track="exact")
-    seeds = qnn_seeds(decoder)
-    if args.seed:
-        seeds = q.read(args.seed)
-    def canonical(plan):
-        # Strip heights are absolute. An installed height is an identity rewrite.
-        return {k:v for k,v in plan.items() if
-                (k not in info["strips"] or q.partition(sum(info["strips"][k]),v)!=info["strips"][k])
-                and (k not in ("windows","ffn") or v)}
-    seeds = [canonical(p) for p in seeds]
-    seeds = list({identity(p):p for p in seeds if p}.values())
-    plans = seeds[:min(args.budget,args.batch)]
+    base_prof = dict(PROFILES.get(arch, PROFILES["v81"]))
+    if not base_prof.get("alignment"):
+        base_prof.update(vtcm=target_spec.vtcm_bytes, reserve=target_spec.vtcm_reserve_bytes,
+                         alignment=128, hvx_threads=target_spec.hvx_workers)
+
+    sampler, energy_err = open_native_sampler()
+    args._energy_unavailable_reason = energy_err
+    if energy_err:
+        print(f"[pgo] Energy note: {energy_err} (continuing with timing-only / soc_mj=None)", flush=True)
+    cohorts_file = args.output/target/"pgo_cohorts.json"
+    saved_cohorts = None
+    if getattr(args, "resume", False) and cohorts_file.is_file():
+        try:
+            cand_c = q.read(cohorts_file)
+            if (cand_c.get("source") == key and cand_c.get("target_arch") == arch and
+                    cand_c.get("aa_control") == bool(getattr(args, "aa_control", False)) and
+                    cand_c.get("changed_premise", "") == premise and
+                    (args.runs is None or cand_c.get("runs") == args.runs)):
+                saved_cohorts = cand_c
+        except (OSError, ValueError):
+            saved_cohorts = None
+
+    eff_runs = args.runs or (saved_cohorts["runs"] if saved_cohorts else (AUTO_ENERGY_RUNS[target] if sampler else 48))
+    common = dict(backend="qnn", target=target, target_arch=arch, passes=1, source=key, device=dev_info,
+                  profile=base_prof, runtime=lib.parents[1].name, fixtures=fixtures,
+                  evaluator=hashes([Path(__file__), Path(__file__).with_name("distill_quality.py"), Path(__file__).with_name("distill_pgo.py")]),
+                  runs=eff_runs, rounds=args.rounds, time_rejected=args.time_rejected,
+                  schedule=info.get("schedule"), precision="installed", track="exact", changed_premise=premise)
+
+    proposal_meta = {identity(c["plan"])[:12]: c for c in proposal_pack["candidates"]}
+    if saved_cohorts and saved_cohorts.get("cohorts"):
+        plans = saved_cohorts["cohorts"][0]
+        cohort_idx = 1
+    else:
+        plans = [c["plan"] for c in proposal_pack["candidates"]][:min(args.budget, args.batch)]
+        cohort_idx = 0
     seen = {identity({})}
     history = []
-    while plans:
-        rows = qnn_round(args,target,bundle,info,key,plans,exe,env,common)
-        for label,row in rows.items():
-            print(target,row["spec"]["variant"],row["status"],row.get("median_ms"),
-                  row.get("p95_ms"),row.get("spill_bytes"),row.get("rejected",row.get("reason")),flush=True)
-            if args.verify_render and row["status"]=="screened":
-                verify_screened(args,bundle,info,key,env,target,label,row,rows,common,plans)
-            history.append(row)
-        seen.update(map(identity,plans))
-        left = args.budget-len(seen)+1
-        if left<=0:
-            break
-        candidates = [p for p in seeds if identity(p) not in seen]
-        # Isolate the unshifted path when a combined rewrite failed exactness.
-        for row in rows.values():
-            variant = row["spec"]["variant"]
-            layouts = variant.get("windows",{})
-            if row.get("exact") is False and len(layouts)>1 and "b00" in layouts:
-                candidates.append({"windows":{"b00":layouts["b00"]}})
-        for r in beam(history,args.beam):
-            p = r["spec"]["variant"]
-            heights = {k:max(v) for k,v in r["rows"].items()}
-            candidates.extend(neighbors(p,decoder,heights,width))
-        pending = [canonical(p) for p in candidates]
-        pending = [p for p in pending if identity(p) not in seen]
-        isolated = [p for p in pending if list(p.get("windows",{}))==["b00"] and len(p)==1]
-        priority = list({identity(p):p for p in isolated}.values())[:min(left,args.batch)]
-        remaining = min(left,args.batch)-len(priority)
-        plans = priority + (shortlist(pending,seen.union(map(identity,priority)),bundle/"graphs"/info["name"],
-                                      common["profile"],remaining) if remaining else [])
+    executed_cohorts = []
+    t_budget_start = getattr(args, "_search_t0", time.monotonic())
+    max_minutes = getattr(args, "max_minutes", None)
+
+    try:
+        while plans:
+            if max_minutes is not None and (time.monotonic() - t_budget_start) / 60.0 >= max_minutes:
+                print(f"[pgo] Reached --max-minutes={max_minutes:g}; stopping before next cohort.", flush=True)
+                break
+            executed_cohorts.append(plans)
+            if not saved_cohorts:
+                q.save(cohorts_file, {
+                    "source": key, "target": target, "target_arch": arch, "runs": eff_runs,
+                    "aa_control": bool(getattr(args, "aa_control", False)),
+                    "changed_premise": premise, "cohorts": executed_cohorts,
+                })
+            rows = qnn_round(
+                args, target, bundle, info, key, plans, exe, env, common,
+                sampler=sampler, obs_store=obs_store, profile_evidence=profile_evidence,
+                proposal_meta=proposal_meta, target_spec=target_spec,
+            )
+            for label,row in rows.items():
+                print(target,row["spec"]["variant"],row["status"],row.get("median_ms"),
+                      row.get("p95_ms"),row.get("spill_bytes"),
+                      f"soc={row.get('soc_mj')}",row.get("rejected",row.get("reason")),flush=True)
+                if args.verify_render and row["status"]=="screened" and label not in ("stock", "aa_control"):
+                    verify_screened(args,bundle,info,key,env,target,label,row,rows,common,plans)
+                history.append(row)
+            seen.update(map(identity,plans))
+            left = args.budget-len(seen)+1
+            if left<=0:
+                break
+            if saved_cohorts and cohort_idx < len(saved_cohorts.get("cohorts", [])):
+                plans = [p for p in saved_cohorts["cohorts"][cohort_idx] if identity(p) not in seen][:left]
+                cohort_idx += 1
+                continue
+            saved_cohorts = None
+            if plan_manifest or args.seed:
+                rem = [c["plan"] for c in proposal_pack["candidates"] if identity(c["plan"]) not in seen]
+                plans = rem[:min(left, args.batch)]
+                continue
+            seen_ids = set(seen)
+            nxt = pgo.propose_candidates(
+                target, src_graph, info,
+                profile_evidence=profile_evidence,
+                store=obs_store,
+                budget=min(left, args.batch),
+                history=history,
+                beam_width=args.beam,
+                explore_frac=explore_frac,
+                rng_seed=rng_seed + len(executed_cohorts),
+                use_ranker=use_ranker,
+                retry_failed=retry_failed,
+                changed_premise=premise,
+                target_spec=target_spec,
+                seen_ids=seen_ids,
+            )
+            proposal_meta.update({identity(c["plan"])[:12]: c for c in nxt["candidates"]})
+            plans = [c["plan"] for c in nxt["candidates"]][:min(left, args.batch)]
+        _write_qnn_pgo_summary(args.output/target, target, history, profile_evidence, a640_audit=a640_audit)
+    finally:
+        if sampler is not None:
+            sampler.stop()
     return history
 
 def verify_screened(args,bundle,info,key,env,target,label,row,rows,common,plans):
@@ -464,7 +880,7 @@ def verify_screened(args,bundle,info,key,env,target,label,row,rows,common,plans)
     from scripts import tune_npu_strips as q
     build = Store(args.output/target/"build",dict(backend="qnn",source=key,target=target))
     home = build.root/build.record(row["spec"]["variant"])["key"]/"ctx"
-    store = Store(args.output/target/"runs",dict(common,cohort=plans))
+    store = Store(args.output/target/"runs",dict(common,cohort=plans,aa_control=bool(getattr(args,"aa_control",False))))
     if row.get("render",{}).get("exact"):
         return
     manifest = home/"unified_manifest.json"
@@ -584,11 +1000,34 @@ def main(argv=None):
     ap.add_argument("--verify-render",action="store_true",help="Render exact QNN timing picks in isolation")
     ap.add_argument("--time-rejected",action="store_true",help="Also time approximate QNN results, always reject")
     ap.add_argument("--output",type=Path,default=ROOT/"results/distill")
+    ap.add_argument("--profile-dir",type=Path,default=ROOT/"results/fidelity_v1/compiler-profile/runs")
+    ap.add_argument("--import-history",action="store_true",help="Import compatible legacy distill and Optrace records")
+    ap.add_argument("--dry-run",action="store_true",help="Generate and explain proposals without compiling or benchmarking")
+    ap.add_argument("--explain",action="store_true",help="Print bottleneck reasons and ranker CV status")
+    ap.add_argument("--resume",action="store_true",help="Resume completed cohorts without recompiling or re-timing")
+    ap.add_argument("--retry-failed",action="store_true",help="Explicitly clear cached failures and retry")
+    ap.add_argument("--aa-control",action="store_true",help="Include a second fresh equivalent stock arm for A/A noise")
+    ap.add_argument("--use-ranker",action="store_true",help="Enable optional CV-gated Stage-1 Ridge ranker")
+    ap.add_argument("--explore-frac",type=float,default=0.25)
+    ap.add_argument("--rng-seed",type=int,default=3108)
+    ap.add_argument("--max-minutes",type=float,help="Time budget for QNN search cohorts")
+    ap.add_argument("--max-disk-gb",type=float,help="Disk budget under --output before starting new compiles")
+    ap.add_argument("--arch",choices=("auto","v81","v73"),default="auto")
+    ap.add_argument("--plan-manifest",type=Path,help="Replayable hexen.qnn_plan_manifest.v1 JSON override")
+    ap.add_argument("--changed-premise",default="",help="Non-empty rationale required to retry historically rejected transforms")
     args = ap.parse_args(argv)
-    if args.runs is None:
-        args.runs = 48 if args.backend=="qnn" else 6
-    if min(args.batch,args.budget,args.jobs,args.beam,args.runs)<1 or args.rounds<2 or args.rounds%2:
+    import time
+    args._search_t0 = time.monotonic()
+    if args.backend == "ggml" and args.runs is None:
+        args.runs = 6
+    if min(args.batch,args.budget,args.jobs,args.beam)<1 or (args.runs is not None and args.runs<1) or args.rounds<2 or args.rounds%2:
         ap.error("Use positive budgets and an even number of alternating rounds")
+    if args.explore_frac < 0 or args.explore_frac > 1:
+        ap.error("--explore-frac must stay in [0, 1]")
+    if args.max_minutes is not None and args.max_minutes <= 0:
+        ap.error("--max-minutes must be positive")
+    if args.max_disk_gb is not None and args.max_disk_gb <= 0:
+        ap.error("--max-disk-gb must be positive")
     if args.verify_render and (args.backend!="qnn" or not args.frames_list):
         ap.error("--verify-render requires QNN and --frames-list")
     args.output = args.output.resolve()

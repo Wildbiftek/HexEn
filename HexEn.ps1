@@ -146,6 +146,11 @@ if ($CleanArgs.Length -gt 0) {
         & $Py @PyPrefix -m scripts.tune_pipeline @Rest
         exit $LASTEXITCODE
     }
+    if ($Cmd0 -eq "--distill") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.distill @Rest
+        exit $LASTEXITCODE
+    }
     if ($Cmd0 -eq "--finish-qnn") {
         $Rest = @($CleanArgs | Select-Object -Skip 1)
         & $Py @PyPrefix -m scripts.finish_qnn_ladders @Rest

@@ -3005,6 +3005,8 @@ struct OverlayState {
     std::atomic<int> num_families{0};
     std::atomic<bool> family_switching{false};
     std::atomic<bool> show_panel{true};
+    std::string calibrated_objective;
+    std::string calibrated_fallback_reason;
     std::atomic<double> live_fps{0.0};
     std::atomic<double> live_fresh_hz{0.0}, live_suppressed_pct{0.0};
     std::atomic<double> live_npu_ms{0.0};
@@ -6606,6 +6608,8 @@ struct SessionTelemetry {
             {"live_stages_ms",stage_report()},
             {"calibrated_auto",st.calibrated_idx.load()>=0},
             {"calibrated_frames",calibrated_frames},
+            {"calibrated_objective",[&](){std::lock_guard<std::mutex> g(st.lock); return st.calibrated_objective;}()},
+            {"calibrated_fallback_reason",[&](){std::lock_guard<std::mutex> g(st.lock); return st.calibrated_fallback_reason;}()},
             {"present_sync_interval", ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
                                        !st.sync_mode.load(std::memory_order_relaxed)) ? 0 : 1},
             {"config", {
@@ -6770,6 +6774,11 @@ struct WorkerModel {
         if (choice && !(st.calibrated_focus.load()==choice->focus)) st.calibrated_focus.store(choice->focus);
         const int next=choice ? choice->preset : -1;
         if (st.calibrated_idx.load()!=next) st.calibrated_idx.store(next);
+        {
+            std::lock_guard<std::mutex> g(st.lock);
+            st.calibrated_objective = governor.loaded() ? governor.objective() : "";
+            st.calibrated_fallback_reason = governor.loaded() ? governor.fallback_reason() : "";
+        }
     }
 
     WorkerModel(const fs::path& dir, const OverlayState& st, int w, int h)
@@ -18088,6 +18097,8 @@ int wmain(int argc, wchar_t** argv) {
                 {
                     std::lock_guard<std::mutex> g(st.lock);
                     t.model_title = st.model_title;
+                    t.calibrated_objective = st.calibrated_objective;
+                    t.calibrated_fallback_reason = st.calibrated_fallback_reason;
                     t.header_title = st.panel_header_title;
                     t.current_app_exe = st.current_app_exe;
                     t.capture_target += st.monitor_mode.load() ? "   Whole display" : "   "+st.current_app_exe;
