@@ -629,7 +629,7 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
     for stem, data in rows:
         kind = data.get("kind") or ("queue_lanes" if "summary" in data and "dx11" in str(data) else "soc_study")
         inst = data.get("installable", False)
-        plat = data.get("platform") or {}
+        plat = data.get("platform") or (data.get("scope") or {}).get("platform") or {}
         os_build = plat.get("os_build", "-")
         hz = plat.get("primary_hz", "-")
         ac = plat.get("ac", "-")
@@ -647,8 +647,14 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
             zc = [k for k, v in edges.items() if isinstance(v, dict) and v.get("verified_zero_copy")]
             detail = f"verified_zero_copy={','.join(zc) or 'none'}"
         elif kind == "vulkan_ext_report":
-            feats = data.get("features") or {}
-            detail = f"qcom_ip={feats.get('qcom_image_processing')} tile_heap={feats.get('qcom_tile_memory_heap')} flow={feats.get('nv_optical_flow')}"
+            ext = data.get("extensions") or {}
+            ip_ok = ((ext.get("qcom_image_processing") or {}).get("box_filter") or {}).get("numerically_validated")
+            tradeoff = ext.get("tile_memory_preemption_tradeoff")
+            flow_gfx = ((((ext.get("optical_flow_contention") or {}).get("under_dx12_gfx_c4") or {}).get("flow") or {}).get("roundtrip_p95_ms"))
+            hyb = ext.get("hybrid_replay") or {}
+            vkh = (((hyb.get("vk_high_under_gfx") or {}).get("observed_service_delay_ms") or {}).get("p95"))
+            dx = (((hyb.get("dx12_normal_under_gfx") or {}).get("observed_service_delay_ms") or {}).get("p95"))
+            detail = f"box_ok={ip_ok} tile_tradeoff={tradeoff} flow_gfx_p95={flow_gfx} hyb_vk_high_p95={vkh} hyb_dx12_p95={dx}"
         elif data.get("winner"):
             w = data["winner"]
             detail = f"lab_winner={w.get('label', w.get('arm', '-'))}"
@@ -665,9 +671,9 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
     print(f"Companion graphics profiles ({graphics_home}): {installed or 'none installed (default Auto untouched)'}")
     print("Unlocked-desktop live verification commands (run manually when display is unlocked):")
     print("  1. python -B -m scripts.graphics_lab --panel --wgc --auto-vulkan --cache")
-    print("  2. python -B -m scripts.pace_game --exe <Game.exe> --seconds 30 --rounds 2")
-    print("  3. python -B -m scripts.display_lab --seconds 15 --rounds 2")
-    print("  4. python -B -m scripts.collect_scheduler --elevate --seconds 10")
+    print("  2. python -B -m scripts.pace_game --pid <GamePID> --bundle models/dlss5_presetb_unified --display-events --measure-energy --thermal-samples --rounds 2 --seconds 17 --arms dx12-direct-clock-overlap dx12-direct-clock-adaptive dx12-direct-clock-predict")
+    print("  3. python -B -m scripts.display_lab --seconds 15 --rounds 2 --trace --gpu-time")
+    print("  4. python -B -m scripts.collect_scheduler --elevate")
     print("  5. .\\HexEn.ps1 --tune-pipeline --gpu-sched-lab report")
 
 

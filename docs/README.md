@@ -26,6 +26,7 @@ A lower NPU time alone cannot predict what the display will show.
 
 ## Measure presentation and power
 
+- [r19 · GPU scheduling, preemption, shared ION bridge and Vulkan qualification](R19_GPU_SCHEDULING_AND_VULKAN.md)
 - [r18 · offscreen Adreno X2-90 autotuner, dirty upload skipping and generalized Hybrid GPU](R18_HYBRID_OFFSCREEN_STUDY.md)
 - [Snapdragon X and X2 compatibility profiles](SNAPDRAGON_COMPATIBILITY.md)
 - [Half+ and selective tile results](R14_HALF_PLUS.md)
