@@ -455,13 +455,15 @@ def compile_trial(bundle, target, home, key, plan, exe, env):
             check_plan(src, home / "graph", plan)
         print(f"  Compiling {home.name}", flush=True)
         invoke(exe, home, ["--compile-multi"], home / "compile.log", env)
-        save(marker, receipt(home, key, plan))
-        (home / "pending.json").unlink()
     report = read(home / "compile.json")
     htp = report["compiled_htp"][name]
     require(htp["vtcm_MB"] == 8 * 1024**2 and htp["hvx_threads"] == 8 and
             htp["optimization_level"] == opt_level(target) and htp["dlbc"] == 1,
             "Unexpected compiler settings for this target")
+    if not marker.exists():
+        save(marker, receipt(home, key, plan))
+        if (home / "pending.json").is_file():
+            (home / "pending.json").unlink()
     nodes, tensors = load_graph(home / "graph" if plan else src)
     blocks = ("b00", TARGETS[target][2])
     strips = {}

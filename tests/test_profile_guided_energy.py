@@ -266,6 +266,26 @@ class TestProfileGuidedOptimization(unittest.TestCase):
             store.save(reset_row)
             self.assertEqual(store.record({"b00": 4})["status"], "pending")
 
+            # build_trial with retry_failed=True wipes stale files inside ctx/ before recompiling
+            bcache = d.Store(out_dir / "b512" / "build", dict(backend="qnn", source="s1", target="b512"))
+            brow = bcache.record({})
+            bcache.fail(brow, ValueError("dlbc=0 fallback"))
+            stale_ctx = bcache.root / brow["key"] / "ctx"
+            stale_ctx.mkdir(parents=True, exist_ok=True)
+            stale_file = stale_ctx / "stale_compile.json"
+            stale_file.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "dlbc=0"):
+                d.build_trial(out_dir, "b512", Path(tmp), "s1", {}, Path("exe"), {})
+            self.assertTrue(stale_file.exists())
+            with patch("scripts.tune_npu_strips.compile_trial", return_value={"nodes": 10}) as ct:
+                ctx_path, info = d.build_trial(
+                    out_dir, "b512", Path(tmp), "s1", {}, Path("exe"), {}, retry_failed=True
+                )
+            self.assertTrue(ct.called)
+            self.assertFalse(stale_file.exists())
+            self.assertEqual(ctx_path, stale_ctx)
+            self.assertEqual(info["nodes"], 10)
+
     def test_power_accounting_counter_resets_extended_rails_and_incremental_bypass(self):
         samples = [
             {

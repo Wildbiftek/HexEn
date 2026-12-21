@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from datetime import datetime, timezone
 import platform
+import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,9 +166,7 @@ def build_trial(root, target, bundle, key, plan, exe, env, *, retry_failed=False
     if row["status"] == "failed":
         if not retry_failed:
             raise RuntimeError(row["reason"])
-        pending = home/"ctx"/"pending.json"
-        if pending.is_file():
-            pending.unlink()
+        shutil.rmtree(home/"ctx", ignore_errors=True)
         row = dict(spec=row["spec"], key=row["key"], status="pending", rounds=[])
         cache.save(row)
     try:
