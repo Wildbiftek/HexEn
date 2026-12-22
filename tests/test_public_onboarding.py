@@ -92,16 +92,89 @@ def _build_pe32plus_resources(named_payloads: list[tuple[str, bytes]]) -> bytes:
 
 
 class PublicOnboardingTests(unittest.TestCase):
+    @staticmethod
+    def _build_weight_envelope(items: list[tuple[str, bytes]]) -> bytes:
+        recs = bytearray()
+        for name, payload in items:
+            nb = name.encode("utf-8")
+            shape = (len(payload) // 2,)
+            inner_sz = 36 + len(payload) + 4 * len(shape)
+            body = (
+                struct.pack("<QQI", inner_sz, len(payload), 1)
+                + payload
+                + struct.pack("<IIQ", 0, 0, len(shape))
+                + struct.pack("<" + "I" * len(shape), *shape)
+            )
+            recs.extend(struct.pack("<Q", len(nb)) + nb + struct.pack("<Q", len(body)) + body)
+        return struct.pack("<Q", 8 + len(recs)) + bytes(recs)
+
     def test_dual_preset_dll_inspection_without_loading_code(self):
+        from unittest import mock
+        from nrprobe import dlss5_extractor as ex
+
+        payload = b"\x01\x02" * 16
+        blob = self._build_weight_envelope([("block0.layer0.layer", payload)])
         pe_bytes = _build_pe32plus_resources([
-            ("WEIGHTS_CC_SMALL_FP8", b"stub_b"),
-            ("WEIGHTS_HT", b"stub_a"),
+            ("WEIGHTS_CC_SMALL_FP8", blob),
+            ("WEIGHTS_HT", blob),
         ])
+        tiny_ident = {
+            "preset-b": {
+                "model_version": "310.9.16.0",
+                "model_preset": "B",
+                "resource": "WEIGHTS_CC_SMALL_FP8",
+                "blocks": 1,
+                "tensors": 1,
+                "ends": [0] * 11,
+            },
+            "preset-a": {
+                "model_version": "310.8.0",
+                "model_preset": "A",
+                "resource": "WEIGHTS_HT",
+                "blocks": 1,
+                "tensors": 1,
+                "ends": [0] * 11,
+            },
+        }
+        tiny_expected = {"block0.layer0.layer": len(payload)}
         with tempfile.TemporaryDirectory() as tmp:
             dll_p = Path(tmp) / "nvngx_dlssnr.dll"
             dll_p.write_bytes(pe_bytes)
-            avail = onboard_dlss5.inspect_weights_source(dll_p)
-            self.assertEqual(avail, ["preset-b", "preset-a"])
+            with (
+                mock.patch.dict(ex.IDENTITIES, tiny_ident),
+                mock.patch.object(ex, "expected_sizes", return_value=tiny_expected),
+            ):
+                avail = onboard_dlss5.inspect_weights_source(dll_p)
+                self.assertEqual(avail, ["preset-b", "preset-a"])
+
+    def test_dll_with_matching_resource_name_but_invalid_layout_fails_cleanly(self):
+        import contextlib
+        import io
+
+        bad_blob = self._build_weight_envelope([("block0.layer0.layer", b"\x00" * 16)])
+        for label, payload in (("raw_stub", b"stub_b"), ("wrong_tensor_count", bad_blob)):
+            with self.subTest(case=label):
+                pe_bytes = _build_pe32plus_resources([("WEIGHTS_CC_SMALL_FP8", payload)])
+                with tempfile.TemporaryDirectory() as tmp:
+                    dll_p = Path(tmp) / "nvngx_dlssnr.dll"
+                    dll_p.write_bytes(pe_bytes)
+                    with self.assertRaises(DLSS5FormatError) as ctx:
+                        onboard_dlss5.inspect_weights_source(dll_p)
+                    self.assertIn("different network topology", str(ctx.exception))
+
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc = onboard_dlss5.main([
+                            "--weights", str(dll_p),
+                            "--skip-dep-check",
+                            "--no-dialog",
+                            "--no-launch",
+                        ])
+                    self.assertEqual(rc, 2)
+                    self.assertNotIn("Verified", out_buf.getvalue())
+                    self.assertIn("different network topology", err_buf.getvalue())
+                    self.assertNotIn("Traceback", out_buf.getvalue() + err_buf.getvalue())
 
     def test_unrelated_dll_rejected_cleanly(self):
         pe_bytes = _build_pe32plus_resources([("OTHER_RESOURCE", b"nope")])
@@ -205,22 +278,6 @@ class PublicOnboardingTests(unittest.TestCase):
         with self.assertRaises(DLSS5FormatError) as ctx:
             pe.list_resources()
         self.assertIn("entry limit exceeded", str(ctx.exception).lower())
-
-    @staticmethod
-    def _build_weight_envelope(items: list[tuple[str, bytes]]) -> bytes:
-        recs = bytearray()
-        for name, payload in items:
-            nb = name.encode("utf-8")
-            shape = (len(payload) // 2,)
-            inner_sz = 36 + len(payload) + 4 * len(shape)
-            body = (
-                struct.pack("<QQI", inner_sz, len(payload), 1)
-                + payload
-                + struct.pack("<IIQ", 0, 0, len(shape))
-                + struct.pack("<" + "I" * len(shape), *shape)
-            )
-            recs.extend(struct.pack("<Q", len(nb)) + nb + struct.pack("<Q", len(body)) + body)
-        return struct.pack("<Q", 8 + len(recs)) + bytes(recs)
 
     def test_unknown_weight_resource_sha256_warns_and_avoids_fixed_model_version(self):
         import hashlib

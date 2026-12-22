@@ -36,7 +36,13 @@ if str(ROOT) not in sys.path:
 
 from nrprobe.dependency_check import detect_host_htp_arch, warn_if_insufficient
 from scripts import attention_modes
-from nrprobe.dlss5_extractor import DLSS5FormatError, StaticPEReader, load_dlss5_view
+from nrprobe.dlss5_extractor import (
+    DLSS5FormatError,
+    StaticPEReader,
+    list_pe_dlss5_presets,
+    load_dlss5_view,
+    validate_dlss5_resource_blob,
+)
 
 
 def discover_existing_bundles() -> list[Path]:
@@ -126,21 +132,20 @@ def pick_weights_file_windows() -> Path | None:
 
 
 def inspect_weights_source(weights_path: Path) -> list[str]:
-    """Return available DLSS 5 presets ('preset-b', 'preset-a') in weights_path without executing code."""
+    """Return available & layout-validated DLSS 5 presets ('preset-b', 'preset-a') without executing code."""
     p = weights_path.resolve()
     if p.is_file() and p.suffix.lower() == ".dll":
-        pe = StaticPEReader(p.read_bytes())
-        avail: list[str] = []
-        res_names = {r["path"][1] for r in pe.list_resources() if len(r["path"]) >= 2}
-        if "WEIGHTS_CC_SMALL_FP8" in res_names:
-            avail.append("preset-b")
-        if "WEIGHTS_HT" in res_names:
-            avail.append("preset-a")
-        if not avail:
+        raw = p.read_bytes()
+        pe = StaticPEReader(raw)
+        res_map = list_pe_dlss5_presets(pe.list_resources())
+        if not res_map:
             raise DLSS5FormatError(
                 f"'{p.name}' does not contain DLSS 5 resources WEIGHTS_CC_SMALL_FP8 or WEIGHTS_HT."
             )
-        return avail
+        for preset_key, res in res_map.items():
+            blob = memoryview(raw)[res["file_offset"]:res["file_offset"] + res["size"]]
+            validate_dlss5_resource_blob(blob, preset_key)
+        return list(res_map.keys())
     _, meta = load_dlss5_view(p, preset="auto")
     avail = list(meta.get("available_presets") or [])
     if not avail and meta.get("preset"):

@@ -248,6 +248,58 @@ def list_pe_dlss5_presets(resources: list[dict]) -> dict[str, dict]:
     return found
 
 
+def validate_dlss5_resource_blob(
+    blob: memoryview | bytes, resolved_preset: str
+) -> tuple[list[dict], dict[str, memoryview], list[list[tuple[int, int, str, dict]]]]:
+    """Parse and strictly validate a raw DLSS 5 weight resource envelope against IDENTITIES/expected_sizes."""
+    ident = IDENTITIES[resolved_preset]
+    res_name = ident["resource"]
+    try:
+        records = parse_weight_envelope(blob)
+    except DLSS5FormatError as exc:
+        raise DLSS5FormatError(
+            f"Layout validation failed for {res_name} ({resolved_preset}): {exc}. "
+            "This DLL may use a newer/different network topology."
+        ) from exc
+    expected = expected_sizes(resolved_preset)
+    if len(records) != len(expected):
+        raise DLSS5FormatError(
+            f"Tensor count mismatch in {res_name}: got {len(records)}, expected {len(expected)} "
+            f"({ident['blocks']}-block {resolved_preset}). This DLL may use a newer/different network topology."
+        )
+
+    tensors: dict[str, memoryview] = {}
+    grouped: list[list[tuple[int, int, str, dict]]] = [[] for _ in ident["ends"]]
+    for r in records:
+        name = r["name"]
+        m = re.fullmatch(r"block(\d+)\.layer(\d+)\.(layer|blend_scale)", name)
+        if not m or name not in expected:
+            raise DLSS5FormatError(
+                f"Unexpected tensor name '{name}' for {resolved_preset}. "
+                "This DLL may use a newer/different network topology."
+            )
+        b_idx, l_idx, param = int(m[1]), int(m[2]), m[3]
+        if r["payload_size"] != expected[name]:
+            raise DLSS5FormatError(
+                f"Tensor '{name}' size mismatch: got {r['payload_size']} bytes, expected {expected[name]} bytes. "
+                "This DLL may use a newer/different network topology."
+            )
+        if r["device_id"] != 1 or r["type_id"] != 0 or r["layout_id"] != 0 or (r["payload_size"] % 2) != 0:
+            raise DLSS5FormatError(
+                f"Unsupported tensor encoding on '{name}': device={r['device_id']} type={r['type_id']} layout={r['layout_id']}. "
+                "This DLL may use a newer/different network topology."
+            )
+        tensors[name] = _checked(blob, r["payload_offset"], r["payload_size"])
+        stage_i = next(i for i, end in enumerate(ident["ends"]) if b_idx <= end)
+        grouped[stage_i].append((b_idx, l_idx, param, r))
+
+    if set(tensors.keys()) != set(expected.keys()):
+        raise DLSS5FormatError(
+            f"Missing required {resolved_preset} tensors. This DLL may use a newer/different network topology."
+        )
+    return records, tensors, grouped
+
+
 def load_dlss5_view(
     source: str | Path,
     preset: str = "auto",
@@ -355,36 +407,7 @@ def load_dlss5_view(
         )
         warnings.warn(res_warn, UserWarning, stacklevel=2)
         print(f"[dlss5] WARNING: {res_warn}", file=sys.stderr, flush=True)
-    records = parse_weight_envelope(blob)
-    expected = expected_sizes(resolved_preset)
-    if len(records) != len(expected):
-        raise DLSS5FormatError(
-            f"Tensor count mismatch in {res_name}: got {len(records)}, expected {len(expected)} "
-            f"({ident['blocks']}-block {resolved_preset}). This DLL may use a newer/different network topology."
-        )
-
-    tensors: dict[str, memoryview] = {}
-    grouped: list[list[tuple[int, int, str, dict]]] = [[] for _ in ident["ends"]]
-    for r in records:
-        name = r["name"]
-        m = re.fullmatch(r"block(\d+)\.layer(\d+)\.(layer|blend_scale)", name)
-        if not m or name not in expected:
-            raise DLSS5FormatError(f"Unexpected tensor name '{name}' for {resolved_preset}.")
-        b_idx, l_idx, param = int(m[1]), int(m[2]), m[3]
-        if r["payload_size"] != expected[name]:
-            raise DLSS5FormatError(
-                f"Tensor '{name}' size mismatch: got {r['payload_size']} bytes, expected {expected[name]} bytes."
-            )
-        if r["device_id"] != 1 or r["type_id"] != 0 or r["layout_id"] != 0 or (r["payload_size"] % 2) != 0:
-            raise DLSS5FormatError(
-                f"Unsupported tensor encoding on '{name}': device={r['device_id']} type={r['type_id']} layout={r['layout_id']}"
-            )
-        tensors[name] = _checked(blob, r["payload_offset"], r["payload_size"])
-        stage_i = next(i for i, end in enumerate(ident["ends"]) if b_idx <= end)
-        grouped[stage_i].append((b_idx, l_idx, param, r))
-
-    if set(tensors.keys()) != set(expected.keys()):
-        raise DLSS5FormatError(f"Missing required {resolved_preset} tensors.")
+    records, tensors, grouped = validate_dlss5_resource_blob(blob, resolved_preset)
 
     # Optional extraction to standard manifest.json + model/stage-*.bin layout
     if extract_stages_to is not None:
