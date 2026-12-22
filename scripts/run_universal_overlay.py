@@ -219,6 +219,10 @@ SOURCES = [
     NATIVE_DIR / "pipeline_quality.hpp",
     NATIVE_DIR / "pipeline_auto.hpp",
     NATIVE_DIR / "returnal_fast_pool.hpp",
+    NATIVE_DIR / "composition_queue.hpp",
+    NATIVE_DIR / "neu_player_trial.hpp",
+    NATIVE_DIR / "partition_abort.hpp",
+    NATIVE_DIR / "vk_correction_pacing.hpp",
     THIRD_PARTY_HEADERS / "json.hpp",
 ]
 
