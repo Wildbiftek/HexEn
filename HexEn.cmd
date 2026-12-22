@@ -1,10 +1,11 @@
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0HexEn.ps1" %*
 set "HEXEN_RC=%ERRORLEVEL%"
+setlocal EnableDelayedExpansion
+set "HEXEN_CMD=!CMDCMDLINE:"=!"
 if not "%HEXEN_RC%"=="0" (
-    echo %CMDCMDLINE% | find /i "/c" >nul
-    if not errorlevel 1 (
+    if /I not "!HEXEN_CMD:/c=!"=="!HEXEN_CMD!" (
         echo.
         echo [HexEn] Exited with code %HEXEN_RC%. Press any key to close...
         pause >nul

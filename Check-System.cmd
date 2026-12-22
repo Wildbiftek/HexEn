@@ -1,18 +1,18 @@
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0HexEn.ps1" --check %*
 set "HEXEN_RC=%ERRORLEVEL%"
-set "HEXEN_ARGS=%*"
-if defined HEXEN_ARGS (
-    echo %HEXEN_ARGS% | find /i "--json" >nul
-    if not errorlevel 1 exit /b %HEXEN_RC%
-    echo %HEXEN_ARGS% | find /i "--forum" >nul
-    if not errorlevel 1 exit /b %HEXEN_RC%
-    echo %HEXEN_ARGS% | find /i "--community-report" >nul
-    if not errorlevel 1 exit /b %HEXEN_RC%
-)
-echo %CMDCMDLINE% | find /i "/c" >nul
-if not errorlevel 1 (
+:check_args
+if "%~1"=="" goto check_pause
+if /I "%~1"=="--json" exit /b %HEXEN_RC%
+if /I "%~1"=="--forum" exit /b %HEXEN_RC%
+if /I "%~1"=="--community-report" exit /b %HEXEN_RC%
+shift
+goto check_args
+:check_pause
+setlocal EnableDelayedExpansion
+set "HEXEN_CMD=!CMDCMDLINE:"=!"
+if /I not "!HEXEN_CMD:/c=!"=="!HEXEN_CMD!" (
     echo.
     echo Press any key to close...
     pause >nul
