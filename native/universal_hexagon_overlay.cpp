@@ -877,7 +877,15 @@ public:
             for (auto& slot : unified_graphs) {
                 if (!slot.partition) continue;
                 if (slot.ion_in_u16 && slot.ion_out_u16) {
-                    slot.partition->bind(ion_mgr, slot.q_in, slot.q_out);
+                    try {
+                        slot.partition->bind(ion_mgr, slot.q_in, slot.q_out);
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr,
+                                     "[htp] WARNING: ION partition edge allocation failed for '%s' (%s); falling back to RAW FastRPC buffers.\n",
+                                     slot.name.c_str(), ex.what());
+                        std::fflush(stderr);
+                        slot.partition->bind_raw();
+                    }
                 } else {
                     std::fprintf(stderr,
                                  "[htp] WARNING: Zero-copy ION unavailable; binding partitioned graph '%s' with RAW FastRPC buffers.\n",

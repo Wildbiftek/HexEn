@@ -219,85 +219,110 @@ public:
         std::unordered_map<std::string,size_t> readers;
         std::unordered_map<std::string,size_t> last_consumer_stage;
         std::vector<IonSlot> ion_pool;
+        std::vector<Qnn_MemHandle_t> newly_registered;
         logical_edge_bytes_ = 0;
         allocated_ion_bytes_ = 0;
         reused_ion_slots_ = 0;
-        if (steps_.front().inputs.size()!=1 || steps_.back().outputs.size()!=1)
-            throw std::runtime_error("Unexpected external partition boundaries");
-        if (b640_) {
-            // Both schedules feed the same final U16 skip and U8 half grid.
-            const bool wide=steps_.size()==3;
-            const auto edge = [](const Qnn_Tensor_t& t, const char* name, Qnn_DataType_t dtype) {
-                return !std::strcmp(t.v1.name,name) && t.v1.dataType==dtype;
-            };
-            const auto& first=steps_.front();
-            const auto& last=steps_.back();
-            if (first.outputs.size()!=(wide?1u:2u) || last.inputs.size()!=2 ||
-                !edge(first.inputs[0],"b0_in",QNN_DATATYPE_UFIXED_POINT_16) ||
-                !edge(last.outputs[0],"b30_end",QNN_DATATYPE_UFIXED_POINT_16) ||
-                !edge(last.inputs[0],"b00_end",QNN_DATATYPE_UFIXED_POINT_16) ||
-                !edge(last.inputs[1],"b29_end",QNN_DATATYPE_UFIXED_POINT_8) ||
-                (wide && (steps_[1].inputs.size()!=1 || steps_[1].outputs.size()!=1 ||
-                          !edge(steps_[1].inputs[0],"b00_end",QNN_DATATYPE_UFIXED_POINT_16))))
-                throw std::runtime_error("Unexpected B640 handoff");
-        }
-        // Pre-pass: compute each cross-stage edge's last consumer stage so dead
-        // (dims, dtype) ION slots can be safely recycled across non-overlapping stages.
-        for (size_t si = 1; si < steps_.size(); ++si) {
-            for (const auto& t : steps_[si].inputs) {
-                last_consumer_stage[t.v1.name] = si;
+        try {
+            if (steps_.front().inputs.size()!=1 || steps_.back().outputs.size()!=1)
+                throw std::runtime_error("Unexpected external partition boundaries");
+            if (b640_) {
+                // Both schedules feed the same final U16 skip and U8 half grid.
+                const bool wide=steps_.size()==3;
+                const auto edge = [](const Qnn_Tensor_t& t, const char* name, Qnn_DataType_t dtype) {
+                    return !std::strcmp(t.v1.name,name) && t.v1.dataType==dtype;
+                };
+                const auto& first=steps_.front();
+                const auto& last=steps_.back();
+                if (first.outputs.size()!=(wide?1u:2u) || last.inputs.size()!=2 ||
+                    !edge(first.inputs[0],"b0_in",QNN_DATATYPE_UFIXED_POINT_16) ||
+                    !edge(last.outputs[0],"b30_end",QNN_DATATYPE_UFIXED_POINT_16) ||
+                    !edge(last.inputs[0],"b00_end",QNN_DATATYPE_UFIXED_POINT_16) ||
+                    !edge(last.inputs[1],"b29_end",QNN_DATATYPE_UFIXED_POINT_8) ||
+                    (wide && (steps_[1].inputs.size()!=1 || steps_[1].outputs.size()!=1 ||
+                              !edge(steps_[1].inputs[0],"b00_end",QNN_DATATYPE_UFIXED_POINT_16))))
+                    throw std::runtime_error("Unexpected B640 handoff");
             }
-        }
-        for (size_t si = 0; si < steps_.size(); ++si) {
-            auto& s = steps_[si];
-            for (auto& t:s.inputs) {
-                if (si == 0) connect(t,input);
-                else {
-                    connect(t,*edges.at(t.v1.name));
-                    ++readers[t.v1.name];
+            // Pre-pass: compute each cross-stage edge's last consumer stage so dead
+            // (dims, dtype) ION slots can be safely recycled across non-overlapping stages.
+            for (size_t si = 1; si < steps_.size(); ++si) {
+                for (const auto& t : steps_[si].inputs) {
+                    last_consumer_stage[t.v1.name] = si;
                 }
             }
-            for (auto& t:s.outputs) {
-                if (si + 1 == steps_.size()) {
-                    connect(t,output);
-                    continue;
-                }
-                if (!edges.emplace(t.v1.name,&t).second) throw std::runtime_error("Duplicate edge producer");
-                const auto lcit = last_consumer_stage.find(t.v1.name);
-                if (lcit == last_consumer_stage.end() || lcit->second <= si)
-                    throw std::runtime_error("Unused partition edge");
-                size_t bytes=t.v1.dataType==QNN_DATATYPE_UFIXED_POINT_8 ? sizeof(uint8_t) : sizeof(uint16_t);
-                std::array<uint32_t, 4> dims{};
-                for (unsigned i=0;i<4;++i) {
-                    const size_t n=t.v1.dimensions[i];
-                    if (!n || n>(64u<<20)/bytes) throw std::runtime_error("Oversized partition edge");
-                    dims[i] = t.v1.dimensions[i];
-                    bytes*=n;
-                }
-                logical_edge_bytes_ += bytes;
-                // Dragonfly pipeline.mojo-style slot reuse: recycle a registered ION handle whose
-                // previous consumers all completed strictly before stage `si` begins executing.
-                bool reused = false;
-                for (auto& slot : ion_pool) {
-                    if (slot.busy_until_stage < si && slot.dtype == t.v1.dataType && slot.dims == dims) {
-                        t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-                        t.v1.memHandle = slot.handle;
-                        slot.busy_until_stage = lcit->second;
-                        ++reused_ion_slots_;
-                        reused = true;
-                        break;
+            for (size_t si = 0; si < steps_.size(); ++si) {
+                auto& s = steps_[si];
+                for (auto& t:s.inputs) {
+                    if (si == 0) connect(t,input);
+                    else {
+                        connect(t,*edges.at(t.v1.name));
+                        ++readers[t.v1.name];
                     }
                 }
-                if (!reused) {
-                    allocated_ion_bytes_ += bytes;
-                    if (allocated_ion_bytes_ > (256u<<20) ||
-                        !ion.register_tensor(t,t.v1.dimensions,4,t.v1.dataType,bytes))
-                        throw std::runtime_error("Cannot allocate partition ION edge");
-                    ion_pool.push_back(IonSlot{dims, t.v1.dataType, t.v1.memHandle, bytes, lcit->second});
+                for (auto& t:s.outputs) {
+                    if (si + 1 == steps_.size()) {
+                        connect(t,output);
+                        continue;
+                    }
+                    if (!edges.emplace(t.v1.name,&t).second) throw std::runtime_error("Duplicate edge producer");
+                    const auto lcit = last_consumer_stage.find(t.v1.name);
+                    if (lcit == last_consumer_stage.end() || lcit->second <= si)
+                        throw std::runtime_error("Unused partition edge");
+                    size_t bytes=t.v1.dataType==QNN_DATATYPE_UFIXED_POINT_8 ? sizeof(uint8_t) : sizeof(uint16_t);
+                    std::array<uint32_t, 4> dims{};
+                    for (unsigned i=0;i<4;++i) {
+                        const size_t n=t.v1.dimensions[i];
+                        if (!n || n>(64u<<20)/bytes) throw std::runtime_error("Oversized partition edge");
+                        dims[i] = t.v1.dimensions[i];
+                        bytes*=n;
+                    }
+                    logical_edge_bytes_ += bytes;
+                    // Dragonfly pipeline.mojo-style slot reuse: recycle a registered ION handle whose
+                    // previous consumers all completed strictly before stage `si` begins executing.
+                    bool reused = false;
+                    for (auto& slot : ion_pool) {
+                        if (slot.busy_until_stage < si && slot.dtype == t.v1.dataType && slot.dims == dims) {
+                            t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+                            t.v1.memHandle = slot.handle;
+                            slot.busy_until_stage = lcit->second;
+                            ++reused_ion_slots_;
+                            reused = true;
+                            break;
+                        }
+                    }
+                    if (!reused) {
+                        allocated_ion_bytes_ += bytes;
+                        if (allocated_ion_bytes_ > (256u<<20) ||
+                            !ion.register_tensor(t,t.v1.dimensions,4,t.v1.dataType,bytes))
+                            throw std::runtime_error("Cannot allocate partition ION edge");
+                        newly_registered.push_back(t.v1.memHandle);
+                        ion_pool.push_back(IonSlot{dims, t.v1.dataType, t.v1.memHandle, bytes, lcit->second});
+                    }
                 }
             }
+            if (edges.size()!=readers.size()) throw std::runtime_error("Unused partition edge");
+        } catch (...) {
+            // Release all partial edge registrations on failure before throwing so callers
+            // can fall back cleanly to bind_raw() without leaking ION allocations/handles.
+            for (const Qnn_MemHandle_t mh : newly_registered) {
+                ion.deregister_handle(mh);
+            }
+            for (auto& s : steps_) {
+                for (auto& t : s.inputs) {
+                    t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+                    t.v1.memHandle = nullptr;
+                }
+                for (auto& t : s.outputs) {
+                    t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+                    t.v1.memHandle = nullptr;
+                }
+            }
+            logical_edge_bytes_ = 0;
+            allocated_ion_bytes_ = 0;
+            reused_ion_slots_ = 0;
+            raw_mode_ = false;
+            throw;
         }
-        if (edges.size()!=readers.size()) throw std::runtime_error("Unused partition edge");
     }
     template <class AbortPred>
     Qnn_ErrorHandle_t execute_abortable(QNN_INTERFACE_VER_TYPE& api,
@@ -309,10 +334,17 @@ public:
         if (out_aborted) *out_aborted = false;
         if (raw_mode_) {
             if (!ext_in || !ext_out) return QNN_COMMON_ERROR_INVALID_ARGUMENT;
-            steps_.front().inputs[0].v1.memType = ext_in->v1.memType;
-            steps_.front().inputs[0].v1.clientBuf = ext_in->v1.clientBuf;
-            steps_.back().outputs[0].v1.memType = ext_out->v1.memType;
-            steps_.back().outputs[0].v1.clientBuf = ext_out->v1.clientBuf;
+            auto bind_ext = [](Qnn_Tensor_t& dst, const Qnn_Tensor_t& src) {
+                if (src.v1.memType == QNN_TENSORMEMTYPE_MEMHANDLE) {
+                    dst.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+                    dst.v1.memHandle = src.v1.memHandle;
+                } else {
+                    dst.v1.memType = QNN_TENSORMEMTYPE_RAW;
+                    dst.v1.clientBuf = src.v1.clientBuf;
+                }
+            };
+            bind_ext(steps_.front().inputs[0], *ext_in);
+            bind_ext(steps_.back().outputs[0], *ext_out);
         }
         size_t ran = 0;
         for (size_t si = 0; si < steps_.size(); ++si) {

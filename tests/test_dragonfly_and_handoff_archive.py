@@ -223,13 +223,26 @@ namespace qnn_ion_shm {
 class IonSharedManager {
 public:
     size_t alloc_calls = 0;
+    size_t fail_on_alloc_call = 0;
+    size_t deregister_calls = 0;
     size_t total_bytes = 0;
+    std::vector<Qnn_MemHandle_t> live_handles;
     void* register_tensor(Qnn_Tensor_t& tensor, const uint32_t*, uint32_t, Qnn_DataType_t, size_t byte_size) {
         ++alloc_calls;
+        if (fail_on_alloc_call && alloc_calls == fail_on_alloc_call) {
+            return nullptr;
+        }
         total_bytes += byte_size;
         tensor.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-        tensor.v1.memHandle = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t(0x1000u + alloc_calls));
+        Qnn_MemHandle_t mh = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t(0x1000u + alloc_calls));
+        tensor.v1.memHandle = mh;
+        live_handles.push_back(mh);
         return reinterpret_cast<void*>(uintptr_t(0x2000u + alloc_calls));
+    }
+    void deregister_handle(Qnn_MemHandle_t mh) {
+        if (!mh) return;
+        ++deregister_calls;
+        live_handles.erase(std::remove(live_handles.begin(), live_handles.end(), mh), live_handles.end());
     }
 };
 } // namespace qnn_ion_shm
@@ -358,6 +371,66 @@ int main() {
             &ab11, &ran11);
         assert(rc11 == QNN_SUCCESS);
         assert(ab11 == false && ran11 == 5);
+
+        // 1d. Item 4: Partial ION edge allocation failure must roll back already-registered handles
+        // and allow clean fallback to bind_raw() + execute_abortable() with both RAW and MEMHANDLE ext tensors.
+        {
+            qnn_ion_shm::IonSharedManager fail_ion;
+            fail_ion.fail_on_alloc_call = 2; // stage 0 succeeds, stage 1 fails
+            QnnPartition pfail({"part0", "part1", "part2"}, "partition-item4");
+            auto tin = make_t("b0_in", 1, 180, 320, 32, QNN_DATATYPE_UFIXED_POINT_16);
+            auto te0 = make_t("e0",    2, 180, 320, 32, QNN_DATATYPE_UFIXED_POINT_16);
+            auto te1 = make_t("e1",    3, 180, 320, 32, QNN_DATATYPE_UFIXED_POINT_16);
+            auto tout = make_t("b_out", 4, 180, 320, 32, QNN_DATATYPE_UFIXED_POINT_16);
+            pfail.inspect("part0", &tin, 1, &te0, 1);
+            pfail.inspect("part1", &te0, 1, &te1, 1);
+            pfail.inspect("part2", &te1, 1, &tout, 1);
+
+            bool threw = false;
+            try {
+                pfail.bind(fail_ion, tin, tout);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw);
+            assert(fail_ion.alloc_calls == 2);
+            assert(fail_ion.deregister_calls == 1);
+            assert(fail_ion.live_handles.empty());
+            assert(!pfail.is_raw_mode());
+
+            pfail.bind_raw();
+            assert(pfail.is_raw_mode());
+            assert(pfail.allocated_ion_bytes() > 0);
+            assert(fail_ion.live_handles.empty());
+
+            static Qnn_TensorMemType_t s_seen_in_type = QNN_TENSORMEMTYPE_UNDEFINED;
+            static Qnn_MemHandle_t s_seen_in_mh = nullptr;
+            static void* s_seen_raw_in = nullptr;
+            QNN_INTERFACE_VER_TYPE ext_api{};
+            ext_api.graphExecute = [](Qnn_GraphHandle_t, const Qnn_Tensor_t* ins, uint32_t,
+                                      Qnn_Tensor_t*, uint32_t, Qnn_ProfileHandle_t, Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
+                if (ins && std::strcmp(ins[0].v1.name, "b0_in") == 0) {
+                    s_seen_in_type = ins[0].v1.memType;
+                    if (s_seen_in_type == QNN_TENSORMEMTYPE_MEMHANDLE) s_seen_in_mh = ins[0].v1.memHandle;
+                    else s_seen_raw_in = ins[0].v1.clientBuf.data;
+                }
+                return QNN_SUCCESS;
+            };
+            // Verify external MEMHANDLE preserved in raw_mode_
+            assert(pfail.execute_abortable(ext_api, []() { return false; }, nullptr, nullptr, &tin, &tout) == QNN_SUCCESS);
+            assert(s_seen_in_type == QNN_TENSORMEMTYPE_MEMHANDLE);
+            assert(s_seen_in_mh == tin.v1.memHandle);
+            // Verify external RAW preserved in raw_mode_
+            uint16_t raw_buf_in[8]{}, raw_buf_out[8]{};
+            Qnn_Tensor_t raw_in = tin, raw_out = tout;
+            raw_in.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            raw_in.v1.clientBuf = {raw_buf_in, sizeof(raw_buf_in)};
+            raw_out.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            raw_out.v1.clientBuf = {raw_buf_out, sizeof(raw_buf_out)};
+            assert(pfail.execute_abortable(ext_api, []() { return false; }, nullptr, nullptr, &raw_in, &raw_out) == QNN_SUCCESS);
+            assert(s_seen_in_type == QNN_TENSORMEMTYPE_RAW);
+            assert(s_seen_raw_in == raw_buf_in);
+        }
     }
 
     // 2. Test ElasticSyncController budgeting, miss cooldown, and Hot thermal disablement.
