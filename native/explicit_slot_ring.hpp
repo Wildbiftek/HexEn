@@ -1,9 +1,8 @@
 #pragma once
 
 // Ownership transitions do not depend on any accelerator SDK.
-#include <array>
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
 
 namespace qnn_ion_shm {
 
@@ -41,7 +40,11 @@ public:
 
     uint64_t generation() const { return generation_; }
     size_t capacity() const { return N; }
-    const RingSlot& slot(size_t idx) const { return slots_.at(idx); }
+    struct InvalidSlot {};
+    const RingSlot& slot(size_t idx) const {
+        if (idx >= N) throw InvalidSlot{};
+        return slots_[idx];
+    }
 
     void reset(uint64_t new_generation) {
         generation_ = new_generation;
@@ -170,7 +173,7 @@ public:
     }
 
 private:
-    std::array<RingSlot, N> slots_{};
+    RingSlot slots_[N]{};
     uint64_t generation_ = 1;
     size_t cursor_ = 0;
 };
