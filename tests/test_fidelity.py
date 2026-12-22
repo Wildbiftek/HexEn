@@ -198,3 +198,43 @@ class Fidelity(unittest.TestCase):
         q,clipped=ref.requant(np.array([-1.,0.,255.,256.]),(8,1,0))
         np.testing.assert_array_equal(q,[0.,0.,255.,255.])
         self.assertEqual(clipped,2)
+
+    def test_paired_fp32_reference_gate_and_worst_case(self):
+        # Exact schedule gate stays strict even after POLICY_VERSION bump
+        self.assertEqual(numbers.POLICY_VERSION, 3)
+        self.assertIn("not native NVIDIA", numbers.FP32_REFERENCE_NOTE)
+
+        src = np.full((16, 16, 3), 100, np.uint8)
+        fp32_ref = np.full((16, 16, 3), 120, np.uint8)
+        # Stock quantized player drifts by +4 vs FP32 reference; candidate drifts only +1 vs FP32 reference
+        # (so candidate is +3 closer to FP32, while candidate vs stock differs by MAE=3.0 > experimental LIMIT 0.80).
+        stock = np.full((16, 16, 3), 124, np.uint8)
+        candidate = np.full((16, 16, 3), 121, np.uint8)
+
+        # Schedule-only gate MUST reject candidate against stock!
+        sched_r0, prev_s = numbers.image(src, stock, candidate)
+        sched_r1, _ = numbers.image(src, stock, candidate, prev_s)
+        self.assertEqual(numbers.screen([sched_r0, sched_r1], False, False), "rejected")
+
+        # Paired arithmetic gate scores BOTH candidate and stock against reconstructed FP32 reference
+        p0, prev_p = numbers.paired_reference(src, fp32_ref, stock, candidate, label="f0")
+        p1, _ = numbers.paired_reference(src, fp32_ref, stock, candidate, prev=prev_p, label="f1")
+        self.assertEqual(p0["closer"], "candidate")
+        self.assertLess(p0["delta_mae"], 0)
+        self.assertGreater(p0["delta_psnr"], 0)
+
+        rep = validation.paired_report([dict(scene="s0", games=True, history_ok=True, paired_frames=[p0, p1])])
+        self.assertEqual(rep["tier"], "closer-to-ref")
+        self.assertEqual(rep["wins"], 2)
+        self.assertEqual(rep["losses"], 0)
+        self.assertEqual(rep["policy"], 3)
+        self.assertIn("not native NVIDIA", rep["reference_note"])
+        self.assertIsNotNone(rep["worst_case"])
+
+        # Worst-case regression surfacing: frame f2 moves +2 worse than stock while f0,f1 win -> worst_case identifies f2 and rejects
+        bad_cand = np.full((16, 16, 3), 126, np.uint8)
+        p2, _ = numbers.paired_reference(src, fp32_ref, stock, bad_cand, prev=prev_p, label="f2_worse")
+        rep_reg = validation.paired_report([dict(scene="s0", games=True, history_ok=True, paired_frames=[p0, p1, p2])])
+        self.assertEqual(rep_reg["worst_case"]["frame"], "f2_worse")
+        self.assertGreater(rep_reg["worst_case"]["delta_rms"], 0)
+        self.assertEqual(rep_reg["tier"], "rejected")

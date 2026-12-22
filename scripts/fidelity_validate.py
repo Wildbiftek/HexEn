@@ -17,17 +17,70 @@ def platform():
     return c.identity(exe,lib)
 
 
-def tier(measurements):
-    if not measurements or not all(x["games"] for x in measurements):
+def tier(measurements, mode="schedule"):
+    if mode not in ("schedule", "arithmetic"):
+        raise ValueError(f"Unsupported fidelity mode: {mode!r}")
+    if not measurements or not all(x.get("games", True if mode == "arithmetic" and "paired_screen" in x else False) for x in measurements):
         return "unverified"
-    if all(x["exact"] and x["screen"]=="byte-matched" for x in measurements):
-        return "byte-matched"
-    if not all(x["history_ok"] for x in measurements):
+    if mode == "schedule":
+        if all(x["exact"] and x["screen"] == "byte-matched" for x in measurements):
+            return "byte-matched"
+        if not all(x["history_ok"] for x in measurements):
+            return "history failed"
+        for level in ("rejected", "unverified", "experimental", "near"):
+            if any(x["screen"] == level for x in measurements):
+                return level
+        return "unverified"
+
+    if not all(x.get("history_ok", False) for x in measurements):
         return "history failed"
-    for level in ("rejected","unverified","experimental","near"):
-        if any(x["screen"]==level for x in measurements):
+    verdicts = []
+    for x in measurements:
+        ps = x.get("paired_screen")
+        if ps is None and "paired_frames" in x:
+            ps = metrics.paired_screen(x["paired_frames"], x.get("history_ok", True))
+        if isinstance(ps, dict):
+            verdicts.append(ps.get("screen", "unverified"))
+        elif isinstance(ps, str):
+            verdicts.append(ps)
+        else:
+            verdicts.append("unverified")
+    for level in ("rejected", "history failed", "unverified", "parity-ref", "closer-to-ref"):
+        if level in verdicts:
             return level
     return "unverified"
+
+
+def paired_report(measurements, dataset=None, split="validation"):
+    """Build an arithmetic-change paired report against reconstructed FP32 reference with worst case."""
+    scenes = []
+    all_rows = []
+    for idx, x in enumerate(measurements or ()):
+        rows = x.get("paired_frames") or []
+        ps = x.get("paired_screen")
+        if not isinstance(ps, dict):
+            ps = metrics.paired_screen(rows, x.get("history_ok", True))
+        scenes.append(dict(scene=x.get("scene", idx), **ps))
+        for r in rows:
+            tagged = dict(r)
+            if tagged.get("frame") is None:
+                tagged["frame"] = f"{x.get('scene', idx)}#{len(all_rows)}"
+            all_rows.append(tagged)
+    overall = metrics.paired_screen(all_rows, all(x.get("history_ok", False) for x in (measurements or ())))
+    return dict(
+        mode="arithmetic",
+        policy=metrics.POLICY_VERSION,
+        tier=tier(measurements, mode="arithmetic"),
+        reference_note=metrics.FP32_REFERENCE_NOTE,
+        wins=overall["wins"],
+        ties=overall["ties"],
+        losses=overall["losses"],
+        frames=overall["frames"],
+        mean_delta_mae=overall["mean_delta_mae"],
+        mean_delta_rms=overall["mean_delta_rms"],
+        worst_case=overall["worst_case"],
+        screens=scenes,
+    )
 
 
 def fresh(f,w):
@@ -56,13 +109,15 @@ def assess(f,w,home,data,dataset,split="validation",crops=True):
     def peak(k):
         return max((row["image"].get(k) or 0 for row in rows),default=None)
     report=dict(key=sig,label=label,dataset=dataset,split=split,policy=metrics.POLICY_VERSION,
-                limits=metrics.LIMITS,tier=tier(scenes),visual="unverified",frames=len(rows),
+                mode="schedule",
+                limits=metrics.LIMITS,tier=tier(scenes,mode="schedule"),visual="unverified",frames=len(rows),
                 scene_names=list(data[split]),screens=[s["screen"] for s in scenes],
                 raw=sum(s["raw_mismatch"] for s in scenes),rgb=sum(s["image_mismatch"] for s in scenes),
                 max_logit=max(row["maxima"]["logit"] for row in rows),
                 max_alpha=max(row["maxima"]["alpha"] for row in rows),
                 mae=peak("mae"),temporal=peak("temporal"),relative=peak("relative"),maximum=peak("max"),
-                min_psnr=min((r["image"]["psnr"] for r in rows if r["image"]["psnr"]!=None),default=None))
+                min_psnr=min((r["image"]["psnr"] for r in rows if r["image"]["psnr"]!=None),default=None),
+                reference_note=metrics.FP32_REFERENCE_NOTE)
     q.save(root/"decision.json",report)
     return report
 
