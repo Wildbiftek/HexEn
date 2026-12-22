@@ -43,6 +43,7 @@
 #include "json.hpp"
 #include "qnn_dep_check.hpp"
 #include "qnn_ion_shm.hpp"
+#include "explicit_slot_ring.hpp"
 
 namespace fs = std::filesystem;
 using Json = nlohmann::json;

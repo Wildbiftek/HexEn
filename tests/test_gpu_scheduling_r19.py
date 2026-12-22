@@ -343,12 +343,8 @@ class GpuSchedulingR19Tests(unittest.TestCase):
         if not COMPILER.is_file():
             self.skipTest("Compiler unavailable")
         cpp = r"""
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <QnnInterface.h>
-#include <QnnMem.h>
 #include <cassert>
-#include "qnn_ion_shm.hpp"
+#include "explicit_slot_ring.hpp"
 
 int main() {
     using qnn_ion_shm::ExplicitSlotRing;
@@ -385,13 +381,12 @@ int main() {
     return 0;
 }
 """
-        from scripts.run_universal_overlay import QNN_INCLUDE
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "ring_test.cpp"
             exe = Path(tmp) / "ring_test.exe"
             p.write_text(cpp, encoding="utf-8")
             subprocess.run(
-                [str(COMPILER), "-std=c++17", "-O2", "-static", "-Inative", f"-I{QNN_INCLUDE}", str(p), "-o", str(exe)],
+                [str(COMPILER), "-std=c++17", "-O2", "-static", "-Inative", str(p), "-o", str(exe)],
                 cwd=ROOT, check=True, timeout=60,
             )
             subprocess.run([str(exe)], cwd=ROOT, check=True, timeout=20)
