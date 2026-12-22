@@ -238,3 +238,72 @@ class Fidelity(unittest.TestCase):
         self.assertEqual(rep_reg["worst_case"]["frame"], "f2_worse")
         self.assertGreater(rep_reg["worst_case"]["delta_rms"], 0)
         self.assertEqual(rep_reg["tier"], "rejected")
+
+    def test_preseta_trace_zero_proj_blocks_hook(self):
+        from scripts import export_teacher_tiers as tiers
+        from scripts import export_teacher_v35_preseta as v35a
+
+        rng = np.random.default_rng(7)
+        ws = {
+            "head": (rng.standard_normal((32, 4)) * 0.05).astype(np.float32),
+            "up39": ((rng.standard_normal((1024, 512)) * 0.01).astype(np.float32), np.ones(512, np.float32)),
+            "up70": (np.ones(32, np.float32), np.ones(32, np.float32)),
+        }
+        for lvl, (_f, _l, c) in enumerate(v35a.ENC_GROUPS):
+            ws[f"down{lvl}"] = (rng.standard_normal((c, c * 2)) * 0.01).astype(np.float32)
+        for f, _l, _lvl, c in v35a.DEC_GROUPS:
+            ws[f"up{f}"] = ((rng.standard_normal((2 * c, c)) * 0.01).astype(np.float32), np.ones(c, np.float32))
+
+        fused = {}
+        act_map = {}
+        for b, c in v35a.ALL_BLOCKS_C:
+            act_map[b] = "sigmul"
+            heads = c // 32
+            blk = dict(
+                ffn_scale=np.ones(c, np.float32),
+                attn_scale=np.ones(c, np.float32),
+                wq=(rng.standard_normal((c, c)) * 0.02).astype(np.float32),
+                wk=(rng.standard_normal((c, c)) * 0.02).astype(np.float32),
+                wv=(rng.standard_normal((c, c)) * 0.02).astype(np.float32),
+                wproj=(rng.standard_normal((c, c)) * 0.05).astype(np.float32),
+                temp=np.ones(heads, np.float32),
+            )
+            if c != 1024:
+                blk["prior"] = np.zeros((heads, 64, 64), np.float32)
+            if c in (32, 1024):
+                blk["w1"] = np.zeros((c, 8), np.float32)
+                blk["w2"] = np.zeros((8, c), np.float32)
+            elif c in (64, 128, 256):
+                blk["w1"] = np.zeros((c, 8), np.float32)
+                blk["w23"] = np.zeros((8, c), np.float32)
+            else:
+                blk["sa"] = np.zeros((512, 512), np.float32)
+                blk["sq0"] = np.zeros((8, 64, 256), np.float32)
+                blk["sq2"] = np.zeros((8, 256, 64), np.float32)
+                blk["w3"] = np.zeros((512, 512), np.float32)
+            fused[b] = blk
+
+        fw, fh = 64, 64
+        lvls = tiers.make_levels(fw, fh)
+        x0 = (rng.standard_normal((fh, fw, 32)) * 0.2).astype(np.float32)
+
+        cap_base = {"b00_proj_c": None, "b01_proj_c": None, "b70_proj_c": None}
+        cap_none = {"b00_proj_c": None, "b01_proj_c": None, "b70_proj_c": None}
+        out_base = v35a.trace_pass_fp32_preseta(x0, ws, fused, act_map, lvls, capture=cap_base)
+        out_empty = v35a.trace_pass_fp32_preseta(x0, ws, fused, act_map, lvls, capture=cap_none, zero_proj_blocks=())
+        np.testing.assert_array_equal(out_base, out_empty)
+        self.assertGreater(float(np.abs(cap_base["b00_proj_c"]).max()), 1e-4)
+        self.assertGreater(float(np.abs(cap_base["b70_proj_c"]).max()), 1e-4)
+
+        cap_b00 = {"b00_proj_c": None, "b01_proj_c": None, "b70_proj_c": None}
+        out_b00 = v35a.trace_pass_fp32_preseta(x0, ws, fused, act_map, lvls, capture=cap_b00, zero_proj_blocks=("b00",))
+        self.assertEqual(float(np.abs(cap_b00["b00_proj_c"]).max()), 0.0)
+        self.assertGreater(float(np.abs(cap_b00["b70_proj_c"]).max()), 1e-4)
+        self.assertGreater(float(np.abs(out_b00 - out_base).max()), 1e-5)
+
+        cap_both = {"b00_proj_c": None, "b01_proj_c": None, "b70_proj_c": None}
+        out_both = v35a.trace_pass_fp32_preseta(x0, ws, fused, act_map, lvls, capture=cap_both, zero_proj_blocks={"b00", "b70"})
+        self.assertEqual(float(np.abs(cap_both["b00_proj_c"]).max()), 0.0)
+        self.assertEqual(float(np.abs(cap_both["b70_proj_c"]).max()), 0.0)
+        self.assertGreater(float(np.abs(cap_both["b01_proj_c"]).max()), 1e-4)
+        self.assertGreater(float(np.abs(out_both - out_b00).max()), 1e-5)

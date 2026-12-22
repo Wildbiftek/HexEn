@@ -182,8 +182,19 @@ def trace_pass_fp32_preseta(
     ch_max: dict[str, np.ndarray] | None = None,
     prefix: str = "",
     capture: dict[str, np.ndarray | None] | None = None,
+    zero_proj_blocks: set[str] | set[int] | tuple[str | int, ...] | list[str | int] | None = None,
 ) -> np.ndarray:
     """Exact FP32 forward pass of all 71 Preset-A blocks recording min/max ranges and/or per-channel absmax."""
+    zero_blk_set: set[int] = set()
+    if zero_proj_blocks:
+        for blk in zero_proj_blocks:
+            if isinstance(blk, (int, np.integer)):
+                zero_blk_set.add(int(blk))
+            else:
+                s = str(blk).strip().lower()
+                if s.startswith("b"):
+                    s = s[1:]
+                zero_blk_set.add(int(s))
     def rec(name: str, arr: np.ndarray):
         if ranges is not None:
             rk = f"{prefix}{name}"
@@ -299,7 +310,10 @@ def trace_pass_fp32_preseta(
             atr = window_unpack(at_merged, SimpleNamespace(channels=c, height=h_px, width=w_px, phase=ph)).astype(np.float32)
             if heads > 1:
                 rec(f"{nm}_hcat", atr)
-        proj = rec(f"{nm}_proj_c", (atr @ w["wproj"]).astype(np.float32))
+        if b in zero_blk_set:
+            proj = rec(f"{nm}_proj_c", np.zeros_like(askip, dtype=np.float32))
+        else:
+            proj = rec(f"{nm}_proj_c", (atr @ w["wproj"]).astype(np.float32))
         if b == 70:
             rec("b70_skhd_4", (askip @ ws_use["head"]).astype(np.float32))
             rec("b70_prhd_4", (proj @ ws_use["head"]).astype(np.float32))
