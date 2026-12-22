@@ -1,0 +1,100 @@
+#pragma once
+// Partitioned QnnPartition abort and sequence-retirement state machine.
+// Kept free of QAIRT and Win32 SDK dependencies so host C++ and CI suites
+// can exercise the exact production abort logic alongside mock QNN tests.
+
+#include <atomic>
+#include <cstdint>
+
+namespace hexen {
+
+struct PartitionAbortGate {
+    static constexpr uint64_t kNoDispSeq = ~uint64_t(0);
+
+    std::atomic<uint64_t> cut_valid_from_seq{0};
+    std::atomic<uint64_t> latest_submitted_seq{0};
+    std::atomic<double> latest_submitted_capture_ms{0.0};
+
+    // Display-thread-only state tracking which published disp_seq triggered a cut.
+    uint64_t last_cut_disp_seq = kNoDispSeq;
+
+    void note_submit(uint64_t seq, double capture_ms = 0.0) {
+        if (capture_ms > 0.0) {
+            latest_submitted_capture_ms.store(capture_ms, std::memory_order_release);
+        }
+        uint64_t prev = latest_submitted_seq.load(std::memory_order_relaxed);
+        while (seq > prev && !latest_submitted_seq.compare_exchange_weak(
+                                 prev, seq, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
+
+    uint64_t next_unsubmitted_seq() const {
+        return latest_submitted_seq.load(std::memory_order_acquire) + 1;
+    }
+
+    uint64_t first_post_cut_seq(bool current_already_submitted, double capture_ms = -1.0) const {
+        const uint64_t latest = latest_submitted_seq.load(std::memory_order_acquire);
+        if (current_already_submitted) return latest;
+        if (capture_ms > 0.0 &&
+            latest_submitted_capture_ms.load(std::memory_order_acquire) >= capture_ms &&
+            latest > 0) {
+            return latest;
+        }
+        return latest + 1;
+    }
+
+    // Advance cut_valid_from_seq at most once per distinct displayed correction.
+    // first_post_cut_seq must be the sequence number of the newly captured post-cut
+    // frame (already incremented if overlap/hybrid submitted before align(), else next).
+    void observe_alignment(bool cut_detected,
+                           uint64_t evaluated_disp_seq,
+                           uint64_t first_post_cut_seq,
+                           bool recovered = false) {
+        if (evaluated_disp_seq == 0) return;
+        if (cut_detected) {
+            if (evaluated_disp_seq != last_cut_disp_seq) {
+                last_cut_disp_seq = evaluated_disp_seq;
+                uint64_t cur = cut_valid_from_seq.load(std::memory_order_acquire);
+                while (first_post_cut_seq > cur &&
+                       !cut_valid_from_seq.compare_exchange_weak(
+                           cur, first_post_cut_seq, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                }
+            }
+        } else if (!recovered) {
+            last_cut_disp_seq = kNoDispSeq;
+        }
+    }
+
+    bool should_abort_for_cut(uint64_t job_seq) const {
+        return job_seq < cut_valid_from_seq.load(std::memory_order_acquire);
+    }
+
+    void reset_cut_tracking() {
+        cut_valid_from_seq.store(0, std::memory_order_release);
+        last_cut_disp_seq = kNoDispSeq;
+    }
+
+    void reset() {
+        reset_cut_tracking();
+        latest_submitted_seq.store(0, std::memory_order_release);
+        latest_submitted_capture_ms.store(0.0, std::memory_order_release);
+    }
+};
+
+inline bool should_abort_partition_job(bool allow_part_abort,
+                                       bool stop,
+                                       uint64_t target_gen,
+                                       uint64_t job_target_gen,
+                                       int compare_preset,
+                                       int job_preset,
+                                       uint64_t job_seq,
+                                       const PartitionAbortGate& gate) {
+    if (!allow_part_abort) return false;
+    if (stop) return true;
+    if (target_gen != job_target_gen) return true;
+    if (compare_preset >= 0 && compare_preset != job_preset) return true;
+    if (gate.should_abort_for_cut(job_seq)) return true;
+    return false;
+}
+
+} // namespace hexen

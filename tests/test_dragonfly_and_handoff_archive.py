@@ -235,6 +235,7 @@ public:
 } // namespace qnn_ion_shm
 
 #include "qnn_partition.hpp"
+#include "partition_abort.hpp"
 #include "overlay_extras.hpp"
 
 static Qnn_Tensor_t make_t(const char* name, uint32_t id, uint32_t h, uint32_t w, uint32_t c, Qnn_DataType_t dt) {
@@ -327,6 +328,36 @@ int main() {
         const auto rc_full = part.execute(mock_api);
         assert(rc_full == QNN_SUCCESS);
         assert(s_exec_calls == 5);
+
+        // 1c. Combine QnnPartition::execute_abortable with PartitionAbortGate for Item 1:
+        // a cut observed during disp_seq=10 aborts pre-cut seq=10, while post-cut seq=11 runs to completion.
+        hexen::PartitionAbortGate gate;
+        gate.note_submit(10, 100.0);
+        gate.note_submit(11, 116.7);
+        gate.observe_alignment(true, 10, 11, false);
+        // Repeated rejections on disp_seq=10 must not starve seq=11.
+        gate.observe_alignment(true, 10, 12, false);
+        assert(gate.cut_valid_from_seq.load() == 11);
+
+        s_exec_calls = 0;
+        bool ab10 = false;
+        size_t ran10 = 0;
+        const auto rc10 = part.execute_abortable(
+            mock_api,
+            [&]() { return hexen::should_abort_partition_job(true, false, 1, 1, 4, 4, 10, gate); },
+            &ab10, &ran10);
+        assert(rc10 == QNN_SUCCESS);
+        assert(ab10 == true && ran10 == 1);
+
+        s_exec_calls = 0;
+        bool ab11 = false;
+        size_t ran11 = 0;
+        const auto rc11 = part.execute_abortable(
+            mock_api,
+            [&]() { return hexen::should_abort_partition_job(true, false, 1, 1, 4, 4, 11, gate); },
+            &ab11, &ran11);
+        assert(rc11 == QNN_SUCCESS);
+        assert(ab11 == false && ran11 == 5);
     }
 
     // 2. Test ElasticSyncController budgeting, miss cooldown, and Hot thermal disablement.
@@ -419,6 +450,85 @@ int main() {
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stderr}\n{run.stdout}")
             self.assertIn("NATIVE_CPP_UNIT_PASS", run.stdout)
+
+    def test_partition_abort_gate_without_qairt(self):
+        """Compile and run QAIRT-free host C++ tests for PartitionAbortGate (CI-safe)."""
+        from scripts.run_universal_overlay import _discover_compiler
+
+        cxx = _discover_compiler()
+        if not cxx.is_file():
+            self.skipTest("C++ compiler unavailable")
+
+        cpp_code = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "partition_abort.hpp"
+
+int main() {
+    hexen::PartitionAbortGate gate;
+
+    // Repeated cut rejections evaluating disp_seq=5 only advance cut_valid_from_seq once (to seq=6),
+    // preventing async starvation when A640 post-cut job seq=6 runs across multiple display ticks.
+    gate.note_submit(5, 100.0);
+    gate.note_submit(6, 116.7);
+    gate.observe_alignment(true, 5, 6, false);
+    assert(gate.cut_valid_from_seq.load() == 6);
+    assert(gate.should_abort_for_cut(5) == true);
+    assert(gate.should_abort_for_cut(6) == false);
+
+    // Subsequent display ticks still showing disp_seq=5 pass higher unsubmitted/newer seqs (7, 8),
+    // but must NOT move cut_valid_from_seq past 6 and kill post-cut job seq=6.
+    gate.observe_alignment(true, 5, 7, false);
+    gate.observe_alignment(true, 5, 8, false);
+    assert(gate.cut_valid_from_seq.load() == 6);
+    assert(gate.should_abort_for_cut(6) == false);
+
+    // Overlap submit-before-align trap: display submits seq=7 BEFORE align() runs on disp_seq=6.
+    gate.note_submit(7, 133.3);
+    gate.observe_alignment(true, 6, gate.first_post_cut_seq(true, 133.3), false);
+    assert(gate.cut_valid_from_seq.load() == 7);
+    assert(gate.should_abort_for_cut(6) == true);
+    assert(gate.should_abort_for_cut(7) == false);
+
+    // Hybrid early-offer trap: offer already submitted seq=8 with capture_ms=150.0.
+    gate.note_submit(8, 150.0);
+    assert(gate.first_post_cut_seq(false, 150.0) == 8);
+    gate.observe_alignment(true, 7, gate.first_post_cut_seq(false, 150.0), false);
+    assert(gate.cut_valid_from_seq.load() == 8);
+    assert(gate.should_abort_for_cut(8) == false);
+
+    // Normal accept resets last_cut_disp_seq tracking so a later cut on the same disp_seq rearms if needed.
+    gate.observe_alignment(false, 8, 9, false);
+    gate.observe_alignment(true, 9, 10, false);
+    assert(gate.cut_valid_from_seq.load() == 10);
+
+    gate.reset_cut_tracking();
+    assert(gate.cut_valid_from_seq.load() == 0);
+    assert(gate.should_abort_for_cut(5) == false);
+
+    std::printf("PARTITION_ABORT_GATE_PASS\n");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "test_partition_abort_gate.cpp"
+            exe = Path(td) / "test_partition_abort_gate.exe"
+            src.write_text(cpp_code, encoding="utf-8")
+            cmd = [
+                str(cxx),
+                "-std=c++17",
+                "-O2",
+                "-static",
+                "-I", str(ROOT / "native"),
+                str(src),
+                "-o", str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(comp.returncode, 0, f"Compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stderr}\n{run.stdout}")
+            self.assertIn("PARTITION_ABORT_GATE_PASS", run.stdout)
 
 
 if __name__ == "__main__":

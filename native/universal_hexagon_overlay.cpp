@@ -39,6 +39,7 @@
 #include <d3dcompiler.h>
 #include "hybrid_shader.hpp"
 #include "frame_pipeline.hpp"
+#include "partition_abort.hpp"
 #include "coop_link.hpp"
 #include "submission_window.hpp"
 #include <dxgi1_6.h>
@@ -4469,7 +4470,7 @@ struct DisplayAlignment {
     pan::Mode pan_mode=pan::Mode::Off;
     bool refine_host=false;
     std::atomic<bool> prefer_fresh{false};
-    std::atomic<uint64_t> hard_cut_epoch{0};
+    hexen::PartitionAbortGate* abort_gate = nullptr;
     // Skipping alignment during a preset change must never carry scratch
     // rows from the previous grid into a new display tick.
     struct Result {
@@ -4497,8 +4498,10 @@ struct DisplayAlignment {
                  universal_teacher::ProxyView cur, bool enabled,
                  returnal_fast::ThreadPool& pool, bool measure, HybridStats* regions=nullptr,
                  hexen::EffectPredictor* predictor=nullptr, double key_ms=0, double target_ms=0,
-                 hexen::EffectClock* clock=nullptr,int camera_fov=0,int sw=0,int sh=0) {
+                 hexen::EffectClock* clock=nullptr,int camera_fov=0,int sw=0,int sh=0,
+                 uint64_t evaluated_disp_seq=0,uint64_t first_post_cut_seq=0) {
         Result result;
+        bool cut_detected = false;
         result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode,
                                              &result.recovered, &result.weight,
                                              &result.sub_dx, &result.sub_dy);
@@ -4515,7 +4518,7 @@ struct DisplayAlignment {
             hexen::RegionGuard::recover(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
                                        result.dx,result.dy)) {
             // Display-only salvage. The producer still sees the cut boundary.
-            hard_cut_epoch.fetch_add(1,std::memory_order_relaxed);
+            cut_detected = true;
             result.accept=true;
             result.sub_dx=result.sub_dy=0;
             ++regions->regional;
@@ -4530,7 +4533,7 @@ struct DisplayAlignment {
             result.reason=ref.size()!=expected || cur.size()!=expected
                 ? Result::Reason::Invalid : Result::Reason::Mismatch;
             if (result.reason == Result::Reason::Mismatch) {
-                hard_cut_epoch.fetch_add(1, std::memory_order_relaxed);
+                cut_detected = true;
             }
             smooth_weight = 0.0f;
         } else {
@@ -4541,6 +4544,9 @@ struct DisplayAlignment {
                 smooth_weight = std::min(tw, smooth_weight + 0.34f);
             }
             result.weight = smooth_weight;
+        }
+        if (abort_gate && evaluated_disp_seq > 0) {
+            abort_gate->observe_alignment(cut_detected, evaluated_disp_seq, first_post_cut_seq, result.recovered);
         }
         prefer_fresh.store(cuts.observe(result.accept), std::memory_order_relaxed);
         if (!result.accept || !enabled) {
@@ -4590,6 +4596,7 @@ struct DisplayAlignment {
 struct AsyncTeacherRunner {
     DisplayAlignment alignment;
     hexen::HostCadence host_rate;
+    hexen::PartitionAbortGate abort_gate;
     // The display is the sole submitter for CPU ProxyViews. Each expires before the
     // next submission. During that interval the unified worker only reads
     // input elements and swaps allocations between pending, in-flight and
@@ -4659,6 +4666,11 @@ struct AsyncTeacherRunner {
     using Timing = hexen::DeliveryTiming;
     Timing pending_time, ready_time, display_time;
     hexen::RefreshPhase phase;
+    uint64_t advance_pending_seq(double capture_ms = 0.0) {
+        ++pending_seq;
+        abort_gate.note_submit(pending_seq, capture_ms);
+        return pending_seq;
+    }
     void stamp_pending(double capture,double source,hexen::PairPolicy policy) {
         pending_capture_ms=capture;
         pending_time={source,(source>0 || policy==hexen::PairPolicy::Predictive) ? now_ms() : 0.};
@@ -4744,7 +4756,7 @@ struct AsyncTeacherRunner {
                 temporal_val=temporal;
                 pause_req=false;
                 pending_unread_atomic.store(true, std::memory_order_release);
-                ++pending_seq;
+                advance_pending_seq(source);
             }
             cv_in.notify_one();
             p.previous_epoch=epoch;
@@ -5033,6 +5045,7 @@ struct AsyncTeacherRunner {
     void start_unified(HexagonSession& hex, OverlayState& st,
                        AnyStudentEngine& eng, int npu_threads) {
         if (started) return;
+        alignment.abort_gate = &abort_gate;
         bound_engine_ = &eng;
         started = true;
         stop_req = false;
@@ -5345,15 +5358,17 @@ struct AsyncTeacherRunner {
                     };
                     const bool allow_part_abort = st.partition_cut_abort.load(std::memory_order_relaxed) &&
                                                   !verify_checksums.load(std::memory_order_relaxed);
-                    const uint64_t job_cut_epoch = alignment.hard_cut_epoch.load(std::memory_order_relaxed);
                     const uint64_t job_target_gen = st.target_generation.load(std::memory_order_relaxed);
                     auto should_abort_partition = [&]() -> bool {
-                        if (!allow_part_abort) return false;
-                        if (st.stop.load(std::memory_order_relaxed)) return true;
-                        if (st.target_generation.load(std::memory_order_relaxed) != job_target_gen) return true;
-                        if (st.live_preset() != pidx) return true;
-                        if (alignment.hard_cut_epoch.load(std::memory_order_relaxed) != job_cut_epoch) return true;
-                        return false;
+                        return hexen::should_abort_partition_job(
+                            allow_part_abort,
+                            st.stop.load(std::memory_order_relaxed),
+                            st.target_generation.load(std::memory_order_relaxed),
+                            job_target_gen,
+                            st.live_preset(),
+                            pidx,
+                            consumed_seq,
+                            abort_gate);
                     };
                     bool partition_aborted = false;
                     if (repeat) {
@@ -5725,6 +5740,7 @@ struct AsyncTeacherRunner {
     void start(HexagonSession& hex, OverlayState& st,
                universal_teacher::UniversalTeacherEngine& teacher, int npu_threads) {
         if (started) return;
+        alignment.abort_gate = &abort_gate;
         started = true;
         stop_req = false;
         pause_req = false;
@@ -5921,6 +5937,7 @@ struct AsyncTeacherRunner {
         alignment.field.clear_path();
         alignment.smooth_weight = 1.0f;
         alignment.prefer_fresh.store(false, std::memory_order_relaxed);
+        abort_gate.reset_cut_tracking();
         next_expected_work_ms.store(0.0, std::memory_order_relaxed);
         prev_present_ms = 0.0;
         if (err) {
@@ -5958,6 +5975,7 @@ struct AsyncTeacherRunner {
         alignment.field.clear_path();
         alignment.smooth_weight=1.0f;
         alignment.prefer_fresh.store(false,std::memory_order_relaxed);
+        abort_gate.reset();
         next_expected_work_ms.store(0.0, std::memory_order_relaxed);
         bound_engine_ = nullptr;
         started = false;
@@ -8182,7 +8200,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         pipe.stamp_pending(gpu->last,gpu->last,st.pair_policy);
                         pipe.pending_capture_lead_ms=gpu->lead;
                         pipe.temporal_val=temporal;
-                        ++pipe.pending_seq;
+                        pipe.advance_pending_seq(gpu->last);
                         ++sess_tel.hybrid.offers;
                         gpu->offered=true;
                     };
@@ -9696,6 +9714,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         double selection_at = 0;
                         double disp_lk_us = 0.0;
                         uint64_t disp_step_bytes = 0;
+                        uint64_t non_nocopy_post_seq = pipe.abort_gate.next_unsubmitted_seq();
                         auto select_hybrid=[&](bool late) {
                             auto& hs=sess_tel.hybrid;
                             update_interval=gpu->cadence.interval;
@@ -9769,6 +9788,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.alignment.smooth_weight = 1.0f;
                                     pipe.alignment.prefer_fresh.store(
                                         pipe.alignment.cuts.observe(true), std::memory_order_relaxed);
+                                    pipe.abort_gate.observe_alignment(false, pipe.disp_seq, 0);
                                     gpu->generated = nullptr;
                                     gpu->predicted_at = 0;
                                     ++hs.identity_align_skips;
@@ -9778,7 +9798,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         st.regional_motion?&hs:nullptr,
                                         st.predict_effect && gpu->cadence.interval>1 &&
                                             cur_eff->capture_ms>=gpu->cadence.reset_at ? &gpu->predictor : nullptr,
-                                        cur_eff->capture_ms,gpu->last,&gpu->cadence,st.camera_degrees.load(),cw,ch);
+                                        cur_eff->capture_ms,gpu->last,&gpu->cadence,st.camera_degrees.load(),cw,ch,
+                                        pipe.disp_seq, pipe.abort_gate.first_post_cut_seq(gpu->offered, gpu->last));
                                     gpu->generated=aligned.predicted;
                                     gpu->predicted_at=aligned.predicted?gpu->last:0;
                                 }
@@ -9869,8 +9890,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.pending_preset = cur_preset;
                                     pipe.stamp_pending(t_frame0, staged_source, st.pair_policy);
                                     pipe.pending_capture_lead_ms = capture_lead;
-                                    ++pipe.pending_seq;
-                                    es_seq = pipe.pending_seq;
+                                    es_seq = pipe.advance_pending_seq(t_frame0);
                                     pipe.temporal_val = temporal;
                                     lk.unlock();
                                     pipe.cv_in.notify_one();
@@ -9934,7 +9954,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
                                             else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
                                             aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
-                                                pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
+                                                pipe.cur_proxy_copy, local_motion, pool, sess_enabled,
+                                                nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                                pipe.disp_seq, es_seq);
                                         } else if (st.temporal_reprojection || local_motion) {
                                             aligned.accept = false;
                                         }
@@ -9984,14 +10006,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 have_edit = true;
                                 auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
                                 const universal_teacher::ProxyView cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
+                                uint64_t overlap_submitted_seq = 0;
                                 auto align = [&] {
                                     if (!hex.is_unified || disp_gidx == out_gidx_for_cur) {
+                                        const uint64_t post_seq = overlap_submitted_seq ? overlap_submitted_seq : pipe.abort_gate.next_unsubmitted_seq();
                                         aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
                                             cur_p_ref, local_motion, pool, sess_enabled,nullptr,
                                             reduced && st.predict_effect && pipe.host_rate.clock.interval>1 &&
                                                 cur_eff->capture_ms>=pipe.host_rate.clock.reset_at ?
                                                 &pipe.host_rate.prediction : nullptr,cur_eff->capture_ms,t_frame0,
-                                            reduced?&pipe.host_rate.clock:nullptr);
+                                            reduced?&pipe.host_rate.clock:nullptr,0,0,0,
+                                            pipe.disp_seq, post_seq);
                                         if(reduced && (cur_eff->capture_ms<pipe.host_rate.clock.cut_at ||
                                             t_frame0-cur_eff->capture_ms>160)) aligned.accept=false;
                                         if(reduced && !aligned.accept) pipe.host_rate.clock.urgent=true;
@@ -10012,7 +10037,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         }
                                         pipe.stamp_pending(t_frame0,staged_source,st.pair_policy);
                                         pipe.pending_capture_lead_ms = capture_lead;
-                                        ++pipe.pending_seq;
+                                        overlap_submitted_seq = pipe.advance_pending_seq(t_frame0);
                                         pipe.temporal_val = temporal;
                                     }
                                     pipe.cv_in.notify_one();
@@ -10045,13 +10070,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                                 pipe.stamp_pending(t_frame0,staged_source,st.pair_policy);
                                 pipe.pending_capture_lead_ms = capture_lead;
-                                ++pipe.pending_seq;
-                                submitted_seq = pipe.pending_seq;
+                                submitted_seq = pipe.advance_pending_seq(t_frame0);
                                 pipe.temporal_val = temporal;
                                 lk.unlock();
                                 pipe.cv_in.notify_one();
                                 lk.lock();
                             }
+                            non_nocopy_post_seq = !quiescent_drain_only ? submitted_seq : pipe.abort_gate.next_unsubmitted_seq();
 
                             if (pipe.ready_seq == 0 && pipe.disp_seq == 0) {
                                 pipe.cv_out.wait_for(lk, std::chrono::milliseconds(60),
@@ -10160,7 +10185,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                                 if (reuse) ++stats.proxy_reuses;
                                 aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
-                                    reuse ? eff_proxy : pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
+                                    reuse ? eff_proxy : pipe.cur_proxy_copy, local_motion, pool, sess_enabled,
+                                    nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                    pipe.disp_seq, non_nocopy_post_seq);
                             } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
                             if (frame_is_hdr) {
                                 comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
@@ -11314,7 +11341,7 @@ int run_verify_sync_async(const fs::path& hexagon_dir, const fs::path& out_json,
             pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
             pipe.pending_preset = pidx;
             pipe.temporal_val = 0.0f;
-            const uint64_t sub_seq = ++pipe.pending_seq;
+            const uint64_t sub_seq = pipe.advance_pending_seq();
             lk.unlock();
             pipe.cv_in.notify_one();
             lk.lock();
@@ -11925,7 +11952,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                         parity_pipe.pending_proxy2.swap(parity_pipe.disp_proxy2_scratch);
                         parity_pipe.pending_preset = pidx;
                         parity_pipe.temporal_val = 0.0f;
-                        const uint64_t sub_seq = ++parity_pipe.pending_seq;
+                        const uint64_t sub_seq = parity_pipe.advance_pending_seq();
                         lk.unlock();
                         parity_pipe.cv_in.notify_one();
                         lk.lock();
@@ -13825,6 +13852,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
         double hex_ms = 0.0;
         int disp_gidx = out_gidx_for_cur;
         std::shared_ptr<const PublishedEffect> cur_eff;
+        uint64_t replay_post_seq = pipe.abort_gate.next_unsubmitted_seq();
         if (can_nocopy_cur_proxy) {
             const double elastic_wait_ms = force_elastic_sync
                 ? elastic_ctrl.compute_micro_deadline_ms(
@@ -13843,8 +13871,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pidx;
                     pipe.stamp_pending(t_frame0, t_frame0, st.pair_policy);
-                    ++pipe.pending_seq;
-                    es_seq = pipe.pending_seq;
+                    es_seq = pipe.advance_pending_seq(t_frame0);
                     pipe.temporal_val = temporal;
                     lk.unlock();
                     pipe.cv_in.notify_one();
@@ -13891,7 +13918,9 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                         if (disp_gidx == out_gidx_for_cur) {
                             comp_eng.downsample_proxy(src_ptr, pitch, pipe.cur_proxy_copy, pool);
                             aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
-                                                           pipe.cur_proxy_copy, local_motion, pool, true);
+                                                           pipe.cur_proxy_copy, local_motion, pool, true,
+                                                           nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                                           pipe.disp_seq, es_seq);
                         } else if (temporal_reprojection || local_motion) {
                             aligned.accept = false;
                         }
@@ -13929,10 +13958,14 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                 have_edit = true;
                 auto& comp_eng = *engine.unified_engines[size_t(disp_gidx)];
                 const universal_teacher::ProxyView cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
+                uint64_t overlap_submitted_seq = 0;
                 auto align = [&] {
                     if (disp_gidx == out_gidx_for_cur) {
+                        const uint64_t post_seq = overlap_submitted_seq ? overlap_submitted_seq : pipe.abort_gate.next_unsubmitted_seq();
                         aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
-                                                       cur_p_ref, local_motion, pool, true);
+                                                       cur_p_ref, local_motion, pool, true,
+                                                       nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                                       pipe.disp_seq, post_seq);
                     } else if (temporal_reprojection || local_motion) aligned.accept = false;
                 };
                 const bool overlap = local_motion;
@@ -13945,7 +13978,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pidx;
                     pipe.stamp_pending(t_frame0,t_frame0,st.pair_policy);
-                    ++pipe.pending_seq;
+                    overlap_submitted_seq = pipe.advance_pending_seq(t_frame0);
                     pipe.temporal_val = temporal;
                 }
                 pipe.cv_in.notify_one();
@@ -13963,7 +13996,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
             pipe.pending_preset = pidx;
             pipe.stamp_pending(t_frame0,t_frame0,st.pair_policy);
-            ++pipe.pending_seq;
+            replay_post_seq = pipe.advance_pending_seq(t_frame0);
             pipe.temporal_val = temporal;
             lk.unlock();
             pipe.cv_in.notify_one();
@@ -14023,7 +14056,9 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             const std::vector<float>& eff_proxy = legacy_async_copy ? pipe.disp_proxy : cur_eff->proxy;
             if (!shift_precomputed && disp_gidx == out_gidx_for_cur) {
                 aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
-                                               pipe.cur_proxy_copy, local_motion, pool, true);
+                                               pipe.cur_proxy_copy, local_motion, pool, true,
+                                               nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                               pipe.disp_seq, replay_post_seq);
             } else if (!shift_precomputed && (temporal_reprojection || local_motion)) aligned.accept = false;
             overlay_extras::OverlayPostView replay_pv{};
             replay_pv.surface_lock = std::clamp(surface_lock, 0, 2);
@@ -14157,7 +14192,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pidx;
                     pipe.temporal_val = kTemp;
-                    const uint64_t sub_seq = ++pipe.pending_seq;
+                    const uint64_t sub_seq = pipe.advance_pending_seq();
                     lk.unlock();
                     pipe.cv_in.notify_one();
                     lk.lock();
@@ -14265,7 +14300,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
                         pipe.pending_proxy2.swap(p2);
                         pipe.pending_preset = pidx;
                         pipe.pending_capture_ms = now_ms();
-                        ++pipe.pending_seq;
+                        pipe.advance_pending_seq();
                         pipe.temporal_val = 0.30f;
                     }
                 }
@@ -14342,7 +14377,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
                 pipe.pending_proxy.swap(p1);
                 pipe.pending_proxy2.clear();
                 pipe.pending_preset = alt_p;
-                const uint64_t sq = ++pipe.pending_seq;
+                const uint64_t sq = pipe.advance_pending_seq();
                 lk.unlock();
                 pipe.cv_in.notify_one();
                 lk.lock();
@@ -14396,7 +14431,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
                 pipe.pending_preset = pidx;
                 pipe.pending_capture_ms = t_cap;
                 pipe.temporal_val = kTemp;
-                const uint64_t sq = ++pipe.pending_seq;
+                const uint64_t sq = pipe.advance_pending_seq();
                 lk.unlock();
                 pipe.cv_in.notify_one();
                 lk.lock();
@@ -14677,7 +14712,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pidx;
                     pipe.temporal_val = kTemp;
-                    const uint64_t sub_seq = ++pipe.pending_seq;
+                    const uint64_t sub_seq = pipe.advance_pending_seq();
                     lk.unlock();
                     pipe.cv_in.notify_one();
                     lk.lock();
@@ -15153,7 +15188,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = p_320_384;
                     pipe.temporal_val = kTemp;
-                    const uint64_t sq = ++pipe.pending_seq;
+                    const uint64_t sq = pipe.advance_pending_seq();
                     lk.unlock();
                     pipe.cv_in.notify_one();
                     lk.lock();
@@ -15232,7 +15267,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = p_320_384;
                     pipe.temporal_val = kTemp;
-                    ++pipe.pending_seq;
+                    pipe.advance_pending_seq();
                     if (pipe.ready_effect) {
                         pipe.disp_effect = pipe.ready_effect;
                         pipe.disp_seq = pipe.disp_effect->ready_seq;
@@ -15298,7 +15333,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pid;
                     pipe.temporal_val = kTemp;
-                    const uint64_t sq = ++pipe.pending_seq;
+                    const uint64_t sq = pipe.advance_pending_seq();
                     lk.unlock();
                     pipe.cv_in.notify_one();
                     lk.lock();
@@ -16057,7 +16092,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
                     pipe.pending_preset = pidx;
                     pipe.temporal_val = kTemp;
-                    const uint64_t sub_seq = ++pipe.pending_seq;
+                    const uint64_t sub_seq = pipe.advance_pending_seq();
                     lk.unlock();
                     pipe.cv_in.notify_one();
                     lk.lock();
