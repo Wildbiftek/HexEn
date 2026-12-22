@@ -25,8 +25,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $RepoRoot
+$CallerCwd = (Get-Location).ProviderPath
+$RepoRoot = $PSScriptRoot
+Set-Location -LiteralPath $RepoRoot
 
 $NoBootstrap = $false
 $CleanArgs = @()
@@ -38,6 +39,62 @@ if ($PassThruArgs) {
             $CleanArgs += $a
         }
     }
+}
+
+function Resolve-HexEnCallerPath {
+    param([string]$RawPath, [string]$FromDir, [string]$RootDir, [bool]$IsOutput = $false)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return $RawPath }
+    if ([System.IO.Path]::IsPathRooted($RawPath)) { return $RawPath }
+    $CallerCand = [System.IO.Path]::GetFullPath((Join-Path $FromDir $RawPath))
+    if ($IsOutput -or $RawPath.StartsWith(".\") -or $RawPath.StartsWith("..\") -or
+        $RawPath.StartsWith("./") -or $RawPath.StartsWith("../") -or
+        (Test-Path -LiteralPath $CallerCand)) {
+        return $CallerCand
+    }
+    $RepoCand = [System.IO.Path]::GetFullPath((Join-Path $RootDir $RawPath))
+    if (Test-Path -LiteralPath $RepoCand) { return $RepoCand }
+    return $CallerCand
+}
+
+if ($CleanArgs.Length -gt 0 -and ($CallerCwd -ne $RepoRoot)) {
+    $PathValueFlags = @(
+        "--weights", "-w", "--config", "--model-dir", "--calib-dir", "--qnn-sdk",
+        "--bundle", "-b", "--frames-list", "--verify-frame-bgra",
+        "--out", "--output", "--log", "--session-log", "--verify-sync-async",
+        "--verify-async-zerocopy", "--self-test"
+    )
+    $OutputFlags = @("--out", "--output", "--log", "--session-log", "--verify-sync-async", "--verify-async-zerocopy", "--self-test")
+    $ResolvedArgs = @()
+    $ExpectPath = $false
+    $ExpectOutput = $false
+    for ($i = 0; $i -lt $CleanArgs.Length; $i++) {
+        $cur = $CleanArgs[$i]
+        if ($ExpectPath) {
+            $ResolvedArgs += (Resolve-HexEnCallerPath -RawPath $cur -FromDir $CallerCwd -RootDir $RepoRoot -IsOutput $ExpectOutput)
+            $ExpectPath = $false
+            $ExpectOutput = $false
+            continue
+        }
+        if ($i -eq 1 -and ($CleanArgs[0] -eq "--onboard" -or $CleanArgs[0] -eq "onboard") -and -not $cur.StartsWith("-")) {
+            $ResolvedArgs += (Resolve-HexEnCallerPath -RawPath $cur -FromDir $CallerCwd -RootDir $RepoRoot -IsOutput $false)
+            continue
+        }
+        if ($cur -match '^(--?[A-Za-z0-9_-]+)=(.+)$') {
+            $fName = $Matches[1]
+            $fVal = $Matches[2]
+            if ($PathValueFlags -contains $fName) {
+                $rVal = Resolve-HexEnCallerPath -RawPath $fVal -FromDir $CallerCwd -RootDir $RepoRoot -IsOutput ($OutputFlags -contains $fName)
+                $ResolvedArgs += "$fName=$rVal"
+                continue
+            }
+        }
+        $ResolvedArgs += $cur
+        if ($PathValueFlags -contains $cur) {
+            $ExpectPath = $true
+            $ExpectOutput = ($OutputFlags -contains $cur)
+        }
+    }
+    $CleanArgs = $ResolvedArgs
 }
 
 function Resolve-HexEnPython {
@@ -92,7 +149,7 @@ print('ready' if all(find_spec(p) for p in ('numpy', 'PIL', 'scipy')) else 'miss
     }
 
     $ReqPath = Join-Path $RootDir "requirements.txt"
-    if (-not (Test-Path $ReqPath)) {
+    if (-not (Test-Path -LiteralPath $ReqPath)) {
         Write-Error "Missing requirements.txt in $RootDir."
         exit 1
     }
@@ -100,8 +157,50 @@ print('ready' if all(find_spec(p) for p in ('numpy', 'PIL', 'scipy')) else 'miss
     [Console]::Error.WriteLine("[HexEn] Installing requirements in .venv ...")
     if ($FoundExe -ne $VenvPy) {
         & $FoundExe @FoundPrefix -m venv (Join-Path $RootDir ".venv") | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPy)) {
             Write-Error "Failed to create .venv. Please create it manually: python -m venv .venv; .\.venv\Scripts\pip install -r requirements.txt"
+            exit 1
+        }
+    }
+    & $VenvPy -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pip') else 1)" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        [Console]::Error.WriteLine("[HexEn] Repairing missing pip inside .venv ...")
+        & $VenvPy -m ensurepip --upgrade 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            $RebuildPy = $null
+            $RebuildPrefix = @()
+            foreach ($cand in @(
+                @("py", @("-3.12")),
+                @("py", @("-3")),
+                @("python", @())
+            )) {
+                $rExe = $cand[0]
+                $rPrefix = $cand[1]
+                if (-not (Get-Command $rExe -ErrorAction SilentlyContinue)) { continue }
+                try {
+                    & $rExe @rPrefix -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+                    if ($LASTEXITCODE -eq 0) {
+                        $RebuildPy = $rExe
+                        $RebuildPrefix = $rPrefix
+                        break
+                    }
+                } catch {
+                    continue
+                }
+            }
+            if (-not $RebuildPy) {
+                Write-Error "Failed to repair missing pip in .venv (ensurepip failed and no system Python 3.11+ was found)."
+                exit 1
+            }
+            & $RebuildPy @RebuildPrefix -m venv --clear (Join-Path $RootDir ".venv") | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPy)) {
+                Write-Error "Failed to recreate .venv without pip. Please recreate .venv manually."
+                exit 1
+            }
+        }
+        & $VenvPy -m pip --version 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to restore pip inside .venv."
             exit 1
         }
     }
@@ -208,11 +307,11 @@ $CandidateBins = @(
     (Join-Path $RepoRoot "results\teacher_hexagon_v35_preseta\v35_preseta_unified_ladder\context\context.bin")
 )
 foreach ($c in $CandidateBins) {
-    if (Test-Path $c) { $HasBundle = $true; break }
+    if (Test-Path -LiteralPath $c) { $HasBundle = $true; break }
 }
-if (-not $HasBundle -and (Test-Path (Join-Path $RepoRoot "models"))) {
-    $AnyModel = Get-ChildItem (Join-Path $RepoRoot "models") -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "context\context.bin") } |
+if (-not $HasBundle -and (Test-Path -LiteralPath (Join-Path $RepoRoot "models"))) {
+    $AnyModel = Get-ChildItem -LiteralPath (Join-Path $RepoRoot "models") -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "context\context.bin") } |
         Select-Object -First 1
     if ($AnyModel) { $HasBundle = $true }
 }
