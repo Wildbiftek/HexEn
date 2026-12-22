@@ -131,10 +131,18 @@ PROFILES: dict[str, dict] = {
 
 def discover_qnn_sdk(explicit: str | None = None) -> Path:
     """Locate QAIRT / QNN ARM64 Windows library folder containing QnnHtp.dll."""
+    if explicit is not None:
+        raw = str(explicit).strip()
+        if not raw:
+            raise FileNotFoundError("Explicit --qnn-sdk path is empty.")
+        p = Path(raw).resolve()
+        for c in (p, p / "lib" / "aarch64-windows-msvc"):
+            if (c / "QnnHtp.dll").is_file() and (c / "QnnSystem.dll").is_file():
+                return c
+        raise FileNotFoundError(
+            f"Explicit --qnn-sdk path is invalid (missing QnnHtp.dll / QnnSystem.dll): {explicit}"
+        )
     candidates: list[Path] = []
-    if explicit:
-        p = Path(explicit).resolve()
-        candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
     for env_k in ("QAIRT_SDK_ROOT", "QNN_SDK_ROOT"):
         v = os.environ.get(env_k)
         if v and Path(v).is_absolute():

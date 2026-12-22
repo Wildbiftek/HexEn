@@ -212,22 +212,26 @@ def _driver_store_root() -> Path:
 def _discover_qairt_sdk_info(explicit_sdk: str | Path | None = None) -> tuple[Path | None, str | None]:
     """Locate active QAIRT SDK lib folder and return (lib_dir, detected_version_str)."""
     candidates: list[Path] = []
-    if explicit_sdk:
-        p = Path(explicit_sdk).resolve()
+    if explicit_sdk is not None:
+        raw = str(explicit_sdk).strip()
+        if not raw:
+            return None, None
+        p = Path(raw).resolve()
         candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
-    for env_k in ("QAIRT_SDK_ROOT", "QNN_SDK_ROOT"):
-        v = os.environ.get(env_k)
-        if v and Path(v).is_absolute():
-            p = Path(v).resolve()
-            candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
-    for local_sdk_root in (ROOT / "qairt", ROOT / "tooling" / "sdk" / "qairt"):
-        if local_sdk_root.is_dir():
-            for d in sorted(local_sdk_root.iterdir(), reverse=True):
-                candidates.append(d / "lib" / "aarch64-windows-msvc")
-    for std_dir in (Path(r"C:\Qualcomm\AIStack\QAIRT"), Path(r"C:\Program Files\Qualcomm\AIStack\QAIRT")):
-        if std_dir.is_dir():
-            for d in sorted(std_dir.iterdir(), reverse=True):
-                candidates.append(d / "lib" / "aarch64-windows-msvc")
+    else:
+        for env_k in ("QAIRT_SDK_ROOT", "QNN_SDK_ROOT"):
+            v = os.environ.get(env_k)
+            if v and Path(v).is_absolute():
+                p = Path(v).resolve()
+                candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
+        for local_sdk_root in (ROOT / "qairt", ROOT / "tooling" / "sdk" / "qairt"):
+            if local_sdk_root.is_dir():
+                for d in sorted(local_sdk_root.iterdir(), reverse=True):
+                    candidates.append(d / "lib" / "aarch64-windows-msvc")
+        for std_dir in (Path(r"C:\Qualcomm\AIStack\QAIRT"), Path(r"C:\Program Files\Qualcomm\AIStack\QAIRT")):
+            if std_dir.is_dir():
+                for d in sorted(std_dir.iterdir(), reverse=True):
+                    candidates.append(d / "lib" / "aarch64-windows-msvc")
 
     for lib_dir in candidates:
         htp = lib_dir / "QnnHtp.dll"
@@ -644,6 +648,11 @@ def check_all_dependencies(
     min_sdk, rec_sdk = (2, 51, 40), (2, 53, 0)
     missing_sdk_is_err = mode in ("convert",)
     if not sdk_tup:
+        missing_detail = (
+            f"Explicit --qnn-sdk path is invalid (missing QnnHtp.dll / QnnSystem.dll): {qnn_sdk}"
+            if qnn_sdk is not None
+            else "QnnHtp.dll / QnnSystem.dll not found in QAIRT_SDK_ROOT, QNN_SDK_ROOT, or tooling/sdk/qairt."
+        )
         results.append(CheckResult(
             key="qairt_sdk",
             label="Qualcomm AI Runtime SDK (QAIRT / QNN HTP)",
@@ -651,7 +660,7 @@ def check_all_dependencies(
             detected="not found",
             minimum=fmt_ver(min_sdk),
             recommended=f"{fmt_ver(rec_sdk)} (2.53.0.261127+)",
-            detail="QnnHtp.dll / QnnSystem.dll not found in QAIRT_SDK_ROOT, QNN_SDK_ROOT, or tooling/sdk/qairt.",
+            detail=missing_detail,
             remedy="Download Qualcomm AI Runtime SDK (QAIRT 2.53.0+) and set QAIRT_SDK_ROOT (or extract under tooling/sdk/qairt/).",
             remedy_url=URL_QAIRT_SDK,
         ))

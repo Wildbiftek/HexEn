@@ -274,6 +274,24 @@ class PublicOnboardingTests(unittest.TestCase):
                 self.assertEqual(meta2["resource_sha256"], expected_sha)
                 self.assertFalse(meta2["resource_sha256_known"])
 
+    def test_explicit_invalid_qnn_sdk_fails_without_fallback(self):
+        from scripts import convert_dlss5_weights as cw
+        from nrprobe.dependency_check import _discover_qairt_sdk_info, check_all_dependencies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_sdk = Path(tmp) / "missing_qairt_sdk"
+            bad_sdk.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                cw.discover_qnn_sdk(str(bad_sdk))
+            with self.assertRaises(FileNotFoundError):
+                cw.discover_qnn_sdk("")
+            self.assertEqual(_discover_qairt_sdk_info(bad_sdk), (None, None))
+            self.assertEqual(_discover_qairt_sdk_info(""), (None, None))
+            res = [r for r in check_all_dependencies(mode="convert", qnn_sdk=str(bad_sdk)) if r.key == "qairt_sdk"]
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].status, "error")
+            self.assertIn("Explicit --qnn-sdk", res[0].detail)
+
 
 if __name__ == "__main__":
     unittest.main()
