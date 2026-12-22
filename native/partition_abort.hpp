@@ -97,4 +97,56 @@ inline bool should_abort_partition_job(bool allow_part_abort,
     return false;
 }
 
+struct PartitionSeqState {
+    uint64_t pending_seq = 0;
+    uint64_t finished_pending_seq = 0;
+    uint64_t published_pending_seq = 0;
+    uint64_t aborts_total = 0;
+    bool last_finished_aborted = false;
+
+    uint64_t on_submit() {
+        return ++pending_seq;
+    }
+
+    void on_complete(uint64_t seq, bool aborted) {
+        finished_pending_seq = seq;
+        last_finished_aborted = aborted;
+        if (aborted) {
+            ++aborts_total;
+        } else {
+            published_pending_seq = seq;
+        }
+    }
+
+    void on_flush() {
+        finished_pending_seq = pending_seq;
+        last_finished_aborted = false;
+    }
+
+    void on_reset() {
+        pending_seq = 0;
+        finished_pending_seq = 0;
+        published_pending_seq = 0;
+        last_finished_aborted = false;
+    }
+
+    bool can_join_frame(uint64_t disp_seq, uint64_t ready_seq) const {
+        return pending_seq == finished_pending_seq && !last_finished_aborted &&
+               disp_seq > 0 && ready_seq == disp_seq;
+    }
+
+    bool stage_ready(bool has_new_ready) const {
+        return has_new_ready && pending_seq == finished_pending_seq && !last_finished_aborted;
+    }
+
+    bool has_pending_or_undisplayed(uint64_t ready_seq, uint64_t disp_seq) const {
+        return (ready_seq > disp_seq) || (pending_seq != finished_pending_seq) ||
+               (last_finished_aborted && pending_seq == finished_pending_seq);
+    }
+
+    bool needs_resubmit_after_abort() const {
+        return last_finished_aborted && pending_seq == finished_pending_seq;
+    }
+};
+
 } // namespace hexen

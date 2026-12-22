@@ -4652,7 +4652,13 @@ struct AsyncTeacherRunner {
     bool can_join_frame() {
         std::lock_guard<std::mutex> lk(mu);
         return started && !paused && !pause_req && !stop_req && !err &&
+               !last_finished_aborted &&
                pending_seq==finished_pending_seq && disp_seq>0 && ready_seq==disp_seq;
+    }
+    bool needs_resubmit_after_abort() {
+        std::lock_guard<std::mutex> lk(mu);
+        return started && !paused && !pause_req && !stop_req && !err &&
+               last_finished_aborted && pending_seq == finished_pending_seq;
     }
 
     std::vector<float> pending_proxy;
@@ -4771,6 +4777,9 @@ struct AsyncTeacherRunner {
         if(display_time.source>0) display_time.taken=now_ms();
     }
     uint64_t finished_pending_seq = 0;
+    uint64_t published_pending_seq = 0;
+    bool last_finished_aborted = false;
+    uint64_t partition_aborts_total = 0;
     // Only consume a result for the same staged image. A newer capture always
     // follows the normal submission path, even if the producer has caught up.
     uint64_t gap_checks=0, gap_presents=0;
@@ -4778,7 +4787,7 @@ struct AsyncTeacherRunner {
     bool stage_ready(double stamp) {
         std::lock_guard<std::mutex> lk(mu);
         return ready_seq>disp_seq && ready_capture_ms==stamp && pending_seq==finished_pending_seq &&
-               last_hex_ms>0 && !paused && !pause_req && !err;
+               !last_finished_aborted && last_hex_ms>0 && !paused && !pause_req && !err;
     }
     float temporal_val = 0.30f;
 
@@ -4939,7 +4948,7 @@ struct AsyncTeacherRunner {
         uint64_t h_ops = 0, h_bytes = 0;
         double qnn_cpu_ms = 0.0, p1_cpu_ms = 0.0, p2_cpu_ms = 0.0, prod_cpu_ms = 0.0;
         uint64_t wait_n = 0, hit_n = 0, pair_n = 0, newer_n = 0;
-        uint64_t es_att = 0, es_hit = 0, ss_reused = 0, ss_abort = 0;
+        uint64_t es_att = 0, es_hit = 0, ss_reused = 0, ss_abort = 0, part_abort = 0;
         double held_ms = 0;
         std::vector<double> pickup;
         Json history_stats;
@@ -4967,6 +4976,7 @@ struct AsyncTeacherRunner {
             es_hit = elastic_sync_hits;
             ss_reused = slipstream_p1_reused;
             ss_abort = slipstream_p1_aborted_cut;
+            part_abort = partition_aborts_total;
             wait_ms = late_wait_ms;
             p_pair = prod_pair_copy_ops;
             p_rest = prod_proxy_restore_copy_ops;
@@ -5004,6 +5014,7 @@ struct AsyncTeacherRunner {
             {"late_checks", wait_n}, {"late_hits", hit_n}, {"late_wait_ms", wait_ms},
             {"elastic_sync_attempts", es_att}, {"elastic_sync_hits", es_hit},
             {"slipstream_p1_reused", ss_reused}, {"slipstream_p1_aborted_cut", ss_abort},
+            {"partition_aborts_total", part_abort},
             {"peak_pool_buffers", peak_pool_buffers.load(std::memory_order_relaxed)},
             {"writable_buffer_waits", writable_buffer_waits.load(std::memory_order_relaxed)},
             {"prod_pair_copies_per_effect", double(p_pair) * inv_pub},
@@ -5621,6 +5632,13 @@ struct AsyncTeacherRunner {
                         }
                     }
                     if (partition_aborted) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            finished_pending_seq = consumed_seq;
+                            last_finished_aborted = true;
+                            ++partition_aborts_total;
+                        }
+                        cv_out.notify_all();
                         npu_busy_atomic.store(false, std::memory_order_release);
                         prior = {};
                         slip_cache.invalidate();
@@ -5682,6 +5700,8 @@ struct AsyncTeacherRunner {
                         inputs.swap(ready_inputs);
                         ready_out_gidx = out_gidx;
                         finished_pending_seq = consumed_seq;
+                        published_pending_seq = consumed_seq;
+                        last_finished_aborted = false;
                         cadence.work = (pair || extended) && !repeat ? now_ms() - last_infer_start_ms : 0;
                         if(predictive) cadence.completed(cadence.work,local_preparation_ms);
                         if (pickup_ms.size() < 20000 && !repeat && local_capture_ms > 0)
@@ -5871,6 +5891,8 @@ struct AsyncTeacherRunner {
                             ready_effect = std::move(wip);
                         }
                         finished_pending_seq = consumed_seq;
+                        published_pending_seq = consumed_seq;
+                        last_finished_aborted = false;
                         ready_capture_ms = local_capture_ms;
                         ready_capture_lead_ms = local_capture_lead_ms;
                         last_front_ms = t1 - t0;
@@ -5903,7 +5925,9 @@ struct AsyncTeacherRunner {
 
     bool has_pending_or_undisplayed() {
         std::lock_guard<std::mutex> lk(mu);
-        return started && !paused && ((ready_seq > disp_seq) || (pending_seq != finished_pending_seq));
+        return started && !paused &&
+               ((ready_seq > disp_seq) || (pending_seq != finished_pending_seq) ||
+                (last_finished_aborted && pending_seq == finished_pending_seq));
     }
 
     bool is_paused() {
@@ -5923,6 +5947,7 @@ struct AsyncTeacherRunner {
         cv_in.notify_all();
         cv_out.wait(lk, [&]() { return paused || err != nullptr; });
         finished_pending_seq = pending_seq;
+        last_finished_aborted = false;
         ready_inputs={}; disp_inputs={};
         ready_effect.reset();
         disp_effect.reset();
@@ -5966,7 +5991,8 @@ struct AsyncTeacherRunner {
         // A restarted producer begins with consumed_seq=0. Do not let a new
         // family claim the previous family's buffers before its first submit.
         coop_clock.reset();
-        pending_seq=finished_pending_seq=ready_seq=disp_seq=0;
+        pending_seq=finished_pending_seq=published_pending_seq=ready_seq=disp_seq=0;
+        last_finished_aborted = false;
         ready_edit.clear();
         ready_proxy.clear();
         disp_edit.clear();
@@ -9582,13 +9608,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (hex.is_unified) {
                         hex.select_deadline_preset(frame_deadline ? dispatched_preset : -1, frame_deadline);
                     }
+                    const bool resubmit_aborted = is_async_path && pipe.needs_resubmit_after_abort();
                     // A single repeat is common in high-rate capture. Drain previously
                     // submitted work without blocking a new frame on the 35 ms settle wait.
-                    const bool drain_repeat=(!st.settle_repeats || adaptive) &&
+                    const bool drain_repeat = !resubmit_aborted && (!st.settle_repeats || adaptive) &&
                         hex.is_unified && is_async_path && first_present_committed &&
                         frame_is_still && identical_streak==1 && !recording && !st.legacy_async_copy.load();
                     if (drain_repeat && sess_enabled) ++sess_tel.repeats_drained;
-                    if (!recording && first_present_committed && !view_only_recompose && (identical_streak >= 2 || drain_repeat)) {
+                    if (!resubmit_aborted && !recording && first_present_committed && !view_only_recompose && (identical_streak >= 2 || drain_repeat)) {
                         if (!is_async_path || !pipe.has_pending_or_undisplayed()) {
                             if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
                             st.quiescent_skips.fetch_add(1, std::memory_order_relaxed);
@@ -9624,15 +9651,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (sync_work.inferences) sync_work={};
                         int cur_preset = active_preset_cur;
                         int out_gidx_for_cur = 0;
-                        const bool want_recompose_existing = view_only_recompose && (pipe.disp_seq > 0);
-                        const bool drain_only=drain_repeat || ((st.early_refresh || refresh_during_copy) && hex.is_unified && !st.legacy_async_copy.load() &&
+                        const bool want_recompose_existing = view_only_recompose && (pipe.disp_seq > 0) && !resubmit_aborted;
+                        const bool drain_only=drain_repeat || (!resubmit_aborted && (st.early_refresh || refresh_during_copy) && hex.is_unified && !st.legacy_async_copy.load() &&
                             use_latched_staging_only && !active_is_dxgi &&
                             !latch_still_mode && frame_is_still && first_present_committed && !recording);
-                        const bool quiescent_drain_only = drain_only || ((!recording && first_present_committed && identical_streak >= 2) || want_recompose_existing);
+                        const bool quiescent_drain_only = drain_only || (!resubmit_aborted && ((!recording && first_present_committed && identical_streak >= 2) || want_recompose_existing));
                         if (quiescent_drain_only || (gpu_frame && gpu->offered && gpu->ready)) note_npu_idle();
                         else idle_timer.reset();
                         const bool legacy_cp_disp = st.legacy_async_copy.load(std::memory_order_relaxed);
-                        const bool need_settle_wait = (!drain_only && !recording && !want_recompose_existing && identical_streak == 1);
+                        const bool need_settle_wait = (!drain_only && !recording && !want_recompose_existing && (identical_streak == 1 || resubmit_aborted));
                         const bool can_nocopy_cur_proxy = fast_host && !legacy_cp_disp && !quiescent_drain_only && !need_settle_wait;
                         bool mixed_res_2x = false;
                         if (hex.is_unified) {
@@ -9839,12 +9866,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ++sess_tel.host_steps;
                                 if (defer) ++sess_tel.host_deferred;
                             } else if (!reduced && pipe.host_rate.clock.previous) pipe.host_rate.reset();
-                            const bool micro_activity_skip_submit = defer || (!reduced &&
+                            const bool micro_activity_skip_submit = !resubmit_aborted && (defer || (!reduced &&
                                 !pixels_unchanged && sig_changed_samples > 0 &&
                                 (sig_changed_samples * 125 < total_sig_samples) && sig_max_diff <= 28 &&
                                 st.thermal_guard.load(std::memory_order_relaxed) &&
                                 !recording && !using_test_synth && pipe.disp_seq > 0 &&
-                                (t_frame0 - last_micro_npu_dispatch_ms) < 33.3);
+                                (t_frame0 - last_micro_npu_dispatch_ms) < 33.3));
                             const bool elastic_live_disp = st.elastic_sync.load(std::memory_order_relaxed) &&
                                 hex.is_unified && !micro_activity_skip_submit &&
                                 (st.force_elastic_sync || (!recording && !using_test_synth));
@@ -11294,6 +11321,7 @@ int run_verify_sync_async(const fs::path& hexagon_dir, const fs::path& out_json,
     engine.configure(W, H);
 
     OverlayState dummy_st;
+    dummy_st.partition_cut_abort.store(false, std::memory_order_relaxed);
     AsyncTeacherRunner pipe;
     pipe.start_unified(hex, dummy_st, engine, std::max(2, std::min(4, threads)));
 
@@ -11347,6 +11375,7 @@ int run_verify_sync_async(const fs::path& hexagon_dir, const fs::path& out_json,
             lk.lock();
             pipe.cv_out.wait(lk, [&]() { return pipe.finished_pending_seq == sub_seq || pipe.err != nullptr; });
             if (pipe.err) std::rethrow_exception(pipe.err);
+            if (pipe.last_finished_aborted) throw std::runtime_error("Async worker unexpectedly aborted during verify-sync-async");
             async_eff = pipe.ready_effect;
         }
         const std::vector<float>& async_edit = async_eff ? async_eff->edit : pipe.ready_edit;
@@ -11911,6 +11940,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
             // Verify SYNC == ASYNC bit-identical corrections on every 2x preset (guards against same-res proxy aliasing!)
             {
                 OverlayState parity_st;
+                parity_st.partition_cut_abort.store(false, std::memory_order_relaxed);
                 AsyncTeacherRunner parity_pipe;
                 parity_pipe.start_unified(hex, parity_st, engine, 2);
                 std::vector<uint8_t> async_dst(size_t(th) * size_t(pitch), 0);
@@ -11960,6 +11990,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                             return parity_pipe.finished_pending_seq == sub_seq || parity_pipe.err != nullptr;
                         });
                         if (parity_pipe.err) std::rethrow_exception(parity_pipe.err);
+                        if (parity_pipe.last_finished_aborted) throw std::runtime_error("Async worker unexpectedly aborted during self-test parity");
                         async_eff = parity_pipe.ready_effect;
                     }
                     const std::vector<float>& async_edit = async_eff ? async_eff->edit : parity_pipe.ready_edit;
@@ -14167,6 +14198,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
         auto run_seq = [&](bool use_legacy_copy, std::vector<std::vector<uint8_t>>& out_frames,
                            std::vector<uint64_t>& edit_hashes, std::vector<uint64_t>& proxy_hashes) {
             OverlayState st;
+            st.partition_cut_abort.store(false, std::memory_order_relaxed);
             st.legacy_async_copy.store(use_legacy_copy);
             AsyncTeacherRunner pipe;
             pipe.start_unified(hex, st, engine, 2);
@@ -14258,6 +14290,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
     bool flush_lifecycle_ok = true;
     {
         OverlayState st;
+        st.partition_cut_abort.store(false, std::memory_order_relaxed);
         st.legacy_async_copy.store(false);
         st.reuse_published_history.store(false);
         AsyncTeacherRunner pipe;
@@ -14404,6 +14437,7 @@ int run_verify_async_zerocopy(const fs::path& hexagon_dir, const fs::path& out_j
         const int out_gidx = pr.pass2_idx;
         auto& eo = *engine.unified_engines[size_t(out_gidx)];
         OverlayState st;
+        st.partition_cut_abort.store(false, std::memory_order_relaxed);
         st.legacy_async_copy.store(use_legacy_copy);
         AsyncTeacherRunner pipe;
         pipe.start_unified(hex, st, engine, 2);
@@ -14667,6 +14701,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             auto& eo = *engine.unified_engines[size_t(out_gidx)];
 
             OverlayState st;
+            st.partition_cut_abort.store(false, std::memory_order_relaxed);
             st.rpc_polling_us = poll_us;
             st.use_preset_polling = repeats && fast_lift && use_preset_polling;
             st.rpc_polling_pass2_us = poll2_us;
@@ -15165,6 +15200,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             const auto& pr = hex.unified_presets[size_t(p_320_384)];
             auto& eo = *engine.unified_engines[size_t(pr.pass2_idx)];
             OverlayState st;
+            st.partition_cut_abort.store(false, std::memory_order_relaxed);
             st.temporal_sigmoid_skip.store(temporal_sigmoid_skip);
             st.reuse_published_history.store(reuse_hist);
             AsyncTeacherRunner pipe;
@@ -15302,6 +15338,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
         auto run_lifecycle = [&](bool reuse_hist, std::vector<uint64_t>& edit_hashes) -> bool {
             edit_hashes.clear();
             OverlayState st;
+            st.partition_cut_abort.store(false, std::memory_order_relaxed);
             st.temporal_sigmoid_skip.store(temporal_sigmoid_skip);
             st.reuse_published_history.store(reuse_hist);
             AsyncTeacherRunner pipe;
@@ -15339,6 +15376,9 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     lk.lock();
                     pipe.cv_out.wait(lk, [&]() { return pipe.finished_pending_seq == sq || pipe.err != nullptr; });
                     if (pipe.err) std::rethrow_exception(pipe.err);
+                    if (pipe.last_finished_aborted || !pipe.ready_effect) {
+                        throw std::runtime_error("Async worker unexpectedly aborted during lifecycle verification");
+                    }
                     eff = pipe.ready_effect;
                 }
                 edit_hashes.push_back(fnv1a_64(eff->edit.data(), eff->edit.size() * sizeof(float)));
@@ -16052,6 +16092,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             engine.reset_sigmoid_skip_stats();
 
             OverlayState st;
+            st.partition_cut_abort.store(false, std::memory_order_relaxed);
             st.rpc_polling_us = poll_us;
             st.npu_wakeup_prio.store(wk_prio);
             st.temporal_sigmoid_skip.store(sig_skip);

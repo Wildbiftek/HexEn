@@ -461,8 +461,11 @@ int main() {
 
         cpp_code = r'''
 #include <cassert>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 #include "partition_abort.hpp"
 
 int main() {
@@ -506,6 +509,74 @@ int main() {
     gate.reset_cut_tracking();
     assert(gate.cut_valid_from_seq.load() == 0);
     assert(gate.should_abort_for_cut(5) == false);
+
+    // Item 2: Aborted sequence retirement, waiter wakeup, and still-image resubmit state machine.
+    {
+        hexen::PartitionSeqState seqs;
+        std::mutex mu;
+        std::condition_variable cv_in, cv_out;
+        bool stop = false;
+        uint64_t consumed = 0;
+
+        std::thread worker([&]() {
+            for (;;) {
+                uint64_t my_seq = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_in.wait(lk, [&]() { return stop || seqs.pending_seq != consumed; });
+                    if (stop) break;
+                    consumed = seqs.pending_seq;
+                    my_seq = consumed;
+                }
+                const bool aborted = (my_seq == 1);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    seqs.on_complete(my_seq, aborted);
+                }
+                cv_out.notify_all();
+            }
+        });
+
+        // First submission (seq=1) is aborted: finished_pending_seq MUST retire and wake waiter,
+        // published_pending_seq remains 0, can_join_frame is false, and needs_resubmit_after_abort is true.
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            const uint64_t s1 = seqs.on_submit();
+            assert(s1 == 1);
+            lk.unlock();
+            cv_in.notify_one();
+            lk.lock();
+            cv_out.wait(lk, [&]() { return seqs.finished_pending_seq == s1; });
+            assert(seqs.last_finished_aborted == true);
+            assert(seqs.published_pending_seq == 0);
+            assert(seqs.aborts_total == 1);
+            assert(seqs.can_join_frame(1, 1) == false);
+            assert(seqs.needs_resubmit_after_abort() == true);
+            assert(seqs.has_pending_or_undisplayed(1, 1) == true);
+        }
+
+        // Still-image resubmit (seq=2) completes normally and clears last_finished_aborted.
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            const uint64_t s2 = seqs.on_submit();
+            assert(s2 == 2);
+            lk.unlock();
+            cv_in.notify_one();
+            lk.lock();
+            cv_out.wait(lk, [&]() { return seqs.finished_pending_seq == s2; });
+            assert(seqs.last_finished_aborted == false);
+            assert(seqs.published_pending_seq == 2);
+            assert(seqs.can_join_frame(2, 2) == true);
+            assert(seqs.needs_resubmit_after_abort() == false);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_in.notify_all();
+        worker.join();
+    }
 
     std::printf("PARTITION_ABORT_GATE_PASS\n");
     return 0;
