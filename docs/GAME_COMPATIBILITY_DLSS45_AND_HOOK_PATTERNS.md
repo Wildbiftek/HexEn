@@ -163,6 +163,6 @@ To run an in-process hook with Hexagon V81 on Snapdragon X2, split the pipeline 
 
 | Mode | Exclusive Fullscreen | Pre-HUD Isolation | Anti-Cheat Safety (EAC / BattlEye / Vanguard) | Target Use Case |
 | :--- | :---: | :---: | :---: | :--- |
-| **External Desktop Overlay** (`HexEn.ps1` / `WDA_EXCLUDEFROMCAPTURE`) | Borderless Windowed required | Post-HUD (whole frame) | **Safe** (zero DLL injection) | Universal desktop, video, and multiplayer / anti-cheat titles |
+| **External Desktop Overlay** (`HexEn.ps1` / `WDA_EXCLUDEFROMCAPTURE`) | Borderless Windowed required | Post-HUD (whole frame) | no injection; not verified with any anti-cheat vendor | Universal desktop, video, and multiplayer / anti-cheat titles |
 | **ReShade Pattern** (`HexEn.addon64` / `dxgi.dll` proxy) | **Native FSE supported** | Post-HUD (optional depth mask) | Blocked by kernel anti-cheat | Single-player / modded games across DX9-12 & Vulkan (e.g., *Skyrim*) |
 | **OptiScaler Pattern** (`nvngx` / Streamline bridge) | **Native FSE supported** | **True Pre-HUD (`PostSR`)** | Blocked by kernel anti-cheat | Single-player games with DLSS/XeSS/FSR2+ hooks (e.g., *Cyberpunk 2077*, *Returnal*, *The Witcher 3*) |
