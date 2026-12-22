@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <vulkan/vulkan.h>
 #include "hexen_cooperative_vk.hpp"
+#include "vk_priority_audit.hpp"
 #include "producer_spv.hpp"
 #include <vector>
 #include <cstdio>
@@ -25,70 +26,78 @@ struct Cleanup {
     ~Cleanup(){ while(!release.empty()){release.back()(); release.pop_back();} }
 };
 int main(int argc,char** argv) try {
-    if (argc!=3 || std::string(argv[1])!="4") return 2;
+    if ((argc!=3 && argc!=5) || std::string(argv[1])!="4") return 2;
     const std::string mode=argv[2];
+    const std::string audit_path = (argc==5 && std::string(argv[3])=="--audit-json") ? std::string(argv[4]) : std::string();
     const bool async=mode.find("vk-async-")==0;
     if(!async && mode.find("vk-main-")!=0) return 2;
     auto policy=mode.substr(async?9:8);
+    std::string prio_arg="default";
+    for (const auto& sfx : {"-default","-low","-med","-high"}) {
+        const size_t sl = std::strlen(sfx);
+        if (policy.size() > sl && policy.compare(policy.size() - sl, sl, sfx) == 0) {
+            prio_arg = std::string(sfx + 1);
+            policy = policy.substr(0, policy.size() - sl);
+            break;
+        }
+    }
     const bool binary=policy=="fence" || policy=="one-fence";
     const unsigned depth=policy=="two-deep"?2:policy=="four-deep"?4:1;
     const int group=policy=="pair"?2:(policy=="one" || policy=="one-fence" || depth>1)?1:4;
     if(!binary && group==4 && policy!="timeline") return 2;
+    const auto prio_req = hexen::vk_audit::parse_global_priority(prio_arg);
     Cleanup life;
     auto dll=LoadLibraryExW(L"vulkan-1.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!dll) throw std::runtime_error("no native loader");
     auto get=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(dll,"vkGetInstanceProcAddr"));
     if(!get) return 3;
     VkInstance instance{};
+    auto vkEnumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(get(nullptr, "vkEnumerateInstanceVersion"));
+    uint32_t loader = VK_API_VERSION_1_2;
+    if (vkEnumVer) vkEnumVer(&loader);
     FUNC(vkCreateInstance);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion=VK_API_VERSION_1_2;
+    app.apiVersion=std::min(loader, uint32_t(VK_API_VERSION_1_4));
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ic.pApplicationInfo=&app;
     CHECK(vkCreateInstance(&ic,nullptr,&instance));
     FUNC(vkDestroyInstance);
-    life.release.push_back([=]{vkDestroyInstance(instance,nullptr);});
-    FUNC(vkEnumeratePhysicalDevices); FUNC(vkGetPhysicalDeviceProperties2);
-    FUNC(vkGetPhysicalDeviceQueueFamilyProperties); FUNC(vkGetPhysicalDeviceFeatures2);
+    life.release.push_back([=]{vkDestroyInstance(instance,nullptr); FreeLibrary(dll);});
+    FUNC(vkGetPhysicalDeviceFeatures2);
     FUNC(vkGetPhysicalDeviceMemoryProperties); FUNC(vkCreateDevice);
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
     DXGI_ADAPTER_DESC1 dx{};
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumAdapters1(0,&adapter)) ||
        FAILED(adapter->GetDesc1(&dx))) throw std::runtime_error("DXGI adapter");
-    uint32_t n=0;
-    CHECK(vkEnumeratePhysicalDevices(instance,&n,nullptr));
-    std::vector<VkPhysicalDevice> devs(n);
-    CHECK(vkEnumeratePhysicalDevices(instance,&n,devs.data()));
-    VkPhysicalDevice pd{};
-    VkPhysicalDeviceIDProperties ident{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceProperties2 prop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&ident};
-    for(auto d:devs){
-        vkGetPhysicalDeviceProperties2(d,&prop);
-        if(prop.properties.vendorID==0x5143 && ident.deviceLUIDValid &&
-           !std::memcmp(ident.deviceLUID,&dx.AdapterLuid,8) && prop.properties.apiVersion>=VK_API_VERSION_1_2){
-            pd=d; break;
-        }
-    }
-    if(!pd) throw std::runtime_error("no matching native Qualcomm adapter");
-    vkGetPhysicalDeviceQueueFamilyProperties(pd,&n,nullptr);
-    std::vector<VkQueueFamilyProperties> qs(n);
-    vkGetPhysicalDeviceQueueFamilyProperties(pd,&n,qs.data());
-    unsigned family=0;
-    for(;family<n;++family) if((qs[family].queueFlags&VK_QUEUE_COMPUTE_BIT) &&
-        bool(qs[family].queueFlags&VK_QUEUE_GRAPHICS_BIT)!=async) break;
-    if(family==n) throw std::runtime_error("requested family unavailable");
+    auto sel_dev = hexen::vk_audit::select_native_qualcomm_device(
+        instance, get, reinterpret_cast<const uint8_t*>(&dx.AdapterLuid));
+    VkPhysicalDevice pd = sel_dev.pd;
+    auto fam_sel = hexen::vk_audit::enumerate_and_select_family(instance, get, pd, sel_dev.api_version, async);
+    const unsigned family = fam_sel.selected_family;
     VkPhysicalDeviceTimelineSemaphoreFeatures feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
     VkPhysicalDeviceFeatures2 support{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&feature};
     vkGetPhysicalDeviceFeatures2(pd,&support);
     if(!binary && !feature.timelineSemaphore) throw std::runtime_error("no timeline");
-    float weight=0.5f;
-    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    q.queueFamilyIndex=family;q.queueCount=1;q.pQueuePriorities=&weight;
+    hexen::vk_audit::PriorityChainState prio_chain;
+    prio_chain.req = prio_req;
+    std::vector<const char*> dev_exts;
+    prio_chain.append_device_extensions(sel_dev.api_version, fam_sel, dev_exts);
+    prio_chain.prepare_queue(fam_sel, 1);
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,binary?nullptr:&feature};
-    dc.queueCreateInfoCount=1; dc.pQueueCreateInfos=&q;
-    VkDevice device;
-    CHECK(vkCreateDevice(pd,&dc,nullptr,&device));
+    dc.queueCreateInfoCount=1; dc.pQueueCreateInfos=&prio_chain.qci;
+    dc.enabledExtensionCount=uint32_t(dev_exts.size()); dc.ppEnabledExtensionNames=dev_exts.data();
+    VkDevice device{};
+    VkResult dev_res = vkCreateDevice(pd,&dc,nullptr,&device);
+    if (!audit_path.empty()) {
+        std::FILE* af = std::fopen(audit_path.c_str(), "wb");
+        if (af) {
+            auto j = prio_chain.build_audit_json(sel_dev, fam_sel, async, 0, dev_res).dump(2) + "\n";
+            std::fwrite(j.data(), 1, j.size(), af);
+            std::fclose(af);
+        }
+    }
+    CHECK(dev_res);
     FUNC(vkDestroyDevice); FUNC(vkDeviceWaitIdle);
     life.release.push_back([=]{vkDestroyDevice(device,nullptr);});
     FUNC(vkGetDeviceQueue); FUNC(vkCreateImage); FUNC(vkDestroyImage);
@@ -277,7 +286,9 @@ int main(int argc,char** argv) try {
     vkUnmapMemory(device,read);
     if (varied<bytes/2) throw std::runtime_error("empty shader output");
     std::printf("%lld %lld %lld %u %u %u %u %u %u\n",first,end,hz.QuadPart,batches,
-                prop.properties.deviceID,prop.properties.driverVersion,family,qs[family].queueFlags,checksum);
+                sel_dev.icd_json["device_id"].get<unsigned>(),
+                sel_dev.icd_json["driver_version"].get<unsigned>(),
+                family,unsigned(fam_sel.selected_flags),checksum);
     return 0;
 } catch(const std::exception& ex) {
     std::fprintf(stderr,"%s\n",ex.what());

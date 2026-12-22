@@ -721,6 +721,19 @@ void paint_dashboard(HDC screen) {
                 option("Whole display", "Monitor capture uses the compatible path", false, K::CaptureAction,
                        int(HexEnTray::Monitor));
                 option("Retry capture", tel.capture_error, false, K::CaptureAction, int(HexEnTray::Retry));
+                if(hooks_.get_cooperation && hooks_.cycle_cooperation) {
+                    const int mode=hooks_.get_cooperation();
+                    const bool active=mode==5 || (mode && hooks_.cooperation_active && hooks_.cooperation_active());
+                    const char* names[]={"Off","Observe","Limit","Adaptive","Align","Local"};
+                    option(std::string("DX12 cooperation   ·   ")+names[mode],
+                           !mode ? "Optional ReShade add-on   ·   Select to try" :
+                           mode==5 ? "Async Overlap   ·   No add-on needed" :
+                           !active ? "Waiting for active game and add-on" :
+                           mode==1 ? "Connected   ·   Counting submissions" :
+                           mode==4 ? "Connected   ·   Align Async corrections" :
+                                     "Connected   ·   Pacing game submissions",
+                           active,K::Navigate,0,hooks_.cycle_cooperation);
+                }
                 more("Window timing", K::Capture);
                 break;
             case S::Present:

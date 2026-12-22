@@ -42,7 +42,8 @@ struct GameLoad {
 using Microsoft::WRL::ComPtr;
 
 int wmain(int argc, wchar_t** argv) {
-    const bool probe = argc == 9 && !std::wcscmp(argv[1], L"probe");
+    const bool timed = argc == 9 && !std::wcscmp(argv[1], L"timed-probe");
+    const bool probe = timed || (argc == 9 && !std::wcscmp(argv[1], L"probe"));
     if (argc != 2 && !probe) return 2;
     const bool linear = probe && _wtoi(argv[7]) != 0;
     const int stress = probe ? _wtoi(argv[8]) : 0;
@@ -51,11 +52,12 @@ int wmain(int argc, wchar_t** argv) {
     const bool half = std::wcscmp(argv[1], L"half-refresh")==0;
     const bool waves = std::wcscmp(argv[1], L"waves")==0;
     const bool capped = std::wcscmp(argv[1], L"bandwidth-30")==0;
-    const bool shallow = std::wcscmp(argv[1], L"bandwidth-wait")==0;
-    const bool fine = std::wcscmp(argv[1], L"bandwidth-fine")==0;
-    const bool slices = fine || std::wcscmp(argv[1], L"bandwidth-slices")==0;
+    const bool shallow = (timed && (stress==3 || stress==4 || stress==6)) || std::wcscmp(argv[1], L"bandwidth-wait")==0;
+    const bool fine = (timed && stress==7) || std::wcscmp(argv[1], L"bandwidth-fine")==0;
+    const bool slices = (timed && (stress==5 || stress==6 || stress==8 || stress==9)) || fine || std::wcscmp(argv[1], L"bandwidth-slices")==0;
     const bool flush = slices || std::wcscmp(argv[1], L"bandwidth-flush")==0;
-    const bool bandwidth = flush || capped || shallow || waves || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
+    const bool bandwidth = flush || capped || (shallow && !timed) || waves ||
+                           (timed && stress==4) || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
     const bool fractional = std::wcscmp(argv[1], L"fractional")==0;
     const bool focus = fractional || std::wcscmp(argv[1], L"focus")==0;
     const bool away = std::wcscmp(argv[1], L"away")==0;
@@ -93,14 +95,12 @@ int wmain(int argc, wchar_t** argv) {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &ctx)))
         return 4;
     // Synthetic producer controls only. Neither affects the player or a game.
-    HANDLE ready=nullptr, timer=nullptr;
+    HANDLE timer=nullptr;
+    hexen::coop::FrameSlot slot;
     hexen::coop::Dx11 limiter;
-    if (slices && !limiter.start(ctx.Get(),{fine?17u:34u,2,1000})) return 15;
-    if (shallow) {
-        ComPtr<IDXGISwapChain2> sc;
-        if (FAILED(chain.As(&sc)) || FAILED(sc->SetMaximumFrameLatency(1)) ||
-            !(ready=sc->GetFrameLatencyWaitableObject())) return 11;
-    }
+    const unsigned group=fine ? 17u : (timed && stress==8 ? 68u : (timed && stress==9 ? 8u : 34u));
+    if (slices && !limiter.start(ctx.Get(),{group,2,1000})) return 15;
+    if (shallow && !slot.attach(chain.Get())) return 11;
     if (capped) {
         timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                      TIMER_MODIFY_STATE|SYNCHRONIZE);
@@ -167,7 +167,7 @@ int wmain(int argc, wchar_t** argv) {
     if (probe ? stress!=0 : busy) load.start();
     LARGE_INTEGER freq{},stamp{};
     QueryPerformanceFrequency(&freq);
-    std::vector<LONGLONG> starts;
+    std::vector<LONGLONG> starts,admit,sample;
     starts.reserve(20000);
     const auto start = GetTickCount64();
     LONGLONG next=0;
@@ -176,7 +176,8 @@ int wmain(int argc, wchar_t** argv) {
     while (IsWindow(target) && GetTickCount64()-start < (busy || probe || away ? 120000 : 30000)) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!IsWindow(target)) break;
-        if (ready && WaitForSingleObject(ready,1000)!=WAIT_OBJECT_0) return 13;
+        if (timed) { QueryPerformanceCounter(&stamp); admit.push_back(stamp.QuadPart); }
+        if (shallow && slot.wait(1000)!=hexen::coop::Status::active) return 13;
         if (timer) {
             QueryPerformanceCounter(&stamp);
             if (next>stamp.QuadPart) {
@@ -189,6 +190,7 @@ int wmain(int argc, wchar_t** argv) {
             // No catch-up burst after a missed deadline.
             next=stamp.QuadPart+freq.QuadPart/30;
         }
+        if (timed) { QueryPerformanceCounter(&stamp); sample.push_back(stamp.QuadPart); }
         // A slow triangle wave gives the idle detector real, low-contrast changes.
         int phase = int((GetTickCount64()-start)/32%100);
         if (phase>50) phase=100-phase;
@@ -242,17 +244,22 @@ int wmain(int argc, wchar_t** argv) {
                 rects->ClearView(view.Get(),c,&r,1);
             }
         }
+        // A separate mode keeps the legacy return timestamps intact. The
+        // rolling card ID starts at one and indexes this list of Present calls.
+        if (timed) QueryPerformanceCounter(&stamp);
         if (FAILED(chain->Present(slow || away || fractional ? 4 : half ? 2 : interval,0))) return 6;
         if (busy || probe) {
-            QueryPerformanceCounter(&stamp);
+            if (!timed) QueryPerformanceCounter(&stamp);
             starts.push_back(stamp.QuadPart);
         }
     }
     if (timer) CloseHandle(timer);
-    if (ready) CloseHandle(ready);
     if (IsWindow(target)) DestroyWindow(target);
     if (busy || probe) {
-        for (auto tick:starts) std::printf("%.6f\n",double(tick)/freq.QuadPart);
+        for (size_t i=0;i<starts.size();++i) {
+            if (timed) std::printf("%.9f %.9f ",double(admit[i])/freq.QuadPart,double(sample[i])/freq.QuadPart);
+            std::printf(timed ? "%.9f\n" : "%.6f\n",double(starts[i])/freq.QuadPart);
+        }
     }
     return 0;
 }

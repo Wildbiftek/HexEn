@@ -9,9 +9,12 @@ from pathlib import Path
 from scripts.dx12_residence import dist, stages
 
 
-def read_trace(path):
+def read_trace_extended(path):
+    """Read DxgKrnl packet events (175/176/178/180) plus optional Context/Node (30/422) & Preemption (22)."""
     events = defaultdict(list)
-    with path.open(encoding="ascii") as f:
+    context_nodes = {}
+    preemption_events = []
+    with Path(path).open(encoding="ascii") as f:
         rows = csv.reader(f)
         header = next(rows, [])
         if len(header) != 4 or header[0] != "start" or header[2:] != ["50", "0"]:
@@ -23,13 +26,22 @@ def read_trace(path):
             if row == ["end", "0", "0", "0", "0", "0"]:
                 if next(rows, None) is not None:
                     raise ValueError("Extra trace data")
-                return hz, events
+                return hz, events, context_nodes, preemption_events
             if row[0] == "end":
                 raise ValueError("Lost scheduler events")
-            tick, pid, _, kind, ctx, seq, flag = map(int, row)
+            tick, pid, tid, kind, ctx, seq, flag = map(int, row)
             if kind in (178, 175, 176, 180):
-                events[pid, ctx, seq].append((tick*1000/hz, kind, flag))
+                events[pid, ctx, seq].append((tick * 1000.0 / hz, kind, flag))
+            elif kind in (30, 422) and ctx > 0 and flag != 0xFFFFFFFF:
+                context_nodes[pid, ctx] = flag
+            elif kind == 22:
+                preemption_events.append((tick * 1000.0 / hz, pid, tid, kind, flag))
     raise ValueError("Missing trailer")
+
+
+def read_trace(path):
+    hz, events, _, _ = read_trace_extended(path)
+    return hz, events
 
 
 def packet_spans(events):
@@ -334,6 +346,193 @@ def analyze(root):
         raise ValueError("Missing or unexpected fixture runs")
     counts = [sum(row[k] for row in result.values()) for k in ("total","matched","delayed")]
     return dict(pooled=summarize(pooled,*counts),runs=result)
+
+
+def _read_lpac_consumer_csv(consumer_csv: Path | None, hz: int) -> list[dict]:
+    if not consumer_csv or not Path(consumer_csv).is_file() or hz <= 0:
+        return []
+    out = []
+    with Path(consumer_csv).open(encoding="ascii") as f:
+        for row in csv.DictReader(f):
+            sub_qpc = int(float(row["submit_qpc"]))
+            aft_qpc = int(float(row["submit_after_qpc"])) if row.get("submit_after_qpc") else sub_qpc
+            wake_qpc = int(float(row["fence_wake_qpc"])) if row.get("fence_wake_qpc") else sub_qpc
+            g0_qpc = float(row.get("gpu_start_qpc") or 0.0)
+            g1_qpc = float(row.get("gpu_end_qpc") or 0.0)
+            out.append({
+                "seq": int(row.get("seq") or len(out) + 1),
+                "submit_ms": sub_qpc * 1000.0 / hz,
+                "submit_after_ms": aft_qpc * 1000.0 / hz,
+                "gpu_start_ms": (g0_qpc * 1000.0 / hz) if g0_qpc > 0 else None,
+                "gpu_end_ms": (g1_qpc * 1000.0 / hz) if g1_qpc > 0 else None,
+                "wake_ms": wake_qpc * 1000.0 / hz,
+                "gpu_exec_ms": float(row.get("gpu_exec_ms") or 0.0),
+                "observed_service_delay_ms": float(row.get("observed_service_delay_ms") or 0.0),
+                "cpu_fence_wait_ms": float(row.get("cpu_fence_wait_ms") or 0.0),
+                "timed_out": int(row.get("timed_out") or 0) != 0,
+            })
+    return out
+
+
+def correlate_lpac_pair(
+    trace_path: Path | None,
+    producer_csv: Path | None,
+    consumer_csv: Path | None,
+    producer_pid: int,
+    consumer_pid: int,
+    hz: int,
+    *,
+    trace_info: dict | None = None,
+) -> dict:
+    """Strictly join a two-process LPAC producer/consumer run against a DxgKrnl ETW CSV when present."""
+    probes = _read_lpac_consumer_csv(consumer_csv, hz)
+    valid_probes = [p for p in probes if not p["timed_out"]]
+    if trace_path is None or not Path(trace_path).is_file():
+        return {
+            "trace_available": False,
+            "attribution_status": "unresolved_no_etw",
+            "trace_reason": (trace_info or {}).get("reason", "no_etw_trace"),
+            "total_probes": len(valid_probes),
+            "timeouts": len(probes) - len(valid_probes),
+            "matched": 0,
+            "ambiguous": 0,
+            "unmatched": len(valid_probes),
+            "coverage_pct": 0.0,
+            "contexts_by_pid": {},
+            "nodes_by_pid": {},
+            "concurrent_dma_overlap_ms": 0.0,
+            "classifications": {},
+            "walkthrough": [],
+        }
+
+    trace_hz, events, context_nodes, preemption_events = read_trace_extended(Path(trace_path))
+    if hz > 0 and trace_hz != hz:
+        raise ValueError(f"QPC frequency mismatch between probe ({hz}) and ETW ({trace_hz})")
+
+    pkts_by_pid = defaultdict(list)
+    contexts_by_pid = defaultdict(set)
+    nodes_by_pid = defaultdict(set)
+    for (pid, ctx, seq), series in events.items():
+        if pid not in (producer_pid, consumer_pid):
+            continue
+        info = packet_spans(series)
+        if not info:
+            continue
+        node = context_nodes.get((pid, ctx))
+        contexts_by_pid[pid].add(ctx)
+        if node is not None:
+            nodes_by_pid[pid].add(node)
+        pkts_by_pid[pid].append({**info, "ctx": ctx, "seq": seq, "node": node})
+
+    for pid in pkts_by_pid:
+        pkts_by_pid[pid].sort(key=lambda p: p["queued"])
+
+    prod_pkts = pkts_by_pid.get(producer_pid, [])
+    cons_pkts = pkts_by_pid.get(consumer_pid, [])
+    prod_spans = [(b, e) for p in prod_pkts for b, e, _ in p["spans"]]
+    cons_spans = [(b, e) for p in cons_pkts for b, e, _ in p["spans"]]
+    overlap_ms = round(intersection_duration(prod_spans, cons_spans), 4)
+
+    matched = ambiguous = unmatched = 0
+    sub_enq, enq_disp, disp_start, gexec, end_wake = [], [], [], [], []
+    classes = defaultdict(int)
+    walkthrough = []
+    preempt_total = 0
+
+    for pr in valid_probes:
+        sub_ms = pr["submit_ms"]
+        wake_ms = pr["wake_ms"]
+        g0 = pr["gpu_start_ms"]
+        g1 = pr["gpu_end_ms"]
+        cands = []
+        for pkt in cons_pkts:
+            if not (sub_ms - 0.5 <= pkt["queued"] <= wake_ms + 0.5):
+                continue
+            if g0 is not None and g1 is not None:
+                if pkt["dispatch"] - 0.5 <= g0 <= g1 <= pkt["stop"] + 0.5:
+                    cands.append(pkt)
+            elif pkt["stop"] <= wake_ms + 0.5:
+                cands.append(pkt)
+        if len(cands) == 0:
+            unmatched += 1
+            continue
+        if len(cands) > 1:
+            ambiguous += 1
+            continue
+        pkt = cands[0]
+        matched += 1
+        preempt_total += pkt["preemptions"]
+        se = max(0.0, pkt["queued"] - sub_ms)
+        ed = max(0.0, pkt["dispatch"] - pkt["queued"])
+        ds = max(0.0, g0 - pkt["dispatch"]) if g0 is not None else None
+        ge = pr["gpu_exec_ms"] if pr["gpu_exec_ms"] > 0 else max(0.0, pkt["stop"] - pkt["dispatch"])
+        ew = max(0.0, wake_ms - (g1 if g1 is not None else pkt["stop"]))
+        sub_enq.append(se)
+        enq_disp.append(ed)
+        if ds is not None:
+            disp_start.append(ds)
+        gexec.append(ge)
+        end_wake.append(ew)
+        cls = classify_preemption((pkt["dispatch"], pkt["stop"]), prod_pkts)
+        cname = cls["classification"]
+        classes[cname] += 1
+        if len(walkthrough) < 12:
+            prod_ov = round(intersection_duration([(pkt["dispatch"], pkt["stop"])], prod_spans), 4)
+            walkthrough.append({
+                "seq": pr["seq"],
+                "pkt_seq": pkt["seq"],
+                "ctx": pkt["ctx"],
+                "node": pkt["node"] if pkt["node"] is not None else "unresolved",
+                "submit_to_enqueue_ms": round(se, 4),
+                "enqueue_to_dispatch_ms": round(ed, 4),
+                "dispatch_to_gpu_start_ms": round(ds, 4) if ds is not None else None,
+                "gpu_exec_ms": round(ge, 4),
+                "gpu_end_to_wake_ms": round(ew, 4),
+                "preemptions": pkt["preemptions"],
+                "producer_overlap_ms": prod_ov,
+                "classification": cname,
+            })
+
+    p_nodes = sorted(nodes_by_pid.get(producer_pid, set()))
+    c_nodes = sorted(nodes_by_pid.get(consumer_pid, set()))
+    if p_nodes and c_nodes and set(p_nodes).isdisjoint(c_nodes):
+        attr = "distinct_wddm_nodes_observed"
+    elif overlap_ms > 1.0:
+        attr = "concurrent_dma_overlap_observed"
+    elif not p_nodes or not c_nodes:
+        attr = "packet_matched_nodes_unresolved"
+    else:
+        attr = "shared_node_serialized_or_interleaved"
+
+    return {
+        "trace_available": True,
+        "attribution_status": attr,
+        "hz": trace_hz,
+        "total_probes": len(valid_probes),
+        "timeouts": len(probes) - len(valid_probes),
+        "matched": matched,
+        "ambiguous": ambiguous,
+        "unmatched": unmatched,
+        "coverage_pct": round(100.0 * matched / max(1, len(valid_probes)), 2),
+        "contexts_by_pid": {str(producer_pid): sorted(contexts_by_pid.get(producer_pid, set())),
+                            str(consumer_pid): sorted(contexts_by_pid.get(consumer_pid, set()))},
+        "nodes_by_pid": {str(producer_pid): p_nodes or ["unresolved"],
+                         str(consumer_pid): c_nodes or ["unresolved"]},
+        "producer_packets": len(prod_pkts),
+        "consumer_packets": len(cons_pkts),
+        "packet_preemptions": preempt_total,
+        "attempt_preemption_events": sum(1 for _, p, _, _, _ in preemption_events if p in (producer_pid, consumer_pid)),
+        "concurrent_dma_overlap_ms": overlap_ms,
+        "classifications": dict(classes),
+        "stages_ms": {
+            "submit_to_enqueue": dist(sub_enq) if sub_enq else {"n": 0},
+            "enqueue_to_dispatch": dist(enq_disp) if enq_disp else {"n": 0},
+            "dispatch_to_gpu_start": dist(disp_start) if disp_start else {"n": 0},
+            "gpu_exec": dist(gexec) if gexec else {"n": 0},
+            "gpu_end_to_wake": dist(end_wake) if end_wake else {"n": 0},
+        },
+        "walkthrough": walkthrough,
+    }
 
 
 if __name__ == "__main__":

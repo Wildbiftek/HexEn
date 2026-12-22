@@ -1,7 +1,9 @@
 // Weight-free. Exercise real DX11 & DX12 producer fences independently of WGC.
 #define NOMINMAX
 #include "hexen_cooperative.hpp"
+#include "coop_alignment.hpp"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -12,6 +14,8 @@ static void check(HRESULT hr) {
 }
 
 int main() try {
+    FrameSlot slot;
+    assert(!slot.attach(nullptr) && slot.wait(16)==Status::off);
     Window w;
     assert(!w.boundary(true) && w.retire()==0);
     assert((!Policy{0,2,8}.valid() && !Policy{1,0,8}.valid() && !Policy{1,9,8}.valid()));
@@ -121,6 +125,64 @@ int main() try {
     check(to->Map(0,nullptr,&bytes));
     ok=std::memcmp(pattern,bytes,sizeof(pattern))==0;
     to->Unmap(0,nullptr);
+    DirectWindow limited;
+    UINT issued=9;
+    if (!limited.start(queue.Get(),2,1000) ||
+        limited.submit(incomplete,2,2,issued)!=Status::failed || issued ||
+        limited.submit(raw,8,9,issued)!=Status::failed || issued) return 14;
+    // No partial submissions on invalid input. Reuse the retired lists with
+    // an empty destination to check every segment of an uneven submission.
+    check(grouped->Map(0,nullptr,&bytes));
+    std::memset(bytes,0,sizeof(pattern));
+    grouped->Unmap(0,nullptr);
+    if (limited.submit(raw,8,3,issued)!=Status::active || issued!=8) return 15;
+    check(queue->Signal(done.Get(),3));
+    event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if (!event) return 16;
+    check(done->SetEventOnCompletion(3,event));
+    status=WaitForSingleObject(event,2000);
+    CloseHandle(event);
+    if (status!=WAIT_OBJECT_0) return 17;
+    check(grouped->Map(0,nullptr,&bytes));
+    ok=ok && std::memcmp(pattern,bytes,sizeof(pattern))==0;
+    grouped->Unmap(0,nullptr);
+    {
+        hexen::coop::Alignment align;
+        for (int i = 0; i < 4; ++i) {
+            const double t = 100.0 + i * 42.0;
+            align.begin(t, 0);
+            align.published(t + 16.0, true);
+        }
+        align.begin(300.0, 0);
+        ok = ok && align.local(276.0, 3.8) == 0.0;
+        const double due24 = align.local(315.0, 3.8);
+        ok = ok && std::fabs(due24 - 1.75) < 1e-6;
+        ok = ok && align.local(420.0, 3.8) == 0.0;
+        align.begin(500.0, 0);
+        ok = ok && align.local(472.0, 3.8) == 0.0;
+        ok = ok && std::fabs(align.local(512.5, 3.8) - 3.8) < 1e-6;
+        align.begin(600.0, 0);
+        ok = ok && align.local(572.0, 5.0) == 0.0;
+        ok = ok && std::fabs(align.local(611.0, 5.0) - 5.0) < 1e-6;
+        align.begin(756.0, 0);
+        ok = ok && align.local(680.0, 3.8) == 0.0;
+        ok = ok && std::fabs(align.local(771.0, 3.8) - 1.75) < 1e-6;
+
+        for (int i = 0; i < 4; ++i) {
+            const double t = 800.0 + i * 40.0;
+            align.begin(t, 1);
+            align.pass2_started(t + 10.0);
+            align.published(t + 16.0, true);
+        }
+        align.begin(1000.0, 1);
+        align.pass2_started(1006.0);
+        align.local(972.0, 3.8);
+        const double due_p2 = align.local(1010.0, 3.8);
+        ok = ok && align.stage2_history == 4 && std::fabs(align.stage2_duration - 6.0) < 1e-6 && std::fabs(due_p2 - 2.75) < 1e-6;
+
+        align.reset();
+        ok = ok && align.history == 0 && align.stage2_history == 0 && align.duration == 0.0 && align.stage2_duration == 0.0;
+    }
     puts("Cooperative producer check finished");
     return ok?0:9;
 } catch (const std::exception& e) {

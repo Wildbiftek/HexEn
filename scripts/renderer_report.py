@@ -122,7 +122,7 @@ def bridge_windows(clocks,start,end,shown=None):
 
 STAGES = ("present_call","pending_render","display_tail")
 
-def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
+def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None, shown_out=None):
     """Pair CPU Present calls to the same chain's display records, one-to-one.
 
     Availability is the last stable WGC notification. A callback racing
@@ -224,6 +224,8 @@ def capture_metrics(info, path, *, source_path=None, pulse=None, gap_path=None):
         # A heavily starved source can still have a complete matched trace.
         # Retain throughput; do not report latency tails on a handful of frames.
         return dict(displayed=displayed, ready_to_display=dict.fromkeys(("p50","p95","p99")))
+    if shown_out is not None:
+        shown_out.update((call, t) for call,t in shown.items() if math.isfinite(t))
     order=bridge_windows(info["hybrid"]["capture_clock_ms"],start,end,shown)
     if source_path is not None:
         source=source_finishes(source_path,hz,lo,hi,next(iter(chains))[0])

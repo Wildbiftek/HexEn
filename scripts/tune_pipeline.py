@@ -558,8 +558,12 @@ def parser():
     action.add_argument("--rollback-profile",type=str,metavar="PROFILE_KEY",
                         help="Restore .json.bak of an Auto profile key")
     action.add_argument("--list",action="store_true")
-    action.add_argument("--gpu-sched-lab",choices=["quick","full","replay","report"],
-                        help="Run or summarize HexEn's integrated GPU scheduling, bridge, and Vulkan qualification lab")
+    action.add_argument("--gpu-sched-lab",choices=["quick","full","replay","report","lpac"],
+                        help="Run or summarize HexEn's integrated GPU scheduling, bridge, LPAC, and Vulkan qualification lab")
+    p.add_argument("--lpac-mode",choices=["dry-run","quick","full","resume","trace","replay","explain"],
+                   default="quick",help="Sub-mode for --gpu-sched-lab lpac")
+    p.add_argument("--lpac-dir",type=Path,default=None,
+                   help="Existing LPAC run directory for --lpac-mode resume or explain")
     action.add_argument("--graphics-install",type=Path,metavar="REPORT_JSON",
                         help="Install a live-qualified companion graphics scheduling profile without altering Auto")
     action.add_argument("--graphics-rollback",type=str,metavar="PROFILE_KEY",
@@ -815,6 +819,10 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
             vkh = (((hyb.get("vk_high_under_gfx") or {}).get("observed_service_delay_ms") or {}).get("p95"))
             dx = (((hyb.get("dx12_normal_under_gfx") or {}).get("observed_service_delay_ms") or {}).get("p95"))
             detail = f"box_ok={ip_ok} tile_tradeoff={tradeoff} flow_gfx_p95={flow_gfx} hyb_vk_high_p95={vkh} hyb_dx12_p95={dx}"
+        elif kind == "lpac_report":
+            sl = data.get("shortlist") or []
+            etw = data.get("etw_status", "-")
+            detail = f"routing={data.get('routing_verdict', '-')} shortlist={','.join(sl) or 'none'} etw={etw}"
         elif data.get("winner"):
             w = data["winner"]
             detail = f"lab_winner={w.get('label', w.get('arm', '-'))}"
@@ -837,12 +845,20 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
     print("  5. .\\HexEn.ps1 --tune-pipeline --gpu-sched-lab report")
 
 
-def run_gpu_sched_lab(mode: str, graphics_home: Path | None = None):
+def run_gpu_sched_lab(mode: str, graphics_home: Path | None = None, *, lpac_mode: str = "quick", lpac_dir: Path | None = None):
     soc_dir = ROOT / "results" / "soc"
     home = graphics_home or HOME
     py = [sys.executable, "-B", "-m"]
     if mode == "report":
         _summarize_soc_cache(soc_dir, home)
+        return
+    if mode == "lpac":
+        cmd = [*py, "scripts.preempt_lab", "--auto-vulkan", "--lpac", lpac_mode]
+        if lpac_dir is not None:
+            cmd.extend(["--lpac-dir", str(lpac_dir)])
+        subprocess.run(cmd, cwd=ROOT, check=True)
+        if lpac_mode != "dry-run":
+            _summarize_soc_cache(soc_dir, home)
         return
     if mode == "replay":
         cmds = [
@@ -885,7 +901,8 @@ def main():
         print(json.dumps(analyze(args.screen_display),indent=2,allow_nan=False))
         return
     if args.gpu_sched_lab:
-        run_gpu_sched_lab(args.gpu_sched_lab, graphics_home=args.graphics_home)
+        run_gpu_sched_lab(args.gpu_sched_lab, graphics_home=args.graphics_home,
+                          lpac_mode=args.lpac_mode, lpac_dir=args.lpac_dir)
         return
     if args.graphics_install:
         from scripts.soc_scope import install_graphics_profile

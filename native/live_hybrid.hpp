@@ -14,6 +14,22 @@ struct HybridStats {
     // QPC milliseconds: stable WGC callback (zero if ambiguous), drain
     // start/end and CPU Present. No additional GPU work for these clocks.
     std::vector<std::array<double,4>> capture_clock;
+    std::vector<std::array<long long,2>> api_calls;
+    // Timing-only DX12 trials. Same successful Presents as capture_clock.
+    // Call, locked selection, sequence, source, queue, start, last graph
+    // return, publication, take, alignment accepted. All clocks in QPC ms.
+    // Followed by the effective NPU cap in Hz and measured cap wait in ms.
+    // Period, target selection, requested delay and actual phase wait (ms).
+    std::vector<std::array<double,16>> effect_clock;
+    // Original selection opportunity before proxy submission and WSI wait.
+    std::vector<double> early_selection_ms;
+    std::vector<std::array<double,2>> reference_ms; // verification only, map then CPU proxy
+    // Available in ordinary session logs without retaining per-frame clocks.
+    uint64_t phase_targets=0, phase_delayed=0;
+    double phase_wait_ms=0;
+    // QPC ms, window frames, window QNN mean, baseline, EMA, watts,
+    // AC flag, consecutive hot votes, Hz cap, latest QNN ms, baseline samples.
+    std::vector<std::array<double,11>> governor_clock;
     double seen_callback=0, slot_work_ms=0;
     uint64_t slot_checks=0, slot_wakes=0, slot_prepared=0, slot_offers=0;
     uint64_t staged_pairs=0, staged_used=0;
@@ -21,6 +37,13 @@ struct HybridStats {
     bool isolated=false;
     int capture_priority=0;
     uint64_t blits=0,plain_draws=0,proxy_only=0;
+    AsyncVk::Clocks vk_clocks;
+    AsyncVk::Pacing vk_pacing{};
+    AsyncVk::ShadowStats shadow{};
+    uint64_t direct_bytes=0;
+    uint64_t vk_checks=0,vk_channels=0,vk_differences=0;
+    float vk_worst=0;
+    uint64_t vk_frames=0,vk_busy=0,vk_failed=0,vk_rebuilds=0;
     uint64_t overlap_frames=0, dx12_frames=0, dx12_bytes=0, dx12_pressure=0, direct_inputs=0;
     uint64_t frames = 0, submitted = 0, mapped = 0, skipped = 0, stale = 0, unedited = 0;
     uint64_t offers = 0, duplicate = 0, regional = 0, blocked = 0, masked = 0, copies = 0;
@@ -30,9 +53,24 @@ struct HybridStats {
     uint64_t camera_attempts=0,camera_fits=0;
     uint64_t faded=0, refined=0, phase_fits=0;
     uint64_t early_offers=0, early_wakes=0;
+    uint64_t dx12_grid_uploads=0, dx12_grid_reuses=0, dx12_host_grid_writes=0, identity_align_skips=0;
     std::string reason;
+    AsyncVk::DirectStats vk_direct{};
     Json report() const {
-        return {{"dx12_queue_ms",queue_rows},{"dx12_priority",queue_priority},
+        return {{"vk_dx_stages",vk_direct.dxTiming},{"vk_elapsed_ms",vk_direct.elapsedDraw},
+                {"vk_gate",{{"host_ms",vk_direct.hostCopyMs},{"grid_reuse",vk_direct.gridReuse},{"grid_writes",vk_direct.gridWrites},
+                           {"grid_upload",vk_direct.gridUpload},{"calls",vk_direct.gates},{"wait_ms",vk_direct.gateMs},{"reused",vk_direct.rebound},
+                           {"rescued",vk_direct.scanned},{"drained",vk_direct.drained},{"skipped",vk_direct.skipped},
+                           {"invalid",vk_direct.clocksInvalid},{"age",vk_direct.inputAge}}},
+                {"vk_present",{{"opportunities",vk_direct.opportunities},{"busy",vk_direct.busy},
+                               {"timeouts",vk_direct.timedOut},{"synced",vk_direct.synced},
+                               {"samples",vk_direct.clocks},{"misses",vk_direct.clockMiss},
+                               {"late",vk_direct.late},{"wait_ms",vk_direct.waited},
+                               {"sleep_ms",vk_direct.slept},{"period_ms",vk_direct.refreshMs}}},
+                {"vk_direct",{{"fence",vk_direct.fence},{"imports",vk_direct.imports},{"frames",vk_direct.frames},
+                              {"released",vk_direct.released},{"waits",vk_direct.waits},
+                              {"lanes",vk_direct.lanes},{"switches",vk_direct.switches},{"superseded",vk_direct.superseded},{"peak",vk_direct.peak},{"wait_ms",vk_direct.waitMs},{"sem_skipped",vk_direct.semSkipped},{"proxy_piggybacked",vk_direct.proxyPiggybacked},{"proxy_early",vk_direct.proxyEarly}}},
+                {"dx12_queue_ms",queue_rows},{"dx12_priority",queue_priority},
                 {"final_draw",{{"standard",final_draw.standard},{"specialized",final_draw.specialized},
                                {"entries",final_draw.entries},{"exits",final_draw.exits}}},
                 {"balance",{{"graphics",balance.graphics},{"compute",balance.compute},
@@ -48,13 +86,19 @@ struct HybridStats {
                             {"wait_ms",balance.wait_ms}}},
                 {"isolated_queue",isolated},{"capture_queue_priority",capture_priority},
                 {"blits",blits},{"plain_draws",plain_draws},{"proxy_only",proxy_only},
-                {"capture_clock_ms",capture_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
+                {"phase_targets",phase_targets},{"phase_delayed",phase_delayed},{"phase_wait_ms",phase_wait_ms},
+                {"api_calls",api_calls},{"capture_clock_ms",capture_clock},{"effect_clock_ms",effect_clock},{"early_selection_ms",early_selection_ms},{"governor_clock",governor_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
                 {"staged_pairs",staged_pairs},{"staged_used",staged_used},
                 {"slot_prepared",slot_prepared},{"slot_offers",slot_offers},{"slot_work_ms",slot_work_ms},
                 {"submission",{{"checks",window.checks},{"pending",window.pending},{"hot",window.hot},
                                {"delayed",window.delayed},{"splits",window.splits},{"misses",window.misses},
                                {"total_ms",window.total_ms},{"max_ms",window.max_ms}}},
+                {"vk_clocks",vk_clocks},{"vk_pacing",{{"bounded",vk_pacing.bounded},{"borrowed",vk_pacing.borrowed},{"forced",vk_pacing.forced},{"gpu_busy",vk_pacing.gpu_busy}}},
+                {"shadow",shadow},{"direct_bytes",direct_bytes},{"vk_checks",vk_checks},{"vk_channels",vk_channels},{"vk_differences",vk_differences},{"vk_max_abs",vk_worst},
+                {"vulkan_frames",vk_frames},{"vulkan_busy",vk_busy},{"vulkan_failed",vk_failed},{"vulkan_rebuilds",vk_rebuilds},
                 {"dx12_frames",dx12_frames},{"dx12_input_bytes",dx12_bytes},{"direct_inputs",direct_inputs},{"dx12_busy",dx12_pressure},{"frames", frames},
+                {"dx12_grid_uploads",dx12_grid_uploads},{"dx12_grid_reuses",dx12_grid_reuses},
+                {"dx12_host_grid_writes",dx12_host_grid_writes},{"identity_align_skips",identity_align_skips},
                 {"submitted", submitted},
                 {"mapped", mapped},
                 {"skipped", skipped},
@@ -73,7 +117,7 @@ struct HybridStats {
                 {"regional_rejects", blocked},
                 {"masked_cells", masked},
                 {"local_copies", copies},
-                {"checked_pairs", checked},
+                {"reference_ms",reference_ms},{"checked_pairs", checked},
                 {"different", mismatches},
                 {"samples", samples},
                 {"max_abs_error", worst},
@@ -99,6 +143,7 @@ struct LiveHybrid {
         Tex input, control;
         ComPtr<ID3D11Query> event;
         double stamp = 0, lead = -1;
+        bool worker=false;
     };
     struct Settings {
         int width, height, out_width, out_height, action, hdr;
@@ -115,6 +160,12 @@ struct LiveHybrid {
         std::vector<__fp16> data;
     };
     Dx12Hybrid* dx=nullptr;
+    AsyncVk* vk=nullptr;
+    int vk_slot=-1;
+    bool direct_pack=false;
+    Tex reference,reference_read;
+    Target reference_target;
+    bool compare_output=false;
     ID3D11Device* device;
     ID3D11DeviceContext* ctx;
     HybridStats& stats;
@@ -126,6 +177,29 @@ struct LiveHybrid {
     View flow_view;
     double sampled_at=0,dx_lead=-1;
     bool capture(ID3D11Texture2D* input,double stamp,double capture_lead,Dx12Hybrid::Lease* lease=nullptr) {
+        if(vk) {
+            compare_output=verify && (stats.vk_frames%31==0);
+            AsyncVk::MakeGrid makeGrid;
+            vk->inputWhite=white;
+            if(vk->captureProxy && !vk->trial.dxCompute) {
+                makeGrid=[&](ID3D11RenderTargetView* target,ID3D11Texture2D* grid) {
+                    Target dest=target;
+                    // WRL operator& clears a ComPtr for an out parameter.
+                    sample(input,stamp,capture_lead,std::addressof(dest));
+                    // Only diagnostics need a D3D11 view after external release.
+                    if(compare_output) ctx->CopyResource(compact.Get(),grid);
+                };
+            } else if(compare_output) sample(input,stamp,capture_lead);
+            AsyncVk::ReferenceSlots referenceSlots{};
+            if(verify) for(int i=0;i<3;++i) referenceSlots[i]=ring[i].control.Get();
+            vk_slot=vk->capture(input,cx,cy,verify?&referenceSlots:nullptr,makeGrid);
+            if(vk_slot<0) { ++stats.vk_busy; return false; }
+            ring[vk_slot].stamp=0;
+            sampled_at=stamp;
+            dx_lead=capture_lead;
+            if(!vk->direct) ++stats.copies;
+            return true;
+        }
         if(!dx) { sample(input,stamp,capture_lead); return true; }
         if(!dx->begin(input,cx,cy,lease)) {++stats.dx12_pressure;return false;}
         // Discard unread history only for the retired slot we just acquired.
@@ -167,7 +241,7 @@ struct LiveHybrid {
     uint64_t generation = 0, grid_version = 0;
     overlay_extras::ImageTuning uploaded_image{};
     float white = 0;
-    bool verify = false, ready = false, offered = false;
+    bool verify = false, ready = false, offered = false, worker_owned=false;
     double last = 0, lead = -1, stable_since = 0;
     double uploaded = 0;
     bool was_local = false;
@@ -197,7 +271,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -207,8 +281,12 @@ struct LiveHybrid {
         if (!compile)
             throw std::runtime_error("No D3DCompile");
         auto build = [&](const char* entry, const char* profile) {
+            const bool is_cs = profile[0]=='c';
             D3D_SHADER_MACRO defines[] = {{"HEXEN_LIVE", "1"},
-                {profile[0]=='c'?"HEXEN_COMPUTE_PROXY":nullptr,"1"}, {nullptr, nullptr}};
+                {is_cs?"HEXEN_COMPUTE_PROXY":nullptr,"1"},
+                {(is_cs && uma_proxy)?"HEXEN_UMA_PROXY":nullptr,"1"},
+                {(is_cs && compact_g2_only)?"HEXEN_COMPACT_G2_ONLY":nullptr,"1"},
+                {nullptr, nullptr}};
             ComPtr<ID3DBlob> shader, error;
             HRESULT hr = compile(
                 hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defines, nullptr, entry, profile,
@@ -233,9 +311,9 @@ struct LiveHybrid {
     }
     LiveHybrid(ID3D11Device* dev, ID3D11DeviceContext* c, HybridStats& counters, bool check,
                Shaders* cache=nullptr, Dx12Hybrid* renderer=nullptr,
-               int g1_w=320, int g1_h=192, int g2_w=384, int g2_h=224, DXGI_FORMAT out_fmt=format)
+               int g1_w=320, int g1_h=192, int g2_w=384, int g2_h=224, DXGI_FORMAT out_fmt=format, AsyncVk* vulkan=nullptr)
         : device(dev), ctx(c), stats(counters), verify(check) {
-        dx=renderer;
+        dx=renderer; vk=vulkan;
         if (dx) {
             g1_w = int(dx->grid1_w); g1_h = int(dx->grid1_h);
             g2_w = int(dx->grid2_w); g2_h = int(dx->grid2_h);
@@ -250,7 +328,7 @@ struct LiveHybrid {
         flow_h = (grid2_h + 15) / 16;
         if (grid2_w <= 0 || grid2_h <= 0 || (grid2_w % 8) || (has_first() && (grid1_w <= 0 || grid1_h <= 0 || (grid1_w % 8))))
             throw std::runtime_error("Hybrid grid dimensions must be 8-aligned");
-        if (dx) {
+        if (dx || (vk && !verify && (!vk->captureProxy || vk->trial.dxCompute))) {
             if (has_first()) first.resize(size_t(grid1_w) * grid1_h * 3);
             second.resize(size_t(grid2_w) * grid2_h * 3);
             guide.data.resize(size_t(grid2_w) * grid2_h * 4);
@@ -304,8 +382,14 @@ struct LiveHybrid {
         white = is_hdr() ? scale : 1.f;
         last = uploaded = last_mask_stamp = 0;
         uploaded_image = {};
-        offered = ready = awaiting_settle = false;
+        worker_owned = offered = ready = awaiting_settle = false;
         if (dx) dx->invalidate_grids();
+        if(vk && verify) {
+            reference=texture(w,h,D3D11_BIND_RENDER_TARGET);
+            reference_read=texture(w,h);
+            hr_check(device->CreateRenderTargetView(reference.Get(),nullptr,reference_target.ReleaseAndGetAddressOf()),
+                     "Vulkan parity target");
+        }
         cadence={}; predictor.clear();
         generated=nullptr;
         sampled_at=stable_since=uploaded_prediction=predicted_at=0;
@@ -344,14 +428,19 @@ struct LiveHybrid {
         ctx->PSSetShaderResources(0, 5, clear);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
     }
-    void sample(ID3D11Texture2D* input, double stamp, double capture_lead) {
+    void sample(ID3D11Texture2D* input, double stamp, double capture_lead, Target* dest=nullptr) {
         sampled_at=stamp;
         source.Reset();
         D3D11_TEXTURE2D_DESC desc{};
         input->GetDesc(&desc);
         D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx + width), UINT(cy + height), 1};
-        if (!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
+        // The verification reference may draw after external ownership
+        // transfer. Give only that diagnostic draw an independent source.
+        const bool private_reference=vk && vk->direct && compare_output;
+        if (private_reference || !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
             FAILED(device->CreateShaderResourceView(input, nullptr, &source))) {
+            if(vk && vk->direct && !private_reference)
+                throw std::runtime_error("Zero-copy WGC input is not shader readable");
             if (!owned) {
                 owned = texture(width, height, D3D11_BIND_SHADER_RESOURCE, output_fmt);
                 hr_check(device->CreateShaderResourceView(owned.Get(), nullptr, &owned_view),
@@ -362,7 +451,12 @@ struct LiveHybrid {
             ++stats.copies;
         }
         bool cropped = dx || source.Get() == owned_view.Get();
-        draw(compact_target, 1, {0, 0, 0, 0, cropped ? 0 : cx, cropped ? 0 : cy, 0, 0});
+        if(dest && !dest->Get()) throw std::runtime_error("Missing capture target");
+        draw(dest ? *dest : compact_target, 1, {0, 0, 0, 0, cropped ? 0 : cx, cropped ? 0 : cy, 0, 0});
+        if(vk) {
+            if(!compare_output) source.Reset();
+            return; // The renderer queues the compact handoff before releasing WGC.
+        }
         for (auto& slot : ring)
             if (!slot.stamp) {
                 ctx->CopyResource(slot.input.Get(), compact.Get());
@@ -382,6 +476,60 @@ struct LiveHybrid {
     }
     // Nonblocking, newest-ready handoff. Discard earlier completions only
     // after the current slot is mapped. Leave late slots alone.
+    // Row padding belongs to the larger grid. Widths are validated in the
+    // constructor. Both the presenter and timeline worker use the same lanes.
+    static void unpack(const void* data, size_t pitch, int w, int h, float* dest, bool& same) {
+        for(int y=0;y<h;++y) {
+            auto p=reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(data)+y*pitch);
+            auto q=dest+size_t(y)*w*3;
+            for (int x = 0; x < w; x += 8) {
+                auto v = vld4q_f16(p + 4 * x);
+                for (int half = 0; half < 2; ++half) {
+                    float32x4x3_t rgb;
+                    for (int k = 0; k < 3; ++k)
+                        rgb.val[k] = vcvt_f32_f16(half ? vget_high_f16(v.val[k]) : vget_low_f16(v.val[k]));
+                    auto dst = q + 3 * x + half * 12;
+                    if (same) {
+                        auto old = vld3q_f32(dst);
+                        auto equal = vceqq_f32(old.val[0], rgb.val[0]);
+                        for (int k = 1; k < 3; ++k)
+                            equal = vandq_u32(equal, vceqq_f32(old.val[k], rgb.val[k]));
+                        same = vminvq_u32(equal) != 0;
+                    }
+                    vst3q_f32(dst, rgb);
+                }
+            }
+        }
+    }
+    // One read of the mapped proxy. Preserve the exact packed comparison,
+    // including the alpha lane, signed zero and first-pass row padding.
+    static void unpackTracked(const void* data,int stride,int w,int h,float* dest,uint16_t* prior,bool& same) {
+        const auto* src=static_cast<const __fp16*>(data);
+        for(int y=0;y<h;++y) for(int x=0;x<stride;x+=8) {
+            auto p=src+4*(y*stride+x);
+            auto old=prior+4*(y*stride+x);
+            auto v=vld4q_f16(p);
+            if(same) {
+                auto prev=vld4q_u16(old);
+                auto eq=vdupq_n_u16(0xffff);
+                for(int k=0;k<4;++k)
+                    eq=vandq_u16(eq,vceqq_u16(prev.val[k],vreinterpretq_u16_f16(v.val[k])));
+                same=vminvq_u16(eq)!=0;
+            }
+            if(!same) {
+                uint16x8x4_t bits;
+                for(int k=0;k<4;++k) bits.val[k]=vreinterpretq_u16_f16(v.val[k]);
+                vst4q_u16(old,bits);
+            }
+            if(x>=w) continue;
+            for(int half=0;half<2;++half) {
+                float32x4x3_t rgb;
+                for(int k=0;k<3;++k)
+                    rgb.val[k]=vcvt_f32_f16(half?vget_high_f16(v.val[k]):vget_low_f16(v.val[k]));
+                vst3q_f32(dest+(y*w+x)*3+half*12,rgb);
+            }
+        }
+    }
     bool poll(universal_teacher::UniversalTeacherEngine& a, universal_teacher::UniversalTeacherEngine& b,
               returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
         return poll(&a, b, pool, rate, work);
@@ -390,7 +538,18 @@ struct LiveHybrid {
               returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
         Slot* found = nullptr;
         D3D11_MAPPED_SUBRESOURCE m{};
-        if(dx) {
+        if(vk) {
+            for(int i=0;i<3;++i) {
+                auto& s=ring[i];
+                if(!s.stamp || (found && s.stamp<=found->stamp)) continue;
+                if(auto data=vk->completed(i)) {
+                    found=&s;
+                    m.pData=data;
+                    m.RowPitch=compact_w*8;
+                }
+            }
+            if(!found) return false;
+        } else if(dx) {
             // A switch may leave different fences in flight. A larger value
             // on the other timeline never authorizes a readback.
             const auto direct=dx->selection || !dx->compute ? dx->retired() : 0;
@@ -443,33 +602,20 @@ struct LiveHybrid {
             }
             change/=std::max(1,n);
         }
-        for (int y = 0; y < compact_h; ++y) {
-            const bool is_p1 = has_first() && y < grid1_h;
-            int w = is_p1 ? grid1_w : grid2_w;
-            const auto* p = (const __fp16*)((const BYTE*)m.pData + y * m.RowPitch);
-            auto* q = is_p1 ? first.data() + size_t(y) * grid1_w * 3 : second.data() + size_t(y - grid1_h) * grid2_w * 3;
-            for (int x = 0; x < w; x += 8) {
-                auto v = vld4q_f16(p + 4 * x);
-                for (int half = 0; half < 2; ++half) {
-                    float32x4x3_t rgb;
-                    for (int k = 0; k < 3; ++k)
-                        rgb.val[k] = vcvt_f32_f16(half ? vget_high_f16(v.val[k]) : vget_low_f16(v.val[k]));
-                    auto dst = q + 3 * x + half * 12;
-                    if (same) {
-                        auto old = vld3q_f32(dst);
-                        auto equal = vceqq_f32(old.val[0], rgb.val[0]);
-                        for (int k = 1; k < 3; ++k)
-                            equal = vandq_u32(equal, vceqq_f32(old.val[k], rgb.val[k]));
-                        same = vminvq_u32(equal) != 0;
-                    }
-                    vst3q_f32(dst, rgb);
-                }
-            }
-        }
-        if(!dx) ctx->Unmap(found->input.Get(), 0);
+        const bool worker=vk && found->worker;
+        if(has_first() && (!worker || verify))
+            unpack(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same);
+        unpack(static_cast<const BYTE*>(m.pData)+size_t(grid1_h)*m.RowPitch,
+               m.RowPitch,grid2_w,grid2_h,second.data(),same);
+        // An ownership switch needs a complete input even on a static scene.
+        if(worker_owned!=worker) same=false;
+        worker_owned=worker;
+        if(!dx && !vk) ctx->Unmap(found->input.Get(), 0);
         if (verify) {
-            auto status = ctx->Map(found->control.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+            const double begin=Dx12QueueTrace::clock_ms();
+            auto status = ctx->Map(found->control.Get(), 0, D3D11_MAP_READ, vk ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
             hr_check(status, "Hybrid control map");
+            const double mapped=Dx12QueueTrace::clock_ms();
             if (is_hdr()) {
                 if (has_first() && a)
                     a->downsample_proxy_pair_rgba16f((const BYTE*)m.pData, m.RowPitch, check1, b, check2, 1.f / white, pool);
@@ -481,7 +627,10 @@ struct LiveHybrid {
                 else
                     b.downsample_proxy((const BYTE*)m.pData, m.RowPitch, check2, pool);
             }
+            const double built=Dx12QueueTrace::clock_ms();
             ctx->Unmap(found->control.Get(), 0);
+            stats.reference_ms.push_back({mapped-begin,built-mapped});
+            const auto before=stats.mismatches;
             auto compare = [&](const auto& lhs, const auto& rhs) {
                 if (lhs.size() != rhs.size())
                     throw std::runtime_error("Hybrid grid mismatch");
@@ -493,6 +642,10 @@ struct LiveHybrid {
             };
             if (has_first()) compare(first, check1);
             compare(second, check2);
+            if(vk && stats.mismatches!=before)
+                std::fprintf(stderr,"[vk-check] frame=%llu slot=%d extent=%dx%d different=%llu\n",
+                    (unsigned long long)stats.vk_frames,int(found-ring),width,height,
+                    (unsigned long long)(stats.mismatches-before));
             ++stats.checked;
         }
         last = found->stamp;
@@ -510,6 +663,9 @@ struct LiveHybrid {
             if (offered) ++stats.deferred;
         } else {
             ++stats.duplicate;
+            // With worker pickup no capture-thread offer sets this bit.
+            // Let repeated frames reach the normal idle-power check.
+            if(worker) offered=true;
             // A stopped camera may have landed on a skipped image. Offer it once.
             if (awaiting_settle && last-stable_since>=45) {
                 cadence.urgent=true;
@@ -532,12 +688,43 @@ struct LiveHybrid {
         ++stats.dx12_frames;
         ++stats.frames;
     }
+    // Publish only after submission. A target change between finish and
+    // Present must never make the preceding contents look like a new proxy.
+    void vk_input_stamp(bool worker) {
+        ring[vk_slot].worker=worker;
+        ring[vk_slot].stamp=sampled_at;
+        ring[vk_slot].lead=dx_lead;
+    }
+    void vk_presented(bool worker) {
+        if(last!=sampled_at) vk_input_stamp(worker);
+        ++stats.submitted;
+        ++stats.vk_frames;
+        if(!compare_output) return;
+        auto actual=static_cast<const __fp16*>(vk->checked_output());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        hr_check(ctx->Map(reference_read.Get(),0,D3D11_MAP_READ,0,&m),"Map reference");
+        bool invalid=false;
+        for(int y=0;y<height;y+=7) {
+            auto expected=reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(m.pData)+m.RowPitch*y);
+            for(int x=(y/7)%11;x<width;x+=11) for(int c=0;c<4;++c) {
+                float value=actual[(size_t(y)*width+x)*4+c];
+                float error=std::abs(value-float(expected[4*x+c]));
+                invalid|=!std::isfinite(error) || (c==3 && value!=1.f);
+                stats.vk_worst=std::max(stats.vk_worst,error);
+                stats.vk_differences+=error>.002f;
+                ++stats.vk_channels;
+            }
+        }
+        ctx->Unmap(reference_read.Get(),0);
+        if(invalid) throw std::runtime_error("Invalid Vulkan output");
+        ++stats.vk_checks;
+    }
     template <class Match>
     void finish(ID3D11Texture2D* back, const universal_teacher::PublishedEffect* effect, Match& match,
                 float strength, int lock, bool regions, bool hud, double now, double period,
                 double work=0, bool local_motion=false, Target target={},IDXGISwapChain1* chain=nullptr,
                 overlay_extras::ImageTuning image={}, int split_mode=0, int split_x=0) {
-        if (!dx && !target)
+        if (!dx && !vk && !target)
             hr_check(device->CreateRenderTargetView(back, nullptr, &target), "Hybrid output");
         float age_weight = 1.f;
         if (match.accept && effect && effect->capture_ms>=cadence.cut_at) {
@@ -549,13 +736,14 @@ struct LiveHybrid {
             } else if (age_weight<1) ++stats.faded;
         } else
             match.accept = false;
+        bool direct_dx12_pack = false;
         if (match.accept) {
             const int gw = grid2_w, gh = grid2_h;
             auto row = [&](int y, bool colors) {
                 auto p = colors ? effect->proxy.data() : (generated ? generated->data() : effect->edit.data());
                 return match.motion ? match.motion->row(p, y, gw * 3, colors) : p + size_t(y) * gw * 3;
             };
-            if (regions) {
+            if (regions && !match.identity_match) {
                 if (!guard.build([&](int y) { return row(y, true); }, second.data(), gw, gh, match.dx,
                                  match.dy)) {
                     match.accept = false;
@@ -568,7 +756,24 @@ struct LiveHybrid {
                                  !(uploaded_image == image))) {
                 const bool tuned = image.active();
                 if (tuned) tune_scratch.resize(size_t(gw) * 4 + 32);
+                if (!++grid_version) ++grid_version;
+                auto* packed_edit=edit.data.data();
+                auto* packed_guide=guide.data.data();
+                if(vk && direct_pack) {
+                    auto dst=vk->pack_target(grid_version,{packed_guide,packed_edit});
+                    packed_edit=static_cast<__fp16*>(dst.edit);
+                    packed_guide=static_cast<__fp16*>(dst.guide);
+                    stats.direct_bytes+=uint64_t(gw)*gh*16;
+                } else if (dx && dx->grid_ring && !dx->host_grid && dx->grid_pitch == UINT(gw * 8)) {
+                    if (BYTE* dst = dx->pack_target(grid_version)) {
+                        packed_edit = reinterpret_cast<__fp16*>(dst);
+                        packed_guide = reinterpret_cast<__fp16*>(dst + dx->grid_bytes);
+                        direct_dx12_pack = true;
+                        stats.direct_bytes += uint64_t(gw) * gh * 16;
+                    }
+                }
                 const float* base_edit = generated ? generated->data() : effect->edit.data();
+                const bool unit_alpha = !regions || match.identity_match;
                 for (int y = 0; y < gh; ++y) {
                     const float* g = row(y, true);
                     const float* e = nullptr;
@@ -588,19 +793,18 @@ struct LiveHybrid {
                             a.val[k] = vcvt_f16_f32(ed.val[k]);
                             b.val[k] = vcvt_f16_f32(gd.val[k]);
                         }
-                        b.val[3] = regions ? guard.alpha(pos) : vdup_n_f16(1.f);
-                        vst4_f16(edit.data.data() + 4 * pos, a);
-                        vst4_f16(guide.data.data() + 4 * pos, b);
+                        b.val[3] = unit_alpha ? vdup_n_f16(1.f) : guard.alpha(pos);
+                        vst4_f16(packed_edit + 4 * pos, a);
+                        vst4_f16(packed_guide + 4 * pos, b);
                     }
                 }
-                if(!dx) ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, edit.data.data(), gw * 8, 0);
-                if(!dx) ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, guide.data.data(), gw * 8, 0);
+                if(!dx && (!vk || verify)) ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, packed_edit, gw * 8, 0);
+                if(!dx && (!vk || verify)) ctx->UpdateSubresource(guide.texture.Get(), 0, nullptr, packed_guide, gw * 8, 0);
                 uploaded_prediction=predicted_at;
                 uploaded = effect->capture_ms;
                 uploaded_image = image;
                 was_local = match.motion != nullptr;
                 last_mask_stamp = stable_since;
-                if (!++grid_version) ++grid_version;
             }
         }
         if (!match.accept) {
@@ -613,11 +817,27 @@ struct LiveHybrid {
                        age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)};
         const bool refine=match.accept && regions && local_motion && sampled_at>last;
         if(refine) ++stats.refinements;
-        if(dx) {
+        if(vk) {
+            AsyncVk::Frame f{width,height,width,height,match.accept?7:0,1,white,1,
+                pose.dx,pose.dy,pose.gain,pose.age,0,0,lock,pose.regional|(refine?4:0),
+                grid1_w,grid1_h,grid2_w,grid2_h,split_x,split_mode,{}};
+            if(compare_output) {
+                if(refine) { draw(flow_target,2,pose); pose.regional|=4; }
+                draw(reference_target,match.accept?7:0,pose,split_mode,split_x);
+                ctx->CopyResource(reference_read.Get(),reference.Get());
+                f.pad[0]=1;
+            }
+            vk->render(f,guide.data.data(),edit.data.data(),grid_version);
+        } else if(dx) {
             int slot=dx->pending;
             dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
-                       pose,match.accept,refine,edit.data.data(),guide.data.data(),false,nullptr,
-                       grid_version,split_x,split_mode);
+                       pose,match.accept,refine,
+                       direct_dx12_pack?nullptr:edit.data.data(),
+                       direct_dx12_pack?nullptr:guide.data.data(),
+                       false,nullptr,grid_version,split_x,split_mode);
+            stats.dx12_grid_uploads = dx->grid_uploads;
+            stats.dx12_grid_reuses = dx->grid_reuses;
+            stats.dx12_host_grid_writes = dx->host_grid_writes;
             // Event is a hint only. poll() rechecks the completed fence.
             if(wake && wake_queue && FAILED(dx->proxy_fence(slot)->SetEventOnCompletion(dx->ring[slot].proxy,wake)))
                 wake_queue.Reset();

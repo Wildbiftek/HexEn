@@ -1,0 +1,364 @@
+"""Run the actual Async player with generated or foreground content, saving numeric telemetry only."""
+import argparse
+from contextlib import contextmanager, nullcontext
+import ctypes
+import hashlib
+import json
+import subprocess
+import time
+from scripts.async_vulkan import ROOT, PLAYER, OUT
+from scripts import fidelity_control as fc
+from scripts.pace_dx11 import fixture, graphics_producer, graphics_window
+from scripts.pace_game import power_samples, save_energy, foreground, focused_target
+from scripts.qnn_game_trace import GameTrace, build_client
+from scripts.motion_shadow import SHADOW_MODES, shadow_stats
+from scripts.async_schedules import (duel_jobs, DX12_MODES, DX12_TRIALS, BRIDGE, WGC_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_GPU, ON12_MODES, THREE_BUFFERS, ZERO_MODES, CAPTURE_AHEAD, CAPTURE_MODES, CADENCE_MODES, LATE_MODES, PACING_MODES, BATCH_MODES, CLOCK_MODES, TRIM_MODES,
+                                     check_cadence, pacing_stats)
+
+COOP_TRIALS={
+    "cap5":("--align-cap-ms","5.0"),
+    "idskip":("--identity-align-skip",),
+    "uma":("--dx12-uma-proxy",),
+    "ring":("--dx12-grid-ring",),
+    "host-grid":("--dx12-host-grid",),
+    "slack":("--slack-eco",),
+    "slipstream":("--pass1-slipstream",),
+    "p1-combo":("--dx12-uma-proxy","--dx12-host-grid","--identity-align-skip","--slack-eco"),
+}
+
+PICKUP_MODES=("pickup","second","compute",*(m for m in LATE_MODES if m not in CADENCE_MODES))
+
+
+def executable(mode):
+    if mode in PICKUP_MODES or mode in CADENCE_MODES:
+        mode="prime"
+    if mode in ("fragment","ahead","prime"):
+        return OUT/mode/PLAYER.name
+    return OUT/"typed"/PLAYER.name if mode.startswith("typed") else PLAYER
+
+
+@contextmanager
+def generated_source(target, path, args):
+    addon=getattr(args,"addon",None)
+    cmd=([target,str(args.calls),str(args.loops),str(args.seconds+20)] if addon else
+         [target,"timed-probe","2880","1800","0","0",str(args.source_interval),"1",str(args.load)])
+    if addon and args.plain:
+        cmd.append("plain")
+    with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,cwd=target.parent if addon else None) as card:
+        hwnd = 0
+        try:
+            hwnd = int(card.stdout.readline())
+            time.sleep(1.5 if addon else .45)
+            if addon and not foreground(hwnd,card.pid):
+                user=ctypes.WinDLL("user32")
+                owner=ctypes.c_ulong()
+                user.GetWindowThreadProcessId(ctypes.c_void_p(hwnd),ctypes.byref(owner))
+                if card.poll() is not None or owner.value!=card.pid:
+                    raise RuntimeError("Synthetic DX12 window closed during startup")
+                user.SetForegroundWindow(ctypes.c_void_p(hwnd))
+                deadline=time.monotonic()+6
+                while not foreground(hwnd,card.pid):
+                    if time.monotonic()>deadline:
+                        raise RuntimeError("Generated DX12 window could not gain focus")
+                    time.sleep(.1)
+            yield hwnd, card
+        finally:
+            if hwnd and card.poll() is None:
+                ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd),0x10,0,0)
+            try:
+                raw,_=card.communicate(timeout=8)
+            except subprocess.TimeoutExpired:
+                card.kill()
+                card.wait()
+                raise
+    if card.returncode:
+        raise RuntimeError("Producer failure")
+    path.with_suffix(".source.txt").write_text(raw,encoding="ascii")
+
+
+@contextmanager
+def game_source(path, args):
+    # Only a selected foreground process. Never resize, close or activate it.
+    hwnd=focused_target(args.pid,30)
+    trace=GameTrace(args.pid,path.with_suffix(".game.csv"),present_mode=True)
+    try:
+        trace.start(args.seconds+5)
+        time.sleep(.6)
+        if not foreground(hwnd,args.pid):
+            raise RuntimeError("Focus lost during startup")
+        yield hwnd,None
+    finally:
+        trace.stop()
+    if trace.reason or not foreground(hwnd,args.pid):
+        raise RuntimeError("Incomplete game trace or focus loss")
+
+
+@contextmanager
+def graphics_load(path, args):
+    """A separate process keeps rendering even when the captured producer slows."""
+    if not args.graphics:
+        yield
+        return
+    if args.pid:
+        raise ValueError("Offscreen load is synthetic-only")
+    cmd=[graphics_producer(),"--mode","dx12-gfx","--depth","2",
+         "--chunks",str(args.graphics),"--seconds",str(args.seconds+4)]
+    if args.groups:
+        cmd.extend(["--cooperative","--window",str(args.window),"--rate",str(args.rate)])
+    with subprocess.Popen(cmd,stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW) as gpu:
+        try:
+            yield
+            raw,_=gpu.communicate(timeout=8)
+            if gpu.returncode:
+                raise RuntimeError("Graphics load failed")
+        finally:
+            if gpu.poll() is None:
+                gpu.kill()
+    begin,end,hz,batches,checksum=graphics_window(raw,args.graphics,bool(args.groups))
+    producer=json.loads(raw.split(b"\n",1)[1])
+    if producer.get("window",0)!=args.window or producer.get("rate",0)!=args.rate:
+        raise ValueError("Wrong cooperative window")
+    session=json.loads(path.read_bytes())
+    lo,hi=session["qpc_window"]
+    if not (hz==session["qpc_frequency"] and begin<=lo+hz and end>=hi-hz and batches>0):
+        raise ValueError("Graphics load did not cover the scored interval")
+    path.with_suffix(".load.json").write_text(json.dumps(dict(start=begin,end=end,hz=hz,
+        batches=batches,checksum=checksum,window=args.window,rate=args.rate,chunks=args.graphics,cooperative=bool(args.groups))),encoding="utf8")
+
+
+def run(target, env, path, args, mode, power):
+    source=game_source(path,args) if args.pid else generated_source(target,path,args)
+    with source as (hwnd, card):
+        exe=executable(mode)
+        cmd = [exe,"--config",fc.bundle("b"),"--hwnd",str(hwnd),"--always-visible","--no-prefs",
+               "--hide-menu","--no-auto-preset","--threads","8","--async","--native","--local-motion",
+               "--capture","wgc","--preset",args.preset,"--session-seconds",str(args.seconds),
+               "--session-log",path,"--share-cpu","--presentation","dx12" if mode in DX12_MODES else "vulkan","--hdr","on"]
+        cmd.append("--async-events")
+        if getattr(args,"addon",None):
+            cmd.extend(["--cooperative-rendering",args.addon.split("-")[0]])
+            if args.addon.endswith("-eco"):
+                cmd.extend(["--rpc-polling-us","250"])
+            if args.addon.endswith("-phase"):
+                cmd.append("--refresh-lock")
+            if "-" in args.addon:
+                cmd.extend(COOP_TRIALS.get(args.addon.split("-",1)[1],()))
+        if mode in DX12_TRIALS:
+            cmd.extend(DX12_TRIALS[mode])
+        if mode in THREE_BUFFERS:
+            cmd.extend(["--wgc-buffers","3"])
+        if mode in PICKUP_MODES:
+            cmd.append("--vk-pickup")
+            if mode in LATE_MODES:
+                cmd.append("--vk-select")
+                smooth,admit=PACING_MODES.get(mode,(False,False))
+                if mode in ZERO_MODES:
+                    cmd.append("--vk-zero-copy")
+                cmd.extend("--vk-"+option for option in WGC_TRIALS.get(mode,()))
+                predict,refresh=PRESENT_MODES.get(mode,(False,False))
+                if predict:
+                    cmd.append("--vk-predict-present")
+                if refresh:
+                    cmd.append("--vk-refresh")
+                if mode in ZERO_GPU:
+                    cmd.append("--vk-capture-ahead")
+                    if mode in INPUT_LANES:
+                        cmd.extend(["--vk-lane",mode.split("-")[1]])
+                if mode in ON12_MODES:
+                    cmd.append("--vk-capture-on12")
+                if mode in BRIDGE:
+                    cmd.append("--vk-dx-compute")
+                    cmd.extend("--vk-"+name for name in BRIDGE[mode])
+                if mode in CAPTURE_MODES:
+                    cmd.append("--vk-capture-proxy")
+                    if mode=="capture-hint":
+                        cmd.append("--vk-capture-hint")
+                    if mode.startswith("capture-split"):
+                        cmd.append("--vk-capture-split")
+                    if mode in CAPTURE_AHEAD:
+                        cmd.append("--vk-capture-ahead")
+                if mode in BATCH_MODES:
+                    cmd.append("--vk-batch")
+                if mode in CLOCK_MODES:
+                    cmd.append("--vk-clocks")
+                if mode in TRIM_MODES:
+                    cmd.append("--vk-trim")
+                if smooth:
+                    cmd.append("--vk-smooth")
+                if admit:
+                    cmd.append("--vk-admit")
+                if mode in PACK_MODES:
+                    cmd.append("--vk-pack")
+                if mode in ("hpm","packed-hpm"):
+                    cmd.append("--vk-hpm")
+            elif mode!="pickup":
+                cmd.extend(["--vk-lane",mode])
+        if mode in CADENCE_MODES:
+            cmd.extend(["--effect-rate",CADENCE_MODES[mode]])
+            if mode in LATE_MODES:
+                cmd.append("--vk-select")
+        if mode in SHADOW_MODES:
+            cmd.extend(["--vk-shadow",SHADOW_MODES[mode]])
+            if mode.startswith("shadow-window"):
+                cmd.append("--vk-window")
+        if mode.endswith("-eco"):
+            cmd.extend(["--rpc-polling-us","250"])
+        if args.verify:
+            cmd.append("--vk-verify")
+        if "staged" in mode:
+            cmd.append("--vk-staged")
+        if "late" in mode:
+            cmd.append("--vk-late")
+        with graphics_load(path,args), path.with_suffix(".log").open("wb") as log, subprocess.Popen(
+                cmd, cwd=ROOT, env=env, stdout=log,stderr=subprocess.STDOUT) as player:
+            trace = GameTrace(player.pid,path.with_suffix(".csv"),present_mode=True)
+            try:
+                trace.start(args.seconds)
+                if args.resize:
+                    # Move only our own generated producer. No desktop or game control.
+                    user=ctypes.WinDLL("user32")
+                    owner=ctypes.c_ulong()
+                    for delay,w,h in ((5,1920,1200),(3,2880,1800)):
+                        time.sleep(delay)
+                        user.GetWindowThreadProcessId(ctypes.c_void_p(hwnd),ctypes.byref(owner))
+                        if card.poll() is not None or owner.value!=card.pid:
+                            raise RuntimeError("Fixture no longer present")
+                        if not user.SetWindowPos(ctypes.c_void_p(hwnd),0,0,0,w,h,0x14):
+                            raise RuntimeError("Fixture resize failed")
+                if args.pid or getattr(args,"addon",None):
+                    deadline=time.monotonic()+args.seconds+45
+                    while player.poll() is None:
+                        if not foreground(hwnd,args.pid or card.pid) or time.monotonic()>deadline:
+                            raise RuntimeError("Focus lost or player timed out")
+                        time.sleep(.05)
+                if player.wait(timeout=args.seconds+45):
+                    raise RuntimeError(f"Player failed ({player.returncode:#x}), see {path.stem}.log")
+            finally:
+                if player.poll() is None:
+                    player.kill()
+                trace.stop()
+    session=json.loads(path.read_bytes())
+    save_energy(path,session,power)
+    h=session["hybrid"]
+    o=session["overall"]
+    count=session["overlap_frames"] if mode in DX12_MODES else h["vulkan_frames"]
+    if (not count or count!=h["frames"] or h["cpu_frames"] or h["vulkan_failed"]
+            or not session["config"]["hdr_active"] or not o["fresh_corrections"]
+            or session["capture"]["actual"]!="Window WGC" or session["dx12_failed"]
+            or not session["config"]["local_motion"] or not h["gpu_refinements"]
+            or args.preset!=session["config"]["preset"]
+            or (mode.endswith("-eco") and (session["config"]["rpc_polling_us"]!=250
+                or session["config"]["use_preset_polling"]))):
+        raise ValueError("Unqualified path in "+path.stem)
+    if mode in PICKUP_MODES:
+        if (session.get("vk_select",False)!=(mode in LATE_MODES)
+                or session.get("vk_hpm",False)!=(mode in ("hpm","packed-hpm"))
+                or session.get("vk_pack",False)!=(mode in PACK_MODES)
+                or bool(h.get("direct_bytes"))!=(mode in PACK_MODES)):
+            raise ValueError("Unexpected correction selection or tile memory")
+        if session["vk_lane"]!=(INPUT_LANES.get(mode,0)):
+            raise ValueError("Wrong Vulkan input queue")
+        pickup=session["async_handoff"]["vk_pickup"]
+        print("worker pickup",pickup["accepted"],pickup["duplicates"],pickup["stale"],flush=True)
+        if not pickup["accepted"] or pickup["accepted"]!=h["offers"] or h["early_offers"]:
+            raise ValueError("Expected all neural inputs from the Vulkan worker")
+    if bool(h.get("vk_clocks"))!=(mode in CLOCK_MODES):
+        raise ValueError("Unexpected GPU timestamp path")
+    pacing_stats(session,mode)
+    check_cadence(session,mode)
+    stats=shadow_stats(session,mode)
+    if stats:
+        print("shadow",stats,flush=True)
+    if args.resize and h["vulkan_rebuilds"]<3:
+        raise ValueError("Did not recreate both extents")
+    if args.verify:
+        if (mode in ZERO_GPU or mode in BRIDGE) and h["local_copies"]!=h["vk_checks"]:
+            raise ValueError("Unexpected full-frame copy beyond reference checks")
+        print("output check",h["vk_checks"],h["vk_channels"],h["vk_differences"],h["vk_max_abs"],flush=True)
+        if h["vk_checks"]<2 or h["vk_differences"]:
+            raise ValueError("Output parity failed")
+        print("proxy check",h["checked_pairs"],h["samples"],h["different"],h["max_abs_error"],flush=True)
+        if not h["samples"] or h["max_abs_error"]>.002 or ((mode in ZERO_GPU or mode in BRIDGE) and h["different"]):
+            raise ValueError("Proxy mismatch")
+    print(path.stem,h["vulkan_frames"],session["overlap_frames"],h["early_offers"],
+          o["fresh_corrections_per_s"],o["fresh_age_p95_ms"],flush=True)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--modes",nargs="+",choices=["vulkan","fragment","ahead","prime",*PICKUP_MODES,*CADENCE_MODES,"vulkan-eco",*DX12_MODES,"typed","typed-eco","staged","staged-late","shared-late"],default=["dx12","vulkan"])
+    parser.add_argument("--seconds",type=int,default=15,choices=range(4,101))
+    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9))
+    parser.add_argument("--source-interval",type=int,default=1,choices=(1,2,3,4),
+                        help="Generated DX11 producer refresh intervals per Present")
+    parser.add_argument("--graphics",type=int,choices=(1,4,16),help="Add independent DX12 draws to the generated window test")
+    parser.add_argument("--compare-unbounded",action="store_true",help="Pair each group count with the whole-batch control")
+    parser.add_argument("--window",type=int,choices=range(9),default=0,help="Bound in-flight producer groups (0 leaves whole batches queued)")
+    parser.add_argument("--rate",type=int,choices=range(241),default=0,metavar="HZ",help="Fixed synthetic batches per second (0 saturates)")
+    parser.add_argument("--groups",type=int,choices=(1,2,4,8,16,32),nargs="+",
+                        help="Submit the same 32 DX12 lists in different group counts, synthetic only")
+    parser.add_argument("--preset",default="2x_320_384")
+    parser.add_argument("--pid",type=int,help="Optional foreground game process instead of the generated window")
+    parser.add_argument("--scheduler",action="store_true",
+                        help="Request one Windows GPU-only ETW session for this player and foreground PID (150 s)")
+    parser.add_argument("--once",action="store_true")
+    parser.add_argument("--verify",action="store_true")
+    parser.add_argument("--resize",action="store_true")
+    args=parser.parse_args()
+    if args.scheduler:
+        if not args.pid or "zero-compute-host-time" not in args.modes:
+            parser.error("Scheduler correlation requires a game PID and zero-compute-host-time")
+        if (args.seconds+5)*len(args.modes)*(1 if args.once else 2)>120:
+            parser.error("Shorten the comparison to fit the bounded scheduler trace")
+    if args.pid and ("zero-gfx-high" in args.modes or any("high-compute" in WGC_TRIALS.get(m, ()) for m in args.modes)):
+        parser.error("High priority is restricted to generated tests")
+    if any(SHADOW_MODES.get(m)=="fixtures" for m in args.modes) and not args.verify:
+        parser.error("Use --verify for generated shadow fixtures")
+    if args.pid is not None and (args.pid<=0 or args.resize or args.verify or args.graphics or args.load!=3 or args.source_interval!=1):
+        parser.error("Game runs are timing-only and cannot resize, verify pixels or add load")
+    if args.compare_unbounded and not args.window:
+        parser.error("Choose a positive --window to compare")
+    if (args.window or args.rate) and not args.groups:
+        parser.error("Producer limits require --groups")
+    if args.groups and (args.graphics or args.pid or args.verify or args.resize or len(set(args.groups))!=len(args.groups)):
+        parser.error("Use distinct cooperative groups in generated timing runs only")
+    if (args.graphics or args.groups) and not 10<=args.seconds<=50:
+        parser.error("Graphics pressure requires 10 to 50 seconds")
+    if args.resize and args.seconds<13:
+        parser.error("Use at least 13 seconds for resize tests")
+    if (args.verify or args.resize) and any(m in DX12_MODES for m in args.modes):
+        parser.error("Vulkan proxy verification requires Vulkan-only runs")
+    if len({CADENCE_MODES.get(m,"full") for m in args.modes})>1:
+        parser.error("Compare a single effect cadence per run")
+    if len(set(args.modes))!=len(args.modes):
+        parser.error("Duplicate modes")
+    out=OUT/str(time.time_ns())
+    out.mkdir(parents=True)
+    builds = {name: hashlib.sha256(executable(name).read_bytes()).hexdigest() for name in args.modes}
+    (out/"plan.json").write_text(json.dumps(dict(vars(args), player_sha256=builds)),encoding="utf8")
+    print(out.relative_to(ROOT),flush=True)
+    target=None if args.pid else fixture()
+    build_client(present_mode=True)
+    env=fc.sdk_htp_environment(fc.resolve_runtime_sdk()[0])
+    if args.resize:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    scheduler=nullcontext()
+    if args.scheduler:
+        from scripts.collect_scheduler import live_gpu
+        scheduler=live_gpu(out/"scheduler.csv",args.pid,async_player=True)
+    jobs=list(duel_jobs(vars(args)))
+    if args.groups:
+        graphics_producer()
+    with fc.device(),scheduler,power_samples(out,True) as power:
+        for i in range(1 if args.once else 2):
+            for mode,group,window,label in jobs[::-1 if i else 1]:
+                args.window=window
+                if group:
+                    args.graphics=group
+                if hashlib.sha256(executable(mode).read_bytes()).hexdigest()!=builds[mode]:
+                    raise ValueError("Player changed during comparison")
+                run(target,env,out/f"{i}-{label}.json",args,mode,power)
+
+
+if __name__=="__main__":
+    main()

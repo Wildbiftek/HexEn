@@ -29,7 +29,7 @@ struct Pose {
     float x, y, gain, age;
     int cx, cy, lock, regional;
 };
-int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false) {
+int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false) {
     auto check = Dx12Hybrid::check;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -44,9 +44,13 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     check(dx->GetAdapter(&a), "adapter");
     ComPtr<IDXGIFactory2> factory;
     check(a->GetParent(IID_PPV_ARGS(&factory)), "factory");
-    auto compile = [](const char *entry, const char *profile) {
+    const bool compact_g2_only = uma_proxy && !alternate;
+    auto compile = [uma_proxy, compact_g2_only](const char *entry, const char *profile) {
         D3D_SHADER_MACRO defs[] = {{"HEXEN_LIVE", "1"}, {"HEXEN_REPLAY_WARP", "1"},
-                                  {profile[0]=='c'?"HEXEN_COMPUTE_PROXY":nullptr,"1"}, {nullptr, nullptr}};
+                                  {profile[0]=='c'?"HEXEN_COMPUTE_PROXY":nullptr,"1"},
+                                  {(profile[0]=='c' && uma_proxy)?"HEXEN_UMA_PROXY":nullptr,"1"},
+                                  {(profile[0]=='c' && compact_g2_only)?"HEXEN_COMPACT_G2_ONLY":nullptr,"1"},
+                                  {nullptr, nullptr}};
         ComPtr<ID3DBlob> code, err;
         Dx12Hybrid::check(
             D3DCompile(hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defs, nullptr, entry,
@@ -63,7 +67,10 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     auto final_ps=final_shader?compile("psFinal","ps_5_0"):ComPtr<ID3DBlob>{};
     hexen::ProxyRouter::Stats balance;
     Dx12Hybrid gpu(a.Get(), d.Get(), ctx.Get(), w, h, vs.Get(), ps.Get(),queue.Get(),false,isolate,cs.Get(),
-                   alternate?&balance:nullptr,finish.Get(),320,192,384,224,Dx12Hybrid::kGridFmt,final_ps.Get());
+                   alternate?&balance:nullptr,finish.Get(),320,192,384,224,Dx12Hybrid::kGridFmt,final_ps.Get(),
+                   uma_proxy,grid_ring,host_grid);
+    if (grid_ring && !gpu.grid_ring) return 30;
+    if (host_grid) std::printf("  host_grid_fallback=%d\n", int(gpu.host_grid_fallback));
     gpu.pack_graphics=pack;
     hexen::FinalDrawPolicy::Stats final_draw;
     if (final_shader) gpu.final_stats=&final_draw;
@@ -176,9 +183,23 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
         const auto& validity=t==22 ? measured : mask;
         if (t==22) pose=Pose{step.x*w/384,step.y*h/224,0,0,0,0,0,-2};
         if (t==23) pose=Pose{2.5f,-1.25f,0,0,0,0,0,-2};
+        uint64_t gver = 0;
+        if (grid_ring && !passthrough) {
+            const int edit_kind = (phase >= 9) ? 1 : 0;
+            const int guide_kind = (t == 22) ? 1 : (t == 23) ? 2 : 0;
+            static uint64_t last_ver = 0;
+            static int prev_ek = -1, prev_gk = -1;
+            if (t == 0) { last_ver = 0; prev_ek = -1; prev_gk = -1; }
+            if (edit_kind != prev_ek || guide_kind != prev_gk) {
+                ++last_ver;
+                prev_ek = edit_kind;
+                prev_gk = guide_kind;
+            }
+            gver = last_ver;
+        }
         gpu.render(chain.Get(), params, pose, phase >= 3, !bridge && phase >= 6,
                    phase < 9 ? zero.data() : input.data(),
-                   bridge ? validity.data() : input.data(),false,lease.image.Get());
+                   bridge ? validity.data() : input.data(),false,lease.image.Get(),gver);
         if (gpu.trace) gpu.trace->present();
         check(lease.release(),"return frame");
         auto until = GetTickCount64() + 3000;
@@ -417,6 +438,16 @@ int main() try {
     if (int rc=replay(true,expected,false,true,true,false,false,true,true)) return rc;
     puts("11on12 packed graphics with alternating queues");
     if (int rc=replay(true,expected,false,true,true,false,true)) return rc;
+    puts("11on12 uma proxy fixed compute");
+    if (int rc=replay(true,expected,false,true,false,false,false,false,false,true,false,false)) return rc;
+    puts("11on12 uma proxy alternating queues");
+    if (int rc=replay(true,expected,false,true,true,false,false,false,false,true,false,false)) return rc;
+    puts("11on12 grid ring");
+    if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,false)) return rc;
+    puts("11on12 host grid");
+    if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,true)) return rc;
+    puts("11on12 uma proxy + grid ring + compute resolve");
+    if (int rc=replay(true,expected,false,true,false,true,false,false,false,true,true,false)) return rc;
     puts("1x_448 HDR compute + split 1");
     if (int rc=check_variant(0,0,448,256,DXGI_FORMAT_R16G16B16A16_FLOAT,true,1)) return rc;
     puts("1x_448 HDR compute resolve + split 4");

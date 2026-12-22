@@ -3,6 +3,73 @@ namespace hexen::gpu {
 // A chart has 4 known backgrounds, paired test/reference strips, and 12 rows.
 // Shader samples are inputs to DWM. Never interpret them as observed scanout.
 inline constexpr char shaders[] = R"lab(
+#ifdef HEXEN_ASYNC_VK
+[[vk::push_constant]] cbuffer Frame {
+    int2 sourceSize; int2 outputSize;
+    int action; int hdrMode; float white; int reserved;
+    float2 displacement; float editGain; float ageWeight;
+    int2 origin; int lockMode; int regional;
+    int2 grid1; int2 grid2;
+    int splitX; int splitMode; int2 viewPad;
+};
+#ifdef HEXEN_VK_SHARED
+[[vk::binding(0)]] Texture2D<float4> sharedFrame;
+#else
+[[vk::binding(0)]] ByteAddressBuffer frameBytes;
+#endif
+#ifdef HEXEN_VK_TILED
+[[vk::binding(1)]] Texture2D<float4> tiledGuide;
+[[vk::binding(2)]] Texture2D<float4> tiledEdit;
+#elif defined(HEXEN_VK_TYPED)
+[[vk::binding(1)]] Buffer<float4> guideTexels;
+[[vk::binding(2)]] Buffer<float4> editTexels;
+#else
+[[vk::binding(1)]] ByteAddressBuffer guideBytes;
+[[vk::binding(2)]] ByteAddressBuffer editBytes;
+#endif
+#ifdef HEXEN_VK_CAPTURE
+[[vk::binding(3)]] Texture2D<float4> captureGrid;
+#ifdef HEXEN_VK_FRAGMENT
+[[vk::binding(4)]] ByteAddressBuffer flowBytes;
+#else
+[[vk::binding(4)]] RWByteAddressBuffer flowBytes;
+#endif
+#elif defined(HEXEN_VK_FRAGMENT)
+[[vk::binding(3)]] ByteAddressBuffer proxyBytes;
+[[vk::binding(4)]] ByteAddressBuffer flowBytes;
+#else
+[[vk::binding(3)]] RWByteAddressBuffer proxyBytes;
+[[vk::binding(4)]] RWByteAddressBuffer flowBytes;
+[[vk::binding(5)]] RWTexture2D<float4> frameOut;
+#endif
+float4 unpackPixel(uint2 v) { return f16tof32(uint4(v.x,v.x>>16,v.y,v.y>>16)&65535u); }
+uint2 packPixel(float4 v) { uint4 t=f32tof16(v); return t.xz|(t.yw<<16); }
+#ifdef HEXEN_VK_SHARED
+float4 sourceAt(int2 xy) { return sharedFrame.Load(int3(xy,0)); }
+#else
+float4 sourceAt(int2 xy) { return unpackPixel(frameBytes.Load2(8*(xy.x+xy.y*sourceSize.x))); }
+#endif
+int proxyIndex(int2 xy) { return 8*(xy.x+xy.y*max(grid1.x,grid2.x)); }
+float3 currentAt(int2 xy) {
+    xy.y+=(reserved&2)?0:grid1.y;
+#ifdef HEXEN_VK_CAPTURE
+    return captureGrid.Load(int3(xy,0)).rgb;
+#else
+    return unpackPixel(proxyBytes.Load2(proxyIndex(xy))).rgb;
+#endif
+}
+float4 guideAt(int2 xy) {
+    if(any(xy<0) || any(xy>=grid2)) return 0;
+#ifdef HEXEN_VK_TILED
+    return tiledGuide.Load(int3(xy,0));
+#elif defined(HEXEN_VK_TYPED)
+    return guideTexels[xy.x+xy.y*grid2.x];
+#else
+    return unpackPixel(guideBytes.Load2(8*(xy.x+xy.y*grid2.x)));
+#endif
+}
+int flowIndex(int2 xy) {return 8*(xy.x+xy.y*((grid2.x+15)/16));}
+#else
 cbuffer Settings : register(b0) {
     int2 sourceSize; int2 outputSize;
     int action; int hdrMode; float white; int reserved;
@@ -22,6 +89,7 @@ Texture2D<float4> currentProxy:register(t3);
 static const int2 origin=int2(0,0);
 static const int2 grid1=int2(320,192);
 static const int2 grid2=int2(384,224);
+#endif
 #endif
 float4 vs(uint i:SV_VertexID):SV_Position {
     return float4(i==2?3:-1,i==1?3:-1,0,1);
@@ -61,24 +129,48 @@ float4 proxy(int2 p) {
     int2 a=((p*4+1)*sourceSize)/(fit*4);
     int2 b=((p*4+3)*sourceSize)/(fit*4);
     a+=origin; b+=origin;
+#ifdef HEXEN_ASYNC_VK
+    float3 top=sourceAt(a).rgb+sourceAt(int2(b.x,a.y)).rgb;
+    float3 bottom=sourceAt(int2(a.x,b.y)).rgb+sourceAt(b).rgb;
+#else
     float3 top=image.Load(int3(a,0)).rgb+image.Load(int3(b.x,a.y,0)).rgb;
     float3 bottom=image.Load(int3(a.x,b.y,0)).rgb+image.Load(int3(b,0)).rgb;
+#endif
     if (reserved && hdrMode) return float4(perceptRN(halfRN(halfRN(halfRN(top)+halfRN(bottom))*.25)),1);
     float3 s=(top+bottom)*.25;
     return float4(hdrMode?percept(s):s,1);
 }
 #ifdef HEXEN_COMPUTE_PROXY
 RWTexture2D<float4> compactOutput:register(u0);
+#ifdef HEXEN_UMA_PROXY
+RWStructuredBuffer<uint2> cpuGrid:register(u1);
+#endif
 [numthreads(8,8,1)]
 void csProxy(uint3 id:SV_DispatchThreadID) {
     if(id.x>=uint(max(grid1.x,grid2.x)) || id.y>=uint(grid1.y+grid2.y)) return;
-    compactOutput[id.xy]=proxy(int2(id.xy));
+    float4 v=proxy(int2(id.xy));
+#ifdef HEXEN_UMA_PROXY
+    if(id.y>=uint(grid1.y) && id.x<uint(grid2.x))
+#ifdef HEXEN_COMPACT_G2_ONLY
+        compactOutput[uint2(id.x,id.y-uint(grid1.y))]=v;
+#else
+        compactOutput[id.xy]=v;
+#endif
+    uint4 bits=f32tof16(v);
+    cpuGrid[id.y*uint(max(grid1.x,grid2.x))+id.x]=bits.xz|(bits.yw<<16);
+#else
+    compactOutput[id.xy]=v;
+#endif
 }
 #endif
+#ifndef HEXEN_ASYNC_VK
 Texture2D<float4> edits:register(t1);
 Texture2D<float4> guides:register(t2);
 #ifdef HEXEN_LIVE
 Texture2D<float4> residualFlow:register(t4);
+#endif
+#endif
+#ifdef HEXEN_LIVE
 // The CPU fits the last completed proxy. Refine against this capture before
 // lighting it, without waiting for its readback. One vector per 16x16 tile.
 float4 refineMotion(int2 tile) {
@@ -92,8 +184,13 @@ float4 refineMotion(int2 tile) {
         float cost=0;
         [unroll] for(int j=0;j<9;j++) {
             int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
-            float3 now=currentProxy.Load(int3(p+int2(0,grid1.y),0)).rgb;
+#ifdef HEXEN_ASYNC_VK
+            float3 now=currentAt(p);
+            float4 ref=guideAt(p-prior-d);
+#else
+            float3 now=currentProxy.Load(int3(p+int2(0,(viewPad.x&1)?0:grid1.y),0)).rgb;
             float4 ref=guides.Load(int3(p-prior-d,0));
+#endif
             float err=dot(abs(now-ref.rgb),float3(1,1,1));
             cost+=ref.a>.5 ? min(.25,err) : .25;
         }
@@ -114,8 +211,22 @@ float3 invCurve(float3 p) { return p*p*(.758+.242*p); }
 
 // Identical configured grid for the outputs. 'prepared' applies the
 // constant gain once on Oryon. In the raw variant the shader owns gain.
+#ifdef HEXEN_LAB_BUFFER
+ByteAddressBuffer linearBase:register(t5);
+ByteAddressBuffer linearGuide:register(t6);
+ByteAddressBuffer linearEdit:register(t7);
+float3 unpackRGB(uint2 raw) {
+    return f16tof32(uint3(raw.x,raw.x>>16,raw.y)&65535u);
+}
+#endif
 float4 reconstruct(int2 p) {
+#ifdef HEXEN_ASYNC_VK
+    float3 base=sourceAt(p+origin).rgb;
+#elif defined(HEXEN_LAB_BUFFER)
+    float3 base=unpackRGB(linearBase.Load2(8*(p.x+p.y*sourceSize.x)));
+#else
     float3 base=image.Load(int3(p+origin,0)).rgb;
+#endif
 #ifdef HEXEN_LIVE
     if(splitMode>=1 && splitMode<=4 && splitX>0 && splitX<outputSize.x) {
         if(p.x==splitX-1)
@@ -129,12 +240,20 @@ float4 reconstruct(int2 p) {
 #endif
     float3 nativeP=hdrMode ? percept(base) : base;
     int2 grid=grid2;
+#ifdef HEXEN_VK_TYPED
+    int2 fit=int2(viewPad.y&65535,viewPad.y>>16);
+#else
     int2 fit=min(grid,(sourceSize*grid.yx+sourceSize.yx/2)/sourceSize.yx);
+#endif
     float2 coord=(grid-fit)/2+(p+.5)*(float2(fit)/sourceSize)-.5;
 #ifdef HEXEN_LIVE
     int2 cell=clamp(int2(floor(coord+.5)),0,grid-1);
     coord-=displacement;
+#ifdef HEXEN_ASYNC_VK
+    if(regional & 4) coord-=unpackPixel(flowBytes.Load2(flowIndex(cell/16))).xy;
+#else
     if(regional & 4) coord-=residualFlow.Load(int3(cell/16,0)).xy;
+#endif
     if(any(coord<-.5) || any(coord>grid-.5)) return float4(base,1);
 #endif
     coord=clamp(coord,0,grid-1);
@@ -143,14 +262,25 @@ float4 reconstruct(int2 p) {
     float total=0,best=0;
     float3 sum=0;
 #ifdef HEXEN_LIVE
-    float3 now=currentProxy.Load(int3(cell+int2(0,grid1.y),0)).rgb;
+#ifdef HEXEN_ASYNC_VK
+    float3 now=currentAt(cell);
+#else
+    float3 now=currentProxy.Load(int3(cell+int2(0,(viewPad.x&1)?0:grid1.y),0)).rgb;
+#endif
     float mismatch=3;
     float visible=0;
 #endif
     [unroll] for (int k=0;k<4;k++) {
         int2 q=int2(k%2,k/2);
         int3 uv=int3(min(start+q,grid-1),0);
+#ifdef HEXEN_ASYNC_VK
+        float4 saved=guideAt(uv.xy);
+#elif defined(HEXEN_LAB_BUFFER)
+        int address=8*(uv.x+uv.y*grid.x);
+        float4 saved=float4(unpackRGB(linearGuide.Load2(address)),1);
+#else
         float4 saved=guides.Load(uv);
+#endif
         float3 diff=(nativeP-saved.rgb)*7.416198487;
         float range=1/(1+dot(diff,diff));
         float2 spatial=lerp(1-fracXY,fracXY,float2(q));
@@ -161,7 +291,17 @@ float4 reconstruct(int2 p) {
         visible+=saved.a*spatial.x*spatial.y;
 #endif
         float wt=spatial.x*spatial.y*range;
+#ifdef HEXEN_VK_TILED
+        sum+=tiledEdit.Load(int3(uv.xy,0)).rgb*wt;
+#elif defined(HEXEN_VK_TYPED)
+        sum+=editTexels[uv.x+uv.y*grid.x].rgb*wt;
+#elif defined(HEXEN_ASYNC_VK)
+        sum+=unpackPixel(editBytes.Load2(8*(uv.x+uv.y*grid.x))).rgb*wt;
+#elif defined(HEXEN_LAB_BUFFER)
+        sum+=unpackRGB(linearEdit.Load2(address))*wt;
+#else
         sum+=edits.Load(uv).rgb*wt;
+#endif
         best=max(best,range);
         total+=wt;
     }
@@ -212,6 +352,38 @@ float4 reconstruct(int2 p) {
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);
 }
+#ifdef HEXEN_ASYNC_VK
+#ifndef HEXEN_VK_FRAGMENT
+#ifndef HEXEN_VK_CAPTURE
+[numthreads(8,8,1)]
+void vkProxy(uint3 tid:SV_DispatchThreadID) {
+    int2 p=int2(tid.xy);
+    if(p.x<max(grid1.x,grid2.x) && p.y<grid1.y+grid2.y)
+        proxyBytes.Store2(proxyIndex(p),packPixel(proxy(p)));
+}
+#endif
+[numthreads(8,8,1)]
+void vkFlow(uint3 tid:SV_DispatchThreadID) {
+    int2 p=int2(tid.xy);
+    if(all(p*16<grid2)) flowBytes.Store2(flowIndex(p),packPixel(refineMotion(p)));
+}
+#else
+float4 vkFragment(float4 pos:SV_Position):SV_Target {
+    int2 p=int2(pos.xy);
+    if(action==0) return float4(sourceAt(p+origin).rgb,1);
+    return reconstruct(p);
+}
+#endif
+#if !defined(HEXEN_VK_FRAGMENT) && !defined(HEXEN_VK_CAPTURE)
+[numthreads(8,8,1)]
+void vkResolve(uint3 tid:SV_DispatchThreadID) {
+    int2 p=int2(tid.xy);
+    if(any(p>=sourceSize)) return;
+    if(action==0) frameOut[p]=float4(sourceAt(p+origin).rgb,1);
+    else frameOut[p]=reconstruct(p);
+}
+#endif
+#else
 #ifdef HEXEN_REPLAY_WARP
 // One translation from an immutable, finished FP16 image. Both the
 // destination and the entire bilinear footprint need valid tiles.
@@ -307,6 +479,7 @@ void csResolve(uint3 id:SV_DispatchThreadID) {
     else value=reconstruct(p);
     compactOutput[id.xy]=value;
 }
+#endif
 #endif
 )lab";
 

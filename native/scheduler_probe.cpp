@@ -8,6 +8,9 @@
 #include <evntrace.h>
 #include <evntcons.h>
 #include <tlhelp32.h>
+#ifdef HEXEN_LPAC_PAIR
+#include <tdh.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -28,9 +31,24 @@ std::map<ULONGLONG,std::pair<DWORD,DWORD>> contexts;
 struct Row { LONGLONG tick; DWORD pid,tid,kind,context,seq,detail; };
 std::vector<Row> rows;
 DWORD target_pid=0;
+DWORD target_pid2=0;
 bool include_dwm=false;
 bool gpu_only=false;
 bool overflow=false;
+#ifdef HEXEN_LPAC_PAIR
+bool tdh_read_u64(EVENT_RECORD* ev, const wchar_t* name, ULONGLONG& out) {
+    PROPERTY_DATA_DESCRIPTOR pdd{};
+    pdd.PropertyName = reinterpret_cast<ULONGLONG>(name);
+    pdd.ArrayIndex = ULONG_MAX;
+    ULONG sz = 0;
+    if (TdhGetPropertySize(ev, 0, nullptr, 1, &pdd, &sz) != ERROR_SUCCESS) return false;
+    if (sz != 4 && sz != 8) return false;
+    ULONGLONG val = 0;
+    if (TdhGetProperty(ev, 0, nullptr, 1, &pdd, sz, reinterpret_cast<PBYTE>(&val)) != ERROR_SUCCESS) return false;
+    out = (sz == 4) ? ULONGLONG(DWORD(val)) : val;
+    return true;
+}
+#endif
 
 bool discover() {
     HANDLE h=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
@@ -38,6 +56,13 @@ bool discover() {
     PROCESSENTRY32W p{sizeof(p)};
     std::vector<DWORD> ids;
     if (Process32FirstW(h,&p)) do {
+#ifdef HEXEN_LPAC_PAIR
+        if ((target_pid && p.th32ProcessID==target_pid) || (target_pid2 && p.th32ProcessID==target_pid2))
+            ids.push_back(p.th32ProcessID);
+#elif defined(HEXEN_ASYNC_PLAYER)
+        if (!_wcsicmp(p.szExeFile,L"hexen_async.exe") || p.th32ProcessID==target_pid)
+            ids.push_back(p.th32ProcessID);
+#else
         if (!_wcsicmp(p.szExeFile,L"universal_hexagon_overlay.exe")
             || (target_pid && p.th32ProcessID==target_pid)
             || (include_dwm && !_wcsicmp(p.szExeFile,L"dwm.exe"))
@@ -45,6 +70,7 @@ bool discover() {
             || !_wcsicmp(p.szExeFile, HEXEN_CARD) || !_wcsicmp(p.szExeFile, HEXEN_PULSE)
 #endif
         ) ids.push_back(p.th32ProcessID);
+#endif
     } while (Process32NextW(h,&p));
     CloseHandle(h);
     std::lock_guard<std::mutex> guard(lock);
@@ -97,10 +123,38 @@ void WINAPI record(EVENT_RECORD* ev) {
         }
     } else if (head.ProviderId==dxg) {
         const auto id=desc.Id;
+#ifdef HEXEN_LPAC_PAIR
+        const int width=(head.Flags&EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
+        if (id==22) {
+            std::lock_guard<std::mutex> guard(lock);
+            if (!players.count(head.ProcessId)) return;
+            emit(head.ProcessId,head.ThreadId,22,0,0,ev->UserDataLength>=4 ? u32(0) : 0);
+            return;
+        }
+        if (id==30 || id==422) {
+            std::lock_guard<std::mutex> guard(lock);
+            if (!players.count(head.ProcessId)) return;
+            ULONGLONG ctx=0;
+            if (!tdh_read_u64(ev, L"hContext", ctx) && !tdh_read_u64(ev, L"hHwQueue", ctx) && ev->UserDataLength>=DWORD(width))
+                std::memcpy(&ctx,bytes,width);
+            DWORD alias=0;
+            if (ctx) {
+                auto& key=contexts[ctx];
+                static DWORD serial=0;
+                if (key.first!=head.ProcessId) key={head.ProcessId,++serial};
+                alias=key.second;
+            }
+            ULONGLONG node=0;
+            DWORD detail=tdh_read_u64(ev, L"NodeOrdinal", node) ? DWORD(node) : 0xFFFFFFFFu;
+            emit(head.ProcessId,head.ThreadId,id,alias,0,detail);
+            return;
+        }
+#else
+        const int width=(head.Flags&EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
+#endif
         // DxgKrnl manifest on Windows 11 ARM64 uses v1 for DMA start
         // and queue start/stop, but v0 for DMA stop. Prefixes are packed.
         if (id<175 || id>180 || desc.Version>1) return;
-        const int width=(head.Flags&EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
         const int pos=id==175 ? 2*width+12 : id<178 ? width+12 : width+4;
         if (ev->UserDataLength<pos+4) return;
         std::lock_guard<std::mutex> guard(lock);
@@ -163,8 +217,15 @@ struct Session {
         reader=OpenTraceW(&log);
         if (reader==INVALID_PROCESSTRACE_HANDLE) return GetLastError();
         pump=std::thread([this]{ status=ProcessTrace(&reader,1,nullptr,nullptr); });
-        if (!cpu) return EnableTraceEx2(handle,&dxg,EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                                        TRACE_LEVEL_VERBOSE,0x8001,0,2000,nullptr);
+        if (!cpu) {
+#ifdef HEXEN_LPAC_PAIR
+            const ULONGLONG mask = 0x8841ULL;
+#else
+            const ULONGLONG mask = 0x8001ULL;
+#endif
+            return EnableTraceEx2(handle,&dxg,EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                  TRACE_LEVEL_VERBOSE,mask,0,2000,nullptr);
+        }
         return 0;
     }
     void stop() {
@@ -185,6 +246,12 @@ struct Session {
 // pipe. No privileged file writes. The caller cannot issue commands.
 int wmain(int argc,wchar_t** argv) {
     if (argc<2 || argc>4 || wcslen(argv[1])!=32 || wcsspn(argv[1],L"0123456789abcdef")!=32) return 1;
+#ifdef HEXEN_ASYNC_PLAYER
+    if (argc!=3) return 1; // GPU only, one target PID, no compositor or CPU trace.
+#endif
+#ifdef HEXEN_LPAC_PAIR
+    if (argc<3 || argc>4) return 1; // GPU only, one or two explicit target PIDs.
+#endif
     if (argc>=3) {
         if (!argv[2][0] || wcsspn(argv[2],L"0123456789")!=wcslen(argv[2])) return 1;
         target_pid=wcstoul(argv[2],nullptr,10);
@@ -192,8 +259,14 @@ int wmain(int argc,wchar_t** argv) {
         gpu_only=true;
     }
     if (argc==4) {
+#ifdef HEXEN_LPAC_PAIR
+        if (!argv[3][0] || wcsspn(argv[3],L"0123456789")!=wcslen(argv[3])) return 1;
+        target_pid2=wcstoul(argv[3],nullptr,10);
+        if (!target_pid2) return 1;
+#else
         if (_wcsicmp(argv[3],L"dwm")!=0) return 1;
         include_dwm=true;
+#endif
     }
     const auto name=std::wstring(L"\\\\.\\pipe\\HexEnTiming-")+argv[1];
     HANDLE out=CreateFileW(name.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
@@ -206,7 +279,7 @@ int wmain(int argc,wchar_t** argv) {
     Session cpu,gpu;
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
-#ifdef HEXEN_CARD
+#if defined(HEXEN_CARD) || defined(HEXEN_LPAC_PAIR)
     const ULONG c=ERROR_NOT_SUPPORTED;
     const auto g=gpu.start(false);
 #else
@@ -218,7 +291,11 @@ int wmain(int argc,wchar_t** argv) {
     bool seen=false;
     while (ok && (!c || !g) && GetTickCount64()-started<150000) {
         if (discover()) { seen=true; last=GetTickCount64(); }
+#ifdef HEXEN_LPAC_PAIR
+        if (seen && GetTickCount64()-last>2500) break;
+#else
         if (seen && GetTickCount64()-last>9000) break;
+#endif
         Sleep(300);
     }
     cpu.stop();

@@ -6,6 +6,8 @@ The renderer must own its queue and know where a unit of work ends. No
 injection, game patch, driver override or change to a game's presentation
 loop occurs when you launch HexEn.
 
+For games with an existing ReShade installation, see the [r21 x64 add-on](COOPERATIVE_ADDON.md). It can limit outstanding work at existing DX12 boundaries. The SDK below also lets an engine author create new boundaries.
+
 ## Release notes
 
 * **For players** · Existing bundles work. Stay on Auto for DX12 Overlap
@@ -42,6 +44,31 @@ queue->ExecuteCommandLists(count, lists);
 if (enabled)
     enabled = pacing.step(lastPartOfFrame) == hexen::coop::Status::active;
 ```
+
+### Optional r21 host frame slot
+
+For a flip chain created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`,
+a participating renderer can use [DXGI frame latency](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-getframelatencywaitableobject)
+to sample inputs closer to presentation. The helper sets the queue limit to one.
+Attach once and destroy the helper before destroying the swapchain. Use a
+separate render thread or keep the window message pump responsive.
+
+```cpp
+hexen::coop::FrameSlot slot;
+bool enabled = slot.attach(swapchain); // existing host-owned IDXGISwapChain*
+// Before each frame, including the first, inside the host render loop
+if (enabled && slot.wait(16) != hexen::coop::Status::active) {
+    // Handle a timeout or device failure and skip this frame.
+    return;
+}
+// Sample input and begin rendering here.
+```
+
+Test with and without this option before adopting it. The [r21 study](R21_REFRESH.md)
+found a throughput cost on a saturated source. It cannot change an unrelated
+game's frame limit.
+
+### DX12 groups
 
 For DX12 hosts with independent closed direct lists, `submit_groups` can
 also divide one array across a requested number of submissions. The final
@@ -204,3 +231,76 @@ producer build requires a new batch study for automatic confirmation.
   blocks promotion. A null winner retains the control. Synthetic choices
   cannot be installed as player profiles. Confirm in a real cooperating
   application over sustained load before adopting a policy.
+
+## r21 · Limit the amount of work in flight
+
+The [DirectWindow helper](../native/hexen_cooperative.hpp) is for a renderer that **owns a DX12 direct queue**. Submitting more lists alone still allows many draws to accumulate ahead of the next input. The new helper also signals a fence per group and waits for the oldest outstanding group at the depth limit. On the measured X2, try eight roughly equal groups and two outstanding for a heavy pass made of 32 independent draws. Measure again for other workloads.
+
+```cpp
+// Initialize once on the host render thread, persist for the queue lifetime.
+hexen::coop::DirectWindow limiter;
+bool paced = limiter.start(queue, 2, 16);  // groups including current, wait budget in ms
+
+// At a safe host boundary. All 32 lists are closed and independently executable.
+UINT issued = 0;
+if (paced) {
+    auto status = limiter.submit(lists, 32, 8, issued);
+    if (status != hexen::coop::Status::active) paced = false;
+}
+// Complete only the unsubmitted suffix, subject to normal device-loss handling.
+if (issued < 32) queue->ExecuteCommandLists(32 - issued, lists + issued);
+// Signal the host's normal lifetime fence before recycling any resources.
+```
+
+Keep lists in original order. Check state transitions, implicit decay, render pass boundaries, query scopes and allocator lifetimes. The helper validates list types before submitting. A timeout or signal failure can occur **after** submission. `issued` always counts lists, including the last submitted group. Stop using that pacer on failure. Check the device before continuing. The lab uses a 1 s failure bound and treats any timeout as a failed trial. Applications should choose a budget appropriate to the pass. See [Microsoft’s command list ordering rules](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-executecommandlists).
+
+### Reproduce the contention comparison
+
+Use an unobstructed 120 Hz HDR desktop, B 320 → 384, the DX12 player and the [Async Vulkan lab build](R21_ASYNC_VULKAN.md). The generated DX11 source and the DX12 pressure producer are **separate processes**. The producer submits the same 32 graphics lists, with two host lifetime slots. `--groups` changes how many calls submit those lists per batch. `--window 2` limits outstanding groups, including the newest one. Omit it to vary grouping alone. `--rate` requests a fixed number of pressure batches per second. The report rejects a changed load checksum, incorrect limits or a missed rate beyond tolerance. Compare both orders. No game, elevation or game captures are needed.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -B -m scripts.async_duel --modes dx12 zero-dx12-uma-pack --groups 1 8 --window 2 --source-interval 4 --seconds 15
+& $py -B -m scripts.async_duel_report results/async-vulkan/RUN
+& $py -B -m scripts.async_duel --modes dx12 --groups 1 8 --window 2 --source-interval 2 --seconds 24 --rate 50
+& $py -B -m scripts.async_duel_report results/async-vulkan/SECOND_RUN
+```
+
+### Results at 30 Hz
+
+The mirrored saturation test kept the pressure renderer at 55.61–55.95 batches/s with an identical output checksum. Each order used 15 s per arm. All eight display traces were complete, ordered Mode 8 events with no flagged calls. Average power covers the entire SoC including the source and load. Energy divides total measured joules by fresh corrections observed at display. Age columns show p95 in each order.
+
+| Route | Groups | Fresh/s | Age ms, forward / reverse | Display intervals ≥80 ms | SoC W | J/fresh |
+|---|---:|---:|---:|---:|---:|---:|
+| DX12 Overlap | 1 | 24.64 | 107.09 / 105.08 | 10/572 | 51.25 | 2.080 |
+| DX12 Overlap | 8 | 29.97 | 48.97 / 48.77 | 0/601 | 51.85 | 1.730 |
+| DX12 UMA input + Vulkan | 1 | 24.97 | 122.53 / 115.37 | 24/569 | 51.84 | 2.076 |
+| DX12 UMA input + Vulkan | 8 | 29.98 | 56.42 / 48.90 | 0/602 | 53.02 | 1.769 |
+
+**Offer the bounded window to participating renderers.** The main gain followed the producer across both backends. DX12 Overlap retained the lower average watts with eight groups. More corrections fit into the same time, using less energy per correction even though total watts rose slightly. The experiment does not give HexEn control over a closed game's command queue. The source and load ran independently, so this does not measure a game's input latency or frame rate.
+
+### 60 Hz target with equal competing work
+
+A second mirrored DX12 comparison targeted a 60 Hz synthetic source, 24 s per arm. The independent renderer completed 1,400 batches during every 28 s pressure window, including the lead and tail, at 50 batches/s. Each batch produced the same checked output. All four traces qualified. The captured source averaged 53.15 → 56.73/s, with 41.62 → 45.95 fresh displayed corrections/s. Age p95 fell from 91.42 / 91.30 ms to 80.97 / 81.07 ms. Neither schedule had a display interval of 80 ms or more. Correction age and the gap between displayed frames measure different things.
+
+Energy per fresh correction fell from 1.235 to 1.146 J. SoC power rose from 51.41 to 52.68 W. Coverage was 100% and 99.98% respectively. This result favors freshness. It does not establish lower battery drain.
+
+### Separate the submission count from the in-flight limit
+
+Run the four-way control on the same 120 Hz HDR desktop. This adds a control without group fences at **each** group count. The host still retires both whole-batch slots before reuse. The report verifies the producer configuration recorded for each row.
+
+```powershell
+& $py -B -m scripts.async_duel --modes dx12 --groups 1 8 --window 2 --compare-unbounded --source-interval 4 --seconds 14
+& $py -B -m scripts.async_duel_report results/async-vulkan/FACTOR_RUN
+```
+
+All eight Mode 8 traces qualified. The synthetic pressure renderer held 55.82–56.29 batches/s across these runs. Each row combines two orders. Gaps count consecutive displayed frames, including frames that reused a correction.
+
+| Groups | Max outstanding groups | Fresh/s | Age p95 ms, forward / reverse | Display gaps ≥80 ms | SoC W | J/fresh |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | Host slots only | 22.20 | 145.25 / 172.31 | 32/472 | 50.24 | 2.263 |
+| 1 | 2 | 24.86 | 112.55 / 106.32 | 8/518 | 51.39 | 2.067 |
+| 8 | Host slots only | 27.56 | 97.10 / 97.60 | 18/507 | 50.09 | 1.817 |
+| 8 | 2 | 29.85 | 48.80 / 56.06 | 0/541 | 50.81 | 1.702 |
+
+Splitting alone improved throughput. Adding the two-group limit further reduced age in both orders. With eight groups of four draws, the limiter allows at most eight outstanding draws from this pass. The original two host slots could hold 64. The bounded eight-group run gained 34.4% in fresh updates and used 24.8% less energy per update versus the original one-call submission. Its mean power was 0.57 W higher. These short trials establish a scheduling result on this machine. They do not establish a sustained thermal or battery gain.

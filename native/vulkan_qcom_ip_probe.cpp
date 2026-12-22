@@ -25,6 +25,7 @@
 #include "json.hpp"
 #include "qcom_box_filter_spv.hpp"
 #include "qcom_block_sad_spv.hpp"
+#include "qcom_scalar_sad_spv.hpp"
 
 using Json = nlohmann::json;
 using Microsoft::WRL::ComPtr;
@@ -86,8 +87,16 @@ Json stats_ms(std::vector<double> v) {
 
 int main(int argc, char** argv) try {
     std::string out_path;
+    bool scalar=false, identity=false;
+    int search_seconds=0;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (std::string(argv[i]) == "--scalar-sad") scalar=true;
+        else if (std::string(argv[i]) == "--identity") identity=true;
+        else if (std::string(argv[i]) == "--search-seconds" && i+1<argc) {
+            search_seconds=std::stoi(argv[++i]);
+            if(search_seconds<1 || search_seconds>30) throw std::runtime_error("Use 1 to 30 seconds");
+        }
     }
 
     Undo undo;
@@ -233,13 +242,17 @@ int main(int argc, char** argv) try {
     VkResult box_samp_res = p_vkCreateSampler(dev, &bsi, nullptr, &box_sampler);
     if (box_samp_res == VK_SUCCESS) undo.fns.push_back([dev, box_sampler, p_vkDestroySampler] { p_vkDestroySampler(dev, box_sampler, nullptr); });
 
+    // Block match takes integer texel coordinates. A normalized target
+    // sampler clamps most of the fixture to the bottom-right texel.
+    bsi.unnormalizedCoordinates = VK_TRUE;
+    if(scalar) bsi.flags=0;
     VkResult bm_samp_res = p_vkCreateSampler(dev, &bsi, nullptr, &bm_sampler);
     if (bm_samp_res == VK_SUCCESS) undo.fns.push_back([dev, bm_sampler, p_vkDestroySampler] { p_vkDestroySampler(dev, bm_sampler, nullptr); });
 
     VkSamplerBlockMatchWindowCreateInfoQCOM wci{VK_STRUCTURE_TYPE_SAMPLER_BLOCK_MATCH_WINDOW_CREATE_INFO_QCOM};
     wci.windowExtent = {8, 8};
     wci.windowCompareMode = VK_BLOCK_MATCH_WINDOW_COMPARE_MODE_MIN_QCOM;
-    VkSamplerCreateInfo wsi = bsi; wsi.pNext = &wci;
+    VkSamplerCreateInfo wsi = bsi; wsi.flags=VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM; wsi.pNext = &wci;
     VkResult win_samp_res = ip2f.textureBlockMatch2 ? p_vkCreateSampler(dev, &wsi, nullptr, &win_sampler) : VK_ERROR_FEATURE_NOT_PRESENT;
     if (win_samp_res == VK_SUCCESS) undo.fns.push_back([dev, win_sampler, p_vkDestroySampler] { p_vkDestroySampler(dev, win_sampler, nullptr); });
 
@@ -446,7 +459,7 @@ int main(int argc, char** argv) try {
         };
         auto* bt = static_cast<uint8_t*>(pt);
         auto* br = static_cast<uint8_t*>(pr_p);
-        constexpr int TRUE_DX = 4, TRUE_DY = -2;
+        const int TRUE_DX = identity?0:4, TRUE_DY = identity?0:-2;
         for (int y = 0; y < int(H); ++y) {
             for (int x = 0; x < int(W); ++x) {
                 bt[size_t(y) * W + x] = tex_val(x, y);
@@ -456,6 +469,7 @@ int main(int argc, char** argv) try {
 
         VkShaderModule sm{};
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(qcom_block_sad_spv), qcom_block_sad_spv};
+        if(scalar) { smi.codeSize=sizeof(qcom_scalar_sad_spv); smi.pCode=qcom_scalar_sad_spv; }
         p_vkCreateShaderModule(dev, &smi, nullptr, &sm);
         undo.fns.push_back([dev, sm, p_vkDestroyShaderModule] { p_vkDestroyShaderModule(dev, sm, nullptr); });
         VkDescriptorSetLayoutBinding b[3] = {
@@ -466,7 +480,7 @@ int main(int argc, char** argv) try {
         VkDescriptorSetLayout dsl{}; VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, b};
         p_vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
         undo.fns.push_back([dev, dsl, p_vkDestroyDescriptorSetLayout] { p_vkDestroyDescriptorSetLayout(dev, dsl, nullptr); });
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 28};
         VkPipelineLayout pl{}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pcr};
         p_vkCreatePipelineLayout(dev, &pli, nullptr, &pl);
         undo.fns.push_back([dev, pl, p_vkDestroyPipelineLayout] { p_vkDestroyPipelineLayout(dev, pl, nullptr); });
@@ -507,10 +521,12 @@ int main(int argc, char** argv) try {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd};
             p_vkResetFences(dev, 1, &fence); p_vkQueueSubmit(queue, 1, &si, fence); p_vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ULL);
 
-            auto eval_offset = [&](int ox, int oy, std::vector<float>& out_vals, std::vector<double>* timings) {
-                struct { uint32_t gw, gh, bw, bh; int32_t ox, oy; } pc{GW, GH, BLK, BLK, ox, oy};
+            int64_t search_begin=0, search_end=0;
+            auto eval_offset = [&](int ox, int oy, std::vector<float>& out_vals, std::vector<double>* timings, bool search=false) {
+                struct { uint32_t gw, gh, bw, bh; int32_t ox, oy; uint32_t search; } pc{GW, GH, BLK, BLK, ox, oy, uint32_t(search)};
                 int n_it = timings ? 25 : 1;
                 for (int it = (timings ? -5 : 0); it < n_it; ++it) {
+                    if(search && it==0) search_begin=qpc_now();
                     p_vkResetCommandBuffer(cmd, 0); p_vkBeginCommandBuffer(cmd, &bi);
                     p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
                     p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
@@ -520,14 +536,30 @@ int main(int argc, char** argv) try {
                         img_bar(im_sad, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
                         VkBufferImageCopy out_cp{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {GW, GH, 1}};
                         p_vkCmdCopyImageToBuffer(cmd, im_sad, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg_o, 1, &out_cp);
+                        VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,nullptr,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT};
+                        VkDependencyInfo read{VK_STRUCTURE_TYPE_DEPENDENCY_INFO,nullptr,0,1,&host};
+                        p_vkCmdPipelineBarrier2(cmd,&read);
                         img_bar(im_sad, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
                     }
                     p_vkEndCommandBuffer(cmd);
                     const int64_t t0 = qpc_now();
-                    p_vkResetFences(dev, 1, &fence); p_vkQueueSubmit(queue, 1, &si, fence); p_vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ULL);
-                    if (timings && it >= 0 && it < n_it - 1) timings->push_back(double(qpc_now() - t0) * 1000.0 / double(hz));
+                    if (p_vkResetFences(dev,1,&fence)!=VK_SUCCESS ||
+                        p_vkQueueSubmit(queue,1,&si,fence)!=VK_SUCCESS ||
+                        p_vkWaitForFences(dev,1,&fence,VK_TRUE,2000000000ULL)!=VK_SUCCESS)
+                        throw std::runtime_error("SAD dispatch failed");
+                    if (timings && it >= 0 && it < n_it - 1) {
+                        const auto end=qpc_now();
+                        timings->push_back(double(end-t0)*1000.0/double(hz));
+                        if(search) {
+                            search_end=end;
+                            if(it==n_it-2 && search_end-search_begin<search_seconds*hz) ++n_it;
+                        }
+                    }
                 }
                 out_vals.assign(static_cast<const float*>(po), static_cast<const float*>(po) + size_t(GW) * GH);
+                for(float v:out_vals) if(!std::isfinite(v)) throw std::runtime_error("Non-finite SAD result");
             };
 
             std::vector<float> zero_sad, match_sad, cand_sad;
@@ -535,6 +567,15 @@ int main(int argc, char** argv) try {
             eval_offset(0, 0, zero_sad, nullptr);
             eval_offset(TRUE_DX, TRUE_DY, match_sad, &sad_ms);
 
+            std::vector<double> search_ms;
+            eval_offset(0,0,cand_sad,&search_ms,true);
+            const int code=(TRUE_DY+4)*9+TRUE_DX+4;
+            const auto misses=std::count_if(cand_sad.begin(),cand_sad.end(),[&](float v){return v!=code;});
+            Json histogram=Json::object();
+            for(float v:cand_sad) {
+                auto key=std::to_string(int(v));
+                histogram[key]=histogram.value(key,0)+1;
+            }
             Json candidate_means = Json::object();
             double best_mean = 1e30;
             std::string best_key;
@@ -603,6 +644,9 @@ int main(int argc, char** argv) try {
                 {"image_size", {W, H}},
                 {"grid_size", {GW, GH}},
                 {"block_size", {BLK, BLK}},
+                {"method",scalar?"texelFetch":"textureBlockMatchSADQCOM"},
+                {"search_seconds",double(search_end-search_begin)/hz},
+                {"search_candidates",81},{"wrong_blocks",misses},{"winner_counts",histogram},{"search_ms",stats_ms(search_ms)},
                 {"true_shift", {TRUE_DX, TRUE_DY}},
                 {"argmin_shift", best_key},
                 {"argmin_mean_sad", best_mean},
@@ -613,7 +657,7 @@ int main(int argc, char** argv) try {
                 {"zero_shift_mean_cpu_sad_sum", cpu_zero_mean},
                 {"observed_scale_ratio_gpu_over_cpu", scale_ratio},
                 {"oracle_max_abs_err_after_scale", max_zero_diff},
-                {"numerically_validated", max_match_sad < 1e-4 && max_zero_diff < 0.05},
+                {"numerically_validated", misses==0 && max_match_sad < 1e-4 && max_zero_diff < 0.05},
                 {"timing_ms", stats_ms(sad_ms)},
             };
         } else {

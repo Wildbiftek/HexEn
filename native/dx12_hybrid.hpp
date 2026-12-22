@@ -7,6 +7,7 @@ struct Dx12Hybrid {
     enum class Work { Full, Blit, Draw, Proxy };
     Work work=Work::Full;
     bool pack_graphics=false;
+    bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false;
     hexen::FinalDrawPolicy final_policy;
     hexen::FinalDrawPolicy::Stats* final_stats=nullptr;
     bool adaptive_final=false, use_final=false;
@@ -34,8 +35,17 @@ struct Dx12Hybrid {
         bool async_proxy=false;
         unsigned generation=0;
         double submitted=0, delta=0;
-        int origin_x=0, origin_y=0;
+        int origin_x=0, origin_y=0, pair=-1;
     };
+    struct GridPair {
+        Resource edit, guide, upload;
+        BYTE* write=nullptr;
+        uint64_t version=0, retired=0;
+        bool uploaded=false, host=false, direct_packed=false;
+    };
+    GridPair pairs[slots];
+    int active_pair=-1;
+    uint64_t grid_uploads=0, grid_reuses=0, host_grid_writes=0;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandQueue> compute;
@@ -296,7 +306,7 @@ struct Dx12Hybrid {
         check(dev->CreateCommandQueue(&desc,IID_PPV_ARGS(&compute)), "compute queue");
         check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&proxy_done)), "compute fence");
         D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,resolve?5u:1u,0,0,0},
-                                         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0}};
+                                         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,resolve?5u:(uma_proxy?2u:1u),0,0,0}};
         D3D12_ROOT_PARAMETER params[5]{};
         for (UINT n=0;n<3;++n) {
             params[n].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -325,16 +335,20 @@ struct Dx12Hybrid {
                ID3DBlob *vs, ID3DBlob *ps, ID3D12CommandQueue *direct=nullptr,bool high=false,
                bool isolate=false, ID3DBlob* cs=nullptr, hexen::ProxyRouter::Stats* stats=nullptr,
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
-               DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr)
-        : fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
+               DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr,
+               bool enable_uma_proxy=false, bool enable_grid_ring=false, bool enable_host_grid=false)
+        : uma_proxy(enable_uma_proxy), grid_ring(enable_grid_ring || enable_host_grid), host_grid(enable_host_grid),
+          fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
           compact_w(std::max(g1_w, g2_w)), compact_h(g1_h + g2_h),
           flow_w((g2_w + 15u) / 16u), flow_h((g2_h + 15u) / 16u),
-          compact_pitch((compact_w * 8u + 255u) & ~255u),
+          compact_pitch(enable_uma_proxy ? compact_w * 8u : ((compact_w * 8u + 255u) & ~255u)),
           grid_pitch((g2_w * 8u + 255u) & ~255u),
           grid_bytes(grid_pitch * g2_h),
           selection(stats), width(w), height(h) {
         if (stats && !cs) throw std::runtime_error("Missing adaptive compute shader");
         if (!grid2_w || !grid2_h) throw std::runtime_error("Invalid DX12 grid");
+        if (uma_proxy && !cs) throw std::runtime_error("DX12 UMA proxy requires compute proxy");
+        if (uma_proxy && (compact_w * 8u) % 256u) throw std::runtime_error("DX12 UMA proxy requires 256-byte aligned width");
         ComPtr<ID3D11Device5> bridge;
         check(ctx->QueryInterface(IID_PPV_ARGS(&capture_ctx)), "D3D11 context");
         if (direct) {
@@ -351,18 +365,72 @@ struct Dx12Hybrid {
             check(dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&acquired)), "capture fence");
             share(acquired.Get(), [&](HANDLE h) { return bridge->OpenSharedFence(h, IID_PPV_ARGS(&ready)); });
         }
+        if (uma_proxy || host_grid) {
+            D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+            check(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)), "UMA query");
+            if (!arch.UMA) {
+                if (uma_proxy) throw std::runtime_error("DX12 UMA proxy requires unified memory");
+                host_grid = false;
+                host_grid_fallback = true;
+            }
+            if (uma_proxy) compact_g2_only = (selection == nullptr);
+        }
         check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)), "completion");
         pipeline(vs, ps, final_ps);
         if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
         if (cs) compute_pipeline(cs,resolve);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        heap(srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots * (resolve?17:cs?16:15)+UINT(resolve!=nullptr), true);
+        heap(srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots * (resolve?18u:cs?17u:15u)+UINT(resolve?5u:0u), true);
         if (resolve) {
             scratch=texture(w,h,false,false,true,false,fmt);
-            dev->CreateUnorderedAccessView(scratch.Get(),nullptr,nullptr,cpu(srv.Get(),17*slots,si));
+            dev->CreateUnorderedAccessView(scratch.Get(),nullptr,nullptr,cpu(srv.Get(),18*slots,si));
         }
         heap(rtv, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots * 3, false);
         ri = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        if (grid_ring) {
+            const D3D12_RESOURCE_STATES st0 = resolve
+                ? D3D12_RESOURCE_STATE_COMMON
+                : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (host_grid) {
+                D3D12_HEAP_PROPERTIES chp{};
+                chp.Type = D3D12_HEAP_TYPE_CUSTOM;
+                chp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+                chp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+                D3D12_RESOURCE_DESC cd{};
+                cd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                cd.Width = grid2_w; cd.Height = grid2_h;
+                cd.DepthOrArraySize = cd.MipLevels = cd.SampleDesc.Count = 1;
+                cd.Format = kGridFmt;
+                cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                D3D12_RANGE none{0, 0};
+                for (UINT p = 0; p < slots; ++p) {
+                    if (FAILED(dev->CreateCommittedResource(&chp, D3D12_HEAP_FLAG_NONE, &cd, st0, nullptr, IID_PPV_ARGS(&pairs[p].edit))) ||
+                        FAILED(dev->CreateCommittedResource(&chp, D3D12_HEAP_FLAG_NONE, &cd, st0, nullptr, IID_PPV_ARGS(&pairs[p].guide))) ||
+                        FAILED(pairs[p].edit->Map(0, &none, nullptr)) ||
+                        FAILED(pairs[p].guide->Map(0, &none, nullptr))) {
+                        host_grid = false;
+                        host_grid_fallback = true;
+                        break;
+                    }
+                    pairs[p].host = true;
+                }
+                if (host_grid_fallback) {
+                    for (UINT p = 0; p < slots; ++p) {
+                        pairs[p].edit.Reset();
+                        pairs[p].guide.Reset();
+                        pairs[p].host = false;
+                    }
+                }
+            }
+            if (!host_grid) {
+                for (UINT p = 0; p < slots; ++p) {
+                    pairs[p].edit = texture(grid2_w, grid2_h, false, false, false, resolve != nullptr);
+                    pairs[p].guide = texture(grid2_w, grid2_h, false, false, false, resolve != nullptr);
+                    pairs[p].upload = buffer(2 * grid_bytes, true, &pairs[p].write);
+                    pairs[p].host = false;
+                }
+            }
+        }
         for (UINT i = 0; i < slots; ++i) {
             auto &s = ring[i];
             if (!interop) {
@@ -370,14 +438,41 @@ struct Dx12Hybrid {
                 share(s.base.Get(),
                       [&](HANDLE v) { return bridge->OpenSharedResource1(v, IID_PPV_ARGS(&s.capture)); });
             }
-            s.compact = texture(compact_w, compact_h, false, !cs || selection, cs!=nullptr);
+            s.compact = texture(compact_g2_only ? grid2_w : compact_w, compact_g2_only ? grid2_h : compact_h,
+                                false, !cs || selection, cs != nullptr);
             s.flow = texture(flow_w, flow_h, false, !resolve, resolve!=nullptr);
-            s.edit = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
-            s.guide = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
-            s.upload = buffer(2 * grid_bytes, true, &s.write);
-            s.read = buffer(compact_pitch * compact_h, false, &s.mapped);
+            if (!grid_ring) {
+                s.edit = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
+                s.guide = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
+                s.upload = buffer(2 * grid_bytes, true, &s.write);
+            }
+            if (uma_proxy) {
+                D3D12_HEAP_PROPERTIES rhp{};
+                rhp.Type = D3D12_HEAP_TYPE_CUSTOM;
+                rhp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+                rhp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+                D3D12_RESOURCE_DESC rbd{};
+                rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rbd.Width = UINT64(compact_pitch) * compact_h;
+                rbd.Height = rbd.DepthOrArraySize = rbd.MipLevels = rbd.SampleDesc.Count = 1;
+                rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                rbd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                check(dev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rbd,
+                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   nullptr, IID_PPV_ARGS(&s.read)), "uma proxy readback");
+                check(s.read->Map(0, nullptr, reinterpret_cast<void**>(&s.mapped)), "uma proxy map");
+            } else {
+                s.read = buffer(compact_pitch * compact_h, false, &s.mapped);
+            }
             if (cs) {
-                dev->CreateUnorderedAccessView(s.compact.Get(),nullptr,nullptr,cpu(srv.Get(),15*slots+i,si));
+                dev->CreateUnorderedAccessView(s.compact.Get(),nullptr,nullptr,cpu(srv.Get(),15*slots+2*i,si));
+                if (uma_proxy) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC udesc{};
+                    udesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    udesc.Buffer.NumElements = compact_w * compact_h;
+                    udesc.Buffer.StructureByteStride = 8;
+                    dev->CreateUnorderedAccessView(s.read.Get(),nullptr,&udesc,cpu(srv.Get(),15*slots+2*i+1,si));
+                }
                 constexpr auto type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
                 check(dev->CreateCommandAllocator(type,IID_PPV_ARGS(&s.compute_alloc)),"proxy allocator");
                 check(dev->CreateCommandList(0,type,s.compute_alloc.Get(),compute_pso.Get(),
@@ -386,15 +481,17 @@ struct Dx12Hybrid {
             }
             if (!cs || selection) dev->CreateRenderTargetView(s.compact.Get(), nullptr, target(3 * i));
             if (resolve)
-                dev->CreateUnorderedAccessView(s.flow.Get(),nullptr,nullptr,cpu(srv.Get(),16*slots+i,si));
+                dev->CreateUnorderedAccessView(s.flow.Get(),nullptr,nullptr,cpu(srv.Get(),17*slots+i,si));
             else dev->CreateRenderTargetView(s.flow.Get(), nullptr, target(3 * i + 1));
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             desc.Texture2D.MipLevels = 1;
+            ID3D12Resource* init_edit = grid_ring ? pairs[0].edit.Get() : s.edit.Get();
+            ID3D12Resource* init_guide = grid_ring ? pairs[0].guide.Get() : s.guide.Get();
             for (UINT pass = 0; pass < 3; ++pass) {
-                ID3D12Resource *inputs[] = {s.base.Get(), pass ? s.edit.Get() : nullptr,
-                                            pass ? s.guide.Get() : nullptr, pass ? s.compact.Get() : nullptr,
+                ID3D12Resource *inputs[] = {s.base.Get(), pass ? init_edit : nullptr,
+                                            pass ? init_guide : nullptr, pass ? s.compact.Get() : nullptr,
                                             pass == 2 ? s.flow.Get() : nullptr};
                 for (UINT k = 0; k < 5; ++k) {
                     desc.Format = (k == 0) ? fmt : kGridFmt;
@@ -428,7 +525,89 @@ struct Dx12Hybrid {
         }
     }
     void invalidate_grids() {
-        for (auto &s : ring) s.grid_version = 0;
+        for (auto &s : ring) { s.grid_version = 0; s.pair = -1; }
+        for (auto &p : pairs) { p.version = 0; p.uploaded = false; p.direct_packed = false; }
+        active_pair = -1;
+    }
+    BYTE* pack_target(uint64_t version) {
+        if (!grid_ring) return nullptr;
+        const auto done = retired();
+        bool busy[slots]{};
+        for (UINT k = 0; k < slots; ++k) {
+            if (ring[k].pair >= 0 && ring[k].done > done)
+                busy[ring[k].pair] = true;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (UINT p = 0; p < slots; ++p) {
+                if ((pass == 0 && int(p) == active_pair) || busy[p] || pairs[p].retired > done) continue;
+                active_pair = int(p);
+                pairs[p].version = version;
+                pairs[p].uploaded = false;
+                pairs[p].direct_packed = !host_grid;
+                return host_grid ? nullptr : pairs[p].write;
+            }
+        }
+        return nullptr;
+    }
+    void bind_pair_srvs(UINT i, int p) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = kGridFmt;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Texture2D.MipLevels = 1;
+        for (UINT pass = 1; pass < 3; ++pass) {
+            dev->CreateShaderResourceView(pairs[p].edit.Get(), &desc, cpu(srv.Get(), 15 * i + 5 * pass + 1, si));
+            dev->CreateShaderResourceView(pairs[p].guide.Get(), &desc, cpu(srv.Get(), 15 * i + 5 * pass + 2, si));
+        }
+        ring[i].pair = p;
+    }
+    int prepare_pair(ID3D12GraphicsCommandList* cmd, UINT i, D3D12_RESOURCE_STATES read_state,
+                     const void* edits, const void* guides, uint64_t grid_version) {
+        int p = -1;
+        if (active_pair >= 0 && (!grid_version || pairs[active_pair].version == grid_version)) {
+            p = active_pair;
+        } else if (grid_version) {
+            for (int k = 0; k < int(slots); ++k) {
+                if (pairs[k].version == grid_version) { p = k; break; }
+            }
+        }
+        if (p < 0) {
+            pack_target(grid_version);
+            p = active_pair;
+            if (p < 0) throw std::runtime_error("No free DX12 grid pair");
+            pairs[p].direct_packed = false;
+        }
+        active_pair = p;
+        auto& pair = pairs[p];
+        if (ring[i].pair != p) bind_pair_srvs(i, p);
+        if (!pair.uploaded) {
+            if (pair.host) {
+                const UINT row_bytes = grid2_w * 8u;
+                const UINT slice_bytes = row_bytes * grid2_h;
+                if (edits) check(pair.edit->WriteToSubresource(0, nullptr, edits, row_bytes, slice_bytes), "host edit write");
+                if (guides) check(pair.guide->WriteToSubresource(0, nullptr, guides, row_bytes, slice_bytes), "host guide write");
+                ++host_grid_writes;
+            } else {
+                auto up = [&](ID3D12Resource* t, const void* data, UINT off) {
+                    if (!pair.direct_packed && data) write_upload_grid(pair.write + off, data);
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Transition = {t, 0, read_state, D3D12_RESOURCE_STATE_COPY_DEST};
+                    cmd->ResourceBarrier(1, &b);
+                    auto a = location(pair.upload.Get(), grid2_w, grid2_h, grid_pitch, off), b_dst = location(t);
+                    cmd->CopyTextureRegion(&b_dst, 0, 0, 0, &a, nullptr);
+                    b.Transition = {t, 0, D3D12_RESOURCE_STATE_COPY_DEST, read_state};
+                    cmd->ResourceBarrier(1, &b);
+                };
+                up(pair.edit.Get(), edits, 0);
+                up(pair.guide.Get(), guides, grid_bytes);
+                ++grid_uploads;
+            }
+            pair.uploaded = true;
+            pair.direct_packed = false;
+        } else {
+            ++grid_reuses;
+        }
+        return p;
     }
     uint64_t retired() {
         auto n = completed->GetCompletedValue();
@@ -452,7 +631,7 @@ struct Dx12Hybrid {
         return l;
     }
     GridView grid_view(int split_x = 0, int split_mode = 0) const {
-        return {int(grid1_w), int(grid1_h), int(grid2_w), int(grid2_h), split_x, split_mode, 0, 0};
+        return {int(grid1_w), int(grid1_h), int(grid2_w), int(grid2_h), split_x, split_mode, compact_g2_only ? 1 : 0, 0};
     }
     void write_upload_grid(BYTE* dst, const void* src) const {
         const UINT src_pitch = grid2_w * 8u;
@@ -553,7 +732,7 @@ struct Dx12Hybrid {
         table.ptr+=si*15*i;
         cmd->SetComputeRootDescriptorTable(3,table);
         table=srv->GetGPUDescriptorHandleForHeapStart();
-        table.ptr+=si*(15*slots+i);
+        table.ptr+=si*(15*slots+2*i);
         cmd->SetComputeRootDescriptorTable(4,table);
         auto transition=[&](D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
             D3D12_RESOURCE_BARRIER b{};
@@ -563,10 +742,14 @@ struct Dx12Hybrid {
         if (trace) trace->compute_mark(cmd,i,0);
         transition(D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd->Dispatch((compact_w+7)/8,(compact_h+7)/8,1);
-        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        auto from=location(s.compact.Get()),to=location(s.read.Get(),compact_w,compact_h,compact_pitch);
-        cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
-        transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+        if (uma_proxy) {
+            transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        } else {
+            transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            auto from=location(s.compact.Get()),to=location(s.read.Get(),compact_w,compact_h,compact_pitch);
+            cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+        }
         if (trace) trace->compute_mark(cmd,i,1);
         check(cmd->Close(),"close proxy list");
         ID3D12CommandList* lists[]={cmd};
@@ -606,7 +789,10 @@ struct Dx12Hybrid {
             cmd->ResourceBarrier(1,&bar);
         };
         if (trace) trace->compute_mark(cmd,i,2);
-        if (accepted && (!grid_version || s.grid_version!=grid_version)) {
+        int used_pair=-1;
+        if (accepted && grid_ring) {
+            used_pair=prepare_pair(cmd,i,common,edits,guides,grid_version);
+        } else if (accepted && (!grid_version || s.grid_version!=grid_version)) {
             auto upload=[&](ID3D12Resource* t,const void* data,UINT offset) {
                 write_upload_grid(s.write+offset,data);
                 transition(t,common,dest);
@@ -617,6 +803,9 @@ struct Dx12Hybrid {
             upload(s.edit.Get(),edits,0);
             upload(s.guide.Get(),guides,grid_bytes);
             s.grid_version=grid_version;
+            ++grid_uploads;
+        } else if (accepted) {
+            ++grid_reuses;
         }
         pose.cx=s.origin_x;
         pose.cy=s.origin_y;
@@ -637,12 +826,12 @@ struct Dx12Hybrid {
         };
         if (refine) {
             transition(s.flow.Get(),common,uav);
-            dispatch(2,flow_w,flow_h,1,16*slots+i);
+            dispatch(2,flow_w,flow_h,1,17*slots+i);
             transition(s.flow.Get(),uav,common);
             pose.regional|=4;
         }
         transition(scratch.Get(),common,uav);
-        dispatch(accepted?7:0,width,height,2,17*slots);
+        dispatch(accepted?7:0,width,height,2,18*slots);
         transition(scratch.Get(),uav,src);
         if (trace) trace->compute_mark(cmd,i,3);
         check(cmd->Close(),"close resolve");
@@ -683,6 +872,7 @@ struct Dx12Hybrid {
         scratch_read=serial;
         check(queue->Signal(completed.Get(),serial),"retire resolve");
         s.done=serial;
+        if (used_pair>=0) pairs[used_pair].retired=std::max(pairs[used_pair].retired,serial);
     }
     template <class Settings, class Pose>
     void render(IDXGISwapChain1 *chain, Settings params, Pose pose, bool accepted, bool refine,
@@ -754,6 +944,7 @@ struct Dx12Hybrid {
         constexpr auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
         constexpr auto copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
         constexpr auto present = D3D12_RESOURCE_STATE_PRESENT;
+        int used_pair=-1;
         auto execute = [&] {
             check(cmd->Close(), "close");
             ID3D12CommandList *lists[] = {cmd};
@@ -761,6 +952,7 @@ struct Dx12Hybrid {
             queue->ExecuteCommandLists(1, lists);
             check(queue->Signal(completed.Get(), serial), "retire");
             s.done = serial;
+            if (used_pair>=0) pairs[used_pair].retired=std::max(pairs[used_pair].retired,serial);
         };
         if (blit || work==Work::Draw) {
             if (trace) { trace->mark(cmd,i,0); trace->mark(cmd,i,1); }
@@ -774,8 +966,10 @@ struct Dx12Hybrid {
             barrier(s, s.compact.Get(), initial, rt);
             draw(0, compact_w, compact_h, 1, Pose{});
             barrier(s, s.compact.Get(), rt, copy);
+            if (uma_proxy) barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             auto src = location(s.compact.Get()), dst = location(s.read.Get(), compact_w, compact_h, compact_pitch);
             cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            if (uma_proxy) barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             barrier(s, s.compact.Get(), copy, initial);
             if (trace) trace->mark(cmd,i,1);
             s.proxy = serial;
@@ -790,7 +984,9 @@ struct Dx12Hybrid {
             ++serial;
         }
         if (trace) trace->mark(cmd,i,2);
-        if (accepted && (!grid_version || s.grid_version != grid_version)) {
+        if (accepted && grid_ring) {
+            used_pair=prepare_pair(cmd,i,read,edits,guides,grid_version);
+        } else if (accepted && (!grid_version || s.grid_version != grid_version)) {
             auto upload = [&](ID3D12Resource *t, const void *data, UINT off) {
                 write_upload_grid(s.write + off, data);
                 barrier(s, t, read, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -801,6 +997,9 @@ struct Dx12Hybrid {
             upload(s.edit.Get(), edits, 0);
             upload(s.guide.Get(), guides, grid_bytes);
             s.grid_version = grid_version;
+            ++grid_uploads;
+        } else if (accepted) {
+            ++grid_reuses;
         }
         if (refine) {
             barrier(s, s.flow.Get(), read, rt);

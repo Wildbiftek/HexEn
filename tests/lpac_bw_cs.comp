@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D srcImg;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dstImg;
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint seed;
+    uint pad;
+} pc;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.width || id.y >= pc.height) return;
+    vec4 s = imageLoad(srcImg, ivec2(id));
+    float bias = float((pc.seed + id.x + id.y) & 15u) * (1.0 / 255.0);
+    imageStore(dstImg, ivec2(id), fract(s + vec4(bias, 0.0625, 0.125, 0.25)));
+}

@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D target;
+layout(push_constant) uniform Params {
+    uint iters;
+    uint seed;
+    uint width;
+    uint height;
+} pc;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.width || id.y >= pc.height) return;
+    vec4 v = vec4(vec2(id.xy) / float(pc.width), vec2(id.yx) / float(pc.width)) + float(pc.seed & 15u) * 0.001;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        v = fract(fma(v, vec4(1.811), v.yzwx + 0.125));
+        v = fract(fma(v.wxyz, vec4(1.373), v + 0.0625));
+    }
+    imageStore(target, ivec2(id), v);
+}

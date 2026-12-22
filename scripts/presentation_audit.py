@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 
-def audit(session, rows, window, pid=None):
+def audit(session, rows, window, pid=None, *, confirmed_out=None):
     """Join on QPC inside Present1. Epochs fence chain replacement and resize."""
     lo, hi = window
     hz = session["qpc_frequency"]
@@ -75,6 +75,8 @@ def audit(session, rows, window, pid=None):
     long_gaps = [dict(epoch=e, frame=i, refreshes=gap, next_refreshes=gaps.get((e, i+1)),
                       submit_gap_ms=(called[e, i]-called[e, i-1])*1000/hz)
                  for (e, i), gap in sorted(gaps.items()) if gap >= 10]
+    if confirmed_out is not None:
+        confirmed_out.update({called[k]: (*k, shown[k]) for k in confirmed})
     return dict(submitted=len(calls), confirmed=len(confirmed), unresolved=len(calls)-len(confirmed),
                 pm_joined=len(matched), ambiguous=len(ambiguous), pm_dropped=len(flagged),
                 dropped_but_confirmed=len(flagged & confirmed), media_errors=dict(failures),

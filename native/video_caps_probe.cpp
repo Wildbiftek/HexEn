@@ -223,6 +223,24 @@ int main(int argc, char** argv) {
     if (SUCCEEDED(d.As(&video))) {
         doc["d3d11_decode_profiles"] = video->GetVideoDecoderProfileCount();
         if (!json_mode) std::printf("decode profiles %u\n", video->GetVideoDecoderProfileCount());
+        Json compact = Json::array();
+        for (UINT target : {320u,384u}) {
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+            desc.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            desc.InputWidth=2880; desc.InputHeight=1800;
+            desc.OutputWidth=target; desc.OutputHeight=target==320?192:224;
+            desc.InputFrameRate=desc.OutputFrameRate={120,1};
+            desc.Usage=D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+            ComPtr<ID3D11VideoProcessorEnumerator> proc;
+            auto status=video->CreateVideoProcessorEnumerator(&desc,&proc);
+            UINT flags=0;
+            if(SUCCEEDED(status))
+                status=proc->CheckVideoProcessorFormat(DXGI_FORMAT_R16G16B16A16_FLOAT,&flags);
+            compact.push_back({{"width",target},{"height",desc.OutputHeight},{"hr",hex_hr(status)},
+                               {"rgba16f_input",bool(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)},
+                               {"rgba16f_output",bool(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)}});
+        }
+        doc["compact_video"]=compact;
         for (UINT width : {1920u, 2880u}) for (UINT rate : {30u, 60u}) {
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC c{};
             c.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;

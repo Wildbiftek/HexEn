@@ -1,0 +1,177 @@
+#version 450
+#ifndef MAKE_LUMA
+#extension GL_QCOM_image_processing : require
+#ifdef SHADOW_WINDOW
+#extension GL_QCOM_image_processing2 : require
+#endif
+#endif
+// Independent read-only view of the inputs used by vkFlow. Only the private
+// atlas, optional FP16 scratch and one diagnostic mask per tile are writable.
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform Params {
+    ivec2 size;
+    int pitch;
+    int firstHeight;
+    vec2 displacement;
+    int stepSize;
+    int fixture;
+} pc;
+layout(binding=0,std430) readonly buffer Current { uvec2 current[]; };
+layout(binding=1,std430) readonly buffer Guide { uvec2 guide[]; };
+layout(binding=2,std430) readonly buffer Flow { uvec2 flow[]; };
+layout(binding=3,std430) writeonly buffer Stats { uint masks[]; };
+vec4 unpackPixel(uvec2 v) { return vec4(unpackHalf2x16(v.x),unpackHalf2x16(v.y)); }
+#ifdef SHADOW_HPM
+// The atlas still uses regular memory. FP16 pairs stay within this submit.
+layout(binding=6,std430) buffer Scratch { uvec4 pair[]; };
+#endif
+#if defined(SHADOW_HPM) && !defined(MAKE_LUMA)
+vec3 now(ivec2 p) { return unpackPixel(pair[p.y*pc.size.x+p.x].xy).rgb; }
+vec4 refAt(ivec2 p) { return unpackPixel(pair[p.y*pc.size.x+p.x].zw); }
+#else
+vec3 now(ivec2 p) { return unpackPixel(current[(p.y+pc.firstHeight)*pc.pitch+p.x]).rgb; }
+vec4 refAt(ivec2 p) { return unpackPixel(guide[p.y*pc.size.x+p.x]); }
+#endif
+
+#ifdef MAKE_LUMA
+layout(binding=4,r8) writeonly uniform image2D atlas;
+float noiseAt(ivec2 p) {
+    uint h=uint(p.x+128)*0x9772af31u+uint(p.y+128)*0x7e31e2afu;
+    return float(((h^(h>>16))*0x45789da1u)>>24)/255.;
+}
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,pc.size))) return;
+#ifdef SHADOW_HPM
+    pair[p.y*pc.size.x+p.x]=uvec4(current[(p.y+pc.firstHeight)*pc.pitch+p.x],guide[p.y*pc.size.x+p.x]);
+#endif
+    const vec3 luma=vec3(.2126,.7152,.0722);
+    float a=dot(now(p),luma), b=dot(refAt(p).rgb,luma);
+    if(pc.fixture>0) {
+        b=noiseAt(p);
+        ivec2 q=p-ivec2(3,-2);
+        a=noiseAt(q);
+        if(pc.fixture==2) a=b;
+        if(pc.fixture==3) a=b=float(p.x%4)/3.;
+        if(pc.fixture==4) a=noiseAt(p+ivec2(137,97));
+        if(pc.fixture==5) a=mix(a,noiseAt(q-ivec2(1,0)),.5);
+        if(pc.fixture==6 && p.y<pc.size.y/2) a=b;
+        // Moving content with a newly exposed vertical strip.
+        if(pc.fixture==7 && (p.x/8)%4==1) a=noiseAt(p+ivec2(137,97));
+    }
+    imageStore(atlas,p,vec4(a));
+    imageStore(atlas,p+ivec2(pc.size.x,0),vec4(b));
+}
+#else
+layout(binding=5) uniform sampler2D samples;
+float rgbCost(ivec2 center,ivec2 d) {
+    float cost=0;
+    for(int j=0;j<9;j++) {
+        ivec2 p=clamp(center+ivec2(j%3-1,j/3-1)*6,ivec2(0),pc.size-1);
+        ivec2 r=p-d;
+        if(any(lessThan(r,ivec2(0))) || any(greaterThanEqual(r,pc.size))) cost+=.25;
+        else {
+            vec4 g=refAt(r);
+            cost+=g.a>.5 ? min(.25,dot(abs(now(p)-g.rgb),vec3(1))) : .25;
+        }
+    }
+    return cost;
+}
+void main() {
+    ivec2 id=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 tiles=(pc.size+pc.stepSize-1)/pc.stepSize;
+    if(any(greaterThanEqual(id,tiles))) return;
+    int index=id.y*tiles.x+id.x;
+#ifdef SHADOW_HPM
+    // Verification-only full bit comparison, including border cells.
+    if(pc.fixture==-2) {
+        for(int j=0;j<64;++j) {
+            ivec2 q=id*8+ivec2(j%8,j/8);
+            if(any(greaterThanEqual(q,pc.size))) continue;
+            int i=q.y*pc.size.x+q.x;
+            if(pair[i]!=uvec4(current[(q.y+pc.firstHeight)*pc.pitch+q.x],guide[i])) {
+                masks[index]=32768u;
+                return;
+            }
+        }
+    }
+#endif
+    ivec2 center=id*pc.stepSize+pc.stepSize/2;
+    ivec2 p=center-4;
+    ivec2 prior=pc.fixture<=0?ivec2(roundEven(pc.displacement)):ivec2(0);
+    ivec2 r=p-prior;
+    // No candidate can cross the seam or depend on sampler edge replication.
+    if(any(lessThan(r,ivec2(4))) || any(greaterThan(r+12,pc.size)) ||
+       any(greaterThan(p+8,pc.size))) { masks[index]=0; return; }
+    float best=1e9,runner=1e9,base=0;
+    ivec2 winner=ivec2(0);
+#ifdef SHADOW_WINDOW
+    // Window SAD varies the target coordinate. The current block is the
+    // fixed reference. The atlas at right contains the previous frame.
+    uvec2 origin=uvec2(r+ivec2(pc.size.x,0)-4);
+    vec4 hit=textureBlockMatchWindowSADQCOM(samples,origin,samples,uvec2(p),uvec2(8));
+    best=hit.x;
+    winner=ivec2(4)-ivec2(hit.yz);
+    // A window gives only the best score. For the full runner-up search
+    // gather 0..3, 4..7, then lane 3 of 5..8 without crossing the border.
+    for(int y=0;y<9;++y) {
+        for(int i=0;i<3;++i) {
+            int x=i==2?5:4*i;
+            vec4 scores=textureBlockMatchGatherSADQCOM(samples,origin+uvec2(x,y),samples,uvec2(p),uvec2(8));
+            if(y==4 && i==1) base=scores.x;
+            for(int k=i==2?3:0;k<4;++k)
+                if(ivec2(4)-ivec2(x+k,y)!=winner) runner=min(runner,scores[k]);
+        }
+    }
+#else
+    for(uint j=0;j<81;++j) {
+        ivec2 off=ivec2(j%9,j/9)-4;
+        uvec2 other=uvec2(r+ivec2(pc.size.x,0)-off);
+        float v=textureBlockMatchSADQCOM(samples,uvec2(p),samples,other,uvec2(8)).r;
+        if(j==40) base=v;
+        if(v<best) { runner=best;best=v;winner=off; }
+        else runner=min(runner,v);
+    }
+#endif
+    bool unique=runner-best>.10;
+    bool proposed=unique && winner!=ivec2(0) && best<.77*base && best<6.4;
+    uint bits=1u | (unique?2u:0u) | (proposed?4u:0u);
+    if(pc.fixture>0) {
+        ivec2 expected=(pc.fixture==2 || (pc.fixture==6 && center.y<pc.size.y/2))?ivec2(0):ivec2(3,-2);
+        bool correct=winner==expected;
+        if(pc.fixture==3) correct=!unique && !proposed;
+        if(pc.fixture==4) correct=!proposed;
+        if(pc.fixture==5) correct=correct || winner==ivec2(4,-2);
+        if(pc.fixture==7) correct=(id.x%4==1) ? !proposed : (correct && proposed);
+        masks[index]=bits | (correct?8u:0u);
+        return;
+    }
+    ivec2 cell=center/16;
+    vec2 residual=unpackHalf2x16(flow[cell.y*((pc.size.x+15)/16)+cell.x].x);
+    ivec2 nativeDelta=ivec2(roundEven(pc.displacement+residual))-prior;
+    bool activeNative=nativeDelta!=ivec2(0);
+    float zero=rgbCost(center,prior);
+    float candidate=proposed ? rgbCost(center,prior+winner)+.012*float(abs(winner.x)+abs(winner.y)) : 1e9;
+    bool supported=proposed && zero>=.05 && candidate<.77*zero && candidate<=.82;
+    bits|= (activeNative?16u:0u) | (supported?32u:0u) |
+           (supported && activeNative && winner==nativeDelta?64u:0u) |
+           (supported && !activeNative?128u:0u) |
+           (supported && activeNative && winner!=nativeDelta?256u:0u) |
+           (activeNative && !supported?512u:0u) | (zero<.05?1024u:0u);
+    // In dense audit mode require the native runner-up margin at this
+    // exact subcell, including alternatives the luminance search rejected.
+    if(pc.fixture<0 && supported) {
+        bool confirmed=true;
+        for(uint j=0;j<81;++j) {
+            ivec2 d=ivec2(j%9,j/9)-4;
+            if(d==winner) continue;
+            float alt=rgbCost(center,prior+d)+.012*float(abs(d.x)+abs(d.y));
+            if(alt-candidate<.020) { confirmed=false; break; }
+        }
+        bits|=2048u | (confirmed?4096u:0u) |
+              (confirmed && !activeNative?8192u:0u) |
+              (confirmed && activeNative && winner!=nativeDelta?16384u:0u);
+    }
+    masks[index]=bits;
+}
+#endif

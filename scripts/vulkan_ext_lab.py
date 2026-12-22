@@ -28,21 +28,25 @@ def compile_shaders(out_dir: Path) -> None:
     for stem in (
         "qcom_box_filter",
         "qcom_block_sad",
+        "qcom_scalar_sad",
         "tile_stage1",
         "tile_stage2",
         "tile_fused",
         "vk_hybrid_proxy",
         "vk_hybrid_reconstruct",
     ):
+        control = stem == "qcom_scalar_sad"
+        source = "qcom_block_sad" if control else stem
         subprocess.run(
             [
                 str(glslang),
+                *(["-DHEXEN_SAD_CONTROL"] if control else []),
                 "-V",
                 "--target-env",
                 "vulkan1.3",
                 "--vn",
                 f"{stem}_spv",
-                str(ROOT / "tests" / f"{stem}.comp"),
+                str(ROOT / "tests" / f"{source}.comp"),
                 "-o",
                 str(out_dir / f"{stem}_spv.hpp"),
             ],
@@ -53,7 +57,7 @@ def compile_shaders(out_dir: Path) -> None:
         )
 
 
-def build_probes(out_dir: Path, vk_include: Path) -> dict[str, Path]:
+def build_probes(out_dir: Path, vk_include: Path, *, sad_only=False) -> dict[str, Path]:
     compile_shaders(out_dir)
     common = [
         str(COMPILER),
@@ -72,8 +76,10 @@ def build_probes(out_dir: Path, vk_include: Path) -> dict[str, Path]:
         ("qcom_ip", "native/vulkan_qcom_ip_probe.cpp", ["-ldxgi"]),
         ("tile_mem", "native/vulkan_tile_mem_probe.cpp", ["-ldxgi"]),
         ("flow", "native/vulkan_flow_probe.cpp", ["-luser32"]),
-        ("hybrid", "native/vulkan_hybrid_replay.cpp", ["-ldxgi"]),
+        ("hybrid", "native/vulkan_hybrid_replay.cpp", ["-ldxgi","-luser32"]),
     ):
+        if sad_only and name!="qcom_ip":
+            continue
         exe = out_dir / f"{name}.exe"
         subprocess.run([*common, str(ROOT / src), "-o", str(exe), *libs], cwd=ROOT, check=True, timeout=180)
         targets[name] = exe
@@ -113,11 +119,60 @@ def run_alongside(prod_cmd: list[str], ready_file: Path, cons_cmd: list[str], ti
     return p_data, _extract_json(raw_c)
 
 
+def qualify_sad(exe: Path, out: Path, seconds: int=0) -> dict:
+    """Offscreen integer-shift qualification. Never select a live motion provider."""
+    from scripts.pace_game import power_samples
+    from scripts.benchmark_sustained_session import window_power
+    result = {"live_qualified": False, "runs": []}
+    with power_samples(out, bool(seconds)) as sampler:
+        for identity, scalar in ((True,False),(True,True),(False,False),(False,True),
+                                 (False,True),(False,False)):
+            cmd = [str(exe)]
+            if identity:
+                cmd.append("--identity")
+            if scalar:
+                cmd.append("--scalar-sad")
+            sustained = seconds and not identity
+            if sustained:
+                cmd.extend(["--search-seconds",str(seconds)])
+            start = time.time_ns()//1_000_000
+            sad = json.loads(subprocess.check_output(cmd,timeout=60))["block_match_sad"]
+            shift = [0,0] if identity else [4,-2]
+            if (not sad.get("numerically_validated") or sad["wrong_blocks"] or sad["true_shift"]!=shift
+                    or sad["argmin_shift"]!=",".join(map(str,shift)) or sad["search_candidates"]!=81
+                    or sad["method"]!=("texelFetch" if scalar else "textureBlockMatchSADQCOM")):
+                raise RuntimeError(f"Invalid SAD output for {cmd}")
+            row = dict(sad=sad, start_ms=start)
+            if sustained:
+                window = (start+1500,start+1000*seconds-1500)
+                samples = sampler.snapshot_samples()
+                points = [s["ts"] for s in samples if window[0]<=s["ts"]<=window[1]
+                          and {"SOC","GPU"}<=s["power_mw"].keys()]
+                if len(points)<4 or points[-1]-points[0]<(seconds-5.2)*1000:
+                    raise RuntimeError("Insufficient energy samples")
+                power = window_power(samples,(points[0],points[-1]))
+                row["power_interval_ms"] = [points[0],points[-1]]
+                if any(k not in power for k in ("SOC","GPU")):
+                    raise RuntimeError("Incomplete SAD power readings")
+                rate = sad["search_ms"]["n"]/sad["search_seconds"]
+                row.update(searches_per_s=rate, watts={k:power[k]["mean_w"] for k in ("SOC","GPU")},
+                           estimated_soc_mj_per_search=1000*power["SOC"]["mean_w"]/rate)
+                time.sleep(.7)
+            result["runs"].append(row)
+    (out/"sad.json").write_text(json.dumps(result,indent=2),encoding="utf8")
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vulkan-include", type=Path, default=None)
     parser.add_argument("--seconds", type=float, default=2.0)
+    parser.add_argument("--sad-only",action="store_true",help="Compare Qualcomm and scalar motion on generated shifts")
+    parser.add_argument("--search-seconds",type=int,default=0,choices=range(8,31),
+                        help="Include reverse-order SoC energy measurements in --sad-only")
     args = parser.parse_args()
+    if args.search_seconds and not args.sad_only:
+        parser.error("--search-seconds requires --sad-only")
 
     vk_inc = args.vulkan_include.resolve() if args.vulkan_include else discover_vulkan_include()
     if not vk_inc or not (vk_inc / "vulkan" / "vulkan.h").is_file():
@@ -125,7 +180,11 @@ def main() -> int:
 
     run_dir = HOME / str(time.time_ns())
     run_dir.mkdir(parents=True)
-    exes = build_probes(run_dir, vk_inc)
+    exes = build_probes(run_dir, vk_inc, sad_only=args.sad_only)
+    if args.sad_only:
+        qualify_sad(exes["qcom_ip"],run_dir,args.search_seconds)
+        print(run_dir / "sad.json")
+        return 0
     prod_exe, cons_exe, _ = build_preempt_bins(run_dir, vk_inc)
     platform = platform_key()
     sec = args.seconds

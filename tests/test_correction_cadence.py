@@ -35,8 +35,152 @@ class CorrectionCadenceTests(unittest.TestCase):
             exe = Path(tmp)/"test.exe"
             source.write_text("""
 #include "correction_cadence.hpp"
+#include "thermal_pacing.hpp"
+#include "vk_correction_pacing.hpp"
 #include <cassert>
 int main() {
+    using namespace overlay_extras;
+    using V=hexen::VkSelectionBudget;
+    assert(V::timeout(1,80,40)==V::normal_ns);
+    assert(V::timeout(4,8,0)==V::normal_ns);
+    assert(V::timeout(4,90,25)==1000000);
+    assert(V::timeout(4,40,0)==5000000);
+    assert(V::timeout(4,2,40)==15000000);
+    assert(V::timeout(4,250,10)==V::normal_ns);
+    hexen::VkPresentSchedule pace;
+    pace.input(200);
+    assert(!pace.budget(200));
+    for(int f=1;f<=8;++f) pace.input(200+32*f);
+    pace.lastPick=450;
+    assert(pace.budget(456)==8);
+    assert(!pace.budget(477));
+    assert(!pace.align(456,464));
+    pace.clock(456,8,7);
+    assert(pace.align(456,464)>4 && pace.align(456,464)<6);
+    assert(!pace.align(456,460));
+    assert(!pace.pulse(456,456));
+    pace.clock(456,8,4);
+    assert(pace.pulse(456,456)>1.5 && pace.pulse(456,456)<1.7);
+    assert(!pace.pulse(456,459));
+    assert(!pace.align(720,727));
+    assert(!pace.forecast(456,456));
+    pace.credit(16);
+    pace.credit(16);
+    assert(pace.forecast(456,456)>2 && pace.forecast(456,456)<3);
+    assert(!pace.forecast(456,460));
+    assert(!pace.forecast(486,486));
+    pace.clock(456,0,3);
+    assert(!pace.align(456,464));
+    pace.input(900);
+    assert(!pace.budget(900) && !pace.refresh);
+    for(int f=1;f<=8;++f) pace.input(900+8*f);
+    pace.lastPick=963;
+    pace.clock(964,8,6);
+    assert(!pace.budget(964) && !pace.align(964,972));
+    pace.input(963);
+    assert(!pace.budget(963) && !pace.refresh && !pace.lastPick);
+    hexen::VkAdmission gate;
+    assert(!gate.hold_ms(110,75,17,true));
+    gate.selected=100;
+    assert(!gate.hold_ms(110,90,17,false));
+    assert(!gate.hold_ms(110,70,17,false));
+    assert(!gate.hold_ms(130,70,17,true,true));
+    gate.submitted=105;
+    assert(gate.hold_ms(110,70,17,false)==4.25);
+    assert(gate.hold_ms(110,70,17,false,true)==4.25);
+    assert(!gate.hold_ms(110,105,17,true,true));
+    assert(gate.hold_ms(130,105,20,true)==12);
+    assert(!gate.hold_ms(300,240,20,true));
+    assert(!gate.hold_ms(120,105,0,true));
+    hexen::VkQueuePolicy queues;
+    double queueTime=0;
+    queues.configure(true,true);
+    auto sweep=[&](int frames) {
+        for(int i=0;i<frames;++i) {
+            const bool second=queues.current==1;
+            queueTime+=second?28:35;
+            queues.observe(queueTime,second?32:45,true,second || i%2);
+        }
+    };
+    sweep(130);
+    assert(queues.current==1 && queues.tried==7);
+    queues.configure(false,false);
+    sweep(140);
+    assert(queues.current==0 && queues.tried==1);
+    queues.configure(false,true);
+    sweep(133);
+    assert(queues.current==2 && queues.tried==5);
+    queues.observe(queueTime+500,72,false,false);
+    assert(queues.tried==0);
+    hexen::VkAdmission forecast;
+    forecast.selection(100);
+    forecast.selection(140);
+    forecast.submitted=118;
+    assert(!forecast.predict(145,80,17));
+    for(int i=0;i<8;++i) forecast.delivery(i*40+1,i*40+30);
+    assert(forecast.predict(145,80,17)==3.);
+    assert(!forecast.predict(145,118,17));
+    assert(!forecast.predict(163,80,17));
+    assert(forecast.predict(176,100,17)==5.);
+    assert(!forecast.predict(176,118,17));
+    forecast.outcome(false);
+    assert(!forecast.predict(145,80,17));
+    assert(!forecast.predict(145,80,17));
+    assert(forecast.predict(145,80,17)==3.);
+    forecast.outcome(true);
+    assert(!forecast.misses && !forecast.cooldown);
+    forecast.selection(500);
+    assert(!forecast.samples && !forecast.period);
+    ThermalPacingGovernor guard;
+    for(int i=0;i<30;++i) {
+        guard.consumed(1,false,true,0);     // priming / held
+        guard.consumed(1,true,false,6);     // partial
+        guard.consumed(1,false,true,30);    // no new edit
+    }
+    assert(guard.baseline_samples==0);
+    for(int i=0;i<30;++i) guard.consumed(1,true,true,15.5);
+    assert(guard.baseline_samples==12 && guard.cold_qnn_ms==15.5);
+    assert(guard.evaluate(0,25,1,15.5).state==ThermalState::Cool);
+    assert(guard.evaluate(2000,21,0,15.5).cap_npu_hz==60);
+    guard.evaluate(4000,29,0,15.5);
+    assert(guard.evaluate(6000,29,0,15.5).cap_npu_hz==45);
+    guard.consumed(2,true,true,9);
+    assert(guard.baseline_samples==1 && guard.cold_qnn_ms==9);
+    assert(guard.evaluate(8000,23,0,9).cap_npu_hz==45);
+    assert(guard.evaluate(10000,23,0,9).cap_npu_hz==60);
+    guard.evaluate(12000,21,1,9);
+    assert(guard.evaluate(14000,21,1,9).cap_npu_hz==0);
+    for(int i=0;i<60;++i) guard.consumed(2,true,true,12);
+    guard.evaluate(16000,22,1,12);
+    guard.evaluate(18000,22,1,12);
+    assert(guard.evaluate(20000,22,1,12).cap_npu_hz==45);
+    guard.reset();
+    guard.evaluate(0,48,1,0);
+    guard.evaluate(2000,48,1,0);
+    assert(guard.evaluate(4000,48,1,0).cap_npu_hz==45);
+
+    for (double hz : {60.,90.,120.,144.}) {
+        const double period=1000/hz;
+        hexen::RefreshPhase phase;
+        double target=0;
+        phase.clock(100,100+period,period);
+        for(int i=0;i<14;i++) {
+            phase.selection(101+i*period);
+            phase.completed(4,1.98*period);
+        }
+        double start=101+13.2*period;
+        const double delay=phase.delay(start,4,target);
+        assert(delay>.0 && delay<=1.5);
+        assert(std::abs(target-(start+2.8*period))<1.e-6);
+        assert(start+delay+phase.work < target);
+        assert(phase.delay(start,5,target)==0 && !target);
+        assert(phase.delay(start+2*period,4,target)==0);
+        phase.selection(start+3*period);
+        assert(phase.delay(start+3*period,4,target)==0);
+        phase.clock(start,start,0);
+        assert(!phase.period);
+    }
+
     assert(!hexen::fast_capture(0,false,false,false));
     assert(hexen::fast_capture(1,false,false,false));
     assert(!hexen::fast_capture(1,true,false,false));

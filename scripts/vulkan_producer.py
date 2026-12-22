@@ -15,8 +15,15 @@ SYNC_GROUPS=tuple("vk-"+lane+"-"+policy for lane in ("main","async")
                   for policy in ("one","one-fence","two-deep","four-deep"))
 
 
+LPAC_GROUPS=tuple("vk-"+lane+"-one-"+prio for lane in ("main","async")
+                  for prio in ("default","low","med","high"))
+
+
+ALL_GROUPS=GROUPS+SYNC_GROUPS+LPAC_GROUPS
+
+
 def identity(mode, values):
-    if mode not in GROUPS+SYNC_GROUPS or len(values)!=5 or any(type(v) is not int or not 0<=v<=0xffffffff for v in values):
+    if mode not in ALL_GROUPS or len(values)!=5 or any(type(v) is not int or not 0<=v<=0xffffffff for v in values):
         raise ValueError("Missing native Vulkan producer record")
     device,driver,family,flags,checksum=values
     if not device or not driver or family<0 or not flags&2 or bool(flags&1)!=mode.startswith("vk-main-"):
@@ -38,11 +45,11 @@ def build(include):
         subprocess.run([compiler,"-V","--target-env","vulkan1.2","--vn","kernel",
                         shader,"-o",generated],check=True,capture_output=True)
         digest=hashlib.sha256()
-        for p in (source,generated,ROOT/"native/hexen_cooperative_vk.hpp",include/"vulkan/vulkan_core.h"):
+        for p in (source,generated,ROOT/"native/hexen_cooperative_vk.hpp",ROOT/"native/vk_priority_audit.hpp",include/"vulkan/vulkan_core.h"):
             digest.update(p.read_bytes())
         target=out/(digest.hexdigest()[:16]+".exe")
         if not target.exists():
-            subprocess.run([COMPILER,"-std=c++17","-static","-O2","-Inative","-I",include,"-I",tmp,
+            subprocess.run([COMPILER,"-std=c++17","-static","-O2","-Inative","-Inative/third_party","-I",include,"-I",tmp,
                             source,"-ldxgi","-o",target],cwd=ROOT,check=True)
     return target
 

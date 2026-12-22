@@ -180,6 +180,7 @@ SOURCES = [
     NATIVE_DIR / "hdr_pipeline.hpp",
     NATIVE_DIR / "foveated_nr.hpp",
     NATIVE_DIR / "overlay_extras.hpp",
+    NATIVE_DIR / "thermal_pacing.hpp",
     NATIVE_DIR / "overlay_tray.hpp",
     NATIVE_DIR / "hexen.ico",
     NATIVE_DIR / "hwinfo_power.hpp",
@@ -188,8 +189,11 @@ SOURCES = [
     NATIVE_DIR / "wgc_capture.hpp",
     NATIVE_DIR / "hybrid_shader.hpp",
     NATIVE_DIR / "live_hybrid.hpp",
+    NATIVE_DIR / "async_vulkan.hpp",
     NATIVE_DIR / "effect_cadence.hpp",
     NATIVE_DIR / "frame_pipeline.hpp",
+    NATIVE_DIR / "coop_link.hpp",
+    NATIVE_DIR / "coop_alignment.hpp",
     NATIVE_DIR / "pipeline_panel.hpp",
     NATIVE_DIR / "dx12_hybrid.hpp",
     NATIVE_DIR / "dx12_queue_trace.hpp",
@@ -691,6 +695,8 @@ def main() -> int:
                           help="Disable guarded duty cycling for this launch. Idle power savings stay enabled.")
     ap.add_argument("--async", dest="async_mode", action="store_true", help="Run Async across saved game profiles until you change Sync or exit")
     ap.add_argument("--legacy-bridge", action="store_true", help="Use legacy unaligned mixed-res bridge for A/B comparison (default: aligned active-rect)")
+    ap.add_argument("--refresh-lock", action="store_true",
+                    help="Experimental Async DX12 Overlap producer alignment on steady refresh-paced sources.")
     ap.add_argument("--max-npu-hz", type=float, default=None, help="Optional async NPU cadence cap in Hz (e.g. 45.0; 0=uncapped)")
     ap.add_argument("--rpc-polling-us", type=int, default=None, help="Fixed FastRPC polling timeout in us. Overrides the 250 us staged 640 single-pass and 800 us short-strip B 2x_320 policies. Otherwise 1000 us.")
     ap.add_argument("--rpc-polling-pass2-us", type=int, default=None, help="Optional FastRPC polling timeout in us for 2x Pass 2 (default: same as Pass 1)")
@@ -737,6 +743,8 @@ def main() -> int:
     ap.add_argument("--settle-repeats", action="store_true",
                     help="Restore the previous Async wait after a repeated capture for this launch")
     sharing = ap.add_mutually_exclusive_group()
+    ap.add_argument("--cooperative-rendering",choices=("off","observe","limit","adaptive","align","local"),default="off",
+                    help="Async DX12 correction timing. Local works without ReShade. Align adds cooperative window pacing.")
     sharing.add_argument("--share-cpu", action=argparse.BooleanOptionalAction, default=None,
                          help="Share CPU time with a busy game using up to four cooperative display workers")
     sharing.add_argument("--adaptive-share-cpu", action="store_true",
@@ -938,6 +946,8 @@ def main() -> int:
         cmd.extend(["--wgc-buffers",str(args.wgc_buffers)])
     if args.settle_repeats:
         cmd.append("--settle-repeats")
+    if args.cooperative_rendering!="off":
+        cmd.extend(["--cooperative-rendering",args.cooperative_rendering])
     if args.share_cpu is not None:
         cmd.append("--share-cpu" if args.share_cpu else "--no-share-cpu")
     if args.adaptive_share_cpu:
@@ -1087,6 +1097,8 @@ def main() -> int:
         cmd.extend(["--camera-fov",str(args.camera_fov)])
     if args.presentation:
         cmd.extend(["--presentation",args.presentation])
+    if args.refresh_lock:
+        cmd.append("--refresh-lock")
     for policy in ("adaptive","backoff","predict","overlap"):
         if getattr(args,"dx12_"+policy,False):
             cmd.extend(["--direct-wgc","--capture-clock","--dx12-"+policy])

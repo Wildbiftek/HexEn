@@ -34,8 +34,44 @@ struct Window {
 #include <windows.h>
 #include <wrl/client.h>
 #include <d3d11_4.h>
+#include <dxgi1_3.h>
 #include <d3d12.h>
 namespace hexen::coop {
+// Producer only. Create a waitable flip chain and attach once. Wait on the
+// render thread before sampling input or recording even the first frame.
+// The chain remains host-owned and must outlive this helper.
+class FrameSlot {
+    HANDLE ready=nullptr;
+public:
+    FrameSlot()=default;
+    FrameSlot(const FrameSlot&)=delete;
+    FrameSlot& operator=(const FrameSlot&)=delete;
+    ~FrameSlot(){ if (ready) CloseHandle(ready); }
+    bool attach(IDXGISwapChain* chain) {
+        if (ready || !chain) return false;
+        Microsoft::WRL::ComPtr<IDXGISwapChain2> sc;
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (FAILED(chain->GetDesc(&desc)) ||
+            !(desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ||
+            FAILED(chain->QueryInterface(IID_PPV_ARGS(&sc)))) return false;
+        HANDLE event=sc->GetFrameLatencyWaitableObject();
+        if (!event) return false;
+        if (FAILED(sc->SetMaximumFrameLatency(1))) {
+            CloseHandle(event);
+            return false;
+        }
+        ready=event;
+        return true;
+    }
+    Status wait(unsigned budget_ms) const {
+        if (!ready) return Status::off;
+        if (!budget_ms || budget_ms>1000) return Status::failed;
+        DWORD rc=WaitForSingleObject(ready,budget_ms);
+        if (rc==WAIT_TIMEOUT) return Status::timeout;
+        return rc==WAIT_OBJECT_0 ? Status::active : Status::failed;
+    }
+};
+
 // Opt-in, balanced submissions of already closed, independently executable
 // direct lists. The host owns resource transitions and lifetime fences. Never
 // split an implicit state dependency across ExecuteCommandLists boundaries.
@@ -118,5 +154,34 @@ public:
 };
 using Dx11=Pacer<ID3D11DeviceContext4,ID3D11Fence>;
 using Dx12=Pacer<ID3D12CommandQueue,ID3D12Fence>;
+
+// Bound actual outstanding groups, not just the number of Execute calls.
+// submitted is the number of LISTS issued, even on timeout. Never replay that
+// prefix. As with submit_groups, the host must fence its resources separately.
+class DirectWindow {
+    Dx12 pacer;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+public:
+    bool start(ID3D12CommandQueue* q,unsigned depth,unsigned budget_ms) {
+        if (!q || q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            !pacer.start(q,{1,depth,budget_ms})) return false;
+        queue=q;
+        return true;
+    }
+    Status submit(ID3D12CommandList* const* lists,UINT count,UINT groups,UINT& submitted) {
+        submitted=0;
+        if (!queue || !lists || !groups || groups>count) return Status::failed;
+        if (pacer.status()!=Status::active) return pacer.status();
+        for (UINT i=0;i<count;++i)
+            if (!lists[i] || lists[i]->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT) return Status::failed;
+        for (UINT i=0;i<groups;++i) {
+            const UINT n=count/groups+(i<count%groups);
+            queue->ExecuteCommandLists(n,lists+submitted);
+            submitted+=n;
+            if (pacer.step()!=Status::active) return pacer.status();
+        }
+        return Status::active;
+    }
+};
 }
 #endif

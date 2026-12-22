@@ -781,10 +781,267 @@ def rollback_graphics_profile(key, home=None):
     return destination
 
 
+def _clean_priority_label(raw):
+    if raw in (None, "", "unknown"):
+        return "unknown"
+    return str(raw).lower()
+
+
+def lpac_report(folder):
+    """Gate synthetic/offline LPAC scheduling findings without allowing Auto promotion."""
+    folder = Path(folder)
+    study = json.loads((folder / "lpac_study.json").read_text(encoding="utf-8"))
+    platform = study.get("platform")
+    _check_platform(platform)
+    icd = study.get("vk_icd_info") or {}
+    if study.get("use_vk"):
+        if not icd or not _is_native_qualcomm_vk(
+            {"icd_kind": icd.get("icd_kind"), "vendor": icd.get("vendor_id"),
+             "name": icd.get("device_name", ""),
+             "driver_properties": {"driver_name": icd.get("driver_name", "")}}
+        ):
+            raise ValueError("lpac_study requires verified native Qualcomm ICD")
+
+    trace_info = study.get("trace") or {}
+    trace_cohort = "traced" if trace_info.get("etw_available") else "untraced"
+    etw_status = trace_info.get("attribution_status") or ("unresolved_no_etw" if trace_cohort == "untraced" else "correlated")
+
+    aa = study.get("aa_control") or {}
+    aa_band_pct = abs(float(aa.get("max_abs_delta_pct") or 0.0))
+    thresh_pct = max(5.0, aa_band_pct)
+
+    summary = study.get("summary") or {}
+    comparisons = study.get("comparisons") or {}
+    dispositions = {}
+    shortlist = []
+
+    for arm_name, arm in summary.items():
+        prio = _clean_priority_label(arm.get("requested_priority"))
+        dispositions[arm_name] = {
+            "requested_priority": prio,
+            "disposition": "legacy_unknown_priority" if prio == "unknown" else "baseline_or_control",
+            "rejections": ["legacy_unknown_priority"] if prio == "unknown" else [],
+            "installable": False,
+        }
+
+    for cmp_name, c in comparisons.items():
+        cand_key = c.get("cand_key")
+        prio = _clean_priority_label(c.get("cand_priority"))
+        reasons = []
+        if prio == "unknown":
+            reasons.append("legacy_unknown_priority")
+        if prio == "high":
+            reasons.append("elevated_priority_blocked")
+        if c.get("priority_denied"):
+            reasons.append("priority_denied")
+        if c.get("priority_silent_ignore"):
+            reasons.append("priority_silent_ignore")
+        if int(c.get("timeouts", 0)) > 0:
+            reasons.append("timeout")
+        if c.get("device_lost"):
+            reasons.append("device_lost")
+        if c.get("parity_failed"):
+            reasons.append("parity_failure")
+
+        cons_ret = c.get("consumer_throughput_retention_pct")
+        prod_ret = c.get("producer_throughput_retention_pct")
+        cons_ratio = c.get("consumer_vs_ctrl_ratio")
+        prod_ratio = c.get("producer_vs_ctrl_ratio")
+        red_pct = c.get("p95_reduction_pct")
+        round_reds = [float(x) for x in (c.get("round_reduction_pcts") or []) if isinstance(x, (int, float))]
+
+        starved = False
+        if isinstance(red_pct, (int, float)) and red_pct >= 5.0:
+            if (isinstance(prod_ret, (int, float)) and prod_ret < 95.0) or \
+               (isinstance(prod_ratio, (int, float)) and prod_ratio < 0.95) or \
+               (isinstance(cons_ratio, (int, float)) and cons_ratio < 0.95):
+                starved = True
+                reasons.append("starvation")
+        if not starved:
+            if isinstance(prod_ret, (int, float)) and prod_ret < 95.0:
+                reasons.append("producer_idle_retention_below_95pct")
+            for rk, rval in (("consumer_vs_ctrl", cons_ratio), ("producer_vs_ctrl", prod_ratio)):
+                if isinstance(rval, (int, float)) and rval < 0.95:
+                    reasons.append(f"{rk}_below_95pct")
+
+        if not round_reds or min(round_reds) < thresh_pct:
+            reasons.append("p95_gain_below_5pct_or_aa_noise_in_some_order")
+
+        bp99, cp99 = c.get("base_p99_ms"), c.get("cand_p99_ms")
+        if isinstance(bp99, (int, float)) and isinstance(cp99, (int, float)) and cp99 > (1.10 * bp99 + 1.0):
+            reasons.append("material_p99_regression")
+
+        if "starvation" in reasons:
+            disp = "starvation"
+        elif "elevated_priority_blocked" in reasons:
+            disp = "elevated_blocked"
+        elif not reasons and prio == "low":
+            disp = "shortlist_candidate"
+            shortlist.append(cmp_name)
+        elif not reasons:
+            disp = "control_pass"
+        else:
+            disp = "rejected"
+
+        dispositions[cmp_name] = {
+            "cand_key": cand_key,
+            "requested_priority": prio,
+            "p95_reduction_pct": red_pct,
+            "round_reduction_pcts": round_reds,
+            "consumer_retention_pct": cons_ret,
+            "producer_retention_pct": prod_ret,
+            "starvation": starved,
+            "disposition": disp,
+            "rejections": sorted(set(reasons)),
+            "installable": False,
+        }
+
+    # Separate routing diagnosis from performance-gate verdict
+    def _cmp(k):
+        return comparisons.get(k) or {}
+
+    crit_keys = (
+        "crit_gfx_to_async_low_vs_med",
+        "crit_async_to_gfx_low_vs_med",
+        "crit_cs_to_async_low_vs_med",
+        "crit_async_to_cs_low_vs_med",
+    )
+    def _consistent_shift(comp):
+        ci = comp.get("ci95_diff_ms")
+        if isinstance(ci, list) and len(ci) == 2 and (ci[0] > 0 or ci[1] < 0):
+            return True
+        rr = [float(x) for x in (comp.get("round_reduction_pcts") or []) if isinstance(x, (int, float))]
+        if len(rr) >= 2 and (all(x > 0 for x in rr) or all(x < 0 for x in rr)) and min(abs(x) for x in rr) >= thresh_pct:
+            return True
+        return False
+
+    crit_any_starved = any(dispositions.get(k, {}).get("starvation") for k in crit_keys if k in dispositions)
+    gfx_low = _cmp("crit_gfx_to_async_low_vs_med")
+    gfx_low_helps = (
+        bool(gfx_low)
+        and min(gfx_low.get("round_reduction_pcts") or [0.0]) >= thresh_pct
+        and (gfx_low.get("producer_throughput_retention_pct") or 100.0) >= 95.0
+        and (gfx_low.get("consumer_vs_ctrl_ratio") or 1.0) >= 0.95
+    )
+    vkgfx_ctrl_same = (
+        bool(_cmp("ctrl_gfx_to_vkgfx_low_vs_med"))
+        and min(_cmp("ctrl_gfx_to_vkgfx_low_vs_med").get("round_reduction_pcts") or [0.0]) >= thresh_pct
+    )
+    async_to_gfx_ok = (_cmp("crit_async_to_gfx_low_vs_med").get("producer_throughput_retention_pct") or 100.0) >= 95.0
+    cs_contention_shifted = any(
+        _consistent_shift(_cmp(k))
+        for k in ("crit_cs_to_async_low_vs_med", "crit_async_to_cs_low_vs_med")
+        if k in comparisons
+    )
+
+    if trace_info.get("attribution_status") == "distinct_wddm_nodes_observed" and not crit_any_starved:
+        routing_verdict = "lpac_like_distinct_wddm_nodes"
+    elif crit_any_starved:
+        routing_verdict = "starvation_artifact"
+    elif gfx_low_helps and async_to_gfx_ok and cs_contention_shifted and not vkgfx_ctrl_same:
+        routing_verdict = "lpac_like_independent_compute"
+    elif vkgfx_ctrl_same and gfx_low_helps:
+        routing_verdict = "ordinary_priority_effect"
+    elif not any(_consistent_shift(_cmp(k)) for k in crit_keys if k in comparisons):
+        routing_verdict = "no_routing_change_detected"
+    else:
+        routing_verdict = "partial_or_workload_dependent_effect"
+
+    audit_info = study.get("vk_family_audit") or {}
+    scope = {
+        "schema": 1,
+        "kind": "lpac_report",
+        "platform": platform,
+        "vk_icd_info": {k: icd.get(k) for k in ("device_name", "vendor_id", "device_id", "driver_id",
+                                                  "driver_name", "driver_version", "driver_info",
+                                                  "api_decoded", "device_uuid", "luid", "icd_kind")},
+        "family_index": audit_info.get("async_family"),
+        "family_flags": audit_info.get("async_flags"),
+        "exact_compute_transfer_no_gfx": audit_info.get("exact_compute_transfer_no_gfx"),
+        "local_priority": 0.5,
+        "priorities_tested": study.get("priorities_tested") or [],
+        "shader_hashes": study.get("shader_hashes") or {},
+        "binaries": study.get("binaries") or {},
+        "workload_set": study.get("workloads") or [],
+        "chunk_depth_grid": study.get("chunk_depth_grid") or [],
+        "trace_cohort": trace_cohort,
+    }
+    return {
+        "schema": 1,
+        "kind": "lpac_report",
+        "scope": scope,
+        "key": fingerprint(scope),
+        "routing_verdict": routing_verdict,
+        "etw_status": etw_status,
+        "aa_band_pct": aa_band_pct,
+        "shortlist": sorted(shortlist),
+        "dispositions": dispositions,
+        "comparisons": comparisons,
+        "trace": trace_info,
+        "replay_summary": study.get("replay_summary") or {},
+        "r19_reproduction": study.get("r19_reproduction") or {},
+        "installable": False,
+        "live_qualified": False,
+        "synthetic_only": True,
+        "elevated_priority_blocked": True,
+        "promotion_allowed": False,
+        "developer_recommendation": (
+            f"Routing verdict: {routing_verdict}; synthetic shortlist: {', '.join(shortlist) or 'none'}. "
+            "Do not promote to Auto without a verified live game + Display/PresentMon + energy qualification pass."
+        ),
+    }
+
+
+def vk_contention_report(folder):
+    """Build a non-installable SoC scope report from scripts/vk_contention_lab.py."""
+    folder = Path(folder)
+    study = json.loads((folder / "vk_contention_study.json").read_text(encoding="utf-8"))
+    platform = study.get("platform") or platform_key()
+    icd = study.get("native_vk_icd") or {}
+    host_probe = study.get("host_read_idle") or {}
+    node_probe = study.get("dozen_vs_native") or {}
+    scope = {
+        "schema": 1,
+        "kind": "vk_contention_report",
+        "platform": platform,
+        "vk_icd_info": {k: icd.get(k) for k in ("device_name", "vendor_id", "device_id", "driver_id",
+                                                  "driver_name", "driver_version", "driver_info",
+                                                  "api_decoded", "device_uuid", "luid", "icd_kind")},
+        "d3d11_external_host_transfer": bool(host_probe.get("d3d11_external_host_transfer")),
+        "dozen_diagnostic_modes": sorted((node_probe.get("pdh_engines") or {}).keys()),
+    }
+    return {
+        "schema": 1,
+        "kind": "vk_contention_report",
+        "scope": scope,
+        "key": fingerprint(scope),
+        "d3d11_external_host_transfer": bool(host_probe.get("d3d11_external_host_transfer")),
+        "host_read_summary": {
+            "idle": host_probe.get("d3d11_external_benchmark"),
+            "local_control": host_probe.get("local_optimal_benchmark"),
+            "contended": (study.get("host_read_contended") or {}).get("d3d11_external_benchmark"),
+        },
+        "pdh_engines": node_probe.get("pdh_engines") or {},
+        "node_contention_pairs": node_probe.get("paired_summary") or {},
+        "installable": False,
+        "live_qualified": False,
+        "synthetic_only": True,
+        "promotion_allowed": False,
+        "developer_recommendation": (
+            f"vkCopyImageToMemory(D3D11)={bool(host_probe.get('d3d11_external_host_transfer'))}; "
+            "Dozen Family 1 diagnostic only (Node 4 comparison). Keep DX12 Overlap as shipping Auto default."
+        ),
+    }
+
+
 def cache(folder):
     """Keep lab choices separate from the player's live calibration."""
     folder = Path(folder)
-    if (folder/"hybrid_study.json").exists():
+    if (folder/"vk_contention_study.json").exists():
+        result=vk_contention_report(folder)
+    elif (folder/"lpac_study.json").exists():
+        result=lpac_report(folder)
+    elif (folder/"hybrid_study.json").exists():
         result=hybrid_report(folder)
     elif (folder/"preempt_study.json").exists():
         result=preempt_report(folder)

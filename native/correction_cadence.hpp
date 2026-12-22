@@ -2,8 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cmath>
-#include <cstdint>
 
 namespace hexen {
 enum class PairPolicy { Off, Auto, Always, Cadence, Predictive };
@@ -107,6 +105,72 @@ struct DeliveryWindow {
     }
 };
 
+// The display thread samples the compositor clock periodically. Fit the offset
+// of the actual locked edit selection within that cycle. All accesses under
+// AsyncTeacherRunner::mu. No waits on the display thread.
+struct RefreshPhase {
+    double period=0, anchor=0, pick=0, last=0, measured=0;
+    double work=0;
+    int preset=-1, stable=0, samples=0;
+
+    void clock(double now, double next, double ms) {
+        if (!(ms>=4 && ms<=21 && next>=now && next-now<=2*ms)) {
+            *this={};
+            return;
+        }
+        if (!period || std::abs(ms-period)>.02 || now-measured>750 ||
+            std::abs(std::remainder(next-anchor,ms))>ms*.2) {
+            *this={};
+        }
+        period=ms;
+        anchor=next;
+        measured=now;
+    }
+
+    void selection(double now) {
+        if (!period || now-measured>750) { stable=0; return; }
+        const double base=anchor+std::round((now-anchor)/period)*period;
+        const double error=std::remainder(now-base-pick,period);
+        const double gap=now-last;
+        if (!last || gap<.55*period || gap>1.45*period || std::abs(error)>.27*period) {
+            stable=0;
+            pick=now-base;
+        } else {
+            stable=std::min(stable+1,64);
+            pick+=.125*error;
+        }
+        last=now;
+    }
+
+    void completed(int grid, double duration) {
+        if (grid!=preset || !(duration>0 && duration<200)) {
+            work=0; samples=0; preset=grid;
+        }
+        if (!(duration>0 && duration<200)) return;
+        work=samples ? .875*work+.125*duration : duration;
+        samples=std::min(samples+1,64);
+    }
+
+    // Choose the first selection that an immediate start could hit. Never
+    // postpone work to reach a later cycle. Leave room for wake-up jitter.
+    double delay(double now, int grid, double& target) const {
+        target=0;
+        if (!period || preset!=grid || stable<8 || samples<8 ||
+            now-last>1.3*period || now-measured>750 || work>3.05*period) return 0;
+        const double end=now+work;
+        const double phase=anchor+pick;
+        target=phase+std::ceil((end-phase)/period)*period;
+        // Nudge toward the middle only near a refresh harmonic. Hold a
+        // dead band around the early side of the pickup window and avoid
+        // chasing a completion which is already running behind.
+        const double cycles=std::round(work/period);
+        if (cycles<1 || work>cycles*period || work<(cycles-.12)*period) return 0;
+        const double slack=target-end-period*.47;
+        if (slack<1.2) return 0;
+        return std::min(slack,1.0);
+    }
+};
+
 // Host clock only. Keep stamps on the correction through producer swaps,
 // including repeated display of one publication. Live ends at Present return,
 // headless replay ends at the completion of composition.
@@ -114,6 +178,10 @@ struct DeliveryTiming {
     double source=0, queued=0, started=0, published=0, taken=0;
     // Host-side graph execution intervals. A skipped pass has no interval.
     double first_begin=0, first_end=0, second_begin=0, second_end=0;
+    double cap_hz=0, cap_wait_ms=0;
+    bool full_work=false;
+    int work_preset=-1;
+    double phase_delay=0, phase_wait=0, phase_target=0, phase_period=0;
     struct Parts {
         double prepare, pending, producer, ready, display;
         double age() const { return prepare+pending+producer+ready+display; }

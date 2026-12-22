@@ -89,7 +89,7 @@ RUNTIME_NOTICE_SHA256 = {
 
 TEXT_AUDIT_EXTS: frozenset[str] = frozenset({
     ".py", ".cpp", ".hpp", ".h", ".md", ".ps1", ".cmd", ".json", ".txt", ".toml",
-    ".html", ".svg", ".glsl", ".wgsl", ".comp", ".yml", ".yaml",
+    ".html", ".svg", ".glsl", ".wgsl", ".comp", ".vert", ".frag", ".yml", ".yaml",
 })
 
 # Matches C:\Users\<user>, JSON-escaped C:\\Users\\<user>, C:/Users/<user> and lowercase drives.
@@ -407,8 +407,9 @@ def stage_portable_dist(
 
     # Only sources needed for the documented, optional renderer lab.
     _copy_file(ROOT / "scripts/warp_preview.html", out_dir / "scripts/warp_preview.html")
-    for name in ("cooperative.cpp", "dx11_capture.cpp", "dx12_replay.cpp", "frame_pipeline.cpp",
-                 "hybrid_gpu_bench.cpp", "preempt_producer.cpp", "preempt_consumer.cpp",
+    for name in ("cooperative.cpp", "coop_window.cpp", "coop_link.cpp", "dx11_capture.cpp", "dx12_replay.cpp", "frame_pipeline.cpp",
+                 "hybrid_gpu_bench.cpp", "lpac_bw_cs.comp", "lpac_gfx.frag", "lpac_gfx.vert", "lpac_matched_cs.comp",
+                 "preempt_producer.cpp", "preempt_consumer.cpp",
                  "gpu_pulse.cpp", "panel_layout.cpp", "producer.comp", "queue_lanes.cpp",
                  "starvation_fixture.hpp", "starvation_replay.cpp", "vulkan_producer.cpp"):
         _copy_file(ROOT / "tests" / name, out_dir / "tests" / name)

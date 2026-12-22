@@ -174,6 +174,9 @@ struct PanelHooks {
     std::function<bool()> get_auto_preset;
     std::function<bool()> calibrated;
     std::function<void(bool)> set_auto_preset;
+    std::function<int()> get_cooperation;
+    std::function<bool()> cooperation_active;
+    std::function<void()> cycle_cooperation;
     std::function<bool()> get_share_cpu;
     std::function<void(bool)> set_share_cpu;
     std::function<bool()> get_local_motion;

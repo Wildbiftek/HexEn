@@ -113,6 +113,14 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                 if not arm.startswith("auto-"):
                     cmd.append("--native")
                 cmd+=HYBRID[arm]
+                if getattr(args, "thermal_fresh", False):
+                    cmd.append("--thermal-fresh")
+                if getattr(args, "thermal_legacy", False):
+                    cmd.append("--thermal-legacy")
+                if getattr(args, "refresh_lock", False):
+                    cmd.append("--refresh-lock")
+                if getattr(args, "presentation_probe", False):
+                    cmd.append("--presentation-probe")
                 if getattr(args,"dx12_queue_trace",False):
                     cmd.append("--dx12-dispatch-probe" if args.dx12_dispatch_probe else "--dx12-queue-trace")
                 if getattr(args,"panel","hidden")!="hidden":
@@ -489,6 +497,13 @@ def main():
                         help="Live model, synthetic window. Use Async and an ordinary preset. Legacy controls need 2x_320_384")
     parser.add_argument("--panel",choices=("hidden","summary","graph"),default="hidden",
                         help="Compare panel cost under an identical compositor workload")
+    governor=parser.add_mutually_exclusive_group()
+    governor.add_argument("--thermal-legacy", action="store_true",help="r20 presentation-weighted governor control")
+    parser.add_argument("--refresh-lock", action="store_true",help="Align producer to predicted edit selection")
+    governor.add_argument("--thermal-fresh", action="store_true",
+                        help="Trial governor sampled on new corrections only (timed DX12 clock arms)")
+    parser.add_argument("--presentation-probe", action="store_true",
+                        help="Cross-check timed Async display events against DXGI presentation IDs")
     parser.add_argument("--display-events",action="store_true",help="Separate PresentMon histories for synthetic compositor comparisons")
     parser.add_argument("--preset",default="1x_384")
     parser.add_argument("--history",action="store_true")
@@ -502,6 +517,11 @@ def main():
     from scripts.presentation_modes import check_retired_renderers
     parser.add_argument("--include-retired", action="store_true", help="Allow historical renderer controls")
     args=parser.parse_args()
+    if (args.thermal_fresh or args.thermal_legacy or args.refresh_lock) and (not args.compositors or args.schedule != "async" or
+                               any("--capture-clock" not in HYBRID[a] for a in args.compositors)):
+        parser.error("Governor and refresh experiments need Async DX12 clock arms")
+    if args.presentation_probe and (not args.display_events or not args.compositors or args.schedule != "async"):
+        parser.error("Use --presentation-probe with Async compositors and --display-events")
     check_retired_renderers(parser, args.compositors, args.include_retired)
     if args.confirm_offscreen and (not args.producer_study or args.producer_duel or args.shader_pulse!=4
                                    or not args.measure_energy or (args.vulkan_include and not args.vulkan_lane)):

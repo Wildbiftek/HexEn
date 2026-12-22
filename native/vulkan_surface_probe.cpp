@@ -156,6 +156,14 @@ int main() try {
         "VK_QCOM_image_processing2",
         "VK_QCOM_image_processing3",
         "VK_QCOM_tile_memory_heap",
+        "VK_QCOM_tile_shading",
+        "VK_QCOM_tile_properties",
+        "VK_QCOM_render_pass_store_ops",
+        "VK_QCOM_render_pass_shader_resolve",
+        "VK_QCOM_filter_cubic_weights",
+        "VK_QCOM_cooperative_matrix_conversion",
+        "VK_KHR_push_descriptor",
+        "VK_EXT_host_image_copy",
         "VK_KHR_external_memory_win32",
         "VK_KHR_external_semaphore_win32",
         "VK_KHR_external_fence_win32",
@@ -228,6 +236,14 @@ int main() try {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_PROPERTIES_QCOM};
             VkPhysicalDeviceTileMemoryHeapPropertiesQCOM tile_props{
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_PROPERTIES_QCOM};
+#ifdef VK_QCOM_tile_shading
+            VkPhysicalDeviceTileShadingPropertiesQCOM tile_shading_props{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_PROPERTIES_QCOM};
+#endif
+#ifdef VK_KHR_push_descriptor
+            VkPhysicalDevicePushDescriptorProperties push_desc_props{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES};
+#endif
 
             VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             void** p_next = &p.pNext;
@@ -243,6 +259,14 @@ int main() try {
                 link_prop(ip2_props);
             if (has("VK_QCOM_tile_memory_heap"))
                 link_prop(tile_props);
+#ifdef VK_QCOM_tile_shading
+            if (has("VK_QCOM_tile_shading"))
+                link_prop(tile_shading_props);
+#endif
+#ifdef VK_KHR_push_descriptor
+            if (has("VK_KHR_push_descriptor"))
+                link_prop(push_desc_props);
+#endif
             vkGetPhysicalDeviceProperties2(dev, &p);
 
             if (id.deviceLUIDValid) {
@@ -250,6 +274,12 @@ int main() try {
                 memcpy(&luid, id.deviceLUID, 8);
                 info["luid"] = luid;
             }
+            const bool is_trans = (std::strcmp(drv.driverName, "Dozen") == 0) ||
+                                  (dev_name.find("Microsoft Direct3D12") != std::string::npos);
+            const std::string resolved_icd_kind = is_trans
+                ? "translation_layer"
+                : (properties.vendorID == 0x5143 ? "native_qualcomm" : "other");
+            info["icd_kind"] = resolved_icd_kind;
             info["uuid"] = std::vector<uint8_t>(id.deviceUUID, id.deviceUUID + VK_UUID_SIZE);
             info["driver_properties"] = {
                 {"driver_id", int(drv.driverID)},
@@ -280,6 +310,14 @@ int main() try {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_3_FEATURES_QCOM};
             VkPhysicalDeviceTileMemoryHeapFeaturesQCOM tile_feat{
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM};
+#ifdef VK_QCOM_tile_shading
+            VkPhysicalDeviceTileShadingFeaturesQCOM tile_shading_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_SHADING_FEATURES_QCOM};
+#endif
+#ifdef VK_QCOM_tile_properties
+            VkPhysicalDeviceTilePropertiesFeaturesQCOM tile_prop_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM};
+#endif
 
             VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             void** f_next = &f.pNext;
@@ -292,6 +330,12 @@ int main() try {
             if (has("VK_QCOM_image_processing2")) link_feat(ip2_feat);
             if (has("VK_QCOM_image_processing3")) link_feat(ip3_feat);
             if (has("VK_QCOM_tile_memory_heap")) link_feat(tile_feat);
+#ifdef VK_QCOM_tile_shading
+            if (has("VK_QCOM_tile_shading")) link_feat(tile_shading_feat);
+#endif
+#ifdef VK_QCOM_tile_properties
+            if (has("VK_QCOM_tile_properties")) link_feat(tile_prop_feat);
+#endif
             vkGetPhysicalDeviceFeatures2(dev, &f);
 
             if (has("VK_NV_optical_flow")) info["optical_flow"] = bool(flow.opticalFlow);
@@ -348,9 +392,158 @@ int main() try {
                     {"tile_heaps", tile_heaps},
                 };
             }
+#ifdef VK_KHR_push_descriptor
+            if (has("VK_KHR_push_descriptor")) {
+                info["push_descriptor"] = {
+                    {"max_push_descriptors", push_desc_props.maxPushDescriptors},
+                };
+            }
+#endif
+#ifdef VK_QCOM_tile_shading
+            if (has("VK_QCOM_tile_shading")) {
+                info["qcom_tile_shading"] = {
+                    {"features", {
+                        {"tile_shading", bool(tile_shading_feat.tileShading)},
+                        {"fragment_stage", bool(tile_shading_feat.tileShadingFragmentStage)},
+                        {"color_attachments", bool(tile_shading_feat.tileShadingColorAttachments)},
+                        {"depth_attachments", bool(tile_shading_feat.tileShadingDepthAttachments)},
+                        {"stencil_attachments", bool(tile_shading_feat.tileShadingStencilAttachments)},
+                        {"input_attachments", bool(tile_shading_feat.tileShadingInputAttachments)},
+                        {"sampled_attachments", bool(tile_shading_feat.tileShadingSampledAttachments)},
+                        {"per_tile_draw", bool(tile_shading_feat.tileShadingPerTileDraw)},
+                        {"per_tile_dispatch", bool(tile_shading_feat.tileShadingPerTileDispatch)},
+                        {"dispatch_tile", bool(tile_shading_feat.tileShadingDispatchTile)},
+                        {"apron", bool(tile_shading_feat.tileShadingApron)},
+                        {"anisotropic_apron", bool(tile_shading_feat.tileShadingAnisotropicApron)},
+                        {"atomic_ops", bool(tile_shading_feat.tileShadingAtomicOps)},
+                        {"image_processing", bool(tile_shading_feat.tileShadingImageProcessing)},
+                    }},
+                    {"properties", {
+                        {"max_apron_size", tile_shading_props.maxApronSize},
+                        {"prefer_non_coherent", bool(tile_shading_props.preferNonCoherent)},
+                        {"tile_granularity", {tile_shading_props.tileGranularity.width, tile_shading_props.tileGranularity.height}},
+                        {"max_tile_shading_rate", {tile_shading_props.maxTileShadingRate.width, tile_shading_props.maxTileShadingRate.height}},
+                    }},
+                };
+            }
+#endif
+#ifdef VK_QCOM_tile_properties
+            if (has("VK_QCOM_tile_properties")) {
+                Json tp_info = {{"feature_supported", bool(tile_prop_feat.tileProperties)}};
+                if (icd_kind == "native_qualcomm" && tile_prop_feat.tileProperties && count > 0) {
+                    float qp = 0.5f;
+                    uint32_t gfam = 0;
+                    for (uint32_t qi = 0; qi < count; ++qi) {
+                        if (queues[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) { gfam = qi; break; }
+                    }
+                    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+                    qci.queueFamilyIndex = gfam; qci.queueCount = 1; qci.pQueuePriorities = &qp;
+                    const char* tp_ext = VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME;
+                    VkDeviceCreateInfo tdci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &tile_prop_feat};
+                    tdci.queueCreateInfoCount = 1; tdci.pQueueCreateInfos = &qci;
+                    tdci.enabledExtensionCount = 1; tdci.ppEnabledExtensionNames = &tp_ext;
+                    VkDevice tdev = VK_NULL_HANDLE;
+                    if (vkCreateDevice(dev, &tdci, nullptr, &tdev) == VK_SUCCESS && tdev) {
+                        auto d_fn = [&](const char* fn) { return vkGetDeviceProcAddr(tdev, fn); };
+                        auto pDestroy = reinterpret_cast<PFN_vkDestroyDevice>(d_fn("vkDestroyDevice"));
+                        auto pCreateImg = reinterpret_cast<PFN_vkCreateImage>(d_fn("vkCreateImage"));
+                        auto pDestroyImg = reinterpret_cast<PFN_vkDestroyImage>(d_fn("vkDestroyImage"));
+                        auto pGetReq = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(d_fn("vkGetImageMemoryRequirements"));
+                        auto pAllocMem = reinterpret_cast<PFN_vkAllocateMemory>(d_fn("vkAllocateMemory"));
+                        auto pFreeMem = reinterpret_cast<PFN_vkFreeMemory>(d_fn("vkFreeMemory"));
+                        auto pBindImg = reinterpret_cast<PFN_vkBindImageMemory>(d_fn("vkBindImageMemory"));
+                        auto pCreateView = reinterpret_cast<PFN_vkCreateImageView>(d_fn("vkCreateImageView"));
+                        auto pDestroyView = reinterpret_cast<PFN_vkDestroyImageView>(d_fn("vkDestroyImageView"));
+                        auto pCreateRP = reinterpret_cast<PFN_vkCreateRenderPass>(d_fn("vkCreateRenderPass"));
+                        auto pDestroyRP = reinterpret_cast<PFN_vkDestroyRenderPass>(d_fn("vkDestroyRenderPass"));
+                        auto pCreateFB = reinterpret_cast<PFN_vkCreateFramebuffer>(d_fn("vkCreateFramebuffer"));
+                        auto pDestroyFB = reinterpret_cast<PFN_vkDestroyFramebuffer>(d_fn("vkDestroyFramebuffer"));
+                        auto pGetTile = reinterpret_cast<PFN_vkGetFramebufferTilePropertiesQCOM>(d_fn("vkGetFramebufferTilePropertiesQCOM"));
+                        VkImage img = VK_NULL_HANDLE;
+                        VkDeviceMemory mem = VK_NULL_HANDLE;
+                        VkImageView view = VK_NULL_HANDLE;
+                        VkRenderPass rp = VK_NULL_HANDLE;
+                        VkFramebuffer fb = VK_NULL_HANDLE;
+                        VkPhysicalDeviceMemoryProperties mp{};
+                        if (vkGetPhysicalDeviceMemoryProperties) vkGetPhysicalDeviceMemoryProperties(dev, &mp);
+                        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                        ici.imageType = VK_IMAGE_TYPE_2D;
+                        ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                        ici.extent = {2880, 1800, 1};
+                        ici.mipLevels = 1; ici.arrayLayers = 1; ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+                        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                        if (pCreateImg && pCreateImg(tdev, &ici, nullptr, &img) == VK_SUCCESS) {
+                            VkMemoryRequirements mr{};
+                            pGetReq(tdev, img, &mr);
+                            uint32_t mti = 0;
+                            for (uint32_t k = 0; k < mp.memoryTypeCount; ++k) {
+                                if ((mr.memoryTypeBits & (1u << k)) &&
+                                    (mp.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                                    mti = k; break;
+                                }
+                            }
+                            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
+                            if (pAllocMem(tdev, &mai, nullptr, &mem) == VK_SUCCESS &&
+                                pBindImg(tdev, img, mem, 0) == VK_SUCCESS) {
+                                VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                                vci.image = img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                                vci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                                vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                pCreateView(tdev, &vci, nullptr, &view);
+                                VkAttachmentDescription att{};
+                                att.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                                att.samples = VK_SAMPLE_COUNT_1_BIT;
+                                att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                                att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                                att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                                att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+                                VkSubpassDescription sub{};
+                                sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+                                sub.colorAttachmentCount = 1; sub.pColorAttachments = &ref;
+                                VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+                                rci.attachmentCount = 1; rci.pAttachments = &att;
+                                rci.subpassCount = 1; rci.pSubpasses = &sub;
+                                if (pCreateRP(tdev, &rci, nullptr, &rp) == VK_SUCCESS && view) {
+                                    VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+                                    fci.renderPass = rp; fci.attachmentCount = 1; fci.pAttachments = &view;
+                                    fci.width = 2880; fci.height = 1800; fci.layers = 1;
+                                    if (pCreateFB(tdev, &fci, nullptr, &fb) == VK_SUCCESS && pGetTile) {
+                                        uint32_t tc = 0;
+                                        if (pGetTile(tdev, fb, &tc, nullptr) == VK_SUCCESS && tc > 0) {
+                                            std::vector<VkTilePropertiesQCOM> tps(tc, {VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM});
+                                            if (pGetTile(tdev, fb, &tc, tps.data()) == VK_SUCCESS) {
+                                                Json arr = Json::array();
+                                                for (const auto& t : tps) {
+                                                    arr.push_back({
+                                                        {"tile_size", {t.tileSize.width, t.tileSize.height, t.tileSize.depth}},
+                                                        {"apron_size", {t.apronSize.width, t.apronSize.height}},
+                                                        {"origin", {t.origin.x, t.origin.y}},
+                                                    });
+                                                }
+                                                tp_info["tile_properties_2880x1800"] = arr;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (fb && pDestroyFB) pDestroyFB(tdev, fb, nullptr);
+                        if (rp && pDestroyRP) pDestroyRP(tdev, rp, nullptr);
+                        if (view && pDestroyView) pDestroyView(tdev, view, nullptr);
+                        if (img && pDestroyImg) pDestroyImg(tdev, img, nullptr);
+                        if (mem && pFreeMem) pFreeMem(tdev, mem, nullptr);
+                        if (pDestroy) pDestroy(tdev, nullptr);
+                    }
+                }
+                info["qcom_tile_properties"] = tp_info;
+            }
+#endif
 
-            // Global priority per-family query + safe queue creation test (MEDIUM & HIGH only, NEVER REALTIME)
+            // Global priority per-family query + safe queue creation test (DEFAULT, LOW, MEDIUM, HIGH; NEVER REALTIME)
             Json gp_families = Json::array();
+            uint32_t lpac_cand_fam = UINT32_MAX;
             if (vkGetPhysicalDeviceQueueFamilyProperties2 && count > 0) {
                 std::vector<VkQueueFamilyGlobalPriorityProperties> gpp(
                     count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES});
@@ -368,53 +561,91 @@ int main() try {
                             pnames.push_back(global_priority_name(gpp[i].priorities[j]));
                         }
                     }
+                    const VkQueueFlags qf = queues[i].queueFlags;
+                    const VkQueueFlags ct_mask = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+                    const bool exact_ct = !(qf & VK_QUEUE_GRAPHICS_BIT) && ((qf & ct_mask) == ct_mask) && ((qf & ~ct_mask) == 0);
+                    const VkQueueFlags extra_f = (!(qf & VK_QUEUE_GRAPHICS_BIT) && (qf & VK_QUEUE_COMPUTE_BIT)) ? (qf & ~ct_mask) : 0;
                     Json entry = {
                         {"family", i},
-                        {"flags", queues[i].queueFlags},
+                        {"flags", qf},
+                        {"queue_count", queues[i].queueCount},
+                        {"timestamp_bits", queues[i].timestampValidBits},
+                        {"exact_compute_transfer_no_gfx", exact_ct},
+                        {"extra_flags", extra_f},
                         {"supported_priorities", pnames},
                         {"supported_priorities_raw", praw},
                     };
-                    if (icd_kind == "native_qualcomm" &&
-                        (queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
-                        (properties.apiVersion >= VK_API_VERSION_1_4 || has("VK_KHR_global_priority") || has("VK_EXT_global_priority"))) {
+                    if (resolved_icd_kind == "native_qualcomm" &&
+                        (qf & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
                         Json test_res = Json::object();
                         const char* gp_ext = has("VK_KHR_global_priority") ? "VK_KHR_global_priority"
                                            : (has("VK_EXT_global_priority") ? "VK_EXT_global_priority" : nullptr);
-                        for (VkQueueGlobalPriority req_p : {VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, VK_QUEUE_GLOBAL_PRIORITY_HIGH}) {
+                        const char* route = (properties.apiVersion >= VK_API_VERSION_1_4) ? "core_1_4"
+                                          : (gp_ext ? gp_ext : "none");
+                        // 1) Implicit default (pNext = nullptr, local_p = 0.5f)
+                        {
                             float local_p = 0.5f;
-                            VkDeviceQueueGlobalPriorityCreateInfo gci{
-                                VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO, nullptr, req_p};
-                            VkDeviceQueueCreateInfo dq{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, &gci};
-                            dq.queueFamilyIndex = i;
-                            dq.queueCount = 1;
-                            dq.pQueuePriorities = &local_p;
+                            VkDeviceQueueCreateInfo dq{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr};
+                            dq.queueFamilyIndex = i; dq.queueCount = 1; dq.pQueuePriorities = &local_p;
                             VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-                            dci.queueCreateInfoCount = 1;
-                            dci.pQueueCreateInfos = &dq;
-                            if (gp_ext && properties.apiVersion < VK_API_VERSION_1_4) {
-                                dci.enabledExtensionCount = 1;
-                                dci.ppEnabledExtensionNames = &gp_ext;
-                            }
+                            dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &dq;
                             VkDevice test_dev = VK_NULL_HANDLE;
                             VkResult vr = vkCreateDevice(dev, &dci, nullptr, &test_dev);
                             if (vr == VK_SUCCESS && test_dev) {
                                 auto destroy_dev = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(test_dev, "vkDestroyDevice"));
                                 if (destroy_dev) destroy_dev(test_dev, nullptr);
                             }
-                            test_res[global_priority_name(req_p)] = {
-                                {"requested_raw", int(req_p)},
-                                {"vk_result", int(vr)},
-                                {"vk_result_name", vk_result_name(vr)},
+                            test_res["DEFAULT"] = {
+                                {"requested_raw", nullptr}, {"explicit_global", false}, {"local_priority", local_p},
+                                {"route", "implicit_default"}, {"vk_result", int(vr)}, {"vk_result_name", vk_result_name(vr)},
                                 {"created", vr == VK_SUCCESS},
                             };
+                        }
+                        if (properties.apiVersion >= VK_API_VERSION_1_4 || gp_ext) {
+                            for (VkQueueGlobalPriority req_p : {VK_QUEUE_GLOBAL_PRIORITY_LOW, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, VK_QUEUE_GLOBAL_PRIORITY_HIGH}) {
+                                float local_p = 0.5f;
+                                VkDeviceQueueGlobalPriorityCreateInfo gci{
+                                    VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO, nullptr, req_p};
+                                VkDeviceQueueCreateInfo dq{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, &gci};
+                                dq.queueFamilyIndex = i;
+                                dq.queueCount = 1;
+                                dq.pQueuePriorities = &local_p;
+                                VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+                                dci.queueCreateInfoCount = 1;
+                                dci.pQueueCreateInfos = &dq;
+                                if (gp_ext && properties.apiVersion < VK_API_VERSION_1_4) {
+                                    dci.enabledExtensionCount = 1;
+                                    dci.ppEnabledExtensionNames = &gp_ext;
+                                }
+                                VkDevice test_dev = VK_NULL_HANDLE;
+                                VkResult vr = vkCreateDevice(dev, &dci, nullptr, &test_dev);
+                                if (vr == VK_SUCCESS && test_dev) {
+                                    auto destroy_dev = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(test_dev, "vkDestroyDevice"));
+                                    if (destroy_dev) destroy_dev(test_dev, nullptr);
+                                }
+                                test_res[global_priority_name(req_p)] = {
+                                    {"requested_raw", int(req_p)},
+                                    {"explicit_global", true},
+                                    {"local_priority", local_p},
+                                    {"route", route},
+                                    {"vk_result", int(vr)},
+                                    {"vk_result_name", vk_result_name(vr)},
+                                    {"created", vr == VK_SUCCESS},
+                                };
+                                if (exact_ct && req_p == VK_QUEUE_GLOBAL_PRIORITY_LOW && vr == VK_SUCCESS && lpac_cand_fam == UINT32_MAX) {
+                                    lpac_cand_fam = i;
+                                }
+                            }
                         }
                         entry["queue_creation_tests"] = test_res;
                     }
                     gp_families.push_back(entry);
+                    if (i < info["queues"].size()) info["queues"][i]["global_priorities"] = pnames;
                 }
             }
             info["global_priority"] = {
                 {"query_feature_supported", has_gp ? bool(gp_feat.globalPriorityQuery) : false},
+                {"lpac_candidate_family", lpac_cand_fam == UINT32_MAX ? Json(nullptr) : Json(lpac_cand_fam)},
                 {"families", gp_families},
             };
 

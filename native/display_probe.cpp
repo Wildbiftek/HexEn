@@ -65,6 +65,7 @@ void hr_check(HRESULT hr, const char* op) {
     }
 }
 #include "wgc_capture.hpp"
+#include "async_vulkan.hpp"
 #include "live_hybrid.hpp"
 
 constexpr auto fp = DXGI_FORMAT_R16G16B16A16_FLOAT;

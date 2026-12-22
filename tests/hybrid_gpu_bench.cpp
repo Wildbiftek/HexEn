@@ -401,10 +401,11 @@ float4 reconstruct(int2 p) {
 }
 
 static ComPtr<ID3DBlob> compile_shader(const std::string& source, const char* entry, const char* profile,
-                                       bool ieee_strict = true) {
+                                       bool ieee_strict = true, bool uma_proxy = false) {
     D3D_SHADER_MACRO defs[] = {
         {"HEXEN_LIVE", "1"},
         {profile[0] == 'c' ? "HEXEN_COMPUTE_PROXY" : nullptr, "1"},
+        {(profile[0] == 'c' && uma_proxy) ? "HEXEN_UMA_PROXY" : nullptr, "1"},
         {nullptr, nullptr},
     };
     UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | (ieee_strict ? D3DCOMPILE_IEEE_STRICTNESS : 0u);
@@ -661,14 +662,18 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
     const std::string base_src = build_shader_source("baseline");
     const std::string arm_src = build_shader_source(arm);
 
-    auto build_blobs = [](const std::string& s, bool ps_strict) {
+    const bool use_uma_proxy = (arm == "dx12_uma_proxy");
+    const bool use_host_grid = (arm == "dx12_host_grid");
+    const bool use_grid_ring = (arm == "dx12_grid_ring" || use_host_grid);
+
+    auto build_blobs = [](const std::string& s, bool ps_strict, bool uma = false) {
         return std::make_tuple(compile_shader(s, "vs", "vs_5_0", true),
                                compile_shader(s, "ps", "ps_5_0", ps_strict),
-                               compile_shader(s, "csProxy", "cs_5_0", true));
+                               compile_shader(s, "csProxy", "cs_5_0", true, uma));
     };
     auto [b_vs, b_ps, b_cs] = build_blobs(base_src, true);
-    auto [a_vs, a_ps, a_cs] = (relaxed_ps || arm == "refine_hoist" || arm == "refine_coarse_fine")
-        ? build_blobs(arm_src, !relaxed_ps)
+    auto [a_vs, a_ps, a_cs] = (relaxed_ps || arm == "refine_hoist" || arm == "refine_coarse_fine" || use_uma_proxy)
+        ? build_blobs(arm_src, !relaxed_ps, use_uma_proxy)
         : std::make_tuple(b_vs, b_ps, b_cs);
 
     // Optional lab DXIL from the local DXC study. Keep the FXC reference and
@@ -695,9 +700,12 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
     // Construct Dx12Hybrid for baseline reference parity & arm execution.
     hexen::ProxyRouter::Stats router_stats;
     Dx12Hybrid gpu(adapter.Get(), d11.Get(), ctx11.Get(), kW, kH, a_vs.Get(), a_ps.Get(),
-                   direct_queue.Get(), false, false, a_cs.Get(), &router_stats);
+                   direct_queue.Get(), false, false, a_cs.Get(), &router_stats, nullptr,
+                   320, 192, 384, 224, Dx12Hybrid::kGridFmt, nullptr,
+                   use_uma_proxy, use_grid_ring, use_host_grid);
 
-    const bool use_dirty_skip = (specialized || arm == "dirty_skip" || arm=="dxc32" || arm=="dxc16");
+    const bool use_dirty_skip = (specialized || arm == "dirty_skip" || arm=="dxc32" || arm=="dxc16" ||
+                                 use_uma_proxy || use_grid_ring);
     const bool use_custom_wb = (arm == "uma_custom_wb");
 
     if (use_custom_wb) {
@@ -864,7 +872,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
             auto t0 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
             t0.ptr += gpu.si * 15 * i;
             auto t1 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
-            t1.ptr += gpu.si * (15 * kSlots + i);
+            t1.ptr += gpu.si * (15 * kSlots + 2 * i);
             ccmd->SetComputeRootDescriptorTable(3, t0);
             ccmd->SetComputeRootDescriptorTable(4, t1);
             if (record_ts) ccmd->EndQuery(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
@@ -872,13 +880,18 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
             b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
             ccmd->ResourceBarrier(1, &b1);
             ccmd->Dispatch(kCW / 8, kCH / 8, 1);
-            b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            ccmd->ResourceBarrier(1, &b1);
-            auto from = Dx12Hybrid::location(s.compact.Get()),
-                 to = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
-            ccmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-            b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
-            ccmd->ResourceBarrier(1, &b1);
+            if (gpu.uma_proxy) {
+                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+                ccmd->ResourceBarrier(1, &b1);
+            } else {
+                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                ccmd->ResourceBarrier(1, &b1);
+                auto from = Dx12Hybrid::location(s.compact.Get()),
+                     to = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
+                ccmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+                ccmd->ResourceBarrier(1, &b1);
+            }
             if (record_ts) {
                 ccmd->EndQuery(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i + 1);
                 ccmd->ResolveQueryData(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i, 2,
@@ -930,9 +943,11 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
             Dx12Hybrid::barrier(s, s.compact.Get(), common, rt);
             draw_pass(0, gpu.target(3 * i), kCW, kCH, 1, Pose{});
             Dx12Hybrid::barrier(s, s.compact.Get(), rt, copy);
+            if (gpu.uma_proxy) Dx12Hybrid::barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             auto src_l = Dx12Hybrid::location(s.compact.Get()),
                  dst_l = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
             cmd->CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, nullptr);
+            if (gpu.uma_proxy) Dx12Hybrid::barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             Dx12Hybrid::barrier(s, s.compact.Get(), copy, common);
             if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 1);
             s.proxy = gpu.serial;
@@ -940,20 +955,40 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         }
 
         const uint64_t t_pack0 = qpc_now();
-        const bool need_upload = !use_dirty_skip || (grid_version == 0) || (slot_grid_version[i] != grid_version);
-        skipped_upload_out = !need_upload;
+        int used_pair = -1;
+        bool need_upload = false;
         if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 2);
-        if (need_upload) {
-            auto up = [&](ID3D12Resource* target, const std::vector<__fp16>& data, UINT off) {
-                std::memcpy(s.write + off, data.data(), kGridBytes);
-                Dx12Hybrid::barrier(s, target, common, D3D12_RESOURCE_STATE_COPY_DEST);
-                auto a = Dx12Hybrid::location(s.upload.Get(), kGW, kGH, kGridPitch, off), b = Dx12Hybrid::location(target);
-                cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
-                Dx12Hybrid::barrier(s, target, D3D12_RESOURCE_STATE_COPY_DEST, common);
-            };
-            up(s.edit.Get(), ed, 0);
-            up(s.guide.Get(), gd, kGridBytes);
-            slot_grid_version[i] = grid_version;
+        if (gpu.grid_ring) {
+            const uint64_t prev_uploads = gpu.grid_uploads + gpu.host_grid_writes;
+            if (!gpu.host_grid && grid_version) {
+                bool cached = false;
+                for (UINT k = 0; k < Dx12Hybrid::slots; ++k) if (gpu.pairs[k].version == grid_version) cached = true;
+                if (!cached) {
+                    if (BYTE* dst = gpu.pack_target(grid_version)) {
+                        std::memcpy(dst, ed.data(), kGridBytes);
+                        std::memcpy(dst + gpu.grid_bytes, gd.data(), kGridBytes);
+                    }
+                }
+            }
+            used_pair = gpu.prepare_pair(cmd, i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                         ed.data(), gd.data(), grid_version);
+            need_upload = (gpu.grid_uploads + gpu.host_grid_writes) > prev_uploads;
+            skipped_upload_out = !need_upload;
+        } else {
+            need_upload = !use_dirty_skip || (grid_version == 0) || (slot_grid_version[i] != grid_version);
+            skipped_upload_out = !need_upload;
+            if (need_upload) {
+                auto up = [&](ID3D12Resource* target, const std::vector<__fp16>& data, UINT off) {
+                    std::memcpy(s.write + off, data.data(), kGridBytes);
+                    Dx12Hybrid::barrier(s, target, common, D3D12_RESOURCE_STATE_COPY_DEST);
+                    auto a = Dx12Hybrid::location(s.upload.Get(), kGW, kGH, kGridPitch, off), b = Dx12Hybrid::location(target);
+                    cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
+                    Dx12Hybrid::barrier(s, target, D3D12_RESOURCE_STATE_COPY_DEST, common);
+                };
+                up(s.edit.Get(), ed, 0);
+                up(s.guide.Get(), gd, kGridBytes);
+                slot_grid_version[i] = grid_version;
+            }
         }
         pack_us_out = double(qpc_now() - t_pack0) * 1e6 / double(qpc_hz());
         if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 3);
@@ -983,6 +1018,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         gpu.queue->ExecuteCommandLists(1, lists);
         hr_check(gpu.queue->Signal(gpu.completed.Get(), gpu.serial), "dir sig");
         s.done = gpu.serial;
+        if (used_pair >= 0) gpu.pairs[used_pair].retired = std::max(gpu.pairs[used_pair].retired, gpu.serial);
         hr_check(lease.release(), "lease rel");
         gpu.pending = -1;
         return i;
@@ -1076,16 +1112,17 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         // Frame 3: v=3 on slot 2 (uploads zero)
         submit_offscreen(gpu.pso.Get(), src_tex[0].Get(), zero_edits, guides_ref, 202, false, true, false, false, dummy_us, dummy_skip);
         drain_gpu();
-        // Frame 4: v=3 on slot 0 again (MUST overwrite stale slot 0 v=200 with v=202!)
+        // Frame 4: v=3 on slot 0 again (MUST overwrite stale slot 0 v=200 with v=202 in per-slot mode!)
         submit_offscreen(gpu.pso.Get(), src_tex[0].Get(), zero_edits, guides_ref, 202, false, true, false, false, dummy_us, dummy_skip);
         drain_gpu();
-        if (dummy_skip) throw std::runtime_error("dirty_skip failed to update stale slot");
+        if (!use_grid_ring && dummy_skip) throw std::runtime_error("dirty_skip failed to update stale slot");
         // Frame 5: v=3 on slot 0 after 2 more frames (now v=202 IS already in slot 0 -> MUST skip and STILL be zero diff!)
         submit_offscreen(gpu.pso.Get(), src_tex[0].Get(), zero_edits, guides_ref, 202, false, true, false, false, dummy_us, dummy_skip);
         submit_offscreen(gpu.pso.Get(), src_tex[0].Get(), zero_edits, guides_ref, 202, false, true, false, false, dummy_us, dummy_skip);
         submit_offscreen(gpu.pso.Get(), src_tex[0].Get(), zero_edits, guides_ref, 202, false, true, false, false, dummy_us, dummy_skip);
         drain_gpu();
         if (!dummy_skip) throw std::runtime_error("dirty_skip did not skip matching slot version");
+        if (use_grid_ring && gpu.grid_reuses == 0) throw std::runtime_error("grid_ring failed to reuse cached pair");
         auto check_zero = readback_texture_2d(gpu.dev.Get(), gpu.queue.Get(), gpu.ring[0].list.Get(), gpu.ring[0].allocator.Get(),
                                               gpu.completed.Get(), gpu.serial, rt_tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kW, kH);
         for (size_t idx = 0; idx < check_zero.size(); ++idx) {
@@ -1107,6 +1144,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
     v_pack.reserve(iters);
 
     std::fill(std::begin(slot_grid_version), std::end(slot_grid_version), 0);
+    if (gpu.grid_ring) gpu.invalidate_grids();
     // Warmup
     for (int f = 0; f < warmup; ++f) {
         submit_offscreen(gpu.pso.Get(), src_tex[(f & 1)].Get(), nonzero_edits, guides_ref, 1000 + (f / 5),
@@ -1608,7 +1646,7 @@ static Json verify_m2_case(const std::string& label, UINT g1w, UINT g1h, UINT g2
             auto t0 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
             t0.ptr += gpu.si * 15 * i;
             auto t1 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
-            t1.ptr += gpu.si * (15 * kSlots + i);
+            t1.ptr += gpu.si * (15 * kSlots + 2 * i);
             ccmd->SetComputeRootDescriptorTable(3, t0);
             ccmd->SetComputeRootDescriptorTable(4, t1);
             if (record_ts) ccmd->EndQuery(c_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);

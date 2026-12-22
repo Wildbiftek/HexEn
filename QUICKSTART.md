@@ -10,6 +10,12 @@ as r15. The [cooperative helpers and Vulkan trials](docs/R17_COOPERATIVE.md)
 are for developers who own the application's rendering loop. No Vulkan SDK
 is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 
+**Trying the r21 source player?** In Async DX12 Overlap, use **Capture → DX12 cooperation → Local** to catch nearly finished corrections without a game add-on. For supported x64 DX12 games with the [optional ReShade add-on](docs/COOPERATIVE_ADDON.md), select the game window and try Observe before Align. The switch resets to Off on launch.
+
+**Integrating a DX12 renderer?** The [bounded command submission example](docs/R17_COOPERATIVE.md#r21--limit-the-amount-of-work-in-flight) shows how to leave room for HexEn between groups of draws. It runs inside a participating renderer. Only the renderer can divide its own submissions.
+
+**Trying r21 from source?** The [experimental Async Vulkan build](docs/R21_ASYNC_VULKAN.md) works with an eligible HDR window. Use its separate executable with `--no-prefs --async --native --presentation vulkan`. The [independent input test](docs/R21_ASYNC_VULKAN.md#independent-vulkan-input-pickup) uses the early graphics build with `--vk-pickup` at Full rate. Add `--vk-select` to try [late correction selection](docs/R21_ASYNC_VULKAN.md#late-correction-selection-and-adreno-hpm) after the display wait. Check the active renderer in System. The r20 download does not include this path. Keep DX12 Overlap for normal play.
+
 **Press Insert** to see the frame pipeline. Click a stage to edit it. **System** shows the requested and active renderers. Choose **Diagnostics → All controls** for the detailed tabs used throughout this manual. **Pipeline** takes you back. [See the illustrated walkthrough](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel).
 
 **DX12 Overlap is automatic** for [eligible HDR windows](#hybrid-gpu) on X2. It starts the next neural correction while Windows is busy presenting. Use **System → DX11** to compare or **Compatible** for padded CPU output. The new scheduling choice is independent of frame generation and the neural rate.
@@ -195,6 +201,10 @@ For a one-session override, exit the existing player first. The following comman
 ```
 
 The normal Async WGC setup uses two capture buffers, adaptive readback depth and a two-frame presentation queue. Advanced readback or presentation controls select their own behavior for that launch. Include `--readback-stall` to combine them with stall-aware refresh. For instance, `--readback-stall --readback-refresh-ms 32` shortens the threshold. Leave the capture pool at two buffers with this feature. One trial using a single buffer had substantial stutter.
+
+**r21 source build** · The Async thermal guard learns from completed full corrections. Startup frames, repeated edits and reused first passes no longer lower the baseline. **Warm** and **Hot** describe the governor's response to power and timing signals. They are not temperature readings.
+
+For an experimental smoother cadence on steady, high-rate sources, try `--refresh-lock` with Async DX12 Overlap. For example, run `.\HexEn.ps1 --async --refresh-lock` from the updated source tree. Omit the flag to return to normal. This changes when Hexagon starts, leaves presentation independent and respects the existing rate caps. In the loaded Clair Obscur test the controller stayed idle. See [the 120 Hz and game measurements](docs/R21_REFRESH.md). The r20 download predates this experiment.
 
 **Tools → Share CPU** limits CPU composition to four lock-free work-stealing workers and lowers Async worker priority. HexEn now engages it **automatically whenever a PRISM-emulated `x64`/`x86` game is in the foreground** (and you can also force it globally in **Tools** or via `--share-cpu`). Use `--no-share-cpu` to disable automatic and manual CPU sharing, or `--no-thermal-guard` to disable the SoC thermal duty-cycle governor. See [game pacing measurements](docs/GAME_PACING.md).
 

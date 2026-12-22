@@ -28,11 +28,38 @@
 #include <vector>
 #include "hybrid_shader.hpp"
 #include "json.hpp"
+#ifdef HEXEN_HAS_VULKAN
+#include "vk_priority_audit.hpp"
+#ifdef HEXEN_HAS_LPAC_SHADERS
+#include "lpac_matched_cs_spv.hpp"
+#endif
+#endif
 
 using Json = nlohmann::json;
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+uint64_t fnv1a_varied(const uint8_t* data, size_t bytes, size_t& out_varied) {
+    uint64_t h = 14695981039346656037ULL;
+    out_varied = 0;
+    const uint8_t b0 = bytes ? data[0] : 0;
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= uint64_t(data[i]);
+        h *= 1099511628211ULL;
+        if (data[i] != b0) ++out_varied;
+    }
+    return h;
+}
+
+double signed_ts_delta(uint64_t a, uint64_t b, uint32_t valid_bits) {
+    if (valid_bits == 0) return double(a) - double(b);
+    const uint64_t mask = (valid_bits >= 64) ? ~0ULL : ((1ULL << valid_bits) - 1ULL);
+    const uint64_t half = (valid_bits >= 64) ? (1ULL << 63) : (1ULL << (valid_bits - 1));
+    const uint64_t diff = (a - b) & mask;
+    if (diff >= half) return -double(((~diff) + 1ULL) & mask);
+    return double(diff);
+}
 
 int64_t qpc_now() {
     LARGE_INTEGER t{};
@@ -104,14 +131,16 @@ private:
 
 struct Config {
     std::string api = "dx12";      // dx12 | vk
-    std::string queue = "direct";  // direct | compute | copy | vk-gfx | vk-async
-    std::string priority = "normal"; // normal | high | vk-medium | vk-high (NEVER REALTIME)
-    std::string work = "marker";   // marker | tiny_xfer | hybrid_draw
+    std::string queue = "direct";  // direct | compute | copy | vk-gfx | vk-async | vk-dozen-async
+    std::string priority = "normal"; // normal | high | default | low | medium (NEVER REALTIME)
+    std::string work = "marker";   // marker | tiny_xfer | hybrid_draw | small_compute
     std::string in_process_load = "none"; // none | dx12-gfx | dx12-compute
     uint32_t seed = 42;
     double seconds = 3.5;
     double min_gap_ms = 8.0;
     double max_gap_ms = 22.0;
+    bool saturated = false;
+    bool allow_dozen_diag = false;
     std::string csv_path;
 };
 
@@ -140,10 +169,30 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
     uav_out[tid.xy] = v;
 }
+[numthreads(8, 8, 1)]
+void small_cs_main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= p1 || tid.y >= p2) return;
+    float4 v = float4(float2(tid.xy) / float(p1), float2(tid.yx) / float(p1)) + float(p0 & 15) * 0.001;
+    for (uint i = 0; i < iters; ++i) {
+        v = frac(mad(v, 1.811, v.yzwx + 0.125));
+        v = frac(mad(v.wxyz, 1.373, v + 0.0625));
+    }
+    uav_out[tid.xy] = v;
+}
 )";
 
 struct SampleRow {
+    uint64_t seq = 0;
     int64_t submit_qpc = 0;
+    int64_t submit_after_qpc = 0;
+    int64_t fence_wake_qpc = 0;
+    double gpu_start_qpc = 0.0;
+    double gpu_end_qpc = 0.0;
+    uint64_t gpu_ts0 = 0;
+    uint64_t gpu_ts1 = 0;
+    uint64_t cal_dev = 0;
+    uint64_t cal_qpc = 0;
+    double cal_max_dev_ns = 0.0;
     double submit_overhead_ms = 0.0;
     double observed_service_delay_ms = 0.0;
     double gpu_exec_ms = 0.0;
@@ -166,20 +215,31 @@ Json summarize_samples(const Config& cfg, const std::vector<SampleRow>& rows, co
         if (r.cpu_fence_wait_ms > (2000.0 / 60.0))  ++m60_2;
     }
     const double denom = std::max(1.0, double(svc.size()));
+    const int64_t hz = qpc_hz();
+    const double wall_ms = std::max(1e-6, double(t1 - t0) * 1000.0 / double(hz));
     if (!cfg.csv_path.empty()) {
         std::ofstream f(cfg.csv_path, std::ios::binary | std::ios::trunc);
-        f << "submit_qpc,submit_overhead_ms,observed_service_delay_ms,gpu_exec_ms,cpu_fence_wait_ms,timed_out\n";
+        f << "seq,submit_qpc,submit_after_qpc,gpu_start_qpc,gpu_end_qpc,fence_wake_qpc,gpu_ts0,gpu_ts1,cal_dev,cal_qpc,cal_max_dev_ns,submit_overhead_ms,observed_service_delay_ms,gpu_exec_ms,cpu_fence_wait_ms,timed_out\n";
         for (const auto& r : rows) {
-            f << r.submit_qpc << "," << r.submit_overhead_ms << "," << r.observed_service_delay_ms << ","
+            f << r.seq << "," << r.submit_qpc << "," << r.submit_after_qpc << ","
+              << r.gpu_start_qpc << "," << r.gpu_end_qpc << "," << r.fence_wake_qpc << ","
+              << r.gpu_ts0 << "," << r.gpu_ts1 << "," << r.cal_dev << "," << r.cal_qpc << ","
+              << r.cal_max_dev_ns << "," << r.submit_overhead_ms << "," << r.observed_service_delay_ms << ","
               << r.gpu_exec_ms << "," << r.cpu_fence_wait_ms << "," << (r.timed_out ? 1 : 0) << "\n";
         }
     }
     Json j = meta;
+    j["pid"] = static_cast<uint64_t>(GetCurrentProcessId());
+    j["saturated"] = cfg.saturated;
+    j["min_gap_ms"] = cfg.min_gap_ms;
+    j["max_gap_ms"] = cfg.max_gap_ms;
     j["start_qpc"] = t0;
     j["end_qpc"] = t1;
-    j["hz"] = qpc_hz();
+    j["hz"] = hz;
+    j["wall_ms"] = wall_ms;
     j["sample_count"] = rows.size();
     j["valid_samples"] = svc.size();
+    j["completed_probes_per_s"] = double(svc.size()) * 1000.0 / wall_ms;
     j["timeouts"] = timeouts;
     j["observed_service_delay_ms"] = stats_json(svc);
     j["gpu_exec_ms"] = stats_json(gexec);
@@ -201,8 +261,8 @@ Json run_dx12_consumer(const Config& cfg) {
     else if (cfg.queue == "copy") qtype = D3D12_COMMAND_LIST_TYPE_COPY;
     else if (cfg.queue != "direct") throw std::runtime_error("Unsupported DX12 queue: " + cfg.queue);
 
-    if (cfg.priority != "normal" && cfg.priority != "high")
-        throw std::runtime_error("Invalid DX12 priority (allowed: normal, high)");
+    if (cfg.priority != "normal" && cfg.priority != "default" && cfg.priority != "high")
+        throw std::runtime_error("Invalid DX12 priority (allowed: normal, default, high)");
     const INT req_prio = (cfg.priority == "high") ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
 
     D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY pchk{qtype, static_cast<UINT>(req_prio), FALSE};
@@ -333,13 +393,58 @@ Json run_dx12_consumer(const Config& cfg) {
         }
     }
 
+    ComPtr<ID3D12RootSignature> sc_root;
+    ComPtr<ID3D12PipelineState> sc_pso;
+    ComPtr<ID3D12DescriptorHeap> sc_uav;
+    ComPtr<ID3D12Resource> sc_tex;
+    if (cfg.work == "small_compute") {
+        if (qtype == D3D12_COMMAND_LIST_TYPE_COPY) throw std::runtime_error("small_compute not supported on DX12 COPY queue");
+        D3D12_DESCRIPTOR_RANGE rng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+        D3D12_ROOT_PARAMETER rp[2]{};
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[0].Constants = {0, 0, 4};
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[1].DescriptorTable = {1, &rng};
+        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rs{2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> rsb, rse, cs, cse;
+        hr_check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse), "sc rs");
+        hr_check(dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&sc_root)), "sc root");
+        hr_check(D3DCompile(kInProcHlsl, std::strlen(kInProcHlsl), "inproc.hlsl", nullptr, nullptr,
+                            "small_cs_main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &cse), "sc compile");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{sc_root.Get(), {cs->GetBufferPointer(), cs->GetBufferSize()}};
+        hr_check(dev->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&sc_pso)), "sc pso");
+        D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                              {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        hr_check(dev->CreateCommittedResource(&dhp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                              nullptr, IID_PPV_ARGS(&sc_tex)), "sc tex");
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        hr_check(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&sc_uav)), "sc heap");
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_UAV_DIMENSION_TEXTURE2D};
+        dev->CreateUnorderedAccessView(sc_tex.Get(), nullptr, &ud, sc_uav->GetCPUDescriptorHandleForHeapStart());
+    }
+
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> cmd;
     hr_check(dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&alloc)), "alloc");
-    hr_check(dev->CreateCommandList(0, qtype, alloc.Get(), hyb_pso.Get(), IID_PPV_ARGS(&cmd)), "cmd");
+    hr_check(dev->CreateCommandList(0, qtype, alloc.Get(),
+             cfg.work == "small_compute" ? sc_pso.Get() : hyb_pso.Get(), IID_PPV_ARGS(&cmd)), "cmd");
     cmd->EndQuery(qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     if (cfg.work == "tiny_xfer") {
         cmd->CopyBufferRegion(xfer_dst.Get(), 0, xfer_src.Get(), 0, 65536);
+    } else if (cfg.work == "small_compute") {
+        uint32_t consts[4] = {16u, cfg.seed, 256u, 256u};
+        cmd->SetComputeRootSignature(sc_root.Get());
+        ID3D12DescriptorHeap* heaps[] = {sc_uav.Get()};
+        cmd->SetDescriptorHeaps(1, heaps);
+        cmd->SetComputeRoot32BitConstants(0, 4, consts, 0);
+        cmd->SetComputeRootDescriptorTable(1, sc_uav->GetGPUDescriptorHandleForHeapStart());
+        cmd->Dispatch(32, 32, 1);
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = sc_tex.Get();
+        cmd->ResourceBarrier(1, &ub);
     } else if (cfg.work == "hybrid_draw") {
         struct Settings { int w, h, ow, oh, action, hdr; float hdrScale; int split; };
         struct Pose { float dx, dy, boost, strength; int cx, cy, surfaceLock, jbu; };
@@ -365,6 +470,52 @@ Json run_dx12_consumer(const Config& cfg) {
     cmd->EndQuery(qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     cmd->ResolveQueryData(qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, ts_buf.Get(), 0);
     hr_check(cmd->Close(), "cmd close");
+
+    uint64_t preflight_checksum = 0;
+    size_t preflight_varied = 0, preflight_total = 0;
+    bool preflight_verified = (cfg.work != "small_compute");
+    if (cfg.work == "small_compute") {
+        ID3D12CommandList* pll[] = {cmd.Get()};
+        queue->ExecuteCommandLists(1, pll);
+        hr_check(queue->Signal(fence.Get(), 1), "pre sig");
+        hr_check(fence->SetEventOnCompletion(1, ev), "pre ev");
+        if (WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0) throw std::runtime_error("small_compute preflight timeout");
+        const UINT pitch = (256u * 4u + 255u) & ~255u;
+        preflight_total = 256u * 256u * 4u;
+        D3D12_RESOURCE_DESC rbd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, uint64_t(pitch) * 256u, 1, 1, 1,
+                                DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> rb;
+        hr_check(dev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)), "pre rb");
+        ComPtr<ID3D12CommandAllocator> pal;
+        ComPtr<ID3D12GraphicsCommandList> pcl;
+        hr_check(dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&pal)), "pre pal");
+        hr_check(dev->CreateCommandList(0, qtype, pal.Get(), nullptr, IID_PPV_ARGS(&pcl)), "pre pcl");
+        D3D12_RESOURCE_BARRIER b1{}, b2{};
+        b1.Transition = {sc_tex.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        b2.Transition = {sc_tex.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        pcl->ResourceBarrier(1, &b1);
+        D3D12_TEXTURE_COPY_LOCATION sl{}, dl{};
+        sl.pResource = sc_tex.Get();
+        dl.pResource = rb.Get();
+        dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dl.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, pitch}};
+        pcl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+        pcl->ResourceBarrier(1, &b2);
+        hr_check(pcl->Close(), "pre close");
+        ID3D12CommandList* rll[] = {pcl.Get()};
+        queue->ExecuteCommandLists(1, rll);
+        hr_check(queue->Signal(fence.Get(), 2), "pre sig2");
+        hr_check(fence->SetEventOnCompletion(2, ev), "pre ev2");
+        if (WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0) throw std::runtime_error("small_compute readback timeout");
+        BYTE* m = nullptr;
+        hr_check(rb->Map(0, nullptr, reinterpret_cast<void**>(&m)), "pre map");
+        std::vector<uint8_t> packed(preflight_total);
+        for (UINT y = 0; y < 256; ++y) std::memcpy(packed.data() + size_t(y) * 256u * 4u, m + size_t(y) * pitch, 256u * 4u);
+        rb->Unmap(0, nullptr);
+        preflight_checksum = fnv1a_varied(packed.data(), packed.size(), preflight_varied);
+        preflight_verified = (preflight_varied >= preflight_total / 2);
+        if (!preflight_verified) throw std::runtime_error("DX12 small_compute preflight produced uniform/zero output");
+    }
 
     // Optional in-process producer thread (same device, NORMAL queue) to distinguish in-process vs cross-process
     volatile LONG stop_load = 0;
@@ -488,11 +639,18 @@ Json run_dx12_consumer(const Config& cfg) {
     }
 
     const int64_t hz = qpc_hz();
-    UINT64 seq = 1;
+    UINT64 seq = 10;
+    bool record_meta = false;
+    bool have_first_cal = false;
+    UINT64 first_gpu_cal = 0, first_cpu_cal = 0, last_gpu_cal = 0, last_cpu_cal = 0;
     auto run_probe = [&]() -> SampleRow {
         SampleRow row{};
         UINT64 gpu_cal = 0, cpu_cal = 0;
         hr_check(queue->GetClockCalibration(&gpu_cal, &cpu_cal), "cal");
+        if (record_meta) {
+            if (!have_first_cal) { first_gpu_cal = gpu_cal; first_cpu_cal = cpu_cal; have_first_cal = true; }
+            last_gpu_cal = gpu_cal; last_cpu_cal = cpu_cal;
+        }
         const int64_t t0 = qpc_now();
         ID3D12CommandList* ll[] = {cmd.Get()};
         queue->ExecuteCommandLists(1, ll);
@@ -502,15 +660,24 @@ Json run_dx12_consumer(const Config& cfg) {
         hr_check(fence->SetEventOnCompletion(v, ev), "set_ev");
         const DWORD w = WaitForSingleObject(ev, 1500);
         const int64_t t_wake = qpc_now();
+        row.seq = v;
         row.submit_qpc = t0;
+        row.submit_after_qpc = t_after;
+        row.fence_wake_qpc = t_wake;
+        row.cal_dev = gpu_cal;
+        row.cal_qpc = cpu_cal;
         row.submit_overhead_ms = double(t_after - t0) * 1000.0 / double(hz);
         if (w != WAIT_OBJECT_0) {
             row.timed_out = true;
             return row;
         }
         const UINT64 gt0 = ts_ptr[0], gt1 = ts_ptr[1];
+        row.gpu_ts0 = gt0;
+        row.gpu_ts1 = gt1;
         const double qpc_t0 = double(cpu_cal) + (double(gt0) - double(gpu_cal)) * double(hz) / double(gpu_hz);
         const double qpc_t1 = double(cpu_cal) + (double(gt1) - double(gpu_cal)) * double(hz) / double(gpu_hz);
+        row.gpu_start_qpc = qpc_t0;
+        row.gpu_end_qpc = qpc_t1;
         row.observed_service_delay_ms = std::max(0.0, (qpc_t0 - double(t0)) * 1000.0 / double(hz));
         row.gpu_exec_ms = std::max(0.0, (qpc_t1 - qpc_t0) * 1000.0 / double(hz));
         row.cpu_fence_wait_ms = std::max(0.0, double(t_wake - t0) * 1000.0 / double(hz));
@@ -519,6 +686,7 @@ Json run_dx12_consumer(const Config& cfg) {
 
     // Warmup
     for (int i = 0; i < 6; ++i) run_probe();
+    record_meta = true;
 
     std::mt19937 rng(cfg.seed);
     std::uniform_real_distribution<double> gap_dist(cfg.min_gap_ms, cfg.max_gap_ms);
@@ -529,7 +697,9 @@ Json run_dx12_consumer(const Config& cfg) {
     const int64_t dur = int64_t(cfg.seconds * double(hz));
     while (qpc_now() - t_start < dur) {
         rows.push_back(run_probe());
-        spacer.sleep_ms(gap_dist(rng));
+        if (!cfg.saturated && cfg.max_gap_ms > 0.0) {
+            spacer.sleep_ms(gap_dist(rng));
+        }
     }
     const int64_t t_end = qpc_now();
 
@@ -539,6 +709,13 @@ Json run_dx12_consumer(const Config& cfg) {
         CloseHandle(load_thread);
     }
     CloseHandle(ev);
+
+    double clock_drift_ms = 0.0;
+    if (have_first_cal && last_cpu_cal > first_cpu_cal) {
+        const double dqpc_ms = double(last_cpu_cal - first_cpu_cal) * 1000.0 / double(hz);
+        const double dgpu_ms = double(last_gpu_cal - first_gpu_cal) * 1000.0 / double(gpu_hz);
+        clock_drift_ms = dgpu_ms - dqpc_ms;
+    }
 
     Json meta = {
         {"api", "dx12"},
@@ -552,18 +729,31 @@ Json run_dx12_consumer(const Config& cfg) {
         {"priority_denied", false},
         {"priority_result", hex_hr(qcr_hr)},
         {"clock_source", "ID3D12CommandQueue::GetClockCalibration"},
+        {"timestamp_valid_bits", 64},
+        {"clock_drift_ms", clock_drift_ms},
+        {"preflight_verified", preflight_verified},
+        {"preflight_checksum", preflight_checksum},
+        {"preflight_varied_bytes", preflight_varied},
+        {"preflight_total_bytes", preflight_total},
     };
     return summarize_samples(cfg, rows, meta, t_start, t_end);
 }
 
 #ifdef HEXEN_HAS_VULKAN
 Json run_vk_consumer(const Config& cfg) {
-    const bool async_q = (cfg.queue == "vk-async");
+    const bool is_dozen = (cfg.queue == "vk-dozen-async");
+    if (is_dozen && !cfg.allow_dozen_diag) {
+        throw std::runtime_error("vk-dozen-async requires --allow-dozen-diagnostic");
+    }
+    const bool async_q = (cfg.queue == "vk-async" || is_dozen);
     if (!async_q && cfg.queue != "vk-gfx") throw std::runtime_error("Invalid Vulkan queue: " + cfg.queue);
-    VkQueueGlobalPriority req_p = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
-    if (cfg.priority == "vk-high" || cfg.priority == "high") req_p = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
-    else if (cfg.priority != "vk-medium" && cfg.priority != "normal")
-        throw std::runtime_error("Invalid Vulkan priority (allowed: vk-medium, vk-high; NEVER REALTIME)");
+    if (cfg.work != "marker" && cfg.work != "tiny_xfer" && cfg.work != "small_compute")
+        throw std::runtime_error("Unsupported Vulkan consumer work: " + cfg.work);
+#ifndef HEXEN_HAS_LPAC_SHADERS
+    if (cfg.work == "small_compute")
+        throw std::runtime_error("preempt_consumer built without HEXEN_HAS_LPAC_SHADERS");
+#endif
+    const hexen::vk_audit::PriorityRequest preq = hexen::vk_audit::parse_global_priority(cfg.priority);
 
     std::vector<std::function<void()>> undo;
     struct Guard {
@@ -591,13 +781,6 @@ Json run_vk_consumer(const Config& cfg) {
     VKFN(vkDestroyInstance);
     undo.push_back([=] { vkDestroyInstance(instance, nullptr); FreeLibrary(dll); });
 
-    VKFN(vkEnumeratePhysicalDevices);
-    VKFN(vkGetPhysicalDeviceProperties2);
-    VKFN(vkGetPhysicalDeviceQueueFamilyProperties);
-    VKFN(vkGetPhysicalDeviceMemoryProperties);
-    VKFN(vkEnumerateDeviceExtensionProperties);
-    VKFN(vkCreateDevice);
-
     ComPtr<IDXGIFactory1> fac;
     ComPtr<IDXGIAdapter1> ad;
     DXGI_ADAPTER_DESC1 dxd{};
@@ -605,52 +788,20 @@ Json run_vk_consumer(const Config& cfg) {
     hr_check(fac->EnumAdapters1(0, &ad), "enum ad");
     hr_check(ad->GetDesc1(&dxd), "ad desc");
 
+    const hexen::vk_audit::SelectedDevice sel_dev = is_dozen
+        ? hexen::vk_audit::select_dozen_diagnostic_device(instance, get, reinterpret_cast<const uint8_t*>(&dxd.AdapterLuid))
+        : hexen::vk_audit::select_native_qualcomm_device(instance, get, reinterpret_cast<const uint8_t*>(&dxd.AdapterLuid));
+    const VkPhysicalDevice pd = sel_dev.pd;
+    const double ts_period_ns = sel_dev.timestamp_period_ns;
+    const hexen::vk_audit::FamilySelection fam_sel =
+        hexen::vk_audit::enumerate_and_select_family(instance, get, pd, sel_dev.api_version, async_q);
+    const uint32_t family = fam_sel.selected_family;
+
+    VKFN(vkEnumerateDeviceExtensionProperties);
+    VKFN(vkGetPhysicalDeviceMemoryProperties);
+    VKFN(vkCreateDevice);
+
     uint32_t n = 0;
-    VKCHK(vkEnumeratePhysicalDevices(instance, &n, nullptr));
-    std::vector<VkPhysicalDevice> pds(n);
-    VKCHK(vkEnumeratePhysicalDevices(instance, &n, pds.data()));
-    VkPhysicalDevice pd{};
-    VkPhysicalDeviceIDProperties ident{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &ident};
-    VkPhysicalDeviceProperties2 prop2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
-    for (auto d : pds) {
-        vkGetPhysicalDeviceProperties2(d, &prop2);
-        if (prop2.properties.vendorID == 0x5143 && ident.deviceLUIDValid &&
-            std::memcmp(ident.deviceLUID, &dxd.AdapterLuid, 8) == 0 &&
-            std::strcmp(drv.driverName, "Dozen") != 0) {
-            pd = d;
-            break;
-        }
-    }
-    if (!pd) throw std::runtime_error("Native Qualcomm Vulkan ICD not found");
-    const double ts_period_ns = prop2.properties.limits.timestampPeriod;
-    uint64_t icd_luid = 0;
-    std::memcpy(&icd_luid, ident.deviceLUID, 8);
-    const Json vk_icd_info = {
-        {"device_name", prop2.properties.deviceName},
-        {"vendor_id", prop2.properties.vendorID},
-        {"device_id", prop2.properties.deviceID},
-        {"driver_version", prop2.properties.driverVersion},
-        {"api_version", prop2.properties.apiVersion},
-        {"driver_name", drv.driverName},
-        {"driver_info", drv.driverInfo},
-        {"luid", icd_luid},
-        {"icd_kind", "native_qualcomm"},
-    };
-
-    vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
-    std::vector<VkQueueFamilyProperties> qps(n);
-    vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, qps.data());
-    uint32_t family = UINT32_MAX;
-    for (uint32_t i = 0; i < n; ++i) {
-        const bool is_gfx = (qps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
-        if ((qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (is_gfx != async_q)) {
-            family = i;
-            break;
-        }
-    }
-    if (family == UINT32_MAX) throw std::runtime_error("Requested Vulkan family missing");
-
     VKCHK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr));
     std::vector<VkExtensionProperties> exts(n);
     VKCHK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, exts.data()));
@@ -659,31 +810,40 @@ Json run_vk_consumer(const Config& cfg) {
     };
 
     std::vector<const char*> dev_exts;
-    if (has_ext("VK_KHR_global_priority") && prop2.properties.apiVersion < VK_API_VERSION_1_4)
-        dev_exts.push_back("VK_KHR_global_priority");
+    hexen::vk_audit::PriorityChainState pcs{preq};
+    pcs.append_device_extensions(sel_dev.api_version, fam_sel, dev_exts);
     const bool cal_khr = has_ext("VK_KHR_calibrated_timestamps");
     const bool cal_ext = !cal_khr && has_ext("VK_EXT_calibrated_timestamps");
     if (cal_khr) dev_exts.push_back("VK_KHR_calibrated_timestamps");
     else if (cal_ext) dev_exts.push_back("VK_EXT_calibrated_timestamps");
+    pcs.prepare_queue(fam_sel, 1);
 
-    float local_p = 0.5f;
-    VkDeviceQueueGlobalPriorityCreateInfo gpci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO, nullptr, req_p};
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, &gpci};
-    qci.queueFamilyIndex = family;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &local_p;
+    if (preq.explicit_global && pcs.priority_route == "unavailable") {
+        Json audit = pcs.build_audit_json(sel_dev, fam_sel, async_q, 0, VK_ERROR_EXTENSION_NOT_PRESENT);
+        return {
+            {"api", "vulkan"}, {"pid", static_cast<uint64_t>(GetCurrentProcessId())},
+            {"queue", cfg.queue}, {"work", cfg.work}, {"in_process_load", cfg.in_process_load},
+            {"requested_priority", cfg.priority}, {"requested_priority_raw", int(preq.raw)},
+            {"priority_denied", true}, {"vk_result", int(VK_ERROR_EXTENSION_NOT_PRESENT)},
+            {"vk_audit", audit}, {"valid_samples", 0}, {"timeouts", 0},
+        };
+    }
+
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.pQueueCreateInfos = &pcs.qci;
     dci.enabledExtensionCount = uint32_t(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.data();
     VkDevice device{};
     VkResult cr_res = vkCreateDevice(pd, &dci, nullptr, &device);
+    Json audit = pcs.build_audit_json(sel_dev, fam_sel, async_q, 0, cr_res);
     if (cr_res != VK_SUCCESS) {
         return {
-            {"api", "vulkan"}, {"queue", cfg.queue}, {"work", cfg.work}, {"in_process_load", cfg.in_process_load},
-            {"requested_priority", cfg.priority}, {"requested_priority_raw", int(req_p)},
-            {"priority_denied", true}, {"vk_result", int(cr_res)}, {"valid_samples", 0},
+            {"api", "vulkan"}, {"pid", static_cast<uint64_t>(GetCurrentProcessId())},
+            {"queue", cfg.queue}, {"work", cfg.work}, {"in_process_load", cfg.in_process_load},
+            {"requested_priority", cfg.priority}, {"requested_priority_raw", int(preq.raw)},
+            {"priority_denied", true}, {"vk_result", int(cr_res)},
+            {"vk_audit", audit}, {"valid_samples", 0}, {"timeouts", 0},
         };
     }
 
@@ -701,6 +861,18 @@ Json run_vk_consumer(const Config& cfg) {
     VKDFN(vkQueueSubmit);
     VKDFN(vkCreateBuffer); VKDFN(vkDestroyBuffer); VKDFN(vkGetBufferMemoryRequirements);
     VKDFN(vkAllocateMemory); VKDFN(vkFreeMemory); VKDFN(vkBindBufferMemory); VKDFN(vkCmdCopyBuffer);
+    VKDFN(vkMapMemory); VKDFN(vkUnmapMemory);
+    VKDFN(vkCreateImage); VKDFN(vkDestroyImage); VKDFN(vkGetImageMemoryRequirements); VKDFN(vkBindImageMemory);
+    VKDFN(vkCreateImageView); VKDFN(vkDestroyImageView);
+    VKDFN(vkCreateShaderModule); VKDFN(vkDestroyShaderModule);
+    VKDFN(vkCreateDescriptorSetLayout); VKDFN(vkDestroyDescriptorSetLayout);
+    VKDFN(vkCreatePipelineLayout); VKDFN(vkDestroyPipelineLayout);
+    VKDFN(vkCreateComputePipelines); VKDFN(vkDestroyPipeline);
+    VKDFN(vkCreateDescriptorPool); VKDFN(vkDestroyDescriptorPool);
+    VKDFN(vkAllocateDescriptorSets); VKDFN(vkUpdateDescriptorSets);
+    VKDFN(vkCmdBindPipeline); VKDFN(vkCmdBindDescriptorSets);
+    VKDFN(vkCmdPushConstants); VKDFN(vkCmdDispatch);
+    VKDFN(vkCmdPipelineBarrier); VKDFN(vkCmdCopyImageToBuffer);
 
     auto vkGetCalTsKhr = cal_khr ? reinterpret_cast<PFN_vkGetCalibratedTimestampsKHR>(vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsKHR")) : nullptr;
     auto vkGetCalTsExt = cal_ext ? reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsEXT")) : nullptr;
@@ -710,24 +882,30 @@ Json run_vk_consumer(const Config& cfg) {
 
     VkPhysicalDeviceMemoryProperties mp{};
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-    auto alloc_buf = [&](VkDeviceSize sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags pf) {
+    auto alloc_mem = [&](VkMemoryRequirements mr, VkMemoryPropertyFlags pf) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & pf) == pf) {
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, i};
+                VkDeviceMemory mem{};
+                VKCHK(vkAllocateMemory(device, &mai, nullptr, &mem));
+                undo.push_back([=] { vkFreeMemory(device, mem, nullptr); });
+                return mem;
+            }
+        }
+        throw std::runtime_error("VK memory type missing");
+    };
+    auto alloc_buf = [&](VkDeviceSize sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags pf, VkDeviceMemory* out_mem = nullptr) {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = sz; bci.usage = usage;
         VkBuffer buf{};
         VKCHK(vkCreateBuffer(device, &bci, nullptr, &buf));
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(device, buf, &mr);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & pf) == pf) {
-                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, i};
-                VkDeviceMemory mem{};
-                VKCHK(vkAllocateMemory(device, &mai, nullptr, &mem));
-                VKCHK(vkBindBufferMemory(device, buf, mem, 0));
-                undo.push_back([=] { vkDestroyBuffer(device, buf, nullptr); vkFreeMemory(device, mem, nullptr); });
-                return buf;
-            }
-        }
-        throw std::runtime_error("VK buffer memory missing");
+        VkDeviceMemory mem = alloc_mem(mr, pf);
+        VKCHK(vkBindBufferMemory(device, buf, mem, 0));
+        undo.push_back([=] { vkDestroyBuffer(device, buf, nullptr); });
+        if (out_mem) *out_mem = mem;
+        return buf;
     };
 
     VkBuffer xfer_src = VK_NULL_HANDLE, xfer_dst = VK_NULL_HANDLE;
@@ -740,6 +918,93 @@ Json run_vk_consumer(const Config& cfg) {
     VkCommandPool cpool{};
     VKCHK(vkCreateCommandPool(device, &cp_i, nullptr, &cpool));
     undo.push_back([=] { vkDestroyCommandPool(device, cpool, nullptr); });
+
+    VkImage sc_img = VK_NULL_HANDLE;
+    VkPipelineLayout sc_pl = VK_NULL_HANDLE;
+    VkPipeline sc_pipe = VK_NULL_HANDLE;
+    VkDescriptorSet sc_ds = VK_NULL_HANDLE;
+    if (cfg.work == "small_compute") {
+#ifdef HEXEN_HAS_LPAC_SHADERS
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {256, 256, 1};
+        ii.mipLevels = 1; ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VKCHK(vkCreateImage(device, &ii, nullptr, &sc_img));
+        VkMemoryRequirements ir{};
+        vkGetImageMemoryRequirements(device, sc_img, &ir);
+        VkDeviceMemory imem = alloc_mem(ir, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        undo.push_back([=] { vkDestroyImage(device, sc_img, nullptr); });
+        VKCHK(vkBindImageMemory(device, sc_img, imem, 0));
+
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = sc_img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ii.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView sc_iv{};
+        VKCHK(vkCreateImageView(device, &vi, nullptr, &sc_iv));
+        undo.push_back([=] { vkDestroyImageView(device, sc_iv, nullptr); });
+
+        VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT};
+        VkDescriptorSetLayoutCreateInfo dsl_i{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bind};
+        VkDescriptorSetLayout dsl{};
+        VKCHK(vkCreateDescriptorSetLayout(device, &dsl_i, nullptr, &dsl));
+        undo.push_back([=] { vkDestroyDescriptorSetLayout(device, dsl, nullptr); });
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pcr};
+        VKCHK(vkCreatePipelineLayout(device, &pli, nullptr, &sc_pl));
+        undo.push_back([=] { vkDestroyPipelineLayout(device, sc_pl, nullptr); });
+
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kLpacMatchedCsSpv), kLpacMatchedCsSpv};
+        VkShaderModule sm{};
+        VKCHK(vkCreateShaderModule(device, &smi, nullptr, &sm));
+        undo.push_back([=] { vkDestroyShaderModule(device, sm, nullptr); });
+
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.layout = sc_pl;
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main"};
+        VKCHK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &sc_pipe));
+        undo.push_back([=] { vkDestroyPipeline(device, sc_pipe, nullptr); });
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &dps};
+        VkDescriptorPool dp{};
+        VKCHK(vkCreateDescriptorPool(device, &dpi, nullptr, &dp));
+        undo.push_back([=] { vkDestroyDescriptorPool(device, dp, nullptr); });
+
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl};
+        VKCHK(vkAllocateDescriptorSets(device, &dsai, &sc_ds));
+        VkDescriptorImageInfo dii{VK_NULL_HANDLE, sc_iv, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sc_ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii};
+        vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+
+        // One-time transition UNDEFINED -> GENERAL before preflight
+        VkCommandBuffer icb{};
+        VkCommandBufferAllocateInfo iai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VKCHK(vkAllocateCommandBuffers(device, &iai, &icb));
+        VkCommandBufferBeginInfo ibi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VKCHK(vkBeginCommandBuffer(icb, &ibi));
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = sc_img;
+        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(icb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+        VKCHK(vkEndCommandBuffer(icb));
+        VkFence inf{};
+        VkFenceCreateInfo ifci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VKCHK(vkCreateFence(device, &ifci, nullptr, &inf));
+        VkSubmitInfo isi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        isi.commandBufferCount = 1; isi.pCommandBuffers = &icb;
+        VKCHK(vkQueueSubmit(queue, 1, &isi, inf));
+        VKCHK(vkWaitForFences(device, 1, &inf, VK_TRUE, 2000000000ULL));
+        vkDestroyFence(device, inf, nullptr);
+#endif
+    }
 
     VkQueryPoolCreateInfo qp_i{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qp_i.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -759,6 +1024,12 @@ Json run_vk_consumer(const Config& cfg) {
     if (cfg.work == "tiny_xfer") {
         VkBufferCopy cp{0, 0, 65536};
         vkCmdCopyBuffer(cmd, xfer_src, xfer_dst, 1, &cp);
+    } else if (cfg.work == "small_compute") {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pl, 0, 1, &sc_ds, 0, nullptr);
+        uint32_t pc[4] = {16u, cfg.seed, 256u, 256u};
+        vkCmdPushConstants(cmd, sc_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        vkCmdDispatch(cmd, 32, 32, 1);
     }
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
     VKCHK(vkEndCommandBuffer(cmd));
@@ -766,14 +1037,62 @@ Json run_vk_consumer(const Config& cfg) {
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{};
     VKCHK(vkCreateFence(device, &fci, nullptr, &fence));
-    undo.push_back([=] { vkDestroyFence(device, fence, nullptr); });
+    undo.push_back([&] { if (fence) vkDestroyFence(device, fence, nullptr); });
 
-    const uint32_t ts_bits = qps[family].timestampValidBits;
+    uint64_t preflight_checksum = 0;
+    size_t preflight_varied = 0, preflight_total = 0;
+    bool preflight_verified = (cfg.work != "small_compute");
+    if (cfg.work == "small_compute") {
+        VkSubmitInfo psi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        psi.commandBufferCount = 1; psi.pCommandBuffers = &cmd;
+        VKCHK(vkQueueSubmit(queue, 1, &psi, fence));
+        VKCHK(vkWaitForFences(device, 1, &fence, VK_TRUE, 2000000000ULL));
+        VKCHK(vkResetFences(device, 1, &fence));
+        preflight_total = 256u * 256u * 4u;
+        VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+        VkBuffer rb_buf = alloc_buf(preflight_total, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &rb_mem);
+        VkCommandBuffer rcb{};
+        VKCHK(vkAllocateCommandBuffers(device, &cbai, &rcb));
+        VkCommandBufferBeginInfo rbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VKCHK(vkBeginCommandBuffer(rcb, &rbi));
+        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b1.srcQueueFamilyIndex = b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.image = sc_img; b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL; b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(rcb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {256, 256, 1};
+        vkCmdCopyImageToBuffer(rcb, sc_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &reg);
+        VkImageMemoryBarrier b2 = b1;
+        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b2.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b2.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(rcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+        VKCHK(vkEndCommandBuffer(rcb));
+        VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        rsi.commandBufferCount = 1; rsi.pCommandBuffers = &rcb;
+        VKCHK(vkQueueSubmit(queue, 1, &rsi, fence));
+        VKCHK(vkWaitForFences(device, 1, &fence, VK_TRUE, 2000000000ULL));
+        VKCHK(vkResetFences(device, 1, &fence));
+        void* mapped = nullptr;
+        VKCHK(vkMapMemory(device, rb_mem, 0, preflight_total, 0, &mapped));
+        preflight_checksum = fnv1a_varied(static_cast<const uint8_t*>(mapped), preflight_total, preflight_varied);
+        vkUnmapMemory(device, rb_mem);
+        preflight_verified = (preflight_varied >= preflight_total / 2);
+        if (!preflight_verified) throw std::runtime_error("Vulkan small_compute preflight produced uniform/zero output");
+    }
+
+    const uint32_t ts_bits = fam_sel.timestamp_valid_bits;
     const uint64_t ts_mask = (ts_bits >= 64) ? ~0ULL : ((1ULL << ts_bits) - 1ULL);
     const int64_t hz = qpc_hz();
     std::vector<double> max_devs_ms;
+    bool record_meta = false;
+    bool have_first_cal = false;
+    uint64_t first_dev_cal = 0, first_qpc_cal = 0, last_dev_cal = 0, last_qpc_cal = 0;
 
-    auto calibrate = [&](uint64_t& dev_cal, uint64_t& qpc_cal) -> bool {
+    auto calibrate = [&](uint64_t& dev_cal, uint64_t& qpc_cal, uint64_t& max_dev_ns) -> bool {
         if (!vkGetCalTsKhr && !vkGetCalTsExt) return false;
         VkCalibratedTimestampInfoKHR infos[2] = {
             {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_DEVICE_KHR},
@@ -785,14 +1104,20 @@ Json run_vk_consumer(const Config& cfg) {
         if (r != VK_SUCCESS) return false;
         dev_cal = ts[0] & ts_mask;
         qpc_cal = ts[1];
-        max_devs_ms.push_back(double(max_dev) / 1e6);
+        max_dev_ns = max_dev;
+        if (record_meta) {
+            max_devs_ms.push_back(double(max_dev) / 1e6);
+            if (!have_first_cal) { first_dev_cal = dev_cal; first_qpc_cal = qpc_cal; have_first_cal = true; }
+            last_dev_cal = dev_cal; last_qpc_cal = qpc_cal;
+        }
         return true;
     };
 
+    UINT64 seq = 1;
     auto run_vk_probe = [&]() -> SampleRow {
         SampleRow row{};
-        uint64_t dev_cal = 0, qpc_cal = 0;
-        const bool have_cal = calibrate(dev_cal, qpc_cal);
+        uint64_t dev_cal = 0, qpc_cal = 0, max_dev_ns = 0;
+        const bool have_cal = calibrate(dev_cal, qpc_cal, max_dev_ns);
         const int64_t t0 = qpc_now();
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
@@ -801,10 +1126,21 @@ Json run_vk_consumer(const Config& cfg) {
         const int64_t t_after = qpc_now();
         VkResult wr = vkWaitForFences(device, 1, &fence, VK_TRUE, 1500000000ULL);
         const int64_t t_wake = qpc_now();
+        row.seq = seq++;
         row.submit_qpc = t0;
+        row.submit_after_qpc = t_after;
+        row.fence_wake_qpc = t_wake;
+        row.cal_dev = dev_cal;
+        row.cal_qpc = qpc_cal;
+        row.cal_max_dev_ns = double(max_dev_ns);
         row.submit_overhead_ms = double(t_after - t0) * 1000.0 / double(hz);
         if (wr != VK_SUCCESS) {
             row.timed_out = true;
+            if (wr == VK_TIMEOUT) {
+                vkDestroyFence(device, fence, nullptr);
+                fence = VK_NULL_HANDLE;
+                VKCHK(vkCreateFence(device, &fci, nullptr, &fence));
+            }
             return row;
         }
         VKCHK(vkResetFences(device, 1, &fence));
@@ -812,14 +1148,17 @@ Json run_vk_consumer(const Config& cfg) {
         VKCHK(vkGetQueryPoolResults(device, qpool, 0, 2, sizeof(gts), gts, sizeof(uint64_t),
                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         const uint64_t gt0 = gts[0] & ts_mask;
-        const uint64_t dt_exec = (gts[1] - gts[0]) & ts_mask;
-        row.gpu_exec_ms = double(dt_exec) * ts_period_ns / 1e6;
+        const uint64_t gt1 = gts[1] & ts_mask;
+        row.gpu_ts0 = gt0;
+        row.gpu_ts1 = gt1;
+        row.gpu_exec_ms = (ts_bits > 0) ? std::max(0.0, signed_ts_delta(gt1, gt0, ts_bits) * ts_period_ns / 1e6) : 0.0;
         row.cpu_fence_wait_ms = double(t_wake - t0) * 1000.0 / double(hz);
-        if (have_cal) {
-            const uint64_t d_start = (gt0 - dev_cal) & ts_mask;
-            const double start_ms_from_cal = double(d_start) * ts_period_ns / 1e6;
+        if (have_cal && ts_bits > 0) {
+            const double start_ms_from_cal = signed_ts_delta(gt0, dev_cal, ts_bits) * ts_period_ns / 1e6;
             const double t0_ms_from_cal = double(int64_t(t0) - int64_t(qpc_cal)) * 1000.0 / double(hz);
             row.observed_service_delay_ms = std::max(0.0, start_ms_from_cal - t0_ms_from_cal);
+            row.gpu_start_qpc = double(qpc_cal) + start_ms_from_cal * double(hz) / 1000.0;
+            row.gpu_end_qpc = row.gpu_start_qpc + row.gpu_exec_ms * double(hz) / 1000.0;
         } else {
             row.observed_service_delay_ms = std::max(0.0, row.cpu_fence_wait_ms - row.gpu_exec_ms);
         }
@@ -827,6 +1166,7 @@ Json run_vk_consumer(const Config& cfg) {
     };
 
     for (int i = 0; i < 6; ++i) run_vk_probe();
+    record_meta = true;
     std::mt19937 rng(cfg.seed);
     std::uniform_real_distribution<double> gap_dist(cfg.min_gap_ms, cfg.max_gap_ms);
     HighResSpacer spacer;
@@ -835,24 +1175,42 @@ Json run_vk_consumer(const Config& cfg) {
     const int64_t dur = int64_t(cfg.seconds * double(hz));
     while (qpc_now() - t_start < dur) {
         rows.push_back(run_vk_probe());
-        spacer.sleep_ms(gap_dist(rng));
+        if (!cfg.saturated && cfg.max_gap_ms > 0.0) {
+            spacer.sleep_ms(gap_dist(rng));
+        }
     }
     const int64_t t_end = qpc_now();
 
+    double clock_drift_ms = 0.0;
+    if (have_first_cal && last_qpc_cal > first_qpc_cal && ts_bits > 0) {
+        const double dqpc_ms = double(last_qpc_cal - first_qpc_cal) * 1000.0 / double(hz);
+        const double ddev_ms = signed_ts_delta(last_dev_cal, first_dev_cal, ts_bits) * ts_period_ns / 1e6;
+        clock_drift_ms = ddev_ms - dqpc_ms;
+    }
+
     Json meta = {
         {"api", "vulkan"},
+        {"diagnostic_dozen", is_dozen},
+        {"installable", false},
         {"queue", cfg.queue},
         {"family", family},
         {"work", cfg.work},
         {"in_process_load", cfg.in_process_load},
-        {"requested_priority", cfg.priority},
-        {"requested_priority_raw", int(req_p)},
-        {"actual_priority_raw", int(req_p)},
+        {"requested_priority", preq.label},
+        {"requested_priority_raw", preq.explicit_global ? int(preq.raw) : -1},
+        {"actual_priority_raw", preq.explicit_global ? int(preq.raw) : -1},
         {"priority_denied", false},
         {"vk_result", int(cr_res)},
-        {"vk_icd_info", vk_icd_info},
+        {"vk_icd_info", sel_dev.icd_json},
+        {"vk_audit", audit},
         {"clock_source", (vkGetCalTsKhr || vkGetCalTsExt) ? "vkGetCalibratedTimestamps(DEVICE+QPC)" : "fence_wait_upper_bound"},
+        {"timestamp_valid_bits", ts_bits},
         {"calibration_max_deviation_ms", stats_json(max_devs_ms)},
+        {"clock_drift_ms", clock_drift_ms},
+        {"preflight_verified", preflight_verified},
+        {"preflight_checksum", preflight_checksum},
+        {"preflight_varied_bytes", preflight_varied},
+        {"preflight_total_bytes", preflight_total},
     };
     return summarize_samples(cfg, rows, meta, t_start, t_end);
 }
@@ -871,9 +1229,15 @@ int main(int argc, char** argv) try {
         else if (a == "--in-process-load" && i + 1 < argc) cfg.in_process_load = argv[++i];
         else if (a == "--seed" && i + 1 < argc) cfg.seed = uint32_t(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--seconds" && i + 1 < argc) cfg.seconds = std::clamp(std::atof(argv[++i]), 0.5, 30.0);
+        else if (a == "--min-gap-ms" && i + 1 < argc) cfg.min_gap_ms = std::clamp(std::atof(argv[++i]), 0.0, 200.0);
+        else if (a == "--max-gap-ms" && i + 1 < argc) cfg.max_gap_ms = std::clamp(std::atof(argv[++i]), 0.0, 200.0);
+        else if (a == "--saturated") cfg.saturated = true;
+        else if (a == "--allow-dozen-diagnostic") cfg.allow_dozen_diag = true;
         else if (a == "--csv" && i + 1 < argc) cfg.csv_path = argv[++i];
         else throw std::runtime_error("Unknown arg: " + a);
     }
+    if (cfg.saturated) { cfg.min_gap_ms = 0.0; cfg.max_gap_ms = 0.0; }
+    if (cfg.max_gap_ms < cfg.min_gap_ms) cfg.max_gap_ms = cfg.min_gap_ms;
     Json out;
     if (cfg.api == "dx12") out = run_dx12_consumer(cfg);
 #ifdef HEXEN_HAS_VULKAN

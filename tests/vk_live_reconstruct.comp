@@ -1,0 +1,63 @@
+#version 450
+// Sync HDR counterpart of hybrid_shader.hpp. The producer supplies the
+// original perceptual guide and decoded additive correction, never raw logits.
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform PC {
+    uvec2 size;
+    uvec2 grid;
+    float boost;
+    float white;
+} pc;
+#ifdef BUFFER_INPUT
+layout(std430,binding=4) readonly buffer Source { uvec2 sourceData[]; };
+layout(std430,binding=5) readonly buffer Guide { uvec2 guideData[]; };
+layout(std430,binding=6) readonly buffer Correction { uvec2 editData[]; };
+vec3 unpackRGB(uvec2 v) {
+    return vec3(unpackHalf2x16(v.x),unpackHalf2x16(v.y).x);
+}
+vec3 readSource(ivec2 p) { return unpackRGB(sourceData[p.y*int(pc.size.x)+p.x]); }
+vec3 readGuide(ivec2 p) { return unpackRGB(guideData[p.y*int(pc.grid.x)+p.x]); }
+vec3 readEdit(ivec2 p) { return unpackRGB(editData[p.y*int(pc.grid.x)+p.x]); }
+#else
+layout(binding=0,rgba16f) readonly uniform image2D src;
+layout(binding=1,rgba16f) readonly uniform image2D guide;
+layout(binding=2,rgba16f) readonly uniform image2D edits;
+vec3 readSource(ivec2 p) { return imageLoad(src,p).rgb; }
+vec3 readGuide(ivec2 p) { return imageLoad(guide,p).rgb; }
+vec3 readEdit(ivec2 p) { return imageLoad(edits,p).rgb; }
+#endif
+layout(binding=3,rgba16f) writeonly uniform image2D dst;
+vec3 percept(vec3 v) {
+    vec3 x=max(v/pc.white,0.);
+    vec3 t=min(x,1.-.0625/max(x-.5,.25));
+    return min(12.92*t,1.138*sqrt(t)-.138*t);
+}
+vec3 inverse_curve(vec3 x) { return x*x*(.758+.242*x); }
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=ivec2(pc.size), grid=ivec2(pc.grid);
+    if (any(greaterThanEqual(p,size))) return;
+    vec3 base=readSource(p), nativeP=percept(base);
+    ivec2 fit=min(grid,(size*grid.yx+size.yx/2)/size.yx);
+    vec2 c=clamp(vec2((grid-fit)/2)+(vec2(p)+.5)*vec2(fit)/vec2(size)-.5,vec2(0),vec2(grid-1));
+    vec2 f=fract(c);
+    vec3 sum=vec3(0);
+    float total=0., best=0.;
+    for(int i=0;i<4;++i) {
+        ivec2 q=ivec2(i&1,i>>1), uv=min(ivec2(c)+q,grid-1);
+        vec3 diff=(nativeP-readGuide(uv))*7.416198487;
+        float range=1./(1.+dot(diff,diff));
+        vec2 spatial=mix(1.-f,f,vec2(q));
+        float weight=range*spatial.x*spatial.y;
+        sum+=readEdit(uv)*weight;
+        total+=weight;
+        best=max(best,range);
+    }
+    float confidence=clamp(3.5*total,0.,1.)*best;
+    vec3 delta=sum*pc.boost/(total+1.e-6);
+    delta=mix(vec3(dot(delta,vec3(.25,.5,.25))),delta,confidence)*confidence;
+    float peak=clamp(max(max(base.x,base.y),base.z)/pc.white,0.,512.);
+    float gain=peak<=1.?1.:min(2.,sqrt(peak))/(1.+.35*(peak-1.));
+    vec3 relit=max(min(vec3(0),base),base+pc.white*gain*(inverse_curve(max(vec3(0),nativeP+delta))-inverse_curve(nativeP)));
+    imageStore(dst,p,vec4(relit,1));
+}

@@ -1,22 +1,53 @@
 #version 450
+#ifndef HEXEN_SAD_CONTROL
 #extension GL_QCOM_image_processing : require
+#endif
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(push_constant) uniform PC {
     uvec2 grid_size;
     uvec2 block_size;
     ivec2 ref_offset;
+    uint search;
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D tgt_tex;
 layout(set = 0, binding = 1) uniform sampler2D ref_tex;
 layout(set = 0, binding = 2, r32f) writeonly uniform image2D out_sad;
 
+float sad(uvec2 t, uvec2 r) {
+#ifdef HEXEN_SAD_CONTROL
+    float sum = 0.0;
+    for (uint y=0; y<pc.block_size.y; ++y)
+        for (uint x=0; x<pc.block_size.x; ++x) {
+            uvec2 p = uvec2(x,y);
+            sum += abs(texelFetch(tgt_tex,ivec2(t+p),0).r - texelFetch(ref_tex,ivec2(r+p),0).r);
+        }
+    return sum;
+#else
+    return textureBlockMatchSADQCOM(tgt_tex, t, ref_tex, r, pc.block_size).x;
+#endif
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.grid_size.x || gid.y >= pc.grid_size.y) return;
     uvec2 tcoord = gid * pc.block_size + uvec2(16u, 16u);
     uvec2 rcoord = uvec2(ivec2(tcoord) + pc.ref_offset);
-    vec4 s = textureBlockMatchSADQCOM(tgt_tex, tcoord, ref_tex, rcoord, pc.block_size);
-    imageStore(out_sad, ivec2(gid), vec4(s.x, 0.0, 0.0, 0.0));
+    float result;
+    if (pc.search!=0u) {
+        float best=1e9;
+        result=-1;
+        // A single unsigned candidate index also encodes the winning shift.
+        // The nested signed loop failed the identical-texture check on X2.
+        for (uint j=0; j<81; ++j) {
+            uvec2 p=tcoord-uvec2(4)+uvec2(j%9,j/9);
+            float score=sad(tcoord,p);
+            if (score<best) {
+                best=score;
+                result=float(j);
+            }
+        }
+    } else result=sad(tcoord,rcoord);
+    imageStore(out_sad, ivec2(gid), vec4(result, 0.0, 0.0, 0.0));
 }
