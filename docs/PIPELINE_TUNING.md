@@ -411,3 +411,7 @@ Every round must pass the requested minimum display rate, fresh corrections per 
 The automatic rail preference is SoC then NPU. Every run must have the same source on the chosen rail. Missing energy disables the term for the entire comparison and blocks installation. The SoC rail includes other applications. These are gross measurements without an idle subtraction. Avoid comparing scores across different sweeps.
 
 For Sync, try `--mode sync --hz 60 --reference 1x_512 --presets 1x_448 1x_512 --strategies off single --deadlines 0 60`. Async supports uniform sampling or first-pass `first` (Step), `balanced` and `dense`. Sync also supports `both`, `mixed` and `fast` where the installed ladder permits them. Use `--threads 4 6 8`, `--motion both`, `--caps 0 40` or `--bundle` for targeted experiments. The governor never changes these user choices.
+
+## Whole-SoC energy, three objectives & atomic rollback
+
+In r20, `tune_pipeline.py` adds `--objective {performance,balanced,efficiency}`, `--interleave-bypass` (paired incremental SoC energy subtraction alongside extended `GPU`/`MEMORY`/`INFRA`/`CPU_CLUSTER_0/1/2` PDH rails), `pareto_frontier()` dominance reporting, `--profile-home`, and atomic `--rollback-profile <key>` restoration while preserving Auto `version=1` compatibility. See [r20 Whole-SoC Energy Tuning](R20_PROFILE_GUIDED_ENERGY.md) for Preset A/B 60 Hz calibrations, repeated-frame work accounting, and offscreen DX12 GPU-contended measurements.

@@ -192,3 +192,7 @@ A follow-up source-level audit of `llama.cpp` distilled Hexagon PRs (`#34655`, `
 Two byte-exact production wins (6/6 byte-identical `2880×1800` BGRA temporal-reprojection frames) were promoted into `scripts/convert_dlss5_weights.py`:
 - **`A640` 8-stage All-`O=3` + `b70` 24-row FFN tiling (`--partition-a640`)**: **`80.006 → 74.884 ms`** (`-5.122 ms / -6.40%`, `4/4` wins, `0.00 MiB` spill).
 - **`B640` 3-stage All-`O=3` + `b30` 24-row FFN tiling (`--partition-b640`)**: **`20.973 → 20.496 ms`** (`-0.476 ms / -2.27%`, `4/4` wins, spill `28.31 → 4.56 MiB`).
+
+## r20 Profile-Guided QNN Search (`scripts.distill qnn`)
+
+`scripts/distill.py` and `scripts/distill_pgo.py` add Optrace/precompile bottleneck prioritization (`--dry-run --explain`), `ObservationStore` legacy import (`--import-history`), `hexen.qnn_plan_manifest.v1` manifests, A/A noise controls (`--aa-control`), zero-recompile `--resume`, live PDH `SOC`/`NPU` energy sampling, and a CV-gated Stage-1 Ridge ranker (`--use-ranker`). See [r20 Profile-Guided QNN Search & Whole-SoC Energy](R20_PROFILE_GUIDED_ENERGY.md) for measured silicon campaigns and ranker CV results across `b384`, `b512`, `b640`, `a512`, and partitioned `a640`.
