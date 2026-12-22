@@ -695,6 +695,113 @@ int main() {
             self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stderr}\n{run.stdout}")
             self.assertIn("PARTITION_ABORT_GATE_PASS", run.stdout)
 
+    def test_neon_and_elastic_sync_without_qairt(self):
+        """Compile and run ARM64 NEON + ElasticSyncController host C++ tests without QAIRT headers (runs on windows-11-arm CI)."""
+        import platform as _plat
+        from scripts.run_universal_overlay import _discover_compiler
+
+        if _plat.machine().lower() not in ("arm64", "aarch64"):
+            self.skipTest("ARM64 host required for NEON unit test")
+        cxx = _discover_compiler()
+        if not cxx.is_file():
+            self.skipTest("ARM64 clang++ unavailable")
+
+        cpp_code = r'''
+#include <windows.h>
+#include <arm_neon.h>
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "overlay_extras.hpp"
+
+int main() {
+    // 1. ElasticSyncController budgeting & miss cooldown
+    {
+        overlay_extras::ElasticSyncController ec;
+        double t = 100.0;
+        for (int i = 0; i < 6; ++i) { ec.observe_capture(t); t += 16.67; }
+        for (int i = 0; i < 3; ++i) ec.observe_work(0, 8.6, 1.2);
+        const double w_cool = ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0);
+        assert(w_cool >= 9.0 && w_cool <= 12.2);
+        assert(ec.compute_micro_deadline_ms(true, false, overlay_extras::ThermalState::Cool, 0.0) == 0.0);
+        assert(ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Hot, 0.0) == 0.0);
+        ec.observe_wait_result(false);
+        assert(ec.compute_micro_deadline_ms(true, true, overlay_extras::ThermalState::Cool, 0.0) == 0.0);
+        assert(ec.cooldown_frames == 90);
+    }
+
+    // 2. scan_strided_bgra_signature_neon exact parity vs scalar
+    for (int cw : {31, 320, 1280}) {
+        const int ch = 64, pitch = cw * 4, sx = 8, sy = 8;
+        const size_t nx = size_t((cw + sx - 1) / sx), ny = size_t((ch + sy - 1) / sy);
+        std::vector<uint8_t> img1(size_t(ch) * pitch), img2(size_t(ch) * pitch);
+        for (size_t i = 0; i < img1.size(); ++i) {
+            img1[i] = uint8_t((i * 37u + 11u) & 255u);
+            img2[i] = img1[i];
+        }
+        img2[(0 * pitch) + (0 * 4) + 1] = uint8_t(int(img1[1]) ^ 2);
+        img2[(8 * pitch) + (16 * 4) + 2] = uint8_t((int(img1[(8 * pitch) + (16 * 4) + 2]) + 17) & 255);
+        img2[(24 * pitch) + ((cw - 1 - ((cw - 1) % 8)) * 4) + 0] =
+            uint8_t((int(img1[(24 * pitch) + ((cw - 1 - ((cw - 1) % 8)) * 4) + 0]) + 40) & 255);
+
+        std::vector<uint8_t> sig1(nx * ny * 3), sig2(nx * ny * 3);
+        size_t chg = 0; int mxd = 0;
+        overlay_extras::scan_strided_bgra_signature_neon(img1.data(), pitch, cw, ch, sx, sy, sig1.data(), nullptr, false, chg, mxd);
+        overlay_extras::scan_strided_bgra_signature_neon(img2.data(), pitch, cw, ch, sx, sy, sig2.data(), sig1.data(), true, chg, mxd);
+
+        size_t ref_chg = 0; int ref_max = 0;
+        for (size_t i = 0; i < sig1.size(); i += 3) {
+            int d0 = std::abs(int(sig2[i]) - int(sig1[i]));
+            int d1 = std::abs(int(sig2[i + 1]) - int(sig1[i + 1]));
+            int d2 = std::abs(int(sig2[i + 2]) - int(sig1[i + 2]));
+            int dm = std::max({d0, d1, d2});
+            if (dm > ref_max) ref_max = dm;
+            if (dm > 3) ++ref_chg;
+        }
+        assert(chg == ref_chg);
+        assert(mxd == ref_max);
+    }
+
+    // 3. warp_pass1_delta_confidence_neon exact shift & disocclusion zeroing
+    {
+        const int gw = 32, gh = 16;
+        std::vector<float> ap(gw * gh * 3, 0.5f), ad(gw * gh * 3, 0.25f), cp(gw * gh * 3, 0.5f), out(gw * gh * 3, -1.0f);
+        const float conf = overlay_extras::warp_pass1_delta_confidence_neon(ap.data(), ad.data(), cp.data(), out.data(), gw, gh, 2, 1);
+        assert(conf > 0.85f && conf < 1.0f);
+        assert(out[0] == 0.0f && out[3] == 0.0f);
+        assert(std::fabs(out[(2 * gw + 4) * 3] - 0.25f) < 1e-5f);
+    }
+
+    std::printf("NEON_HOST_CPP_PASS\n");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "test_neon_ci.cpp"
+            exe = Path(td) / "test_neon_ci.exe"
+            src.write_text(cpp_code, encoding="utf-8")
+            cmd = [
+                str(cxx),
+                "-std=c++17",
+                "-O2",
+                "-static",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-I", str(ROOT / "native"),
+                "-I", str(ROOT / "native" / "third_party"),
+                str(src),
+                "-o", str(exe),
+                "-lgdi32", "-luser32", "-lole32", "-lwindowscodecs", "-lpdh", "-lpsapi",
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(comp.returncode, 0, f"Compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stderr}\n{run.stdout}")
+            self.assertIn("NEON_HOST_CPP_PASS", run.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

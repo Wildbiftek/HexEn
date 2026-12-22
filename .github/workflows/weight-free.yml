@@ -30,3 +30,55 @@ jobs:
         run: python -c "from scripts.verify_project_health import check_repo_hygiene; check_repo_hygiene()"
       - name: Run tests without weights or a Qualcomm SDK
         run: python -m unittest discover -s tests -v
+
+  windows-arm64:
+    name: Windows ARM64 (NEON + host C++)
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    # NOTE: universal_hexagon_overlay.exe is intentionally not compiled in public CI
+    # because Qualcomm QAIRT SDK headers (QnnInterface.h, QnnMem.h) require an
+    # authenticated Qualcomm Software Center / QPM download and cannot be obtained
+    # legitimately unattended. All QAIRT-free NEON and host C++ tests run here instead.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependencies
+        run: 'python -m pip install --only-binary=:all: -r requirements.txt'
+      - name: Install pinned llvm-mingw ARM64 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $Url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-aarch64.zip'
+          $ExpectedSha256 = '8F24FEDD0B75C674C6C83DEC2D76A7AC31A690120212843A17E465EF49854F69'
+          $ZipPath = Join-Path $env:RUNNER_TEMP 'llvm-mingw-20261020-ucrt-aarch64.zip'
+          $ExtractDir = Join-Path $env:RUNNER_TEMP 'llvm-mingw'
+          Invoke-WebRequest -Uri $Url -OutFile $ZipPath
+          $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($Actual -ne $ExpectedSha256) {
+            throw "SHA-256 mismatch for llvm-mingw: expected $ExpectedSha256, got $Actual"
+          }
+          if (Test-Path -LiteralPath $ExtractDir) {
+            Remove-Item -LiteralPath $ExtractDir -Recurse -Force
+          }
+          Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+          Remove-Item -LiteralPath $ZipPath -Force
+          $Cxx = Get-ChildItem -LiteralPath $ExtractDir -Recurse -Filter 'aarch64-w64-mingw32-clang++.exe' | Select-Object -First 1
+          if (-not $Cxx) {
+            throw 'aarch64-w64-mingw32-clang++.exe not found in extracted llvm-mingw archive'
+          }
+          "HEXEN_CXX=$($Cxx.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $Cxx.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check repository hygiene
+        run: python -c "from scripts.verify_project_health import check_repo_hygiene; check_repo_hygiene()"
+      - name: Run QAIRT-free NEON & host C++ tests
+        run: python -m unittest -v tests.test_pace tests.test_dragonfly_and_handoff_archive tests.test_launchers
+      - name: Run full weight-free test suite on ARM64
+        run: python -m unittest discover -s tests -v
