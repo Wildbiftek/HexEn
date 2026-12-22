@@ -169,8 +169,7 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
         cmd.extend(["--replay-pan-mode", pan_mode])
     elif args.pan_recovery:
         cmd.append("--replay-pan-recovery")
-    if args.reproject:
-        cmd.append("--temporal-reprojection")
+    cmd.append("--temporal-reprojection" if args.reproject else "--no-temporal-reprojection")
     cmd += ["--npu-deadline-hz",str(arm.deadline)] if arm.deadline else ["--no-npu-deadline"]
     launch(cmd)
     data = json.loads(report.read_bytes())
