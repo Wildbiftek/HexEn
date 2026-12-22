@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -340,7 +343,29 @@ class GpuSchedulingR19Tests(unittest.TestCase):
 
     def test_explicit_slot_ring_cpp_state_machine(self):
         from scripts.run_universal_overlay import COMPILER
-        if not COMPILER.is_file():
+        # On x64 Windows, use the toolset that owns the installed STL.
+        # The runner's standalone LLVM can lag the VS headers by a release.
+        env = os.environ.copy()
+        cl = None
+        if sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64"):
+            cl = shutil.which("cl.exe")
+            finder = Path(env.get("ProgramFiles(x86)", "")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+            if not cl and finder.is_file():
+                root = subprocess.check_output([
+                    str(finder), "-latest", "-products", "*", "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
+                    "-utf8"], encoding="utf-8", timeout=20).strip()
+                if root:
+                    env["HEXEN_VCVARS"] = str(Path(root) / "VC/Auxiliary/Build/vcvars64.bat")
+                    output = subprocess.check_output(
+                        'cmd.exe /d /u /c call "%HEXEN_VCVARS%" >nul && set',
+                        env=env, timeout=60, encoding="utf-16-le")
+                    for line in output.splitlines():
+                        name, sep, value = line.partition("=")
+                        if name and sep:
+                            env[name.upper()] = value
+                    cl = shutil.which("cl.exe", path=env.get("PATH"))
+        if not cl and not COMPILER.is_file():
             self.skipTest("Compiler unavailable")
         cpp = r"""
 #include <cassert>
@@ -385,10 +410,10 @@ int main() {
             p = Path(tmp) / "ring_test.cpp"
             exe = Path(tmp) / "ring_test.exe"
             p.write_text(cpp, encoding="utf-8")
-            subprocess.run(
-                [str(COMPILER), "-std=c++17", "-O2", "-static", "-Inative", str(p), "-o", str(exe)],
-                cwd=ROOT, check=True, timeout=60,
-            )
+            cmd = ([cl, "/nologo", "/std:c++17", "/EHsc", "/MT", "/O2", "/I", str(ROOT / "native"),
+                    str(p), "/Fe:" + str(exe)] if cl else
+                   [str(COMPILER), "-std=c++17", "-O2", "-static", "-I" + str(ROOT / "native"), str(p), "-o", str(exe)])
+            subprocess.run(cmd, cwd=tmp, env=env, check=True, timeout=60)
             subprocess.run([str(exe)], cwd=ROOT, check=True, timeout=20)
 
     def test_soc_scope_cache_routing_and_cli_report(self):
