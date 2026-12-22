@@ -2,6 +2,7 @@
 import argparse
 from contextlib import nullcontext
 import ctypes as ct
+import json
 from pathlib import Path
 import math
 import statistics
@@ -13,7 +14,7 @@ from scripts.fidelity_control import q
 from scripts.presentation_modes import LOAD_MODES, MODES, PROBED, SLOT_PROBES, readback_args, trial_order, verify
 from scripts.pacing_report import load_coverage
 from scripts.gpu_clock import clock_samples
-from scripts.pace_game import build_pulse, power_samples, thermal_samples, save_energy, OPAQUE_TRIALS, verify_submission
+from scripts.pace_game import build_pulse, power_samples, thermal_samples, save_energy, OPAQUE_TRIALS, verify_submission, hybrid_grid
 from scripts.presentation_modes import RENDERER_TRIALS, passthrough_control, verify_renderer
 
 HOME = c.ROOT/"results"/"pace-dx11"
@@ -48,6 +49,32 @@ def fixture():
         subprocess.run([compiler,"-std=c++17","-O2","-static","-municode","-D_WIN32_WINNT=0x0A00",
                         src,"-o",target,"-ld3d11","-ldxgi","-luser32"],check=True,timeout=120)
     return target
+
+
+def graphics_producer():
+    source=c.ROOT/"tests/preempt_producer.cpp"
+    HOME.mkdir(exist_ok=True,parents=True)
+    target=HOME/("pulse-"+q.digest(source)[:16]+"-"+q.digest(c.ROOT/"native/hexen_cooperative.hpp")[:16]+".exe")
+    if not target.is_file():
+        subprocess.run([overlay.COMPILER,"-std=c++17","-O2","-ffp-contract=off","-static",
+                        "-D_WIN32_WINNT=0x0A00","-Inative","-Inative/third_party",source,
+                        "-o",target,"-ld3d12","-ldxgi","-ld3dcompiler"],cwd=c.ROOT,check=True,timeout=120)
+    return target
+
+
+def graphics_window(raw,chunks,cooperative=False):
+    header,payload=raw.split(b"\n",1)
+    ready,pid,start,hz=header.split()
+    r=json.loads(payload)
+    q.require(ready==b"READY" and int(pid)>0 and int(start)==r["start_qpc"] and int(hz)==r["hz"],
+              "Mismatched graphics producer clock")
+    q.require(r["api"]=="dx12" and r["mode"]=="dx12-gfx" and r["chunks"]==chunks and r["units_per_batch"]==32
+              and r["depth"]==2 and r["target_duty_pct"]==100 and r["checksum"]!=0,
+              "Unexpected DX12 graphics producer")
+    q.require(r.get("cooperative",False)==cooperative
+              and r.get("lists_per_batch",chunks)==(32 if cooperative else chunks),
+              "Unexpected graphics command list layout")
+    return r["start_qpc"],r["end_qpc"],r["hz"],r["batches"],r["checksum"]
 
 
 def intervals(stamps):
@@ -116,7 +143,12 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                             time.sleep(6)
                             q.require(player.poll() is None,"Overlay exited before pressure pulse")
                             command=[args.pulse_exe,str(args.gpu_pulse)]
-                            if args.shader_pulse:
+                            if args.graphics_pulse:
+                                command=[args.pulse_exe,"--mode","dx12-gfx","--depth","2",
+                                         "--chunks",str(args.graphics_pulse),"--seconds","5"]
+                                if args.cooperative_lists:
+                                    command.append("--cooperative")
+                            elif args.shader_pulse:
                                 command.append(getattr(args,"shader_group","shader"))
                             elif args.pulse_flush16:
                                 command.append("flush16")
@@ -131,7 +163,12 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                                 if args.scheduler_gpu:
                                     q.save(dest.with_suffix(".roles.json"),
                                            dict(source=game.pid,overlay=player.pid,pulse=pulse.pid))
-                            first,last,hz,batches,*extra=map(int,out.split())
+                            checksum=None
+                            if args.graphics_pulse:
+                                first,last,hz,batches,checksum=graphics_window(out,args.graphics_pulse,args.cooperative_lists)
+                                extra=[]
+                            else:
+                                first,last,hz,batches,*extra=map(int,out.split())
                             vulkan=None
                             if getattr(args,"vulkan_include",None):
                                 from scripts.vulkan_producer import identity
@@ -140,7 +177,10 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
                                 raise ValueError("Unexpected pulse result")
                             q.require(hz>0 and 5*hz<=last-first<=6*hz and batches>0,"Invalid pressure pulse")
                             q.save(dest.with_suffix(".pulse.json"),dict(start=first,end=last,frequency=hz,
-                                shader_group=getattr(args,"shader_group",None),vulkan=vulkan,batches=batches,copies=0 if args.shader_pulse else args.gpu_pulse,
+                                shader_group=getattr(args,"shader_group",None),vulkan=vulkan,batches=batches,
+                                graphics_checksum=checksum,cooperative_lists=args.cooperative_lists,
+                                graphics_chunks=args.graphics_pulse,draws=32 if args.graphics_pulse else 0,
+                                copies=0 if args.shader_pulse or args.graphics_pulse else args.gpu_pulse,
                                 dispatches=args.shader_pulse,flush16=args.pulse_flush16))
                         q.require(player.wait(timeout=args.seconds+50)==0,"Overlay failed, check session log")
                     finally:
@@ -209,6 +249,7 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
             row[tag+"_display_fps"]=shown["fps"] if shown else None
             row[tag+"_display_p99"]=shown["intervals"]["p99"] if shown else None
     if args.compositors:
+        q.require(info["config"]["preset"]==args.preset,"Unexpected renderer grid")
         h=info["hybrid"]
         gate=info["live_stages_ms"]["admission"]
         q.require(info["hybrid_requested"]==(arm!="cpu") and (arm in RENDERER_TRIALS or not gate["timeouts"]),
@@ -217,20 +258,21 @@ def run(target,exe,dest,env,args,share,settle,adaptive=False,depth=None,queue=0,
             trial=arm.replace("auto-","quality-")
             if trial in OPAQUE_TRIALS or arm in ("auto-output","auto-dx12"):
                 verify_submission(info,"quality" if arm in ("auto-output","auto-dx12") else trial)
-            gpu=(arm in ("auto-output","auto-dx12") or trial in OPAQUE_TRIALS) and args.preset=="2x_320_384"
-            exact=arm!="auto-sdr"
+            gpu=(arm in ("auto-output","auto-dx12","auto-sdr") or trial in OPAQUE_TRIALS) and hybrid_grid(args.preset)
+            q.require(info["config"]["preset"]==args.preset and
+                      (arm!="auto-sdr" or not info["config"]["hdr_active"]),"Wrong benchmark preset or HDR mode")
             q.require(info["presentation"]==("DX12" if arm=="auto-dx12" else "Auto") and bool(h["frames"])==gpu and
-                      info["opaque_frames"]==(o["overlay_presents_ok"] if exact else 0)
+                      info["opaque_frames"]==o["overlay_presents_ok"]
                       and not info["opaque_fallbacks"],"Unexpected automatic presenter")
             if gpu:
                 q.require(h["frames"]>h["unedited"] and h["gpu_refinements"]>0 and not h["cpu_frames"],
                           "Automatic GPU reconstruction inactive")
-            if arm in ("auto-output","auto-dx12") and gpu:
+            if arm in ("auto-output","auto-dx12","auto-sdr") and gpu:
                 q.require(info["release_overlap"] and not info["dx12_failed"] and
                           info["overlap_frames"]==h["frames"]==h["dx12_frames"]==h["direct_inputs"]
                           and not h["dx12_input_bytes"] and not h["local_copies"] and
                           h["balance"]["forecasts"]>0 and h["slot_checks"]>0,
-                          "Default Overlap did not run on direct HDR input")
+                          "Default Overlap did not run on direct input")
             if not gpu:
                 q.require(not info.get("overlap_frames",0),"Overlap escaped its eligibility checks")
             row["opaque_frames"]=info["opaque_frames"]
@@ -332,6 +374,7 @@ def producer_study(root,args,target,env):
     from scripts.soc_scope import platform_key
     arm,=args.compositors
     exe=args.player.resolve()
+    pressure=bool(args.shader_pulse or args.graphics_sweep)
     scenes=list(SHADER_GROUPS if args.shader_pulse else PRODUCERS)
     result=dict(platform=platform_key(),arm=arm,player=q.digest(exe),fixture=q.digest(target),seconds=args.seconds,
                 rounds=args.rounds,traced=args.dx12_queue_trace,samples=[])
@@ -339,6 +382,11 @@ def producer_study(root,args,target,env):
         from scripts.vulkan_producer import GROUPS
         scenes=[s for s in GROUPS if not args.vulkan_lane or s.startswith("vk-"+args.vulkan_lane+"-")]
         result["vulkan"]=args.vulkan_lane or "both"
+    if args.graphics_sweep:
+        from scripts.renderer_report import GRAPHICS_GROUPS
+        result["graphics_sweep"]=True
+        result["cooperative_lists"]=args.cooperative_lists
+        scenes=list(GRAPHICS_GROUPS)
     prior=None
     if args.confirm_offscreen:
         from scripts.soc_scope import lane_report, confirmation
@@ -350,15 +398,17 @@ def producer_study(root,args,target,env):
             raise ValueError("Select a non-control candidate from this producer workload")
         result["duel"]=args.producer_duel
         scenes=[scenes[0],args.producer_duel]
-    if args.shader_pulse:
+    if pressure:
         result["pulse_exe"]=q.digest(args.pulse_exe)
     scope=None
     for i in range(args.rounds):
         for scene in trial_order(scenes,i):
             if (q.digest(exe)!=result["player"] or q.digest(target)!=result["fixture"]
-                    or (args.shader_pulse and q.digest(args.pulse_exe)!=result["pulse_exe"])):
+                    or (pressure and q.digest(args.pulse_exe)!=result["pulse_exe"])):
                 raise ValueError("Binary changed during producer study")
-            if args.shader_pulse:
+            if pressure:
+                if args.graphics_sweep:
+                    args.graphics_pulse=GRAPHICS_GROUPS[scene]
                 args.scene="half-refresh"
                 args.shader_group=scene
             else:
@@ -372,7 +422,7 @@ def producer_study(root,args,target,env):
             if platform_key()!=result["platform"] or info["capture"]["retries"] or (scope is not None and current!=scope):
                 raise ValueError("Producer study changed renderer configuration")
             scope=current
-            burst=q.read(path.with_suffix(".pulse.json")) if args.shader_pulse else None
+            burst=q.read(path.with_suffix(".pulse.json")) if pressure else None
             if prior and args.vulkan_lane:
                 evidence=burst["vulkan"]
                 scope_key=prior["scope"]
@@ -415,6 +465,11 @@ def main():
     parser.add_argument("--measure-energy",action="store_true",help="Record power and gross energy per correction")
     parser.add_argument("--gpu-clock", action="store_true", help="Log WDDM engine frequency by QPC")
     parser.add_argument("--gpu-pulse",type=int,default=0,help="Five seconds of independent GPU pressure")
+    parser.add_argument("--cooperative-lists",action="store_true",
+                        help="Use 32 fixed direct lists per batch and vary only submission boundaries")
+    parser.add_argument("--graphics-sweep",action="store_true",help="Mirror the r19 1/4/16-chunk graphics producers on the displayed Overlap path")
+    parser.add_argument("--graphics-pulse",type=int,choices=(1,4,16),default=0,
+                        help="Five seconds of the r19 DX12 graphics load, 32 draws split into N chunks")
     parser.add_argument("--pulse-flush16",action="store_true",
                         help="Synthetic control only. Flush each 16 copies within the pressure batch")
     parser.add_argument("--shader-pulse",type=int,default=0,choices=range(1,17),
@@ -431,7 +486,7 @@ def main():
                                          "bandwidth-flush","bandwidth-slices","bandwidth-fine","waves"),default="repeats")
     parser.add_argument("--family",choices=("a","b"),default="b")
     parser.add_argument("--compositors",nargs="+",choices=HYBRID,
-                        help="Live model, synthetic window. Use --schedule async --preset 2x_320_384")
+                        help="Live model, synthetic window. Use Async and an ordinary preset. Legacy controls need 2x_320_384")
     parser.add_argument("--panel",choices=("hidden","summary","graph"),default="hidden",
                         help="Compare panel cost under an identical compositor workload")
     parser.add_argument("--display-events",action="store_true",help="Separate PresentMon histories for synthetic compositor comparisons")
@@ -444,7 +499,10 @@ def main():
     parser.add_argument("--seconds",type=int,choices=range(4,91),default=8)
     parser.add_argument("--rounds",type=int,choices=range(1,9),default=2)
     parser.add_argument("--build-only",action="store_true")
+    from scripts.presentation_modes import check_retired_renderers
+    parser.add_argument("--include-retired", action="store_true", help="Allow historical renderer controls")
     args=parser.parse_args()
+    check_retired_renderers(parser, args.compositors, args.include_retired)
     if args.confirm_offscreen and (not args.producer_study or args.producer_duel or args.shader_pulse!=4
                                    or not args.measure_energy or (args.vulkan_include and not args.vulkan_lane)):
         parser.error("Use --producer-study --shader-pulse 4 --measure-energy and select a lane for Vulkan")
@@ -481,14 +539,27 @@ def main():
     if args.compositors and (len(set(args.compositors))!=len(args.compositors) or args.baseline or
             args.arms or args.adaptive or args.readback_depth or args.readback_sweep or
             args.schedule!="async" or args.capture=="dxgi" or
-            (args.preset!="2x_320_384" and not all(a.startswith(("host-","auto-")) or a=="cpu" for a in args.compositors))):
-        parser.error("Use unique Async WGC arms. Explicit Hybrid requires 2x_320_384.")
+            (args.preset!="2x_320_384" and not all(
+                a.startswith(("host-","auto-")) or a=="cpu" or
+                (hybrid_grid(args.preset) and a in RENDERER_TRIALS and a.endswith("-overlap"))
+                for a in args.compositors))):
+        parser.error("Use unique Async WGC arms and a supported grid for the selected renderer.")
     if args.arms and SLOT_PROBES.intersection(args.arms) and not set(args.arms)<=SLOT_PROBES:
         parser.error("Compare slot observers only with other slot observers")
     if args.arms and PROBED.intersection(args.arms) and not set(args.arms)<=PROBED:
         parser.error("Compare completion probes only with other instrumented schedules")
     if args.gpu_clock and not set(args.arms or ()).intersection(PROBED):
         parser.error("Use an instrumented schedule with --gpu-clock")
+    if args.cooperative_lists and not args.graphics_sweep:
+        parser.error("Use --cooperative-lists with --producer-study --graphics-sweep")
+    if args.graphics_sweep:
+        if not args.producer_study or args.shader_pulse or args.graphics_pulse or args.pulse_flush16:
+            parser.error("Use --graphics-sweep with --producer-study and no other pulse")
+        args.gpu_pulse=32
+    if args.graphics_pulse:
+        if args.gpu_pulse or args.shader_pulse or args.producer_study or not args.compositors or args.pulse_flush16:
+            parser.error("Use graphics pressure alone with timed renderer trials")
+        args.gpu_pulse=32
     if args.pulse_flush16 and (args.gpu_pulse<=16 or args.shader_pulse):
         parser.error("Flushing requires a copy pulse larger than 16")
     if args.shader_pulse:
@@ -501,7 +572,9 @@ def main():
         renderer_pulse=bool(args.compositors) and set(args.compositors)<=set(RENDERER_TRIALS)
         if not (args.arms or renderer_pulse) or not 1<=args.gpu_pulse<=768 or args.seconds<14:
             parser.error("GPU pulse needs named schedules, 1-768 copies and at least 14 seconds")
-        if args.vulkan_include:
+        if args.graphics_pulse or args.graphics_sweep:
+            args.pulse_exe=graphics_producer()
+        elif args.vulkan_include:
             from scripts.vulkan_producer import build
             args.pulse_exe=build(args.vulkan_include.resolve())
         else:
@@ -552,7 +625,7 @@ def main():
                 print(name,{k:round(v,2) for k,v in row.items() if v is not None},flush=True)
                 q.save(root/"summary.json",dict(samples=records,scene=args.scene,seconds=args.seconds,rounds=args.rounds,
                        panel=args.panel,pulse=args.gpu_pulse,shader=args.shader_pulse,family=args.family,
-                       flush16=args.pulse_flush16,
+                       flush16=args.pulse_flush16,graphics_chunks=args.graphics_pulse,
                        target=q.digest(target),players={k:q.digest(v[0]) for k,v in labels.items()}))
 
 

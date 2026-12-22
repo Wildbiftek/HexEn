@@ -2,6 +2,16 @@
 
 Offline profile-guided graph search (`scripts.distill qnn`, backed by `scripts/distill_pgo.py`) and whole-SoC energy calibration (`scripts/benchmark_sustained_session.py`, `scripts/tune_pipeline.py`, `native/overlay_extras.hpp`, `native/pipeline_auto.hpp`) on Snapdragon X2 Elite Extreme (Hexagon V81, Adreno X2-90, Windows ARM64). Installed bundles under `models/` and active user calibration files under `results/pipeline/` remain untouched.
 
+## Release review
+
+Keep the installed graphs. No measured challenger cleared the latency, spill, fidelity and energy gates. A640's partition audit is not a new timing measurement. The original search results below describe the first campaign.
+
+- The duplicate A/A control previously had the same empty plan as stock and could replace it in training. The ranker now excludes that control from baseline selection. It keeps full cohort identifiers and requires timed evidence for the requested target.
+- The old `cv_best_gain` field reported a **log latency ratio**. It now reports the mean held-out fractional speed gain, so positive is better. On the original observations the corrected model and heuristic picks lost 3.03% and 6.89% respectively. The ranker can prioritize experiments. It cannot promote a plan. Even a higher correlation is insufficient when its top picks lose to the heuristic.
+- The four-target dry run deferred 12 previously rejected proposals across B384, B512, B640 and A512. Exact single-transform results in the V81 Dragonfly ledger and nonpositive four-pair PGO rejections are kept out of automatic proposals. A new combination remains eligible. Use `--changed-premise` with a rationale for a retest. No new graph was compiled by this review.
+- The pipeline compares displayed corrections per joule only when **every** run has a valid display ID measurement. Otherwise the entire comparison uses produced corrections per joule and labels them as a proxy. Stock noise comparisons match thread count and local motion, and scoring completes before applying the tie break.
+- For B at 60 Hz the existing Sync 320 → 384 pair passed the strict replay gate. Sync 384 spent about 21% less gross energy per fresh correction but missed the image error limit. Keep it a manual efficiency choice. The cut-heavy reel alone cannot qualify a switch away from Async gameplay. See the [live game comparison](R20_DISPLAY.md#clair-obscur).
+
 ## 1. Dragonfly Integration & Architecture
 
 - **Upstream Modular reference**: [`plugins/dragonfly` at revision `83f101993c90`](https://github.com/modular/modular/tree/83f101993c9021071d216868cc06976faa6a1bdd/plugins/dragonfly) (audited in [`DRAGONFLY_V81_STUDY.md`](DRAGONFLY_V81_STUDY.md)). `dragonfly_v81.probe_mojo_toolchain()` confirms `wsl_installed = False` and `can_compile_dragonfly_mojo = False` on this Windows host, so Python (`scripts/distill_pgo.py`) implements the deterministic planning path while preserving an optional offline manifest adapter (`hexen.qnn_plan_manifest.v1`).
@@ -94,7 +104,7 @@ Measured using genuine `2880x1800` BGRA Returnal reel frames (`results/npu_main/
 ## 4. Isolated Install, Rollback & Blocked Live-Game Scope
 
 - **Install & atomic rollback CLI verified (`results/pipeline_pgo/test_install_home`)**: Installed `balanced` -> `13312940322753163467.json` (`1324` bytes, `HAS_BUNDLE=False`, `objective="balanced"`, `rail="SOC"`, zero changes to `results/pipeline/`), overwrote with `efficiency` (creating `.json.bak`), and rolled back (`ROLLBACK_BYTE_EXACT=True`, restored `balanced`).
-- **Blocked on locked desktop**: Interactive live-game WGC + `Present1(1)` + PresentMon display-ID timestamps (`matched_display_id`) cannot run cleanly when the Windows desktop is locked (`E_ACCESSDENIED` in AppContainer/disconnected WGC). Those live display attribution numbers remain unqualified pending an unlocked desktop run.
+- **Initial campaign on locked desktop**: Interactive live-game WGC + `Present1(1)` + PresentMon display-ID timestamps (`matched_display_id`) cannot run cleanly when the Windows desktop is locked (`E_ACCESSDENIED` in AppContainer/disconnected WGC). Those live display attribution numbers remain unqualified pending an unlocked desktop run.
 
 ## 5. Copyable Reproducible Commands
 

@@ -1,6 +1,6 @@
 # r19 GPU Scheduling, Preemption, Shared ION Bridge & Vulkan Qualification Study
 
-> Machine-locked offscreen hardware evaluation on Snapdragon X2 Elite Extreme (`X2E94100`), Adreno X2-90 GPU, Windows 11 ARM64 build `28000`, `2880x1800` `120 Hz` primary panel, AC power, `QAIRT 2.53.0.0` (FastRPC heap `25`). Live desktop WGC, DWM scanout, PresentMon, elevated ETW GPU packet traces, and foreground game pacing remain queued until tonight's unlocked session.
+> Machine-locked offscreen hardware evaluation on Snapdragon X2 Elite Extreme (`X2E94100`), Adreno X2-90 GPU, Windows 11 ARM64 build `28000`, `2880x1800` `120 Hz` primary panel, AC power, `QAIRT 2.53.0.0` (FastRPC heap `25`). See the [r20 desktop follow-up](R20_DISPLAY.md) for WGC, PresentMon and synthetic GPU packet results. Foreground game attribution remains open.
 
 ---
 
@@ -123,7 +123,7 @@ Measured on committed build (`df7f404`) at `RUN_DIR=results/vulkan_ext/179787818
 
 ---
 
-## 8. Combined Tonight Unlocked-Desktop Verification Checklist (`r18` + `r19`)
+## 8. Unlocked desktop verification checklist (`r18` + `r19`)
 
 Run these interactively once the Windows desktop session is unlocked:
 
@@ -132,11 +132,11 @@ Run these interactively once the Windows desktop session is unlocked:
    ```powershell
    .\.venv\Scripts\python.exe -B -m scripts.graphics_lab --panel --wgc --auto-vulkan --cache
    ```
-2. Paired synthetic DX11 game pacing (`1x_448` HDR, `1x_384` SDR, and `2x_320_384` `hybrid`/`fallback`/`cpu` with `dirty_skip` & `shader-pulse 4`):
+2. Paired synthetic DX11 game pacing (`1x_448` HDR, `1x_384` SDR, and `2x_320_384` HDR with automatic DX12 and CPU controls):
    ```powershell
-   .\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --preset 1x_448 --compositors auto-dx12 cpu --seconds 15 --rounds 2
-   .\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --preset 1x_384 --compositors auto-sdr cpu --seconds 15 --rounds 2
-   .\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --preset 2x_320_384 --compositors hybrid fallback cpu --shader-pulse 4 --seconds 15 --rounds 2
+   .\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --preset 1x_448 --hdr on --display-events --measure-energy --compositors auto-dx12 cpu --seconds 15 --rounds 2
+   .\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --preset 1x_384 --hdr off --display-events --measure-energy --compositors auto-sdr cpu --seconds 15 --rounds 2
+   .\.venv\Scripts\python.exe -B -m scripts.pace_dx11 --preset 2x_320_384 --hdr on --display-events --measure-energy --compositors auto-dx12 cpu --seconds 15 --rounds 2
    ```
 3. Live overlay interactivity test: run `.\HexEn.ps1` over a game/window, toggle Windows HDR (`Win+Alt+B`), cycle presets (`1x_384`, `1x_448`, `2x_320_384`), verify Split Wipe `1..5` and `ImageTuning` sliders.
 
@@ -149,10 +149,7 @@ Run these interactively once the Windows desktop session is unlocked:
    ```powershell
    .\.venv\Scripts\python.exe -B -m scripts.display_lab --seconds 15 --rounds 2 --trace --gpu-time
    ```
-6. Elevated ETW kernel DX12 packet & preemption trace (`dx12_packets.py` + `hexen_scheduler.exe`, requires UAC prompt):
-   ```powershell
-   .\.venv\Scripts\python.exe -B -m scripts.collect_scheduler --elevate
-   ```
+6. For a paired synthetic GPU trace use the [r20 fixture command](R20_DISPLAY.md#reproduce). The standalone collector lacks paired fixture roles and work intervals.
 7. Inspect integrated SoC lab & companion profile summary:
    ```powershell
    .\HexEn.ps1 --tune-pipeline --gpu-sched-lab report

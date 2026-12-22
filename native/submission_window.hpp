@@ -4,6 +4,44 @@
 #include <vector>
 
 namespace hexen {
+// Timed trial only. Select between two pixel-equivalent final draw PSOs.
+// Observe admitted input cadence, never the panel's nominal refresh rate.
+struct FinalDrawPolicy {
+    struct Stats { uint64_t standard=0, specialized=0, entries=0, exits=0; };
+    double start=0, last=0;
+    unsigned intervals=0, fast_windows=0;
+    uint64_t timeouts=0;
+    bool enabled=false;
+
+    bool observe(double now, uint64_t faults, Stats& stats) {
+        const bool before=enabled;
+        if (!last || now<=last || now-last>40 || faults!=timeouts) {
+            start=now;
+            intervals=fast_windows=0;
+            enabled=false;
+        } else {
+            ++intervals;
+        }
+        if (now-start>=250) {
+            const double hz=1000.*intervals/(now-start);
+            if (enabled) {
+                if (hz<75) enabled=false;
+            } else {
+                fast_windows=hz>=90 ? fast_windows+1 : 0;
+                enabled=fast_windows>=2;
+            }
+            if (enabled!=before) fast_windows=0;
+            start=now;
+            intervals=0;
+        }
+        last=now;
+        timeouts=faults;
+        stats.entries+=enabled && !before;
+        stats.exits+=!enabled && before;
+        return enabled;
+    }
+};
+
 // Forecast before checking the DXGI handle. The prediction only decides
 // whether a completed neural input can use the wait, never grants a slot.
 struct SlotForecast {

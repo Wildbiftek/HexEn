@@ -8,6 +8,7 @@
 #include "dx12_hybrid.hpp"
 struct HybridStats {
     hexen::ProxyRouter::Stats balance;
+    hexen::FinalDrawPolicy::Stats final_draw;
     hexen::SubmissionWindow::Stats window;
     Dx12QueueTrace::Rows queue_rows;
     // QPC milliseconds: stable WGC callback (zero if ambiguous), drain
@@ -32,6 +33,8 @@ struct HybridStats {
     std::string reason;
     Json report() const {
         return {{"dx12_queue_ms",queue_rows},{"dx12_priority",queue_priority},
+                {"final_draw",{{"standard",final_draw.standard},{"specialized",final_draw.specialized},
+                               {"entries",final_draw.entries},{"exits",final_draw.exits}}},
                 {"balance",{{"graphics",balance.graphics},{"compute",balance.compute},
                             {"trials",balance.trials},{"kept",balance.kept},{"rejected",balance.rejected},
                             {"quiet",balance.quiet},{"slow",balance.slow},{"resets",balance.resets},
@@ -194,7 +197,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -217,6 +220,7 @@ struct LiveHybrid {
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");
         if (cs) *cs=build("csProxy","cs_5_0");
+        if (final_ps) *final_ps=build("psFinal","ps_5_0");
         if (resolve) *resolve=build("csResolve","cs_5_0");
         return {v,p};
     }

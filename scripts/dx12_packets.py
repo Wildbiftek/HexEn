@@ -252,6 +252,29 @@ def summarize(slow, total, matched, delayed):
     return summary
 
 
+def render_packet(row, packets, submitted):
+    """Single-list DIRECT only. Match both GPU timestamps, excluding overlapping packets."""
+    submit, first, second, done, present = row[3], row[4], row[6], row[8], row[9]
+    if second or len(row) != 12:
+        return None
+    scope = packets[bisect_left(submitted, submit):bisect_right(submitted, present)]
+    matches = [p for p in scope if p[1]-.25 <= first <= done <= p[2]+.25]
+    if len(matches) != 1:
+        return None
+    queued, dispatch, _, _ = matches[0]
+    return dict(submit_to_queue=queued-submit, queue_to_dispatch=dispatch-queued,
+                dispatch_to_first=first-dispatch, submit_to_first=first-submit,
+                first_to_last=done-first)
+
+
+def packet_metrics(samples, total):
+    # Keep the 20 ms outlier report, but also expose the normal frame budget.
+    if not samples or len(samples) < .95*total:
+        return dict(matched=len(samples), qualified=False)
+    return dict(matched=len(samples), qualified=True,
+                **{k:dist(row[k] for row in samples) for k in samples[0]})
+
+
 def analyze(root):
     hz, events = read_trace(root/"scheduler.csv")
     by_pid = defaultdict(list)
@@ -278,7 +301,7 @@ def analyze(root):
             raise ValueError("Fixture packets missing")
         ours = queues["overlay"]
         submitted = [p[0] for p in ours]
-        slow = []
+        slow, probes, renders = [], [], []
         total = delayed = matched = 0
         for row in session["hybrid"]["dx12_queue_ms"]:
             stages(row, True)
@@ -287,17 +310,25 @@ def analyze(root):
                 continue
             total += 1
             delayed += marker-start >= 20
+            work = render_packet(row, ours, submitted)
+            if work is not None:
+                renders.append(work)
             # ExecuteCommandLists and Signal are both inside this CPU bracket.
             # Exclude ambiguous packets and clock disagreements.
             candidates = ours[bisect_left(submitted, start):bisect_right(submitted, row[0])]
             if len(candidates) != 1 or not candidates[0][1]-.25 <= marker <= candidates[0][2]+.25:
                 continue
             matched += 1
+            probes.append(dict(submit_to_marker=marker-start,
+                               queue_to_dispatch=candidates[0][1]-candidates[0][0],
+                               dispatch_to_marker=marker-candidates[0][1]))
             if marker-start >= 20:
                 slow.append({k: classify(marker, candidates[0], queues[k]) for k in ("pulse","source")})
         if total < 20 or matched < .95*total:
             raise ValueError("Insufficient independent marker coverage")
         result[key] = summarize(slow,total,matched,delayed)
+        result[key]["probe"] = packet_metrics(probes, total)
+        result[key]["render"] = packet_metrics(renders, total)
         pooled.extend(slow)
     if not result or set(result) != expected:
         raise ValueError("Missing or unexpected fixture runs")

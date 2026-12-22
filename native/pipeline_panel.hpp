@@ -82,7 +82,7 @@ struct DashboardSurface {
         width = w;
         height = h;
         period = step;
-        const int heights[] = {12, 13, 13, 22, 11, 24};
+        const int heights[] = {13, 14, 14, 22, 12, 24};
         for (int i = 0; i < 6; i++)
             fonts[i] =
                 CreateFontW(-heights[i], 0, 0, 0, i == 2 || i == 3 || i == 5 ? 700 : 400, i == 5, 0, 0,
@@ -123,8 +123,8 @@ void paint_dashboard(HDC screen) {
     SetViewportExtEx(dc, panel_w_, panel_h_, nullptr);
     SetBkMode(dc, TRANSPARENT);
     const COLORREF panel = RGB(21, 23, 26), left = RGB(16, 19, 22), right = RGB(25, 28, 31),
-                   card = RGB(32, 36, 42), border = RGB(54, 60, 67), white = RGB(241, 243, 246),
-                   muted = RGB(173, 183, 196), lime = RGB(188, 246, 113), blue = RGB(118, 196, 255),
+                   card = RGB(32, 36, 42), border = RGB(77, 87, 98), white = RGB(241, 243, 246),
+                   muted = RGB(195, 205, 217), lime = RGB(188, 246, 113), blue = RGB(118, 196, 255),
                    purple = RGB(190, 155, 255), green = RGB(33, 45, 30), wire = RGB(71, 83, 93);
     auto label = [&](int x, int y, int w, int h, std::string str, int font = 1,
                      COLORREF col = RGB(241, 243, 246), int align = DT_LEFT) {
@@ -287,7 +287,7 @@ void paint_dashboard(HDC screen) {
     } else {
         label(hx + 36, hy - 18, compact_ ? 51 : 95, 36, "HexEn", compact_ ? 2 : 5);
         if (!compact_) {
-            label(165, hy - 11, 170, 22, tel.arch_badge.empty() ? "R15" : "R15    /    " + tel.arch_badge, 4,
+            label(165, hy - 11, 170, 22, tel.arch_badge.empty() ? "R20" : "R20   /   " + tel.arch_badge, 4,
                   muted);
             if (lens) {
                 label(337, hy - 11, 90, 22, lens_.docked ? "Undock lens" : "Dock lens", 0, lime, DT_CENTER);
@@ -321,7 +321,7 @@ void paint_dashboard(HDC screen) {
                 grid_page_ = 0;
             });
             box(x, y, w, 37, card, hot || sheet_ == i + 1 ? lime : border);
-            int offset = i == 3 ? 68 : i == 2 ? 60 : 49;
+            int offset = i == 3 ? 73 : i == 2 ? 60 : 55;
             label(x + 10, y, offset - 10, 37, titles[i], 0, muted);
             label(x + offset, y, w - offset - 18, 37, values[i], 2);
             label(x + w - 17, y, 16, 37, "⌄", 1, muted);
@@ -334,8 +334,11 @@ void paint_dashboard(HDC screen) {
             toggle(306, 230, p.motion);
             hit(12, 219, 331, 40, "Local motion", K::ToggleLocalMotion);
             box(16, 263, 140, 33, right, border);
-            label(16, 263, 140, 33, "⑂   Open pipeline", 2, white, DT_CENTER);
+            label(16, 263, 140, 33, "Open pipeline", 2, white, DT_CENTER);
             hit(16, 263, 140, 33, "Open pipeline", K::Compact);
+            bool hot = link(165, 263, 173, 33, "Diagnostics", [open] { open(S::Metrics, 5); });
+            box(165, 263, 173, 33, right, hot ? lime : border);
+            label(165, 263, 173, 33, "Diagnostics", 2, white, DT_CENTER);
         } else {
             const char *tabs[] = {"Pipeline", "Quality", "Image", "Motion", "System", "Diagnostics"};
             const S dest[] = {S::Rate, S::P1, S::Image, S::Alignment, S::System, S::Metrics};
@@ -448,19 +451,21 @@ void paint_dashboard(HDC screen) {
                     return;
                 }
                 bool hot = link(x, y, w, h, name, [open, s] { open(s); });
-                bool active = s == selected_;
+                bool active = s == selected_ || (!p.pair && s == S::P1 && selected_ == S::P2);
                 box(x, y, w, h, active ? green : card, active ? lime : hot ? muted : border, 17);
                 label(x + 6, y, 27, h, icon, 3, active ? lime : shade, DT_CENTER);
                 if (h < 36) {
                     if (s == S::P1 || s == S::P2 || s == S::Rate)
                         name += "   " + sub;
-                    else if (sub == "Off" || sub == "On")
+                    else if (sub == "Off" || sub == "On") {
+                        if (s == S::Tiles) name = "Tiles";
                         name += "   " + sub;
+                    }
                     label(x + 37, y, w - 42, h, name, 2, active ? lime : white);
                     return;
                 }
                 label(x + 38, y + 1, w - 45, h / 2, name, 2, active ? lime : white);
-                label(x + 38, y + h / 2 - 1, w - 43, h / 2, sub, 4, active ? lime : muted);
+                label(x + 38, y + h / 2 - 1, w - 43, h / 2, sub, s == S::Present ? 0 : 4, active ? lime : muted);
             };
             if (path.fork) {
                 int mid = int(path.count) - 4;
@@ -505,12 +510,12 @@ void paint_dashboard(HDC screen) {
                 label(413, 220, 354, 21, c, 1, muted);
             };
             int y = 254;
-            auto option = [&](std::string a, std::string b, bool on, K k, int v = 0, Action fn = {}) {
-                bool hot = fn ? link(413, y, 354, 51, a, std::move(fn)) : hit(413, y, 354, 51, a, k, v);
+            auto option = [&](std::string a, std::string b, bool on, K k, int v = 0, Action fn = {}, bool available = true) {
+                bool hot = available && (fn ? link(413, y, 354, 51, a, std::move(fn)) : hit(413, y, 354, 51, a, k, v));
                 box(413, y, 354, 51, on ? green : RGB(28, 31, 34), on ? lime : hot ? muted : border, 15);
                 label(426, y + 5, 289, 20, a, 2, on ? lime : white);
                 label(426, y + 24, 290, 21, b, 0, muted);
-                label(723, y, 41, 51, on ? "◉" : "›", 3, on ? lime : muted, DT_CENTER);
+                label(723, y, 41, 51, !available ? "—" : on ? "✓" : "›", 3, on ? lime : muted, DT_CENTER);
                 y += 56;
             };
             auto go = [&](std::string a, std::string b, S s) {
@@ -579,11 +584,36 @@ void paint_dashboard(HDC screen) {
             case S::History:
                 title(selected_ == S::History    ? "Neural history"
                       : selected_ == S::Sampling ? "Foveated sampling"
-                      : selected_ == S::P2       ? "Pass 2"
+                      : selected_ == S::P2 && p.pair ? "Pass 2"
                                                  : "Quality",
-                      p.pair ? "P1 edits feed P2. The last grid drives reconstruction."
+                      p.pair ? "Pass 2 refines the lighting from pass 1."
                              : "One correction per accepted input.",
-                      tel.pair_grids.empty() ? grids : tel.pair_grids);
+                      p.sampling && !tel.pair_grids.empty() ? tel.pair_grids : grids);
+                // Route shortcuts through the normal manual selection hook.
+                // Never assume a fixed manifest order or expose hidden grids.
+                if (model == "Preset B" && !tel.family_switching && hooks_.set_preset &&
+                    !focus.enabled && (!hooks_.can_auto_output || hooks_.can_auto_output())) {
+                    int detail = -1, speed = -1;
+                    for (int i = 0; i < int(presets_.size()); ++i) {
+                        const auto &g = presets_[i];
+                        if (g.ui_hidden || g.is_tile_ref) continue;
+                        if (!g.is_2x && g.grid.w == 448) speed = i;
+                        if (g.is_2x && g.grid.w == 320 && grid(g.pass2_idx).w == 384) detail = i;
+                    }
+                    if (speed >= 0 && detail >= 0) {
+                        auto pick = [&](int x, int index, const char *name, const char *size) {
+                            bool active = !p.automatic && index == pi;
+                            bool hot = link(x, y, 173, 50, name, [this, index] { hooks_.set_preset(index); });
+                            box(x, y, 173, 50, active ? green : card, active || hot ? lime : border);
+                            label(x+11, y+4, 150, 20, name, 2, active ? lime : white);
+                            label(x+11, y+24, 150, 21, size, 0, muted);
+                            if (active) label(x+137, y+5, 27, 24, "✓", 2, lime, DT_CENTER);
+                        };
+                        pick(413, detail, "More detail", "320 → 384   ·   2 passes");
+                        pick(594, speed, "Faster updates", "448   ·   1 pass");
+                        y += 55;
+                    }
+                }
                 option("Processing grids", preset.label, false, K::Navigate, 0, [this] {
                     sheet_ = 3;
                     grid_page_ = 0;
@@ -596,12 +626,13 @@ void paint_dashboard(HDC screen) {
                         option("History mix", std::to_string(history.second) + "%   •   Click to cycle",
                                false, K::InputHistory, history_cycle);
                 }
-                if (!sync && (!p.pair || !foveated::first_only(focus.pair)) && !focus.enabled)
-                    more("Async requires a first-pass grid", K::Fovea);
-                else
+                if (!sync && (!p.pair || !foveated::first_only(focus.pair)) && !focus.enabled) {
+                    more("Set up first-pass foveation", K::Fovea);
+                } else {
                     option("Foveation", sync ? "Prioritize the center" : "First pass only in Async",
                            focus.enabled, K::Foveation);
-                more("Sampling geometry and preview", K::Fovea);
+                    more("Sampling geometry and preview", K::Fovea);
+                }
                 go("Neural rate", rate, S::Rate);
                 break;
             case S::Image:
@@ -703,13 +734,12 @@ void paint_dashboard(HDC screen) {
                     option(hexen::output_name(renderer),
                            !ok                   ? "Requires X2, a qualified driver and FP16"
                            : renderer == O::Auto ? "Recommended   ·   Overlap when eligible"
-                           : renderer == O::Dx11 ? "Reference renderer   ·   Hybrid when eligible"
-                           : renderer == O::Dx12 ? "Overlap   ·   HDR window Hybrid only"
+                           : renderer == O::Dx11 ? "Hybrid on eligible windows"
+                           : renderer == O::Dx12 ? "Overlap   ·   SDR or HDR window"
                                                  : "CPU reconstruction   ·   Padded DX11",
-                           req == renderer, K::Navigate, 0, [this, renderer, ok] {
-                               if (ok)
-                                   hooks_.set_renderer(renderer);
-                           });
+                           req == renderer, K::Navigate, 0, [this, renderer] {
+                               hooks_.set_renderer(renderer);
+                           }, ok && bool(hooks_.set_renderer));
                 }
                 std::string reason = hooks_.renderer_reason ? hooks_.renderer_reason() : "";
                 RECT explanation{414, y + 2, 765, y + 46};
@@ -736,11 +766,13 @@ void paint_dashboard(HDC screen) {
                          {"Fresh corrections", number(tel.fresh_hz) + " / s"},
                          {"Suppressed", number(tel.suppressed_pct) + "%"},
                          {"NPU power", tel.npu_watts < 0 ? "Unavailable" : number(tel.npu_watts) + " W"},
-                         {"SoC power", tel.soc_watts < 0 ? "Unavailable" : number(tel.soc_watts) + " W"}}) {
-                    label(414, y, 210, 34, row.first);
-                    label(630, y, 135, 34, row.second, 1, lime, DT_RIGHT);
-                    line(414, y + 34, 765, y + 34, border);
-                    y += 36;
+                         {"SoC power", tel.soc_watts < 0 ? "Unavailable" : number(tel.soc_watts) + " W"},
+                         {"SoC energy / fresh edit", p.enabled && tel.soc_watts > 0 && tel.fresh_hz > 0
+                             ? number(1000.0 * tel.soc_watts / tel.fresh_hz) + " mJ" : "Unavailable"}}) {
+                    label(414, y, 210, 30, row.first);
+                    label(630, y, 135, 30, row.second, 1, lime, DT_RIGHT);
+                    line(414, y + 30, 765, y + 30, border);
+                    y += 31;
                 }
                 if (!tel.calibrated_objective.empty() || !tel.calibrated_fallback_reason.empty()) {
                     const std::string cal_val = !tel.calibrated_objective.empty()
@@ -748,8 +780,8 @@ void paint_dashboard(HDC screen) {
                                ? tel.calibrated_objective
                                : tel.calibrated_objective + " · " + tel.calibrated_fallback_reason)
                         : tel.calibrated_fallback_reason;
-                    label(414, y, 210, 30, "Calibration");
-                    label(630, y, 135, 30, cal_val, 1, lime, DT_RIGHT);
+                    label(414, y, 102, 30, "Calibration");
+                    label(518, y, 247, 30, cal_val, 1, lime, DT_RIGHT);
                     line(414, y + 30, 765, y + 30, border);
                     y += 32;
                 }
@@ -786,7 +818,8 @@ void paint_dashboard(HDC screen) {
                     fn();
                 });
                 box(x, y, w, 37, hot || active ? green : card, hot ? lime : border);
-                label(x + 14, y, w - 28, 37, name, 2, active ? lime : white);
+                label(x + 14, y, w - 42, 37, name, 2, active ? lime : white);
+                if (active) label(x+w-31, y, 26, 37, "✓", 2, lime, DT_CENTER);
                 y += 37;
             };
             if (sheet_ == 1) {

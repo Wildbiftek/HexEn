@@ -146,7 +146,7 @@ struct Renderer {
         if (!hybrid)
             return "Use Native Async, unified preset, Window WGC and standard post view.";
         if (!exact)
-            return "Needs capture exclusion and a two-slot opaque HDR window.";
+            return "Needs capture exclusion and a two-slot opaque window.";
         return nullptr;
     }
     bool dx12() const {

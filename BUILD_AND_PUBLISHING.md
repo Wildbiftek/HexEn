@@ -1,4 +1,4 @@
-# Building and publishing HexEn · r15 Double Clutch
+# Building and publishing HexEn
 
 Start with the [player manual](QUICKSTART.md) for an extracted ZIP.
 The portable includes the ARM64 overlay and conversion tool. The source
@@ -7,7 +7,15 @@ DX12 Overlap, DX11 Hybrid and `--opaque-dxgi` without the optional Windows prese
 headers. Keep the [scanout lab](docs/R13_DISPLAY_LAB.md#reproduction)
 and locally installed models out of release assets.
 
-### r15 release check
+### r20 release check
+
+Before tagging, run the [display preflight](docs/R20_DISPLAY.md#reproduce)
+and review the [release notes](docs/R20_RELEASE.md). Check both SDR and HDR,
+keep Overlap as the automatic path, and confirm that no experimental shader,
+local tuner profile or cooperative host setting is installed by the ZIP.
+A working-tree build is for review only. Rebuild from the tagged source
+and update the download links only when the release is published.
+
 
 1. Verify the source commit, run the unit suite and the health checks,
    then build in a fresh location with `--rebuild-native --zip`. The

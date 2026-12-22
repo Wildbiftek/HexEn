@@ -36,6 +36,27 @@ struct Window {
 #include <d3d11_4.h>
 #include <d3d12.h>
 namespace hexen::coop {
+// Opt-in, balanced submissions of already closed, independently executable
+// direct lists. The host owns resource transitions and lifetime fences. Never
+// split an implicit state dependency across ExecuteCommandLists boundaries.
+// Zero groups preserves a single submission. False means nothing was queued.
+inline bool submit_groups(ID3D12CommandQueue* queue, ID3D12CommandList* const* lists,
+                          UINT count, UINT groups=0) {
+    if (!queue || !lists || !count || queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return false;
+    for (UINT i=0; i<count; ++i)
+        if (!lists[i] || lists[i]->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+    if (!groups) groups=1;
+    if (groups>count) groups=count;
+    const UINT size=count/groups, extra=count%groups;
+    for (UINT i=0, pos=0; i<groups; ++i) {
+        const UINT n=size+(i<extra);
+        queue->ExecuteCommandLists(n,lists+pos);
+        pos+=n;
+    }
+    return true;
+}
+
 template<class Queue,class Fence> class Pacer {
     Microsoft::WRL::ComPtr<Queue> queue;
     Microsoft::WRL::ComPtr<Fence> fence;

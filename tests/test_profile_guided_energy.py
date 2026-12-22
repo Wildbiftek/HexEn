@@ -187,6 +187,12 @@ class TestProfileGuidedOptimization(unittest.TestCase):
         self.assertEqual(rep["timed_samples"], 14)
         self.assertIn("cv_best_gain_model", rep)
         self.assertGreater(rep["cv_spearman_model"], 0.85)
+        self.assertGreater(rep["cv_best_gain_model"], rep["cv_best_gain_heuristic"])
+        # The duplicate stock arm is intentionally last and absurdly slow.
+        aa = [dict(r, is_aa_control=True, median_ms=999, soc_mj=999)
+              for r in records if not r["plan"]]
+        self.assertTrue(aa)
+        self.assertEqual(rep, ranker.fit_and_validate(records+aa, target_arch="v81", target="b512"))
         self.assertGreater(rep["energy_samples"], 6)
         pred = ranker.predict({k: 10.0 for k in pgo.PRECOMPILE_FEATURE_KEYS}, stage=1)
         self.assertIsNotNone(pred["log_energy_ratio"])
@@ -219,6 +225,26 @@ class TestProfileGuidedOptimization(unittest.TestCase):
         weak = ranker.fit_and_validate(noisy, target_arch="v81", target="b512")
         self.assertFalse(weak["accepted"])
         self.assertEqual(weak["fallback_reason"], "weak_cv_vs_heuristic")
+
+    def test_history_defers_only_measured_matching_plans(self):
+        for name, measured in (("kt_crd", ("b384", "b512", "b640", "a512")),
+                               ("s2d_qv_d2s", ("b384", "b512"))):
+            key = pgo.sha256_obj({"transforms": [name]})
+            for target in ("b384", "b512", "b640", "a512", "a448"):
+                self.assertEqual(key in pgo.prior_rejections(target, "v81", []), target in measured)
+                self.assertNotIn(key, pgo.prior_rejections(target, "v73", []))
+        plan = {"transforms": ["split_heads"]}
+        row = dict(target="b384", target_arch="v81", provenance="pgo_run", plan=plan,
+                   exact=True, status="rejected", paired=dict(pairs=4, median_pct=-5))
+        key = pgo.sha256_obj(plan)
+        prior = pgo.prior_rejections
+        self.assertIn(key, prior("b384", "v81", [row]))
+        self.assertNotIn(key, prior("b512", "v81", [row]))
+        self.assertNotIn(key, prior("b384", "v73", [row]))
+        self.assertNotIn(key, prior("b384", "v81", [row, dict(row, status="screened")]))
+        self.assertNotIn(key, prior("b384", "v81", [dict(row, paired=dict(pairs=1, median_pct=-5))]))
+        self.assertIn(pgo.sha256_obj({"transforms": ["ffn_col"]}), prior("b512", "v81", []))
+        self.assertNotIn(pgo.sha256_obj({"transforms": ["ffn_col", "conv_hoist"]}), prior("b512", "v81", []))
 
     def test_propose_candidates_skip_failed_and_distill_key_invalidation(self):
         n, t = projection_fixture()
@@ -429,6 +455,16 @@ class TestProfileGuidedOptimization(unittest.TestCase):
         r_noise = pipeline.summarize([stock, cand_noisy], b_args)
         self.assertEqual(r_noise[0]["arm"]["pair"], "off")
         self.assertTrue(next(r for r in r_noise if r["arm"]["pair"] == "balanced")["within_noise_of_stock"])
+
+        self.assertEqual(r_noise, pipeline.summarize([cand_noisy, stock], b_args))
+        other = dict(cand_noisy, arm=dict(cand_noisy["arm"], motion=True))
+        self.assertFalse(any(r["within_noise_of_stock"] for r in pipeline.summarize([stock, other], b_args)))
+        proxy = make_run("1x_384", "first", 30, 8, 1, 120, 50, "fresh_output_proxy")
+        mixed = pipeline.summarize([stock, proxy], e_args)
+        self.assertEqual(mixed[0]["arm"]["pair"], "off")
+        for row in mixed:
+            self.assertEqual(row["display_attribution"], "fresh_output_proxy")
+            self.assertEqual(row["displayed_fresh_per_j"], row["fresh_per_j"])
 
         # Install v1 metadata without "bundle" substring + atomic rollback
         with tempfile.TemporaryDirectory() as tmp:

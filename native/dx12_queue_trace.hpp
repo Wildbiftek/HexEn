@@ -13,7 +13,7 @@ struct Dx12QueueTrace {
     } async;
     struct Sample {
         bool resolve=false;
-        double begin=0, submit=0, second=0, present=0, probe=0;
+        double begin=0, submit=0, second=0, present=0, probe=0, copy_submit=0;
         UINT64 gpu=0, cpu=0, async_gpu=0, async_cpu=0;
     };
     struct Slot {
@@ -120,7 +120,18 @@ struct Dx12QueueTrace {
         };
         const UINT q=4*i;
         out->push_back({m.begin,ready,copy,m.submit,gpu_ms(q),gpu_ms(q+1),m.second,gpu_ms(q+2),gpu_ms(q+3),m.present});
-        if (s.marker) {
+        if (m.resolve) {
+            // Keep column 8 as the final GPU marker. The direct queue owns
+            // the copy, so translate those ticks with its own calibration.
+            auto direct=[&](UINT k) {
+                return ticks[k] ? double(m.cpu)*1000./frequency() +
+                    (double(ticks[k])-double(m.gpu))*1000./gpuHz : -1.;
+            };
+            auto& row=out->back();
+            const double compute_end=row[8];
+            row[8]=direct(q+3);
+            row.insert(row.end(),{m.copy_submit,direct(q+2),compute_end});
+        } else if (s.marker) {
             out->back().push_back(m.probe);
             out->back().push_back(gpu_ms(12+i));
         }
@@ -177,6 +188,7 @@ struct Dx12QueueTrace {
         const UINT skip=slots[i].sample.async_cpu ? 2 : 0;
         cmd->ResolveQueryData(heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,i*4+skip,4-skip,result.Get(),(i*4+skip)*sizeof(UINT64));
     }
+    void submitting_copy(UINT i) { slots[i].sample.copy_submit=clock_ms(); }
     void submitting(UINT i,bool second,bool proxy) {
         auto& s=slots[i].sample;
         (second?s.second:s.submit)=clock_ms();

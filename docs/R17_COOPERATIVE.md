@@ -43,6 +43,28 @@ if (enabled)
     enabled = pacing.step(lastPartOfFrame) == hexen::coop::Status::active;
 ```
 
+For DX12 hosts with independent closed direct lists, `submit_groups` can
+also divide one array across a requested number of submissions. The final
+groups may be smaller. For example, this splits 32 lists into four calls.
+
+```cpp
+// Use only at boundaries with explicit state transitions and independent work.
+if (!hexen::coop::submit_groups(queue, lists, 32, 4)) {
+    // Validation failed before submission. Handle the invalid input here.
+    return;
+}
+// Signal your normal resource lifetime fence after the last group.
+```
+
+Zero groups preserves one submission. This helper does not wait, signal
+fences or limit depth. Retire resources with the host's existing fence.
+Changing execution boundaries can change implicit resource decay. Do not
+split dependent lists, open render passes or outstanding split barriers.
+Four groups kept the best balance between dropped frames and competing
+throughput in the [clean fixed-list test](R20_DISPLAY.md#clean-cooperative-run).
+Start there for a host experiment and retain the single submission as a control.
+The helper defaults to one submission.
+
 For DX11 use `hexen::coop::Dx11`, pass the immediate context at startup and
 call `step` after each unit. The DX11 helper signals a fence and flushes at
 the boundary. On DX12 it signals the supplied queue. A depth of two permits

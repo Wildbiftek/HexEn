@@ -8,6 +8,19 @@
 using namespace hexen::pipeline;
 using namespace hexen;
 static void check_submission_window() {
+    FinalDrawPolicy policy;
+    FinalDrawPolicy::Stats counts;
+    double frame_ms=100;
+    auto cadence=[&](unsigned frames, double delta, unsigned faults=0) {
+        while (frames--) policy.observe(frame_ms+=delta,faults,counts);
+        return policy.enabled;
+    };
+    assert(!cadence(60,16.67) && !cadence(31,8.33));
+    assert(cadence(70,8.33) && cadence(40,12));
+    assert(!cadence(1,8,1) && !cadence(20,8,1));
+    assert(cadence(60,8,1) && !cadence(1,41,1));
+    assert(cadence(80,8,1) && !cadence(45,16.67,1));
+    assert(counts.entries==3 && counts.exits==3);
     ProxyRouter router;
     ProxyRouter::Stats stats;
     double t=10;

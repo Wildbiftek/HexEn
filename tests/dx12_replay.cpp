@@ -29,7 +29,7 @@ struct Pose {
     float x, y, gain, age;
     int cx, cy, lock, regional;
 };
-int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false) {
+int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false) {
     auto check = Dx12Hybrid::check;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -60,10 +60,14 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     hexen::SubmissionWindow::Stats scheduling;
     auto cs=compute?compile("csProxy","cs_5_0"):ComPtr<ID3DBlob>{};
     auto finish=resolve?compile("csResolve","cs_5_0"):ComPtr<ID3DBlob>{};
+    auto final_ps=final_shader?compile("psFinal","ps_5_0"):ComPtr<ID3DBlob>{};
     hexen::ProxyRouter::Stats balance;
     Dx12Hybrid gpu(a.Get(), d.Get(), ctx.Get(), w, h, vs.Get(), ps.Get(),queue.Get(),false,isolate,cs.Get(),
-                   alternate?&balance:nullptr,finish.Get());
+                   alternate?&balance:nullptr,finish.Get(),320,192,384,224,Dx12Hybrid::kGridFmt,final_ps.Get());
     gpu.pack_graphics=pack;
+    hexen::FinalDrawPolicy::Stats final_draw;
+    if (final_shader) gpu.final_stats=&final_draw;
+    gpu.adaptive_final=switch_draw;
     if (direct && (gpu.queue.Get()!=queue.Get())!=isolate) return 13;
     if (!resolve) gpu.schedule=std::make_unique<Dx12Hybrid::Schedule>(gpu,direct ? hexen::SubmissionWindow::Rush :
                                                        hexen::SubmissionWindow::Pace,scheduling);
@@ -157,6 +161,9 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
         if (!gpu.begin(texture, padded?7:0, padded?5:0,&lease))
             return 2;
         int i = gpu.pending;
+        // Independently force PSO transitions on adjacent draws. The policy's
+        // cadence and timeout transitions are covered by frame_pipeline.cpp.
+        if (switch_draw) gpu.use_final=t%2;
         if (alternate && gpu.ring[i].async_proxy!=bool(t%2)) return 16;
         if (gpu.proxy_fence(i)!=(gpu.ring[i].async_proxy?gpu.proxy_done.Get():gpu.completed.Get())) return 17;
         Settings params{w, h, w, h, 0, 1, 1, 1};
@@ -219,12 +226,13 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
         if (phase < 9 && t != 24 ? changed != 0 : !changed)
             return 5;
     }
+    if (final_shader && (!final_draw.specialized || bool(final_draw.standard)!=switch_draw)) return 19;
     if (rows.size()<size_t(count-3) || (!resolve && scheduling.checks!=uint64_t(count-1)) || scheduling.pending) return 11;
-    for (auto& r:rows) if (r.size()!=(compute?10u:12u) || (!compute && (r[11]<r[10]-.25 || r[11]>r[4])) ||
+    for (auto& r:rows) if (r.size()!=(resolve?13u:compute?10u:12u) || (resolve && (r[12]<r[7] || r[11]+.25<r[12] || r[8]<r[11])) || (!compute && (r[11]<r[10]-.25 || r[11]>r[4])) ||
                            r[4]<=0 || r[5]<r[4] || r[7]+.25<r[5] || r[8]<r[7]) return 12;
     return 0;
 }
-int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool use_compute, int split_mode) {
+int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool use_compute, int split_mode, bool resolve=false) {
     auto check = Dx12Hybrid::check;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -249,10 +257,11 @@ int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool 
     };
     auto vs = compile("vs", "vs_5_0"), ps = compile("ps", "ps_5_0");
     auto cs = use_compute ? compile("csProxy", "cs_5_0") : ComPtr<ID3DBlob>{};
+    auto finish = resolve ? compile("csResolve","cs_5_0") : ComPtr<ID3DBlob>{};
     constexpr UINT w = 800, h = 512;
     hexen::ProxyRouter::Stats balance;
     Dx12Hybrid gpu(a.Get(), d.Get(), ctx.Get(), w, h, vs.Get(), ps.Get(), queue.Get(), false, false, cs.Get(),
-                   use_compute ? &balance : nullptr, nullptr, g1w, g1h, g2w, g2h, fmt);
+                   use_compute && !resolve ? &balance : nullptr, finish.Get(), g1w, g1h, g2w, g2h, fmt);
     const bool is_hdr = (fmt == Dx12Hybrid::kGridFmt);
     const UINT bpp = is_hdr ? 8u : 4u;
     DXGI_SWAP_CHAIN_DESC1 sd{};
@@ -402,10 +411,16 @@ int main() try {
     if (int rc=replay(true,expected,false,true,false,true)) return rc;
     puts("11on12 alternating queues");
     if (int rc=replay(true,expected,false,true,true)) return rc;
+    puts("11on12 specialized final draw with alternating queues");
+    if (int rc=replay(true,expected,false,true,true,false,false,true)) return rc;
+    puts("11on12 switching final shader and queue on consecutive frames");
+    if (int rc=replay(true,expected,false,true,true,false,false,true,true)) return rc;
     puts("11on12 packed graphics with alternating queues");
     if (int rc=replay(true,expected,false,true,true,false,true)) return rc;
     puts("1x_448 HDR compute + split 1");
     if (int rc=check_variant(0,0,448,256,DXGI_FORMAT_R16G16B16A16_FLOAT,true,1)) return rc;
+    puts("1x_448 HDR compute resolve + split 4");
+    if (int rc=check_variant(0,0,448,256,DXGI_FORMAT_R16G16B16A16_FLOAT,true,4,true)) return rc;
     puts("1x_448 HDR graphics + split 4");
     if (int rc=check_variant(0,0,448,256,DXGI_FORMAT_R16G16B16A16_FLOAT,false,4)) return rc;
     puts("1x_384 SDR BGRA8 compute + split 1");

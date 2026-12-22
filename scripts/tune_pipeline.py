@@ -272,6 +272,8 @@ def _pick_stock_baseline(row, good):
         if x["arm"]["pair"] == "off"
         and x["arm"]["preset"] == arm["preset"]
         and x["arm"]["mode"] == arm["mode"]
+        and x["arm"]["threads"] == arm["threads"]
+        and x["arm"]["motion"] == arm["motion"]
         and x["arm"].get("deadline", 0) == arm.get("deadline", 0)
         and x["arm"].get("cap", 0) == arm.get("cap", 0)
     ]
@@ -290,6 +292,14 @@ def summarize(runs, args):
     objective = getattr(args, "objective", "balanced") or "balanced"
     noise_pct = float(getattr(args, "energy_noise_pct", 3.0) or 0.0)
     rail = comparable_rail(runs,args.rail)
+    # Displayed work and produced work are different denominators. If any
+    # arm lacks reliable display IDs, score the whole cohort on output.
+    def matched_display(run):
+        rr = run["rails"][rail]
+        value = rr.get("displayed_fresh_per_j")
+        return ((rr.get("display_attribution") or run.get("display_attribution")) == "matched_display_id"
+                and isinstance(value, (float, int)) and math.isfinite(value) and value > 0)
+    matched = bool(rail) and all(matched_display(run) for run in runs)
     rows = []
     for arm,group in groups.items():
         keys = ["fps","age","fresh","reject","qnn","center","rim","temporal","cpu"]
@@ -300,21 +310,10 @@ def summarize(runs, args):
         row = {k: statistics.median(r[k] for r in group) for k in keys}
         rail_source = group[0]["rails"][rail]["source"] if rail else None
         mj_val = statistics.median(r["rails"][rail]["gross_mj_per_fresh"] for r in group) if rail else None
-        dfpj_vals = []
-        attrs = set()
-        if rail:
-            for r in group:
-                rr = r["rails"][rail]
-                attrs.add(rr.get("display_attribution") or r.get("display_attribution") or "fresh_output_proxy")
-                if rr.get("displayed_fresh_per_j") is not None:
-                    dfpj_vals.append(float(rr["displayed_fresh_per_j"]))
-                elif rr.get("gross_fresh_per_j") is not None:
-                    dfpj_vals.append(float(rr["gross_fresh_per_j"]))
-                else:
-                    dfpj_vals.append(1000.0 / float(rr["gross_mj_per_fresh"]))
+        dfpj_vals = [r["rails"][rail]["displayed_fresh_per_j"] for r in group] if matched else []
         fresh_per_j = round(1000.0 / mj_val, 4) if (mj_val and mj_val > 0) else None
         disp_fresh_per_j = round(statistics.median(dfpj_vals), 4) if dfpj_vals else fresh_per_j
-        disp_attr = next(iter(attrs)) if len(attrs) == 1 else ("fresh_output_proxy" if rail else "unavailable")
+        disp_attr = "matched_display_id" if matched else ("fresh_output_proxy" if rail else "unavailable")
 
         inc_vals = [r["incremental"]["incremental_mj_per_fresh"] for r in group
                     if isinstance(r.get("incremental"), dict) and r["incremental"].get("incremental_mj_per_fresh") is not None]
@@ -385,12 +384,16 @@ def summarize(runs, args):
                 r["score"] = (.40*relative("error") + .20*relative("age") + .10*relative("cpu")
                               + .10*max(x["fresh"] for x in good)/r["fresh"]
                               + (.20*relative("mj") if rail else 0))
+    # Stock may appear last in a reversed comparison. Finish scoring all
+    # arms before applying the paired noise guard.
+    for r in rows:
+        if r["eligible"]:
             stock_ref = _pick_stock_baseline(r, good) if r["arm"]["pair"] != "off" and rail and noise_pct > 0 else None
             if stock_ref and stock_ref["mj"] and r["mj"]:
                 gain_pct = 100.0 * (stock_ref["mj"] - r["mj"]) / stock_ref["mj"]
                 if -noise_pct <= gain_pct < noise_pct and r["error"] >= stock_ref["error"] - 1e-4:
                     r["within_noise_of_stock"] = True
-                    r["score"] = max(r["score"], (stock_ref["score"] if stock_ref.get("score") is not None else r["score"]) + 0.02)
+                    r["score"] = max(r["score"], stock_ref["score"] + 0.02)
         r["tradeoff"] = {
             "objective": objective,
             "rail": rail,

@@ -928,6 +928,35 @@ def _apply_plan_safe(
         return None
 
 
+def prior_rejections(target, arch, records):
+    """Defer exact repeats only. Explicit seeds and a new premise remain available."""
+    reasons = {}
+    # Preserve measured r20 losses on fresh installations without a local store.
+    # A later successful paired trial or a changed premise can reopen the plan.
+    if arch == "v81":
+        for transform, targets in (("kt_crd", ("b384", "b512", "b640", "a512")),
+                                   ("s2d_qv_d2s", ("b384", "b512"))):
+            if target in targets:
+                reasons[sha256_obj({"transforms": [transform]})] = "r20 V81 paired regression"
+    # Measured singleton trials from the B512/B640 tables in docs/DRAGONFLY_V81_STUDY.md.
+    if arch == "v81" and target in ("b512", "b640"):
+        for name in ("ffn_col", "conv_hoist", "wave_strips"):
+            reasons[sha256_obj({"transforms": [name]})] = "V81 Dragonfly O=3 singleton"
+    for row in records:
+        paired = row.get("paired") or {}
+        if (row.get("target") != target or row.get("target_arch") != arch
+                or row.get("provenance") != "pgo_run" or row.get("is_aa_control")
+                or not row.get("plan") or paired.get("pairs", 0) < 4):
+            continue
+        key = sha256_obj(canonical_plan(row["plan"]))
+        if row.get("status") == "screened":
+            reasons.pop(key, None)
+        elif (row.get("status") == "rejected" and row.get("exact") is True
+              and paired.get("median_pct", 0) <= 0):
+            reasons[key] = "paired PGO regression"
+    return reasons
+
+
 def propose_candidates(
     target: str,
     src: Path,
@@ -965,6 +994,9 @@ def propose_candidates(
 
     pm = (profile_evidence or {}).get("metrics") or {}
     proposals: list[dict[str, Any]] = []
+    arch = f"v{target_spec.arch}"
+    prior = prior_rejections(target, arch, store.records() if store else []) if not changed_premise.strip() else {}
+    deferred = []
 
     def _add(plan: dict[str, Any], bottleneck: str, reason: str, kind: str = "profile_rule") -> None:
         cp = canonical_plan(plan, info)
@@ -977,6 +1009,10 @@ def propose_candidates(
         pid = sha256_obj({"target": target, "plan": cp})
         c_key = sha256_obj(cp)
         if c_key in seen or pid in failed_plans:
+            return
+        if c_key in prior:
+            seen.add(c_key)
+            deferred.append(dict(plan=cp, reason=prior[c_key]))
             return
         checked = _apply_plan_safe(nodes, tensors, cp, src, target=target, opt_level=opt, target_spec=target_spec, changed_premise=changed_premise)
         if checked is None:
@@ -1178,6 +1214,7 @@ def propose_candidates(
         "profile_id": (profile_evidence or {}).get("profile_id"),
         "profile_confidence": (profile_evidence or {}).get("confidence", "unknown"),
         "ranker": ranker_info,
+        "deferred": deferred,
         "candidates": selected,
         "manifests": manifests,
     }
@@ -1246,6 +1283,10 @@ class PairedRanker:
         for r in records:
             if (r.get("target_arch") or "v81") != target_arch:
                 continue
+            # An A/A arm has the same empty plan as stock. It measures noise
+            # and must never replace the denominator of latency or energy.
+            if r.get("is_aa_control"):
+                continue
             if canonical_plan(r.get("plan") or {}) == {} and r.get("status") in ("control", "screened", "rejected") and r.get("median_ms"):
                 cid = str(r.get("cohort_id") or r.get("bundle_id") or "")
                 stock_by_cohort[(str(r.get("target") or ""), cid)] = r
@@ -1258,8 +1299,6 @@ class PairedRanker:
             if (r.get("target_arch") or "v81") != target_arch:
                 continue
             rt = str(r.get("target") or "")
-            if target and rt == target:
-                target_seen = True
             plan = canonical_plan(r.get("plan") or {})
             if not plan:
                 continue
@@ -1289,10 +1328,12 @@ class PairedRanker:
                     has_lat_list.append(False)
                     ys_feas.append(0.0)
                     heur_scores.append(float(scalars.get("dragonfly_composite_score", 0.0)))
-                    groups.append(f"{rt}:{cid[:12]}")
+                    groups.append(f"{rt}:{cid}")
                 continue
 
             x_vec = self._vectorize(feat_map, keys, stage=stage)
+            if target and rt == target:
+                target_seen = True
             log_lat = math.log(float(med) / float(b_med))
             b_spill = base.get("spill_bytes")
             r_spill = r.get("spill_bytes")
@@ -1303,7 +1344,7 @@ class PairedRanker:
             has_lat_list.append(True)
             ys_feas.append(feas)
             heur_scores.append(float(scalars.get("dragonfly_composite_score", 0.0)))
-            groups.append(f"{rt}:{cid[:12]}")
+            groups.append(f"{rt}:{cid}")
 
             # Energy model: strictly exclude missing SOC measurements (never substitute 0!)
             r_soc = r.get("soc_mj")
@@ -1358,8 +1399,9 @@ class PairedRanker:
                 top_k_hits_heur += int(best_true_i in top_h)
                 pick_m = sorted(range(len(preds)), key=lambda i: preds[i])[0]
                 pick_h = sorted(range(len(h_v)), key=lambda i: h_v[i])[0]
-                group_best_gain_model.append(float(y_v[pick_m]))
-                group_best_gain_heur.append(float(y_v[pick_h]))
+                # Positive means faster than the paired stock, not log latency.
+                group_best_gain_model.append(float(-np.expm1(y_v[pick_m])))
+                group_best_gain_heur.append(float(-np.expm1(y_v[pick_h])))
 
         if len(pred_cv) < 4:
             return {"active": True, "accepted": False, "fallback_reason": "insufficient_cv_folds", "samples": len(xs), "groups": len(unique_groups)}
@@ -1372,6 +1414,9 @@ class PairedRanker:
         best_gain_h = round(sum(group_best_gain_heur) / len(group_best_gain_heur), 5) if group_best_gain_heur else None
 
         accepted = (sp_model > sp_heur + 0.02 and sp_model > 0.15) or (rec_model > rec_heur and sp_model >= sp_heur - 0.05)
+        # Correlation alone must not excuse worse actual top picks.
+        if best_gain_m is not None and best_gain_m < best_gain_h:
+            accepted = False
         if not accepted:
             return {
                 "active": True,

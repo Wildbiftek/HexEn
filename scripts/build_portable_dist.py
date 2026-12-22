@@ -265,6 +265,9 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
         ("run_universal_overlay", _smoke_command("-m", "scripts.run_universal_overlay", "--help")),
         ("qnn_session", _smoke_command("-m", "scripts.benchmark_sustained_session", "--qnn-session", "--help")),
         ("tune_pipeline", _smoke_command("-m", "scripts.tune_pipeline", "--help")),
+        ("distill_qnn", _smoke_command("-m", "scripts.distill", "qnn", "--help")),
+        ("hybrid_study", _smoke_command("-m", "scripts.hybrid_study", "--help")),
+        ("pace_dx11", _smoke_command("-m", "scripts.pace_dx11", "--help")),
         ("compare_pan_fidelity", _smoke_command("-m", "scripts.compare_pan_fidelity", "--help")),
         ("verify_qnn_order", _smoke_command("-m", "scripts.verify_qnn_order", "--help")),
         ("finish_qnn", _smoke_command("-m", "scripts.finish_qnn_ladders", "--help")),
@@ -405,6 +408,7 @@ def stage_portable_dist(
     # Only sources needed for the documented, optional renderer lab.
     _copy_file(ROOT / "scripts/warp_preview.html", out_dir / "scripts/warp_preview.html")
     for name in ("cooperative.cpp", "dx11_capture.cpp", "dx12_replay.cpp", "frame_pipeline.cpp",
+                 "hybrid_gpu_bench.cpp", "preempt_producer.cpp", "preempt_consumer.cpp",
                  "gpu_pulse.cpp", "panel_layout.cpp", "producer.comp", "queue_lanes.cpp",
                  "starvation_fixture.hpp", "starvation_replay.cpp", "vulkan_producer.cpp"):
         _copy_file(ROOT / "tests" / name, out_dir / "tests" / name)

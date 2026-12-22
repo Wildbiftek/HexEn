@@ -3088,7 +3088,7 @@ struct OverlayState {
     bool queue_trace=false,dx12_high=false,dispatch_probe=false;
     hexen::SubmissionWindow::Mode submission=hexen::SubmissionWindow::Off;
     Dx12Hybrid::Work dx12_work=Dx12Hybrid::Work::Full;
-    bool pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
+    bool final_shader=false, adaptive_final=false, pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false;
     std::atomic<bool> display_mmcss_active{false};
@@ -6578,7 +6578,7 @@ struct SessionTelemetry {
             {"direct_wgc",st.direct_wgc || hybrid.overlap_frames>0},
             {"overlap_frames",hybrid.overlap_frames},{"release_overlap",st.release_overlap},
             {"capture_clock",st.capture_clock},{"proxy_prime",st.proxy_prime},{"gpu_above",st.gpu_above},
-            {"pack_graphics",st.pack_graphics},{"resolve_compute",st.resolve_compute},{"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
+            {"final_shader",st.final_shader},{"adaptive_final",st.adaptive_final},{"pack_graphics",st.pack_graphics},{"resolve_compute",st.resolve_compute},{"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
             {"predictive",st.predictive || hybrid.overlap_frames>0},{"long_backoff",st.long_backoff || hybrid.overlap_frames>0},
             {"all_slot_waits",st.all_slot_waits || hybrid.overlap_frames>0},
             {"proxy_stage",st.proxy_stage},
@@ -8575,14 +8575,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(use12) {
                                         try {
                                             auto make_renderer=[&](bool compute) {
-                                                ComPtr<ID3DBlob> cs,resolve;
+                                                ComPtr<ID3DBlob> cs,resolve,final_ps;
                                                 auto [v,p]=LiveHybrid::bytecode(compute?std::addressof(cs):nullptr,
-                                                    st.resolve_compute?std::addressof(resolve):nullptr);
+                                                    st.resolve_compute?std::addressof(resolve):nullptr,
+                                                    st.final_shader?std::addressof(final_ps):nullptr);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
                                                     cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
                                                     st.isolate_queue,cs.Get(),compute && (overlap || st.adaptive_proxy) ?
                                                         &sess_tel.hybrid.balance : nullptr,resolve.Get(),
-                                                    g1_w,g1_h,g2_w,g2_h,out_fmt);
+                                                    g1_w,g1_h,g2_w,g2_h,out_fmt,final_ps.Get());
                                                 if (bool(r->compute)!=compute) throw std::runtime_error("Wrong proxy queue");
                                                 return r;
                                             };
@@ -8592,6 +8593,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 if (!overlap && !st.adaptive_proxy) throw;
                                                 ++sess_tel.hybrid.balance.unavailable;
                                                 dx12=make_renderer(false);
+                                            }
+                                            if (st.final_shader) {
+                                                dx12->final_stats=&sess_tel.hybrid.final_draw;
+                                                dx12->adaptive_final=st.adaptive_final;
                                             }
                                             dx12->pack_graphics=st.pack_graphics;
                                             dx12->work=st.dx12_work;
@@ -16543,7 +16548,7 @@ int wmain(int argc, wchar_t** argv) {
     auto submission=hexen::SubmissionWindow::Off;
     bool fixed_compute=false;
     auto dx12_work=Dx12Hybrid::Work::Full;
-    bool pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
+    bool final_shader=false, adaptive_final=false, pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false;
     bool queue_trace=false,dx12_high=false,dispatch_probe=false;
@@ -16966,6 +16971,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-reference") reference_dx12=true;
             else if (arg == L"--dx12-isolate") isolate_queue=true;
             else if (arg == L"--dx12-above") gpu_above=true;
+            else if (arg == L"--dx12-final-shader") final_shader=true;
+            else if (arg == L"--dx12-adaptive-final") adaptive_final=true;
             else if (arg == L"--dx12-pack") pack_graphics=true;
             else if (arg == L"--dx12-fixed") fixed_compute=true;
             else if (arg == L"--dx12-resolve") fixed_compute=resolve_compute=true;
@@ -17605,9 +17612,14 @@ int wmain(int argc, wchar_t** argv) {
                               (dx12_high && !(all_slot_waits && isolate_queue)) || gpu_above || hwnd_flip || (compute_proxy && adaptive_proxy) ||
                               (compute_proxy && session_seconds>90)))
             throw std::runtime_error("Compute proxy requires timed direct DX12 without other queue probes");
+        if (final_shader && (pack_graphics || fixed_compute)) throw std::runtime_error("Test final draw separately");
+        if (adaptive_final && (final_shader || pack_graphics || fixed_compute))
+            throw std::runtime_error("Test adaptive final draw separately");
+        st.adaptive_final=adaptive_final;
+        st.final_shader=final_shader || adaptive_final;
         if (pack_graphics && fixed_compute) throw std::runtime_error("Choose one DX12 schedule");
         st.pack_graphics=pack_graphics;
-        if ((fixed_compute || pack_graphics) && (!all_slot_waits || !adaptive_proxy || dx12_high || isolate_queue || session_seconds>90))
+        if ((fixed_compute || pack_graphics || st.final_shader) && (!all_slot_waits || !adaptive_proxy || dx12_high || isolate_queue || session_seconds>90))
             throw std::runtime_error("DX12 routing requires a timed standard Overlap trial of at most 90 seconds");
         st.resolve_compute=resolve_compute;
         st.compute_proxy=compute_proxy || fixed_compute;

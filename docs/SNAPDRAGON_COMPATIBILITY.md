@@ -51,8 +51,10 @@ cover both generations. They cannot confirm the behavior of a V73 driver.
   sampling and render-target support. The version floors are conservative
   project choices. A driver below a floor might support individual APIs.
   Current driver checks use the best matching registered class driver.
-* Hybrid composition further requires HDR window capture, the unified
-  320 → 384 ladder, manual Native Async and compatible image options.
+* Hybrid composition requires window capture, manual Native Async and
+  compatible image options. r15 uses HDR and the unified 320 → 384 ladder.
+  The [r20 player](R20_RELEASE.md) supports eligible SDR and HDR
+  non-tiled single and paired grids on X2.
   Monitor capture, unsupported formats, foveation, X-Ray and image
   controls can select CPU composition. Exact-size opaque DXGI separately
   requires capture exclusion and an appropriate queue. A session can

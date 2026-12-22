@@ -42,6 +42,14 @@ def stages(row, direct):
         already_queued=max(0,marker-submit)
         result.update(dispatch=marker-queued,prior_queue=already_queued,
                       remaining_after_probe=delay-already_queued)
+    elif len(row)==13:
+        queued,begin,compute_end=row[10:]
+        if (not second or not second<=queued<=present or not render<=compute_end
+                or begin+.25<max(queued,compute_end) or done<begin):
+            raise ValueError("Invalid cross-queue copy markers")
+        result.update(reconstruction=compute_end-render,
+                      resolve_wait=max(0,begin-max(queued,compute_end)),
+                      resolve_cpu=max(0,queued-compute_end),final_copy=done-begin)
     elif len(row)!=10:
         raise ValueError("Invalid timing schema")
     if not direct and fence >= start:
@@ -152,9 +160,11 @@ def post_submit(row, at, present_ms, render_ms, delay):
     end=at+delay
     last=at
     spans={}
+    finish=[("draw",row[8])]
+    if len(row)==13:
+        finish=[("draw",row[12]),("copy_wait",row[11]),("final_copy",row[8])]
     for key,t in (("call",at+present_ms),("first_wait",row[4]),("proxy",row[5]),
-                  ("handoff",row[7]),("draw",row[8]),("completion",at+render_ms),
-                  ("display",end)):
+                  ("handoff",row[7]),*finish,("completion",at+render_ms),("display",end)):
         t=max(last,min(t,end))
         spans[key]=t-last
         last=t

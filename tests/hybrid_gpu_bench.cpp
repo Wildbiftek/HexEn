@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -670,12 +671,33 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         ? build_blobs(arm_src, !relaxed_ps)
         : std::make_tuple(b_vs, b_ps, b_cs);
 
+    // Optional lab DXIL from the local DXC study. Keep the FXC reference and
+    // precision-matched proxy unchanged. Never load shader files in the player.
+    const bool specialized=arm=="fxc-final" || arm=="dxc-final";
+    if (arm=="fxc-final") {
+        a_ps=compile_shader(base_src,"psFinal","ps_5_0");
+    }
+    if (arm=="dxc32" || arm=="dxc16" || arm=="dxc-final") {
+        auto load=[](const std::string& path) {
+            std::ifstream f(path,std::ios::binary|std::ios::ate);
+            const auto size=f.tellg();
+            if (!f || size<=0 || size>4*1024*1024) throw std::runtime_error("Missing or invalid lab DXIL");
+            ComPtr<ID3DBlob> blob;
+            hr_check(D3DCreateBlob(size_t(size), &blob),"DXIL blob");
+            f.seekg(0);
+            if (!f.read(static_cast<char*>(blob->GetBufferPointer()),size)) throw std::runtime_error("Short DXIL");
+            return blob;
+        };
+        a_vs=load("vs.dxil");
+        a_ps=load(arm+".dxil");
+    }
+
     // Construct Dx12Hybrid for baseline reference parity & arm execution.
     hexen::ProxyRouter::Stats router_stats;
     Dx12Hybrid gpu(adapter.Get(), d11.Get(), ctx11.Get(), kW, kH, a_vs.Get(), a_ps.Get(),
                    direct_queue.Get(), false, false, a_cs.Get(), &router_stats);
 
-    const bool use_dirty_skip = (arm == "dirty_skip");
+    const bool use_dirty_skip = (specialized || arm == "dirty_skip" || arm=="dxc32" || arm=="dxc16");
     const bool use_custom_wb = (arm == "uma_custom_wb");
 
     if (use_custom_wb) {
@@ -873,7 +895,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
 
         hr_check(s.allocator->Reset(), "dir alloc");
         auto* cmd = s.list.Get();
-        hr_check(cmd->Reset(s.allocator.Get(), pso_to_use), "dir list");
+        hr_check(cmd->Reset(s.allocator.Get(), specialized ? base_pso.Get() : pso_to_use), "dir list");
         cmd->SetGraphicsRootSignature(gpu.root.Get());
         ID3D12DescriptorHeap* heaps[] = {gpu.srv.Get()};
         cmd->SetDescriptorHeaps(1, heaps);
@@ -914,7 +936,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
             Dx12Hybrid::barrier(s, s.compact.Get(), copy, common);
             if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 1);
             s.proxy = gpu.serial;
-            if (pso_to_use != base_pso.Get()) cmd->SetPipelineState(pso_to_use);
+            if (!specialized && pso_to_use != base_pso.Get()) cmd->SetPipelineState(pso_to_use);
         }
 
         const uint64_t t_pack0 = qpc_now();
@@ -947,6 +969,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         }
 
         if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 6);
+        if (specialized && pso_to_use != base_pso.Get()) cmd->SetPipelineState(pso_to_use);
         // rt_tex stays in RENDER_TARGET between frames except when read back outside timing
         draw_pass(2, rt_heap->GetCPUDescriptorHandleForHeapStart(), kW, kH, 7, pose);
         if (record_ts) {

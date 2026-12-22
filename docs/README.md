@@ -1,8 +1,8 @@
 # HexEn field guide
 
-[Team Orders](R17_COOPERATIVE.md) combines the r16 latency work and r17
-cooperative rendering trials in one candidate. [Double Clutch](R15_PIPELINE.md)
-remains the published player.
+[r20 Power Band](R20_RELEASE.md) includes the r16 latency work,
+[cooperative rendering tools](R17_COOPERATIVE.md), expanded Hybrid support
+and energy-aware tuning. [Double Clutch](R15_PIPELINE.md) is the previous player.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -26,6 +26,7 @@ A lower NPU time alone cannot predict what the display will show.
 
 ## Measure presentation and power
 
+- [r20 · Hybrid display latency, DX12 packet timings and renderer choices](R20_DISPLAY.md)
 - [r20 · profile-guided QNN search, whole-SoC energy rails and Pareto tuning](R20_PROFILE_GUIDED_ENERGY.md)
 - [r19 · GPU scheduling, preemption, shared ION bridge and Vulkan qualification](R19_GPU_SCHEDULING_AND_VULKAN.md)
 - [r18 · offscreen Adreno X2-90 autotuner, dirty upload skipping and generalized Hybrid GPU](R18_HYBRID_OFFSCREEN_STUDY.md)

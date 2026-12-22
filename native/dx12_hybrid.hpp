@@ -7,6 +7,9 @@ struct Dx12Hybrid {
     enum class Work { Full, Blit, Draw, Proxy };
     Work work=Work::Full;
     bool pack_graphics=false;
+    hexen::FinalDrawPolicy final_policy;
+    hexen::FinalDrawPolicy::Stats* final_stats=nullptr;
+    bool adaptive_final=false, use_final=false;
     using Resource = ComPtr<ID3D12Resource>;
     static constexpr auto kGridFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
     static constexpr UINT slots = 3;
@@ -39,7 +42,7 @@ struct Dx12Hybrid {
     ComPtr<ID3D12Fence> proxy_done;
     ComPtr<ID3D12RootSignature> compute_root;
     ComPtr<ID3D12PipelineState> compute_pso, resolve_pso;
-    // Only the compute queue touches this scratch texture, in submission order.
+    // Compute writes scratch. Direct reads it before the next fenced reuse.
     Resource scratch;
     UINT64 scratch_read=0;
     hexen::ProxyRouter router;
@@ -48,7 +51,7 @@ struct Dx12Hybrid {
         return ring[i].async_proxy ? proxy_done.Get() : completed.Get();
     }
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso, output_pso;
+    ComPtr<ID3D12PipelineState> pso, output_pso, final_pso;
     ComPtr<ID3D12Fence> completed, acquired;
     ComPtr<ID3D11Fence> ready;
     ComPtr<ID3D11DeviceContext4> capture_ctx;
@@ -241,7 +244,7 @@ struct Dx12Hybrid {
               "texture");
         return t;
     }
-    void pipeline(ID3DBlob *vs, ID3DBlob *ps) {
+    void pipeline(ID3DBlob *vs, ID3DBlob *ps, ID3DBlob *final_ps) {
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
         D3D12_ROOT_PARAMETER param[4]{};
         for (UINT i = 0; i < 3; i++) {
@@ -281,6 +284,10 @@ struct Dx12Hybrid {
             p.RTVFormats[0] = fmt;
             check(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&output_pso)), "output PSO");
         }
+        if (final_ps) {
+            p.PS={final_ps->GetBufferPointer(),final_ps->GetBufferSize()};
+            check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&final_pso)),"final draw PSO");
+        }
     }
     void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve) {
         if (!interop) throw std::runtime_error("Compute proxy requires direct WGC");
@@ -318,7 +325,7 @@ struct Dx12Hybrid {
                ID3DBlob *vs, ID3DBlob *ps, ID3D12CommandQueue *direct=nullptr,bool high=false,
                bool isolate=false, ID3DBlob* cs=nullptr, hexen::ProxyRouter::Stats* stats=nullptr,
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
-               DXGI_FORMAT output_fmt=kGridFmt)
+               DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr)
         : fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
           compact_w(std::max(g1_w, g2_w)), compact_h(g1_h + g2_h),
           flow_w((g2_w + 15u) / 16u), flow_h((g2_h + 15u) / 16u),
@@ -345,7 +352,7 @@ struct Dx12Hybrid {
             share(acquired.Get(), [&](HANDLE h) { return bridge->OpenSharedFence(h, IID_PPV_ARGS(&ready)); });
         }
         check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)), "completion");
-        pipeline(vs, ps);
+        pipeline(vs, ps, final_ps);
         if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
         if (cs) compute_pipeline(cs,resolve);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -481,6 +488,8 @@ struct Dx12Hybrid {
                 s.async_proxy=bool(compute);
                 if (selection) {
                     const double now=Dx12QueueTrace::clock_ms();
+                    if (adaptive_final)
+                        use_final=final_policy.observe(now,router.timeouts,*final_stats);
                     s.delta=router.previous ? now-router.previous : 0;
                     s.async_proxy=router.begin(now,*selection);
                     s.generation=router.epoch;
@@ -576,7 +585,7 @@ struct Dx12Hybrid {
     template <class Settings, class Pose>
     void resolve_compute(UINT i,Settings params,Pose pose,bool accepted,bool refine,
                          const void* edits,const void* guides,ID3D12Resource* back,
-                         uint64_t grid_version=0) {
+                         uint64_t grid_version,int split_x,int split_mode) {
         auto& s=ring[i];
         if (!s.async_proxy || s.proxy!=serial || !split_proxy || schedule)
             throw std::runtime_error("Resolve needs current compute proxy");
@@ -611,7 +620,7 @@ struct Dx12Hybrid {
         }
         pose.cx=s.origin_x;
         pose.cy=s.origin_y;
-        auto gv=grid_view();
+        auto gv=grid_view(split_x,split_mode);
         auto dispatch=[&](UINT action,UINT w,UINT h,UINT table,UINT output) {
             params.out_width=w;
             params.out_height=h;
@@ -646,6 +655,7 @@ struct Dx12Hybrid {
         check(s.allocator->Reset(),"reset copy allocator");
         cmd=s.list.Get();
         check(cmd->Reset(s.allocator.Get(),nullptr),"reset copy");
+        if (trace) trace->mark(cmd,i,2);
         transition(back,common,dest);
         cmd->CopyResource(back,scratch.Get());
         transition(scratch.Get(),src,common);
@@ -662,7 +672,12 @@ struct Dx12Hybrid {
 #else
         transition(back,dest,common);
 #endif
+        if (trace) {
+            trace->mark(cmd,i,3);
+            trace->resolve(cmd,i);
+        }
         check(cmd->Close(),"close copy");
+        if (trace) trace->submitting_copy(i);
         lists[0]=cmd;
         queue->ExecuteCommandLists(1,lists);
         scratch_read=serial;
@@ -694,7 +709,7 @@ struct Dx12Hybrid {
             check(chain->QueryInterface(IID_PPV_ARGS(&swap)), "flip chain");
             check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "back buffer");
             if (resolve_pso) {
-                resolve_compute(i,params,pose,accepted,refine,edits,guides,back.Get(),grid_version);
+                resolve_compute(i,params,pose,accepted,refine,edits,guides,back.Get(),grid_version,split_x,split_mode);
                 pending=-1;
                 return;
             }
@@ -811,6 +826,12 @@ struct Dx12Hybrid {
             if (pose.regional == -2)
                 outputAction = 10;
 #endif
+            if (outputAction==7 && final_pso) {
+                if (!adaptive_final || use_final) {
+                    cmd->SetPipelineState(final_pso.Get());
+                    if (final_stats) ++final_stats->specialized;
+                } else if (final_stats) ++final_stats->standard;
+            }
             draw(2, width, height, outputAction, pose);
         }
 #ifdef HEXEN_DX12_REPLAY

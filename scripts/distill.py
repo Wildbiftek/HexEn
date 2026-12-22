@@ -748,6 +748,8 @@ def qnn_search(args,target):
             flush=True,
         )
         print(f"[pgo] ranker={rk}", flush=True)
+        for deferred in proposal_pack.get("deferred", []):
+            print(f"[pgo] deferred {deferred['plan']} ({deferred['reason']})", flush=True)
         for idx_c, cand in enumerate(proposal_pack["candidates"], 1):
             sc = cand["features"]["scalars"]
             extra = f" ranker={cand['ranker_pred']}" if "ranker_pred" in cand else ""

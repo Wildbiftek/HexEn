@@ -83,6 +83,8 @@ int main() try {
         queue->ExecuteCommandLists(1,&list);
         if (direct.step()!=Status::active) return 6;
     }
+    ID3D12CommandList* incomplete[2]={lists[0].Get(),nullptr};
+    assert(!submit_groups(queue.Get(), incomplete, 2, 2));
     // Host completion is always independent of the optional limiter.
     ComPtr<ID3D12Fence> done;
     check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&done)));
@@ -93,6 +95,29 @@ int main() try {
     auto status=WaitForSingleObject(event,2000);
     CloseHandle(event);
     if (status!=WAIT_OBJECT_0 || direct.batches()!=4) return 8;
+    // Retire before reuse. Exercise the uneven 3/3/2 split with a fresh destination.
+    ComPtr<ID3D12Resource> grouped;
+    check(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,
+        D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&grouped)));
+    ID3D12CommandList* raw[8];
+    check(alloc->Reset());
+    for (unsigned i=0;i<8;++i) {
+        check(lists[i]->Reset(alloc.Get(),nullptr));
+        lists[i]->CopyBufferRegion(grouped.Get(),8192*i,from.Get(),8192*i,8192);
+        check(lists[i]->Close());
+        raw[i]=lists[i].Get();
+    }
+    if (!submit_groups(queue.Get(),raw,8,3)) return 10;
+    check(queue->Signal(done.Get(),2));
+    event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if (!event) return 12;
+    check(done->SetEventOnCompletion(2,event));
+    status=WaitForSingleObject(event,2000);
+    CloseHandle(event);
+    if (status!=WAIT_OBJECT_0) return 13;
+    check(grouped->Map(0,nullptr,&bytes));
+    if (std::memcmp(pattern,bytes,sizeof(pattern))) return 11;
+    grouped->Unmap(0,nullptr);
     check(to->Map(0,nullptr,&bytes));
     ok=std::memcmp(pattern,bytes,sizeof(pattern))==0;
     to->Unmap(0,nullptr);

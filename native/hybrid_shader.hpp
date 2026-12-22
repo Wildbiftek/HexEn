@@ -292,6 +292,10 @@ float4 ps(float4 pos:SV_Position):SV_Target {
     return ref?float4(P+(1-a)*I,1):float4(P,a);
 #endif
 }
+#ifdef HEXEN_LIVE
+// Timed DX12 trial. Keep proxy, motion and unedited frames on their existing PSOs.
+float4 psFinal(float4 pos:SV_Position):SV_Target { return reconstruct(int2(pos.xy)); }
+#endif
 #if defined(HEXEN_COMPUTE_PROXY) && defined(HEXEN_LIVE)
 [numthreads(8,8,1)]
 void csResolve(uint3 id:SV_DispatchThreadID) {

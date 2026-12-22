@@ -188,6 +188,6 @@ $py = ".\.venv\Scripts\python.exe"
 Replace RUN with each printed directory name. For group A choose the
 bandwidth scene without a shader pulse and use the Overlap control with
 `dx12-direct-clock-one-overlap` and `dx12-direct-clock-isolated-high-overlap`.
-For B use `dx12-direct-clock-resolve-overlap` then `dx12-direct-clock-fixed-overlap`.
+For B add `--include-retired` to reproduce the historical control. Use `dx12-direct-clock-resolve-overlap` then `dx12-direct-clock-fixed-overlap`.
 The variants are timed, no-preferences lab controls. Keep the display awake
 and unobstructed throughout.

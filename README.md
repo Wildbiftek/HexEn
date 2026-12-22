@@ -23,19 +23,19 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[IN THE GARAGE · r17 TEAM ORDERS](docs/R17_COOPERATIVE.md)**
-The flag drops. Adreno gets a 272-copy freight train. The pit wall calls
-for batches of 17 and a two-batch lead. On our generated track the overlay
-went from 78 dropped frames to zero across two measured windows.
-This trick takes a willing renderer. The combined r16 + r17 candidate
-keeps Overlap for games and puts the new controls in the developer kit.
+**[GRAND PRIX r20 · POWER BAND](docs/R20_RELEASE.md)**
+The floodlights come on. Hexagon calls the lighting, Adreno paints the
+track, and the pit crew skips the tire change when the rubber's still good.
+Hybrid now handles eligible single and double passes in SDR and HDR.
+The pit wall counts **fresh corrections per joule**. Even an 80 TOPS
+race car has to make it home on one tank.
 
-**[GRAND PRIX r15 · DOUBLE CLUTCH](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r15)**
+**[DOWNLOAD r20 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r20)**
 
 ```text
-     ░▒▓█  H E X E N   •   S T A G E   1 5  █▓▒░
+     ░▒▓█  H E X E N   •   S T A G E   2 0  █▓▒░
        __                                    __
-   ___/  ╲___    D O U B L E  C L U T C H   /  ╲___
+   ___/  ╲___      P O W E R    B A N D     /  ╲___
   ╱   ╲__╱   ╲_____________________________╱╲__╱   ╲
   ╲___╱  ╲___╱                             ╲___╱  ╲___╱
 
@@ -45,17 +45,19 @@ keeps Overlap for games and puts the new controls in the developer kit.
                    FOUND SOME TIME!
 ```
 
-**Lap 15. Midnight. The pit crew has stolen a stopwatch.** Windows is still finding a place to put the next picture. The old crew waits for the green light. The new crew leans over the wall and yells *“Hexagon! You're up!”*
+**Lap 20. Midnight. The pit crew has stolen a stopwatch.** Windows is still finding a place to put the next picture. The old crew waits for the green light. The new crew leans over the wall and yells *“Hexagon! You're up!”*
 
-**DX12 Overlap** lets Hexagon get to work on the next lighting correction while the swap chain is busy. On eligible X2 HDR windows, **Output Auto** does the shifting for you. Press **Insert → System** to see what's actually running. Click a stage on the [new pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel) to tune it.
+**DX12 Overlap** lets Hexagon get to work on the next lighting correction while the swap chain is busy. On eligible X2 SDR and HDR windows, **Output Auto** does the shifting for you. Press **Insert → System** to see what's actually running. Click a stage on the [new pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel) to tune it.
 
-**Time attack · Clair Obscur** — In our [final six short runs](docs/R15_PIPELINE.md#clair-obscur-admission-and-source-starvation), Overlap delivered **23.30 fresh lighting corrections/s** against Adaptive's **18.70**. The slow end of correction age fell from **106 to 56 ms** at the 95th percentile. Game FPS has its own stopwatch. Big display gaps still happen.
+**Time attack · Clair Obscur** — In our [six r15 runs](docs/R15_PIPELINE.md#clair-obscur-admission-and-source-starvation), Overlap delivered **23.30 fresh lighting corrections/s** against Adaptive's **18.70**. The slow end of correction age fell from **106 to 56 ms** at the 95th percentile. Game FPS has its own stopwatch. Big display gaps still happen.
+
+**Shift on the fly.** Open **Insert → Quality** on a supported X2 with the full B ladder. **More detail** runs two passes at 320 → 384. **Faster updates** runs one at 448. Check **Diagnostics** to see what a fresh edit costs in millijoules across the whole SoC.
 
 **Choose your machine.** Actually, the cart does that for you. Snapdragon X2 gets two passes at **320 → 384** with **1.35× Boost**. First-generation X gets one **384** pass with **1.75× Boost** for extra punch on a smaller budget. [See the starting grid](docs/SNAPDRAGON_COMPATIBILITY.md). X is a Community Preview.
 
 **Three ways to take the corner**
 
-- **Light up the track.** Start with Quality. [Output Auto](QUICKSTART.md#opaque-dxgi) can put Adreno on reconstruction duty in eligible X2 HDR windows.
+- **Light up the track.** Start with Quality. [Output Auto](QUICKSTART.md#opaque-dxgi) can put Adreno on reconstruction duty in eligible X2 SDR and HDR windows.
 - **Try a powerslide.** [Half+](docs/R14_HALF_PLUS.md) moves the previous lighting with the game between neural updates. In six short *Clair Obscur* runs, native Half+ averaged 11.66 fresh corrections/s versus 9.71 at fixed half rate. The game has its own frame clock.
 - **Run a bonus stage without weights.** Open [HexEn-FrameGen.cmd](QUICKSTART.md#standalone-frame-generation) to interpolate whole frames. For enhanced frames, try **Sync frame gen** in Capture. Interpolation adds latency and can leave double edges.
 
@@ -227,7 +229,7 @@ We asked the profiler where the time went. Attention wanted half of it. Even if 
 
 HexEn uses your local DLSS 5 neural rendering weights in an independent image-space pipeline. It sees the captured image. It doesn't have the game's geometry, depth buffer or motion vectors. It doesn't provide frame generation. Hexagon runs inference in every player mode. Windows capture and presentation use graphics resources. Hybrid also uses Adreno shaders for sampling and reconstruction.
 
-Start with the [r15 field guide](docs/README.md) to find player settings, measurements and lab notebooks.
+Start with the [field guide](docs/README.md) to find player settings, measurements and lab notebooks.
 
 - [How the CPU compositor works](docs/COMPOSITOR.md) and [how deadlines and idle power work](docs/NPU_DEADLINES.md)
 - [Attention modes and visual comparisons](docs/ATTENTION_MODES.md) and [temporal behavior](docs/ATTENTION_AND_TEMPORAL.md)

@@ -65,14 +65,14 @@ def build_bench(out_dir: Path) -> Path:
 def run_arm(bench: Path, arm: str, warmup: int, iters: int, pulse: Path | None) -> dict:
     cmd = [str(bench), "--arm", arm, "--warmup", str(warmup), "--iters", str(iters)]
     if pulse is None:
-        raw = subprocess.check_output(cmd, cwd=ROOT, timeout=90)
+        raw = subprocess.check_output(cmd, cwd=bench.parent, timeout=90)
         return json.loads(raw)
 
     with subprocess.Popen([str(pulse), "4", "shader"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as load:
         time.sleep(0.55)
         if load.poll() is not None:
             raise RuntimeError("GPU contention pulse exited early before arm started")
-        raw = subprocess.check_output(cmd, cwd=ROOT, timeout=90)
+        raw = subprocess.check_output(cmd, cwd=bench.parent, timeout=90)
         still_running = load.poll() is None
         out_bytes, err_bytes = load.communicate(timeout=12)
         if load.returncode:
@@ -92,8 +92,45 @@ def run_arm(bench: Path, arm: str, warmup: int, iters: int, pulse: Path | None) 
     return result
 
 
+def dxc_variants(dxc, folder):
+    """Only narrow range-distance and tile-difference arithmetic, never HDR output."""
+    source=(ROOT/"native/hybrid_shader.hpp").read_text(encoding="utf8").split('R"lab(',1)[1].split(')lab"',1)[0]
+    variants={
+        "float err=dot(abs(now-ref.rgb),float3(1,1,1));":
+            "half3 err3=abs(half3(now)-half3(ref.rgb)); float err=float(dot(err3,half3(1,1,1)));",
+        "float3 diff=(nativeP-saved.rgb)*7.416198487;":
+            "half3 diff=(half3(nativeP)-half3(saved.rgb))*half(7.416198487);",
+        "float range=1/(1+dot(diff,diff));":
+            "float range=1/(1+float(dot(diff,diff)));",
+    }
+    hashes={"dxc":hashlib.sha256(dxc.read_bytes()).hexdigest()}
+    for arm in ("dxc32","dxc16","dxc-final"):
+        code=source
+        if arm=="dxc16":
+            for old,new in variants.items():
+                if code.count(old)!=1:
+                    raise ValueError("Hybrid shader changed, recheck narrow arithmetic")
+                code=code.replace(old,new)
+        path=folder/(arm+".hlsl")
+        path.write_text(code,encoding="utf8")
+        if arm=="dxc32":
+            vertex=folder/"vs.dxil"
+            subprocess.run([dxc,"-HV","2018","-T","vs_6_2","-E","vs","-DHEXEN_LIVE=1","-Gis","-O3",
+                            "-Fo",vertex,path],check=True,timeout=45)
+            hashes["vs"]=hashlib.sha256(vertex.read_bytes()).hexdigest()
+        binary=path.with_suffix(".dxil")
+        listing=path.with_suffix(".asm")
+        subprocess.run([dxc,"-HV","2018","-T","ps_6_2","-E","psFinal" if arm=="dxc-final" else "ps","-DHEXEN_LIVE=1","-Gis","-O3",
+                        "-enable-16bit-types","-Fo",binary,"-Fc",listing,path],check=True,timeout=45)
+        if arm=="dxc16" and "fsub" not in "".join(line for line in listing.read_text().splitlines() if "half" in line):
+            raise ValueError("No native half subtraction in the DXIL")
+        hashes[arm]=hashlib.sha256(binary.read_bytes()).hexdigest()
+    return hashes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dxc",type=Path,help="Run the optional strict SM 6.2 vs FXC study with this dxc.exe")
     parser.add_argument("--contention", action="store_true", help="Run alongside 4-shader gpu_pulse contention")
     parser.add_argument("--rounds", type=int, default=2, help="Even number of mirrored forward/reverse rounds")
     parser.add_argument("--warmup", type=int, default=12)
@@ -111,6 +148,14 @@ def main():
     if pulse:
         binaries["pulse"] = hashlib.sha256(pulse.read_bytes()).hexdigest()
 
+    order=ORDER
+    families=FAMILIES
+    exact=EXACT_ARMS
+    if args.dxc:
+        binaries.update(dxc_variants(args.dxc.resolve(),root))
+        exact=["dxc32","dxc16","fxc-final","dxc-final"]
+        order=["dirty_skip",*exact]
+        families={stage:dict(control="dirty_skip",candidates=exact) for stage in ("reconstruct","refine")}
     meta = {
         "schema": 1,
         "platform": platform,
@@ -118,9 +163,9 @@ def main():
         "rounds": args.rounds,
         "warmup": args.warmup,
         "iters": args.iters,
-        "order": ORDER,
-        "families": FAMILIES,
-        "exact_arms": EXACT_ARMS,
+        "order": order,
+        "families": families,
+        "exact_arms": exact,
         "binaries": binaries,
     }
     (root / "hybrid_study.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
@@ -129,7 +174,7 @@ def main():
     _ = run_arm(bench, "baseline", args.warmup, args.iters, None)
 
     for i in range(args.rounds):
-        seq = ORDER[::-1] if i % 2 else ORDER
+        seq = order[::-1] if i % 2 else order
         for arm in seq:
             row = run_arm(bench, arm, args.warmup, args.iters, pulse)
             if platform_key() != platform:

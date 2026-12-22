@@ -4,7 +4,7 @@
 
 # HexEn player manual
 
-**Testing the combined r17 Team Orders candidate?** Extract it into a new
+**Upgrading to [r20 Power Band](docs/R20_RELEASE.md)?** Extract it into a new
 folder and copy your r15 model bundles into `models`. Use the same controls
 as r15. The [cooperative helpers and Vulkan trials](docs/R17_COOPERATIVE.md)
 are for developers who own the application's rendering loop. No Vulkan SDK
@@ -19,9 +19,9 @@ is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 **Frame generation without weights.** [Start standalone](#standalone-frame-generation)
 for a whole display or a single window. The portable launcher runs directly without Python or QAIRT in native standalone mode.
 
-**Upgrading from r14?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Double Clutch](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r15) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
+**Moving your models?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Power Band](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r20) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
-**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r15 players** default to **Output Auto** on eligible X2 systems (**Compatible** otherwise) and **Neural rate Quality**.
+**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r20 players** default to **Output Auto** on eligible X2 systems (**Compatible** otherwise) and **Neural rate Quality**.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
@@ -34,7 +34,7 @@ for a whole display or a single window. The portable launcher runs directly with
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261221-r15-double-clutch-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261221-r20-power-band-win-arm64.zip
 ```
 
 Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
@@ -385,7 +385,20 @@ It stays out of the loupe-only path. See [timing and image tests](docs/R14_FRAME
 
 ### Hybrid GPU
 
-In r15, **System → Auto** selects DX12 Overlap when eligible. For **Hybrid**, use an HDR
+**Insert → Quality** offers two manual shortcuts on eligible X2 systems
+with both grids visible in Preset B and foveation off. **More detail**
+selects 320 → 384 and **Faster updates** selects 448. Both disable
+automatic grid selection. Use **Processing grids** for the full installed
+ladder. Switch **Automatic quality** back on to restore automatic selection.
+
+**Diagnostics** works from both the compact and expanded panels. The
+energy estimate is whole-SoC watts divided by fresh edits per second,
+expressed in millijoules. It includes the game and background work.
+Compare the same scene on the same power source. **Submit /s** counts
+overlay submissions, which can reuse an earlier edit. It is not game FPS.
+
+**System → Auto** selects DX12 Overlap when eligible. In r20, Hybrid also
+supports SDR and other non-tiled single and paired grids. To compare with r15, use an HDR
 game in a borderless window. Select **Capture → Lock in 3 seconds**, then
 focus the game. Choose **Async**, **Native** and **2× 320 → 384**. Keep
 Local motion on. Disable Auto preset selection, Foveated NR, split views
@@ -393,14 +406,14 @@ and custom tuning for this comparison. Native is the initial choice on a
 clean setup. Saved Fast preferences and game profiles are respected.
 
 Adreno samples the two input grids and applies lighting to the latest
-capture. The model runs on Hexagon. Other grids, Fast mode and CPU image
+capture. The model runs on Hexagon. Unsupported grids, Fast mode and CPU image
 tools use Oryon for composition. CPU composition can use the same opaque
 output. Stall-aware refresh applies to eligible CPU captures.
 
 ### Opaque DXGI
 
 **Output Auto** asks for an exact-size opaque swap chain in eligible
-HDR game windows for Async or Sync frame generation. Windows chooses the actual display plane. HexEn
+game windows for Async or Sync frame generation. On r15 use HDR for Hybrid. Windows chooses the actual display plane. HexEn
 checks capture exclusion and hides on focus loss. Whole-display capture,
 SDR, ordinary Sync and unsupported configurations retain the padded path.
 Choose **Output Compatible** for the previous padded CPU route.

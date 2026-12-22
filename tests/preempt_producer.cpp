@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 #include "json.hpp"
+#include "hexen_cooperative.hpp"
 
 using Json = nlohmann::json;
 using Microsoft::WRL::ComPtr;
@@ -115,6 +116,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
 struct Config {
     std::string mode = "dx12-gfx"; // dx12-gfx, dx12-compute, dx12-copy, vk-gfx, vk-async
+    bool cooperative = false;
     UINT chunks = 4;               // Command-list submissions per batch
     UINT depth = 2;                // Max in-flight batches
     double duty = 100.0;           // 10..100 (% active GPU target via waitable timer pacing)
@@ -346,11 +348,16 @@ Json run_dx12(const Config& cfg) {
         ts_ptr = static_cast<const UINT64*>(p);
     }
 
-    // Pre-record `cfg.chunks` reusable command lists for fixed total work `kWorkUnitsPerBatch`
-    const UINT units_per_chunk = kWorkUnitsPerBatch / cfg.chunks;
-    std::vector<ComPtr<ID3D12CommandAllocator>> chunk_allocs(cfg.chunks);
-    std::vector<ComPtr<ID3D12GraphicsCommandList>> chunk_lists(cfg.chunks);
-    for (UINT c = 0; c < cfg.chunks; ++c) {
+    // The cooperative trial records one list per draw across every arm.
+    // Only the host's ExecuteCommandLists boundaries change.
+    const UINT per_batch = cfg.cooperative ? kWorkUnitsPerBatch : cfg.chunks;
+    const UINT units_per_chunk = kWorkUnitsPerBatch / per_batch;
+    // A GPU can still be reading lists from the previous batch. Each
+    // fence-retired ring slot owns its complete set of recorded chunks.
+    const UINT list_count = cfg.depth * per_batch;
+    std::vector<ComPtr<ID3D12CommandAllocator>> chunk_allocs(list_count);
+    std::vector<ComPtr<ID3D12GraphicsCommandList>> chunk_lists(list_count);
+    for (UINT c = 0; c < list_count; ++c) {
         hr_check(dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&chunk_allocs[c])), "chunk alloc");
         hr_check(dev->CreateCommandList(0, qtype, chunk_allocs[c].Get(), pso.Get(), IID_PPV_ARGS(&chunk_lists[c])), "chunk list");
         auto* cmd = chunk_lists[c].Get();
@@ -362,7 +369,7 @@ Json run_dx12(const Config& cfg) {
             cmd->RSSetScissorRects(1, &sc);
             cmd->OMSetRenderTargets(1, &rtv_h, FALSE, nullptr);
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            UINT consts[4] = {kLoopIters, c + 1u, 0u, 0u};
+            UINT consts[4] = {kLoopIters, 1u, 0u, 0u};
             cmd->SetGraphicsRoot32BitConstants(0, 4, consts, 0);
             for (UINT u = 0; u < units_per_chunk; ++u) cmd->DrawInstanced(3, 1, 0, 0);
         } else if (is_cs) {
@@ -370,7 +377,7 @@ Json run_dx12(const Config& cfg) {
             ID3D12DescriptorHeap* heaps[] = {uav_heap.Get()};
             cmd->SetDescriptorHeaps(1, heaps);
             cmd->SetComputeRootDescriptorTable(1, uav_heap->GetGPUDescriptorHandleForHeapStart());
-            UINT consts[4] = {kLoopIters, c + 1u, 0u, 0u};
+            UINT consts[4] = {kLoopIters, 1u, 0u, 0u};
             cmd->SetComputeRoot32BitConstants(0, 4, consts, 0);
             D3D12_RESOURCE_BARRIER uav_b{};
             uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -448,8 +455,13 @@ Json run_dx12(const Config& cfg) {
             ID3D12CommandList* bl[] = {ring[s].cl_begin.Get()};
             queue->ExecuteCommandLists(1, bl);
         }
-        for (UINT c = 0; c < cfg.chunks; ++c) {
-            ID3D12CommandList* cl[] = {chunk_lists[c].Get()};
+        if (cfg.cooperative) {
+            ID3D12CommandList* lists[kWorkUnitsPerBatch];
+            for (UINT c=0; c<per_batch; ++c) lists[c]=chunk_lists[s*per_batch+c].Get();
+            if (!hexen::coop::submit_groups(queue.Get(),lists,per_batch,cfg.chunks))
+                throw std::runtime_error("Invalid independent list group");
+        } else for (UINT c = 0; c < cfg.chunks; ++c) {
+            ID3D12CommandList* cl[] = {chunk_lists[s * cfg.chunks + c].Get()};
             queue->ExecuteCommandLists(1, cl);
         }
         if (have_gpu_ts) {
@@ -547,6 +559,7 @@ Json run_dx12(const Config& cfg) {
     for (double x : gpu_batch_ms) gpu_sum_ms += x;
     return {
         {"api", "dx12"},
+        {"cooperative", cfg.cooperative}, {"lists_per_batch", per_batch},
         {"mode", cfg.mode},
         {"chunks", cfg.chunks},
         {"units_per_batch", kWorkUnitsPerBatch},
@@ -906,6 +919,7 @@ int main(int argc, char** argv) try {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) cfg.mode = argv[++i];
+        else if (a == "--cooperative") cfg.cooperative=true;
         else if (a == "--chunks" && i + 1 < argc) cfg.chunks = std::max(1, std::atoi(argv[++i]));
         else if (a == "--depth" && i + 1 < argc) cfg.depth = std::clamp(std::atoi(argv[++i]), 1, 8);
         else if (a == "--duty" && i + 1 < argc) cfg.duty = std::clamp(std::atof(argv[++i]), 10.0, 100.0);
@@ -914,6 +928,7 @@ int main(int argc, char** argv) try {
         else if (a == "--out" && i + 1 < argc) cfg.out_file = argv[++i];
         else throw std::runtime_error("Unknown arg: " + a);
     }
+    if (cfg.cooperative && cfg.mode!="dx12-gfx") throw std::runtime_error("Cooperative mode requires graphics");
     if (kWorkUnitsPerBatch % cfg.chunks != 0 && cfg.mode.find("dx12-") == 0) {
         throw std::runtime_error("--chunks must divide " + std::to_string(kWorkUnitsPerBatch));
     }

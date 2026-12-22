@@ -29,6 +29,8 @@ class TestPortableDistribution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "portable"
             dist_mod.stage_portable_dist(folder, include_native_binaries=False, run_smoke_test=False)
+            for name in ("hybrid_gpu_bench.cpp", "preempt_producer.cpp", "preempt_consumer.cpp"):
+                self.assertTrue((folder / "tests" / name).is_file())
             for rel in dist_mod.README_ONLY_SHA256:
                 self.assertFalse((folder / rel).exists())
             manual = (folder / "README.md").read_text(encoding="utf-8")

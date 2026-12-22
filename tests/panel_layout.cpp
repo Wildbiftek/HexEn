@@ -950,7 +950,9 @@ int wmain(int argc,wchar_t** argv) {
     live.toggle_frame_gen=[&]{frame_gen=!frame_gen;};
     live.get_local_motion=[] {return true;};
     live.get_family=[] {return 0;};
-    live.get_preset=[] {return 6;};
+    int selected_grid=6;
+    live.get_preset=[&] {return selected_grid;};
+    live.set_preset=[&](int i){selected_grid=i;};
     live.get_enabled=[] {return true;};
     live.get_telemetry=[&]{return t;};
     live.gpu_active=[&] {return !single;};
@@ -968,6 +970,9 @@ int wmain(int argc,wchar_t** argv) {
     assert(updates==hexen::Rate::AdaptiveHalf);
     click("More stages");render("Details");
     click("Pass 2");render("Grids");
+    click("Faster updates");assert(selected_grid==2);render("FastGrid");
+    click("More detail");assert(selected_grid==6);render("DetailGrid");
+    click("Diagnostics");render("PowerReadings");
     click("Mode");render("Picker");click("Sync   ·   Finished frame");
     assert(single);render("SyncPath");
     click("Motion");render("Motion");
@@ -976,6 +981,8 @@ int wmain(int argc,wchar_t** argv) {
     click("System");render("Renderer");click("DX12");
     assert(route==hexen::Output::Dx12);
     click("Compact");render("Small");
+    click("Diagnostics");render("FromCompact");
+    click("Compact");render("SmallAgain");
     click("Mini");render("Pill");click("Expand");render("Expanded");
     p.destroy();
     PanelHooks standalone;

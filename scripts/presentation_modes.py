@@ -234,7 +234,8 @@ for _variant in ("split","compute","adaptive","backoff","predict","overlap"):
     RENDERER_TRIALS["dx12-direct-clock-"+_variant] = [
         *RENDERER_TRIALS["dx12-direct-clock"], "--proxy-split" if _variant=="split" else "--dx12-"+_variant]
 
-for _variant,_extra in (("pack",["--dx12-pack"]),("resolve",["--dx12-resolve"]),("fixed",["--dx12-fixed"]),
+for _variant,_extra in (("adaptive-final",["--dx12-adaptive-final"]),
+                        ("final",["--dx12-final-shader"]),("pack",["--dx12-pack"]),("resolve",["--dx12-resolve"]),("fixed",["--dx12-fixed"]),
                         ("one",["--readback-stall","--present-queue","1"]),
                         ("isolated-high",["--dx12-isolate","--dx12-high"])):
     RENDERER_TRIALS["dx12-direct-clock-"+_variant+"-overlap"] = [
@@ -246,6 +247,33 @@ for _base in ("dx12-direct-clock", "dx12-direct-clock-isolated"):
                             ("-one", ["--readback-stall", "--present-queue", "1"]),
                             ("-zero-one", ["--opaque-immediate", "--readback-stall", "--present-queue", "1"])):
         RENDERER_TRIALS[_base+_tail] = [*RENDERER_TRIALS[_base], *_options]
+
+
+RETIRED_RENDERERS = frozenset({
+    "dx12-direct-clock-resolve-overlap",
+    "dx12-direct-clock-final-overlap",
+})
+
+
+def check_retired_renderers(parser, arms, include_retired):
+    if not include_retired and RETIRED_RENDERERS.intersection(arms or ()):
+        parser.error("Full compute resolve and forced final draw are retired. "
+                     "Add --include-retired only to reproduce historical comparisons.")
+
+
+def verify_final_draw(h, adaptive):
+    """Legacy fixed trials predate telemetry. Adaptive trials must prove routing."""
+    if not adaptive and "final_draw" not in h:
+        return
+    draw = h.get("final_draw")
+    fields = ("standard", "specialized", "entries", "exits")
+    if not isinstance(draw, dict) or any(type(draw.get(k)) is not int or draw[k] < 0 for k in fields):
+        raise ValueError("Missing or invalid final draw counters")
+    if (not 0 < draw["standard"] + draw["specialized"] <= h["frames"]
+            or draw["exits"] > draw["entries"]
+            or (not adaptive and (draw["standard"] or draw["entries"]))
+            or (adaptive and draw["specialized"] and not draw["entries"])):
+        raise ValueError("Inconsistent final draw counters")
 
 
 def verify_renderer(info, arm):
@@ -274,6 +302,12 @@ def verify_renderer(info, arm):
     adaptive=backoff or arm.endswith("-adaptive")
     if info.get("predictive",False)!=predict or info.get("long_backoff",False)!=backoff:
         raise ValueError("Unexpected admission policy")
+    if info.get("final_shader",False)!=arm.endswith("-final-overlap"):
+        raise ValueError("Wrong final draw shader")
+    if info.get("adaptive_final",False)!=arm.endswith("-adaptive-final-overlap"):
+        raise ValueError("Wrong final draw policy")
+    if arm.endswith("-final-overlap"):
+        verify_final_draw(h, info.get("adaptive_final", False))
     if info.get("pack_graphics",False)!=arm.endswith("-pack-overlap"):
         raise ValueError("Unexpected graphics submission policy")
     fixed=arm.endswith(("-resolve-overlap","-fixed-overlap"))

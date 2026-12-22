@@ -1,6 +1,26 @@
 # HexEn change log
 
-## Unreleased · r17 Team Orders (combined r16 and r17)
+## [r20 Power Band](R20_RELEASE.md) · 2026-12-21
+
+- Add quick manual detail and update-rate choices, clearer status marks,
+  compact Diagnostics and whole-SoC millijoules per fresh correction.
+- Defer measured V81 single-transform regressions before graph preparation.
+  Restrict forced final and compute resolve to historical benchmarks and
+  remove non-exact DXC variants from the candidate pool.
+
+- Use Hybrid GPU on eligible single and paired grids in SDR and HDR.
+  Reuse unchanged lighting uploads. Existing models work without conversion.
+- Keep Auto on DX12 Overlap. The dedicated final draw and cadence selector
+  remain timed trials. [See the game and synthetic results](R20_DISPLAY.md).
+- Compare fresh corrections per joule with interleaved bypass measurements.
+  Keep duplicate controls separate from the original baseline and skip
+  previously rejected proposals in the [profile-guided search](R20_PROFILE_GUIDED_ENERGY.md).
+- Test independent DX12 list groups with the opt-in cooperative helper.
+  Report control and candidate timeouts separately. Separate shader routing
+  from display evidence when the overlay event stream is missing.
+  The portable package now includes the required graphics benchmark sources.
+
+### Included in r20 · Team Orders (r16 and r17)
 
 - Measure capture-ready to displayed latency and separate CPU Present,
   pending GPU work and the final display wait. Compare experimental DX12

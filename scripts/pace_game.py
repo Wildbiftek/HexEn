@@ -139,6 +139,12 @@ def verify_submission(session, arm):
             "Unexpected submission path or presentation timeout")
 
 
+def hybrid_grid(preset):
+    """Generalized Hybrid supports ordinary unified single and paired grids."""
+    import re
+    return bool(re.fullmatch(r"(?:1x_\d+|2x_\d+(?:_\d+)?)", preset))
+
+
 def verify_quality(session, compatible):
     """Check the player actually used the selected route throughout the comparison."""
     frames = session["overall"]["overlay_presents_ok"]
@@ -149,7 +155,7 @@ def verify_quality(session, compatible):
             and not session["opaque_fallbacks"] and frames>=20
             and session["opaque_frames"]==(0 if compatible else frames),
             "Unexpected HDR Quality route")
-    gpu = not compatible and session["config"]["preset"]=="2x_320_384"
+    gpu = not compatible and hybrid_grid(session["config"]["preset"])
     h = session["hybrid"]
     require((h["frames"]>=frames and not h["cpu_frames"]) if gpu else not h["frames"],
             "Unexpected Quality compositor")
@@ -391,7 +397,10 @@ def main():
     ap.add_argument("--presentation-probe",action="store_true",help="Log DXGI presentation IDs and media statistics for each Async Present1")
     ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","quality",*RENDERER_TRIALS,*OPAQUE_TRIALS,"compatible","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
                     default=["off","baseline","current"])
+    from scripts.presentation_modes import check_retired_renderers
+    ap.add_argument("--include-retired", action="store_true", help="Allow historical renderer controls")
     args = ap.parse_args()
+    check_retired_renderers(ap, args.arms, args.include_retired)
     args.dx12_queue_trace |= args.dx12_dispatch_probe
     if args.dx12_dispatch_probe and any(a.endswith(("-compute","-adaptive","-backoff","-predict","-overlap"))
                                          for a in args.arms):

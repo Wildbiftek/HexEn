@@ -279,6 +279,11 @@ int main(int argc, char** argv) {
         HRESULT hr_arch = dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch));
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts0{};
         HRESULT hr_opts0 = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts0, sizeof(opts0));
+        // SM 6.2 support and native 16-bit math are independent driver gates.
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_2};
+        HRESULT hr_sm=dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&sm,sizeof(sm));
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4 opts4{};
+        HRESULT hr_opts4=dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4,&opts4,sizeof(opts4));
         D3D12_FEATURE_DATA_D3D12_OPTIONS18 valid{};
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 tier{};
         HRESULT query = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS18, &valid, sizeof(valid));
@@ -289,6 +294,10 @@ int main(int argc, char** argv) {
             {"uma", SUCCEEDED(hr_arch) ? bool(arch.UMA) : false},
             {"cache_coherent_uma", SUCCEEDED(hr_arch) ? bool(arch.CacheCoherentUMA) : false},
             {"tile_based_renderer", SUCCEEDED(hr_arch) ? bool(arch.TileBasedRenderer) : false},
+            {"sm62_query_hr", hex_hr(hr_sm)},
+            {"sm62_supported", SUCCEEDED(hr_sm) && sm.HighestShaderModel>=D3D_SHADER_MODEL_6_2},
+            {"native_16bit_query_hr", hex_hr(hr_opts4)},
+            {"native_16bit_shader_ops", SUCCEEDED(hr_opts4) && opts4.Native16BitShaderOpsSupported},
             {"min_precision_support", SUCCEEDED(hr_opts0) ? int(opts0.MinPrecisionSupport) : -1},
             {"render_passes_valid", SUCCEEDED(query) && valid.RenderPassesValid},
             {"render_passes_tier", SUCCEEDED(support) ? int(tier.RenderPassesTier) : -1},

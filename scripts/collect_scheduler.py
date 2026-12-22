@@ -22,7 +22,7 @@ def build(fixtures=None):
     if fixtures:
         import re
         for name, path in zip(("card", "pulse"), fixtures, strict=True):
-            if not re.fullmatch(name+r"-[0-9a-f]{16}\.exe", path.name):
+            if not re.fullmatch(name+r"-[0-9a-f]{16}(?:-[0-9a-f]{16})?\.exe", path.name):
                 raise ValueError("Unexpected fixture")
             flags.append(f'-DHEXEN_{name.upper()}=L"{path.name}"')
     subprocess.run([COMPILER, "-std=c++17", "-O2", "-static", "-municode", "-D_WIN32_WINNT=0x0A00",

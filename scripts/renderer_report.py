@@ -287,14 +287,44 @@ def records(folder, summary):
     return samples, player
 
 
-def compare(folder, *, overlay_only=False, order=False, session_only=False, source_clock=False):
+def record_final_draw(total, key, draw):
+    """Keep fallback runs visible even if another run dominates the median."""
+    usage = total.setdefault("final_draw", {"runs": [], "active_every_run": True})
+    count = draw["specialized"]
+    share = count / (count + draw["standard"])
+    usage["runs"].append(dict(draw, run=key, specialized_share=round(share, 5)))
+    usage["active_every_run"] &= count > 0
+    return share
+
+
+def routing_metrics(history, h):
+    """Game submissions and internal GPU spans only. No inference about display."""
+    from scripts.dx12_residence import dist, stages
+    source = history["source"]
+    rows = h.get("dx12_queue_ms", [])
+    if not .8 <= source.get("coverage", 0) <= 1.1 or not source.get("submitted") or not rows:
+        raise ValueError("Routing requires measured game submissions and GPU clocks")
+    spans = dist(stages(row, True)["reconstruction"] for row in rows)
+    return dict(source_submit_fps=source["submitted"]["fps"],
+                source_submit_p99_ms=source["submitted"]["intervals"]["p99"],
+                reconstruction_p50_ms=spans["p50"], reconstruction_p95_ms=spans["p95"])
+
+
+def compare(folder, *, overlay_only=False, order=False, session_only=False, source_clock=False,
+            routing_only=False):
     summary = load(folder/"summary.json")
+    if routing_only and (not isinstance(summary, list) or overlay_only or order or session_only or source_clock):
+        raise ValueError("Use routing-only by itself on paired game runs")
     if source_clock and not isinstance(summary,dict):
         raise ValueError("Source gap analysis requires synthetic DX11 traces")
     if order and (overlay_only or not isinstance(summary,list)):
         raise ValueError("Render order requires paired game traces")
     samples, player = records(folder,summary)
+    if routing_only and {arm for arm, _ in samples} != {
+            "dx12-direct-clock-overlap", "dx12-direct-clock-adaptive-final-overlap"}:
+        raise ValueError("Routing requires matching Overlap and adaptive shader runs")
     common = None
+    checksum = None
     values = {}
     totals = {}
     for arm,key in samples:
@@ -303,8 +333,13 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
         h = info["hybrid"]
         overall = info["overall"]
         gate = info["live_stages_ms"]["admission"]
+        # Resolve includes three extra cross-queue handoff markers. The
+        # original ten columns are common to both instrumented renderers.
+        width=len((h.get("dx12_queue_ms") or [[]])[0])
+        if width==13 and info.get("resolve_compute"):
+            width=10
         scope = (info["hardware"],info["resolution"],info["config"],info["pipeline_key"],
-                 info.get("camera_fov",0),info["capture"]["actual"],len((h.get("dx12_queue_ms") or [[]])[0]),
+                 info.get("camera_fov",0),info["capture"]["actual"],width,
                  info.get("capture_clock",False))
         if (common is not None and scope != common) or info["capture"]["retries"]:
             raise ValueError("Mixed environment, capture or pipeline settings")
@@ -314,7 +349,8 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
         hz = info["qpc_frequency"]
         if history["qpc_window"] != [lo+hz,hi-3*hz] or history["qpc_frequency"] != hz:
             raise ValueError("Display interval does not belong to measured session")
-        row = display_metrics(history,synthetic=isinstance(summary,dict),overlay_only=overlay_only)
+        row = routing_metrics(history, h) if routing_only else display_metrics(
+            history, synthetic=isinstance(summary, dict), overlay_only=overlay_only)
         if isinstance(summary,dict) and not overlay_only:
             # The fixture maintains its own Present-return clock even if
             # Windows omits occluded source events. Keep the clocks separate.
@@ -332,9 +368,14 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
         values.setdefault(arm,[]).append(row)
         total = totals.setdefault(arm,dict(timeouts=0, admission_fallbacks=0, dropped=0,
                                           direct_inputs=0, copied_input_bytes=0))
+        if info.get("adaptive_final"):
+            row["specialized_share"] = record_final_draw(total, key, h["final_draw"])
         total["timeouts"] += gate["timeouts"]
         total["admission_fallbacks"] += gate["fallback"]
-        total["dropped"] += history["overlay"]["dropped"]
+        if routing_only:
+            total["dropped"] = None
+        else:
+            total["dropped"] += history["overlay"]["dropped"]
         total["direct_inputs"] += h.get("direct_inputs",0)
         total["copied_input_bytes"] += h["dx12_input_bytes"]
         if info.get("adaptive_proxy"):
@@ -356,7 +397,7 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
                 total[field]=total.get(field,0)+h[field]
         if order and not info.get("capture_clock"):
             raise ValueError("Render order requires capture clocks")
-        if info.get("capture_clock"):
+        if info.get("capture_clock") and not routing_only:
             timing=capture_metrics(info,folder/(key+".overlay.csv"),
                                    source_path=folder/(key+".csv") if order else None,
                                    gap_path=folder/(key+".source.csv") if source_clock else None)
@@ -365,10 +406,17 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
                     total[name]=total.get(name,0)+timing[name]
             if isinstance(summary,dict) and summary.get("pulse") and not session_only:
                 pressure=load(folder/(key+".pulse.json"))
-                if (pressure["copies"]+pressure["dispatches"] != summary["pulse"] or
+                if (pressure["copies"]+pressure["dispatches"]+pressure.get("draws",0) != summary["pulse"] or
+                        pressure.get("graphics_chunks",0)!=summary.get("graphics_chunks",0) or
+                        pressure.get("draws",0)!=(32 if summary.get("graphics_chunks") else 0) or
                         pressure["dispatches"] != summary["shader"] or pressure["batches"]<=0 or
                         pressure.get("flush16",False)!=summary.get("flush16",False)):
                     raise ValueError("Mixed workloads")
+                if pressure.get("draws"):
+                    current = pressure.get("graphics_checksum")
+                    if not current or (checksum is not None and checksum != current):
+                        raise ValueError("Different producer output")
+                    checksum = current
                 # Bucket by Present time, including frames displayed after load ends.
                 hot=capture_metrics(info,folder/(key+".overlay.csv"),pulse=pressure)
                 seconds=(pressure["end"]-pressure["start"])/hz
@@ -412,11 +460,33 @@ def compare(folder, *, overlay_only=False, order=False, session_only=False, sour
         metrics[arm] = {k:round(median(r[k] for r in rows),3) if all(r[k] is not None for r in rows)
                         else None for k in rows[0]}
     return dict(source="game" if isinstance(summary,list) else "synthetic",player=player,overlay_only=overlay_only,
-                session_only=session_only,rounds=len(samples)//len(metrics),median_of_runs=metrics,totals=totals,installable=False)
+                routing_only=routing_only,session_only=session_only,rounds=len(samples)//len(metrics),median_of_runs=metrics,totals=totals,installable=False)
 
 
+GRAPHICS_GROUPS = {"gfx-one":1,"gfx-four":4,"gfx-sixteen":16}
 SHADER_GROUPS = ("shader","shader-pair","shader-one")
 PRODUCERS = ("bandwidth","bandwidth-flush","bandwidth-slices","bandwidth-fine")
+
+
+DROP_PHASES = ("drops_before", "drops_during", "drops_after")
+
+
+def drop_phases(rows, history, burst):
+    """Classify by submission time. Preserve all drops in the release gate."""
+    lo, hi = history["qpc_window"]
+    start, end = burst["start"], burst["end"]
+    if not lo <= start < end <= hi or burst["frequency"] != history["qpc_frequency"]:
+        raise ValueError("Incompatible pressure clock")
+    counts = dict.fromkeys(DROP_PHASES, 0)
+    for row in rows:
+        at = int(row["present_start_qpc"])
+        if lo <= at < hi and row["dropped"] == "1":
+            if int(row["qpc_frequency"]) != burst["frequency"]:
+                raise ValueError("Mismatched drop clock")
+            counts[DROP_PHASES[bisect.bisect_right((start, end), at)]] += 1
+    if sum(counts.values()) != history["overlay"]["dropped"]:
+        raise ValueError("Drop count differs from display history")
+    return counts
 
 
 def producer_report(folder):
@@ -432,6 +502,11 @@ def producer_report(folder):
         if lane not in ("main","async","both") or "pulse_exe" not in study:
             raise ValueError("Invalid Vulkan measurement scope")
         scenes=[s for s in GROUPS if lane=="both" or s.startswith("vk-"+lane+"-")]
+    checksum=None
+    if study.get("graphics_sweep"):
+        if "vulkan" in study or "pulse_exe" not in study:
+            raise ValueError("Invalid DX12 graphics study")
+        scenes=tuple(GRAPHICS_GROUPS)
     if "duel" in study:
         if study["duel"] not in scenes[1:]:
             raise ValueError("Unsupported producer policy")
@@ -472,7 +547,16 @@ def producer_report(folder):
                 vk_key=key
             elif burst.get("vulkan"):
                 raise ValueError("Unexpected Vulkan evidence")
-            if (burst["shader_group"]!=scene or burst["dispatches"]!=4 or burst["copies"]
+            draws=32 if study.get("graphics_sweep") else 0
+            if burst.get("cooperative_lists",False)!=study.get("cooperative_lists",False):
+                raise ValueError("Mixed command list layouts")
+            if draws:
+                current_sum=burst.get("graphics_checksum")
+                if not current_sum or (checksum is not None and checksum!=current_sum):
+                    raise ValueError("Different producer output")
+                checksum=current_sum
+            if (burst["shader_group"]!=scene or burst["dispatches"]!=(0 if draws else 4) or burst["copies"]
+                    or burst.get("draws",0)!=draws or burst.get("graphics_chunks",0)!=GRAPHICS_GROUPS.get(scene,0)
                     or burst["batches"]<=0 or burst["frequency"]!=hz
                     or not 5*hz<=burst["end"]-burst["start"]<=6*hz):
                 raise ValueError("Mismatched shader workload")
@@ -492,17 +576,21 @@ def producer_report(folder):
                             tail_ms=timing["display_tail"]["p95"],
                             ready_ms=timing["ready_to_display"]["p95"]))
         if burst:
+            with path.with_suffix(".overlay.csv").open(encoding="utf-8-sig", newline="") as fp:
+                samples[-1].update(drop_phases(csv.DictReader(fp), history, burst))
             seconds=(burst["end"]-burst["start"])/hz
-            samples[-1].update(pulse_fps=timing["displayed"]/seconds,dispatches_s=4*burst["batches"]/seconds)
+            samples[-1]["pulse_fps"]=timing["displayed"]/seconds
+            samples[-1]["draws_s" if draws else "dispatches_s"]=(draws or 4)*burst["batches"]/seconds
     consistent=len(modes)==1 and "unknown" not in modes
     summary={}
     if consistent:
         for scene in scenes:
             rows=[r for r in samples if r["scene"]==scene]
+            counters = ("timeouts", "dropped") + (DROP_PHASES if "pulse_exe" in study else ())
             summary[scene]={k:round(median(r[k] for r in rows),3)
-                            for k in rows[0] if k not in ("scene","trial","modes","timeouts","dropped")
+                            for k in rows[0] if k not in ("scene","trial","modes",*counters)
                             and all(r[k] is not None for r in rows)}
-            for k in ("timeouts","dropped"):
+            for k in counters:
                 summary[scene][k]=sum(r[k] for r in rows)
     return dict(common_mode=consistent,vulkan_key=vk_key,samples=samples,summary=summary,installable=False)
 
@@ -512,6 +600,8 @@ if __name__ == "__main__":
     parser.add_argument("folder",type=Path)
     parser.add_argument("--overlay-only",action="store_true",
                         help="Exclude all source performance metrics when the covered game history is incomplete")
+    parser.add_argument("--routing-only",action="store_true",
+                        help="Game shader routing and GPU clocks only, without display claims")
     parser.add_argument("--source-gaps",action="store_true",
                         help="Check long capture gaps against synthetic DX11 source submissions")
     parser.add_argument("--session-only",action="store_true",
@@ -520,10 +610,10 @@ if __name__ == "__main__":
                         help="Correlate slow overlay frames with game render completions")
     args=parser.parse_args()
     if (args.folder/"producer.json").is_file():
-        if args.source_gaps or args.render_order or args.session_only:
+        if args.source_gaps or args.render_order or args.session_only or args.routing_only:
             parser.error("Producer studies use source Present returns and full overlay timing")
         report=producer_report(args.folder)
     else:
         report=compare(args.folder,overlay_only=args.overlay_only,order=args.render_order,
-                       session_only=args.session_only,source_clock=args.source_gaps)
+                       session_only=args.session_only,source_clock=args.source_gaps,routing_only=args.routing_only)
     print(json.dumps(report,indent=2,allow_nan=False))

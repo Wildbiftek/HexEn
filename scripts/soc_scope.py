@@ -59,17 +59,20 @@ def rank(report, control):
             b=base[i]
             keys=["ready_ms","target_fps","target_p99_ms","displayed_fps","gap_p99_ms",
                   "age_ms","fresh","soc_w"]
-            if "dispatches_s" in b:
-                keys.extend(("dispatches_s","pulse_fps"))
+            rate="draws_s" if "draws_s" in b else "dispatches_s"
+            if rate in b:
+                keys.extend((rate,"pulse_fps"))
             if any(not isinstance(r.get(k),(int,float)) or not math.isfinite(r[k]) or r[k]<=0
                    for r in (b,c) for k in keys):
                 losses.add("incomplete metrics")
                 continue
-            if c["timeouts"] or b["timeouts"]:
-                losses.add("timeout")
+            if b["timeouts"]:
+                losses.add("control timeout")
+            if name != control and c["timeouts"]:
+                losses.add("candidate timeout")
             if c["target_fps"]<.97*b["target_fps"] or c["target_p99_ms"]>1.10*b["target_p99_ms"]+1:
                 losses.add("source pacing")
-            if "dispatches_s" in b and c["dispatches_s"]<.95*b["dispatches_s"]:
+            if rate in b and c[rate]<.95*b[rate]:
                 losses.add("competing workload")
             if c["displayed_fps"]<.97*b["displayed_fps"] or c.get("pulse_fps",1)<.97*b.get("pulse_fps",1) or \
                     c["gap_p99_ms"]>1.10*b["gap_p99_ms"]+1 or c["dropped"]>b["dropped"]+2:
@@ -103,6 +106,8 @@ def screen(folder):
                candidates=sorted(result["summary"]),workload=control,vulkan=result["vulkan_key"],lane=study.get("vulkan"),
                player=study["player"],producer=study["fixture"],pulse=study.get("pulse_exe"),
                queue_trial=study.get("queue_trial"),seconds=study["seconds"],traced=study["traced"],modes=sorted(result["samples"][0]["modes"]))
+    if study.get("cooperative_lists"):
+        scope["cooperative_lists"]=True
     decision=rank(result,control)
     return dict(scope=scope,key=fingerprint(scope),**decision,metrics=result["summary"],
                 installable=False,rounds=study["rounds"],seconds=study["seconds"])
@@ -279,6 +284,8 @@ def hybrid_report(folder):
         for cand in pair["candidates"]:
             cand_runs=trials[cand]
             reasons=set()
+            if cand in {"dxc16", "dxc32", "dxc-final"}:
+                reasons.add("retired DXC comparison only")
             gains=[]
             for b,t in zip(base_runs,cand_runs):
                 if t["identity_diffs"] or t["nonfinite"] or t["readback_diffs"]:
