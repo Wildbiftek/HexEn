@@ -15,6 +15,8 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
+import warnings
 import zipfile
 import numpy as np
 from PIL import Image
@@ -22,6 +24,14 @@ from PIL import Image
 from nrprobe import offline as o
 from nrprobe.assets import IDENTITIES, StageView, expected_sizes
 from nrprobe.image_features import decode_lift
+
+
+KNOWN_WEIGHT_RESOURCE_SHA256: dict[str, dict[str, str]] = {
+    "preset-b": {
+        "f743e8eb320f42bc9bdc992ee2bf51f7bb7c8688ced4ecf5ce6807ec4eef7962": "310.9.16.0",
+    },
+    "preset-a": {},
+}
 
 
 class DLSS5FormatError(ValueError):
@@ -44,6 +54,8 @@ def _sha256(data: bytes | memoryview) -> str:
 
 class StaticPEReader:
     """Minimal data-only PE32+ resource parser (never executes or loads code)."""
+
+    MAX_RESOURCE_ENTRIES = 4096
 
     def __init__(self, data: bytes):
         self.data = data
@@ -76,20 +88,32 @@ class StaticPEReader:
                 return s["file_offset"] + delta
         raise DLSS5FormatError(f"PE RVA {rva:#x} (size={size}) not backed by any section.")
 
-    def list_resources(self) -> list[dict]:
+    def list_resources(self, *, max_entries: int = MAX_RESOURCE_ENTRIES) -> list[dict]:
         if not self.resource_rva or not self.resource_size:
             return []
         root_off = self.rva_to_offset(self.resource_rva, self.resource_size)
         tree = _checked(self.data, root_off, self.resource_size)
         out: list[dict] = []
         active: set[int] = set()
+        visited_entries = 0
 
         def walk(rel: int, path: list[str]) -> None:
+            nonlocal visited_entries
             if rel in active or len(path) > 8:
                 raise DLSS5FormatError("Malformed cyclic PE resource directory.")
             active.add(rel)
             named, by_id = _unpack("<HH", tree, rel + 12)
-            for i in range(named + by_id):
+            total_entries = named + by_id
+            if visited_entries + total_entries > max_entries:
+                raise DLSS5FormatError(
+                    f"PE resource directory entry limit exceeded ({max_entries} max entries)."
+                )
+            for i in range(total_entries):
+                visited_entries += 1
+                if visited_entries > max_entries:
+                    raise DLSS5FormatError(
+                        f"PE resource directory entry limit exceeded ({max_entries} max entries)."
+                    )
                 name_val, child = _unpack("<II", tree, rel + 16 + 8 * i)
                 if name_val & 0x80000000:
                     off = name_val & 0x7FFFFFFF
@@ -256,6 +280,19 @@ def load_dlss5_view(
         else:
             resolved_preset = req_preset
         view = StageView(src_path, resolved_preset)
+        src_meta = mf.get("source", {})
+        id_meta = mf.get("identity", {})
+        res_sha = src_meta.get("resourceSha256")
+        known_ver = KNOWN_WEIGHT_RESOURCE_SHA256.get(resolved_preset, {}).get(res_sha) if res_sha else None
+        if res_sha:
+            res_sha_known = src_meta.get("resourceSha256Known")
+            if res_sha_known is None:
+                res_sha_known = known_ver is not None
+        else:
+            res_sha_known = None
+        resolved_model_version = id_meta.get("model_version") or known_ver
+        if not resolved_model_version and res_sha:
+            resolved_model_version = f"unknown ({res_sha[:12]})"
         meta = {
             "source_kind": "extracted_dir",
             "source_path": str(src_path),
@@ -263,6 +300,9 @@ def load_dlss5_view(
             "payload_bytes": view.report["payload_bytes"],
             "preset": resolved_preset,
             "resource": IDENTITIES[resolved_preset]["resource"],
+            "resource_sha256": res_sha,
+            "resource_sha256_known": res_sha_known,
+            "model_version": resolved_model_version,
             "blocks": IDENTITIES[resolved_preset]["blocks"],
             "tensors": IDENTITIES[resolved_preset]["tensors"],
         }
@@ -301,6 +341,20 @@ def load_dlss5_view(
     res = avail_presets[resolved_preset]
     blob = _checked(raw_dll, res["file_offset"], res["size"])
     res_sha = _sha256(blob)
+    known_ver = KNOWN_WEIGHT_RESOURCE_SHA256.get(resolved_preset, {}).get(res_sha)
+    res_sha_known = known_ver is not None
+    if res_sha_known:
+        resolved_model_version = known_ver
+        res_warn = None
+    else:
+        resolved_model_version = f"unknown ({res_sha[:12]})"
+        res_warn = (
+            f"Unrecognized {resolved_preset} weight-resource SHA-256 {res_sha} for '{res_name}' "
+            f"in {src_label}; extracting without blocking and omitting fixed model_version "
+            f"{ident['model_version']!r}."
+        )
+        warnings.warn(res_warn, UserWarning, stacklevel=2)
+        print(f"[dlss5] WARNING: {res_warn}", file=sys.stderr, flush=True)
     records = parse_weight_envelope(blob)
     expected = expected_sizes(resolved_preset)
     if len(records) != len(expected):
@@ -366,7 +420,12 @@ def load_dlss5_view(
                 }
             )
         manifest = {
-            "identity": {k: ident[k] for k in ("model_version", "model_preset", "resource")},
+            "identity": {
+                "model_version": resolved_model_version,
+                "model_version_known": res_sha_known,
+                "model_preset": ident["model_preset"],
+                "resource": ident["resource"],
+            },
             "totals": {
                 "blockCount": ident["blocks"],
                 "tensorCount": len(tensors_meta),
@@ -378,6 +437,8 @@ def load_dlss5_view(
                 "resource": res_name,
                 "resourceByteLength": len(blob),
                 "resourceSha256": res_sha,
+                "resourceSha256Known": res_sha_known,
+                **({"resourceSha256Warning": res_warn} if res_warn else {}),
             },
             "stages": stages_meta,
             "tensors": tensors_meta,
@@ -390,6 +451,9 @@ def load_dlss5_view(
         "dll_sha256": dll_sha,
         "resource": res_name,
         "resource_sha256": res_sha,
+        "resource_sha256_known": res_sha_known,
+        **({"resource_sha256_warning": res_warn} if res_warn else {}),
+        "model_version": resolved_model_version,
         "payload_bytes": sum(r["payload_size"] for r in records),
         "preset": resolved_preset,
         "available_presets": sorted(avail_presets.keys()),

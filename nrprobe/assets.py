@@ -50,8 +50,14 @@ def validate(directory,preset,manifest_sha256=None):
     if m['totals']['blockCount']!=ident['blocks'] or len(m['tensors'])!=ident['tensors'] or m['totals']['tensorCount']!=ident['tensors']:
         raise ValueError('wrong model topology/tensor count')
     if m['source']['resource']!=ident['resource']:raise ValueError('resource/preset identity mismatch')
-    if 'identity' in m and any(m['identity'].get(k)!=ident[k] for k in ('model_version','model_preset','resource')):
-        raise ValueError('manifest identity disagrees with selected model')
+    if 'identity' in m:
+        id_obj = m['identity']
+        if any(id_obj.get(k) != ident[k] for k in ('model_preset', 'resource')):
+            raise ValueError('manifest identity disagrees with selected model')
+        mv = id_obj.get('model_version')
+        allow_unknown = (m.get('source', {}).get('resourceSha256Known') is False and isinstance(mv, str) and mv.startswith('unknown'))
+        if mv != ident['model_version'] and not allow_unknown:
+            raise ValueError('manifest identity disagrees with selected model')
     if len(m['stages'])!=11:raise ValueError('expected eleven encoder/bottleneck/decoder stage files')
     expected=expected_sizes(preset)
     if len(expected)!=ident['tensors']:raise AssertionError('internal tensor schema incomplete')

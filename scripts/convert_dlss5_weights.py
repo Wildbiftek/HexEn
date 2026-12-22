@@ -807,6 +807,9 @@ def export_unified_bundle(
         "wbits_vit": wbits_vit,
         "wbits_512": eff_wbits_512,
         "default_preset": default_preset,
+        "model_version": clean_prov.get("model_version"),
+        "resource_sha256": clean_prov.get("resource_sha256"),
+        "resource_sha256_known": clean_prov.get("resource_sha256_known"),
         "provenance": clean_prov,
         "calibration": {
             "mode": calib_mode,
