@@ -4674,7 +4674,7 @@ struct AsyncTeacherRunner {
     hexen::RefreshPhase phase;
     uint64_t advance_pending_seq(double capture_ms = 0.0) {
         ++pending_seq;
-        abort_gate.note_submit(pending_seq, capture_ms);
+        abort_gate.note_submit(pending_seq, capture_ms, pending_preset);
         return pending_seq;
     }
     void stamp_pending(double capture,double source,hexen::PairPolicy policy) {
@@ -5371,12 +5371,13 @@ struct AsyncTeacherRunner {
                                                   !verify_checksums.load(std::memory_order_relaxed);
                     const uint64_t job_target_gen = st.target_generation.load(std::memory_order_relaxed);
                     auto should_abort_partition = [&]() -> bool {
+                        const int req_preset = abort_gate.current_requested_preset();
                         return hexen::should_abort_partition_job(
                             allow_part_abort,
                             st.stop.load(std::memory_order_relaxed),
                             st.target_generation.load(std::memory_order_relaxed),
                             job_target_gen,
-                            st.live_preset(),
+                            req_preset >= 0 ? req_preset : st.live_preset(),
                             pidx,
                             consumed_seq,
                             abort_gate);
@@ -8373,6 +8374,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const int xm_now = lens_only ? 0 : st.xray_mode.load(std::memory_order_relaxed);
                         const bool hg_now = st.hud_guard.load(std::memory_order_relaxed);
                         const int pr_now=requested_preset(lens_only);
+                        if (pipe.started && st.needs_frames()) pipe.abort_gate.note_requested_preset(pr_now);
                         const bool sync_cur = st.sync_mode.load(std::memory_order_relaxed);
                         const int passes_cur=requested_passes(lens_only);
                         if (prev_src_sig.empty() ||
@@ -9428,6 +9430,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int wp_mode_cur = std::clamp(st.white_point_mode.load(std::memory_order_relaxed), 0, 2);
                     const int wp_pct_cur = std::clamp(st.white_point_pct.load(std::memory_order_relaxed), 70, 150);
                     const int active_preset_cur=requested_preset(lens_only);
+                    if (pipe.started) pipe.abort_gate.note_requested_preset(active_preset_cur);
                     std::string active_preset_tag =
                         (hex.is_unified && active_preset_cur >= 0 && active_preset_cur < int(hex.unified_presets.size()))
                             ? hex.unified_presets[size_t(active_preset_cur)].id

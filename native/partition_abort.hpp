@@ -14,11 +14,23 @@ struct PartitionAbortGate {
     std::atomic<uint64_t> cut_valid_from_seq{0};
     std::atomic<uint64_t> latest_submitted_seq{0};
     std::atomic<double> latest_submitted_capture_ms{0.0};
+    std::atomic<int> requested_preset{-1};
 
     // Display-thread-only state tracking which published disp_seq triggered a cut.
     uint64_t last_cut_disp_seq = kNoDispSeq;
 
-    void note_submit(uint64_t seq, double capture_ms = 0.0) {
+    void note_requested_preset(int preset) {
+        if (preset >= 0) {
+            requested_preset.store(preset, std::memory_order_release);
+        }
+    }
+
+    int current_requested_preset() const {
+        return requested_preset.load(std::memory_order_acquire);
+    }
+
+    void note_submit(uint64_t seq, double capture_ms = 0.0, int preset = -1) {
+        note_requested_preset(preset);
         if (capture_ms > 0.0) {
             latest_submitted_capture_ms.store(capture_ms, std::memory_order_release);
         }
@@ -78,6 +90,7 @@ struct PartitionAbortGate {
         reset_cut_tracking();
         latest_submitted_seq.store(0, std::memory_order_release);
         latest_submitted_capture_ms.store(0.0, std::memory_order_release);
+        requested_preset.store(-1, std::memory_order_release);
     }
 };
 

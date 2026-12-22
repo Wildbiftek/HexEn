@@ -578,6 +578,27 @@ int main() {
         worker.join();
     }
 
+    // Item 3: Effect OFF + Lens OPEN with live_preset=1x_640 (4) submitting lens_preset=2x_384_640 (5)
+    // must compare against requested_preset (5), never st.live_preset() (4).
+    {
+        hexen::PartitionAbortGate lens_gate;
+        const int live_preset_1x_640 = 4;
+        const int lens_preset_2x_384_640 = 5;
+        lens_gate.note_requested_preset(lens_preset_2x_384_640);
+        lens_gate.note_submit(1, 100.0, lens_preset_2x_384_640);
+        const int cmp_preset = lens_gate.current_requested_preset() >= 0
+            ? lens_gate.current_requested_preset()
+            : live_preset_1x_640;
+        assert(cmp_preset == lens_preset_2x_384_640);
+        assert(hexen::should_abort_partition_job(
+            true, false, 1, 1, cmp_preset, lens_preset_2x_384_640, 1, lens_gate) == false);
+
+        // Changing requested preset to 1x_384 (2) aborts the in-flight 2x_384_640 job.
+        lens_gate.note_requested_preset(2);
+        assert(hexen::should_abort_partition_job(
+            true, false, 1, 1, lens_gate.current_requested_preset(), lens_preset_2x_384_640, 1, lens_gate) == true);
+    }
+
     std::printf("PARTITION_ABORT_GATE_PASS\n");
     return 0;
 }
