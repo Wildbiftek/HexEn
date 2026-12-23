@@ -96,11 +96,11 @@ def _run_render_batch(exe: Path, bundle: Path, spec: dict, threads: int) -> dict
 
 
 def _run_sustained_arm(exe: Path, bundle: Path, frames_list: Path, out_json: Path,
-                       seconds: int, threads: int, extra_args: list[str]) -> dict:
+                       seconds: int, threads: int, extra_args: list[str], preset: str = "2x_320_384") -> dict:
     env = _htp_env()
     cmd = [
         str(exe), "--config", str(bundle), "--threads", str(threads),
-        "--preset", "2x_320_384", "--boost", "1.35", "--no-synth-pan",
+        "--preset", preset, "--boost", "1.35", "--no-synth-pan",
         "--warmup-seconds", "2", "--session-seconds", str(seconds),
         "--session-log", str(out_json),
         "--bench-sustained-replay", str(frames_list),
@@ -117,6 +117,7 @@ def main() -> int:
     ap.add_argument("--replay-dir", type=Path, default=ROOT / "results" / "probes" / "exp2_async_zerocopy" / "sustained_ab" / "replay_frames")
     ap.add_argument("--seconds", type=int, default=12)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--preset", type=str, default="2x_320_384")
     ap.add_argument("--out", type=Path, default=ROOT / "results" / "probes" / "visual_quality_pass" / "async_flicker_benchmark.json")
     args = ap.parse_args()
 
@@ -129,7 +130,7 @@ def main() -> int:
 
     report: dict = {
         "bundle": str(bundle.relative_to(ROOT)),
-        "preset": "2x_320_384",
+        "preset": args.preset,
         "resolution": [W, H],
         "source_frame": replay_files[0].name,
     }
@@ -177,7 +178,7 @@ def main() -> int:
         def make_job(name: str, paths: list[Path], **opts) -> dict:
             return {
                 "name": name,
-                "preset": "2x_320_384",
+                "preset": args.preset,
                 "boost": 1.35,
                 "strength_pct": 100,
                 "temporal": 0.30,
@@ -352,7 +353,7 @@ def main() -> int:
         for aname, flags in sustained_arms.items():
             print(f"[bench] Running sustained live-V81 replay arm: {aname} ({args.seconds}s)...", flush=True)
             oj = tmp / f"{aname}.json"
-            srep = _run_sustained_arm(exe, bundle, frames_list, oj, args.seconds, args.threads, flags)
+            srep = _run_sustained_arm(exe, bundle, frames_list, oj, args.seconds, args.threads, flags, preset=args.preset)
             ov = srep.get("overall", {})
             ah = srep.get("async_handoff", {})
             pc = srep.get("process_cpu", {})
