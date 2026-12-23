@@ -23,33 +23,37 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r25 · SPLIT TIMES](docs/R25_RELEASE.md)**
+**[GRAND PRIX r26 · SLIPSTREAM](docs/R26_RELEASE.md)**
 
 ```text
-    ░▒▓█  H E X E N   /   S T A G E   2 5  █▓▒░
-       __       __                    ▄▀▄▀▄▀▄
-   ___/  \_____/  \___    » » »       ▀▄▀▄▀▄▀
-  /___  SPLIT TIMES  _\               ┃
-     (◎)─────────(◎)                  ┃
-  ────────────────────────────────────╂──────
-   ADRENO     HEXAGON     SWAP CHAIN  ┃ DISPLAY
+      ░▒▓█  H E X E N    /    S T A G E  2 6  █▓▒░
+               __                         ▄▀▄▀▄▀▄
+    __  ___ __/  \____     __/  \____     ▀▄▀▄▀▄▀
+   ~~  /___ SLIPSTREAM\   /___  26 __\       ┃
+        (O)--------(O)     (O)----(O)        ┃
+   ═══╤═════════╤═════════╤═════════╤═════════╪═══
+     REAL       ·      PREDICTED    ·       REAL
 ```
 
-**“We made the frame, chief!”**
+**“Chief, the game’s doing thirty.”**
 
-**“Lovely. Did anybody see it?”**
+**“Excellent. The screen’s doing a hundred and twenty. Put a car in the gap.”**
 
-Welcome to Lap 25. In the [Vulkan Framewarp lab](docs/R25_FRAMEWARP.md),
-Adreno reads the road from three original frames while Hexagon works on
-the lighting. Two motion matchers get the same corner, the same tyres and
-the same stopwatch. The timing tower counts an extra frame only when
-Windows confirms it reached the screen.
+Four refreshes per game frame. Oryon reads the bend, Hexagon lights the
+track and Adreno slips a predicted view into the middle. The pit crew
+checks that the real frame made it to the screen first. Yellow flag on
+the GPU? Stay in line.
 
-**[DOWNLOAD r25 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r25)** · [Previous release · r24 Clean Air](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261222-r24)
+**[DOWNLOAD r26 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r26)** · [Previous release · r25 Split Times](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r25)
 
-**The portable player keeps the r24 setup.** Extract into a fresh folder and
-copy your existing `models` folder across. Framewarp is a separate developer
-build. The portable player needs no Vulkan SDK or game add-on.
+**[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible 30 FPS pans on the
+tested X2-90, 120 Hz HDR setup. [Our generated test](docs/R26_SLIPSTREAM.md#final-player-measurements)
+went from **30.0 to 57.9 displayed images per second**. The game still runs at 30.
+Clair Obscur and Skyrim SE hit the power guard, so Auto skipped the extra draws.
+Press **Insert → Motion → Framewarp** to switch it off.
+
+Extract into a fresh folder and copy your existing `models` folder across.
+No Vulkan SDK or game add-on needed.
 
 **DX12 Overlap** lets Hexagon get to work on the next lighting correction while the swap chain is busy. On eligible X2 SDR and HDR windows, **Output Auto** does the shifting for you. Press **Insert → System** to see what's actually running. Click a stage on the [new pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel) to tune it.
 

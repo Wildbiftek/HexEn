@@ -155,6 +155,9 @@ struct PanelHooks {
     std::function<void(hexen::Rate)> set_rate;
     std::function<int()> camera_fov;
     std::function<void()> cycle_camera;
+    std::function<bool()> can_framewarp, framewarp;
+    std::function<void()> toggle_framewarp;
+    std::function<std::string()> framewarp_status;
     std::function<bool()> can_auto_output,can_frame_gen,can_hdr;
     std::function<bool()> can_refine, refine_tiles;
     std::function<void()> toggle_tiles;
@@ -549,7 +552,7 @@ private:
     enum class BtnKind {
         Close, InputHistory, Navigate, Dashboard,
         ToggleMini,
-        Compact, FoldStrip, DockLens, Raise, StepPreset, CurrentPreset, Presets, Image, Capture, CaptureAction, WindowInterval,
+        Compact, FoldStrip, HideLens, DockLens, Raise, StepPreset, CurrentPreset, Presets, Image, Capture, CaptureAction, WindowInterval,
         Slider, ResetImage, StoreImage, RestoreImage,
         Fovea, Foveation, SingleMode, PairMode, PreviewInput, Outline, ResetFocus,
         Models, ModelPage,
@@ -613,6 +616,7 @@ private:
         y_footer_+=grip_h;
         panel_h_+=grip_h;
         buttons_.push_back({{10,grip_top+1,68,grip_top+grip_h-1},BtnKind::Raise,0,"Raise",""});
+        if(!(folded_&1)) buttons_.push_back({{panel_w_-114,grip_top+1,panel_w_-71,grip_top+grip_h-1},BtnKind::HideLens,0,"Fold",""});
         if(!(folded_&1)) buttons_.push_back({{panel_w_-68,grip_top+1,panel_w_-10,grip_top+grip_h-1},BtnKind::DockLens,0,
                                              lens_.docked?"Float":"Dock",""});
     }
@@ -1007,6 +1011,9 @@ private:
                 if (hooks_.set_mini) hooks_.set_mini(nm);
                 return;
             }
+            case BtnKind::HideLens:
+                if(!(folded_&1)) toggle_strip(1);
+                return;
             case BtnKind::FoldStrip:
                 toggle_strip(b.param,true);
                 return;
@@ -1375,6 +1382,8 @@ private:
         if (page_==BtnKind::Capture && hooks_.get_stall && hooks_.get_stall()) signature+="|stall";
         if(hooks_.can_auto_output && !hooks_.can_auto_output()) signature+="|limited";
         if(hooks_.can_frame_gen && !hooks_.can_frame_gen()) signature+="|noSyncGen";
+        if(hooks_.can_framewarp && hooks_.can_framewarp())
+            signature+=hooks_.framewarp()?"|warpAuto":"|warpOff";
         if(capture_tiles_layout_ && hooks_.refine_tiles && hooks_.refine_tiles()) signature+="|tileNet";
         if(hooks_.can_hdr && !hooks_.can_hdr()) signature+="|noHDR";
         if (page_==BtnKind::Capture && hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
@@ -1576,14 +1585,16 @@ private:
         const int grip_mid=grip_top+grip_h/2;
         keycap(dc,{8,grip_top,panel_w_-8,grip_top+grip_h},RGB(38,47,65),RGB(98,117,145));
         const int left_end=parked_?73:15;
-        const int right_end=panel_w_-((folded_&1)?15:73);
+        const int right_end=panel_w_-((folded_&1)?15:119);
+        const int grip_center=compact_ && !(folded_&1)?(73+right_end)/2:mid;
+        const int grip_half=compact_ && !(folded_&1)?29:52;
         for(int y:{grip_mid-5,grip_mid-1,grip_mid+3}) {
-            for(auto range:{std::pair{left_end,mid-52},std::pair{mid+52,right_end}}) {
+            for(auto range:{std::pair{left_end,grip_center-grip_half},std::pair{grip_center+grip_half,right_end}}) {
                 bar({range.first,y,range.second,y+1},RGB(12,18,28));
                 bar({range.first,y+1,range.second,y+2},RGB(94,111,135));
             }
         }
-        text({mid-52,grip_top,mid+52,grip_top+grip_h},L"DRAG TO MOVE",font_display_,RGB(219,233,248),DT_CENTER);
+        text({grip_center-grip_half,grip_top,grip_center+grip_half,grip_top+grip_h},grip_half==29?L"DRAG":L"DRAG TO MOVE",font_display_,RGB(219,233,248),DT_CENTER);
         for(int i=0;i<4;++i) {
             int x=i<2?7:panel_w_-10;
             int y=i%2?panel_h_-13:37+grip_h;
@@ -1838,7 +1849,7 @@ private:
                 DrawTextW(dc,(std::to_wstring(v)+L"%").c_str(),-1,&value,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
                 continue;
             }
-            if(b.kind==BtnKind::Raise || b.kind==BtnKind::DockLens) {
+            if(b.kind==BtnKind::Raise || b.kind==BtnKind::DockLens || b.kind==BtnKind::HideLens) {
                 keycap(dc,b.rc,hov?RGB(51,84,107):RGB(28,47,69),RGB(79,117,145));
                 text(b.rc,to_wide(label),font_small_,hov?RGB(255,255,255):accent,DT_CENTER);
                 continue;
@@ -2203,6 +2214,7 @@ private:
                 case BtnKind::Capture:
                     if(compact_) footer=to_wide(tel.capture_status);
                     break;
+                case BtnKind::HideLens: footer=L"Fold the lens and pause preview"; break;
                 case BtnKind::Raise: footer=L"Bring the controls back above the taskbar"; break;
                 case BtnKind::DockLens:
                     footer=L"Drag glass to float. Double-click it to dock.";

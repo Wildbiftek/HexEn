@@ -4,13 +4,13 @@
 
 # HexEn player manual
 
-**Upgrading to [r25 Split Times](docs/R25_RELEASE.md) from [r24 Clean Air](docs/R24_RELEASE.md)?** Extract it into a new
+**Upgrading to [r26 Slipstream](docs/R26_RELEASE.md) from [r25 Split Times](docs/R25_RELEASE.md)?** Extract it into a new
 folder and copy your existing model bundles into `models`. Eligible DX12 Overlap
 windows continue to use area averaging for neural input. No Vulkan SDK is needed to
-play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
+play. [Framewarp Auto](#framewarp-auto) is now part of DX12 Overlap on the tested 30 FPS profile. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 The [r25 Adreno framewarp lab](docs/R25_FRAMEWARP.md) now runs **Shadow** and
 **Fill** in the live Vulkan test player. Its [variable-cadence modes](docs/R25_FRAMEWARP.md#variable-cadence)
-use the last two source intervals and the display clock. Try them on generated HDR motion from a source checkout. The [regional matching comparison](docs/R25_FRAMEWARP.md#predicting-field-demand-and-comparing-identical-frames) tests two matchers on the same frames. These tests require a source checkout and Vulkan toolchain. [Adaptive motion, box filtering and bounded Catmull–Rom](docs/R25_FRAMEWARP.md#adaptive-spatial-matching-and-hdr-reconstruction) are developer trials. The portable player's controls and defaults are unchanged.
+use the last two source intervals and the display clock. Try them on generated HDR motion from a source checkout. The [regional matching comparison](docs/R25_FRAMEWARP.md#predicting-field-demand-and-comparing-identical-frames) tests two matchers on the same frames. These tests require a source checkout and Vulkan toolchain. [Adaptive motion, box filtering and bounded Catmull–Rom](docs/R25_FRAMEWARP.md#adaptive-spatial-matching-and-hdr-reconstruction) are developer trials. The Vulkan trials are separate from DX12 Framewarp Auto.
 
 **DX12 cooperation** starts Off. Local can catch nearly finished corrections in Async DX12 Overlap without a game add-on. Align also needs the [experimental ReShade add-on](docs/COOPERATIVE_ADDON.md). **For Clair Obscur on X2, keep cooperation Off and leave the game installation untouched.** See the [r24 compatibility results](docs/R24_COOPERATION.md).
 
@@ -188,6 +188,16 @@ especially with two passes. See [measurements and lab controls](docs/NEURAL_HIST
 
 **Override a game's saved Sync mode** by starting HexEn with `--async` or `--sync`. Exit any existing player first. The flag applies across game changes for that session. Other profile settings still load. Changing an unrelated control preserves the saved mode. Choose **Sync** in the panel or press **Ctrl+Alt+S** to end the override and save the mode you picked. Omit both flags on the next launch to follow saved settings.
 
+### Framewarp Auto
+
+**Insert → Motion → Framewarp** switches between Auto and Off. In Compact, use the **Framewarp** button beside **Local motion**. Auto looks for an unused refresh between two regularly spaced game frames. It predicts a small camera move and redraws the latest enhanced image once. The game and Hexagon still run at their original rates. Off is saved across launches. Use `--no-framewarp` or `--framewarp-auto` to override the saved choice for one launch.
+
+The initial Auto profile targets the Adreno X2-90 with driver 32.0.187.1 and Hexagon V81 on AC power. Use **Window** capture, Windows HDR, 2880 × 1800, 120 Hz, B 320 → 384, Async Full, Local motion and DX12 Overlap. Only steady 30 FPS motion qualifies. A prediction can bring visible updates close to 60 per second. The player skips fills on missing power or timing data, at 45 W or higher, or when a new source or a busy GPU takes priority. Monitor capture, Sync and the standalone player retain their own behavior.
+
+If text moves with the background or a turn looks uneven, switch Framewarp off. This mode estimates camera motion from the picture and cannot see newly exposed details. See the [timing and quality checks](docs/R26_SLIPSTREAM.md#display-forecast).
+
+### Stall-aware refresh
+
 **Stall-aware refresh** starts on. Open **Insert → Capture** and use the checkbox above **Retry capture**. The setting is saved across games. It pauses in Sync and DXGI. In Async with Windows Graphics Capture, if the next copy is still pending after 36 ms, HexEn can update the lighting on the last available frame. This cannot advance game motion.
 
 When the presentation queue is full, the default Async player now gives Windows 2 ms to make space before starting work on the next capture. It checks again before uploading the result. This reduced the longest pauses in [Clair Obscur testing](docs/GAME_PACING.md#overlapping-capture-with-presentation-waits), with a small increase in CPU use. No extra setting is needed.
@@ -241,12 +251,12 @@ The panel keeps the preset selector, **Effect**, **Sync**, **Auto** and **Split*
 
 ### Dockable lens and ticker
 
-Open the panel with **Effect** off to start with the lens docked above the controls. Both sizes center the glass over the panel. The translucent V-shaped bevel catches light around the edges. Click **Lens** to cycle **1× → 3× → off → 1×**. The size changes how much scenery you can inspect. A pixel under the glass stays in the same place at both sizes.
+Open the panel with **Effect** off to start with the lens docked above the controls. Both sizes center the glass over the panel. The translucent V-shaped bevel catches light around the edges. Click **Fold lens** in the header to put the glass away in one click at either size. Click **Open lens** to bring it back. In Compact these buttons read **Fold** and **Lens**. Use **System → Lens** to cycle **1× → 3× → off → 1×**. The size changes how much scenery you can inspect. A pixel under the glass stays in the same place at both sizes.
 
 | Control | What happens |
 | --- | --- |
-| **Lens 1×** | The bottom edge of the hexagon matches the panel width, 396 pixels in full view or 284 in Compact. |
-| **Lens 3×** | The bottom edge targets three panel widths, 1,188 or 852 pixels. HexEn fits the glass to your available work area. |
+| **Lens 1×** | The bottom edge follows the panel width. |
+| **Lens 3×** | The bottom edge targets three panel widths. HexEn fits the glass to your available work area. |
 | **Drag to move** | Move the panel and the docked lens together. |
 | **Float** or drag the glass away | Position the lens independently. The controls stay put. |
 | **Dock** or drag back just above the controls | Snap the glass back onto the panel. Double-click the glass to switch between docked and floating. |
@@ -258,7 +268,7 @@ The **Lens only** readout shows the preview preset. **Split → Loupe** is a sep
 
 **Lens only** uses 100% strength and 1.75× Boost. It keeps a selected real-time 2× pair. For a 1× choice, HexEn looks for a pair ending at the same resolution and otherwise picks the nearest available output. For example, on the standard ladder 448 previews at 384 and 640 previews at 384 → 640. A custom bundle with no real-time pair keeps its available preset. A preview runs the model on the selected capture while the glass intersects it. Moving only the flames or transparent corners over the target leaves neural work idle. Keep a selected game visible and in focus.
 
-**Effect** or **Ctrl+Alt+F8** enables full-screen enhancement with your own preset, strength and Boost, and folds the glass. Clicking **Lens** during full-screen enhancement switches back to lens-only viewing. To pause both, leave **Effect** off and fold the lens or hide the panel. The next time you open the panel with the full-screen effect off, the lens returns docked at 1×.
+**Effect** or **Ctrl+Alt+F8** enables full-screen enhancement with your own preset, strength and Boost, and folds the glass. Opening the lens during full-screen enhancement switches back to lens-only viewing. To pause both, leave **Effect** off and fold the lens or hide the panel. The next time you open the panel with the full-screen effect off, the lens returns docked at 1×.
 
 **Ticker** toggles the scrolling display and remembers your choice. Hover to pause it, click to skip ahead or right-click to hide it. **Ctrl+Alt+N** hides the lens and ticker in mini mode.
 

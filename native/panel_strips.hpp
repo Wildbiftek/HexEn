@@ -596,7 +596,8 @@ public:
         if(bitmap && EqualRect(&prior,&screen) && frame.sequence==before) return;
         // Position and pixels change in a single DWM transaction.
         POINT point{screen.left,screen.top};
-        present_glass(screen.right-screen.left,screen.bottom-screen.top,&point);
+        if(!present_glass(screen.right-screen.left,screen.bottom-screen.top,&point))
+            InvalidateRect(window,nullptr,FALSE);
     }
     template<class T> void update(const T& t,bool enabled,bool lens_only=false) {
         if(lens) return;
@@ -709,7 +710,7 @@ private:
 
     void select_message() {
         static const char* tips[]={
-            "Lens cycles 1x, 3x and off. Right-click the glass to hide it.",
+            "Fold the lens from the header or right-click the glass.",
             "Drag the glass to float. Double-click to dock it again.",
             "Hover here to pause. Click to skip to the next message.",
             "Right-click a slider to restore its default.",
@@ -730,7 +731,12 @@ private:
             const bool repaint=fresh!=has_frame ||
                 (fresh && prior.sequence!=frame.sequence && !art.unchanged(prior,frame));
             has_frame=fresh;
-            if(repaint) InvalidateRect(window,nullptr,FALSE);
+            if(repaint) {
+                // WM_PAINT can starve behind capture notifications or drag
+                // messages. Commit the newest crop on this UI turn instead.
+                InvalidateRect(window,nullptr,FALSE);
+                if(visible) UpdateWindow(window);
+            }
         } else if(!hovering && GetCapture()!=window) {
             elapsed+=std::min<ULONGLONG>(now-last_time,150);
             int next=elapsed<1700?0:int((elapsed-1700)/21);

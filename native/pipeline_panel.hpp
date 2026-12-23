@@ -285,10 +285,18 @@ void paint_dashboard(HDC screen) {
         label(222, 0, 42, H, "+", 3);
         hit(218, 1, 50, 44, "Expand", K::ToggleMini);
     } else {
-        label(hx + 36, hy - 18, compact_ ? 51 : 95, 36, "HexEn", compact_ ? 2 : 5);
+        if (!compact_ || !hooks_.lens_feed)
+            label(hx + 36, hy - 18, compact_ ? 51 : 95, 36, "HexEn", compact_ ? 2 : 5);
+        if (hooks_.lens_feed) {
+            const int x = compact_ ? 44 : 232, w = compact_ ? 49 : 100;
+            const char* name = lens ? "Fold lens" : "Open lens";
+            const bool hot = hit(x,hy-15,w,30,name,lens ? K::HideLens : K::FoldStrip,1);
+            box(x,hy-15,w,30,lens ? green : card,hot || lens ? lime : border);
+            label(x,hy-15,w,30,compact_ ? (lens ? "Fold" : "Lens") : name,1,lens ? lime : white,DT_CENTER);
+        }
         if (!compact_) {
-            label(165, hy - 11, 170, 22, tel.arch_badge.empty() ? "R20" : "R20   /   " + tel.arch_badge, 4,
-                  muted);
+            label(159, hy - 11, hooks_.lens_feed ? 70 : 170, 22,
+                  hooks_.lens_feed || tel.arch_badge.empty() ? "R26" : "R26   /   " + tel.arch_badge, 4, muted);
             if (lens) {
                 label(337, hy - 11, 90, 22, lens_.docked ? "Undock lens" : "Dock lens", 0, lime, DT_CENTER);
                 hit(337, hy - 14, 90, 28, "Dock lens", K::DockLens);
@@ -330,9 +338,17 @@ void paint_dashboard(HDC screen) {
         if (compact_) {
             slider(16, 164, 322, 0, strength, "Strength");
             line(16, 216, 338, 216, border);
-            label(16, 219, 220, 40, "Local motion", 2);
-            toggle(306, 230, p.motion);
-            hit(12, 219, 331, 40, "Local motion", K::ToggleLocalMotion);
+            const bool warp = !sync && hooks_.can_framewarp && hooks_.can_framewarp();
+            label(16, 219, warp ? 114 : 220, 40, "Local motion", 2);
+            toggle(warp ? 132 : 306, 230, p.motion);
+            hit(12, 219, warp ? 155 : 331, 40, "Local motion", K::ToggleLocalMotion);
+            if (warp) {
+                const bool automatic = hooks_.framewarp();
+                const char* name = automatic ? "Framewarp Auto" : "Framewarp Off";
+                const bool hot = link(175,219,168,40,name,hooks_.toggle_framewarp);
+                box(177,222,161,33,automatic ? green : card,hot ? lime : border);
+                label(177,222,161,33,name,2,automatic ? lime : white,DT_CENTER);
+            }
             box(16, 263, 140, 33, right, border);
             label(16, 263, 140, 33, "Open pipeline", 2, white, DT_CENTER);
             hit(16, 263, 140, 33, "Open pipeline", K::Compact);
@@ -681,6 +697,12 @@ void paint_dashboard(HDC screen) {
                 } else {
                     option("Local motion", "Track lighting against the latest source", p.motion,
                            K::ToggleLocalMotion);
+                    if (hooks_.can_framewarp && hooks_.can_framewarp()) {
+                        const bool enabled = hooks_.framewarp();
+                        option(enabled ? "Framewarp   ·   Auto" : "Framewarp   ·   Off",
+                               enabled ? hooks_.framewarp_status() : "Fill spare refreshes on steady pans",
+                               enabled, K::Navigate, 0, hooks_.toggle_framewarp);
+                    }
                     if (hooks_.camera_fov && hooks_.cycle_camera) {
                         auto d = hooks_.camera_fov();
                         const bool ready = hooks_.gpu_active && hooks_.gpu_active() && p.motion;

@@ -15,6 +15,34 @@ struct HybridStats {
     // start/end and CPU Present. No additional GPU work for these clocks.
     std::vector<std::array<double,4>> capture_clock;
     std::vector<std::array<long long,2>> api_calls;
+    std::vector<std::array<long long,2>> slip_calls;
+    std::vector<std::array<int,2>> slip_sizes;
+    std::vector<std::array<int,3>> player_layouts;
+    uint64_t slip_fused=0, slip_samples=0, slip_supported=0, slip_busy=0, slip_source=0, slip_quiet=0, slip_eco=0;
+    uint64_t slip_early=0, slip_early_valid=0, slip_saved_wait=0;
+    uint64_t slip_power=0, slip_age=0, slip_period=0, slip_warm=0;
+    double slip_warm_ms=0;
+    std::array<uint64_t,5> slip_window{};
+    uint64_t slip_pending=0, slip_quality=0, slip_unconfirmed=0, slip_bypass=0;
+    double slip_cpu_ms=0;
+    std::array<uint64_t,16> slip_votes{};
+    uint64_t slip_valid=0, slip_changed=0, slip_wide=0, slip_stable=0;
+    slipstream::Prediction measure_motion(Dx12Hybrid& dx,Dx12Hybrid::Slot& slot,double stamp) {
+        const double before=Dx12QueueTrace::clock_ms();
+        auto p=dx.read_motion(slot,stamp);
+        auto& s=*dx.slip;
+        ++slip_samples;
+        ++slip_votes[p.support];
+        if(dx.camera) {
+            slip_valid+=s.field.valid;
+            slip_wide+=s.field.wide;
+            slip_stable+=s.field.stable;
+        } else for(auto v:s.motion.prior) slip_valid+=v.valid;
+        for(int k=0;k<15;++k)
+            slip_changed+=s.motion.frames[0][k]!=s.motion.frames[1][k];
+        slip_cpu_ms+=Dx12QueueTrace::clock_ms()-before;
+        return p;
+    }
     // Timing-only DX12 trials. Same successful Presents as capture_clock.
     // Call, locked selection, sequence, source, queue, start, last graph
     // return, publication, take, alignment accepted. All clocks in QPC ms.
@@ -112,6 +140,13 @@ struct HybridStats {
                 {"isolated_queue",isolated},{"capture_queue_priority",capture_priority},
                 {"blits",blits},{"plain_draws",plain_draws},{"proxy_only",proxy_only},
                 {"phase_targets",phase_targets},{"phase_delayed",phase_delayed},{"phase_wait_ms",phase_wait_ms},
+                {"slip",{{"layouts",player_layouts},{"sizes",slip_sizes},{"fused",slip_fused},{"calls",slip_calls},{"samples",slip_samples},{"supported",slip_supported},
+                         {"window",slip_window},{"pending",slip_pending},{"unconfirmed",slip_unconfirmed},{"bypassed",slip_bypass},{"quality_veto",slip_quality},
+                         {"before_draw_end",slip_early},{"early_supported",slip_early_valid},{"avoided_wait",slip_saved_wait},
+                         {"warm_samples",slip_warm},{"warm_ms",slip_warm_ms},{"power_veto",slip_power},{"age_veto",slip_age},{"period_veto",slip_period},
+                         {"busy",slip_busy},{"preempted",slip_source},{"backoff",slip_quiet},
+                         {"eco",slip_eco},{"match_ms",slip_cpu_ms},{"votes",slip_votes},
+                         {"valid",slip_valid},{"moving",slip_changed},{"wide",slip_wide},{"stable",slip_stable}}},
                 {"api_calls",api_calls},{"capture_clock_ms",capture_clock},{"effect_clock_ms",effect_clock},{"early_selection_ms",early_selection_ms},{"governor_clock",governor_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
                 {"staged_pairs",staged_pairs},{"staged_used",staged_used},
                 {"slot_prepared",slot_prepared},{"slot_offers",slot_offers},{"slot_work_ms",slot_work_ms},
@@ -167,7 +202,7 @@ struct LiveHybrid {
     struct Slot {
         Tex input, control;
         ComPtr<ID3D11Query> event;
-        double stamp = 0, lead = -1;
+        double stamp = 0, lead = -1, motion_stamp = 0;
         bool worker=false;
     };
     struct Settings {
@@ -203,7 +238,7 @@ struct LiveHybrid {
     Target flow_target;
     View flow_view;
     double sampled_at=0,dx_lead=-1;
-    bool capture(ID3D11Texture2D* input,double stamp,double capture_lead,Dx12Hybrid::Lease* lease=nullptr) {
+    bool capture(ID3D11Texture2D* input,double stamp,double capture_lead,Dx12Hybrid::Lease* lease=nullptr,double motion_stamp=0) {
         if(vk) {
             compare_output=verify && (stats.vk_frames%31==0);
             AsyncVk::MakeGrid makeGrid;
@@ -231,6 +266,9 @@ struct LiveHybrid {
         if(!dx->begin(input,cx,cy,lease)) {++stats.dx12_pressure;return false;}
         // Discard unread history only for the retired slot we just acquired.
         ring[dx->pending].stamp=0;
+        // WGC timestamps can lead the CPU clock. Preserve their relative
+        // spacing for motion without claiming a negative capture latency.
+        ring[dx->pending].motion_stamp=motion_stamp;
         if(dx->split_proxy)
             dx->render(nullptr,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                        Alignment{},false,false,nullptr,nullptr,true);
@@ -298,7 +336,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -307,7 +345,7 @@ struct LiveHybrid {
         auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(dll, "D3DCompile"));
         if (!compile)
             throw std::runtime_error("No D3DCompile");
-        auto build = [&](const char* entry, const char* profile) {
+        auto build = [&](const char* entry, const char* profile,bool projected=false) {
             const bool is_cs = profile[0]=='c';
             std::vector<D3D_SHADER_MACRO> defines;
             defines.push_back({"HEXEN_LIVE", "1"});
@@ -315,6 +353,11 @@ struct LiveHybrid {
             if (is_cs && uma_proxy) defines.push_back({"HEXEN_UMA_PROXY", "1"});
             if (is_cs && compact_g2_only) defines.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
             if (area_proxy) defines.push_back({"HEXEN_AREA_PROXY", "1"});
+            // Keep projection branches and the larger register footprint off
+            // the real reconstruction. Only the extra draw uses the field.
+            const bool camera=camera_ps && (is_cs || projected);
+            if (camera) defines.push_back({"HEXEN_SLIP_CAMERA", "1"});
+            if (slip && (!camera_ps || camera)) defines.push_back({"HEXEN_SLIP", "1"});
             if (wide_refine) defines.push_back({"HEXEN_WIDE_REFINE", "1"});
             defines.push_back({nullptr, nullptr});
             ComPtr<ID3DBlob> shader, error;
@@ -327,6 +370,7 @@ struct LiveHybrid {
             return shader;
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");
+        if (camera_ps) *camera_ps=build("ps","ps_5_0",true);
         if (cs) *cs=build("csProxy","cs_5_0");
         if (area_mid && area_proxy) *area_mid=build("csAreaMid","cs_5_0");
         if (final_ps) *final_ps=build("psFinal","ps_5_0");
@@ -630,7 +674,22 @@ struct LiveHybrid {
                 dx->router.observe(s.generation,s.submitted,s.delta,
                                    Dx12QueueTrace::clock_ms()-s.submitted,*dx->selection);
             }
-            m.pData=dx->ring[found-ring].mapped;
+            // Shadow scores a retired proxy even when the real draw missed
+            // its midpoint. No waits, extra slot ownership or presentation.
+            if(dx->camera_shadow && found->motion_stamp>0)
+                stats.slip_supported+=stats.measure_motion(*dx,dx->ring[found-ring],
+                    found->motion_stamp).packed()!=0;
+            // Only use a proxy already picked up for neural inference. No
+            // wake, extra readback, draw or wait during optional cooldown.
+            auto& slot=dx->ring[found-ring];
+            if(slot.warm_motion && dx->slip && dx->slip->budget.recovering() &&
+               found->motion_stamp>dx->slip->motion.stamp) {
+                const double start=Dx12QueueTrace::clock_ms();
+                dx->read_motion(slot,found->motion_stamp);
+                stats.slip_warm_ms+=Dx12QueueTrace::clock_ms()-start;
+                ++stats.slip_warm;
+            }
+            m.pData=slot.mapped;
             m.RowPitch=dx->compact_pitch;
         } else {
         for (auto& slot : ring)

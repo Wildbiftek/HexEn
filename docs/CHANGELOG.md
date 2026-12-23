@@ -1,5 +1,12 @@
 # HexEn change log
 
+## [r26 Slipstream](R26_RELEASE.md) · 2026-12-23
+
+- Enable [Framewarp Auto](R26_SLIPSTREAM.md) in DX12 Overlap for steady 30 FPS camera pans on the tested 120 Hz HDR Adreno X2-90 profile. Save Auto or Off in Motion, or override it for one launch.
+- Add Framewarp to Compact and a one-click lens fold to both headers. Refresh the glass on incoming frames, including small changes between signature samples.
+- Reuse the capture and compact neural input for motion. Check real-frame display confirmation, queue pressure, motion agreement and power before drawing an extra view.
+- Add display timing, energy, resize, fallback and pixel replay checks. Existing bundles, Sync, standalone generation and the Vulkan research player retain their own paths.
+
 ## [r25 Split Times](R25_RELEASE.md) · 2026-12-23
 
 - Add external [Vulkan Framewarp trials](R25_FRAMEWARP.md) for original-frame guides, variable cadence, regional motion and adaptive spatial selection. Test competing estimators on identical input and count confirmed displays separately from predictions.

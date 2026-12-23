@@ -495,18 +495,52 @@ def warp_display(calls, predictions, events, hz, lo, hi, joules, seconds):
             if not calls[int(ordinal)-1][1]<a<=b or (ordinal<len(calls) and b>=calls[int(ordinal)][0]):
                 raise ValueError("Prediction outside its source interval")
             merged.append((a,b,True))
+    return combined_display(merged,events,hz,lo,hi,joules,seconds,
+                            [row[1] for row in predictions])
+
+
+def combined_display(merged,events,hz,lo,hi,joules,seconds,gpu=()):
     merged.sort()
     observed,quality=display_events([(a,b) for a,b,_ in merged],events,hz,lo,hi)
     gaps=display_gaps(observed,quality["expected"])
     real=sum(not merged[i][2] for i in observed)
     fills=len(observed)-real
     valid=mailbox_qualified(quality,gaps)
-    return dict(events=quality,qualified=valid,real=real,fills=fills,
+    # A fill can arrive one refresh before its successor after a long hold.
+    # Measure spacing only across three contiguous, observed displays.
+    placement=None
+    if valid and fills:
+        spans=[]
+        for i,t in observed.items():
+            if (not merged[i][2] or i-1 not in observed or i+1 not in observed
+                    or merged[i-1][2] or merged[i+1][2]):
+                continue
+            spans.append((t-observed[i-1],observed[i+1]-t))
+        if spans:
+            placement=dict(samples=len(spans),before_ms=dist([a for a,b in spans]),
+                           after_ms=dist([b for a,b in spans]),
+                           midpoint_error_ms=dist([abs(a-b)/2 for a,b in spans]))
+    return dict(events=quality,qualified=valid,real=real,fills=fills,placement=placement,
                 displayed_hz=len(observed)/seconds if valid else None,
                 soc_mj_per_display=1000*joules/len(observed) if valid else None,
                 gaps_ms=dist(gaps) if valid else None,
                 bursts=burst_counts(gaps) if valid else None,
-                gpu_ms=dist([row[1] for row in predictions]) if predictions else None)
+                gpu_ms=dist(gpu) if gpu else None)
+
+
+def slip_display(calls, fills, events, hz, lo, hi, joules, seconds):
+    """Require a unique preceding real presentation for each optional draw."""
+    starts=[a for a,_ in calls]
+    merged=[(a,b,False) for a,b in calls]
+    last=-1
+    for a,b in fills:
+        index=bisect_right(starts,a)-1
+        if (index<=last or a<=calls[index][1] or b<a or
+                (index+1<len(calls) and b>=starts[index+1])):
+            raise ValueError("Unpaired DX12 fill")
+        merged.append((a,b,True))
+        last=index
+    return combined_display(merged,events,hz,lo,hi,joules,seconds)
 
 
 def display_gaps(events,expected):
@@ -897,6 +931,15 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
                 ms={k:dist(v) for k,v in stages.items()})
     if visible:
         result["bursts"]=burst_counts(visible)
+    if dx and "slip" in h:
+        slip=h["slip"]
+        if route=="dx12-slip-camera-shadow" and (slip["samples"]!=h["mapped"] or slip["calls"]):
+            raise ValueError("Incomplete camera observation or unexpected shadow present")
+        with path.with_suffix(".csv").open(encoding="utf-8-sig",newline="") as stream:
+            result["slip_display"]=slip_display(calls,slip["calls"],csv.DictReader(stream),
+                                                hz,lo,hi,rails["SOC"]["energy_j"],seconds)
+        result["slip"]={k:v for k,v in slip.items() if k!="calls"}
+        result["slip"]["submitted"]=len(slip["calls"])
     if "vk_warp" in h:
         with path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
             result["warp_display"]=warp_display(calls,h["vk_warp"]["predictions"],csv.DictReader(stream),
@@ -983,8 +1026,22 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
     if motion:
         result["shadow"]=motion
     direct = route in PACK_MODES
+    # DX12 also packs into the mapped ring. Keep Vulkan route checks separate.
+    ring = dx and session.get("dx12_grid_ring",False) and not session.get("dx12_host_grid",False)
+    if route=="dx12-framewarp" and not (ring and session.get("framewarp_player") and
+            session.get("warp_forecast") and h.get("direct_bytes") and (sum(h["slip"]["window"]) or h["slip"].get("bypassed"))):
+        raise ValueError("Player Framewarp did not run")
+    if route.startswith("dx12-slip-") and (not ring or not h.get("direct_bytes") or
+            session.get("dx12_warp") != (1 if route.endswith("shadow") else 2)
+            or session.get("warp_forecast",False) != (route=="dx12-slip-camera-forecast-auto")
+            or session.get("warp_adaptive",False) != (route in ("dx12-slip-camera-forecast-auto","dx12-slip-camera-adaptive-auto"))
+            or session.get("warp_early",False) != (route in ("dx12-slip-camera-early-auto","dx12-slip-camera-adaptive-auto","dx12-slip-camera-forecast-auto"))
+            or session.get("warp_camera",False) != route.startswith("dx12-slip-camera-")
+            or session.get("soc_governor") != route.endswith(("-auto","-uma"))
+            or session.get("dx12_uma_proxy") != route.endswith("-uma")):
+        raise ValueError("Unexpected Slipstream mode")
     if (session.get("vk_select",False)!=late or session.get("vk_hpm",False)!=(route in ("hpm","packed-hpm"))
-            or session.get("vk_pack",False)!=direct or bool(h.get("direct_bytes"))!=direct):
+            or session.get("vk_pack",False)!=direct or (not ring and bool(h.get("direct_bytes"))!=direct)):
         raise ValueError("Unexpected selection mode")
     if late and h.get("early_selection_ms"):
         result["late"] = selection_window(h["early_selection_ms"],edits,partial,shown)
@@ -1133,6 +1190,49 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
            ("Memory W",lambda r:r["watts"].get("MEMORY")),
            ("NPU W",lambda r:r["watts"]["NPU"]),("mJ/fresh",lambda r:r["soc_mj"]),
            ("mJ/timed",lambda r:r.get("timed_mj"))])
+    if runs and all(r.get("game_full_session") for r in runs.values()):
+        page.append("<h2>Game pacing</h2><p>Game submissions across the entire session, including warm-up. "
+                    "The overlay and its optional fills are measured separately.</p>")
+        table([("Game FPS",lambda r:r["game_full_session"]["fps"]),
+               ("Median ms",lambda r:r["game_full_session"]["between_presents_ms"]["median"]),
+               ("p95 ms",lambda r:r["game_full_session"]["between_presents_ms"]["p95"]),
+               ("p99 ms",lambda r:r["game_full_session"]["between_presents_ms"]["p99"]),
+               ("Over 50 ms",lambda r:r["game_full_session"]["over_50_ms"]),
+               ("Dropped",lambda r:r["game_full_session"]["dropped"])])
+    if any(r.get("mode","").startswith(("dx12-slip-","dx12-framewarp")) for r in runs.values()):
+        page.append("<h2>DX12 Slipstream</h2><p>Display rates include fills only on complete ordered "
+                    "Mode 8 traces. Match counts and CPU time cover the whole session including warm-up.</p>")
+        table([("Fused draws",lambda r:r.get("slip",{}).get("fused")),
+               ("Direct pack MiB",lambda r:r.get("direct_bytes",0)/1048576),
+               ("Samples",lambda r:r.get("slip",{}).get("samples")),
+               ("Valid patches",lambda r:r.get("slip",{}).get("valid")),
+               ("Wide matches",lambda r:r.get("slip",{}).get("wide")),
+               ("Stable patches",lambda r:r.get("slip",{}).get("stable") if "-camera-" in r["mode"] else None),
+               ("Supported",lambda r:r.get("slip",{}).get("supported")),
+               ("Submitted",lambda r:r.get("slip",{}).get("submitted")),
+               ("Before draw finished",lambda r:r.get("slip",{}).get("before_draw_end")),
+               ("Early supported",lambda r:r.get("slip",{}).get("early_supported")),
+               ("Avoided waits",lambda r:r.get("slip",{}).get("avoided_wait")),
+               ("Warm samples",lambda r:r.get("slip",{}).get("warm_samples")),
+               ("Power vetoes",lambda r:r.get("slip",{}).get("power_veto")),
+               ("Backoff",lambda r:r.get("slip",{}).get("backoff")),
+               ("Power bypass",lambda r:r.get("slip",{}).get("bypassed")),
+               ("Real draw pending",lambda r:r.get("slip",{}).get("pending")),
+               ("Weak motion",lambda r:r.get("slip",{}).get("quality_veto")),
+               ("Real unconfirmed",lambda r:r.get("slip",{}).get("unconfirmed")),
+               *[(label,lambda r,i=i:(r.get("slip",{}).get("window") or [None]*5)[i])
+                 for i,label in enumerate(("Ready","Cadence veto","GPU cooldown","Missing feedback","Learning"))],
+               ("Match µs",lambda r:1000*r["slip"]["match_ms"]/r["slip"]["samples"]
+                    if r.get("slip",{}).get("samples") else None),
+               ("Full trace",lambda r:"Yes" if r.get("slip_display",{}).get("qualified") else "Excluded"),
+               ("Fills seen",lambda r:r.get("slip_display",{}).get("fills")),
+               ("Paired fills",lambda r:(r.get("slip_display",{}).get("placement") or {}).get("samples")),
+               ("Midpoint error p95 ms",lambda r:((r.get("slip_display",{}).get("placement") or {})
+                                                   .get("midpoint_error_ms") or {}).get("p95")),
+               ("Display Hz",lambda r:r.get("slip_display",{}).get("displayed_hz")),
+               ("Gap p50 ms",lambda r:(r.get("slip_display",{}).get("gaps_ms") or {}).get("p50")),
+               ("Gap p95 ms",lambda r:(r.get("slip_display",{}).get("gaps_ms") or {}).get("p95")),
+               ("mJ/display",lambda r:r.get("slip_display",{}).get("soc_mj_per_display"))])
     if any(r.get("mode","").removesuffix("-eco").endswith(("-fill","-shadow")) and "warp_display" in r for r in runs.values()):
         page.append("<h2>Framewarp</h2><p>Display rate includes real images and predictions. "
                     "Energy per display and gap statistics require a complete, ordered Mode 8 trace. "

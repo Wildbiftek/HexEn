@@ -3056,7 +3056,13 @@ struct OverlayState {
     hexen::ReadbackPolicy base_readback;
     std::atomic<bool> stall_requested{false};
     std::atomic<int> camera_degrees{0};
-    bool saved_stall=true;
+    bool saved_stall=true, saved_framewarp=true;
+    // Experimental schedules are opt-in. Player Auto is scoped to
+    // the exact hardware and source configuration that passed validation.
+    bool framewarp_player=false;
+    std::atomic<bool> framewarp_supported{false}, framewarp_enabled{false};
+    std::atomic<double> last_warp_ms{0};
+    std::atomic<bool> framewarp_configured{false};
     bool readback_trace=false;
     bool refresh_window=false;
     int gate_ms=-1;
@@ -3112,6 +3118,10 @@ struct OverlayState {
     hexen::SubmissionWindow::Mode submission=hexen::SubmissionWindow::Off;
     Dx12Hybrid::Work dx12_work=Dx12Hybrid::Work::Full;
     bool final_shader=false, adaptive_final=false, pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
+    int slip_mode=0;
+    bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
+    bool soc_governor=false;
+    std::atomic<double> slip_eco_until{0};
     bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_area_proxy=false, dx12_wide_refine=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
@@ -3452,7 +3462,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"preset_id", cur_prof.preset_id},
             {"share_cpu", st.share_cpu.load()},
             {"wgc_interval_policy", st.saved_wgc_policy},
-            {"stall_refresh",st.saved_stall},
+            {"stall_refresh",st.saved_stall},{"framewarp_auto",st.saved_framewarp},
             {"panel_x", st.panel_pos_x.load(std::memory_order_relaxed)},
             {"panel_y", st.panel_pos_y.load(std::memory_order_relaxed)},
             {"strength_pct", st.strength_pct.load(std::memory_order_relaxed)},
@@ -5269,7 +5279,7 @@ struct AsyncTeacherRunner {
                     }
                     const double period_slack = st.elastic_source_period_ms.load(std::memory_order_relaxed);
                     const double work_slack = next_expected_work_ms.load(std::memory_order_relaxed);
-                    const bool has_slack = st.slack_eco && !st.sync_mode && period_slack > 22.0 &&
+                    const bool has_slack = (st.slack_eco || (st.soc_governor && st.slip_eco_until.load()>now_ms())) && !st.sync_mode && period_slack > 22.0 &&
                                            work_slack > 0.0 && work_slack < 0.70 * period_slack;
                     const bool share = st.compute_effective_share_cpu() || has_slack;
                     st.effective_share_cpu.store(share, std::memory_order_relaxed);
@@ -5358,9 +5368,10 @@ struct AsyncTeacherRunner {
                     cached_frame_idle(cached_idle, repeat, hex, st);
                     if (!repeat) {
                         const FramePower fp = frame_power(st, true);
-                        const bool interrupt_first=has_slack && st.rpc_polling_pass2_us<0;
+                        const bool interrupt_first=has_slack && st.rpc_polling_pass2_us<0 &&
+                            (!st.soc_governor || st.use_preset_polling);
                         fp.activate(hex, pr, interrupt_first);
-                        if (!interrupt_first && st.slack_eco && !st.sync_mode && !fp.poll) {
+                        if (!interrupt_first && (st.slack_eco || st.soc_governor) && !st.sync_mode && !fp.poll) {
                             const int tp = st.thermal_guard.load(std::memory_order_relaxed)
                                 ? st.thermal_poll_us.load(std::memory_order_relaxed) : -1;
                             if (tp >= 0) hex.set_rpc_polling_us_fast(uint32_t(tp));
@@ -6922,7 +6933,8 @@ struct SessionTelemetry {
             {"overlap_frames",hybrid.overlap_frames},{"release_overlap",st.release_overlap},
             {"capture_clock",st.capture_clock},{"thermal_fresh",st.thermal_fresh},{"refresh_lock",st.refresh_lock},{"proxy_prime",st.proxy_prime},{"gpu_above",st.gpu_above},
             {"final_shader",st.final_shader},{"adaptive_final",st.adaptive_final},{"pack_graphics",st.pack_graphics},{"resolve_compute",st.resolve_compute},{"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
-            {"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy},{"dx12_wide_refine",st.dx12_wide_refine},
+            {"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy},{"dx12_wide_refine",st.dx12_wide_refine},
+            {"dx12_warp",st.slip_mode},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},
             {"identity_align_skip",st.identity_align_skip},{"slack_eco",st.slack_eco},{"align_cap_ms",st.align_cap_ms},{"force_pass1_slipstream",st.force_pass1_slipstream},
             {"predictive",st.predictive || hybrid.overlap_frames>0},{"long_backoff",st.long_backoff || hybrid.overlap_frames>0},
             {"all_slot_waits",st.all_slot_waits || hybrid.overlap_frames>0},
@@ -7467,6 +7479,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     std::wstring(capture_adapter.Description).find(L"Adreno")!=std::wstring::npos;
                 st.have_hdr_texture=profile.hdr_texture;
                 st.allow_auto_output=profile.auto_output();
+                st.framewarp_supported=st.framewarp_player && profile.auto_output() && profile.hdr_texture &&
+                    npu_ok && model->hex.detected_htp_arch==81 && gpu_ver==qnn_dep_check::Ver4{32,0,187,1} &&
+                    std::wstring(capture_adapter.Description).find(L"X2-90")!=std::wstring::npos;
                 if(!profile.auto_output()) st.output=hexen::Output::Compatible;
                 const auto set_gpu_hint=[](IDXGIDevice1* target, INT requested) {
                     INT level=0;
@@ -8796,7 +8811,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 drain_begin=now_ms();
                             }
                             frame = wgc.drain_latest(dropped, sess_enabled ? &rel_ts : nullptr,
-                                                     sess_enabled ? &captured_source_ms : nullptr);
+                                                     (sess_enabled || (st.framewarp_supported && st.framewarp_enabled)) ? &captured_source_ms : nullptr);
                             if (st.capture_clock) {
                                 drain_end=now_ms();
                                 const double after=wgc.signal->latest.load();
@@ -8967,7 +8982,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu_output,exact,st.dx12_failed.load()};
                                 const bool use12=route.dx12() && !st.hybrid_check &&
                                     (overlap || (policy==hexen::Output::Dx12 && !st.release_overlap));
+                                const bool player_warp=st.framewarp_supported && st.framewarp_enabled &&
+                                    use12 && overlap && direct_capture && !st.sync_mode && st.local_motion &&
+                                    st.active_rate()==hexen::Rate::Full && hex.unified_preset_tag=="preset-b" &&
+                                    out_fmt==DXGI_FORMAT_R16G16B16A16_FLOAT && cw==2880 && ch==1800 &&
+                                    g1_w==320 && g2_w==384;
+                                st.framewarp_configured=player_warp;
                                 const bool dx12_changed=bool(dx12)!=use12 ||
+                                    (dx12 && st.framewarp_player && dx12->player_warp!=player_warp) ||
                                     (dx12 && (dx12->width!=UINT(cw) || dx12->height!=UINT(ch) || dx12->fmt!=out_fmt ||
                                               dx12->grid1_w!=g1_w || dx12->grid1_h!=g1_h ||
                                               dx12->grid2_w!=g2_w || dx12->grid2_h!=g2_h));
@@ -8976,28 +8998,43 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     dx12.reset();
                                     if(use12) {
                                         try {
-                                            auto make_renderer=[&](bool compute) {
-                                                ComPtr<ID3DBlob> cs,resolve,final_ps,area_mid;
+                                            auto make_renderer=[&](bool compute, bool auto_warp=false) {
+                                                ComPtr<ID3DBlob> cs,resolve,final_ps,area_mid,camera_ps;
                                                 const bool use_uma = compute && st.dx12_uma_proxy;
                                                 const bool g2_only = use_uma && !(overlap || st.adaptive_proxy);
                                                 const bool need_cs = compute || st.dx12_area_proxy;
+                                                const bool slip=(auto_warp || st.slip_mode) && compute && overlap && direct_capture &&
+                                                    out_fmt==DXGI_FORMAT_R16G16B16A16_FLOAT && cw>=320 && ch>=192 &&
+                                                    g2_w>=160 && g2_h>=96 && (!st.warp_camera || (ch>=256 && g1_h+g2_h>=288));
                                                 auto [v,p]=LiveHybrid::bytecode(need_cs?std::addressof(cs):nullptr,
                                                     st.resolve_compute?std::addressof(resolve):nullptr,
                                                     st.final_shader?std::addressof(final_ps):nullptr,
                                                     use_uma, g2_only, st.dx12_area_proxy, st.dx12_wide_refine,
-                                                    st.dx12_area_proxy?std::addressof(area_mid):nullptr);
+                                                    st.dx12_area_proxy?std::addressof(area_mid):nullptr,slip,
+                                                    slip && st.warp_camera?std::addressof(camera_ps):nullptr);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
                                                     cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
                                                     st.isolate_queue,compute?cs.Get():nullptr,compute && (overlap || st.adaptive_proxy) ?
                                                         &sess_tel.hybrid.balance : nullptr,resolve.Get(),
                                                     g1_w,g1_h,g2_w,g2_h,out_fmt,final_ps.Get(),
-                                                    use_uma, st.dx12_grid_ring, st.dx12_host_grid, st.dx12_discard,
-                                                    area_mid.Get(), cs.Get());
+                                                    use_uma, st.dx12_grid_ring || auto_warp, st.dx12_host_grid, st.dx12_discard,
+                                                    area_mid.Get(), cs.Get(),camera_ps.Get());
+                                                r->player_warp=auto_warp;
+                                                if(slip) r->slip=std::make_unique<Dx12Hybrid::Slip>();
+                                                r->camera_shadow=r->camera && st.slip_mode==1;
+                                                r->recover_motion=r->camera && st.warp_adaptive;
                                                 if (bool(r->compute)!=compute) throw std::runtime_error("Wrong proxy queue");
                                                 return r;
                                             };
                                             try {
-                                                dx12=make_renderer(overlap || st.compute_proxy || st.adaptive_proxy);
+                                                if(player_warp) {
+                                                    try { dx12=make_renderer(true,true); }
+                                                    catch(const std::runtime_error&) {
+                                                        st.framewarp_supported=false;
+                                                        st.set_toast("Framewarp unavailable • DX12 Overlap");
+                                                    }
+                                                }
+                                                if(!dx12) dx12=make_renderer(overlap || st.compute_proxy || st.adaptive_proxy);
                                             } catch (const std::runtime_error&) {
                                                 if (!overlap && !st.adaptive_proxy) throw;
                                                 ++sess_tel.hybrid.balance.unavailable;
@@ -9008,7 +9045,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 dx12->final_stats=&sess_tel.hybrid.final_draw;
                                                 dx12->adaptive_final=st.adaptive_final;
                                             }
-                                            dx12->pack_graphics=st.pack_graphics;
+                                            // Keep a separate compute fence only when the router
+                                            // actually selects compute. Fuse graphics proxy + draw.
+                                            dx12->pack_graphics=st.pack_graphics || (dx12->slip && (st.soc_governor || dx12->player_warp));
+                                            if(sess_enabled && st.framewarp_player && sess_tel.hybrid.player_layouts.size()<256)
+                                                sess_tel.hybrid.player_layouts.push_back({cw,ch,int(dx12->player_warp)});
+                                            if(dx12->slip && sess_tel.hybrid.slip_sizes.size()<256)
+                                                sess_tel.hybrid.slip_sizes.push_back({cw,ch});
                                             dx12->work=st.dx12_work;
                                             if (overlap || st.long_backoff) dx12->router.timeouts=sess_tel.admission.timeouts;
                                             sess_tel.hybrid.isolated=direct_capture && dx12->queue.Get()!=direct_capture.Get();
@@ -9265,7 +9308,33 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (dx12 && dx12->selection)
                                     dx12->router.admission(sess_tel.admission.timeouts,*dx12->selection,
                                                            (overlap || st.long_backoff) ? now_ms() : 0);
-                                if(!gpu->capture(src_tex.Get(),t_frame0,capture_lead,&borrowed)) {
+                                if(dx12 && dx12->slip && (st.soc_governor || dx12->player_warp)) {
+                                    // Under pressure restore early neural pickup, even
+                                    // when the router selects the graphics queue.
+                                    // A fused graphics list cannot signal proxy completion early.
+                                    if(st.warp_forecast) {
+                                        auto& window=dx12->slip->display;
+                                        if(dx12->player_warp) {
+                                            auto& slip=*dx12->slip;
+                                            const double age=now_ms()-st.power_sample_ms.load();
+                                            const bool hot=st.thermal_guard && thermal_gov.state==overlay_extras::ThermalState::Hot;
+                                            dx12->bypass_warp=slip.budget.power_bypass(st.live_ac,st.live_soc_watts,age,hot);
+                                            if(dx12->bypass_warp) {
+                                                ++sess_tel.hybrid.slip_bypass;
+                                                window.reset();
+                                                slip.motion.reset();
+                                                slip.budget.previous_source=0;
+                                            }
+                                        }
+                                        window.pending=window.draw && dx12->retired()<window.draw;
+                                        dx12->prepare_motion=window.prepare();
+                                    }
+                                    const auto& budget=dx12->slip->budget;
+                                    const bool early=st.warp_adaptive?budget.split_for_motion:st.warp_early;
+                                    dx12->pack_graphics=dx12->prepare_motion && !early && !budget.quiet;
+                                    if(!dx12->pack_graphics) dx12->split_proxy=true;
+                                }
+                                if(!gpu->capture(src_tex.Get(),t_frame0,capture_lead,&borrowed,captured_source_ms)) {
                                     close_winrt(frame);continue;
                                 }
                                 if (overlap) ++sess_tel.hybrid.overlap_frames;
@@ -9621,7 +9690,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const bool snap_pending = st.snapshot_requested.load(std::memory_order_relaxed);
                     if (sync_interpolate && (!(cur_cfg_key==prev_cfg_key) || pixels_unchanged || lens_only ||
                         !sync_now || !st.enabled || using_test_synth || recording)) midpoint_history.reset();
-                    const bool frame_is_still = pixels_unchanged && (cur_cfg_key == prev_cfg_key) && !snap_pending &&
+                    // The 8x8 signature is enough to reuse the neural edit,
+                    // but a thin line or cursor can move entirely between
+                    // samples. Recompose a fresh lens image on new input.
+                    // Retained staging and idle wakeups still take the idle path.
+                    const bool refresh_glass=lens_open && !use_latched_staging_only && !latch_still_mode &&
+                        hex.is_unified && first_present_committed && !recording;
+                    const bool frame_is_still = !refresh_glass && pixels_unchanged && (cur_cfg_key == prev_cfg_key) && !snap_pending &&
                         (!lens_open || st.lens_feed.available.load()) && (lens_only || st.dcomp_ready.load() || using_test_synth);
                     const bool view_only_recompose = pixels_unchanged && !frame_is_still && first_present_committed && !recording;
                     if (frame_is_still) {
@@ -10369,6 +10444,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             acquire_present(true);
                         }
                         const double tp0 = now_ms();
+                        bool hold_slip=false;
                         HRESULT phr = S_OK;
                         if (lens_only) {
                             publish_lens();
@@ -10411,7 +10487,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             0,0,0,0,0,0,0,0,gpu->grid1_w,gpu->grid1_h,gpu->grid2_w,gpu->grid2_h,0,0,{}};
                                         vk->render(input,nullptr,nullptr,0);
                                     } else finish_hybrid(back.Get());
-                                    hr_check(borrowed.release(),"Return WGC input");
+                                    if(borrowed.owner && dx12 && dx12->slip && !dx12->split_proxy)
+                                        ++sess_tel.hybrid.slip_fused;
+                                    hold_slip=borrowed.owner && dx12 && dx12->slip && !dx12->bypass_warp && !dx12->camera_shadow && first_present_committed &&
+                                        !recording && !split_mode_cur && !capture_is_monitor_space && admission.event;
+                                    if(!hold_slip) hr_check(borrowed.release(),"Return WGC input");
                                     // Diagnostic D3D11 reference still samples the WGC surface
                                     // when the late callback records the comparison draw.
                                     if(vk && vk->direct) {
@@ -10419,7 +10499,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             throw std::runtime_error("Direct Vulkan needs window WGC");
                                         vk->hold([lease=frame]{close_winrt(lease);},wgc.buffers);
                                         frame.Reset();
-                                    } else if(!late_select || !gpu->compare_output) close_winrt(frame);
+                                    } else if(!hold_slip && (!late_select || !gpu->compare_output)) close_winrt(frame);
                                     comp_ms=now_ms()-tp0;
                                     if (gen!=st.target_generation.load() || !st.should_capture.load() || !st.enabled.load()) continue;
                                 } else {
@@ -10764,6 +10844,178 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             last_log_ms = tp1;
                             log_frames = 0;
                             sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
+                        }
+                        if (hold_slip) {
+                            // This lease belongs only to this iteration. Never retain a
+                            // swapchain buffer or pass a WGC image to the neural worker.
+                            auto attempt=[&] {
+                                auto& slip=*dx12->slip;
+                                auto& stats=sess_tel.hybrid;
+                                auto& slot=*borrowed.slot;
+                                if(phr!=S_OK || slip.slot<0 || !proxy_eligible() ||
+                                   &slot!=dx12->ring+slip.slot || captured_source_ms<=0) return;
+                                const double dt=captured_source_ms-slip.budget.previous_source;
+                                slip.budget.previous_source=captured_source_ms;
+                                double period=0,remaining=0;
+                                if(!query_dcomp_vblank(period,remaining)) return;
+                                auto& window=slip.display;
+                                bool opportunity=true;
+                                UINT real_id=0;
+                                if(st.warp_forecast) {
+                                    window.draw=slot.done;
+                                    stats.slip_pending+=window.pending;
+                                    UINT submitted=0;
+                                    DXGI_FRAME_STATISTICS feedback{};
+                                    const bool valid=swapchain->GetLastPresentCount(&submitted)==S_OK &&
+                                        swapchain->GetFrameStatistics(&feedback)==S_OK;
+                                    const auto reason=window.observe(tp1,dt,period,valid,
+                                        feedback.PresentCount,feedback.PresentRefreshCount,!dx12->player_warp);
+                                    window.submitted(submitted,tp1);
+                                    real_id=submitted;
+                                    ++stats.slip_window[size_t(reason)];
+                                    opportunity=reason==slipstream::DisplayWindow::Reason::Ready;
+                                }
+                                auto& budget=slip.budget;
+                                const bool govern=st.soc_governor || dx12->player_warp;
+                                if(govern) {
+                                    double stamp=st.power_sample_ms.load();
+                                    double watts=stamp>0 && tp1-stamp<3000 ? st.live_soc_watts.load() : -1;
+                                    if(dx12->player_warp && (st.live_ac!=1 || !(watts>0) ||
+                                       period<8.2 || period>8.5 || !st.framewarp_enabled)) {
+                                        slip.motion.reset();
+                                        window.reset();
+                                        return;
+                                    }
+                                    const bool hot=st.thermal_guard && thermal_gov.state==overlay_extras::ThermalState::Hot;
+                                    stats.slip_power+=hot || watts>=45;
+                                    stats.slip_period+=period<=0 || dt<1.85*period || dt>60;
+                                    stats.slip_age+=tp1-t_frame0>std::min(.35*dt,period);
+                                    budget.observe(dt,pipe.next_expected_work_ms.load(),period,tp1-t_frame0,hot,watts);
+                                    if(st.warp_adaptive) budget.cadence(dt);
+                                    // Inference slack is independent of the optional draw.
+                                    // Keep idle CPU polling low even while fills cool down.
+                                    st.slip_eco_until.store(budget.economy && (!budget.quiet || st.warp_adaptive)?tp1+100:0);
+                                    stats.slip_eco+=budget.economy;
+                                    if(budget.quiet) {
+                                        ++stats.slip_quiet;
+                                        if(!st.warp_adaptive || !budget.recovering()) slip.motion.reset();
+                                        return;
+                                    }
+                                }
+                                if(!opportunity || !dx12->prepare_motion) {
+                                    slip.motion.reset();
+                                    return;
+                                }
+                                const bool paced=dt>=1.85*period && dt<=60;
+                                // Do not wait for a first-frame guide during overload.
+                                if(govern && !paced) return;
+                                const double due=st.warp_forecast ? window.target(t_frame0,tp1,dt) :
+                                    paced ? slipstream::deadline(t_frame0,tp1,dt,period) :
+                                    t_frame0+std::min(8.,period);
+                                // Give the real input priority, including during our
+                                // normal early neural pickup. Restore the auto-reset
+                                // event for the capture loop on preemption.
+                                auto newer=[&](DWORD ms) {
+                                    DWORD r=WaitForSingleObject(wgc.signal->handle,ms);
+                                    if(r==WAIT_TIMEOUT) return false;
+                                    if(r==WAIT_OBJECT_0) SetEvent(wgc.signal->handle);
+                                    ++stats.slip_source;
+                                    return true;
+                                };
+                                if(newer(0)) return;
+                                slipstream::Prediction prediction{};
+                                bool scored=false;
+                                // Only the compact proxy is needed for matching. The
+                                // allocator, real backbuffer and lease still belong to
+                                // the real draw until its separate direct fence retires.
+                                auto score=[&] {
+                                    if(proxy_eligible() && gpu->last<gpu->sampled_at) prepare_proxy(false);
+                                    prediction=sess_enabled ? stats.measure_motion(*dx12,slot,captured_source_ms)
+                                                            : dx12->read_motion(slot,captured_source_ms);
+                                    if(st.warp_forecast && prediction.packed() && prediction.support<10) {
+                                        ++stats.slip_quality;
+                                        prediction.mask=0;
+                                    }
+                                    if(st.warp_forecast) window.motion_result(prediction.packed()!=0);
+                                    scored=true;
+                                };
+                                if(dx12->retired()<slot.done && !(st.warp_early && dx12->motion_ready(slot))) {
+                                    HANDLE events[]={wgc.signal->handle,gpu->wake};
+                                    const auto status=WaitForMultipleObjects(2,events,FALSE,
+                                        DWORD(std::max(0.,due-now_ms())));
+                                    if(status==WAIT_OBJECT_0) {
+                                        SetEvent(events[0]);
+                                        ++stats.slip_source;
+                                        return;
+                                    }
+                                    if(status==WAIT_OBJECT_0+1) prepare_proxy(false);
+                                }
+                                if(st.warp_early && dx12->motion_ready(slot)) {
+                                    score();
+                                    if(dx12->retired()<slot.done) {
+                                        ++stats.slip_early;
+                                        if(!prediction.packed()) {
+                                            ++stats.slip_saved_wait;
+                                            return;
+                                        }
+                                        ++stats.slip_early_valid;
+                                    }
+                                }
+                                if(dx12->retired()<slot.done && newer(DWORD(std::max(0.,due-now_ms())))) return;
+                                if(dx12->retired()<slot.done) {
+                                    ++stats.slip_busy;
+                                    if(govern) budget.missed();
+                                    slip.motion.reset();
+                                    return;
+                                }
+                                if(!scored) score();
+                                if(!prediction.packed() || !paced) return;
+                                ++stats.slip_supported;
+                                if(st.slip_mode==1 || newer(DWORD(std::max(0.,due-now_ms())))) return;
+                                // Millisecond waits truncate. An early optional submission
+                                // can displace the preceding real frame at the compositor.
+                                if(st.warp_forecast && window.ticks==2) {
+                                    const double earliest=tp1+period;
+                                    if(now_ms()<earliest && (newer(1) || now_ms()<earliest)) return;
+                                }
+                                // The forecast controls preparation. The final decision
+                                // needs evidence that the real Present reached a refresh.
+                                if(st.warp_forecast) {
+                                    DXGI_FRAME_STATISTICS shown{};
+                                    if(swapchain->GetFrameStatistics(&shown)!=S_OK || shown.PresentCount!=real_id) {
+                                        ++stats.slip_unconfirmed;
+                                        return;
+                                    }
+                                }
+                                if(now_ms()>due+2.5 || !admission.try_redraw()) {
+                                    ++stats.slip_busy;
+                                    if(govern) budget.missed();
+                                    return;
+                                }
+                                if(newer(0) || !proxy_eligible() || st.stop || st.split_mode.load()!=0) return;
+                                dx12->fill(swapchain.Get(),slot,prediction.packed());
+                                LARGE_INTEGER a{},b{};
+                                QueryPerformanceCounter(&a);
+                                const HRESULT result=swapchain->Present1(1,0,&present_params);
+                                QueryPerformanceCounter(&b);
+                                admission.presented();
+                                hr_check(result,"Slipstream Present");
+                                if(result==S_OK) {
+                                    budget.success();
+                                    if(dx12->player_warp) st.last_warp_ms=now_ms();
+                                    if(st.warp_forecast) {
+                                        UINT id=0;
+                                        // Fills commonly retire during the following capture. Only
+                                        // real-draw backlog predicts a lost refresh here.
+                                        if(swapchain->GetLastPresentCount(&id)==S_OK) window.submitted(id,now_ms());
+                                    }
+                                    if(st.capture_clock && stats.slip_calls.size()<90000)
+                                        stats.slip_calls.push_back({a.QuadPart,b.QuadPart});
+                                }
+                            };
+                            attempt();
+                            hr_check(borrowed.release(),"Return Slipstream WGC input");
+                            close_winrt(frame);
                         }
                         continue;
                     }
@@ -17342,7 +17594,10 @@ int wmain(int argc, wchar_t** argv) {
     bool force_elastic_sync = false;
     bool pass1_slipstream = false;
     bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
-    int dx12_area_proxy_override = -1;
+    int slip_mode=0;
+    bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
+    bool soc_governor=false;
+    int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
     bool include_lab_models = false;
@@ -17836,6 +18091,15 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-dispatch-probe") dispatch_probe=queue_trace=true;
             else if (arg == L"--dx12-high") dx12_high=true;
             else if (arg == L"--dx12-uma-proxy") dx12_uma_proxy=true;
+            else if (arg == L"--framewarp-auto") framewarp_override=1;
+            else if (arg == L"--no-framewarp") framewarp_override=0;
+            else if (arg == L"--dx12-warp-shadow") slip_mode=1;
+            else if (arg == L"--dx12-warp-fill") slip_mode=2;
+            else if (arg == L"--dx12-warp-camera") warp_camera=true;
+            else if (arg == L"--dx12-warp-early") warp_early=true;
+            else if (arg == L"--dx12-warp-adaptive") warp_adaptive=true;
+            else if (arg == L"--dx12-warp-forecast") warp_forecast=true;
+            else if (arg == L"--soc-governor") soc_governor=true;
             else if (arg == L"--dx12-grid-ring") dx12_grid_ring=true;
             else if (arg == L"--dx12-host-grid") dx12_host_grid=true;
             else if (arg == L"--dx12-discard") dx12_discard=true;
@@ -18333,6 +18597,7 @@ int wmain(int argc, wchar_t** argv) {
                     if (share_cpu < 0) share_cpu = pj.value("share_cpu", false) ? 1 : -1;
                     st.saved_wgc_policy = std::clamp(pj.value("wgc_interval_policy", 1), 0, 4);
                     st.saved_stall=pj.value("stall_refresh",true);
+                    st.saved_framewarp=pj.value("framewarp_auto",true);
                     st.saved_deadline = overlay_extras::saved_deadline_hz(
                         pj.value("npu_deadline_hz", overlay_extras::default_deadline_hz));
                     if (!explicit_deadline) deadline_hz = st.saved_deadline;
@@ -18418,6 +18683,12 @@ int wmain(int argc, wchar_t** argv) {
         st.identity_align_skip = identity_align_skip;
         st.align_cap_ms = align_cap_ms;
         st.dx12_uma_proxy = dx12_uma_proxy;
+        st.slip_mode=slip_mode;
+        st.warp_camera=warp_camera;
+        st.warp_early=warp_early;
+        st.warp_adaptive=warp_adaptive;
+        st.warp_forecast=warp_forecast;
+        st.soc_governor=soc_governor;
         st.dx12_grid_ring = dx12_grid_ring || dx12_host_grid;
         st.dx12_host_grid = dx12_host_grid;
         st.dx12_discard = dx12_discard;
@@ -18635,6 +18906,20 @@ int wmain(int argc, wchar_t** argv) {
         st.all_slot_waits=all_slot_waits;
         const bool default_area_proxy = (st.release_overlap || all_slot_waits) && !resolve_compute;
         st.dx12_area_proxy = (dx12_area_proxy_override >= 0) ? (dx12_area_proxy_override != 0) : default_area_proxy;
+        if (slip_mode && (!st.release_overlap || !st.dx12_area_proxy || !async_events ||
+                          session_seconds>90 || session_seconds<=0 || !st.dx12_grid_ring))
+            throw std::runtime_error("DX12 warp needs timed Overlap, --async-events and --dx12-grid-ring");
+        if (warp_forecast && !warp_adaptive) throw std::runtime_error("Forecast needs adaptive motion");
+        if (warp_adaptive && !warp_early) throw std::runtime_error("Adaptive motion needs early motion");
+        if (warp_early && (!warp_camera || !soc_governor || slip_mode!=2))
+            throw std::runtime_error("Early motion needs governed camera fill");
+        if (warp_camera && !slip_mode) throw std::runtime_error("Camera trial requires DX12 warp");
+        if (soc_governor && !slip_mode) throw std::runtime_error("SoC trial requires DX12 warp");
+        st.framewarp_enabled=framewarp_override<0 ? st.saved_framewarp : framewarp_override!=0;
+        st.framewarp_player=!slip_mode && !vk_requested && st.release_overlap && st.dx12_area_proxy &&
+                            (session_seconds<=0 || framewarp_override==1);
+        if(st.framewarp_player)
+            st.warp_camera=st.warp_early=st.warp_adaptive=st.warp_forecast=true;
         if (st.dx12_area_proxy && resolve_compute)
             throw std::runtime_error("DX12 area proxy cannot combine with compute resolve");
         st.long_backoff=long_backoff;
@@ -18894,6 +19179,26 @@ int wmain(int argc, wchar_t** argv) {
             hooks.can_hdr=[&st] { return st.have_hdr_texture.load(); };
             hooks.can_frame_gen=[&st] { return st.allow_sync_midpoints.load(); };
             hooks.can_auto_output=[&st] { return st.allow_auto_output.load(); };
+            hooks.can_framewarp=[&st] { return st.framewarp_supported.load(); };
+            hooks.framewarp=[&st] { return st.framewarp_enabled.load(); };
+            hooks.framewarp_status=[&st]() -> std::string {
+                if(!st.overlap_active || !st.local_motion) return "Needs HDR window, Overlap and Local motion";
+                if(!st.framewarp_configured) return "Needs B 320 → 384, Full, 2880 × 1800";
+                if(st.live_ac!=1) return "Waiting for AC power";
+                if(st.live_soc_watts>=45) return "Paused to limit power";
+                if(!(st.live_soc_watts>0) || now_ms()-st.power_sample_ms>3000)
+                    return "Waiting for SoC power reading";
+                if(st.last_warp_ms.load()>now_ms()-500) return "Filling spare refreshes";
+                return "Needs a steady 30 FPS pan at 120 Hz";
+            };
+            hooks.toggle_framewarp=[&st] {
+                st.saved_framewarp=!st.framewarp_enabled.load();
+                st.framewarp_enabled=st.saved_framewarp;
+                st.last_warp_ms=0;
+                save_overlay_prefs(st);
+                st.invalidate_capture();
+                st.set_toast(st.saved_framewarp?"Framewarp • Auto":"Framewarp off");
+            };
             hooks.toggle_frame_gen=[&st] {
                 if(!st.allow_sync_midpoints) return;
                 st.sync_frame_gen=!st.sync_frame_gen.load();

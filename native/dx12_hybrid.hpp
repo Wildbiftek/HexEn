@@ -1,12 +1,23 @@
 #pragma once
 #include "dx12_queue_trace.hpp"
 #include "submission_window.hpp"
+#include "slipstream.hpp"
 // Native FP16 DX12 Hybrid renderer. The default imports owned crops.
 // In the timed 11on12 trial WGC and rendering share a single direct queue.
 struct Dx12Hybrid {
     enum class Work { Full, Blit, Draw, Proxy };
     Work work=Work::Full;
-    bool pack_graphics=false;
+    struct Slip {
+        slipstream::Predictor motion;
+        slipstream::Camera field;
+        slipstream::Budget budget;
+        slipstream::DisplayWindow display;
+        UINT constants[3][8]{};
+        int slot=-1;
+    };
+    std::unique_ptr<Slip> slip;
+    bool camera=false, camera_shadow=false, recover_motion=false;
+    bool pack_graphics=false, prepare_motion=true, player_warp=false, bypass_warp=false;
     bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false, discard_targets=false, area_proxy=false;
     hexen::FinalDrawPolicy final_policy;
     hexen::FinalDrawPolicy::Stats* final_stats=nullptr;
@@ -33,7 +44,7 @@ struct Dx12Hybrid {
         ComPtr<ID3D12GraphicsCommandList> compute_list;
         BYTE *write = nullptr, *mapped = nullptr;
         uint64_t done = 0, input = 0, proxy = 0, grid_version = 0;
-        bool async_proxy=false;
+        bool async_proxy=false, warm_motion=false;
         unsigned generation=0;
         double submitted=0, delta=0;
         int origin_x=0, origin_y=0, pair=-1;
@@ -63,7 +74,7 @@ struct Dx12Hybrid {
         return ring[i].async_proxy ? proxy_done.Get() : completed.Get();
     }
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso, output_pso, final_pso;
+    ComPtr<ID3D12PipelineState> pso, output_pso, final_pso, camera_pso;
     ComPtr<ID3D12Fence> completed, acquired;
     ComPtr<ID3D11Fence> ready;
     ComPtr<ID3D11DeviceContext4> capture_ctx;
@@ -256,9 +267,9 @@ struct Dx12Hybrid {
               "texture");
         return t;
     }
-    void pipeline(ID3DBlob *vs, ID3DBlob *ps, ID3DBlob *final_ps) {
+    void pipeline(ID3DBlob *vs, ID3DBlob *ps, ID3DBlob *final_ps, ID3DBlob *camera_ps) {
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
-        D3D12_ROOT_PARAMETER param[4]{};
+        D3D12_ROOT_PARAMETER param[5]{};
         for (UINT i = 0; i < 3; i++) {
             param[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             param[i].Constants = {i, 0, 8};
@@ -267,7 +278,11 @@ struct Dx12Hybrid {
         param[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         param[3].DescriptorTable = {1, &range};
         param[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rs{4, param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        param[4].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        param[4].Constants={3,0,16};
+        param[4].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs{camera?5u:4u, param, 0, nullptr,
+                                     D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> data, error;
         check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &data, &error), "serialize");
         check(
@@ -295,6 +310,10 @@ struct Dx12Hybrid {
         else {
             p.RTVFormats[0] = fmt;
             check(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&output_pso)), "output PSO");
+        }
+        if (camera_ps) {
+            p.PS={camera_ps->GetBufferPointer(),camera_ps->GetBufferSize()};
+            check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&camera_pso)),"camera PSO");
         }
         if (final_ps) {
             p.PS={final_ps->GetBufferPointer(),final_ps->GetBufferSize()};
@@ -360,7 +379,7 @@ struct Dx12Hybrid {
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
                DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr,
                bool enable_uma_proxy=false, bool enable_grid_ring=false, bool enable_host_grid=false,
-               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr)
+               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr)
         : uma_proxy(enable_uma_proxy), grid_ring(enable_grid_ring || enable_host_grid), host_grid(enable_host_grid),
           discard_targets(enable_discard), area_proxy(area_mid_cs != nullptr),
           fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
@@ -403,7 +422,10 @@ struct Dx12Hybrid {
             if (uma_proxy) compact_g2_only = (selection == nullptr);
         }
         check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)), "completion");
-        pipeline(vs, ps, final_ps);
+        camera=camera_ps!=nullptr;
+        if(camera && (compact_h<288 || compact_w<160 || !area_mid_cs || width<320 || height<256))
+            throw std::runtime_error("Unsupported camera field");
+        pipeline(vs, ps, final_ps, camera_ps);
         if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
         if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -772,6 +794,8 @@ struct Dx12Hybrid {
         cmd->SetComputeRoot32BitConstants(0, 8, &params, 0);
         cmd->SetComputeRoot32BitConstants(1, 8, &pose, 0);
         auto gv = grid_view();
+        s.warm_motion=prepare_motion && recover_motion && slip && slip->budget.recovering();
+        if(slip && (!prepare_motion || (slip->budget.quiet>1 && !pack_graphics && !s.warm_motion))) gv.pad1=-1;
         cmd->SetComputeRoot32BitConstants(2, 8, &gv, 0);
         auto base_gpu = srv->GetGPUDescriptorHandleForHeapStart();
         auto t0 = base_gpu; t0.ptr += si * (15 * i);
@@ -975,6 +999,80 @@ struct Dx12Hybrid {
         s.done=serial;
         if (used_pair>=0) pairs[used_pair].retired=std::max(pairs[used_pair].retired,serial);
     }
+    bool motion_ready(const Slot& s) {
+        // The async and direct timelines share serial numbers, not completion.
+        // A completion event can refer to another frame entirely.
+        if(!s.proxy) return false;
+        const auto value=s.async_proxy ? proxy_done->GetCompletedValue() : retired();
+        if(value==UINT64_MAX) throw std::runtime_error("DX12 motion device removed");
+        return value>=s.proxy;
+    }
+    slipstream::Prediction read_motion(Slot& s,double stamp) {
+        if(!motion_ready(s)) throw std::runtime_error("DX12 motion read before proxy retirement");
+        auto& m=slip->motion;
+        for(int y=0;y<(camera?288:96);++y) {
+            auto& field=y<96 ? m.current() : (y<192 ? slip->field.mid[m.index] : slip->field.coarse[m.index]);
+            auto src=reinterpret_cast<const __fp16*>(s.mapped+size_t(y)*compact_pitch);
+            for(int tile=0;tile<5;++tile) {
+                auto dst=field[((y%96)/32)*5+tile].data()+(y%32)*32;
+                auto patch=src+tile*32*4;
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+                // Alpha is already rounded to a byte in the proxy pass.
+                for(int x=0;x<32;x+=8)
+                    vst1_u8(dst+x,vqmovn_u16(vcvtq_u16_f16(vld4q_f16(patch+x*4).val[3])));
+#else
+                for(int x=0;x<32;++x) dst[x]=uint8_t(patch[4*x+3]);
+#endif
+            }
+        }
+        return camera ? slip->field.advance(m,stamp) : m.advance(stamp);
+    }
+    void fill(IDXGISwapChain1* chain,Slot& s,uint32_t motion) {
+        const UINT i=UINT(slip->slot);
+        if (!motion || i>=slots || &s!=ring+i || s.done!=serial || retired()<s.done)
+            throw std::runtime_error("Invalid Slipstream lease");
+        ComPtr<IDXGISwapChain3> swap;
+        Resource back;
+        check(chain->QueryInterface(IID_PPV_ARGS(&swap)),"fill chain");
+        check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back)),"fill buffer");
+        auto rt=target(3*i+2);
+        dev->CreateRenderTargetView(back.Get(),nullptr,rt);
+        check(s.allocator->Reset(),"fill allocator");
+        auto cmd=s.list.Get();
+        check(cmd->Reset(s.allocator.Get(),camera?camera_pso.Get():output_pso.Get()),"fill list");
+        cmd->SetGraphicsRootSignature(root.Get());
+        ID3D12DescriptorHeap *heaps[]={srv.Get()};
+        cmd->SetDescriptorHeaps(1,heaps);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VIEWPORT vp{0,0,float(width),float(height),0,1};
+        D3D12_RECT rect{0,0,LONG(width),LONG(height)};
+        cmd->RSSetViewports(1,&vp);
+        cmd->RSSetScissorRects(1,&rect);
+        barrier(s,back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd->OMSetRenderTargets(1,&rt,FALSE,nullptr);
+        auto table=srv->GetGPUDescriptorHandleForHeapStart();
+        table.ptr+=si*(15*i+10);
+        slip->constants[2][7]=motion;
+        for(UINT k=0;k<3;++k) cmd->SetGraphicsRoot32BitConstants(k,8,slip->constants[k],0);
+        if(camera) cmd->SetGraphicsRoot32BitConstants(4,16,slip->field.shifts.data(),0);
+        cmd->SetGraphicsRootDescriptorTable(3,table);
+        cmd->DrawInstanced(3,1,0,0);
+#ifdef HEXEN_DX12_REPLAY
+        barrier(s,back.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        auto from=location(back.Get()),to=location(snapshot.Get(),width,height,stride,0,fmt);
+        cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        barrier(s,back.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
+#else
+        barrier(s,back.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
+#endif
+        check(cmd->Close(),"close fill");
+        ID3D12CommandList* lists[]={cmd};
+        queue->ExecuteCommandLists(1,lists);
+        check(queue->Signal(completed.Get(),++serial),"retire fill");
+        s.done=serial;
+        if (s.pair>=0) pairs[s.pair].retired=serial;
+        slip->slot=-1;
+    }
     template <class Settings, class Pose>
     void render(IDXGISwapChain1 *chain, Settings params, Pose pose, bool accepted, bool refine,
                 const void *edits, const void *guides, bool proxy_only = false,
@@ -1027,6 +1125,13 @@ struct Dx12Hybrid {
             params.out_width = w;
             params.out_height = h;
             params.action = action;
+            if (slip && pass==2) {
+                static_assert(sizeof(params)==32 && sizeof(a)==32);
+                std::memcpy(slip->constants[0],&params,32);
+                std::memcpy(slip->constants[1],&a,32);
+                std::memcpy(slip->constants[2],&gv,32);
+                slip->slot=int(i);
+            }
             D3D12_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
             D3D12_RECT rect{0, 0, w, h};
             cmd->RSSetViewports(1, &vp);
@@ -1038,6 +1143,10 @@ struct Dx12Hybrid {
             cmd->SetGraphicsRoot32BitConstants(0, 8, &params, 0);
             cmd->SetGraphicsRoot32BitConstants(1, 8, &a, 0);
             cmd->SetGraphicsRoot32BitConstants(2, 8, &gv, 0);
+            if(camera) {
+                constexpr UINT zero[16]{};
+                cmd->SetGraphicsRoot32BitConstants(4,16,zero,0);
+            }
             cmd->SetGraphicsRootDescriptorTable(3, table);
             cmd->DrawInstanced(3, 1, 0, 0);
         };

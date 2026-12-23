@@ -196,6 +196,7 @@ SOURCES = [
     NATIVE_DIR / "coop_alignment.hpp",
     NATIVE_DIR / "pipeline_panel.hpp",
     NATIVE_DIR / "dx12_hybrid.hpp",
+    NATIVE_DIR / "slipstream.hpp",
     NATIVE_DIR / "dx12_queue_trace.hpp",
     NATIVE_DIR / "submission_window.hpp",
     NATIVE_DIR / "camera_alignment.hpp",
@@ -699,6 +700,11 @@ def main() -> int:
                           help="Disable guarded duty cycling for this launch. Idle power savings stay enabled.")
     ap.add_argument("--async", dest="async_mode", action="store_true", help="Run Async across saved game profiles until you change Sync or exit")
     ap.add_argument("--legacy-bridge", action="store_true", help="Use legacy unaligned mixed-res bridge for A/B comparison (default: aligned active-rect)")
+    warp = ap.add_mutually_exclusive_group()
+    warp.add_argument("--framewarp-auto", dest="warp", action="store_const", const="--framewarp-auto",
+                      help="Allow eligible DX12 Async windows to fill spare refreshes on steady pans.")
+    warp.add_argument("--no-framewarp", dest="warp", action="store_const", const="--no-framewarp",
+                      help="Disable Async Framewarp for this launch.")
     ap.add_argument("--refresh-lock", action="store_true",
                     help="Experimental Async DX12 Overlap producer alignment on steady refresh-paced sources.")
     ap.add_argument("--max-npu-hz", type=float, default=None, help="Optional async NPU cadence cap in Hz (e.g. 45.0; 0=uncapped)")
@@ -1138,6 +1144,8 @@ def main() -> int:
         cmd.append("--park-bypass" if args.park_bypass else "--no-park-bypass")
     if args.relax_idle_power is not None:
         cmd.append("--relax-idle-power" if args.relax_idle_power else "--no-relax-idle-power")
+    if args.warp:
+        cmd.append(args.warp)
     if args.fast_host_pipeline is not None:
         cmd.append("--fast-host-pipeline" if args.fast_host_pipeline else "--no-fast-host-pipeline")
     if args.fast_npu_lift is not None:

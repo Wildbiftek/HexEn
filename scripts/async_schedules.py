@@ -11,6 +11,16 @@ PACING_MODES={"smooth":(True,False),"admit":(False,True),"paced":(True,True),
               "trim":(True,True),"merge":(False,True),"merge-eco":(False,True)}
 TRIM_MODES=("trim","merge","merge-eco")
 DX12_TRIALS={
+    "dx12-framewarp":("--framewarp-auto",),
+    "dx12-slip-camera-forecast-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--dx12-warp-early","--dx12-warp-adaptive","--dx12-warp-forecast","--soc-governor"),
+    "dx12-slip-camera-adaptive-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--dx12-warp-early","--dx12-warp-adaptive","--soc-governor"),
+    "dx12-slip-camera-early-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--dx12-warp-early","--soc-governor"),
+    "dx12-slip-camera-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--soc-governor"),
+    "dx12-slip-camera-shadow":("--dx12-grid-ring","--dx12-warp-shadow","--dx12-warp-camera"),
+    "dx12-slip-uma":("--dx12-grid-ring","--dx12-warp-fill","--soc-governor","--dx12-uma-proxy"),
+    "dx12-slip-shadow":("--dx12-grid-ring","--dx12-warp-shadow"),
+    "dx12-slip-fill":("--dx12-grid-ring","--dx12-warp-fill"),
+    "dx12-slip-auto":("--dx12-grid-ring","--dx12-warp-fill","--soc-governor"),
     "dx12-uma":("--dx12-uma-proxy",),
     "dx12-ring":("--dx12-grid-ring",),
     "dx12-host-grid":("--dx12-host-grid",),

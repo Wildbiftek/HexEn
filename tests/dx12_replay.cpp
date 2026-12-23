@@ -424,7 +424,170 @@ int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool 
     return 0;
 }
 
+static void check_slipstream() {
+    slipstream::Predictor m;
+    auto step=[&](double t,int dx,int dy,int moving,bool repeat=false) {
+        for(int k=0;k<15;++k) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+            const int a=x+64-(k<moving?dx:0),b=y+64-(k<moving?dy:0);
+            uint32_t hash=uint32_t((repeat?a%8:a)+b*256+k*65536)*0x7feb352du;
+            hash=(hash^(hash>>16))*0x846ca68bu;
+            m.current()[k][y*32+x]=uint8_t(hash>>24);
+        }
+        return m.advance(t);
+    };
+    for(int count:{15,10,9,1,0}) for(int d:{-8,-4,4,8}) {
+        m.reset();
+        if(step(10,0,0,count).packed() || step(43,d,2,count).packed())
+            throw std::runtime_error("Slipstream premature fill");
+        auto v=step(76,d*2,4,count);
+        if(count>=10 ? (v.dx!=d/2 || v.dy!=1 || v.mask!=(1u<<count)-1) : bool(v.packed()))
+            throw std::runtime_error("Slipstream masked displacement");
+        if(step(109,d*2,4,count).packed() || step(142,d,2,count).packed())
+            throw std::runtime_error("Slipstream stop/reversal");
+        if(step(300,0,0,count).packed() || step(333,-d,-2,count).packed())
+            throw std::runtime_error("Slipstream stale guide");
+    }
+    m.reset();
+    for(int i=0;i<5;++i)
+        if(step(33*i+1,4*i,0,15,true).packed()) throw std::runtime_error("Ambiguous repeat");
+    slipstream::Camera camera;
+    // Smooth nonperiodic detail moving at a gradient across the view.
+    auto pan=[&](double t,double frame,bool wide,bool foreground) {
+        for(int k=0;k<15;++k) {
+            const double dx=(4.5+.35*(k%5)-.3*(k/5))*(wide?8:1);
+            const double dy=(.45*(k%5)-.8)*(wide?8:1);
+            for(int y=0;y<32;y++) for(int x=0;x<32;x++) {
+                auto value=[&](double scale) {
+                    double u=x-frame*dx/scale,v=y-frame*dy/scale;
+                    return uint8_t(std::lround(120+39*std::sin(.87*u+.3*v)+27*std::cos(.13*u-.76*v)
+                           +16*std::sin(.27*u-.23*v+.15*k)+18*std::cos(.66*v+.31*u)));
+                };
+                m.current()[k][y*32+x]=foreground && k<5 ? 80 :
+                    wide ? uint8_t(100+20*frame) : value(1);
+                camera.coarse[m.index][k][y*32+x]=value(8);
+            }
+        }
+        return camera.advance(m,t);
+    };
+    for(bool wide:{false,true}) {
+        m.reset();
+        if(pan(100,0,wide,true).packed() || pan(125,1,wide,true).packed())
+            throw std::runtime_error("Camera warmup");
+        auto pred=pan(150,2,wide,true);
+        if(!pred.packed() || (pred.mask&31) || pred.support<8)
+            throw std::runtime_error("Camera support or HUD");
+        for(int k=5;k<15;++k) if(pred.mask&(1u<<k)) {
+            auto word=camera.shifts[k];
+            double dx=int16_t(word)/32., dy=int16_t(word>>16)/32.;
+            double s=wide?8:1;
+            if(std::abs(dx/s-(4.5+.35*(k%5)-.3*(k/5)))>.4 || std::abs(dy/s-(.45*(k%5)-.8))>.4)
+                throw std::runtime_error("Camera gradient");
+        }
+        if(pan(175,1,wide,true).packed() || pan(200,1,wide,true).packed())
+            throw std::runtime_error("Camera reversal/stop");
+    }
+    // A stationary HUD, a five-pixel background and a twelve-pixel
+    // foreground. The two moving layers need different midpoint shifts.
+    m.reset();
+    for(int frame=0;frame<5;frame++) {
+        for(int k=0;k<15;k++) for(int y=0;y<32;y++) for(int x=0;x<32;x++) {
+            auto sample=[&](int d) {
+                unsigned h=(unsigned(x+256-d*frame)+257*y+65537*k)*0x7feb352du;
+                return uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+            };
+            m.current()[k][32*y+x]=sample(k<5 ? 0 : k<12 ? 5 : 12);
+            camera.mid[m.index][k][32*y+x]=sample(k<12 ? 0 : 3);
+            camera.coarse[m.index][k][32*y+x]=0;
+        }
+        auto pred=camera.advance(m,10+frame*33.);
+        if(frame<2) continue;
+        if(pred.mask!=0xffe0u) throw std::runtime_error("Camera depth mask");
+        for(int i=5;i<15;i++)
+            if(camera.shifts[i]!=slipstream::Camera::encode(i<12?2.5f:6.f,0))
+                throw std::runtime_error("Camera depth velocity");
+    }
+    const double due=slipstream::deadline(0,.5,33.33,8.333);
+    if(due<17 || due>19 || slipstream::deadline(0,10,16.67,8.333)>13)
+        throw std::runtime_error("Slipstream scheduling");
+    using Window=slipstream::DisplayWindow;
+    using Reason=Window::Reason;
+    for(bool trial:{false,true}) for(int ticks:{1,2,3,4}) {
+        Window w;
+        uint32_t id=0xfffffff8u,refresh=0xfffffff8u;
+        double t=100;
+        auto step=[&](int count,bool ok=true) {
+            auto r=w.observe(t,count*8.,8.,ok,id,refresh,trial);
+            w.submitted(++id,t);
+            refresh+=count;
+            t+=count*8.;
+            return r;
+        };
+        for(int i=0;i<12;++i) {
+            const auto reason=step(ticks);
+            const bool ready=(trial && ticks==2) || ticks==4;
+            if((!ready || i<5) && reason==Reason::Ready) throw std::runtime_error("Premature display forecast");
+            if(i>=8 && ready && (reason!=Reason::Ready || !w.prepare()))
+                throw std::runtime_error("No stable display opportunity");
+        }
+        if(ticks!=4 && (!trial || ticks!=2)) {
+            if(w.prepare()) throw std::runtime_error("Unqualified cadence prepared motion");
+            continue;
+        }
+        if(w.target(t,t+1,ticks*8.)>=t+1+ticks*4.+1.2)
+            throw std::runtime_error("Late display target");
+        for(int i=0;i<7;++i) w.motion_result(false);
+        if(w.prepare()) throw std::runtime_error("Motion idle guard");
+        for(int i=0;i<5;++i) step(ticks);
+        if(!w.prepare()) throw std::runtime_error("Idle guard did not recover");
+        w.pending=true;
+        if(step(ticks)==Reason::Ready || w.prepare()) throw std::runtime_error("Ignored real backlog");
+        w.pending=false;
+        for(int i=0;i<3;++i) if(step(ticks)==Reason::Ready) throw std::runtime_error("GPU cooldown");
+        if(step(ticks)!=Reason::Ready) throw std::runtime_error("Did not recover from backlog");
+        if(step(ticks,false)!=Reason::Feedback || w.prepare()) throw std::runtime_error("Missing display stats");
+        for(int i=0;i<5;++i) step(ticks);
+        refresh+=4;
+        if(step(ticks)==Reason::Ready) throw std::runtime_error("Ignored display stall");
+        for(int i=0;i<8;++i) step(ticks);
+        if(step(3)==Reason::Ready || w.prepare()) throw std::runtime_error("Missed cadence change");
+        if(step(0)==Reason::Ready || w.draw || w.good) throw std::runtime_error("Invalid forecast reset");
+    }
+    slipstream::Budget veto;
+    if(veto.power_bypass(1,25,10,false) || !veto.power_bypass(0,25,1,false) ||
+       !veto.power_bypass(1,-1,10,false) || !veto.power_bypass(1,20,3000,false) ||
+       !veto.power_bypass(1,45,200,false) || veto.quiet<12 || !veto.blocked ||
+       !veto.power_bypass(1,20,10,true))
+        throw std::runtime_error("Framewarp power bypass");
+    slipstream::Budget budget;
+    for(double period:{16.7,16.7,33.,16.7,16.7,33.,33.,33.}) {
+        budget.cadence(period);
+        if(budget.split_for_motion) throw std::runtime_error("Premature motion split");
+    }
+    budget.cadence(33.);
+    if(!budget.split_for_motion) throw std::runtime_error("No motion split");
+    budget.cadence(16.);
+    if(!budget.split_for_motion) throw std::runtime_error("Single fast frame reset motion split");
+    budget.cadence(16.);
+    if(budget.split_for_motion) throw std::runtime_error("No return to fused graphics");
+    for(int i=0;i<8;i++) {
+        budget.observe(8.33,17,8.33,1,false,17);
+        if(!budget.quiet || budget.recovering()) throw std::runtime_error("Warmup at full refresh");
+    }
+    budget.observe(33,17,8,1,false,47);
+    if(budget.recovering() || budget.quiet!=12) throw std::runtime_error("Unexpected warmup under pressure");
+    for(int i=0;i<9;i++) budget.observe(33,17,8,1,false,17);
+    if(!budget.recovering() || !budget.economy) throw std::runtime_error("Missing recovery window");
+    for(int i=0;i<9;++i) budget.observe(33,17,8,1,false,17);
+    if(!budget.economy || budget.quiet) throw std::runtime_error("Missed slack");
+    budget.missed();
+    if(!budget.quiet) throw std::runtime_error("No backoff");
+    for(int i=0;i<4;++i) budget.observe(33,30,8,1,false,18);
+    if(budget.economy || budget.quiet) throw std::runtime_error("Backoff recovery");
+    budget.observe(33,17,8,1,true,20);
+    if(!budget.quiet) throw std::runtime_error("No thermal veto");
+}
 int main() try {
+    check_slipstream();
     std::vector<BYTE> expected;
     if (int rc=replay(false,expected)) return rc;
     puts("11on12 direct");
@@ -849,6 +1012,81 @@ int main() try {
             throw std::runtime_error("Area Direct full check failed: cs_dir_diffs=" + std::to_string(cs_dir_diffs) +
                                      " nonfin=" + std::to_string(dir_nonfin));
         std::printf("area_dir_full check: cs_dir_diffs=%zu nonfin=%zu\n", cs_dir_diffs, dir_nonfin);
+
+        // Compare a fill to independently addressing a completed FP16 draw.
+        // Only the test build copies the presentation image for this oracle.
+        for(bool camera:{false,true}) {
+        const std::string slip_src=std::string(camera?"#define HEXEN_SLIP_CAMERA 1\n":"")+"#define HEXEN_SLIP 1\n"+shader_src;
+        auto slip_ps=compile_custom(slip_src,"ps","ps_5_0",false,true,false);
+        auto slip_cs=compile_custom(slip_src,"csProxy","cs_5_0",false,true,false);
+        for(bool uma:{false,true}) {
+            auto cs=uma?compile_custom(slip_src,"csProxy","cs_5_0",true,true,false):slip_cs;
+            hexen::ProxyRouter::Stats stats;
+            Dx12Hybrid g(a.Get(),d.Get(),ctx.Get(),crop_w,crop_h,vs_a.Get(),camera?ps_a.Get():slip_ps.Get(),queue.Get(),
+                         false,false,cs.Get(),&stats,nullptr,320,192,384,224,sdd.Format,nullptr,
+                         uma,true,false,false,mid_a.Get(),cs.Get(),camera?slip_ps.Get():nullptr);
+            g.slip=std::make_unique<Dx12Hybrid::Slip>();
+            g.split_proxy=true;
+            auto retire=[&] {
+                const auto deadline=GetTickCount64()+3000;
+                while(g.retired()<g.serial && GetTickCount64()<deadline) Sleep(1);
+                if(g.retired()<g.serial) throw std::runtime_error("DX12 fill replay timeout");
+            };
+            std::vector<__fp16> edit(zero_grid.size(),__fp16(.04f)),guide(zero_grid.size(),__fp16(.35f));
+            for(size_t j=3;j<guide.size();j+=4) guide[j]=__fp16(1);
+            for(int frame=0;frame<4;++frame) {
+                g.router.state=frame%2?hexen::ProxyRouter::State::Compute:hexen::ProxyRouter::State::Graphics;
+                Dx12Hybrid::Lease lease;
+                if(!g.begin(src_tex.Get(),ox,oy,&lease)) throw std::runtime_error("Slipstream checkout");
+                auto& slot=*lease.slot;
+                Settings params{int(crop_w),int(crop_h),int(crop_w),int(crop_h),0,1,white,0};
+                g.render(nullptr,params,Pose{},false,false,nullptr,nullptr,true);
+                const bool fractional=camera && frame==1;
+                g.render(ch_dir.Get(),params,Pose{0,0,fractional?0.f:1.f,1,0,0,1,0},true,frame>=2,edit.data(),guide.data(),false,nullptr,1);
+                retire();
+                for(UINT y=0;y<416;++y) for(UINT x=0;x<(y<192?320:384);++x)
+                    if(std::memcmp(slot.mapped+y*g.compact_pitch+x*8,cs_bytes.data()+y*area_pitch+x*8,6))
+                        throw std::runtime_error("Motion samples changed proxy RGB");
+                if(g.read_motion(slot,10+33*frame).packed()) throw std::runtime_error("Static fill");
+                std::vector<BYTE> original(g.pixels,g.pixels+size_t(g.stride)*crop_h);
+                const slipstream::Prediction pred{frame%2?-2:2,1,frame<2?0x7fffu:0x7fe0u,0};
+                g.slip->field.shifts.fill(slipstream::Camera::encode(float(pred.dx)+(fractional?.5f:0.f),float(pred.dy)));
+                const bool layered=camera && frame==3;
+                if(layered) for(int i=0;i<15;i++)
+                    if(i%5>=2) g.slip->field.shifts[i]=slipstream::Camera::encode(6,1);
+                g.fill(ch_dir.Get(),slot,camera ? pred.mask|0x8000 : pred.packed());
+                check(lease.release(),"Slipstream lease");
+                retire();
+                for(int y=0;y<int(crop_h);++y) for(int x=0;x<int(crop_w);++x) {
+                    auto nearLayer=[&](int px){return px*5/int(crop_w)>=2;};
+                    int u=x-(layered && nearLayer(x)?6:pred.dx),v=y-pred.dy;
+                    if(layered && nearLayer(x)!=nearLayer(u)) { u=x; v=y; }
+                    auto usable=[&](int tx,int ty) {
+                        return tx>=0 && tx<int(crop_w) && ty>=0 && ty<int(crop_h) &&
+                            (pred.mask&(1u<<((tx*5/crop_w)+5*(ty*3/crop_h))));
+                    };
+                    if(fractional && usable(x,y) && usable(u,v) && usable(u-1,v)) {
+                        auto pair=reinterpret_cast<const __fp16*>(original.data()+v*g.stride+8*(u-1));
+                        auto pixel=reinterpret_cast<const __fp16*>(g.pixels+y*g.stride+8*x);
+                        for(int c=0;c<3;c++) {
+                            float ref=.5f*(float(pair[c])+float(pair[4+c]));
+                            if(!(std::abs(float(pixel[c])-ref)<.001f*std::max(1.f,std::abs(ref)))) {
+                                std::fprintf(stderr,"fractional (%d,%d) ch%d inputs %.6f %.6f expect %.6f got %.6f\n",
+                                    x,y,c,float(pair[c]),float(pair[4+c]),ref,float(pixel[c]));
+                                throw std::runtime_error("DX12 fractional projection");
+                            }
+                        }
+                        continue;
+                    }
+                    if(!usable(x,y) || !usable(u,v) || (fractional && !usable(u-1,v))) { u=x; v=y; }
+                    if(std::memcmp(original.data()+v*g.stride+8*u,g.pixels+y*g.stride+8*x,8))
+                        throw std::runtime_error("DX12 projected pixel mismatch");
+                }
+            }
+            if(g.grid_uploads!=1 || g.grid_reuses!=3) throw std::runtime_error("Unexpected grid copy");
+            std::printf("Slipstream camera=%d UMA=%d: exact RGB and projected pixels, one grid upload\n",int(camera),int(uma));
+        }
+        }
     }
 
     // 2. Wide8 (HEXEN_WIDE_REFINE) +6 cell shift reach + hoisted vs unhoisted exact parity

@@ -125,7 +125,7 @@ int wmain(int argc, wchar_t** argv) {
         tex.MipLevels=tex.ArraySize=tex.SampleDesc.Count=1;
         std::vector<unsigned> pixels(size_t(tex.Width)*h);
         for (int y=0;y<h;++y) for (int x=0;x<int(tex.Width);++x) {
-            if(timed && stress>=10 && stress<=18) {
+            if(timed && stress>=10 && stress<=19) {
                 // Seamless textured card shared by the motion tests.
                 unsigned key=unsigned((x&1023)+1024*y);
                 key=(key^(key>>16))*0x7feb352du;
@@ -245,6 +245,15 @@ int wmain(int argc, wchar_t** argv) {
                     } else if (flush && (i+1)%34==0) ctx->Flush();
                 }
                 ctx->CopyResource(buffer.Get(),scratch[0].Get());
+            } else if(timed && stress==19) {
+                // Two depth layers and a stationary HUD. The lower-right
+                // foreground slides over detail moving at a different speed.
+                const UINT farX=((frame-1)*5)%1024, nearX=((frame-1)*12)%1024;
+                const UINT left=UINT(w)*2/5, top=UINT(h)*2/3;
+                const D3D11_BOX background{farX,0,0,farX+UINT(w),UINT(h),1};
+                const D3D11_BOX foreground{nearX+left,top,0,nearX+UINT(w),UINT(h),1};
+                ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&background);
+                ctx->CopySubresourceRegion(buffer.Get(),0,left,top,0,card.Get(),0,&foreground);
             } else if(timed && (stress==14 || stress==15)) {
                 const D3D11_BOX fixed{0,0,0,UINT(w),UINT(h),1};
                 const D3D11_BOX patch{x,0,0,x+UINT(w/8),UINT(h/8),1};

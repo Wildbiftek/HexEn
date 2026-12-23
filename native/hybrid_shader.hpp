@@ -220,6 +220,29 @@ void csProxy(uint3 id:SV_DispatchThreadID) {
     if(id.x>=uint(max(grid1.x,grid2.x)) || id.y>=uint(grid1.y+grid2.y)) return;
 #ifdef HEXEN_AREA_PROXY
     float4 v=areaProxy(int2(id.xy));
+#ifdef HEXEN_SLIP
+    // Reuse otherwise ignored alpha on the compact readback. RGB remains
+    // exactly the area proxy consumed by Hexagon and local refinement.
+#ifdef HEXEN_SLIP_CAMERA
+    if(viewPad.y==0 && id.x<160 && id.y>=96 && id.y<288) {
+        int2 tile=int2(id.x,id.y%96)/32;
+        int2 midSize=(sourceSize+3)/4;
+        int2 center=clamp((2*tile+1)*midSize/int2(10,6),32,midSize-32);
+        float2 uv=(center+2*(int2(id.xy)&31)-31)/float2(midSize);
+        float3 rgb;
+        if(id.y<192) rgb=areaMidTex.Load(int3(center+(int2(id.xy)&31)-16,0)).rgb;
+        else rgb=areaMidTex.SampleLevel(areaSampler,uv,0).rgb;
+        v.a=round(255*sqrt(saturate(dot(rgb,float3(.25,.5,.25))/max(.001,white))));
+    }
+#endif
+    if(viewPad.y==0 && id.x<160 && id.y<96) {
+        int2 patchId=int2(id.xy)/32;
+        int2 center=(2*patchId+1)*sourceSize/int2(10,6);
+        int2 p=center+(int2(id.xy)&31)-16;
+        float3 rgb=image.Load(int3(p+origin,0)).rgb;
+        v.a=round(255*sqrt(saturate(dot(rgb,float3(.25,.5,.25))/max(.001,white))));
+    }
+#endif
 #else
     float4 v=proxy(int2(id.xy));
 #endif
@@ -332,8 +355,66 @@ float3 unpackRGB(uint2 raw) {
     return f16tof32(uint3(raw.x,raw.x>>16,raw.y)&65535u);
 }
 #endif
+#ifdef HEXEN_SLIP_CAMERA
+cbuffer CameraField:register(b3) { uint4 shifts[4]; };
+int tileIndex(int2 p) {
+    int2 cell=p*int2(5,3)/sourceSize;
+    return cell.x+5*cell.y;
+}
+float2 shiftAt(int idx) {
+    int word=int(shifts[idx/4][idx%4]);
+    return float2((word<<16)>>16,word>>16)/64.;
+}
+float2 projectCamera(int2 p) {
+    int idx=tileIndex(p);
+    if(!(viewPad.y&(1<<idx))) return p;
+    float2 center=shiftAt(idx);
+    float2 gridPos=clamp((p+.5)*float2(5,3)/sourceSize-.5,0,float2(4,2));
+    int2 start=min(int2(gridPos),int2(3,1));
+    float2 f=gridPos-start;
+    float2 delta=0;
+    // Interpolate neighboring shifts within the same motion layer only.
+    [unroll] for(int i=0;i<4;i++) {
+        int j=start.x+5*start.y+(i&1)+5*(i>>1);
+        float2 d=shiftAt(j)-center;
+        float w=(i&1?f.x:1-f.x)*(i&2?f.y:1-f.y);
+        if((viewPad.y&(1<<j)) && dot(d,d)<=1+.12*dot(center,center)) delta+=w*d;
+    }
+    float2 q=p-(center+delta);
+    if(any(q<0) || any(q>sourceSize-1)) return p;
+    int2 a=int2(q), b=int2(ceil(q));
+    int mask=(1<<tileIndex(a))|(1<<tileIndex(b))|(1<<tileIndex(int2(a.x,b.y)))|(1<<tileIndex(int2(b.x,a.y)));
+    if((viewPad.y&mask)!=mask) return p;
+    // At a depth boundary both tiles can be confident about different
+    // velocities. Never pull a foreground sample into the background.
+    [branch] if(mask!=(1<<idx)) {
+        [unroll] for(int t=0;t<4;t++) {
+            int2 tap=int2(t&1?b.x:a.x,t&2?b.y:a.y);
+            float2 diff=shiftAt(tileIndex(tap))-center;
+            if(dot(diff,diff)>1+.12*dot(center,center)) return p;
+        }
+    }
+    return q;
+}
+#endif
 float4 reconstruct(int2 p) {
-#ifdef HEXEN_ASYNC_VK
+#ifdef HEXEN_SLIP_CAMERA
+    float2 projected=p;
+    [branch] if(viewPad.y&32768) projected=projectCamera(p);
+    float3 base;
+    [branch] if(all(projected==floor(projected))) {
+        base=image.Load(int3(int2(projected)+origin,0)).rgb;
+    } else {
+        // Explicit source taps keep the half-pixel phase exact across a
+        // bright HDR edge, even for odd-sized capture surfaces and crops.
+        int2 lo=int2(projected)+origin, hi=int2(ceil(projected))+origin;
+        float2 f=frac(projected);
+        float3 top=lerp(image.Load(int3(lo,0)).rgb,image.Load(int3(hi.x,lo.y,0)).rgb,f.x);
+        float3 bottom=lerp(image.Load(int3(lo.x,hi.y,0)).rgb,image.Load(int3(hi,0)).rgb,f.x);
+        base=lerp(top,bottom,f.y);
+    }
+    if(action==0) return float4(base,1);
+#elif defined(HEXEN_ASYNC_VK)
     float3 base=sourceAt(p+origin).rgb;
 #elif defined(HEXEN_LAB_BUFFER)
     float3 base=unpackRGB(linearBase.Load2(8*(p.x+p.y*sourceSize.x)));
@@ -358,7 +439,11 @@ float4 reconstruct(int2 p) {
 #else
     int2 fit=min(grid,(sourceSize*grid.yx+sourceSize.yx/2)/sourceSize.yx);
 #endif
+#ifdef HEXEN_SLIP_CAMERA
+    float2 coord=(grid-fit)/2+(projected+.5)*(float2(fit)/sourceSize)-.5;
+#else
     float2 coord=(grid-fit)/2+(p+.5)*(float2(fit)/sourceSize)-.5;
+#endif
 #ifdef HEXEN_LIVE
     int2 cell=clamp(int2(floor(coord+.5)),0,grid-1);
     coord-=displacement;
@@ -558,10 +643,26 @@ float4 ps(float4 pos:SV_Position):SV_Target {
     if(action==10) return bridgeView(p);
 #endif
 #ifdef HEXEN_LIVE
+#ifdef HEXEN_SLIP
+    // Reevaluate the finished correction at the projected address. The same
+    // source, guide, residual field and edit stay bound until this draw retires.
+    if(viewPad.y!=0 && !(viewPad.y&32768)) {
+        int2 shift=int2((viewPad.y>>16)&31,(viewPad.y>>21)&31)-8;
+        int2 q=p-shift;
+        if(all(q>=0) && all(q<sourceSize)) {
+            int2 a=p*int2(5,3)/sourceSize;
+            int2 b=q*int2(5,3)/sourceSize;
+            int bits=(1<<(a.x+5*a.y))|(1<<(b.x+5*b.y));
+            if((viewPad.y&bits)==bits) p=q;
+        }
+    }
+#endif
     if(p.y>=outputSize.y) return 0;
     if(action==1) return proxy(p);
     if(action==2) return refineMotion(p);
+#ifndef HEXEN_SLIP_CAMERA
     if(action==0) return float4(image.Load(int3(p+origin,0)).rgb,1);
+#endif
     return reconstruct(p);
 #else
     if(action>=7) return reconstruct(p);

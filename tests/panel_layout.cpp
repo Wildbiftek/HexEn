@@ -280,6 +280,26 @@ struct PanelProbe {
         }
         UpdateWindow(l.window);
         assert(position_matches(p,l));
+        // Deliver only the ready notification, without waiting for an idle
+        // WM_PAINT. A single changing pixel must reach the layered DIB now.
+        auto check_updates=[&] {
+            RECT bounds{};
+            GetWindowRect(l.window,&bounds);
+            const int x=l.art.width/2+1, y=l.art.height/2+1;
+            const int at=y*l.art.width+x;
+            std::vector<uint8_t> pixels;
+            for(int i=0;i<48;++i) {
+                pixels.assign(9*9*4,0);
+                pixels[4*(4*9+4)]=uint8_t(i*5);
+                feed.publish(pixels,9,9,bounds.left+x-4,bounds.top+y-4,2,1.75f);
+                MSG msg{};
+                assert(PeekMessageW(&msg,l.window,LensFeed::ready,LensFeed::ready,PM_REMOVE));
+                DispatchMessageW(&msg);
+                assert(l.frame.at(x,y)==(0xff000000u|unsigned(i*5)));
+                assert(l.glass_pixels[at]==LensArt::over(l.art.backing[at],l.frame.at(x,y)));
+            }
+        };
+        check_updates();
         const auto surface=l.bitmap;
         // Drag the lens out of its dock, then move the panel independently.
         auto drag=[&](int dx,int dy) {
@@ -308,6 +328,7 @@ struct PanelProbe {
             assert(l.scale==3 && l.shown() && feed.wanted && position_matches(p,l));
             auto sized=LensShape::fit(p.panel_width(),3,2880,l.headroom);
             assert(sized.cx==l.art.width && sized.cy==l.art.height);
+            check_updates();
             const int r=LensShape::radiusFor(sized.cx);
             const auto base=LensShape::face(sized.cx/2,LensShape::Hex::height(r),r);
             std::printf("Dock %d px, 3x edge %d px, surface %ld x %ld\n",p.panel_width(),
@@ -364,7 +385,7 @@ struct PanelProbe {
         geometry();
         // A short work area can park the panel and expose Raise at x=12.
         // The open grip between Raise and Dock must drag in either state.
-        for(int x:{80,160,280}) {
+        for(int x:{80,160,260}) {
             LPARAM xy=MAKELPARAM(body.left+x,body.top+45);
             assert(SendMessageW(p.hwnd(),WM_NCHITTEST,0,xy)==HTCAPTION);
         }
@@ -769,6 +790,7 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==3 && std::wstring(argv[2])==L"--live") PanelProbe::visible_strips(p,feed);
     auto click=[&](const char* name) {
         RECT r{};
+        if(!p.find_button(name,r)) std::fprintf(stderr,"Missing control: %s\n",name);
         assert(p.find_button(name,r));
         auto pt=MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);
         SendMessageW(p.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,pt);
@@ -942,6 +964,13 @@ int wmain(int argc,wchar_t** argv) {
     p.destroy();
     PanelHooks live;
     live.folded_strips=3;
+    live.lens_feed=&feed;
+    bool warp_on=true, warp_available=true, enabled=true;
+    live.can_framewarp=[&]{return warp_available;};
+    live.framewarp=[&]{return warp_on;};
+    live.toggle_framewarp=[&]{warp_on=!warp_on;};
+    live.framewarp_status=[] {return std::string("Needs a steady 30 FPS pan at 120 Hz");};
+    live.set_enabled=[&](bool v){enabled=v;};
     live.output=[&]{return route;};
     live.set_renderer=[&](auto o){route=o;};
     live.active_output=[&] {return std::string(single?"DX11  CPU / padded":"DX11  Hybrid / opaque DXGI");};
@@ -957,7 +986,7 @@ int wmain(int argc,wchar_t** argv) {
     int selected_grid=6;
     live.get_preset=[&] {return selected_grid;};
     live.set_preset=[&](int i){selected_grid=i;};
-    live.get_enabled=[] {return true;};
+    live.get_enabled=[&] {return enabled;};
     live.get_telemetry=[&]{return t;};
     live.gpu_active=[&] {return !single;};
     live.can_refine=[] {return true;};
@@ -970,6 +999,26 @@ int wmain(int argc,wchar_t** argv) {
     p.create(GetModuleHandleW(nullptr),presets,{{"b","Preset B"}},std::move(live),false);
     if(argc==2) PanelProbe::logical_size(p);
     render("Dashboard");
+    click("Motion"); render("WarpMotion");
+    click("Framewarp   ·   Auto"); render("WarpOff"); assert(!warp_on);
+    click("Framewarp   ·   Off"); assert(warp_on);
+    warp_available=false; render("WarpUnsupported");
+    assert(!p.find_button("Framewarp   ·   Auto",tile));
+    warp_available=true;
+    click("Open lens"); render("LensHeader"); assert(!enabled);
+    click("Fold lens"); render("LensClosed"); assert(PanelProbe::folds(p)&1);
+    click("Open lens"); render("LensReopen");
+    click("System"); render("LensSystem");
+    click("Lens"); render("LensLarge"); assert(!(PanelProbe::folds(p)&1));
+    click("Fold lens"); render("LargeClosed"); assert(PanelProbe::folds(p)&1);
+    click("Compact"); render("WarpCompact");
+    click("Framewarp Auto"); render("CompactOff"); assert(!warp_on);
+    click("Framewarp Off"); assert(warp_on);
+    click("Open lens"); render("CompactLens");
+    click("Fold lens"); render("CompactClosed"); assert(PanelProbe::folds(p)&1);
+    enabled=true;
+    click("Open pipeline"); render("ReturnPipeline");
+    click("Pipeline"); render("BackToPipeline");
     click("Half+");render("Pipeline");
     assert(updates==hexen::Rate::AdaptiveHalf);
     click("More stages");render("Details");

@@ -276,6 +276,18 @@ def run(target, env, path, args, mode, power):
             or (mode.endswith("-eco") and (session["config"]["rpc_polling_us"]!=250
                 or session["config"]["use_preset_polling"]))):
         raise ValueError("Unqualified path in "+path.stem)
+    if mode=="dx12-framewarp" and not (session.get("framewarp_player") and h["slip"]["sizes"] and
+            (sum(h["slip"]["window"]) or h["slip"].get("bypassed")) and session.get("dx12_grid_ring")):
+        raise ValueError("Player Framewarp did not run")
+    if mode.startswith("dx12-slip-"):
+        slip=h["slip"]
+        if mode=="dx12-slip-camera-shadow" and slip["samples"]!=h["mapped"]:
+            raise ValueError(f"Incomplete camera observation in {path.stem}")
+        opportunities=sum(slip.get("window",[])) if mode=="dx12-slip-camera-forecast-auto" else 0
+        if not slip["samples"]+slip["backoff"]+opportunities or (mode.endswith("shadow") and slip["calls"]):
+            raise ValueError("Inactive DX12 experiment or unexpected shadow present")
+        print("Slipstream",slip["samples"],slip["supported"],len(slip["calls"]),
+              "packed",slip["fused"],"backoff",slip["backoff"],flush=True)
     if mode in PICKUP_MODES:
         if (session.get("vk_select",False)!=(mode in LATE_MODES)
                 or session.get("vk_hpm",False)!=(mode in ("hpm","packed-hpm"))
@@ -310,7 +322,16 @@ def run(target, env, path, args, mode, power):
     stats=shadow_stats(session,mode)
     if stats:
         print("shadow",stats,flush=True)
-    if args.resize and h["vulkan_rebuilds"]<3:
+    if args.resize and mode=="dx12-framewarp":
+        layouts=h["slip"]["layouts"]
+        if (len(layouts)<3 or layouts[0]!=[2880,1800,1] or layouts[-1]!=layouts[0]
+                or [1920,1200,0] not in layouts[1:-1]):
+            raise ValueError(f"Missing Framewarp fallback or reactivation {layouts}")
+    elif args.resize and mode.startswith("dx12-slip-"):
+        sizes=h["slip"]["sizes"]
+        if len(sizes)<3 or sizes[0]!=sizes[-1] or [1920,1200] not in sizes[1:-1]:
+            raise ValueError(f"Incomplete DX12 resize sequence {sizes}")
+    elif args.resize and h["vulkan_rebuilds"]<3:
         raise ValueError("Did not recreate both extents")
     if args.verify:
         if session.get("vk_warp_queue")==3:
@@ -354,8 +375,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modes",nargs="+",choices=["vulkan","fragment","ahead","prime",*PICKUP_MODES,*CADENCE_MODES,"vulkan-eco",*DX12_MODES,"typed","typed-eco","staged","staged-late","shared-late"],default=["dx12","vulkan"])
     parser.add_argument("--seconds",type=int,default=15,choices=range(4,101))
-    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18),
-                        help="10–18 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- and reverse 64-pixel pans")
+    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19),
+                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax")
     parser.add_argument("--source-interval",type=int,default=1,choices=(1,2,3,4),
                         help="Generated DX11 producer refresh intervals per Present")
     parser.add_argument("--graphics",type=int,choices=(1,4,16),help="Add independent DX12 draws to the generated window test")
@@ -395,7 +416,8 @@ def main():
         parser.error("Graphics pressure requires 10 to 50 seconds")
     if args.resize and args.seconds<13:
         parser.error("Use at least 13 seconds for resize tests")
-    if (args.verify or args.resize) and any(m in DX12_MODES for m in args.modes):
+    if any(m in DX12_MODES and (args.verify or (args.resize and m!="dx12-framewarp" and not m.startswith("dx12-slip-")))
+           for m in args.modes):
         parser.error("Vulkan proxy verification requires Vulkan-only runs")
     if len({CADENCE_MODES.get(m,"full") for m in args.modes})>1:
         parser.error("Compare a single effect cadence per run")
