@@ -57,7 +57,32 @@ struct HybridStats {
     std::string reason;
     AsyncVk::DirectStats vk_direct{};
     Json report() const {
-        return {{"vk_dx_stages",vk_direct.dxTiming},{"vk_elapsed_ms",vk_direct.elapsedDraw},
+        const auto& g=vk_direct.warpGates;
+        return {{"vk_warp",{{"copies",vk_direct.warpCopies},{"starts",vk_direct.warpStarts},
+                            {"gates",{{"clock",g.clock},{"cadence",g.cadence},{"jitter",g.jitter},
+                                      {"arrival",g.arrival},{"delay",g.delay},{"fence",g.fence},
+                                      {"warmup",g.warm},{"cooldown",g.cooldown},{"regional",g.regional},
+                                      {"draw_wait",g.drawWait},{"deadline",g.deadline},{"warp_wait",g.warping},
+                                      {"retirement",g.retirement},{"acquire",g.acquire}}},
+                            {"plan",vk_direct.warpPlan},{"timing",vk_direct.warpTiming},
+                            {"original",vk_direct.warpRawRows},{"original_wide",vk_direct.warpRawWideRows},
+                            {"reasons",vk_direct.warpReasons},{"original_reasons",vk_direct.warpRawReasons},
+                            {"field_chances",vk_direct.fieldChances},{"field_deferred",vk_direct.fieldDeferred},
+                            {"capture_fields",vk_direct.captureFields},{"capture_guides",vk_direct.captureGuides},{"camera",vk_direct.warpCamera},{"original_camera",vk_direct.warpRawCamera},
+                            {"hierarchy",vk_direct.warpWideRows},{"support",vk_direct.warpSupportRows},{"stages",vk_direct.warpStageTiming},{"motion_cooldown",vk_direct.warpMotionCooldown},
+                            {"draws",vk_direct.warpDraws},{"queue_probes",vk_direct.warpQueueProbes},{"probe_busy",vk_direct.warpProbeBusy},
+                            {"probe_bypass",vk_direct.warpProbeBypass},
+                            {"pressure",vk_direct.warpPressure},{"deferred",vk_direct.warpDeferred},
+                            {"suitability",vk_direct.warpSuitability},{"unknown",vk_direct.warpUnknown},
+                            {"idle_history",vk_direct.warpIdleHistory},{"history_us",vk_direct.warpHistoryUs},
+                            {"motion_probes",vk_direct.warpProbes},{"prechecks",vk_direct.warpChecks},{"avoided",vk_direct.warpAvoided},{"audits",vk_direct.warpAudits},
+                            {"history_draws",vk_direct.historyDraws},{"history_checks",vk_direct.historyChecks},
+                            {"busy",vk_direct.warpBusy},{"late",vk_direct.warpLate},
+                            {"static",vk_direct.warpStatic},{"skipped",vk_direct.warpSkipped},
+                            {"source",vk_direct.warpSource},{"predictions",vk_direct.predictions},
+                            {"compact_pan_error",vk_direct.compactPanError},{"pan_samples",vk_direct.warpSamples},{"pan_held",vk_direct.warpHeldError},
+                            {"pan_predicted",vk_direct.warpPredError}}},
+                {"vk_dx_stages",vk_direct.dxTiming},{"vk_elapsed_ms",vk_direct.elapsedDraw},
                 {"vk_gate",{{"host_ms",vk_direct.hostCopyMs},{"grid_reuse",vk_direct.gridReuse},{"grid_writes",vk_direct.gridWrites},
                            {"grid_upload",vk_direct.gridUpload},{"calls",vk_direct.gates},{"wait_ms",vk_direct.gateMs},{"reused",vk_direct.rebound},
                            {"rescued",vk_direct.scanned},{"drained",vk_direct.drained},{"skipped",vk_direct.skipped},
@@ -166,6 +191,8 @@ struct LiveHybrid {
     Tex reference,reference_read;
     Target reference_target;
     bool compare_output=false;
+    Alignment checkPose{};
+    int checkAction=0,checkSplit=0,checkX=0;
     ID3D11Device* device;
     ID3D11DeviceContext* ctx;
     HybridStats& stats;
@@ -456,6 +483,7 @@ struct LiveHybrid {
         }
         bool cropped = dx || source.Get() == owned_view.Get();
         if(dest && !dest->Get()) throw std::runtime_error("Missing capture target");
+        if(vk && vk->trial.fieldBox) return; // Verification replays the completed box grid.
         draw(dest ? *dest : compact_target, 1, {0, 0, 0, 0, cropped ? 0 : cx, cropped ? 0 : cy, 0, 0});
         if(vk) {
             if(!compare_output) source.Reset();
@@ -482,6 +510,38 @@ struct LiveHybrid {
     // after the current slot is mapped. Leave late slots alone.
     // Row padding belongs to the larger grid. Widths are validated in the
     // constructor. Both the presenter and timeline worker use the same lanes.
+#ifdef HEXEN_VK_PRIME
+    // Verification only. Sample the exact source footprint on a sparse grid,
+    // including padded edges. Do not compare an area integral to four taps.
+    void verifyBox(const D3D11_MAPPED_SUBRESOURCE& m,int gw,int gh,const std::vector<float>& grid){
+        int fw=std::min(gw,(width*gh+height/2)/height);
+        int fh=std::min(gh,(height*gw+width/2)/width);
+        for(int y=0;y<gh+16;y+=17) for(int x=0;x<gw+16;x+=17){
+            int i=std::min(gw-1,x),j=std::min(gh-1,y);
+            int l=std::clamp(i-(gw-fw)/2,0,fw-1)*width;
+            int t=std::clamp(j-(gh-fh)/2,0,fh-1)*height;
+            double rgb[3]{};
+            for(int v=t/fh;v*fh<t+height;++v){
+                auto row=reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(m.pData)+size_t(v)*m.RowPitch);
+                int dy=std::min(t+height,(v+1)*fh)-std::max(t,v*fh);
+                for(int u=l/fw;u*fw<l+width;++u){
+                    int dx=std::min(l+width,(u+1)*fw)-std::max(l,u*fw);
+                    for(int c=0;c<3;c++) rgb[c]+=double(row[u*4+c])*dx*dy;
+                }
+            }
+            for(int c=0;c<3;c++){
+                double value=std::max(0.,rgb[c]/(width*height)/white);
+                double k=std::min(value,1.-.0625/std::max(value-.5,.25));
+                double reference=std::min(12.92*k,1.138*std::sqrt(k)-.138*k);
+                double diff=std::abs(reference-grid[(j*gw+i)*3+c]);
+                if(!std::isfinite(diff)) diff=1.;
+                stats.mismatches+=diff>.004;
+                stats.worst=std::max(stats.worst,decltype(stats.worst)(diff));
+                ++stats.samples;
+            }
+        }
+    }
+#endif
     static void unpack(const void* data, size_t pitch, int w, int h, float* dest, bool& same) {
         for(int y=0;y<h;++y) {
             auto p=reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(data)+y*pitch);
@@ -620,6 +680,12 @@ struct LiveHybrid {
             auto status = ctx->Map(found->control.Get(), 0, D3D11_MAP_READ, vk ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
             hr_check(status, "Hybrid control map");
             const double mapped=Dx12QueueTrace::clock_ms();
+#ifdef HEXEN_VK_PRIME
+            if(vk && vk->trial.fieldBox){
+                if(has_first()) verifyBox(m,grid1_w,grid1_h,first);
+                verifyBox(m,grid2_w,grid2_h,second);
+            } else
+#endif
             if (is_hdr()) {
                 if (has_first() && a)
                     a->downsample_proxy_pair_rgba16f((const BYTE*)m.pData, m.RowPitch, check1, b, check2, 1.f / white, pool);
@@ -644,8 +710,10 @@ struct LiveHybrid {
                     stats.worst = std::max(stats.worst, std::abs(lhs[i] - rhs[i]));
                 }
             };
-            if (has_first()) compare(first, check1);
-            compare(second, check2);
+            if(!vk || !vk->trial.fieldBox){
+                if (has_first()) compare(first, check1);
+                compare(second, check2);
+            }
             if(vk && stats.mismatches!=before)
                 std::fprintf(stderr,"[vk-check] frame=%llu slot=%d extent=%dx%d different=%llu\n",
                     (unsigned long long)stats.vk_frames,int(found-ring),width,height,
@@ -705,6 +773,17 @@ struct LiveHybrid {
         ++stats.vk_frames;
         if(!compare_output) return;
         auto actual=static_cast<const __fp16*>(vk->checked_output());
+        if(vk->trial.fieldBox){
+            // Replay the same grid in the independent D3D11 reconstruction.
+            // verifyBox tests its sample values separately against the CPU.
+            if(!owned_view) throw std::runtime_error("Box verification needs a private source");
+            source=owned_view; // finish() released the live view before Present.
+            ctx->UpdateSubresource(compact.Get(),0,nullptr,vk->checked_box_grid(),compact_w*8,0);
+            if(checkPose.regional&4) draw(flow_target,2,checkPose);
+            draw(reference_target,checkAction,checkPose,checkSplit,checkX);
+            source.Reset();
+            ctx->CopyResource(reference_read.Get(),reference.Get());
+        }
         D3D11_MAPPED_SUBRESOURCE m{};
         hr_check(ctx->Map(reference_read.Get(),0,D3D11_MAP_READ,0,&m),"Map reference");
         bool invalid=false;
@@ -825,7 +904,14 @@ struct LiveHybrid {
             AsyncVk::Frame f{width,height,width,height,match.accept?7:0,1,white,1,
                 pose.dx,pose.dy,pose.gain,pose.age,0,0,lock,pose.regional|(refine?4:0),
                 grid1_w,grid1_h,grid2_w,grid2_h,split_x,split_mode,{}};
-            if(compare_output) {
+            if(compare_output && vk->trial.fieldBox){
+                checkPose=pose;
+                if(refine) checkPose.regional|=4;
+                checkAction=f.action;
+                checkSplit=split_mode;
+                checkX=split_x;
+                f.pad[0]=1;
+            } else if(compare_output) {
                 if(refine) { draw(flow_target,2,pose); pose.regional|=4; }
                 draw(reference_target,match.accept?7:0,pose,split_mode,split_x);
                 ctx->CopyResource(reference_read.Get(),reference.Get());

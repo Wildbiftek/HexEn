@@ -163,11 +163,77 @@ def qualify_sad(exe: Path, out: Path, seconds: int=0) -> dict:
     return result
 
 
+def flow_study(flow, prod_exe, run_dir, sec, skip=False):
+    """Never stress a driver that failed the isolated optical-flow trial."""
+    if skip:
+        return {"status":"skipped","live_qualified":False}
+    probe = subprocess.run([str(flow), "--extended", "--isolate"], cwd=ROOT, timeout=60,
+                           capture_output=True, text=True)
+    (run_dir / "optical_diagnostic.log").write_text(probe.stderr,encoding="utf-8")
+    if probe.returncode == 3:
+        return {"status":"fence_failed","live_qualified":False,
+                "diagnostic":json.loads(probe.stdout)}
+    probe.check_returncode()
+    flow_ext=json.loads(probe.stdout)
+    if not flow_ext.get("translation_passed"):
+        raise ValueError("Optical flow failed the translation fixtures")
+    flow_idle = json.loads(subprocess.check_output([str(flow), "--contend-seconds", f"{sec:.2f}"], cwd=ROOT, timeout=60))
+    ready_fg = run_dir / "flow_gfx.ready"
+    p_flow_gfx, flow_gfx = run_alongside(
+        [str(prod_exe), "--mode", "dx12-gfx", "--chunks", "4", "--depth", "2", "--seconds", f"{sec + 1.2:.2f}", "--ready-file", str(ready_fg)],
+        ready_fg,
+        [str(flow), "--contend-seconds", f"{sec:.2f}"],
+    )
+    ready_fc = run_dir / "flow_cs.ready"
+    p_flow_cs, flow_cs = run_alongside(
+        [str(prod_exe), "--mode", "dx12-compute", "--chunks", "4", "--depth", "2", "--seconds", f"{sec + 1.2:.2f}", "--ready-file", str(ready_fc)],
+        ready_fc,
+        [str(flow), "--contend-seconds", f"{sec:.2f}"],
+    )
+
+    return {
+        "status":"completed", "live_qualified":False,
+        "extended_fixtures": {
+            "translation_passed": flow_ext.get("translation_passed"),
+            "cases": flow_ext.get("cases", []),
+        },
+        "idle": flow_idle.get("contend"),
+        "under_dx12_gfx_c4": {
+            "flow": flow_gfx.get("contend"),
+            "producer_batches_s": p_flow_gfx.get("batches_per_s"),
+        },
+        "under_dx12_compute_c4": {
+            "flow": flow_cs.get("contend"),
+            "producer_batches_s": p_flow_cs.get("batches_per_s"),
+        },
+    }
+
+
+def qualify_box(exe: Path, out: Path) -> dict:
+    """Compare linear scRGB inputs before the proxy's nonlinear white mapping."""
+    scores = {}
+    for height in (192, 224, 256, 288, 360):
+        result = subprocess.check_output([exe, "--box-height", str(height)], timeout=40)
+        row = _extract_json(result.decode())["box_filter"]
+        if (not row.get("dispatched") or row.get("dst_size") != [(8*height+2)//5, height]
+                or row["timing_ms"]["n"] != 24 or row["timing_ms"]["p50"] <= 0):
+            raise RuntimeError(f"Unverified box dispatch at height {height}")
+        for key in ("box_mae", "box_max", "area_model_mae", "four_tap_mae"):
+            if len(row[key]) != 3 or not all(0 <= value <= 6.0625 for value in row[key]):
+                raise RuntimeError(f"Invalid {key} at height {height}")
+        scores[str(height)] = row
+    (out/"box.json").write_text(json.dumps(scores, indent=2, allow_nan=False), encoding="utf8")
+    return scores
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vulkan-include", type=Path, default=None)
     parser.add_argument("--seconds", type=float, default=2.0)
-    parser.add_argument("--sad-only",action="store_true",help="Compare Qualcomm and scalar motion on generated shifts")
+    parser.add_argument("--skip-flow", action="store_true",help="Skip optical flow on drivers with known fence failures")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--box-only", action="store_true", help="Measure QCOM downsampling against exact area and quarter-cell taps")
+    probe.add_argument("--sad-only",action="store_true",help="Compare Qualcomm and scalar motion on generated shifts")
     parser.add_argument("--search-seconds",type=int,default=0,choices=range(8,31),
                         help="Include reverse-order SoC energy measurements in --sad-only")
     args = parser.parse_args()
@@ -180,7 +246,11 @@ def main() -> int:
 
     run_dir = HOME / str(time.time_ns())
     run_dir.mkdir(parents=True)
-    exes = build_probes(run_dir, vk_inc, sad_only=args.sad_only)
+    exes = build_probes(run_dir, vk_inc, sad_only=args.sad_only or args.box_only)
+    if args.box_only:
+        qualify_box(exes["qcom_ip"],run_dir)
+        print(run_dir / "box.json")
+        return 0
     if args.sad_only:
         qualify_sad(exes["qcom_ip"],run_dir,args.search_seconds)
         print(run_dir / "sad.json")
@@ -237,20 +307,7 @@ def main() -> int:
         }
 
     # 3. VK_NV_optical_flow extended fixtures + idle vs dx12-gfx vs dx12-compute contention
-    flow_ext = json.loads(subprocess.check_output([str(exes["flow"]), "--extended"], cwd=ROOT, timeout=60))
-    flow_idle = json.loads(subprocess.check_output([str(exes["flow"]), "--contend-seconds", f"{sec:.2f}"], cwd=ROOT, timeout=60))
-    ready_fg = run_dir / "flow_gfx.ready"
-    p_flow_gfx, flow_gfx = run_alongside(
-        [str(prod_exe), "--mode", "dx12-gfx", "--chunks", "4", "--depth", "2", "--seconds", f"{sec + 1.2:.2f}", "--ready-file", str(ready_fg)],
-        ready_fg,
-        [str(exes["flow"]), "--contend-seconds", f"{sec:.2f}"],
-    )
-    ready_fc = run_dir / "flow_cs.ready"
-    p_flow_cs, flow_cs = run_alongside(
-        [str(prod_exe), "--mode", "dx12-compute", "--chunks", "4", "--depth", "2", "--seconds", f"{sec + 1.2:.2f}", "--ready-file", str(ready_fc)],
-        ready_fc,
-        [str(exes["flow"]), "--contend-seconds", f"{sec:.2f}"],
-    )
+    flow_result = flow_study(exes["flow"], prod_exe, run_dir, sec, args.skip_flow)
 
     # 4. Offscreen Vulkan hybrid replay: idle + under dx12-gfx c4 contention (VK MEDIUM vs HIGH vs DX12 hybrid control)
     hyb_idle = json.loads(subprocess.check_output([str(exes["hybrid"]), "--priority", "medium", "--seconds", f"{sec:.2f}"], cwd=ROOT, timeout=60))
@@ -294,21 +351,7 @@ def main() -> int:
             "preempt_baseline_p99_ms": preempt_base_p99,
             "preempt_tile_worst_p99_ms": preempt_tile_worst_p99,
         },
-        "optical_flow_contention": {
-            "extended_fixtures": {
-                "translation_passed": flow_ext.get("translation_passed"),
-                "cases": flow_ext.get("cases", []),
-            },
-            "idle": flow_idle.get("contend"),
-            "under_dx12_gfx_c4": {
-                "flow": flow_gfx.get("contend"),
-                "producer_batches_s": p_flow_gfx.get("batches_per_s"),
-            },
-            "under_dx12_compute_c4": {
-                "flow": flow_cs.get("contend"),
-                "producer_batches_s": p_flow_cs.get("batches_per_s"),
-            },
-        },
+        "optical_flow_contention": flow_result,
         "hybrid_replay": {
             "vk_idle": hyb_idle,
             "vk_medium_under_gfx": hyb_med,
@@ -326,9 +369,10 @@ def main() -> int:
         "tile_bench_sweeps": tm_bench.get("sweeps"),
         "tile_fused_ms": tm_bench.get("fused_single_pass_ms"),
         "tile_preempt": preempt_interactions,
-        "flow_idle": flow_idle.get("contend"),
-        "flow_gfx": flow_gfx.get("contend"),
-        "flow_cs": flow_cs.get("contend"),
+        "flow_status": flow_result["status"],
+        "flow_idle": flow_result.get("idle"),
+        "flow_gfx": flow_result.get("under_dx12_gfx_c4",{}).get("flow"),
+        "flow_cs": flow_result.get("under_dx12_compute_c4",{}).get("flow"),
         "hyb_vk_idle": hyb_idle.get("gpu_exec_ms"),
         "hyb_vk_med_delay": hyb_med.get("observed_service_delay_ms"),
         "hyb_vk_high_delay": hyb_high.get("observed_service_delay_ms"),

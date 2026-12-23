@@ -481,11 +481,27 @@ void vkFlow(uint3 tid:SV_DispatchThreadID) {
     if(all(p*16<grid2)) flowBytes.Store2(flowIndex(p),packPixel(refineMotion(p)));
 }
 #else
+#ifdef HEXEN_VK_HISTORY
+void vkFragment(float4 pos:SV_Position, out float4 display:SV_Target0, out float4 history:SV_Target1
+#ifdef HEXEN_VK_PAIR
+                , out float4 original:SV_Target2
+#endif
+                ) {
+#ifdef HEXEN_VK_PAIR
+    original=float4(sourceAt(int2(pos.xy)+origin).rgb,1);
+#endif
+    int2 p=int2(pos.xy);
+    if(action==0) display=float4(sourceAt(p+origin).rgb,1);
+    else display=reconstruct(p);
+    history=display;
+}
+#else
 float4 vkFragment(float4 pos:SV_Position):SV_Target {
     int2 p=int2(pos.xy);
     if(action==0) return float4(sourceAt(p+origin).rgb,1);
     return reconstruct(p);
 }
+#endif
 #endif
 #if !defined(HEXEN_VK_FRAGMENT) && !defined(HEXEN_VK_CAPTURE)
 [numthreads(8,8,1)]

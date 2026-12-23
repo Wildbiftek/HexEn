@@ -1,0 +1,816 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#ifdef CAPTURE_GUIDE
+#extension GL_EXT_samplerless_texture_functions : require
+// Binding 0 is the acquired WGC texture. Binding 5 is unused by the
+// fragment renderer. Only write the slot committed by this same draw.
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform CaptureParams { ivec2 size; ivec2 origin; int head; } cap;
+layout(binding=0) uniform texture2D source;
+layout(binding=5,r8) writeonly uniform image2D guideOut;
+vec3 tap(ivec2 p){
+    return texelFetch(source,cap.origin+min(p,cap.size-1),0).rgb;
+}
+float guideLuma(ivec2 p){
+    vec3 rgb=.25*(tap(p)+tap(p+ivec2(1,0))+tap(p+ivec2(0,1))+tap(p+1));
+    float y=max(0.,dot(rgb,vec3(.2126,.7152,.0722)));
+    return sqrt(y/(1.+y));
+}
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy),n=(cap.size+1)/2;
+    if(any(greaterThanEqual(q,n))) return;
+    imageStore(guideOut,q+ivec2(n.x*cap.head,0),vec4(guideLuma(q*2)));
+#ifdef PYRAMID
+    ivec2 halfSize=(n+1)/2;
+    if(all(lessThan(q,halfSize)))
+        imageStore(guideOut,q+ivec2(halfSize.x*cap.head,n.y),vec4(guideLuma(q*4+1)));
+#endif
+}
+#else
+// Three ordered, time-stamped real frames A B C. The future target is
+// deliberately unavailable to every GPU stage. All color output is scRGB.
+#if defined(MATCH) && !defined(REFERENCE)
+#extension GL_QCOM_image_processing : require
+#ifdef GATHER
+#extension GL_QCOM_image_processing2 : require
+#endif
+#endif
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform Params {
+    ivec2 size;
+    int scale;
+    float lead;
+    int first;
+    int head;
+    float priorRatio; // (B-A)/(C-B), in source time
+#ifdef CHECK_WARP
+    int testDx;
+#endif
+} pc;
+layout(binding=0) uniform sampler2D oldest;
+layout(binding=1) uniform sampler2D previous;
+layout(binding=2) uniform sampler2D latest;
+#ifdef PROJECTION
+layout(binding=8) uniform sampler2D projection;
+#else
+#define projection latest
+#endif
+layout(binding=3,r8) writeonly uniform image2D atlasOut;
+layout(binding=4) uniform sampler2D atlas;
+layout(binding=5,rgba16f) uniform image2D motion;
+layout(binding=6,rgba16f) writeonly uniform image2D outputFrame;
+ivec2 extent(){return (pc.size+pc.scale-1)/pc.scale;}
+ivec2 origin(int i){return ivec2(((pc.head+i)%3)*extent().x,0);}
+ivec2 fineGrid(){return (extent()+7)/8;}
+ivec2 coarseSize(){return (extent()+1)/2;}
+ivec2 coarseOrigin(int i){return ivec2(((pc.head+i)%3)*coarseSize().x,extent().y);}
+#ifdef LUMA
+float luma(sampler2D s,vec2 uv){
+    float y=max(0.,dot(textureLod(s,uv,0.).rgb,vec3(.2126,.7152,.0722)));
+    return sqrt(y/(1.+y));
+}
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy), n=extent();
+    if(any(greaterThanEqual(q,n))) return;
+    vec2 uv=(vec2(q)+.5)*pc.scale/vec2(pc.size);
+#ifdef PYRAMID
+    // Reuse the guide ring and store the quarter-size level below it.
+    if(all(lessThan(q,coarseSize()))){
+        vec2 st=uv*2.;
+        if(pc.first==0){
+            imageStore(atlasOut,q+coarseOrigin(0),vec4(luma(oldest,st)));
+            imageStore(atlasOut,q+coarseOrigin(1),vec4(luma(previous,st)));
+        }
+        imageStore(atlasOut,q+coarseOrigin(2),vec4(luma(latest,st)));
+    }
+#endif
+    if(pc.first==0){
+        imageStore(atlasOut,q+origin(0),vec4(luma(oldest,uv)));
+        imageStore(atlasOut,q+origin(1),vec4(luma(previous,uv)));
+    }
+    imageStore(atlasOut,q+origin(2),vec4(luma(latest,uv)));
+}
+#elif defined(MATCH)
+float cost(ivec2 a,ivec2 b){
+#ifdef REFERENCE
+    float sum=0.;
+    for(int k=0;k<64;k++){
+        ivec2 d=ivec2(k%8,k/8);
+        sum+=abs(texelFetch(atlas,a+d,0).r-texelFetch(atlas,b+d,0).r);
+    }
+    return sum;
+#else
+    return textureBlockMatchSADQCOM(atlas,uvec2(a),atlas,uvec2(b),uvec2(8)).x;
+#endif
+}
+float best=1e6,second=1e6,still=0.;
+ivec2 d=ivec2(0);
+void consider(float score,ivec2 offset){
+    if(offset==ivec2(0)) still=score;
+    if(score<best){ second=best;best=score;d=offset; }
+    else second=min(second,score);
+}
+// Sample the original HDR textures sparsely, once per tile. A three-pixel
+// step can split the coarse minimum evenly across two proxy positions.
+float detail(ivec2 p,ivec2 delta,bool history){
+    float e=0.;
+    [[unroll]] for(int j=0;j<9;j++){
+        ivec2 q=p+ivec2(j%3,j/3)*int(2*pc.scale);
+        vec3 a,b;
+        if(history){
+            a=texelFetch(previous,q-delta,0).rgb;
+            b=texelFetch(oldest,q-delta-ivec2(round(vec2(delta)*pc.priorRatio)),0).rgb;
+        }else{
+            a=texelFetch(latest,q,0).rgb;
+            b=texelFetch(previous,q-delta,0).rgb;
+        }
+        e+=min(.25,dot(abs(a-b),vec3(.25,.5,.25)));
+    }
+    return e;
+}
+#ifdef CACHE_PATCH
+// The same nine latest-frame taps are used by the stationary candidate
+// and every full-resolution local search offset. Preserve summation order.
+float cachedDetail(ivec2 p,ivec2 delta,vec3 patchRGB[9]){
+    float e=0.;
+    [[unroll]] for(int j=0;j<9;j++){
+        ivec2 q=p+ivec2(j%3,j/3)*int(2*pc.scale);
+        vec3 prior=texelFetch(previous,q-delta,0).rgb;
+        e+=min(.25,dot(abs(patchRGB[j]-prior),vec3(.25,.5,.25)));
+    }
+    return e;
+}
+#endif
+#if defined(CAMERA) || defined(REDUCE_CAMERA) || defined(GUIDED) || (defined(RECENTER) && defined(PAIR_TRACE))
+layout(std430,binding=7) buffer Diagnostics { uint trace[]; };
+int gridCount(){return fineGrid().x*fineGrid().y;}
+#endif
+#ifdef REDUCE_CAMERA
+// A single workgroup chooses the densest two-interval anchor cluster.
+// This is the same four-pixel neighborhood and tie-break as recordWarpPair.
+shared uint anchors[128];
+shared uint rankKey[64];
+shared ivec4 winners[64];
+shared uint candidates,edges;
+ivec2 offsetOf(uint v){return ivec2(int(v&255u)-65,int((v>>8)&255u)-25);}
+void main(){
+    uint lane=gl_LocalInvocationIndex;
+    int start=4*gridCount()+4;
+    if(lane==0u){candidates=0u;edges=0u;}
+    barrier();
+    for(int i=int(lane);i<128;i+=64){
+        uint a=trace[start+i];
+        anchors[i]=a;
+        if(a!=0u) {
+            atomicAdd(candidates,1u);
+            if(any(equal(abs(offsetOf(a)),ivec2(64,24)))) atomicAdd(edges,1u);
+        }
+    }
+    barrier();
+    uint key=0u;
+    ivec4 winner=ivec4(0);
+    for(int i=int(lane);i<128;i+=64){
+        uint a=anchors[i];
+        if(a==0u) continue;
+        ivec2 center=offsetOf(a),sum=ivec2(0);
+        int stable=0,n=0,mask=0;
+        for(int j=0;j<128;j++){
+            uint b=anchors[j];
+            if(b==0u || any(greaterThan(abs(offsetOf(b)-center),ivec2(2)))) continue;
+            n++;
+            if((b&65536u)!=0u){
+                sum+=offsetOf(b)*2;
+                stable++;
+                mask|=1<<((j%16)/8+2*(j/64));
+            }
+        }
+        uint score=uint((stable*256+n)*128+127-i);
+        if(score>key){ key=score;winner=ivec4(sum,stable,bitCount(mask)); }
+    }
+    winners[lane]=winner;
+    rankKey[lane]=key;
+    barrier();
+    for(uint step=32u;step>0u;step>>=1){
+        if(lane<step && rankKey[lane+step]>rankKey[lane]){
+            rankKey[lane]=rankKey[lane+step];
+            winners[lane]=winners[lane+step];
+        }
+        barrier();
+    }
+    if(lane==0u){
+        ivec4 v=winners[0];
+        bool confident=v.z>=16 && uint(2*v.z)>=candidates && v.w>=3;
+        vec2 displacement=vec2(v.xy)/float(max(1,v.z));
+        trace[start+128]=uint(confident);
+        trace[start+129]=packHalf2x16(displacement);
+        trace[start+130]=candidates|(((rankKey[0]>>7)&255u)<<8)|(uint(v.z)<<16)|(uint(v.w)<<24);
+        trace[start+131]=edges;
+    }
+}
+#elif defined(CAMERA)
+// Sparse translation hypothesis. Keep both history intervals inside their own atlas rectangles.
+void main(){
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy), n=coarseSize();
+    int index=4*gridCount()+4+cell.y*16+cell.x;
+    const ivec2 radius=ivec2(32,12);
+    ivec2 margin=ivec2(ceil(vec2(radius)*(1.+pc.priorRatio)))+3;
+    ivec2 area=n-8-2*margin;
+    if(any(lessThan(area,ivec2(16,8)))) { trace[index]=0u; return; }
+    ivec2 p=margin+((2*cell+1)*area)/ivec2(32,16);
+    ivec2 b=p+coarseOrigin(1),c=p+coarseOrigin(2);
+    for(int y=-12;y<=12;y++) for(int x=-32;x<=32;x++)
+        consider(cost(c,b-ivec2(x,y)),ivec2(x,y));
+    if(best>=6.4 || best>=.85*still || second-best<=.05) {trace[index]=0u;return;}
+    // Refine to two-pixel precision on the center of the larger patch.
+    ivec2 center=2*p+4, seed=d*2;
+    b=center+origin(1); c=center+origin(2);
+    best=second=1e6;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        ivec2 u=seed+ivec2(x,y);
+        if(all(lessThanEqual(abs(u),2*radius))) consider(cost(c,b-u),u);
+    }
+    if(best>=6.4 || best>=.85*cost(c,b)){trace[index]=0u;return;}
+    ivec2 a=center+origin(0);
+    ivec2 prev=ivec2(round(vec2(d)*pc.priorRatio));
+    float older=1e6;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++)
+        older=min(older,cost(b-d,a-d-prev-ivec2(x,y)));
+    bool stable=older<6.4 && older<.85*cost(b-d,a-d);
+    trace[index]=uint(d.x+65)|(uint(d.y+25)<<8)|(uint(stable)<<16);
+}
+#elif defined(FIELD_SEED)
+// One anchor for each 128 x 128 area. Search the original luma pyramid
+// while capture owns it. A seed never authorizes a pixel on its own.
+void main(){
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy),n=coarseSize();
+    if(any(greaterThanEqual(cell,(fineGrid()+7)/8))) return;
+    ivec2 outAt=cell+ivec2(0,fineGrid().y);
+    ivec2 p=min(cell*32+12,n-8);
+    ivec2 b=p+coarseOrigin(1),c=p+coarseOrigin(2);
+    ivec2 lo=max(p+8-n,ivec2(-24,-10)),hi=min(p,ivec2(24,10));
+#ifdef GATHER
+    // Gather four adjacent reference positions per instruction. Traverse
+    // displacements in reverse X so all four stay inside this atlas slot.
+    // The unique-minimum gate below rejects ties regardless of visit order.
+    for(int y=lo.y;y<=hi.y;y++){
+        int x=hi.x;
+        for(;x-3>=lo.x;x-=4){
+            vec4 scores=textureBlockMatchGatherSADQCOM(atlas,uvec2(b-ivec2(x,y)),atlas,uvec2(c),uvec2(8));
+            for(int k=0;k<4;k++) consider(scores[k],ivec2(x-k,y));
+        }
+        for(;x>=lo.x;x--) consider(cost(c,b-ivec2(x,y)),ivec2(x,y));
+    }
+#else
+    for(int y=lo.y;y<=hi.y;y++) for(int x=lo.x;x<=hi.x;x++)
+        consider(cost(c,b-ivec2(x,y)),ivec2(x,y));
+#endif
+    vec4 result=vec4(0.);
+    if(best<6.4 && best<.85*still && second-best>.05){
+        ivec2 u=ivec2(round(vec2(d)*pc.priorRatio)),t=p-d-u;
+        if(all(greaterThanEqual(t,ivec2(1))) && all(lessThanEqual(t+9,n))){
+            float prior=1e6;
+            for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++)
+                prior=min(prior,cost(b-d,t+coarseOrigin(0)+ivec2(i,j)));
+            if(prior<6.4 && prior<.85*cost(b-d,p-d+coarseOrigin(0)))
+                result=vec4(vec2(d*4),1.,best);
+        }
+    }
+    imageStore(motion,outAt,result);
+}
+#elif defined(COARSE)
+// One seed per 32 x 32 full-resolution patch. No seed alone can authorize
+// a pixel. Fine search validates both intervals, including variable cadence.
+void main(){
+    ivec2 tile=ivec2(gl_GlobalInvocationID.xy),n=coarseSize();
+    if(any(greaterThanEqual(tile,(n+7)/8))) return;
+    ivec2 p=clamp(tile*8,ivec2(4),n-12);
+    ivec2 b=p+coarseOrigin(1),c=p+coarseOrigin(2);
+    for(int y=0;y<9;y++) for(int i=0;i<3;i++){
+        int x=i==2?5:i*4;
+        vec4 scores=textureBlockMatchGatherSADQCOM(atlas,uvec2(b+ivec2(x,y)-4),atlas,uvec2(c),uvec2(8));
+        for(int k=i==2?3:0;k<4;k++) consider(scores[k],ivec2(4)-ivec2(x+k,y));
+    }
+    bool plausible=max(abs(d.x),abs(d.y))>=2 && best<6.4 && best<.85*still && second-best>.05;
+#ifdef PAIR_TRACE
+    best=max(abs(d.x),abs(d.y))<2?1.:best>=6.4?2.:best>=.85*still?3.:4.;
+#endif
+    imageStore(motion,tile+ivec2(0,fineGrid().y),vec4(vec2(2*d),float(plausible),best));
+}
+#elif defined(RECENTER)
+// Disjoint first failing check per unmatched tile. The two trace-only
+// shaders store reason codes in unused residuals of rejected vectors.
+int reason=0;
+vec4 rejectWide(vec4 original,int code){reason=code;return original;}
+vec4 refineWide(ivec2 tile){
+    vec4 original=imageLoad(motion,tile);
+    if(original.z>0.) return original;
+    vec4 seed=imageLoad(motion,tile/2+ivec2(0,fineGrid().y));
+    if(seed.z==0.) return rejectWide(original,int(seed.w));
+    ivec2 n=extent();
+    int border=int(ceil(8.*(1.+pc.priorRatio)));
+    if(any(lessThan(n,ivec2(8+2*border)))) return rejectWide(original,5);
+    ivec2 p=clamp(tile*8,ivec2(border),n-8-border);
+    ivec2 b=p+origin(1),c=p+origin(2);
+    // Recenter a 3 x 3 half-resolution search about the coarse vector.
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        ivec2 u=ivec2(seed.xy)+ivec2(x,y);
+        if(all(lessThanEqual(abs(u),ivec2(8)))) consider(cost(c,b-u),u);
+    }
+    if(best>=6.4) return rejectWide(original,6);
+    if(best>=.85*cost(c,b)) return rejectWide(original,7);
+    ivec2 q=(p+2)*2,v=ivec2(0);
+    float zero=detail(q,ivec2(0),false),low=1e6,next=1e6;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        ivec2 u=2*d+ivec2(x,y);
+        if(any(greaterThan(abs(u),ivec2(16)))) continue;
+        float score=detail(q,u,false);
+        if(score<low){next=low;low=score;v=u;}
+        else next=min(next,score);
+    }
+    // Do not reinterpret low-confidence in-range motion. A far vector must
+    // be unique, agree with history and beat holding on the HDR samples.
+    if(max(abs(v.x),abs(v.y))<=8) return rejectWide(original,8);
+    if(low>=.45*zero) return rejectWide(original,9);
+    if(low>=.25) return rejectWide(original,10);
+    if(next<=low+.08) return rejectWide(original,11);
+    float older=detail(q,v,true);
+    if(older>=.25) return rejectWide(original,12);
+    reason=13;
+    return vec4(vec2(v),1.-smoothstep(.06,.25,max(low,older)),low);
+}
+void main(){
+    ivec2 tile=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(tile,fineGrid()))) return;
+    vec4 wide=refineWide(tile);
+    imageStore(motion,tile+ivec2(fineGrid().x,0),wide);
+#ifdef PAIR_TRACE
+    if(reason==13 && packHalf2x16(vec2(wide.z,0.))==0u) reason=14;
+    uint local=reason==0?0u:uint(imageLoad(motion,tile).w);
+    trace[3*gridCount()+4+tile.y*fineGrid().x+tile.x]=uint(reason)|(local<<8);
+#endif
+}
+#else
+#ifdef FIELD
+// Neighboring anchors provide a local translation model. Agreement is
+// evaluated separately for each region to keep depth layers independent.
+vec2 regionalSeed(ivec2 tile){
+    ivec2 dims=(fineGrid()+7)/8;
+    vec4 anchors[9];
+    for(int j=0;j<9;j++){
+        ivec2 c=tile/8+ivec2(j%3,j/3)-1;
+        anchors[j]=any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,dims))?
+            vec4(0.):imageLoad(motion,c+ivec2(0,fineGrid().y));
+    }
+#ifdef ADAPTIVE
+    // Only use the compact search in the interior of a coherent, exact
+    // small translation. Keep the regional fit at discontinuities.
+    vec2 center=anchors[4].xy;
+    bool compact=all(lessThanEqual(abs(center),vec2(8.)));
+    for(int j=0;j<9;j++)
+        compact=compact && anchors[j].z>0. && anchors[j].w==0. && all(equal(anchors[j].xy,center));
+    if(compact) return vec2(0.);
+#endif
+    vec2 mean=vec2(0.);
+    float winning=0.;
+    for(int j=0;j<9;j++){
+        if(anchors[j].z==0.) continue;
+        float weight=0.;
+        vec2 sum=vec2(0.);
+        int voters=0;
+        for(int k=0;k<9;k++){
+            vec2 dist=vec2(ivec2(k%3,k/3)-1)*8.+vec2(3.5)-vec2(tile%8);
+            if(anchors[k].z>0. && all(lessThanEqual(abs(anchors[k].xy-anchors[j].xy),vec2(4.)))){
+                float w=1./(16.+dot(dist,dist));
+                weight+=w;
+                sum+=anchors[k].xy*w;
+                voters++;
+            }
+        }
+        if(voters>=2 && weight>winning){winning=weight;mean=sum/weight;}
+    }
+    return mean;
+}
+// Use the local RGB gradients to solve one bounded subpixel translation
+// step. Verify the fitted offset against both intervals at actual HDR taps.
+vec4 fractionalMatch(ivec2 q,ivec2 v,float low,float zero){
+    if(low>=.8*zero || low>=1.2) return vec4(0.);
+    vec3 normal=vec3(.0001,0.,.0001);
+    vec2 rhs=vec2(0.);
+    const vec3 weights=vec3(.25,.5,.25);
+    for(int j=0;j<9;j++){
+        ivec2 t=q+ivec2(j%3,j/3)*4;
+        ivec2 b=t-v;
+        float e=dot(texelFetch(latest,t,0).rgb-texelFetch(previous,b,0).rgb,weights);
+        vec2 g=vec2(dot(texelFetch(previous,b-ivec2(1,0),0).rgb-texelFetch(previous,b+ivec2(1,0),0).rgb,weights),
+                    dot(texelFetch(previous,b-ivec2(0,1),0).rgb-texelFetch(previous,b+ivec2(0,1),0).rgb,weights))*.5;
+        normal+=vec3(g.x*g.x,g.x*g.y,g.y*g.y);
+        rhs+=g*e;
+    }
+    float det=normal.x*normal.z-normal.y*normal.y;
+    if(det<1e-7) return vec4(0.);
+    vec2 delta=(normal.zx*rhs-normal.y*rhs.yx)/det;
+    vec2 u=vec2(v)+round(clamp(delta,-.75,.75)*4.)*.25;
+    if(all(lessThan(abs(u),vec2(.5)))) return vec4(0.);
+    float now=0.,past=0.;
+    for(int j=0;j<9;j++){
+        ivec2 t=q+ivec2(j%3,j/3)*4;
+        vec2 uv=vec2(t)+.5-u;
+        vec3 b=textureLod(previous,uv/vec2(pc.size),0.).rgb;
+        vec3 a=textureLod(oldest,(uv-u*pc.priorRatio)/vec2(pc.size),0.).rgb;
+        now+=min(.25,dot(abs(texelFetch(latest,t,0).rgb-b),weights));
+        past+=min(.25,dot(abs(b-a),weights));
+    }
+    if(now>=low || now>=.45*zero || max(now,past)>=.25) return vec4(0.);
+    return vec4(u,1.-smoothstep(.06,.25,max(now,past)),now);
+}
+#endif
+#if defined(GUIDED) || defined(FIELD)
+// Camera displacement centers a local search only. Require independent
+// evidence on original guides and on the enhanced HDR triplet. Never
+// clamp an offscreen match onto an unrelated patch at the image edge.
+vec4 guidedMatch(ivec2 p,vec2 camera){
+    ivec2 n=extent(),seed=ivec2(round(camera*.5));
+    ivec2 a=p+origin(0),b=p+origin(1),c=p+origin(2);
+    if(any(greaterThan(p+8,n))) return vec4(0.);
+    for(int j=-2;j<=2;j++) for(int i=-2;i<=2;i++){
+        ivec2 u=seed+ivec2(i,j);
+        if(any(lessThan(p-u,ivec2(0))) || any(greaterThan(p-u+8,n))) continue;
+        consider(cost(c,b-u),u);
+    }
+    if(d==ivec2(0) || best>=3.2 || best>=.74*cost(c,b) || second-best<=.10) return vec4(0.);
+    ivec2 prior=ivec2(round(vec2(d)*pc.priorRatio));
+    ivec2 old=p-d-prior;
+    if(any(lessThan(old,ivec2(2))) || any(greaterThan(old+10,n))) return vec4(0.);
+    // Permit one guide texel of cadence rounding in the preceding pair.
+    float previousBest=1e6;
+    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++)
+        previousBest=min(previousBest,cost(b-d,a-d-prior+ivec2(i,j)));
+    if(previousBest>=3.2 || previousBest>=.74*cost(b-d,a-d)) return vec4(0.);
+    ivec2 q=(p+2)*2,v=ivec2(0);
+    // An exact two-interval guide match can disambiguate repeated HDR
+    // detail and override a one-texel cadence rounding error. Require
+    // independent, bounded color residuals in the actual output frames.
+    if(best<.001 && all(lessThanEqual(abs(prior-d),ivec2(1))) && cost(b-d,a-2*d)<.001){
+        ivec2 u=d*2;
+        float now=detail(q,u,false),past=0.;
+        for(int j=0;j<9;j++){
+            ivec2 t=q+ivec2(j%3,j/3)*4-u;
+            vec3 delta=texelFetch(previous,t,0).rgb-texelFetch(oldest,t-u,0).rgb;
+            past+=min(.25,dot(abs(delta),vec3(.25,.5,.25)));
+        }
+        if(max(now,past)<.25)
+            return vec4(vec2(u),1.-smoothstep(.06,.25,max(now,past)),now);
+    }
+    float zero=detail(q,ivec2(0),false),low=1e6,next=1e6;
+    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+        ivec2 u=2*d+ivec2(i,j);
+        float e=detail(q,u,false);
+        if(e<low){ next=low;low=e;v=u; }
+        else next=min(next,e);
+    }
+#ifdef FIELD
+    if(low>.001){
+        vec4 fit=fractionalMatch(q,v,low,zero);
+        if(fit.z>0.) return fit;
+    }
+#endif
+    if(low>=.45*zero || low>=.25 || (low>.001 && next<=low+.08)) return vec4(0.);
+    float older=detail(q,v,true);
+    if(older>=.25) return vec4(0.);
+    return vec4(vec2(v),1.-smoothstep(.06,.25,max(low,older)),low);
+}
+#endif
+void main(){
+    ivec2 tile=ivec2(gl_GlobalInvocationID.xy),n=extent();
+    if(any(greaterThanEqual(tile,(n+7)/8))) return;
+#ifdef GUIDED
+    int info=4*gridCount()+4+128;
+    vec2 camera=unpackHalf2x16(trace[info+1]);
+    if(trace[info]!=0u && any(greaterThan(abs(camera),vec2(8.)))){
+        imageStore(motion,tile,guidedMatch(tile*8,camera));
+        return;
+    }
+#endif
+#ifdef FIELD
+    vec2 shift=regionalSeed(tile);
+    if(any(greaterThanEqual(abs(shift),vec2(4.)))){
+        vec4 match=guidedMatch(tile*8,shift);
+        if(match.z>0. || any(greaterThan(abs(shift),vec2(8.)))){
+            imageStore(motion,tile,match);
+            return;
+        }
+        best=second=1e6;still=0.;d=ivec2(0);
+    }
+#endif
+    // Clamp the search center, never sample across an atlas seam.
+    float span=1.+pc.priorRatio;
+    int border=int(ceil(4.*span));
+    ivec2 p=clamp(tile*8,ivec2(border),n-8-border);
+    ivec2 a=p+origin(0),b=p+origin(1),c=p+origin(2);
+#ifdef GATHER
+    for(int y=0;y<9;y++) for(int i=0;i<3;i++){
+        int x=i==2?5:i*4;
+        vec4 scores=textureBlockMatchGatherSADQCOM(atlas,uvec2(b+ivec2(x,y)-4),atlas,uvec2(c),uvec2(8));
+        for(int k=i==2?3:0;k<4;k++) consider(scores[k],ivec2(4)-ivec2(x+k,y));
+    }
+#else
+    for(uint k=0;k<81;k++){
+        ivec2 delta=ivec2(4)-ivec2(k%9,k/9);
+        consider(cost(c,b-delta),delta);
+    }
+#endif
+    // Confidence requires a unique minimum, a gain over holding, and
+    // support for the same velocity in the preceding interval.
+    vec4 result=vec4(0.);
+    if(d!=ivec2(0) && second-best>.10 && best<.74*still && best<3.2){
+        float older=cost(b-d,a-d-ivec2(round(vec2(d)*pc.priorRatio)));
+        float stationary=cost(b-d,a-d);
+        if(older<.74*stationary && older<3.2){
+            float confidence=smoothstep(.10,.38,second-best)*
+                (1.-smoothstep(.8,3.2,max(best,older)));
+            result=vec4(vec2(d*pc.scale),confidence,best);
+        }
+    }
+#ifdef PAIR_TRACE
+    bool guidePassed=result.z>0.;
+#endif
+    // A perfect latest pair may still land between guide texels in the
+    // older interval. Verify the scaled displacement on actual HDR pixels.
+    if(pc.priorRatio!=1. && pc.scale==2 && best<.001 && second>.10 && d!=ivec2(0)){
+        ivec2 q=(p+2)*pc.scale,v=d*pc.scale;
+        if(detail(q,v,false)<.001 && detail(q,v,true)<.001){
+            imageStore(motion,tile,vec4(vec2(v),1.,0.));
+            return;
+        }
+    }
+    // A small lighting change between enhanced frames can make a correct
+    // match nonzero. Skip the finer searches only with two strong intervals
+    // and agreement at full resolution in both directions through time.
+    if(result.z==1. && best>.001 && pc.scale==2 && best<.45){
+        ivec2 q=(p+2)*pc.scale,v=d*pc.scale;
+        if(detail(q,v,false)<.06 && detail(q,v,true)<.06){
+            imageStore(motion,tile,result);
+            return;
+        }
+    }
+    // At half resolution a two-interval integer pan lands exactly on
+    // the guide grid, even if the single interval fell between texels.
+    if(best>.001 && still>.2 && best<3.2 && pc.scale==2){
+        ivec2 v=ivec2(0);
+        int exact=0;
+        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+            ivec2 u=ivec2(round(vec2(d)*span))+ivec2(x,y);
+            if(all(lessThanEqual(abs(u),ivec2(border))) && cost(c,a-u)<.001){
+                v=clamp(ivec2(round(vec2(u)*2./span)),ivec2(-8),ivec2(8));
+                exact++;
+            }
+        }
+        if(exact==1 && v!=ivec2(0)){
+            ivec2 q=(p+2)*pc.scale;
+            if(detail(q,v,false)<.001 && detail(q,v,true)<.001){
+                imageStore(motion,tile,vec4(vec2(v),1.,0.));
+                return;
+            }
+        }
+    }
+    // Half-pixel motion becomes an integer displacement across two real
+    // intervals. Verify that the intervening frame follows the same path.
+    if(best>.001 && still>.2 && best<3.2 && pc.scale==2){
+        ivec2 q=(p+2)*pc.scale,center=ivec2(round(vec2(d*pc.scale)*span));
+        float low=1e6,next=1e6;
+        ivec2 winner=ivec2(0);
+        [[unroll]] for(int y=-1;y<=1;y++) [[unroll]] for(int x=-1;x<=1;x++){
+            ivec2 u=center+ivec2(x,y);
+            if(any(greaterThan(abs(u),ivec2(border*pc.scale)))) continue;
+            float e=0.;
+            [[unroll]] for(int j=0;j<3;j++){
+                ivec2 t=q+ivec2(j,(j*2)%3)*4;
+                vec3 a=texelFetch(latest,t,0).rgb,b0=texelFetch(oldest,t-u,0).rgb;
+                e+=min(.25,dot(abs(a-b0),vec3(.25,.5,.25)));
+            }
+            if(e<low){next=low;low=e;winner=u;}
+            else next=min(next,e);
+        }
+        if(low<.03 && next>low+.025 && (span!=2. || any(notEqual(winner&1,ivec2(0))))){
+            vec2 v=clamp(round(vec2(winner)*2./span)*.5,-8.,8.);
+            float e=0.;
+            [[unroll]] for(int j=0;j<9;j++){
+                ivec2 t=q+ivec2(j%3,j/3)*4-d*pc.scale;
+                vec2 uv=(vec2(t)+.5+v)/vec2(pc.size);
+                vec3 a=textureLod(latest,uv,0.).rgb,b0=texelFetch(previous,t,0).rgb;
+                e+=min(.25,dot(abs(a-b0),vec3(.25,.5,.25)));
+            }
+            if(e<.04){ imageStore(motion,tile,vec4(v,1.,low));return; }
+        }
+    }
+    if(best>.001 && still>.20 && best<6.4){
+        ivec2 q=(p+2)*pc.scale,guess=d*pc.scale;
+#ifdef CACHE_PATCH
+        vec3 patchRGB[9];
+        [[unroll]] for(int j=0;j<9;j++)
+            patchRGB[j]=texelFetch(latest,q+ivec2(j%3,j/3)*int(2*pc.scale),0).rgb;
+        float zero=cachedDetail(q,ivec2(0),patchRGB),low=1e6,next=1e6;
+#else
+        float zero=detail(q,ivec2(0),false),low=1e6,next=1e6;
+#endif
+        ivec2 v=ivec2(0);
+        int radius=pc.scale/2;
+        for(int y=-radius;y<=radius;y++) for(int x=-radius;x<=radius;x++){
+            ivec2 u=guess+ivec2(x,y);
+            if(any(greaterThan(abs(u),ivec2(pc.scale*4)))) continue;
+#ifdef CACHE_PATCH
+            float score=cachedDetail(q,u,patchRGB);
+#else
+            float score=detail(q,u,false);
+#endif
+            if(score<low){next=low;low=score;v=u;}
+            else next=min(next,score);
+        }
+        if(v!=ivec2(0) && low<.45*zero && low<.25 && next>low+.08 &&
+           detail(q,v,true)<.25)
+            result=vec4(vec2(v),1.-smoothstep(.06,.25,low),low);
+        else if(low>.35 || v==ivec2(0)) result=vec4(0.);
+    }
+#ifdef PAIR_TRACE
+    // Capture the initial guide failure only when no fallback succeeded.
+    if(packHalf2x16(vec2(result.z,0.))==0u)
+        result.w=d==ivec2(0)?1.:second-best<=.10?2.:best>=.74*still?3.:best>=3.2?4.:guidePassed?6.:5.;
+#endif
+    imageStore(motion,tile,result);
+}
+#endif
+#else
+#if defined(LIVE_WARP) || defined(PRECHECK)
+layout(std430,binding=7) buffer Coverage { uint marks[]; };
+#endif
+vec4 vectorAt(ivec2 cell){
+#ifdef WIDE_FIELD
+    cell.x+=fineGrid().x;
+#endif
+    return imageLoad(motion,cell);
+}
+bool consistent(vec2 a,vec2 b){
+#ifdef FIELD
+    return dot(a,b)>0. && all(lessThanEqual(abs(a-b),vec2(.75)));
+#else
+    return a==b;
+#endif
+}
+vec4 consensus(ivec2 cell){
+        ivec2 last=fineGrid()-1;
+        vec4 z=vectorAt(cell);
+        int votes=0;
+        if(z.z>0.) for(int j=0;j<4;j++){
+            ivec2 offset=ivec2((j&1)*2-1,0);
+            ivec2 neighbor=cell+(j<2?offset:offset.yx);
+            if(any(lessThan(neighbor,ivec2(0))) || any(greaterThan(neighbor,last))) continue;
+            vec4 other=vectorAt(neighbor);
+            if(other.z>0. && consistent(other.xy,z.xy)) votes++;
+        }
+        return votes>=2?z:vec4(0.);
+}
+vec4 projectPixel(ivec2 p,vec4 v){
+    vec4 base=texelFetch(latest,p,0);
+    vec2 src=vec2(p)-v.xy*pc.lead;
+    if(pc.lead>0. && v.z>0. && all(greaterThanEqual(src,vec2(0))) &&
+       all(lessThanEqual(src,vec2(pc.size-1)))){
+        vec4 from=vectorAt(ivec2(src)/(8*pc.scale));
+        // A visible surface and its projected source must agree.
+        if(consistent(from.xy,v.xy) && from.z>0.){
+            vec2 uv=(src+.5)/vec2(pc.size);
+            vec4 moved=textureLod(projection,uv,0.);
+#ifdef BOUNDED_CUBIC
+            // Bound the negative lobes to the local bilinear footprint, not
+            // [0,1]. Negative scRGB and real highlights stay representable.
+            ivec2 a=ivec2(floor(src)),b=min(a+1,pc.size-1);
+            vec3 s0=texelFetch(latest,a,0).rgb;
+            vec3 s1=texelFetch(latest,ivec2(b.x,a.y),0).rgb;
+            vec3 s2=texelFetch(latest,ivec2(a.x,b.y),0).rgb;
+            vec3 s3=texelFetch(latest,b,0).rgb;
+            moved.rgb=clamp(moved.rgb,min(min(s0,s1),min(s2,s3)),max(max(s0,s1),max(s2,s3)));
+#endif
+            vec3 prior=texelFetch(previous,p,0).rgb;
+            vec3 delta=abs(base.rgb-prior);
+            float diff=max(delta.r,max(delta.g,delta.b));
+            float confidence=min(v.z,from.z);
+            // Preserve stationary overlays missed by the block estimator.
+            if(diff>.001) base.rgb=mix(base.rgb,moved.rgb,confidence);
+        }
+    }
+    return base;
+}
+uint changed(vec4 v,vec3 base,vec3 held){
+    vec3 change=abs(base-held);
+    return uint(v.z>=.65 && max(change.r,max(change.g,change.b))>.002);
+}
+#ifdef SUPPORT_AUDIT
+// Diagnostic sidecar only. Preserve the actual vote and indirect arguments.
+// The relaxed neighbor count never authorizes a pixel or a presentation.
+void auditSupport(ivec2 cell,vec4 accepted,uint vote){
+    ivec2 grid=(pc.size+15)/16;
+    vec4 z=vectorAt(cell);
+    uint bits=vote;
+    if(z.z>0.) bits|=2u;
+    if(z.z>=.65){
+        bits|=4u;
+        if(accepted.z>=.65) bits|=8u;
+        int close=0;
+        for(int j=0;j<4;j++){
+            ivec2 d=ivec2((j&1)*2-1,0);
+            ivec2 q=cell+(j<2?d:d.yx);
+            if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,grid))) continue;
+            vec4 other=vectorAt(q);
+            if(other.z>0. && dot(other.xy,z.xy)>0. &&
+               all(lessThanEqual(abs(other.xy-z.xy),vec2(1.)))) close++;
+        }
+        if(close>=2 || accepted.z>=.65) bits|=16u;
+        if(abs(z.x)>abs(z.y)) bits|=z.x<0.?32u:64u;
+        if(max(abs(z.x),abs(z.y))>=8.) bits|=128u;
+    }
+#ifdef WIDE_FIELD
+    marks[2*grid.x*grid.y+4+cell.y*grid.x+cell.x]=bits;
+#else
+    marks[grid.x*grid.y+4+cell.y*grid.x+cell.x]=bits;
+#endif
+}
+#endif
+#ifdef CHECK_WARP
+// Identical samples and lead for both matchers. Generated tests only.
+uint panError(ivec2 p, vec3 held, vec3 projected){
+    uint vote=0u;
+    // Exclude the chart and exposed edge of the generated pan.
+    int edge=max(16,abs(pc.testDx));
+    if(p.y>pc.size.y/4+16 && p.y<pc.size.y-16 && p.x>=edge && p.x<pc.size.x-edge){
+        vec3 target=textureLod(latest,(vec2(p)+.5+vec2(-pc.lead*pc.testDx,0.))/vec2(pc.size),0.).rgb;
+        float hold=dot(abs(held-target),vec3(1./3.));
+        float warp=dot(abs(projected-target),vec3(1./3.));
+        vote|=2u|(uint(round(min(32767.,hold*8192.)))<<2)|
+                  (uint(round(min(32767.,warp*8192.)))<<17);
+    }
+    return vote;
+}
+#endif
+#ifdef PRECHECK
+// One 8 x 8 workgroup per regional test. The final four words hold the
+// global count followed by an indirect dispatch, initially {0, height, 1}.
+shared uint region;
+void main(){
+    if(gl_LocalInvocationIndex==0u) region=0u;
+    barrier();
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy),p=cell*16;
+    ivec2 grid=(pc.size+15)/16;
+    uint count=uint(grid.x*grid.y);
+    if(all(lessThan(p,pc.size))){
+        vec4 v=consensus(cell);
+        uint vote=0u;
+        if(v.z>=.65)
+            vote=changed(v,projectPixel(p,v).rgb,texelFetch(latest,p,0).rgb);
+#ifdef SUPPORT_AUDIT
+        auditSupport(cell,v,vote);
+#endif
+#ifndef WIDE_FIELD
+        uint packedVote=vote;
+#ifdef CHECK_WARP
+        packedVote|=panError(p,texelFetch(latest,p,0).rgb,projectPixel(p,v).rgb);
+#endif
+        marks[cell.y*grid.x+cell.x]=packedVote;
+        if(vote!=0u) atomicAdd(region,1u);
+#endif
+    }
+#ifndef WIDE_FIELD
+    barrier();
+    if(gl_LocalInvocationIndex==0u && region!=0u){
+        uint total=atomicAdd(marks[count],region)+region;
+        if(region>=12u || 20u*total>=count)
+            atomicExchange(marks[count+1u],uint((pc.size.x+7)/8));
+    }
+#endif
+}
+#else
+shared vec4 groupVector;
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(gl_LocalInvocationIndex==0u) groupVector=consensus(p/(8*pc.scale));
+    barrier();
+    if(any(greaterThanEqual(p,pc.size))) return;
+    vec4 v=groupVector;
+    vec4 base=projectPixel(p,v);
+#ifdef LIVE_WARP
+    // One vote per guide tile, never transfer HDR samples to the CPU.
+    if(all(equal(p%16,ivec2(0)))){
+        vec3 held=texelFetch(latest,p,0).rgb;
+        uint vote=changed(v,base.rgb,held);
+#ifdef CHECK_WARP
+        vote|=panError(p,held,base.rgb);
+#endif
+#ifdef SUPPORT_AUDIT
+        auditSupport(p/16,v,vote);
+#endif
+        marks[(p.y/16)*((pc.size.x+15)/16)+p.x/16]=vote;
+    }
+#endif
+    imageStore(outputFrame,p,base);
+}
+#endif
+#endif
+#endif // CAPTURE_GUIDE

@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <vulkan/vulkan.h>
 #include <cmath>
+#include <cstring>
 #include <array>
 #include <algorithm>
 #include <vector>
@@ -41,17 +42,19 @@ struct Lifetime {
     if (!fn)                                                                                                 \
     throw std::runtime_error(#fn)
 int main(int argc, char** argv) {
-    bool extended = false;
+    bool extended = false, isolate = false, markers = false;
     double contend_seconds = 0.0;
     std::string ready_file;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--extended") extended = true;
+        else if (a == "--isolate") isolate = true;
         else if (a == "--contend-seconds" && i + 1 < argc) contend_seconds = std::clamp(std::atof(argv[++i]), 0.2, 30.0);
         else if (a == "--ready-file" && i + 1 < argc) ready_file = argv[++i];
     }
     Json log;
     try {
+        if (isolate && contend_seconds>0.) throw std::runtime_error("Isolation cannot measure contention");
         Lifetime life;
         auto dll = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dll)
@@ -98,6 +101,9 @@ int main(int argc, char** argv) {
             if (has_of) {
                 pd = d;
                 cal_khr = has_cal;
+                for (auto &e : ext)
+                    if (isolate && std::string(e.extensionName) == VK_AMD_BUFFER_MARKER_EXTENSION_NAME)
+                        markers = true;
                 break;
             }
         }
@@ -153,6 +159,7 @@ int main(int argc, char** argv) {
         if (!sync.synchronization2 || !flow.opticalFlow)
             throw std::runtime_error("feature disabled");
         std::vector<const char *> dev_exts{VK_NV_OPTICAL_FLOW_EXTENSION_NAME};
+        if (markers) dev_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         if (cal_khr) dev_exts.push_back("VK_KHR_calibrated_timestamps");
         float priority = 0.5f;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -240,7 +247,11 @@ int main(int argc, char** argv) {
         vkGetDeviceQueue(device, family, 0, &q);
         uint32_t cell = desc.outputGridSize, sw = W / cell, sh = H / cell;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = 2 * W * H + sw * sh * 8;
+        const VkDeviceSize markerOffset=2 * W * H + sw * sh * 8;
+        bi.size = markerOffset + (markers ? 4 : 0);
+        auto writeMarker = markers ? reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(
+            vkGetDeviceProcAddr(device,"vkCmdWriteBufferMarkerAMD")) : nullptr;
+        if(markers && !writeMarker) throw std::runtime_error("Missing marker command");
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VkBuffer b{};
         CHECK(vkCreateBuffer(device, &bi, nullptr, &b));
@@ -258,6 +269,9 @@ int main(int argc, char** argv) {
         constexpr auto general = VK_IMAGE_LAYOUT_GENERAL;
         for (int i = 0; i < 3; i++) {
             VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            VkOpticalFlowImageFormatInfoNV purpose{VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV};
+            purpose.usage=i==2?VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV:VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV;
+            ci.pNext=&purpose;
             ci.imageType = VK_IMAGE_TYPE_2D;
             ci.format = i == 2 ? desc.flowVectorFormat : desc.imageFormat;
             ci.extent = i == 2 ? VkExtent3D{sw, sh, 1} : VkExtent3D{W, H, 1};
@@ -292,8 +306,15 @@ int main(int argc, char** argv) {
         life.undo.push_back([=] { vkDestroyCommandPool(device, pool, nullptr); });
         VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
                                        VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        VkCommandBuffer cmd{};
-        CHECK(vkAllocateCommandBuffers(device, &ca, &cmd));
+        // Optional diagnostic: retire upload, optical dispatch and readback
+        // independently so a stuck operation cannot implicate all three.
+        log["isolated"]=isolate;
+        log["queue_family"]=family;
+        log["marker"]=markers;
+        ca.commandBufferCount=isolate?3u:1u;
+        VkCommandBuffer commands[3]{};
+        CHECK(vkAllocateCommandBuffers(device, &ca, commands));
+        VkCommandBuffer cmd=commands[0];
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         CHECK(vkBeginCommandBuffer(cmd, &begin));
         auto transition = [&](int i, VkPipelineStageFlags2 src, VkAccessFlags2 read,
@@ -325,9 +346,19 @@ int main(int argc, char** argv) {
             transition(i, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, of, VK_ACCESS_2_OPTICAL_FLOW_READ_BIT_NV);
         }
         transition(2, 0, 0, of, VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV);
+        auto nextStage = [&](unsigned index) {
+            if(!isolate) return;
+            if(writeMarker)
+                writeMarker(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,b,markerOffset,index);
+            CHECK(vkEndCommandBuffer(cmd));
+            cmd=commands[index];
+            CHECK(vkBeginCommandBuffer(cmd, &begin));
+        };
+        nextStage(1);
         VkOpticalFlowExecuteInfoNV run{VK_STRUCTURE_TYPE_OPTICAL_FLOW_EXECUTE_INFO_NV};
         run.flags = VK_OPTICAL_FLOW_EXECUTE_DISABLE_TEMPORAL_HINTS_BIT_NV;
         vkCmdOpticalFlowExecuteNV(cmd, session, &run);
+        nextStage(2);
         transition(2, of, VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV, transfer, VK_ACCESS_2_TRANSFER_READ_BIT);
         copy.bufferOffset = 2 * W * H;
         copy.imageExtent = {sw, sh, 1};
@@ -345,7 +376,7 @@ int main(int argc, char** argv) {
         CHECK(vkEndCommandBuffer(cmd));
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &cmd;
+        submit.pCommandBuffers = commands;
         VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence{};
         CHECK(vkCreateFence(device, &fc, nullptr, &fence));
@@ -377,6 +408,23 @@ int main(int argc, char** argv) {
             fixtures[0] = {4, -2, "translation"};
         }
         log["direction"] = "reference to input, source pixels";
+        unsigned stage=0;
+        const char* stageNames[]={"upload","execute","download"};
+        auto waitForFlow = [&](const Fixture& f) {
+            auto status = vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull);
+            if (status != VK_SUCCESS) {
+                log["live_qualified"]=false;
+                log["failed_stage"]=isolate?stageNames[stage]:"combined";
+                log["fixture"]=f.tag;
+                log["fence_result"]=int(status);
+                std::cout<<log.dump(2)<<std::endl;
+                std::cerr << "Optical-flow fence " << (status == VK_TIMEOUT ? "timeout" : "failure")
+                          << " stage=" << (isolate?stageNames[stage]:"combined")
+                          << " VkResult=" << int(status) << " fixture=" << f.tag
+                          << " shift=" << f.x << "," << f.y << std::endl;
+                std::_Exit(3);
+            }
+        };
         for (auto fixture : fixtures) {
             float dx = fixture.x, dy = fixture.y;
             const char *name = fixture.tag;
@@ -414,7 +462,7 @@ int main(int argc, char** argv) {
                 for (int w = 0; w < 4; ++w) {
                     CHECK(vkResetFences(device, 1, &fence));
                     CHECK(vkQueueSubmit(q, 1, &submit, fence));
-                    CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull));
+                    waitForFlow(fixture);
                 }
                 if (!ready_file.empty()) { LARGE_INTEGER rts_qpc{}; QueryPerformanceCounter(&rts_qpc); std::ofstream rf(ready_file); rf << rts_qpc.QuadPart << "\n"; }
                 LARGE_INTEGER t0{}, tnow{};
@@ -428,10 +476,7 @@ int main(int argc, char** argv) {
                     QueryPerformanceCounter(&s0);
                     CHECK(vkResetFences(device, 1, &fence));
                     CHECK(vkQueueSubmit(q, 1, &submit, fence));
-                    if (vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull) != VK_SUCCESS) {
-                        std::cerr << "Vulkan queue timeout; terminating isolated probe" << std::endl;
-                        std::_Exit(3);
-                    }
+                    waitForFlow(fixture);
                     QueryPerformanceCounter(&s1);
                     rts.push_back(1000. * (s1.QuadPart - s0.QuadPart) / freq.QuadPart);
                 }
@@ -453,11 +498,19 @@ int main(int argc, char** argv) {
             }
             LARGE_INTEGER a, z;
             QueryPerformanceCounter(&a);
-            CHECK(vkResetFences(device, 1, &fence));
-            CHECK(vkQueueSubmit(q, 1, &submit, fence));
-            if (vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull) != VK_SUCCESS) {
-                std::cerr << "Vulkan queue timeout; terminating isolated probe" << std::endl;
-                std::_Exit(3);
+            for(stage=0;stage<ca.commandBufferCount;stage++) {
+                submit.pCommandBuffers=&commands[stage];
+                CHECK(vkResetFences(device, 1, &fence));
+                CHECK(vkQueueSubmit(q, 1, &submit, fence));
+                waitForFlow(fixture);
+                if(markers && stage<2) {
+                    uint32_t value=0;
+                    std::memcpy(&value,bytes+markerOffset,4);
+                    if(value!=stage+1) throw std::runtime_error("Unexpected retired GPU marker");
+                }
+                if(isolate && log["cases"].empty())
+                    std::cerr << "Completed " << stageNames[stage] << " marker="
+                              << (markers && stage<2 ? stage+1 : 0) << std::endl;
             }
             QueryPerformanceCounter(&z);
             auto data = reinterpret_cast<__fp16 *>(bytes + 2 * W * H);

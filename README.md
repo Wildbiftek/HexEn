@@ -23,27 +23,33 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r24 · CLEAN AIR](docs/R24_RELEASE.md)**
-Out of the dirty wake and into **Clean Air**. Candidate B's 2-pass area-averaged
-proxy replaces 4-tap point sampling as the default on **DX12 Overlap** — cutting
-sub-pixel neural edit shimmer by nearly half on Hexagon V81 while lapping
-Adreno X2-90 faster than the 4-tap path it replaced. Partitioned `g_640` graphs
-no longer stall after hard scene cuts, and **No reconversion is required** for existing `models/`.
-
-**[DOWNLOAD r24 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261222-r24)**
+**[GRAND PRIX r25 · SPLIT TIMES](docs/R25_RELEASE.md)**
 
 ```text
-     ░▒▓█  H E X E N   •   S T A G E   2 4  █▓▒░
-       __                                    __
-   ___/  ╲___      C L E A N      A I R     /  ╲___
-  ╱   ╲__╱   ╲_____________________________╱╲__╱   ╲
-  ╲___╱  ╲___╱                             ╲___╱  ╲___╱
-
-  WGC FRAME ├─ 4×4 L2 AREA MID ─┤ AREA PROXY ├─► HEXAGON V81
-                                  -49% SHIMMER & FASTER GPU!
+    ░▒▓█  H E X E N   /   S T A G E   2 5  █▓▒░
+       __       __                    ▄▀▄▀▄▀▄
+   ___/  \_____/  \___    » » »       ▀▄▀▄▀▄▀
+  /___  SPLIT TIMES  _\               ┃
+     (◎)─────────(◎)                  ┃
+  ────────────────────────────────────╂──────
+   ADRENO     HEXAGON     SWAP CHAIN  ┃ DISPLAY
 ```
 
-**Lap 24. Clean aero. Zero dirty air on the intake.** Windows is still finding a place to put the next picture. Instead of feeding Hexagon four jagged point samples per cell, **DX12 Overlap** now drafts through a `720×450` L2-resident intermediate and hands the NPU crisp area-averaged tiles while the swap chain is busy.
+**“We made the frame, chief!”**
+
+**“Lovely. Did anybody see it?”**
+
+Welcome to Lap 25. In the [Vulkan Framewarp lab](docs/R25_FRAMEWARP.md),
+Adreno reads the road from three original frames while Hexagon works on
+the lighting. Two motion matchers get the same corner, the same tyres and
+the same stopwatch. The timing tower counts an extra frame only when
+Windows confirms it reached the screen.
+
+**[DOWNLOAD r25 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r25)** · [Previous release · r24 Clean Air](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261222-r24)
+
+**The portable player keeps the r24 setup.** Extract into a fresh folder and
+copy your existing `models` folder across. Framewarp is a separate developer
+build. The portable player needs no Vulkan SDK or game add-on.
 
 **DX12 Overlap** lets Hexagon get to work on the next lighting correction while the swap chain is busy. On eligible X2 SDR and HDR windows, **Output Auto** does the shifting for you. Press **Insert → System** to see what's actually running. Click a stage on the [new pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel) to tune it.
 

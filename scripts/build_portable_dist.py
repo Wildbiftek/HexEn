@@ -268,6 +268,8 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
         ("distill_qnn", _smoke_command("-m", "scripts.distill", "qnn", "--help")),
         ("hybrid_study", _smoke_command("-m", "scripts.hybrid_study", "--help")),
         ("pace_dx11", _smoke_command("-m", "scripts.pace_dx11", "--help")),
+        ("framewarp", _smoke_command("-m", "scripts.framewarp", "--help")),
+        ("vulkan_ext_lab", _smoke_command("-m", "scripts.vulkan_ext_lab", "--help")),
         ("compare_pan_fidelity", _smoke_command("-m", "scripts.compare_pan_fidelity", "--help")),
         ("verify_qnn_order", _smoke_command("-m", "scripts.verify_qnn_order", "--help")),
         ("finish_qnn", _smoke_command("-m", "scripts.finish_qnn_ladders", "--help")),
@@ -411,6 +413,8 @@ def stage_portable_dist(
                  "hybrid_gpu_bench.cpp", "inframe_dx12_fixture.cpp", "lpac_bw_cs.comp", "lpac_gfx.frag", "lpac_gfx.vert", "lpac_matched_cs.comp",
                  "preempt_producer.cpp", "preempt_consumer.cpp",
                  "gpu_pulse.cpp", "panel_layout.cpp", "producer.comp", "queue_lanes.cpp",
+                 "qcom_box_filter.comp", "qcom_block_sad.comp", "tile_stage1.comp", "tile_stage2.comp",
+                 "tile_fused.comp", "vk_hybrid_proxy.comp", "vk_hybrid_reconstruct.comp", "vk_motion_shadow.comp",
                  "realign_replay.cpp", "starvation_fixture.hpp", "starvation_replay.cpp", "vulkan_producer.cpp"):
         _copy_file(ROOT / "tests" / name, out_dir / "tests" / name)
 
@@ -422,7 +426,7 @@ def stage_portable_dist(
     # 5. Active native C++17 sources + vendored MIT nlohmann/json (exclude native/archive/)
     max_native_mtime = 0.0
     for p in sorted((ROOT / "native").iterdir()):
-        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name in {"hexen.ico","motion_sme.S"}):
+        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name in {"hexen.ico","motion_sme.S","qcom_framewarp.comp"}):
             dst = out_dir / "native" / p.name
             _copy_file(p, dst)
             max_native_mtime = max(max_native_mtime, dst.stat().st_mtime)

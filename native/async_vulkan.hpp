@@ -32,13 +32,68 @@ struct AsyncVk {
         bool elapsed=false, host=false, window=false, dxCompute=false, forecast=false, directQueue=false, dxWake=false, dxTime=false, dxUma=false;
         bool skipReadySem=false, highCompute=false, lowCompute=false, dxCompact=false;
         bool piggybackProxy=false, demandProxy=false;
+        int warp=0; // 1 shadow, 2 selective fill
+        bool historyTarget=false,variableWarp=false,warpStages=false,warpPatch=false;
+        int warpPredict=0; // 1 observe, 2 gate, 3 gate + idle history, 4 observe consensus, 5 gate consensus, 6 coordinate history
+        bool observesMotion() const { return warpPredict==1 || warpPredict==4; }
+        bool consensusMotion() const { return warpPredict>=4 && warpPredict<=6; }
+        bool warpPair=false;
+        bool warpCapture=false,warpGuided=false,warpField=false,latestReady=false;
+        bool fieldBox=false,fieldAdaptive=false,fieldCubic=false;
+        bool fieldCompare=false,fieldSmart=false,fieldLazy=false;
+        int warpTestDx=-4; // only used by the generated pan oracle
+        bool warpHierarchy=false; // side-by-side motion audit only
+        bool warpSupport=false; // aggregate motion diagnostics, source lab only
+        int warpDraw=0; // 1/2 span observe/gate, 3/4 budget observe/gate
+        int warpProbe=0; // 1 observe, 2 gate, 3 pressure only, 4 early gate, 5 early observer
+        int warpQueue=0; // 1 timing, 2 queue-aware, 3 queue-aware with sparse motion check
     } trial;
     float inputWhite=1;
+    double sourceTime=0;
+    std::function<bool(double&,double&)> warpClock;
+    virtual bool warpIdle(HANDLE,const std::function<bool()>&) {return false;}
     virtual bool beforeCapture()=0;
     std::function<bool()> proxyNeeded;
     bool predictPresent=false;
     std::function<bool(double&,double&)> refreshClock;
     struct DirectStats {
+        uint64_t warpCopies=0,warpStarts=0,warpBusy=0,warpLate=0,warpStatic=0,warpSkipped=0,warpSource=0;
+        // Real source ordinal, GPU ms, changed fraction, lead, fill API QPC begin/end.
+        std::vector<std::array<double,6>> predictions;
+        uint64_t warpSamples=0,warpHeldError=0,warpPredError=0;
+        uint64_t historyDraws=0,historyChecks=0;
+        struct WarpGates {
+            uint64_t clock=0,cadence=0,jitter=0,arrival=0,delay=0,fence=0,warm=0,cooldown=0;
+            uint64_t regional=0,drawWait=0,deadline=0,retirement=0,acquire=0,warping=0;
+        } warpGates;
+        std::vector<std::array<double,5>> warpPlan;
+        // Source ordinal, queue estimate (-1 invalid), GPU, host observation upper bound,
+        // calibration deviation, remaining budget, reserve (ms), outcome (0 ready, 1 expiry, 2 interrupted).
+        std::vector<std::array<double,8>> warpTiming;
+        // Real ordinal, reused guide, route, motion pass, then five GPU spans (ms).
+        std::vector<std::array<double,9>> warpStageTiming;
+        // Ordinal, tiles, matched, strong, exact, near, changed, peak,
+        // left/right strong horizontal votes, search edge, CPU temporal votes.
+        std::vector<std::array<double,12>> warpSupportRows,warpWideRows,warpRawRows,warpRawWideRows;
+        std::vector<std::array<uint64_t,22>> warpReasons,warpRawReasons;
+        std::vector<std::array<double,10>> warpCamera,warpRawCamera;
+        uint64_t warpMotionCooldown=0;
+        // Frame, spare budget ms, submit us, decision ms, marker ms, outcome. See warp_probe().
+        std::vector<std::array<double,6>> warpQueueProbes;
+        // Real frame, draw queue/span, time since end, remaining budget,
+        // estimated cost, decision (-1 unavailable, 0 allow, 1 risk, 2 veto, 3 capture, 4 deadline).
+        std::vector<std::array<double,7>> warpDraws;
+        uint64_t warpProbeBusy=0,warpProbeBypass=0;
+        uint64_t warpPressure=0,warpDeferred=0;
+        uint64_t warpChecks=0,warpAvoided=0,warpAudits=0;
+        // Whole-session counts only. Rows aggregate compact activity, never coordinates or pixels.
+        // Strongest changes at three thresholds, predicted, actual (-1 skipped, -2 pending, -3 canceled), cost us.
+        // Consensus trials append peak spatial and two-interval agreement (0..4).
+        std::vector<std::array<double,8>> warpSuitability;
+        uint64_t warpUnknown=0,warpIdleHistory=0,warpProbes=0;
+        uint64_t compactPanError=0;
+        uint64_t captureGuides=0,captureFields=0,fieldChances=0,fieldDeferred=0;
+        double warpHistoryUs=0;
         // Present ID, host signal request, last pending, first ready, pre-submit ready.
         std::vector<std::array<double,5>> fence;
         std::array<uint64_t,3> lanes{};
@@ -78,6 +133,7 @@ struct AsyncVk {
     };
     virtual bool present(HANDLE wake,Pickup pickup={},Select select={},Pacing* budget=nullptr,bool batch=false)=0;
     virtual const void* checked_output()=0;
+    virtual const void* checked_box_grid()=0;
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK

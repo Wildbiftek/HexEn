@@ -13,6 +13,29 @@
 #include "vkFlowCapture.hpp"
 #include "vkFlowTiled.hpp"
 #include "vkFragmentTiled.hpp"
+#include "vkFragmentHistoryTiled.hpp"
+#include "vkFragmentPairHistoryTiled.hpp"
+#include "warpCamera.hpp"
+#include "warpCapture.hpp"
+#include "warpSeeds.hpp"
+#include "warpField.hpp"
+#include "warpAdaptive.hpp"
+#include "boxProxy.hpp"
+#include "warpFieldPrecheck.hpp"
+#include "warpFieldAudit.hpp"
+#include "warpFieldCheck.hpp"
+#include "warpCompactCheck.hpp"
+#include "warpFieldApproved.hpp"
+#include "warpCubicApproved.hpp"
+#include "warpCubicAudit.hpp"
+#include "warpCubicCheck.hpp"
+#include "warpCubicPrecheck.hpp"
+#include "warpCapturePyramid.hpp"
+#include "warpReduce.hpp"
+#include "warpGuided.hpp"
+#include "warpTraceSearch.hpp"
+#include "warpTraceCoarse.hpp"
+#include "warpTraceRecenter.hpp"
 #include "vkFragmentCapture.hpp"
 #include "vkFlowCaptureTiled.hpp"
 #include "vkFragmentCaptureTiled.hpp"
@@ -48,6 +71,20 @@
 #include "shadowWindow.hpp"
 #include "shadowLumaTile.hpp"
 #include "shadowMatchTile.hpp"
+#include <arm_neon.h>
+#include "warpPyramid.hpp"
+#include "warpCoarse.hpp"
+#include "warpRecenter.hpp"
+#include "warpWideAudit.hpp"
+#include "warpGuide.hpp"
+#include "warpSearch.hpp"
+#include "warpSearchPatch.hpp"
+#include "warpOutput.hpp"
+#include "warpPrecheck.hpp"
+#include "warpPrecheckAudit.hpp"
+#include "warpOutputAudit.hpp"
+#include "warpApproved.hpp"
+#include "warpCheck.hpp"
 #endif
 
 namespace {
@@ -59,19 +96,19 @@ void hr(HRESULT result,const char* what) {
     if(FAILED(result)) throw std::runtime_error(std::string(what)+" HRESULT "+std::to_string(result));
 }
 #define VK_INSTANCE_LIST(X) X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) X(EnumerateDeviceExtensionProperties) \
- X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
+ X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceFormatProperties2) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
  X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceMemoryProperties) \
  X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) X(CreateDevice) X(GetDeviceProcAddr) X(GetPhysicalDeviceImageFormatProperties2) X(GetPhysicalDeviceExternalSemaphoreProperties)
 #define VK_DEVICE_LIST(X) X(DestroyDevice) X(GetDeviceQueue) X(DeviceWaitIdle) X(CreateSwapchainKHR) \
  X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(CreateImageView) X(DestroyImageView) \
  X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) X(CmdBeginQuery) X(CmdEndQuery) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(CreateSemaphore) X(DestroySemaphore) X(CreateFence) X(DestroyFence) X(GetFenceStatus) X(ResetFences) \
  X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) \
- X(BeginCommandBuffer) X(EndCommandBuffer) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
+ X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdCopyImage) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
  X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
  X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateShaderModule) X(DestroyShaderModule) \
  X(CreateGraphicsPipelines) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CmdBeginRenderPass) X(CmdDraw) X(CmdEndRenderPass) X(CreateComputePipelines) X(DestroyPipeline) X(CreateSampler) X(DestroySampler) X(CreateBufferView) X(DestroyBufferView) X(CreateBuffer) X(GetBufferMemoryRequirements) X(GetBufferMemoryRequirements2) X(DestroyBuffer) \
  X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(CmdPipelineBarrier) \
- X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdDispatch) X(CmdPushConstants) X(AcquireNextImageKHR) \
+ X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPushConstants) X(AcquireNextImageKHR) \
  X(ImportSemaphoreWin32HandleKHR) X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(GetMemoryWin32HandlePropertiesKHR) X(BindImageMemory) X(QueueSubmit) X(QueuePresentKHR) X(WaitForPresentKHR) X(WaitForFences) X(WaitSemaphores) X(CmdCopyImageToBuffer) X(CmdCopyBufferToImage)
 
 #include "async_dx_proxy.hpp"
@@ -178,6 +215,7 @@ struct Renderer final : AsyncVk {
     VkSwapchainKHR chain{};
     VkCommandPool pool{},inputPool{};
     VkPipelineLayout layout{};
+    VkSampler boxSampler{};
     VkDescriptorSetLayout setLayout{};
     VkDescriptorPool descriptors{};
     VkPipeline proxy{}, flow{}, resolve{};
@@ -193,6 +231,10 @@ struct Renderer final : AsyncVk {
     struct Slot : SharedImage {
         VkCommandBuffer cmd{},post{},graphicsProxy{};
         uint64_t proxyId=0;
+#ifdef HEXEN_VK_PRIME
+        uint64_t warpOrdinal=0;
+        int warpStride=0,warpOffset=0,warpWidth=0,warpHeight=0;
+#endif
         VkFence fence{};
         VkSemaphore available{};
         VkDescriptorSet set{},proxySet{};
@@ -212,12 +254,16 @@ struct Renderer final : AsyncVk {
         std::atomic<uint64_t> readable{0};
         uint64_t version=0;
     } slots[3];
-    struct Image { VkImage image{}; VkImageView view{}; VkSemaphore ready{}; VkFramebuffer framebuffer{}; };
+    struct Image {
+        VkImage image{}; VkImageView view{}; VkSemaphore ready{}; VkFramebuffer framebuffer{};
+        VkFramebuffer withHistory[3]{};
+    };
     std::vector<Image> outputs;
     uint32_t width{},height{},gridBytes{};
     int index=-1;
     Frame params{};
     uint64_t presentId=0;
+    uint64_t displayId=0; // Extra WSI presents never advance real capture or proxy timelines.
 #ifdef HEXEN_VK_AHEAD
     static constexpr uint64_t depth=2;
 #else
@@ -501,6 +547,12 @@ struct Renderer final : AsyncVk {
         slot.borrowed=found->image;
         bindImage(*found,slot.set,0);
         if(slot.proxySet) bindImage(*found,slot.proxySet,0);
+        if(boxSampler){
+            VkDescriptorImageInfo image{boxSampler,found->view,VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,slot.proxySet,6,0,1,
+                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,&image};
+            vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        }
     }
     void openShared(SharedImage& s,ID3D12Device* allocator,ID3D11Device5* device,
                     VkDescriptorSet set,uint32_t binding,uint32_t w,uint32_t h) {
@@ -560,6 +612,7 @@ struct Renderer final : AsyncVk {
     uint32_t queueFamily=0;
 #ifdef HEXEN_VK_PRIME
 #include "vulkan_motion_shadow.hpp"
+#include "vulkan_framewarp.hpp"
 #endif
     ~Renderer() override {
         const auto actualDepth=captureAhead?2u:depth;
@@ -593,12 +646,25 @@ struct Renderer final : AsyncVk {
             while(!leases.empty()) releaseOldest();
             for(auto& image:poolImages) destroyImage(image);
             if(queryPool) {
-                if(idle==VK_SUCCESS) for(int i=0;i<3;++i) collectTimes(i);
+                if(clocks && idle==VK_SUCCESS) for(int i=0;i<3;++i) collectTimes(i);
                 vkDestroyQueryPool(dev,queryPool,nullptr);
                 if(elapsedPool) vkDestroyQueryPool(dev,elapsedPool,nullptr);
             }
 #ifdef HEXEN_VK_PRIME
+            for(auto& o:outputs) for(auto fb:o.withHistory) if(fb) vkDestroyFramebuffer(dev,fb,nullptr);
+            if(historyResolve) vkDestroyPipeline(dev,historyResolve,nullptr);
+            if(historyPass) vkDestroyRenderPass(dev,historyPass,nullptr);
             if(shadow) destroy_motion(idle==VK_SUCCESS);
+            if(trial.warp) {
+                if(idle==VK_SUCCESS && warp.stamp.id) {
+                    // Rendering has stopped. Never throw from cleanup.
+                    try {retireWarpTime();} catch(...) {}
+                }
+                if(idle==VK_SUCCESS && warp.probeRow!=SIZE_MAX) {
+                    try {retireWarpProbe();} catch(...) {}
+                }
+                destroyWarp();
+            }
 #endif
             if(verification.mapped) vkUnmapMemory(dev,verification.mem);
             if(verification.handle) vkDestroyBuffer(dev,verification.handle,nullptr);
@@ -633,6 +699,7 @@ struct Renderer final : AsyncVk {
             for(auto p:{proxy,flow,resolve}) if(p) vkDestroyPipeline(dev,p,nullptr);
             if(layout) vkDestroyPipelineLayout(dev,layout,nullptr);
             if(setLayout) vkDestroyDescriptorSetLayout(dev,setLayout,nullptr);
+            if(boxSampler) vkDestroySampler(dev,boxSampler,nullptr);
         }
         if(dev && vkDestroyDevice) vkDestroyDevice(dev,nullptr);
         if(surface) vkDestroySurfaceKHR(instance,surface,nullptr);
@@ -664,7 +731,7 @@ struct Renderer final : AsyncVk {
         }
         throw std::runtime_error("No tile memory type for storage");
     }
-    void allocate(Buffer& b,uint32_t bytes,bool typed=false,bool proxyGrid=false) {
+    void allocate(Buffer& b,uint32_t bytes,bool typed=false,bool proxyGrid=false,bool indirect=false) {
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         ci.size=bytes;
         const uint32_t families[]={inputFamily,queueFamily};
@@ -675,6 +742,7 @@ struct Renderer final : AsyncVk {
         }
         ci.usage=&b==&verification ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         if(typed) ci.usage=VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+        if(indirect) ci.usage|=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         if(trial.tiled && !proxyGrid && &b!=&verification) ci.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         check(vkCreateBuffer(dev,&ci,nullptr,&b.handle),"storage buffer");
         VkMemoryRequirements req{};
@@ -711,8 +779,12 @@ struct Renderer final : AsyncVk {
 #ifdef HEXEN_VK_FRAGMENT
     // The proxy and motion stages are unchanged. Only the full-screen
     // reconstruction moves to a color attachment, with no intermediate blit.
-    VkRenderPass renderPass{};
-    void graphics() {
+    VkRenderPass renderPass{},historyPass{};
+    VkPipeline historyResolve{};
+    bool checkingHistory=false;
+    void graphics(bool dual=false) {
+        auto& pass=dual?historyPass:renderPass;
+        const uint32_t count=dual?(trial.warpPair?3:2):1;
         VkAttachmentDescription target{};
         target.format=VK_FORMAT_R16G16B16A16_SFLOAT;
         target.samples=VK_SAMPLE_COUNT_1_BIT;
@@ -720,15 +792,27 @@ struct Renderer final : AsyncVk {
         target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         target.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
         target.initialLayout=target.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        VkAttachmentReference ref{0,target.initialLayout};
+        VkAttachmentDescription targets[]={target,target,target};
+        VkAttachmentReference refs[]={{0,target.initialLayout},{1,target.initialLayout},{2,target.initialLayout}};
         VkSubpassDescription sub{};
         sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount=1; sub.pColorAttachments=&ref;
-        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,1,&target,1,&sub};
-        check(vkCreateRenderPass(dev,&rp,nullptr,&renderPass),"render pass");
+        sub.colorAttachmentCount=count; sub.pColorAttachments=refs;
+        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,count,targets,1,&sub};
+        check(vkCreateRenderPass(dev,&rp,nullptr,&pass),"render pass");
         for(auto& o:outputs) {
+            VkImageView views[]={o.view,VK_NULL_HANDLE,VK_NULL_HANDLE};
             VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,
-                                        renderPass,1,&o.view,width,height,1};
+                                        pass,count,views,width,height,1};
+#ifdef HEXEN_VK_PRIME
+            if(dual){
+                for(unsigned k=0;k<3;k++){
+                    views[1]=warp.real[k].view;
+                    if(trial.warpPair) views[2]=warp.original[k].view;
+                    check(vkCreateFramebuffer(dev,&fb,nullptr,&o.withHistory[k]),"history framebuffer");
+                }
+                continue;
+            }
+#endif
             check(vkCreateFramebuffer(dev,&fb,nullptr,&o.framebuffer),"output framebuffer");
         }
         VkPipelineShaderStageCreateInfo shaders[2]{};
@@ -745,7 +829,9 @@ struct Renderer final : AsyncVk {
         try {
             module(0,vs_spv,VK_SHADER_STAGE_VERTEX_BIT,"vs");
 #ifdef HEXEN_VK_PRIME
-            if(captureProxy && trial.tiled) module(1,vkFragmentCaptureTiled_spv,VK_SHADER_STAGE_FRAGMENT_BIT,"vkFragment");
+            if(dual && trial.warpPair) module(1,vkFragmentPairHistoryTiled_spv,VK_SHADER_STAGE_FRAGMENT_BIT,"vkFragment");
+            else if(dual) module(1,vkFragmentHistoryTiled_spv,VK_SHADER_STAGE_FRAGMENT_BIT,"vkFragment");
+            else if(captureProxy && trial.tiled) module(1,vkFragmentCaptureTiled_spv,VK_SHADER_STAGE_FRAGMENT_BIT,"vkFragment");
             else if(captureProxy) module(1,vkFragmentCapture_spv,VK_SHADER_STAGE_FRAGMENT_BIT,"vkFragment");
             else if(trial.tiled) module(1,vkFragmentTiled_spv,VK_SHADER_STAGE_FRAGMENT_BIT,"vkFragment");
             else
@@ -766,13 +852,14 @@ struct Renderer final : AsyncVk {
             VkPipelineColorBlendAttachmentState rgba{};
             rgba.colorWriteMask=0xf;
             VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-            blend.attachmentCount=1; blend.pAttachments=&rgba;
+            VkPipelineColorBlendAttachmentState masks[]={rgba,rgba,rgba};
+            blend.attachmentCount=count; blend.pAttachments=masks;
             VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             ci.stageCount=2; ci.pStages=shaders;
             ci.pVertexInputState=&vertex; ci.pInputAssemblyState=&triangles; ci.pViewportState=&view;
             ci.pRasterizationState=&raster; ci.pMultisampleState=&samples; ci.pColorBlendState=&blend;
-            ci.layout=layout; ci.renderPass=renderPass;
-            check(vkCreateGraphicsPipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,&resolve),"graphics pipeline");
+            ci.layout=layout; ci.renderPass=pass;
+            check(vkCreateGraphicsPipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,dual?&historyResolve:&resolve),"graphics pipeline");
         } catch(...) { cleanup(); throw; }
         cleanup();
     }
@@ -950,7 +1037,7 @@ struct Renderer final : AsyncVk {
             timelines.pNext=&tile;
         }
         VkPhysicalDeviceImageProcessingFeaturesQCOM ip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM};
-        if(shadow) {
+        if(shadow || trial.warp) {
             VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&ip};
             vkGetPhysicalDeviceFeatures2(pd,&available);
             VkPhysicalDeviceImageProcessingPropertiesQCOM limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_PROPERTIES_QCOM};
@@ -959,14 +1046,30 @@ struct Renderer final : AsyncVk {
             if(!ip.textureBlockMatch || !available.features.shaderStorageImageExtendedFormats ||
                limits.maxBlockMatchRegion.width<8 || limits.maxBlockMatchRegion.height<8)
                 throw std::runtime_error("R8 storage or 8x8 Qualcomm block match unavailable");
+            if(trial.fieldBox){
+                VkFormatProperties3 flags{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+                VkFormatProperties2 format{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,&flags};
+                vkGetPhysicalDeviceFormatProperties2(pd,VK_FORMAT_R16G16B16A16_SFLOAT,&format);
+                auto fits=[&](int gw,int gh){
+                    if(gw<=0 || gh<=0) return false;
+                    int fw=std::min(gw,(int(w)*gh+int(h)/2)/int(h));
+                    int fh=std::min(gh,(int(h)*gw+int(w)/2)/int(w));
+                    return fw>0 && fh>0 && w>=uint32_t(fw) && h>=uint32_t(fh) &&
+                        w<=fw*limits.maxBoxFilterBlockSize.width && h<=fh*limits.maxBoxFilterBlockSize.height;
+                };
+                if(!ip.textureBoxFilter || !(flags.optimalTilingFeatures&VK_FORMAT_FEATURE_2_BOX_FILTER_SAMPLED_BIT_QCOM)
+                   || !direct || captureProxy || !trial.ring || !trial.tiled || !fits(x,y) || (b && !fits(a,b)))
+                    throw std::runtime_error("Unsupported QCOM box grid or capture route");
+            }
             features.shaderStorageImageExtendedFormats=VK_TRUE;
             ip={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM,timelines.pNext};
             ip.textureBlockMatch=VK_TRUE;
+            ip.textureBoxFilter=trial.fieldBox;
             timelines.pNext=&ip;
             required.push_back(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
             required.push_back(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
         }
-        if(clocks) {
+        if(clocks || trial.warpQueue) {
             auto enumerate=reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
                 get(instance,"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"));
             if(!enumerate) throw std::runtime_error("No calibrated timestamps");
@@ -993,7 +1096,7 @@ struct Renderer final : AsyncVk {
             required.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         }
         VkPhysicalDeviceImageProcessing2FeaturesQCOM windowMatch{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM};
-        if(trial.window) {
+        if(trial.window || trial.warp) {
             VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&windowMatch};
             vkGetPhysicalDeviceFeatures2(pd,&supported);
             VkPhysicalDeviceImageProcessing2PropertiesQCOM limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_PROPERTIES_QCOM};
@@ -1037,6 +1140,24 @@ struct Renderer final : AsyncVk {
             host.pNext=timelines.pNext;
             timelines.pNext=&host;
         }
+        VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latest{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR};
+        // EXT cubic defaults to Catmull-Rom. Check the exact history view in initWarp.
+        if(trial.fieldCubic) required.push_back(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
+        if(trial.latestReady) {
+            uint32_t count=0;
+            check(vkEnumerateDeviceExtensionProperties(pd,nullptr,&count,nullptr),"extension count");
+            std::vector<VkExtensionProperties> exts(count);
+            check(vkEnumerateDeviceExtensionProperties(pd,nullptr,&count,exts.data()),"extensions");
+            if(std::none_of(exts.begin(),exts.end(),[](const auto& e){
+                return !strcmp(e.extensionName,VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+            })) throw std::runtime_error("KHR FIFO Latest Ready unavailable");
+            VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&latest};
+            vkGetPhysicalDeviceFeatures2(pd,&supported);
+            if(!latest.presentModeFifoLatestReady) throw std::runtime_error("FIFO Latest Ready feature unavailable");
+            required.push_back(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+            latest.pNext=timelines.pNext;
+            timelines.pNext=&latest;
+        }
         dc.enabledExtensionCount=uint32_t(required.size()); dc.ppEnabledExtensionNames=required.data();
         check(vkCreateDevice(pd,&dc,nullptr,&dev),"Vulkan device");
 #define LOAD(fn) vk##fn=reinterpret_cast<PFN_vk##fn>(vkGetDeviceProcAddr(dev,"vk" #fn)); if(!vk##fn) throw std::runtime_error(#fn);
@@ -1051,10 +1172,12 @@ struct Renderer final : AsyncVk {
             bindTile=reinterpret_cast<PFN_vkCmdBindTileMemoryQCOM>(vkGetDeviceProcAddr(dev,"vkCmdBindTileMemoryQCOM"));
             if(!bindTile) throw std::runtime_error("No Adreno tile binding");
         }
-        if(clocks) {
+        if(clocks || trial.warpQueue) {
             calibrate=reinterpret_cast<PFN_vkGetCalibratedTimestampsKHR>(
                 vkGetDeviceProcAddr(dev,"vkGetCalibratedTimestampsKHR"));
             if(!calibrate) throw std::runtime_error("Missing GPU calibration");
+        }
+        if(clocks || trial.warpDraw) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType=VK_QUERY_TYPE_TIMESTAMP; qi.queryCount=12;
             check(vkCreateQueryPool(dev,&qi,nullptr,&queryPool),"GPU clock pool");
@@ -1115,23 +1238,31 @@ struct Renderer final : AsyncVk {
             throw std::runtime_error("No suitable scRGB swapchain");
         VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         sc.surface=surface;
-        if(trial.mailbox) {
+        const auto mode=trial.latestReady?VK_PRESENT_MODE_FIFO_LATEST_READY_KHR:
+                        trial.mailbox?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;
+        if(trial.mailbox || trial.latestReady) {
             check(vkGetPhysicalDeviceSurfacePresentModesKHR(pd,surface,&n,nullptr),"mode count");
             std::vector<VkPresentModeKHR> modes(n);
             check(vkGetPhysicalDeviceSurfacePresentModesKHR(pd,surface,&n,modes.data()),"surface modes");
-            if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_MAILBOX_KHR)==modes.end())
-                throw std::runtime_error("Mailbox unavailable on this WSI surface");
+            if(std::find(modes.begin(),modes.end(),mode)==modes.end())
+                throw std::runtime_error("Requested present mode unavailable on this WSI surface");
         }
         sc.minImageCount=std::max(trial.mailbox?4u:3u,caps.minImageCount);
         if(caps.maxImageCount) sc.minImageCount=std::min(sc.minImageCount,caps.maxImageCount);
         sc.imageFormat=format; sc.imageColorSpace=space; sc.imageExtent={w,h}; sc.imageArrayLayers=1;
         sc.imageUsage=targetUsage; sc.preTransform=caps.currentTransform;
-        sc.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; sc.presentMode=trial.mailbox?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR;
+        if(trial.warp) {
+            VkImageUsageFlags copy=trial.historyTarget?0:VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            if(trial.warp==2) copy|=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            if((caps.supportedUsageFlags&copy)!=copy) throw std::runtime_error("Framewarp WSI copy unsupported");
+            sc.imageUsage|=copy;
+        }
+        sc.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; sc.presentMode=mode;
         if(verify) {
             if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
                 throw std::runtime_error("Vulkan output verification unavailable");
             sc.imageUsage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            allocate(verification,width*height*8);
+            allocate(verification,width*height*(trial.historyTarget?16:8));
         }
         sc.clipped=VK_TRUE;
         check(vkCreateSwapchainKHR(dev,&sc,nullptr,&chain),"scRGB swapchain");
@@ -1156,7 +1287,14 @@ struct Renderer final : AsyncVk {
             pc.queueFamilyIndex=inputFamily;
             check(vkCreateCommandPool(dev,&pc,nullptr,&inputPool),"input command pool");
         }
-        VkDescriptorSetLayoutBinding bindings[6]{};
+        VkDescriptorSetLayoutBinding bindings[7]{};
+        if(trial.fieldBox){
+            VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            info.flags=VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM;
+            info.addressModeU=info.addressModeV=info.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            check(vkCreateSampler(dev,&info,nullptr,&boxSampler),"box sampler");
+            bindings[6]={6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        }
         for(uint32_t j=0;j<6;j++)
             bindings[j]={j,j==5?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                          1,shaderStages,nullptr};
@@ -1166,11 +1304,11 @@ struct Renderer final : AsyncVk {
         if(trial.tiled) bindings[1].descriptorType=bindings[2].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         if(captureProxy) bindings[3].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         if(shared) bindings[0].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,6,bindings};
+        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,trial.fieldBox?7u:6u,bindings};
         check(vkCreateDescriptorSetLayout(dev,&sl,nullptr,&setLayout),"set layout");
         VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,15},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,3},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,6},
-                                      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,6}};
-        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,3,4,sizes};
+                                      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,6},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,6}};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,3,trial.fieldBox?5u:4u,sizes};
         if(trial.ring) {
             dp.maxSets=6;
             for(auto& size:sizes) size.descriptorCount=6*3;
@@ -1186,7 +1324,8 @@ struct Renderer final : AsyncVk {
         } else if(captureProxy) {
             compile(flow,"vkFlow",vkFlowCapture_spv);
         } else if(trial.tiled) {
-            compile(proxy,"vkProxy",vkProxyShared_spv);
+            if(trial.fieldBox) compile(proxy,"main",boxProxy_spv);
+            else compile(proxy,"vkProxy",vkProxyShared_spv);
             compile(flow,"vkFlow",vkFlowTiled_spv);
         } else
 #endif
@@ -1267,6 +1406,8 @@ struct Renderer final : AsyncVk {
         }
 #ifdef HEXEN_VK_PRIME
         if(shadow) init_motion(pd,x,y,std::max(a,x),b);
+        if(trial.warp) initWarp(pd,families[family].timestampValidBits);
+        if(trial.historyTarget) graphics(true);
 #endif
     }
 
@@ -1288,6 +1429,9 @@ struct Renderer final : AsyncVk {
         return s.data[3].mapped;
     }
     int capture(ID3D11Texture2D* input,int x,int y,const ReferenceSlots* reference,const MakeGrid& makeGrid) override {
+#ifdef HEXEN_VK_PRIME
+        if(trial.warp) warp.arrival=steadyMs();
+#endif
         int next=(index+1)%3;
         // A readable proxy does not authorize recycling its frame resources.
         if(trial.scan) retireLeases(false);
@@ -1360,15 +1504,16 @@ struct Renderer final : AsyncVk {
     }
     int packed=-1;
     bool upload=false;
-    void makeTile(SharedImage& t,uint32_t w,uint32_t h) {
+    void makeTile(SharedImage& t,uint32_t w,uint32_t h,VkImageUsageFlags usage=0,
+                  VkFormat format=VK_FORMAT_R16G16B16A16_SFLOAT) {
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType=VK_IMAGE_TYPE_2D;
-        ci.format=VK_FORMAT_R16G16B16A16_SFLOAT;
+        ci.format=format;
         ci.extent={w,h,1};
         ci.arrayLayers=ci.mipLevels=1;
         ci.samples=VK_SAMPLE_COUNT_1_BIT;
         ci.tiling=VK_IMAGE_TILING_OPTIMAL;
-        ci.usage=VK_IMAGE_USAGE_SAMPLED_BIT|(trial.host?VK_IMAGE_USAGE_HOST_TRANSFER_BIT:VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        ci.usage=usage?usage:VK_IMAGE_USAGE_SAMPLED_BIT|(trial.host?VK_IMAGE_USAGE_HOST_TRANSFER_BIT:VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         check(vkCreateImage(dev,&ci,nullptr,&t.image),"grid image");
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(dev,t.image,&req);
@@ -1519,15 +1664,30 @@ struct Renderer final : AsyncVk {
         }
     }
 
+    const void* checked_box_grid() override {
+        if(!trial.fieldBox || !verification.mapped || !params.pad[0] ||
+           vkGetFenceStatus(dev,slots[index].fence)!=VK_SUCCESS || !slots[index].data[3].mapped)
+            throw std::runtime_error("No completed diagnostic box grid");
+        return slots[index].data[3].mapped;
+    }
     const void* checked_output() override {
         if(!verification.mapped || !params.pad[0]) throw std::runtime_error("No diagnostic frame");
         // The diagnostic path adds two full-frame copies across APIs under
         // load. Only this offline parity read may wait beyond the live limit.
         check(vkWaitForFences(dev,1,&slots[index].fence,VK_TRUE,1000000000),"diagnostic readback");
+#ifdef HEXEN_VK_PRIME
+        if(checkingHistory) {
+            const size_t bytes=size_t(width)*height*8;
+            if(std::memcmp(verification.mapped,static_cast<const char*>(verification.mapped)+bytes,bytes)!=0)
+                throw std::runtime_error("History differs from the real HDR output");
+            ++direct->historyChecks;
+        }
+#endif
         return verification.mapped;
     }
 
     VkFence previousDraw{};
+    int previousDrawSlot=-1;
     hexen::VkPresentSchedule schedule;
     Nt phaseTimer;
     static double steadyMs() {
@@ -1642,7 +1802,7 @@ struct Renderer final : AsyncVk {
                 const auto since=std::chrono::duration<double,std::milli>(mark-lastPick).count();
                 const uint64_t limit=budget?hexen::VkSelectionBudget::timeout(presentId,since,lastWait):timeout;
                 if(limit<timeout) ++budget->bounded;
-                auto r=vkWaitForPresentKHR(dev,chain,presentId-limitDepth+1,limit);
+                auto r=vkWaitForPresentKHR(dev,chain,displayId-limitDepth+1,limit);
                 if(r==VK_TIMEOUT && limit<timeout) {
                     // A late Windows display acknowledgement is distinct from
                     // an unfinished GPU draw. Only borrow on the former in trim.
@@ -1712,6 +1872,13 @@ struct Renderer final : AsyncVk {
         const auto proxyQueue=active==0?queue:active==1 && lane==3?secondQueue:inputQueue;
         const bool foldProxy=prime && !captureProxy && !batch && active==0 &&
                              (trial.piggybackProxy || (trial.demandProxy && proxyNeeded && !proxyNeeded()));
+        // A fresh triple cannot be formed from fewer than two earlier draws.
+        // Avoid recording even the two timestamp writes while history refills.
+#ifdef HEXEN_VK_PRIME
+        const bool timeDraw=trial.warpDraw && warp.valid>=2 && prime && !batch && !foldProxy;
+#else
+        constexpr bool timeDraw=false;
+#endif
         auto cmd=(!transfer && s.graphicsProxy)?s.graphicsProxy:s.cmd;
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -1865,7 +2032,7 @@ struct Renderer final : AsyncVk {
             cmd=s.post;
             check(vkResetCommandBuffer(cmd,0),"reset resolve");
             check(vkBeginCommandBuffer(cmd,&begin),"begin resolve");
-            if(clocks) {
+            if(clocks || timeDraw) {
                 vkCmdResetQueryPool(cmd,queryPool,index*4+2,2);
                 vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queryPool,index*4+2);
             }
@@ -1905,21 +2072,45 @@ struct Renderer final : AsyncVk {
             if(shadow) record_motion(cmd);
 #endif
         }
+#ifdef HEXEN_VK_PRIME
+        const bool history=trial.warp && wantHistory();
+        if(history && trial.warpCapture) captureWarpGuide(cmd);
+#else
+        constexpr bool history=false;
+#endif
 #ifdef HEXEN_VK_FRAGMENT
         auto& o=outputs.at(i);
+        auto fb=o.framebuffer;
+        const bool dual=history && trial.historyTarget;
+#ifdef HEXEN_VK_PRIME
+        checkingHistory=dual && params.pad[0];
+        if(dual){
+            fb=o.withHistory[warp.head];
+            if(trial.warpPair) {
+                warp.enhanced[warp.head]=params.action!=0;
+                warpBarrier(cmd,warp.original[warp.head].image,VK_IMAGE_LAYOUT_UNDEFINED,outputLayout,
+                            warpCompute|writer,outputAccess,writer,outputAccess);
+            }
+            warpBarrier(cmd,warp.real[warp.head].image,VK_IMAGE_LAYOUT_UNDEFINED,outputLayout,
+                        warpCompute|writer,outputAccess,writer,outputAccess);
+        }
+#endif
         // Only the graphics pass touches the acquired image. Keep both
         // the color transition and its binary wait off the proxy submit.
         vkCmdPipelineBarrier(cmd,writer,writer,0,0,nullptr,0,nullptr,1,&barrier);
-        VkRenderPassBeginInfo draw{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,renderPass,o.framebuffer,
+        VkRenderPassBeginInfo draw{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,dual?historyPass:renderPass,fb,
                                    {{0,0},{width,height}}};
         if(elapsedPool) vkCmdResetQueryPool(cmd,elapsedPool,index,1);
         vkCmdBeginRenderPass(cmd,&draw,VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,resolve);
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,dual?historyResolve:resolve);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&s.set,0,nullptr);
         if(elapsedPool) vkCmdBeginQuery(cmd,elapsedPool,index,0);
         vkCmdDraw(cmd,3,1,0,0);
         if(elapsedPool) vkCmdEndQuery(cmd,elapsedPool,index);
         vkCmdEndRenderPass(cmd);
+#ifdef HEXEN_VK_PRIME
+        if(dual) finishHistoryTarget(cmd);
+#endif
 #else
         dispatch(resolve,width,height);
 #endif
@@ -1927,14 +2118,17 @@ struct Renderer final : AsyncVk {
         barrier.oldLayout=outputLayout;
         VkPipelineStageFlags stagesWritten=compute|writer;
         VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
-        if(params.pad[0]) {
+        if(params.pad[0] || (history && !trial.historyTarget)) {
             barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
             barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             vkCmdPipelineBarrier(cmd,writer,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
             VkBufferImageCopy region{};
             region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
             region.imageExtent={width,height,1};
-            vkCmdCopyImageToBuffer(cmd,o.image,barrier.newLayout,verification.handle,1,&region);
+            if(params.pad[0]) vkCmdCopyImageToBuffer(cmd,o.image,barrier.newLayout,verification.handle,1,&region);
+#ifdef HEXEN_VK_PRIME
+            if(history && !trial.historyTarget) saveReal(cmd,o.image);
+#endif
             barrier.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
             barrier.oldLayout=barrier.newLayout;
             stagesWritten|=VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1953,7 +2147,7 @@ struct Renderer final : AsyncVk {
             vkCmdPipelineBarrier(cmd,readers,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,
                                  captureProxy?2:1,exports);
         }
-        if(clocks) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queryPool,index*4+3);
+        if(clocks || timeDraw) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queryPool,index*4+3);
         check(vkEndCommandBuffer(cmd),"end");
         VkPipelineStageFlags stages[]={writer,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
         VkSemaphore waits[]={s.available,captureSem},signals[]={o.ready,finishSem};
@@ -2013,7 +2207,7 @@ struct Renderer final : AsyncVk {
             } else submit.pNext=nullptr;
             submit.waitSemaphoreCount=active?2:1;
             submit.signalSemaphoreCount=1;
-            if(clocks) samples[index].resolve=submitTime();
+            if(clocks || timeDraw) samples[index].resolve=submitTime();
             check(vkQueueSubmit(queue,1,&submit,s.fence),"primed resolve");
             if(clocks) samples[index].id=presentId+1;
         } else if(wake && !captureProxy) {
@@ -2044,6 +2238,7 @@ struct Renderer final : AsyncVk {
             if(captureProxy) submit.signalSemaphoreCount=ti.signalSemaphoreValueCount=1;
             check(vkQueueSubmit(queue,1,&submit,s.fence),"submit");
         }
+        if(trial.warpDraw) previousDrawSlot=timeDraw?index:-1;
         previousDraw=s.fence;
         if(direct) ++direct->frames;
         ++presentId;
@@ -2051,7 +2246,8 @@ struct Renderer final : AsyncVk {
             s.proxyId=presentId;
             notify(wake,presentId,std::move(pickup));
         }
-        VkPresentIdKHR id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR,nullptr,1,&presentId};
+        ++displayId;
+        VkPresentIdKHR id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR,nullptr,1,&displayId};
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,&id,1,&o.ready,1,&chain,&i};
         submission.lap(mark);
         auto result=vkQueuePresentKHR(queue,&pi);
@@ -2072,7 +2268,7 @@ std::unique_ptr<AsyncVk> make_async_vk(HWND wnd,ID3D11Device* device,int w,int h
     renderer->lane=lane;
     renderer->hpm=hpm;
 #ifndef HEXEN_VK_PRIME
-    if(shadow || captureProxy) throw std::runtime_error("Capture proxy and shadow motion require the prime renderer");
+    if(shadow || captureProxy || trial.warp) throw std::runtime_error("Capture proxy and shadow motion require the prime renderer");
 #endif
     renderer->shadow=shadow;
     renderer->motionStats=&stats;

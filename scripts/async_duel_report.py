@@ -61,6 +61,454 @@ def mailbox_qualified(quality,gaps):
             quality.get("flagged")==0 and quality.get("modes")=={"8":count})
 
 
+def motion_admission(history,policy):
+    """Only submitted, scored candidates have known GPU ground truth."""
+    observing=policy in (1,4)
+    consensus=policy in (4,5,6)
+    if (policy not in (1,2,3,4,5,6) or not 0<=history["motion_probes"]<=history["starts"]
+            or min(history["unknown"],history["idle_history"])<0
+            or history["unknown"]>history["starts"]
+            or not math.isfinite(history["history_us"]) or history["history_us"]<0
+            or (policy not in (3,6) and history["history_us"])):
+        raise ValueError("Invalid compact motion counters")
+    rows=history["suitability"]
+    counts=Counter()
+    times=[]
+    agreement={axis:{k:[0]*5 for k in ("pass","fail","skipped","pending","canceled")} for axis in ("spatial","temporal")}
+    for weak,medium,strong,prediction,outcome,us,*votes in rows:
+        if consensus:
+            if len(votes)!=2 or any(v not in range(5) for v in votes) or votes[1]>votes[0]:
+                raise ValueError("Invalid regional motion agreement")
+            if policy in (5,6) and votes[1]>=2 and not prediction:
+                raise ValueError("Motion gate rejected a matching pair")
+        elif votes and votes!=[0,0]:
+            raise ValueError("Unexpected regional motion agreement")
+        if not (256>=weak>=medium>=strong>=0 and prediction in (0,1)
+                and outcome in (-3,-2,-1,0,1) and math.isfinite(us) and us>=0):
+            raise ValueError("Invalid compact motion sample")
+        if consensus:
+            for axis,n in zip(("spatial","temporal"),votes):
+                agreement[axis][{1:"pass",0:"fail",-1:"skipped",-2:"pending",-3:"canceled"}[outcome]][int(n)]+=1
+        times.append(us)
+        if outcome==-3:
+            if not prediction or policy!=6 or not (history.get("queue_probes") or history.get("draws")):
+                raise ValueError("Unexpected motion cancellation")
+            counts["canceled"]+=1
+        elif outcome==-1:
+            if prediction or observing:
+                raise ValueError("Unexpected motion rejection")
+            counts["skipped"]+=1
+        elif not prediction and not observing:
+            raise ValueError("Suppressed motion has a GPU submission")
+        elif outcome==-2:
+            counts["pending"]+=1
+        else:
+            counts[("pass" if prediction else "miss") if outcome else
+                   ("false_alarm" if prediction else "reject")]+=1
+    if (len(rows)+history["unknown"]!=history["starts"]+counts["skipped"]+counts["canceled"]
+            or (policy not in (3,6) and history["idle_history"])
+            or (observing and history["motion_probes"])):
+        raise ValueError("Incomplete compact motion accounting")
+    # The single command buffer retires in order. A veto has no timing.
+    # Never shift a later verdict into a missing or unscored slot.
+    support=None
+    timing=history.get("timing",[])
+    if not history["unknown"] and not counts["pending"] and len(timing)==history["starts"]:
+        support=dict(ready=0,expired=0,interrupted=0,queued_late=0,finished_late=0)
+        submitted=(row for row in rows if row[4]>=0)
+        for sample,stamp in zip(submitted,timing,strict=True):
+            if sample[4]!=1:
+                continue
+            _,queue,gpu,_,error,budget,_,status=stamp
+            support[{0:"ready",1:"expired",2:"interrupted"}[status]]+=1
+            if status==1 and queue>=0:
+                if queue-error>budget:
+                    support["queued_late"]+=1
+                elif queue+error<=budget and queue+gpu-error>budget:
+                    support["finished_late"]+=1
+    return dict(**{k:counts[k] for k in ("pass","miss","reject","false_alarm","skipped","pending","canceled")},
+                unknown=history["unknown"],probes=history["motion_probes"],
+                idle_history=history["idle_history"],history_us=history["history_us"],
+                motion_cooldown=history.get("motion_cooldown",0),
+                cost_us=dist(times) if times else None,
+                agreement=agreement if consensus else None,support_timing=support)
+
+
+def warp_residence(history):
+    """Whole-session calibration, including work abandoned before the fence signaled."""
+    rows=history["timing"]
+    if len(rows)>history["starts"] or len(rows)>90000:
+        raise ValueError("More timings than Framewarp starts")
+    valid=[]
+    prev=0
+    for row in rows:
+        ordinal,queue,gpu,observed,error,budget,reserve,status=row
+        if not (all(map(math.isfinite,row)) and ordinal==int(ordinal) and ordinal>prev
+                and observed>=0 and gpu>=0 and error>=0 and reserve>0 and status in (0,1,2)
+                and (queue==-1 or (queue>=0 and gpu>0 and error<.25 and queue+gpu<=observed+error+.02))):
+            raise ValueError("Invalid Framewarp queue timing")
+        prev=ordinal
+        if queue>=0:
+            valid.append(row)
+    def summarize(samples):
+        return dict(n=len(samples),queue_ms=dist([r[1] for r in samples]) if samples else None,
+                    gpu_ms=dist([r[2] for r in samples]) if samples else None,
+                    total_ms=dist([r[1]+r[2] for r in samples]) if samples else None,
+                    gpu_over_budget=sum(r[1]+r[2]>r[5] for r in samples),
+                    queue_over_budget=sum(r[1]>r[5] for r in samples))
+    return dict(missing=history["starts"]-len(rows),invalid=len(rows)-len(valid),
+                all=summarize(valid),ready=summarize([r for r in valid if r[7]==0]),
+                expired=summarize([r for r in valid if r[7]==1]),
+                interrupted=summarize([r for r in valid if r[7]==2]))
+
+
+def warp_draw(history,policy):
+    """Join decisions to the following prediction, never the following capture."""
+    rows=history["draws"]
+    if policy not in (1,2,3,4) or history.get("queue_probes") or len(rows)>90000:
+        raise ValueError("Invalid real draw policy")
+    timing={row[0]:row for row in history["timing"]}
+    fills={row[0] for row in history["predictions"] if row[4]}
+    if len(timing)!=len(history["timing"]):
+        raise ValueError("Duplicate real draw GPU verdict")
+    risk_code=2 if policy in (2,4) else 1
+    valid=[]
+    counts=Counter()
+    last=0
+    for row in rows:
+        ordinal,wait,span,tail,budget,cost,decision=row
+        if (not all(map(math.isfinite,row)) or ordinal<=last or ordinal!=int(ordinal)
+                or decision not in (-1,0,1,2,3,4) or (decision<=2 and budget<=0)):
+            raise ValueError("Invalid real draw sample")
+        last=ordinal
+        if decision in (3,4):
+            if ordinal in timing or ordinal in fills:
+                raise ValueError("Canceled draw has GPU work")
+            counts["source" if decision==3 else "deadline"]+=1
+            continue
+        if decision==-1:
+            if (wait,span,tail,cost)!=(-1,-1,-1,0):
+                raise ValueError("Invalid unavailable draw")
+            group="unknown"
+        else:
+            if (min(wait,tail)<0 or span<=0 or cost<=0 or
+                    decision!=(risk_code if cost>budget else 0)):
+                raise ValueError("Inconsistent draw prediction")
+            valid.append(row)
+            group=("allow","risk","veto")[int(decision)]
+        counts[group]+=1
+        if decision==2:
+            if ordinal in timing or ordinal in fills:
+                raise ValueError("Vetoed draw has GPU work")
+            continue
+        counts[group+"_fills"]+=ordinal in fills
+        if ordinal not in timing:
+            counts[group+"_missing"]+=1
+            continue
+        status=timing.pop(ordinal)[7]
+        counts[group+("_ready","_expired","_interrupted")[int(status)]]+=1
+    canceled=counts["veto"]+counts["source"]+counts["deadline"]
+    if len(rows)<90000 and (len(rows)-canceled!=history["starts"] or timing or
+                            not fills.issubset({row[0] for row in rows})):
+        raise ValueError("Incomplete draw admission accounting")
+    return dict(counts=counts,**{name:dist([r[i] for r in valid]) if valid else None
+                for i,name in enumerate(("queue","span","tail","budget","cost"),1)})
+
+
+def warp_probe(history,policy):
+    """Score the marker only where a subsequent GPU verdict actually exists."""
+    probes=history["queue_probes"]
+    if policy not in (1,2,3,4,5) or min(history["probe_busy"],history["probe_bypass"])<0:
+        raise ValueError("Invalid Framewarp probe policy")
+    submitted={row[0]:row for row in history["timing"]}
+    displayed={row[0] for row in history["predictions"] if row[4]}
+    verdicts=Counter()
+    joined={name:Counter() for name in ("clear","pending")}
+    last=0
+    sent=0
+    for sample in probes:
+        ordinal,slack,submit,decision,gpu,outcome=sample
+        if (not all(map(math.isfinite,sample)) or ordinal!=int(ordinal) or ordinal<=last or
+                min(submit,decision)<0 or (gpu<0 and gpu not in (-1,-2)) or outcome not in range(6)
+                or (outcome==1 and policy not in (1,5)) or (outcome==2 and policy in (1,5))):
+            raise ValueError("Invalid Framewarp probe sample")
+        last=ordinal
+        name=("clear","pending","veto","source","deadline","motion")[int(outcome)]
+        verdicts[name]+=1
+        if outcome>=2:
+            if ordinal in submitted:
+                raise ValueError("Canceled Framewarp has GPU timing")
+            continue
+        sent+=1
+        if ordinal not in submitted:
+            joined[name]["missing"]+=1
+            continue
+        _,delay,_,_,error,budget,_,status=submitted[ordinal]
+        stats=joined[name]
+        stats[("ready","expired","interrupted")[int(status)]]+=1
+        stats["submitted_fill"]+=ordinal in displayed
+        if delay>=0:
+            stats["calibrated"]+=1
+            stats["queued_late"]+=delay-error>budget
+    if not sent<=history["starts"]<=sent+history["probe_bypass"]+(history["probe_busy"] if policy in (1,5) else 0):
+        raise ValueError("Inconsistent Framewarp probe submissions")
+    def metric(index):
+        values=[p[index] for p in probes if p[index]>=0]
+        return dist(values) if values else None
+    return dict(count=len(probes),busy=history["probe_busy"],bypass=history["probe_bypass"],
+                **{name:verdicts[name] for name in ("clear","pending","veto","source","deadline","motion")},
+                submit_us=metric(2),decision_ms=metric(3),marker_ms=metric(4),
+                invalid=sum(r[4]==-1 for r in probes),unretired=sum(r[4]==-2 for r in probes),
+                scored={name:dict(values) for name,values in joined.items()})
+
+
+WARP_STAGES=("guide","match","precheck","resolve","tail")
+
+
+def warp_support(history):
+    """Show how many tiles survive each production test, including late work."""
+    rows=history["support"]
+    if len(rows)!=len(history["stages"]) or len(rows)!=len(history["timing"]):
+        raise ValueError("Incomplete motion support telemetry")
+    groups=defaultdict(Counter)
+    for row,stage,timing in zip(rows,history["stages"],history["timing"]):
+        frame,tiles,matched,strong,exact,near,changed,peak,left,right,edge,cpu=row
+        passed=20*changed>=tiles or peak>=12
+        if (not all(math.isfinite(x) and x==int(x) for x in row) or
+                not frame==stage[0]==timing[0] or passed!=stage[3] or
+                not tiles>=matched>=strong>=near>=exact>=changed>=peak>=0 or
+                not tiles>0 or peak>64 or bool(peak)!=bool(changed) or
+                min(left,right,edge)<0 or max(left+right,edge)>strong or cpu not in range(-1,5)):
+            raise ValueError("Invalid motion support telemetry")
+        for group in ("all","pass" if passed else "reject"):
+            groups[group].update(attempts=1,tiles=tiles,matched=matched,strong=strong,
+                exact=exact,near=near,changed=changed,left=left,right=right,edge=edge,
+                regional=int(peak>=12),global_pass=int(20*changed>=tiles),ready=int(timing[7]==0),
+                cpu_pair=int(cpu>=2),forced=int(cpu in (0,1)),unknown=int(cpu<0))
+            groups[group]["peak"]=max(groups[group]["peak"],peak)
+            # Even putting every additional strong cell in the best region
+            # cannot help if both thresholds remain out of reach.
+            extra=near-exact
+            possible=not passed and (peak+extra>=12 or 20*(changed+extra)>=tiles)
+            groups[group]["possible"]+=int(possible)
+            groups[group]["possible_ready"]+=int(possible and timing[7]==0)
+    for g in groups.values():
+        for name in ("matched","strong","exact","near","changed","left","right","edge"):
+            g[name+"_pct"]=100*g[name]/g["tiles"]
+    return dict(groups)
+
+
+def field_comparison(history):
+    """Join two independent support decisions on one source triplet and lead."""
+    warp_support(history)
+    stages=[]
+    counts=Counter()
+    for region,compact,stage in zip(history["support"],history["original"],history["stages"],strict=True):
+        if len(compact)!=12 or compact[:2]!=region[:2] or compact[-1]!=region[-1]:
+            raise ValueError("Mismatched field comparison")
+        passed=20*compact[6]>=compact[1] or compact[7]>=12
+        stages.append([*stage[:3],int(passed)])
+        key=("both" if passed else "regional_only") if stage[3] else ("compact_only" if passed else "neither")
+        counts.update({key:1,"attempts":1,"regional_votes":int(region[6]),"compact_votes":int(compact[6])})
+    warp_support(dict(history,support=history["original"],stages=stages))
+    return dict(counts)
+
+
+def hierarchy_shadow(history):
+    """Compare both fields on a single submission. Readiness is for the joint job."""
+    rows=history["hierarchy"]
+    if len(rows)!=len(history["support"]):
+        raise ValueError("Missing hierarchy field")
+    stages=[]
+    counts=Counter()
+    for a,b,stage,t in zip(history["support"],rows,history["stages"],history["timing"],strict=True):
+        passed=20*b[6]>=b[1] or b[7]>=12
+        if (a[:2]!=b[:2] or a[11]!=b[11] or any(x>y for x,y in zip(a[2:11],b[2:11]))
+                or (stage[3] and not passed)):
+            raise ValueError("Hierarchy changed the source or lost baseline votes")
+        stages.append([stage[0],stage[1],stage[2],int(passed)])
+        counts["attempts"]+=1
+        counts["original"]+=int(stage[3])
+        counts["candidate"]+=int(passed)
+        for name,index in (("matches",2),("strong",3),("exact",4),("changed",6)):
+            counts[name]+=int(b[index]-a[index])
+        if passed and not stage[3]:
+            counts[("ready","expired","interrupted")[int(t[7])]]+=1
+    stats=warp_support(dict(history,support=rows,stages=stages))
+    return dict(counts=counts,groups=stats)
+
+
+WIDE_REASONS=("existing","small_seed","seed_cost","seed_hold","seed_margin","border",
+              "fine_cost","fine_hold","in_range","hdr_hold","hdr_cost","hdr_margin",
+              "history","recovered","rounded_zero")
+LOCAL_REASONS=("stationary","ambiguous","hold","cost","history","detail")
+
+
+def camera_guidance(history):
+    """Distinguish reliable camera estimates, actual wide searches and timely support."""
+    totals=Counter()
+    for camera,stage,timing in zip(history["camera"],history["stages"],history["timing"],strict=True):
+        frame,active,valid,cluster,stable,quadrants,dx,dy,edge,confident=camera
+        if (not frame==stage[0]==timing[0] or active not in range(4) or timing[7] not in range(3)
+                or not all(int(v)==v for v in (valid,cluster,stable,quadrants,edge))
+                or not 128>=valid>=cluster>=stable>=quadrants>=0 or not 0<=edge<=valid
+                or quadrants>4 or not (abs(dx)<=128 and abs(dy)<=48)
+                or confident!=int(stable>=16 and 2*stable>=valid and quadrants>=3)):
+            raise ValueError("Invalid guided camera estimate")
+        guided=confident and max(abs(dx),abs(dy))>8
+        totals.update(attempts=1,confident=int(confident),guided=int(guided),
+                      enhanced=int(active==3),outside=int(guided and max(abs(dx),abs(dy))>16),
+                      guided_pass=int(guided and stage[3]),
+                      guided_ready=int(guided and stage[3] and timing[7]==0))
+    return totals
+
+
+def paired_motion(history):
+    """Join probes by submission, including interrupted jobs. Never score a mixed triplet as enhanced."""
+    def passes(row):
+        return 20*row[6]>=row[1] or row[7]>=12
+
+    stages=[[s[0],s[1],s[2],int(passes(row))]
+            for s,row in zip(history["stages"],history["original"],strict=True)]
+    raw=dict(history,support=history["original"],hierarchy=history["original_wide"],stages=stages)
+    warp_support(history)
+    warp_support(raw)
+    hierarchy_shadow(history)
+    hierarchy_shadow(raw)
+    totals=Counter()
+    sides={"original":Counter(),"enhanced":Counter()}
+    pairs=zip(history["support"],history["hierarchy"],history["reasons"],history["camera"],
+              raw["support"],raw["hierarchy"],history["original_reasons"],history["original_camera"],
+              strict=True)
+    for timing,rows in zip(history["timing"],pairs,strict=True):
+        frame,size=rows[0][:2]
+        active=rows[3][1]
+        if (timing[7] not in (0,1,2) or any(r[0]!=frame for r in rows) or rows[4][1]!=size or rows[4][11]!=rows[0][11]
+                or active not in range(4) or active!=rows[7][1]):
+            raise ValueError("Unpaired motion histories")
+        totals["attempts"]+=1
+        for key,start in (("original",4),("enhanced",0)):
+            base,wide,reasons,camera=rows[start:start+4]
+            _,_,valid,cluster,stable,quadrants,dx,dy,edge,confident=camera
+            if (len(reasons)!=22 or any(v<0 or int(v)!=v for v in reasons)
+                    or sum(reasons[1:16])!=size or reasons[1]!=base[2]
+                    or sum(reasons[16:])+base[2]!=size or base[2]+reasons[14]!=wide[2]):
+                raise ValueError("Motion rejection counts do not partition the grid")
+            if (not all(int(v)==v for v in (valid,cluster,stable,quadrants,edge))
+                    or not 128>=valid>=cluster>=stable>=quadrants>=0 or not 0<=edge<=valid
+                    or quadrants>4 or not (abs(dx)<=128 and abs(dy)<=48)
+                    or confident!=int(stable>=16 and 2*stable>=valid and quadrants>=3)):
+                raise ValueError("Invalid camera consensus")
+            if active!=3:
+                continue
+            out=sides[key]
+            out.update(tiles=size,matched=base[2],strong=base[3],exact=base[4],votes=base[6],
+                       supported=int(passes(base)),wide_supported=int(passes(wide)),camera=int(confident),
+                       outside=int(confident and max(abs(dx),abs(dy))>16),anchors=valid,
+                       temporal=stable,boundary=edge)
+            out.update({"local_"+k:n for k,n in zip(LOCAL_REASONS,reasons[16:])})
+            out.update({"wide_"+k:n for k,n in zip(WIDE_REASONS,reasons[1:16])})
+        if active==3:
+            totals["paired"]+=1
+            totals["original_only"]+=int(passes(rows[4]) and not passes(rows[0]))
+            totals["enhanced_only"]+=int(passes(rows[0]) and not passes(rows[4]))
+            if passes(rows[4]) and not passes(rows[0]):
+                totals[("original_ready","original_expired","original_interrupted")[int(timing[7])]]+=1
+            a,b=rows[3],rows[7]
+            if a[-1] and b[-1]:
+                totals["both_camera"]+=1
+                totals["agree"]+=int(max(abs(a[j]-b[j]) for j in (6,7))<=4)
+    return dict(totals=totals,**sides)
+
+
+def warp_stages(history):
+    """Join a single in-order timestamp ring to its calibrated submission."""
+    rows=history["stages"]
+    if len(rows)!=len(history["timing"]):
+        raise ValueError("Missing Framewarp stage markers")
+    samples=defaultdict(list)
+    missed=Counter()
+    supported=Counter()
+    invalid=0
+    worst=[]
+    for stamp,row in zip(history["timing"],rows):
+        ordinal,queue,gpu,_,error,budget,_,status=stamp
+        frame,reuse,route,passed,*parts=row
+        if (frame!=ordinal or reuse not in (0,1) or route not in range(4) or passed not in (0,1)
+                or (route in (1,2) and passed!=route-1) or len(parts)!=len(WARP_STAGES)
+                or not all(math.isfinite(x) and x>=0 for x in parts)):
+            raise ValueError("Invalid Framewarp stage sample")
+        # Never attribute a wrapped or out-of-order marker to actual GPU work.
+        if queue<0 or not math.isclose(sum(parts),gpu,abs_tol=1e-5):
+            invalid+=1
+            continue
+        name=("direct","veto","approved","audit")[int(route)]
+        samples["all"].append(parts)
+        samples[name].append(parts)
+        samples["reuse" if reuse else "rebuild"].append(parts)
+        if status==1:
+            # A deadline inside the clock uncertainty band is ambiguous.
+            boundary="queue" if queue-error>budget else "uncertain" if queue+error>budget else "after_gpu"
+            end=queue
+            if boundary=="after_gpu":
+                for stage,span in zip(WARP_STAGES,parts):
+                    end+=span
+                    if end+error>budget:
+                        boundary=stage if end-error>budget else "uncertain"
+                        break
+            missed[boundary]+=1
+            if passed:
+                supported[boundary]+=1
+        samples[("ready","expired","interrupted")[int(status)]].append(parts)
+        worst.append(dict(frame=int(frame),route=name,pass_motion=bool(passed),status=int(status),
+                          queue_ms=queue,budget_ms=budget,gpu_ms=gpu,ms=dict(zip(WARP_STAGES,parts))))
+    def summarize(group):
+        return dict(n=len(group),**{stage:dist(values) for stage,values in zip(WARP_STAGES,zip(*group))})
+    return dict(invalid=invalid,missed=dict(missed),supported_missed=dict(supported),
+                groups={key:summarize(group) for key,group in samples.items()},
+                longest=sorted(worst,key=lambda r:r["gpu_ms"],reverse=True)[:10])
+
+
+def warp_attempts(history):
+    """Separate a previous submission still pending from a newly missed deadline."""
+    g=history["gates"]
+    pending=history["busy"]-g["draw_wait"]-g["acquire"]
+    expired=g["warp_wait"]-pending
+    completed=len(history["predictions"])
+    unfinished=history["starts"]-completed-expired
+    if (min(pending,expired,unfinished)<0 or expired+g["deadline"]+g["retirement"]!=history["late"]
+            or history["static"]>completed or g["regional"]>completed-history["static"]):
+        raise ValueError("Inconsistent Framewarp attempt counts")
+    return dict(pending=pending,expired=expired,interrupted=unfinished,completed=completed)
+
+
+def warp_display(calls, predictions, events, hz, lo, hi, joules, seconds):
+    """Join real and optional WSI calls. A prediction never earns a fresh NPU result."""
+    merged=[(a,b,False) for a,b in calls]
+    previous=0
+    for ordinal,gpu,coverage,lead,a,b in predictions:
+        if not (math.isfinite(gpu) and gpu>0 and 0<=coverage<=1 and 0<lead<=1
+                and previous<ordinal<=len(calls) and ordinal==int(ordinal)):
+            raise ValueError("Invalid framewarp observation")
+        previous=ordinal
+        if a or b:
+            if not calls[int(ordinal)-1][1]<a<=b or (ordinal<len(calls) and b>=calls[int(ordinal)][0]):
+                raise ValueError("Prediction outside its source interval")
+            merged.append((a,b,True))
+    merged.sort()
+    observed,quality=display_events([(a,b) for a,b,_ in merged],events,hz,lo,hi)
+    gaps=display_gaps(observed,quality["expected"])
+    real=sum(not merged[i][2] for i in observed)
+    fills=len(observed)-real
+    valid=mailbox_qualified(quality,gaps)
+    return dict(events=quality,qualified=valid,real=real,fills=fills,
+                displayed_hz=len(observed)/seconds if valid else None,
+                soc_mj_per_display=1000*joules/len(observed) if valid else None,
+                gaps_ms=dist(gaps) if valid else None,
+                bursts=burst_counts(gaps) if valid else None,
+                gpu_ms=dist([row[1] for row in predictions]) if predictions else None)
+
+
 def display_gaps(events,expected):
     """Only measure the overlay cadence when no unknown interval is bridged."""
     if expected<2 or len(events)!=expected:
@@ -349,7 +797,7 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
             or not session["config"]["hdr_active"] or not session["config"]["local_motion"]
             or session["hybrid_check"] or not h["gpu_refinements"]
             or session["vk_staged"] != ("staged" in route)
-            or session["vk_late"] != ("late" in route)):
+            or session["vk_late"] != ("late" in route.split("-"))):
         raise ValueError("Unexpected path or diagnostic work: "+path.stem)
     hz=session["qpc_frequency"]
     start,end=session["qpc_window"]
@@ -449,6 +897,42 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
                 ms={k:dist(v) for k,v in stages.items()})
     if visible:
         result["bursts"]=burst_counts(visible)
+    if "vk_warp" in h:
+        with path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
+            result["warp_display"]=warp_display(calls,h["vk_warp"]["predictions"],csv.DictReader(stream),
+                                                hz,lo,hi,rails["SOC"]["energy_j"],seconds)
+        result["warp_history"]={k:v for k,v in h["vk_warp"].items() if k not in ("predictions","plan","timing","suitability","stages","queue_probes","draws","support","hierarchy",
+            "original","original_wide","reasons","original_reasons","camera","original_camera")}
+        if session.get("vk_warp_predict"):
+            result["motion_admission"]=motion_admission(h["vk_warp"],session["vk_warp_predict"])
+        if session.get("vk_warp_queue"):
+            result["warp_residence"]=warp_residence(h["vk_warp"])
+        if session.get("vk_warp_draw"):
+            result["warp_draw"]=warp_draw(h["vk_warp"],session["vk_warp_draw"])
+        if session.get("vk_warp_probe"):
+            result["warp_probe"]=warp_probe(h["vk_warp"],session["vk_warp_probe"])
+        if session.get("vk_warp_support"):
+            result["warp_support"]=warp_support(h["vk_warp"])
+        if session.get("vk_warp_hierarchy"):
+            result["hierarchy"]=hierarchy_shadow(h["vk_warp"])
+        if session.get("vk_field_compare"):
+            result["field_comparison"]=field_comparison(h["vk_warp"])
+        if session.get("vk_warp_field"):
+            w=result["warp_history"]
+            w["fields_used_early"]=w["starts"]-w.get("field_deferred",0)
+            w["fields_unused"]=w["capture_fields"]-w["fields_used_early"]
+            w["fields_saved"]=w.get("field_chances",w["capture_fields"])-w["capture_fields"]-w.get("field_deferred",0)
+        if session.get("vk_warp_guided"):
+            result["camera_guidance"]=camera_guidance(h["vk_warp"])
+        if session.get("vk_warp_pair"):
+            result["paired_motion"]=paired_motion(h["vk_warp"])
+        if session.get("vk_warp_stages"):
+            result["warp_stages"]=warp_stages(h["vk_warp"])
+        if "gates" in h["vk_warp"]:
+            result["warp_attempts"]=warp_attempts(h["vk_warp"])
+        if plan:=h["vk_warp"].get("plan"):
+            result["warp_timing"]={key:dist(list(values)) for key,values in zip(
+                ("source_ms","prior_ms","arrival_ms","lead","target_ms"),zip(*plan))}
     if shown:
         result["timed_budget_ms"]=timed_budget(edits,calls,events,shown,hz)
     if bool(h.get("vk_clocks"))!=(route in CLOCK_MODES):
@@ -569,6 +1053,8 @@ def mirrored_results(runs):
         mode=key[2:]
         pair=(first,runs["1-"+mode])
         def complete(row):
+            if row.get("mode","").removesuffix("-eco").endswith("-fill") and not row.get("warp_display",{}).get("qualified"):
+                return False
             q=row["events"]
             count=q["expected"]
             return (count>=20 and q.get("timed")==count and q.get("flagged")==0
@@ -608,7 +1094,7 @@ th,td{text-align:right;padding:.45em .6em;border-bottom:1px solid #344254}
 tr>:first-child{text-align:left}th{font-size:14px;color:#bfcbda}svg{width:100%;display:block}
 figure{margin:0}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:1em}
 figcaption{font-size:14px}b{color:#76e2cc}
-</style><b>HEXEN &nbsp; / &nbsp; r21</b><h1>Async timing &amp; power</h1>
+</style><b>HEXEN &nbsp; / &nbsp; RENDERER LAB</b><h1>Async timing &amp; power</h1>
 <p>Measured intervals exclude startup and shutdown. Watts cover the whole SoC including the source.
 Fresh/s counts new corrections accepted by the player. Timed/s counts only those with a matched
 Windows display event on that call. Energy is reported per accepted and per timed correction.
@@ -629,7 +1115,7 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
         page.append('</tbody></table></div>')
     pairs=mirrored_results(runs)
     if pairs:
-        page.append('<h2>Forward and reverse combined</h2><p>Requires complete ordered Mode 8 display events in both runs. '
+        page.append('<h2>Both blocks combined</h2><p>Requires complete ordered Mode 8 display events in both runs. '
                     'Rates and power use the measured seconds. Energy uses total joules per timed correction. '
                     'A complete trace alone does not qualify a schedule for release.</p>')
         table([("Trace",lambda r:"Complete" if r["qualified"] else "Excluded"),
@@ -647,6 +1133,205 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
            ("Memory W",lambda r:r["watts"].get("MEMORY")),
            ("NPU W",lambda r:r["watts"]["NPU"]),("mJ/fresh",lambda r:r["soc_mj"]),
            ("mJ/timed",lambda r:r.get("timed_mj"))])
+    if any(r.get("mode","").removesuffix("-eco").endswith(("-fill","-shadow")) and "warp_display" in r for r in runs.values()):
+        page.append("<h2>Framewarp</h2><p>Display rate includes real images and predictions. "
+                    "Energy per display and gap statistics require a complete, ordered Mode 8 trace. "
+                    "Prediction time and history counts include warm-up. History copies are explicit "
+                    "image transfers. Target draws write both attachments in a single pass.</p>")
+        table([("Full trace",lambda r:"Yes" if r.get("warp_display",{}).get("qualified") else "Excluded"),
+               ("Real",lambda r:r.get("warp_display",{}).get("real")),
+               ("Fills",lambda r:r.get("warp_display",{}).get("fills")),
+               ("Display Hz",lambda r:r.get("warp_display",{}).get("displayed_hz")),
+               ("Gap p50 ms",lambda r:(r.get("warp_display",{}).get("gaps_ms") or {}).get("p50")),
+               ("Gap p95 ms",lambda r:(r.get("warp_display",{}).get("gaps_ms") or {}).get("p95")),
+               ("Warp p50 ms",lambda r:(r.get("warp_display",{}).get("gpu_ms") or {}).get("p50")),
+               ("mJ/display",lambda r:r.get("warp_display",{}).get("soc_mj_per_display"))])
+        page.append("<p>Display spacing includes real frames and confirmed fills. Paired counts each "
+                    "hold of at least 80 ms next to an interval below 12 ms once, even with two short neighbors.</p>")
+        table([(title,lambda r,key=key:(r.get("warp_display",{}).get("bursts") or {}).get(key))
+               for title,key in (("Intervals","intervals"),("Below 12 ms","short"),
+                                 ("At least 80 ms","long"),("Paired","paired"))])
+        table([(title,lambda r,key=key:r.get("warp_history",{}).get(key,0)) for title,key in (
+            ("History copies","copies"),("Target draws","history_draws"),("Skipped","skipped"),
+            ("Predictions started","starts"),("Low motion","static"),("Busy","busy"),
+            ("Late","late"),("New source","source"))])
+        if any("motion_admission" in r for r in runs.values()):
+            page.append("<h3>Motion before submission</h3><p>Whole session. Only observation mode scores "
+                        "all candidates against GPU motion support. Skips have no GPU verdict. "
+                        "A GPU pass does not guarantee display. Costs are in microseconds.</p>")
+            table([(label,lambda r,k=k:r.get("motion_admission",{}).get(k)) for label,k in (
+                ("Both pass","pass"),("Both reject","reject"),("CPU only","false_alarm"),
+                ("Missed support","miss"),("Motion skips","skipped"),("Canceled","canceled"),("History skipped","idle_history"),
+                ("Motion cooldown","motion_cooldown"),("Probes","probes"),("Pending","pending"),("Unknown","unknown"))]+[
+                ("CPU p50",lambda r:(r.get("motion_admission",{}).get("cost_us") or {}).get("p50")),
+                ("CPU p95",lambda r:(r.get("motion_admission",{}).get("cost_us") or {}).get("p95"))])
+            if any(r.get("motion_admission",{}).get("support_timing") for r in runs.values()):
+                page.append("<h4>GPU-supported candidates</h4><p>Ready means the worker observed completion "
+                            "in time for the next check. The last two columns split calibrated expiries by "
+                            "whether the first GPU marker or only the end marker missed the budget. "
+                            "A GPU span includes any intervening stalls.</p>")
+                table([(label,lambda r,key=key:(r.get("motion_admission",{}).get("support_timing") or {}).get(key))
+                       for label,key in (("Ready","ready"),("Expired","expired"),("Interrupted","interrupted"),
+                                         ("Started late","queued_late"),("Ended late","finished_late"))])
+            if any(r.get("motion_admission",{}).get("agreement") for r in runs.values()):
+                page.append("<h3>Neighbor agreement</h3><p>Matching patches out of four. The observer "
+                            "records the peak. Active runs stop at the first qualifying group. "
+                            "Temporal agreement also requires improvement in both "
+                            "intervals. Counts include only GPU-scored decisions.</p>")
+                for axis in ("spatial","temporal"):
+                    def bin_count(r,k,i):
+                        bins=r.get("motion_admission",{}).get("agreement")
+                        return bins[axis][k][i] if bins else None
+                    page.append(f"<h4>{axis.title()} agreement</h4>")
+                    table([(f"{k.title()} {i}",lambda r,k=k,i=i:bin_count(r,k,i))
+                           for k in ("pass","fail") for i in range(5)])
+        if any(r.get("warp_history",{}).get("prechecks") for r in runs.values()):
+            page.append("<p>Prechecks run on the motion grid. Avoided counts predictions that skipped "
+                        "the full HDR resolve, including work that completed after its deadline.</p>")
+            table([(title,lambda r,key=key:r.get("warp_history",{}).get(key)) for title,key in (
+                ("Prechecks","prechecks"),("Avoided","avoided"),("Audits","audits"))])
+        if any("warp_draw" in r for r in runs.values()):
+            page.append("<h3>Real draw prediction</h3><p>Whole sessions. Queue includes driver time and "
+                        "dependencies. Tail measures time since the draw ended. The observer submits risky "
+                        "work to check the forecast. Vetoes have no GPU verdict. Fill calls can miss display.</p>")
+            table([(key.title()+" ms "+q,lambda r,k=key,q=q:(r.get("warp_draw",{}).get(k) or {}).get(q))
+                   for key in ("queue","span","tail","budget","cost") for q in ("p50","p95")])
+            table([(key.replace("_"," ").title(),lambda r,k=key:r["warp_draw"]["counts"].get(k,0)
+                   if "warp_draw" in r else None) for key in ("unknown","source","deadline","veto","allow","allow_ready",
+                   "allow_expired","allow_interrupted","allow_missing","allow_fills","risk","risk_ready",
+                   "risk_expired","risk_interrupted","risk_missing","risk_fills")])
+        if any("warp_probe" in r for r in runs.values()):
+            page.append("<h3>Graphics queue probe</h3><p>Whole sessions. The observer proceeds with a "
+                        "pending marker. Vetoes have no GPU verdict. A ready prediction may still miss display. "
+                        "Decision time includes the CPU motion check. Marker time ends at the GPU timestamp.</p>")
+            table([(label,lambda r,k=k:r.get("warp_probe",{}).get(k)) for label,k in (
+                ("Markers","count"),("Bypass","bypass"),("Prior busy","busy"),("Motion veto","motion"),
+                ("Capture","source"),("Deadline","deadline"),("Probe veto","veto"))]+[
+                (title+" "+q,lambda r,k=k,q=q:(r.get("warp_probe",{}).get(k) or {}).get(q))
+                for title,k in (("Submit µs","submit_us"),("Decision ms","decision_ms"),("Marker ms","marker_ms"))
+                for q in ("p50","p95")])
+            for state in ("clear","pending"):
+                page.append("<h4>"+state.title()+" marker at submission</h4>")
+                table([(label,lambda r,k=k,s=state:r["warp_probe"]["scored"][s].get(k,0)
+                        if "warp_probe" in r else None) for label,k in (
+                    ("Ready","ready"),("Expired","expired"),("Interrupted","interrupted"),
+                    ("Calibrated","calibrated"),("Queued late","queued_late"),
+                    ("Fills submitted","submitted_fill"),("Missing","missing"))])
+        if any("field_comparison" in r for r in runs.values()):
+            page.append("<h3>Matched triplets</h3><p>Both matchers see the same original guides, "
+                        "enhanced history and lead. Only regional motion drives output. Joint timings "
+                        "include the compact shadow check.</p>")
+            table([(title,lambda r,k=k:r["field_comparison"].get(k,0) if "field_comparison" in r else None)
+                   for title,k in (("Both","both"),("Compact only","compact_only"),("Regional only","regional_only"),
+                                   ("Neither","neither"),("Compact votes","compact_votes"),("Regional votes","regional_votes"))])
+        if any("fields_unused" in r.get("warp_history",{}) for r in runs.values()):
+            page.append("<h3>Regional matching during capture</h3><p>Deferred searches run only after admission. "
+                        "Saved counts eligible fields never computed.</p>")
+            table([(title,lambda r,k=k:r.get("warp_history",{}).get(k)) for title,k in
+                   (("Original guides","capture_guides"),("Early","capture_fields"),("Deferred","field_deferred"),
+                    ("Used early","fields_used_early"),("Unused","fields_unused"),("Saved","fields_saved"),("Attempts","starts"))])
+        if any("camera_guidance" in r for r in runs.values()):
+            page.append("<h3>Capture guides and camera motion</h3><p>Confident estimates over eight pixels "
+                        "center the local search. Ready counts motion checks completed within budget. "
+                        "Use display events to count actual fills.</p>")
+            table([("Guides",lambda r:r.get("warp_history",{}).get("capture_guides"))]+[
+                (label,lambda r,k=k:r["camera_guidance"].get(k,0) if "camera_guidance" in r else None)
+                for label,k in (("Attempts","attempts"),("Enhanced triplets","enhanced"),("Confident","confident"),
+                                ("Guided","guided"),("Over 16 px","outside"),("Guided passes","guided_pass"),
+                                ("Guided ready","guided_ready"))])
+        if any("hierarchy" in r for r in runs.values()):
+            page.append("<h3>Hierarchical motion shadow</h3><p>Both searches used the same three frames. "
+                        "Only the original field could reach the display. Ready, expired and interrupted "
+                        "split the additional supported predictions by the combined workload's outcome. "
+                        "Match timings include both searches.</p>")
+            table([(label,lambda r,k=k:r["hierarchy"]["counts"].get(k,0) if "hierarchy" in r else None)
+                   for label,k in (("Attempts","attempts"),("Original","original"),("Candidate","candidate"),
+                                   ("New ready","ready"),("New expired","expired"),("New interrupted","interrupted"),
+                                   ("Added matches","matches"),("Added strong","strong"),
+                                   ("Added exact","exact"),("Added changed","changed"))]+[
+                   (label,lambda r,k=k:r.get("hierarchy",{}).get("groups",{}).get("all",{}).get(k))
+                   for label,k in (("Strong %","strong_pct"),("Exact %","exact_pct"),("Changed %","changed_pct"))])
+        if any("paired_motion" in r for r in runs.values()):
+            page.append("<h3>Original and enhanced motion</h3><p>Only triplets with enhancement active "
+                        "on all three draws count as paired. Camera agreement allows four pixels per axis. "
+                        "Timing includes the extra attachment and both searches.</p>")
+            for side,fields in (("totals",("attempts","paired","original_only","enhanced_only","original_ready","original_expired","original_interrupted","both_camera","agree")),
+                                ("original",()),("enhanced",())):
+                page.append("<h4>"+side.title()+"</h4>")
+                table([(k.replace("_"," ").title(),lambda r,k=k,s=side:r["paired_motion"][s].get(k,0)
+                        if "paired_motion" in r else None) for k in fields or
+                       ("tiles","matched","strong","exact","votes","supported","wide_supported","camera","outside")])
+                if side!="totals":
+                    for prefix,keys in (("local_",LOCAL_REASONS),("wide_",WIDE_REASONS)):
+                        table([((prefix+k).replace("_"," ").title(),
+                                lambda r,k=prefix+k,s=side:r["paired_motion"][s].get(k,0)
+                                if "paired_motion" in r else None) for k in keys])
+        if any("warp_support" in r for r in runs.values()):
+            page.append("<h3>Motion support</h3><p>Whole sessions, including interrupted work. "
+                        "Percentages use all sampled tiles in each group. Near counts strong matches "
+                        "with two neighbors within one pixel per axis, including exact agreement. "
+                        "Only the exact rule affects the image. Edge counts strong vectors at the search limit. "
+                        "Near ceiling counts on-time rejections that could reach either threshold if every "
+                        "additional tile changed visibly in the strongest region. It is an upper bound.</p>")
+            for group,title in (("all","All predictions"),("reject","Insufficient motion")):
+                page.append("<h4>"+title+"</h4>")
+                table([(label,lambda r,k=k,g=group:r.get("warp_support",{}).get(g,{}).get(k))
+                       for label,k in (("Attempts","attempts"),("Ready","ready"),("CPU pair","cpu_pair"),
+                           ("Forced","forced"),("Matched %","matched_pct"),("Strong %","strong_pct"),
+                           ("Exact %","exact_pct"),("Near %","near_pct"),("Changed %","changed_pct"),
+                           ("Peak / 64","peak"),("Near ceiling","possible_ready"),("Left %","left_pct"),("Right %","right_pct"),("Edge %","edge_pct"))])
+        if any("warp_stages" in r for r in runs.values()):
+            page.append("<h3>Framewarp GPU stages</h3><p>Calibrated whole-session spans in milliseconds. "
+                        "Intervals include dependencies, stalls and timestamp overhead. A skipped indirect "
+                        "dispatch can still incur synchronization time. The direct path bypasses the precheck.</p>")
+            def stage_span(r,stage,q):
+                return r.get("warp_stages",{}).get("groups",{}).get("all",{}).get(stage,{}).get(q)
+            table([("Valid",lambda r:r.get("warp_stages",{}).get("groups",{}).get("all",{}).get("n")),
+                   ("Invalid",lambda r:r.get("warp_stages",{}).get("invalid"))]+[
+                       (stage.title()+" "+q,lambda r,s=stage,q=q:stage_span(r,s,q))
+                       for stage in WARP_STAGES for q in ("p50","p95")])
+            for group,title in (("missed","Expired attempts"),("supported_missed","Supported expiries")):
+                page.append(f"<h4>{title} by first missed boundary</h4>")
+                table([(stage.replace("_"," ").title(),lambda r,s=stage,g=group:
+                        r["warp_stages"][g].get(s,0) if "warp_stages" in r else None)
+                       for stage in ("queue",*WARP_STAGES,"after_gpu","uncertain")])
+        if any("warp_residence" in r for r in runs.values()):
+            page.append("<h3>Prediction timing</h3><p>Whole runs including interrupted predictions. "
+                        "Queue time includes driver submission up to the first GPU timestamp. "
+                        "Total ends at the last GPU timestamp. Host polling is excluded. "
+                        "Deferred counts later refresh targets. Pressure counts rejected attempts.</p>")
+            table([(label,lambda r,k=k,q=q:((r.get("warp_residence",{}).get("all",{}).get(k) or {}).get(q)))
+                   for label,k,q in (("Queue p50 ms","queue_ms","p50"),("Queue p95 ms","queue_ms","p95"),
+                                     ("GPU p50 ms","gpu_ms","p50"),("Total p95 ms","total_ms","p95"))]+[
+                   ("Valid",lambda r:r.get("warp_residence",{}).get("all",{}).get("n")),
+                   ("Invalid",lambda r:r.get("warp_residence",{}).get("invalid")),
+                   ("Missing",lambda r:r.get("warp_residence",{}).get("missing")),
+                   ("Deferred",lambda r:r.get("warp_history",{}).get("deferred")),
+                   ("Pressure",lambda r:r.get("warp_history",{}).get("pressure"))])
+            page.append("<p>Expired predictions only. Queue over budget counts cases where even the first "
+                        "GPU timestamp missed the deadline. Total over budget includes those cases.</p>")
+            table([(label,lambda r,key=key:r.get("warp_residence",{}).get("expired",{}).get(key))
+                   for label,key in (("Expired samples","n"),("Queue over budget","queue_over_budget"),
+                                     ("Total over budget","gpu_over_budget"))]+[
+                   (label,lambda r,key=key:(r.get("warp_residence",{}).get("expired",{}).get(key) or {}).get("p50"))
+                   for label,key in (("Queue p50 ms","queue_ms"),("GPU p50 ms","gpu_ms"),("Total p50 ms","total_ms"))])
+        if any("warp_attempts" in r for r in runs.values()):
+            page.append("<p>Pending counts attempts blocked by prior GPU work. The last three columns "
+                        "divide starts into waits that expired, interruptions and completed motion checks.</p>")
+            table([(title,lambda r,key=key:r.get("warp_attempts",{}).get(key)) for title,key in (
+                ("Pending","pending"),("Expired","expired"),("Interrupted","interrupted"),("Checked","completed"))])
+        if any("warp_timing" in r for r in runs.values()):
+            page.append("<p>Plans include interrupted attempts. Lead is a fraction of the latest source interval. "
+                        "Target is the estimated refresh time after capture pickup.</p>")
+            table([(title,lambda r,k=k,q=q:r.get("warp_timing",{}).get(k,{}).get(q)) for title,k,q in (
+                ("Source p50 ms","source_ms","p50"),("Pickup p50 ms","arrival_ms","p50"),
+                ("Lead p50","lead","p50"),("Lead p95","lead","p95"),("Target p50 ms","target_ms","p50"))])
+        table([(title,lambda r,key=key:r.get("warp_history",{}).get("gates",{}).get(key)) for title,key in (
+            ("Clock","clock"),("Cadence","cadence"),("Source jitter","jitter"),("Pickup jitter","arrival"),
+            ("Host delay","delay"),("Draw pending","fence"),("Warmup","warmup"),("Cooldown","cooldown"))])
+        table([(title,lambda r,key=key:r.get("warp_history",{}).get("gates",{}).get(key)) for title,key in (
+            ("Draw wait","draw_wait"),("No slot","deadline"),("Warp wait","warp_wait"),
+            ("Retirement","retirement"),("Acquire","acquire"),("Local passes","regional"))])
     if any("cooperative" in r for r in runs.values()):
         page.append("<h2>DX12 submissions</h2><p>Producer Hz counts calls to Present. "
                     "The add-on counters include warm-up. A budget expiry ends a voluntary CPU wait. "
@@ -661,12 +1346,16 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                ("Faults",lambda r:r["cooperative"].get("faults"))])
         page.append("<h2>Correction timing</h2><p>Checks count brief waits for work already in flight. "
                     "Hits count results caught before selection. Crossed counts waits spanning a producer signal. "
+                    "Near misses count repeated selections followed by a single accepted result that was "
+                    "already running and arrived within the wait cap. These counts include warm-up. "
                     "Worker use counts consumed publications across the whole session. Fresh/J uses only "
                     "display-confirmed corrections and whole-SoC energy in the common measurement window.</p>")
         table([("Checks",lambda r:r["cooperative"].get("checks")),
                ("Hits",lambda r:r["cooperative"].get("hits")),
                ("Crossed",lambda r:r["cooperative"].get("crossed")),
                ("Wait total ms",lambda r:r["cooperative"].get("latch_ms")),
+               ("Repeats",lambda r:r.get("alignment_opportunities",{}).get("repeated")),
+               ("Near misses",lambda r:r.get("alignment_opportunities",{}).get("near")),
                ("Worker use %",lambda r:r.get("consumed_pct")),
                ("Fresh/J",lambda r:1000/r["timed_mj"] if r.get("timed_mj") else None)])
     if any("producer" in r for r in runs.values()):
@@ -698,8 +1387,9 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
             page.append(f'<circle cx="{x}" cy="{y}" r="4" fill="transparent"><title>{s:.1f} s · {w:.2f} W</title></circle>')
         page.append(f'<text x="40" y="138" fill="#bfcbda" font-size="12">0 s</text><text x="430" text-anchor="end" y="138" fill="#bfcbda" font-size="12">{r["seconds"]:.1f} s</text></svg></figure>')
     page.append('</section><h2>Fresh corrections · milliseconds</h2><p>Windows age runs from capture drain to a matched display event. The timed column shows the number matched out of all fresh corrections. Time past 80 ms counts the portion of each gap beyond 80 ms. Gaps require complete, ordered fresh display data. Physical panel latency is outside this measurement.</p>')
-    page.append('<h3>Frame intervals</h3><p>Source measures producer submissions. Overlay measures all '
-                'timed displays, including repeated corrections. Fresh counts only new accepted corrections. '
+    page.append('<h3>Frame intervals</h3><p>Source measures producer submissions. Overlay measures real '
+                'frames including repeated corrections. The Framewarp table includes extra predictions. '
+                'Fresh counts only new accepted corrections. '
                 'PresentMon mode 8 means hardware-composed independent flip.</p>')
     table([("Mode 8 / events",lambda r: f'{r["events"]["modes"].get("8",0)} / {sum(r["events"]["modes"].values())}'
             if r.get("events",{}).get("modes") else None)]+[
@@ -890,12 +1580,30 @@ def report(folder):
         print("Performance only. See scripts.async_packets for clock probes.")
     expected={f"{i}-{label}":(mode,g,w) for i in range(1 if plan["once"] else 2)
               for mode,g,w,label in duel_jobs(dict(plan,modes=modes))}
+    order=sorted(expected)
+    if plan.get("randomize"):
+        from scripts.async_schedules import randomized_blocks
+        blocks=randomized_blocks(modes,plan["order_seed"])
+        order=[f"{i}-{mode}" for i,block in enumerate(blocks) for mode in block]
+        if blocks!=plan["block_order"] or set(order)!=set(expected):
+            raise ValueError("Inconsistent randomized order")
     data={}
     reference=None
-    for key in sorted(expected):
+    prior_end=None
+    for key in order:
         path=folder/(key+".json")
         mode,group,window=expected[key]
-        config=workload(json.loads(path.read_bytes()), mode)
+        # The player can write its session and still fail at shutdown.
+        # The harness saves energy only after a clean exit and trace stop.
+        if not path.with_suffix(".energy.json").is_file():
+            raise ValueError("Incomplete player run: "+path.stem)
+        measured=json.loads(path.read_bytes())
+        if plan.get("randomize"):
+            start,end=measured["qpc_window"]
+            if prior_end is not None and start<=prior_end:
+                raise ValueError("Unexpected randomized run sequence")
+            prior_end=end
+        config=workload(measured, mode)
         if (reference is not None and config!=reference) or config["preset"]!=plan["preset"]:
             raise ValueError("Workload changed across runs")
         reference=config

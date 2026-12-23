@@ -98,6 +98,8 @@ class TestPortableDistribution(unittest.TestCase):
             self.assertEqual(res["smoke"]["nrprobe"], "ok")
             self.assertEqual(res["smoke"]["qnn_session"], "ok")
             self.assertEqual(res["smoke"]["motion"], "ok")
+            self.assertEqual(res["smoke"]["framewarp"], "ok")
+            self.assertEqual(res["smoke"]["vulkan_ext_lab"], "ok")
             self.assertEqual(res["smoke"]["local_motion"], "ok")
             self.assertEqual(res["smoke"]["finish_qnn"], "ok")
             self.assertFalse(list(out_dir.rglob("*.pyc")))
@@ -125,6 +127,11 @@ class TestPortableDistribution(unittest.TestCase):
                 "native/third_party/json.hpp",
                 "native/local_motion.hpp",
                 "native/correction_cadence.hpp",
+                "native/qcom_framewarp.comp",
+                "tests/vk_motion_shadow.comp",
+                "tests/qcom_block_sad.comp",
+                "tests/tile_fused.comp",
+                "tests/vk_hybrid_reconstruct.comp",
                 "native/panel_strips.hpp",
                 "scripts/mode_history.html",
                 "docs/PERFORMANCE.html",

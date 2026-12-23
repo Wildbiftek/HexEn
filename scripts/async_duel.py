@@ -12,7 +12,7 @@ from scripts.pace_dx11 import fixture, graphics_producer, graphics_window
 from scripts.pace_game import power_samples, save_energy, foreground, focused_target
 from scripts.qnn_game_trace import GameTrace, build_client
 from scripts.motion_shadow import SHADOW_MODES, shadow_stats
-from scripts.async_schedules import (duel_jobs, DX12_MODES, DX12_TRIALS, BRIDGE, WGC_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_GPU, ON12_MODES, THREE_BUFFERS, ZERO_MODES, CAPTURE_AHEAD, CAPTURE_MODES, CADENCE_MODES, LATE_MODES, PACING_MODES, BATCH_MODES, CLOCK_MODES, TRIM_MODES,
+from scripts.async_schedules import (duel_jobs, randomized_blocks, DX12_MODES, DX12_TRIALS, BRIDGE, WGC_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_GPU, ON12_MODES, THREE_BUFFERS, ZERO_MODES, CAPTURE_AHEAD, CAPTURE_MODES, CADENCE_MODES, LATE_MODES, PACING_MODES, BATCH_MODES, CLOCK_MODES, TRIM_MODES,
                                      check_cadence, pacing_stats)
 
 COOP_TRIALS={
@@ -132,6 +132,24 @@ def graphics_load(path, args):
         batches=batches,checksum=checksum,window=args.window,rate=args.rate,chunks=args.graphics,cooperative=bool(args.groups))),encoding="utf8")
 
 
+def check_camera_fixture(history,load,names=("original_camera","camera")):
+    """Check the generated card only. Skipped captures can span multiple shifts."""
+    for name in names:
+        rows=[row for row in history[name] if row[1]==3]
+        estimates=[(row[6],row[7]) for row in rows if row[-1]]
+        if not rows:
+            raise ValueError("No fully enhanced camera triplet")
+        if load in (11,14):
+            if estimates:
+                raise ValueError("Static card or local patch triggered camera motion")
+        elif load in (17,18):
+            shift=-40 if load==17 else 64
+            if not any(abs(x-shift)<=2 and abs(y)<=2 for x,y in estimates):
+                raise ValueError("Failed to recover known camera motion on "+name)
+            if any(abs(y)>2 or not any(abs(x-n*shift)<=2 for n in (1,2,3)) for x,y in estimates):
+                raise ValueError("False wide camera motion on "+name)
+
+
 def run(target, env, path, args, mode, power):
     source=game_source(path,args) if args.pid else generated_source(target,path,args)
     with source as (hwnd, card):
@@ -211,9 +229,11 @@ def run(target, env, path, args, mode, power):
             cmd.extend(["--rpc-polling-us","250"])
         if args.verify:
             cmd.append("--vk-verify")
+            if {"warp-guided","warp-field"}.intersection(WGC_TRIALS.get(mode,())) and args.load in (17,18):
+                cmd.append("--vk-warp-test-left40" if args.load==17 else "--vk-warp-test-right64")
         if "staged" in mode:
             cmd.append("--vk-staged")
-        if "late" in mode:
+        if "late" in mode.split("-"):
             cmd.append("--vk-late")
         with graphics_load(path,args), path.with_suffix(".log").open("wb") as log, subprocess.Popen(
                 cmd, cwd=ROOT, env=env, stdout=log,stderr=subprocess.STDOUT) as player:
@@ -272,19 +292,59 @@ def run(target, env, path, args, mode, power):
         raise ValueError("Unexpected GPU timestamp path")
     pacing_stats(session,mode)
     check_cadence(session,mode)
+    if session.get("vk_field_compare"):
+        from scripts.async_duel_report import field_comparison
+        print("matched fields",field_comparison(h["vk_warp"]),flush=True)
+    if session.get("vk_warp_guided"):
+        from scripts.async_duel_report import camera_guidance
+        history=h["vk_warp"]
+        print("camera guidance",dict(camera_guidance(history)),flush=True)
+        if not args.pid and not getattr(args,"addon",None) and args.load in (11,14,17,18):
+            check_camera_fixture(history,args.load,("camera",))
+    if session.get("vk_warp_pair"):
+        from scripts.async_duel_report import paired_motion
+        history=h["vk_warp"]
+        print("paired motion",dict(paired_motion(history)["totals"]),flush=True)
+        if not args.pid and not getattr(args,"addon",None) and args.load in (11,14,17,18):
+            check_camera_fixture(history,args.load)
     stats=shadow_stats(session,mode)
     if stats:
         print("shadow",stats,flush=True)
     if args.resize and h["vulkan_rebuilds"]<3:
         raise ValueError("Did not recreate both extents")
     if args.verify:
+        if session.get("vk_warp_queue")==3:
+            warp=h["vk_warp"]
+            if not warp["audits"] or warp["audits"]!=len(warp["predictions"]) or warp["avoided"]:
+                raise ValueError("Missing sparse motion oracle or unexpected indirect skip")
+            print("motion checks",warp["audits"],flush=True)
+            if session.get("vk_warp_predict") in (1,4):
+                from scripts.async_duel_report import motion_admission
+                score=motion_admission(warp,session["vk_warp_predict"])
+                print("motion observer",score,flush=True)
+                if args.load in (10,11,13,14,15) and (score["miss"] or score["unknown"] or
+                        (args.load in (10,13,14) and not score["pass"]) or
+                        (args.load==11 and not score["reject"])):
+                    raise ValueError("Motion observer failed the generated reference")
+        wide_pan=args.load in (17,18) and (session.get("vk_warp_guided") or session.get("vk_warp_field"))
+        if (args.load==10 or wide_pan) and session.get("vk_warp") and args.source_interval>=3:
+            warp=h["vk_warp"]
+            n=warp["pan_samples"]
+            if n<10000 or not warp["pan_held"] or warp["pan_predicted"]>=.25*warp["pan_held"]:
+                raise ValueError("Insufficient improvement over hold on the known pan")
+            if session.get("vk_field_compare"):
+                print("compact pan MAE",n,warp["compact_pan_error"]/(8192*n))
+            print("warp pan MAE",n,warp["pan_held"]/(8192*n),warp["pan_predicted"]/(8192*n))
+            if session.get("vk_history_target") and not warp.get("history_checks"):
+                raise ValueError("No full-frame history comparisons")
         if (mode in ZERO_GPU or mode in BRIDGE) and h["local_copies"]!=h["vk_checks"]:
             raise ValueError("Unexpected full-frame copy beyond reference checks")
         print("output check",h["vk_checks"],h["vk_channels"],h["vk_differences"],h["vk_max_abs"],flush=True)
         if h["vk_checks"]<2 or h["vk_differences"]:
             raise ValueError("Output parity failed")
         print("proxy check",h["checked_pairs"],h["samples"],h["different"],h["max_abs_error"],flush=True)
-        if not h["samples"] or h["max_abs_error"]>.002 or ((mode in ZERO_GPU or mode in BRIDGE) and h["different"]):
+        tolerance=.004 if session.get("vk_field_box") else .002
+        if not h["samples"] or h["max_abs_error"]>tolerance or ((mode in ZERO_GPU or mode in BRIDGE) and h["different"]):
             raise ValueError("Proxy mismatch")
     print(path.stem,h["vulkan_frames"],session["overlap_frames"],h["early_offers"],
           o["fresh_corrections_per_s"],o["fresh_age_p95_ms"],flush=True)
@@ -294,7 +354,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modes",nargs="+",choices=["vulkan","fragment","ahead","prime",*PICKUP_MODES,*CADENCE_MODES,"vulkan-eco",*DX12_MODES,"typed","typed-eco","staged","staged-late","shared-late"],default=["dx12","vulkan"])
     parser.add_argument("--seconds",type=int,default=15,choices=range(4,101))
-    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9))
+    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18),
+                        help="10–18 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- and reverse 64-pixel pans")
     parser.add_argument("--source-interval",type=int,default=1,choices=(1,2,3,4),
                         help="Generated DX11 producer refresh intervals per Present")
     parser.add_argument("--graphics",type=int,choices=(1,4,16),help="Add independent DX12 draws to the generated window test")
@@ -308,6 +369,8 @@ def main():
     parser.add_argument("--scheduler",action="store_true",
                         help="Request one Windows GPU-only ETW session for this player and foreground PID (150 s)")
     parser.add_argument("--once",action="store_true")
+    parser.add_argument("--randomize",action="store_true",
+                        help="Two randomized, position-balanced blocks of three schedules")
     parser.add_argument("--verify",action="store_true")
     parser.add_argument("--resize",action="store_true")
     args=parser.parse_args()
@@ -338,6 +401,12 @@ def main():
         parser.error("Compare a single effect cadence per run")
     if len(set(args.modes))!=len(args.modes):
         parser.error("Duplicate modes")
+    if args.randomize:
+        if args.once or args.groups or args.scheduler or len(args.modes)!=3:
+            parser.error("Randomization requires three modes, two passes and no groups or scheduler trace")
+        import secrets
+        args.order_seed=secrets.randbits(48)
+        args.block_order=randomized_blocks(args.modes,args.order_seed)
     out=OUT/str(time.time_ns())
     out.mkdir(parents=True)
     builds = {name: hashlib.sha256(executable(name).read_bytes()).hexdigest() for name in args.modes}
@@ -357,7 +426,10 @@ def main():
         graphics_producer()
     with fc.device(),scheduler,power_samples(out,True) as power:
         for i in range(1 if args.once else 2):
-            for mode,group,window,label in jobs[::-1 if i else 1]:
+            block=jobs[::-1 if i else 1]
+            if args.randomize:
+                block=sorted(jobs,key=lambda job:args.block_order[i].index(job[0]))
+            for mode,group,window,label in block:
                 args.window=window
                 if group:
                     args.graphics=group

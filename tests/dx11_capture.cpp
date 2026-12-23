@@ -125,6 +125,15 @@ int wmain(int argc, wchar_t** argv) {
         tex.MipLevels=tex.ArraySize=tex.SampleDesc.Count=1;
         std::vector<unsigned> pixels(size_t(tex.Width)*h);
         for (int y=0;y<h;++y) for (int x=0;x<int(tex.Width);++x) {
+            if(timed && stress>=10 && stress<=18) {
+                // Seamless textured card shared by the motion tests.
+                unsigned key=unsigned((x&1023)+1024*y);
+                key=(key^(key>>16))*0x7feb352du;
+                key=(key^(key>>15))*0x846ca68bu;
+                unsigned l=45+((key^(key>>16))&63)+((x/16+y/16)%2)*85;
+                pixels[size_t(y)*tex.Width+x]=0xff000000u | ((l+24)<<16) | (l<<8) | (l-14);
+                continue;
+            }
             if(fractional) {
                 // Five pixels per source frame gives a 2.5 pixel midpoint.
                 // Integer cycles per 1024 pixels keep the wrap seamless.
@@ -171,7 +180,7 @@ int wmain(int argc, wchar_t** argv) {
     starts.reserve(20000);
     const auto start = GetTickCount64();
     LONGLONG next=0;
-    unsigned frame = 0;
+    unsigned frame = 0, travel = 0;
     MSG msg{};
     while (IsWindow(target) && GetTickCount64()-start < (busy || probe || away ? 120000 : 30000)) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
@@ -204,10 +213,19 @@ int wmain(int argc, wchar_t** argv) {
             phase=(phase*4)%50;
         }
         const float color[4]{.12f, .16f + phase*.006f, .29f + phase*.005f, 1.f};
+        // Each presented frame lasts this many refreshes. Move the next
+        // frame by the same number of pixels to keep a constant velocity.
+        constexpr UINT cadence[]={2,4,3,4};
+        const UINT ticks=timed && stress==13?cadence[frame%4]:UINT(interval);
         if (scroll) {
-            // Submit a visually identical frame after every three moves.
-            const UINT x=((mixed ? frame-frame/4 : frame)*(fractional?5:6))%1024;
+            // Load 15 stops the patch for 60 frames, then moves it for 60.
+            const UINT steps=(frame/120)*60+(frame%120>60?frame%120-60:0);
+            const UINT x=timed && stress==18?(1024-(frame*64)%1024)%1024:timed && stress==17?(frame*40)%1024:
+                timed && stress==16?(frame*12)%1024:timed && stress==11?0:timed && stress==12?(frame*5)%1024:
+                timed && stress==15?(steps*4)%1024:timed && stress==13?travel:
+                timed && (stress==10 || stress==14)?(frame*4)%1024:((mixed ? frame-frame/4 : frame)*(fractional?5:6))%1024;
             ++frame;
+            travel=(travel+ticks)%1024;
             const D3D11_BOX box{x,0,0,x+UINT(w),UINT(h),1};
             if (bandwidth) {
                 // Dependent full-frame GPU copies. Keep the cost bounded and
@@ -227,6 +245,11 @@ int wmain(int argc, wchar_t** argv) {
                     } else if (flush && (i+1)%34==0) ctx->Flush();
                 }
                 ctx->CopyResource(buffer.Get(),scratch[0].Get());
+            } else if(timed && (stress==14 || stress==15)) {
+                const D3D11_BOX fixed{0,0,0,UINT(w),UINT(h),1};
+                const D3D11_BOX patch{x,0,0,x+UINT(w/8),UINT(h/8),1};
+                ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&fixed);
+                ctx->CopySubresourceRegion(buffer.Get(),0,w/2,h/2,0,card.Get(),0,&patch);
             } else ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&box);
         } else ctx->ClearRenderTargetView(view.Get(), color);
         if (probe) {
@@ -247,7 +270,7 @@ int wmain(int argc, wchar_t** argv) {
         // A separate mode keeps the legacy return timestamps intact. The
         // rolling card ID starts at one and indexes this list of Present calls.
         if (timed) QueryPerformanceCounter(&stamp);
-        if (FAILED(chain->Present(slow || away || fractional ? 4 : half ? 2 : interval,0))) return 6;
+        if (FAILED(chain->Present(slow || away || fractional ? 4 : half ? 2 : ticks,0))) return 6;
         if (busy || probe) {
             if (!timed) QueryPerformanceCounter(&stamp);
             starts.push_back(stamp.QuadPart);

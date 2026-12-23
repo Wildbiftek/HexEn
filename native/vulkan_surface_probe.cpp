@@ -152,6 +152,14 @@ int main() try {
 
     static const char* kProbeExts[] = {
         "VK_NV_optical_flow",
+        "VK_AMD_buffer_marker",
+        "VK_EXT_descriptor_heap",
+        "VK_EXT_image_sliced_view_of_3d",
+        "VK_EXT_present_mode_fifo_latest_ready",
+        "VK_EXT_rgba10x6_formats",
+        "VK_EXT_shader_uniform_buffer_unsized_array",
+        "VK_KHR_internally_synchronized_queues",
+        "VK_KHR_present_mode_fifo_latest_ready",
         "VK_QCOM_image_processing",
         "VK_QCOM_image_processing2",
         "VK_QCOM_image_processing3",
@@ -332,6 +340,10 @@ int main() try {
             const bool has_gp = properties.apiVersion >= VK_API_VERSION_1_4 ||
                 has("VK_KHR_global_priority") || has("VK_EXT_global_priority_query");
             if (has_gp) link_feat(gp_feat);
+            VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latest{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR};
+            if (has("VK_KHR_present_mode_fifo_latest_ready") || has("VK_EXT_present_mode_fifo_latest_ready"))
+                link_feat(latest);
             if (has("VK_NV_optical_flow")) link_feat(flow);
             if (has("VK_QCOM_image_processing")) link_feat(ip_feat);
             if (has("VK_QCOM_image_processing2")) link_feat(ip2_feat);
@@ -345,6 +357,7 @@ int main() try {
 #endif
             vkGetPhysicalDeviceFeatures2(dev, &f);
 
+            info["fifo_latest_ready_feature"] = bool(latest.presentModeFifoLatestReady);
             if (has("VK_NV_optical_flow")) info["optical_flow"] = bool(flow.opticalFlow);
             if (has("VK_QCOM_image_processing")) {
                 info["block_match"] = bool(ip_feat.textureBlockMatch);

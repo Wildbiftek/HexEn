@@ -1,4 +1,6 @@
 """Routes shared by the source-only Async Vulkan runner and trace reader."""
+import math
+
 from scripts.motion_shadow import SHADOW_MODES
 
 CADENCE_MODES={"half-base":"half","half-select":"half","half-shadow":"half",
@@ -40,6 +42,16 @@ WGC_TRIALS={
     "zero-compute-ring":("ring",),
     "zero-compute-tiled":("ring","tiled"),
     "zero-compute-host":("ring","tiled","host"),
+    "zero-compute-warp-shadow":("ring","tiled","host","warp-shadow"),
+    "zero-compute-warp-fill":("ring","tiled","host","warp-fill"),
+    "zero-compute-target-shadow":("ring","tiled","host","warp-shadow","history-target"),
+    "zero-compute-target-fill":("ring","tiled","host","warp-fill","history-target"),
+    "zero-compute-variable-shadow":("ring","tiled","host","warp-shadow","history-target","variable"),
+    "zero-compute-timed-fill":("ring","tiled","host","warp-fill","history-target","variable","warp-time"),
+    "zero-compute-precheck-fill":("ring","tiled","host","warp-fill","history-target","variable","warp-precheck"),
+    "zero-compute-queue-fill":("ring","tiled","host","warp-fill","history-target","variable","warp-queue"),
+    "zero-compute-queue-shadow":("ring","tiled","host","warp-shadow","history-target","variable","warp-queue"),
+    "zero-compute-variable-fill":("ring","tiled","host","warp-fill","history-target","variable"),
     "zero-compute-host-skipsem":("ring","tiled","host","skip-ready-sem"),
     "zero-compute-host-highc":("ring","tiled","host","high-compute"),
     "zero-compute-host-lowc":("ring","tiled","host","low-compute"),
@@ -75,6 +87,50 @@ for base in ("zero-compute-pre","zero-compute-lean","zero-compute-phase","zero-c
     ZERO_TIMED+=(timed,)
     if base in PRESENT_MODES:
         PRESENT_MODES[timed]=PRESENT_MODES[base]
+MOTION_POLICIES=("observe","gate","idle","consensus-observe","consensus","coordinated")
+for suffix in MOTION_POLICIES:
+    WGC_TRIALS[f"zero-compute-motion-{suffix}-fill"]=(*WGC_TRIALS["zero-compute-precheck-fill"],"motion-"+suffix)
+WGC_TRIALS["zero-compute-motion-coordinated-patch-fill"]=(*WGC_TRIALS["zero-compute-motion-coordinated-fill"],"warp-patch")
+for suffix in ("precheck","motion-consensus","motion-coordinated","motion-coordinated-patch"):
+    WGC_TRIALS[f"zero-compute-{suffix}-stages-fill"]=(*WGC_TRIALS[f"zero-compute-{suffix}-fill"],"warp-stages")
+DRAW_POLICIES=("observe","gate","budget-observe","budget-gate")
+for suffix in DRAW_POLICIES:
+    for markers in ("","-stages"):
+        WGC_TRIALS[f"zero-compute-draw-{suffix}{markers}-fill"]=(
+            *WGC_TRIALS[f"zero-compute-motion-coordinated{markers}-fill"],"warp-draw-"+suffix)
+for suffix in ("motion-coordinated","draw-budget-observe","draw-budget-gate"):
+    WGC_TRIALS[f"zero-compute-{suffix}-support-fill"]=(
+        *WGC_TRIALS[f"zero-compute-{suffix}-stages-fill"],"warp-support")
+WGC_TRIALS["zero-compute-capture-guide-fill"]=(
+    *WGC_TRIALS["zero-compute-motion-coordinated-support-fill"],"warp-capture")
+WGC_TRIALS["zero-compute-field-fill"]=(
+    *WGC_TRIALS["zero-compute-capture-guide-fill"],"warp-field")
+for policy in ("smart","lazy","compare","adaptive","cubic","box"):
+    WGC_TRIALS[f"zero-compute-field-{policy}-fill"]=(
+        *WGC_TRIALS["zero-compute-field-fill"],"field-"+policy)
+for policy in ("compare","cubic"):
+    WGC_TRIALS[f"zero-compute-field-adaptive-{policy}-fill"]=(
+        *WGC_TRIALS["zero-compute-field-adaptive-fill"],"field-"+policy)
+WGC_TRIALS["zero-compute-field-combined-fill"]=(
+    *WGC_TRIALS["zero-compute-field-adaptive-cubic-fill"],"field-box")
+for variant in ("field-combined","field-adaptive"):
+    mode=f"zero-compute-{variant}-fill"
+    WGC_TRIALS[mode+"-eco"]=WGC_TRIALS[mode]
+for source in ("field","capture-guide"):
+    WGC_TRIALS[f"zero-compute-{source}-latest-fill"]=(
+        *WGC_TRIALS[f"zero-compute-{source}-fill"],"latest-ready")
+WGC_TRIALS["zero-compute-camera-guide-fill"]=(
+    *WGC_TRIALS["zero-compute-capture-guide-fill"],"warp-guided")
+WGC_TRIALS["zero-compute-hierarchy-shadow-fill"]=(
+    *WGC_TRIALS["zero-compute-motion-coordinated-support-fill"],"warp-hierarchy-shadow")
+WGC_TRIALS["zero-compute-pair-shadow-fill"]=(
+    *WGC_TRIALS["zero-compute-hierarchy-shadow-fill"],"warp-pair")
+PROBE_POLICIES=("observe","gate","adaptive","early","early-observe")
+for suffix in PROBE_POLICIES:
+    for markers in ("","-stages"):
+        WGC_TRIALS[f"zero-compute-probe-{suffix}{markers}-fill"]=(
+            *WGC_TRIALS[f"zero-compute-motion-coordinated{markers}-fill"],"warp-probe-"+suffix)
+WGC_TRIALS["zero-compute-precheck-fill-eco"]=WGC_TRIALS["zero-compute-precheck-fill"]
 PACK_MODES+=tuple(m for m,flags in WGC_TRIALS.items() if "ring" in flags or m in ("zero-compute-pack","zero-compute-light"))
 ZERO_GPU=tuple(dict.fromkeys((*WGC_TRIALS,*PRESENT_MODES,"zero-gfx","zero-second","zero-compute",
                               "zero-compute-admit","zero-compute-on12",*ZERO_TIMED,*AUTO_MODES)))
@@ -121,6 +177,89 @@ def pacing_stats(session,mode):
     if session.get("vk_dx_compute",False)!=(mode in BRIDGE):
         raise ValueError("Wrong DX12 compute bridge")
     flags=WGC_TRIALS.get(mode,BRIDGE.get(mode,()))
+    expected=1 if "warp-shadow" in flags else 2 if "warp-fill" in flags else 0
+    if session.get("vk_warp",0)!=expected:
+        raise ValueError("Wrong framewarp mode")
+    dual="history-target" in flags
+    queue=3 if "warp-precheck" in flags else 2 if "warp-queue" in flags else 1 if "warp-time" in flags else 0
+    predict=next((i for i,k in enumerate(MOTION_POLICIES,1) if "motion-"+k in flags),0)
+    probe=next((i for i,k in enumerate(PROBE_POLICIES,1) if "warp-probe-"+k in flags),0)
+    draw=next((i for i,k in enumerate(DRAW_POLICIES,1) if "warp-draw-"+k in flags),0)
+    if session.get("vk_warp_draw",0)!=draw:
+        raise ValueError("Wrong Framewarp real draw policy")
+    if session.get("vk_warp_probe",0)!=probe:
+        raise ValueError("Wrong Framewarp queue probe")
+    if session.get("vk_warp_patch",False)!=("warp-patch" in flags):
+        raise ValueError("Wrong Framewarp matching shader")
+    if session.get("vk_latest_ready",False)!=("latest-ready" in flags):
+        raise ValueError("Wrong Vulkan present mode")
+    for policy in ("smart","lazy","compare","adaptive","cubic","box"):
+        if session.get("vk_field_"+policy,False)!=(("field-"+policy) in flags):
+            raise ValueError("Wrong regional field policy")
+    if session.get("vk_warp_field",False)!=("warp-field" in flags):
+        raise ValueError("Wrong regional matching path")
+    if session.get("vk_warp_capture",False)!=("warp-capture" in flags):
+        raise ValueError("Wrong Framewarp guide source")
+    if session.get("vk_warp_guided",False)!=("warp-guided" in flags):
+        raise ValueError("Wrong Framewarp camera guidance")
+    if session.get("vk_warp_pair",False)!=("warp-pair" in flags):
+        raise ValueError("Wrong Framewarp paired diagnostics")
+    if session.get("vk_warp_hierarchy",False)!=("warp-hierarchy-shadow" in flags):
+        raise ValueError("Wrong Framewarp hierarchy mode")
+    if session.get("vk_warp_support",False)!=("warp-support" in flags):
+        raise ValueError("Wrong Framewarp support diagnostics")
+    if session.get("vk_warp_stages",False)!=("warp-stages" in flags):
+        raise ValueError("Wrong Framewarp stage profiling mode")
+    if session.get("vk_warp_predict",0)!=predict:
+        raise ValueError("Wrong motion admission policy")
+    if session.get("vk_warp_queue",0)!=queue:
+        raise ValueError("Wrong Framewarp queue policy")
+    if session.get("vk_variable",False)!=("variable" in flags):
+        raise ValueError("Wrong Framewarp cadence")
+    if session.get("vk_history_target",False)!=dual:
+        raise ValueError("Wrong history attachment route")
+    if expected:
+        w=session["hybrid"]["vk_warp"]
+        draws=w.get("history_draws",0)
+        fields=w.get("capture_fields",0)
+        deferred=w.get("field_deferred",0)
+        chances=w.get("field_chances",fields)
+        attempts=w.get("starts",0)
+        if (not 0<=fields<=chances<=draws or not 0<=deferred<=attempts or
+                (chances and "warp-field" not in flags) or ("field-lazy" in flags and fields) or
+                ("warp-field" in flags and not attempts<=fields+deferred<=chances) or
+                (not {"field-lazy","field-smart"}.intersection(flags) and (deferred or fields!=chances))):
+            raise ValueError("Invalid capture field count")
+        if w.get("capture_guides",0)!=(draws if "warp-capture" in flags else 0):
+            raise ValueError("Capture guide count disagrees with enhanced history")
+        if (w.get("motion_cooldown",0)<0 or (predict!=6 and w.get("motion_cooldown",0))
+                or (predict not in (3,6) and w.get("idle_history",0))):
+            raise ValueError("Wrong Framewarp history suppression")
+        if ("warp-stages" in flags and len(w.get("stages",[]))!=len(w["timing"])) or (
+                "warp-stages" not in flags and w.get("stages")):
+            raise ValueError("Inconsistent Framewarp stage accounting")
+        if ((w["copies"] if dual else draws) or draws+w["copies"]+w["skipped"]!=session["hybrid"]["vulkan_frames"]
+                or not 0<=w.get("history_checks",0)<=draws):
+            raise ValueError("Inconsistent framewarp history accounting")
+        if queue==3:
+            if not (0<=w.get("avoided",-1)<=w.get("prechecks",-1)<=w["starts"]
+                    and 0<=w.get("audits",-1)<=len(w["predictions"])
+                    and w["prechecks"]<=len(w["timing"])
+                    and w["avoided"]+w["audits"]<=w["prechecks"]):
+                raise ValueError("Incomplete Framewarp precheck accounting")
+        if "variable" in flags:
+            gates=w.get("gates",{})
+            reasons=("clock","cadence","jitter","arrival","delay","fence","warmup","cooldown")
+            if (any(gates.get(k,-1)<0 for k in reasons) or sum(gates[k] for k in reasons)+w.get("idle_history",0)+w.get("motion_cooldown",0)!=w["skipped"]
+                    or len(w.get("plan",[]))!=w.get("starts") or len(w["predictions"])>w["starts"]):
+                raise ValueError("Incomplete variable Framewarp accounting")
+            for current,prior,gap,lead,target in w["plan"]:
+                if not (0<current<=65 and prior>0 and max(prior,current)<=2*min(prior,current)+.25
+                        and gap>0 and 0<lead<=1
+                        and math.isclose(current*lead,target,abs_tol=1e-4)):
+                    raise ValueError("Invalid variable Framewarp timing")
+        if expected==1 and any(row[4] or row[5] for row in w["predictions"]):
+            raise ValueError("Shadow presented a prediction")
     for name in ("forecast","dx-wake","dx-direct","dx-time","dx-uma","dx-compact"):
         if session.get("vk_"+name.replace("-","_"),False)!=(name in flags):
             raise ValueError("Wrong bridge policy")
@@ -206,6 +345,15 @@ def check_cadence(session,mode):
             raise ValueError("Expected capture-thread cadence with deferred neural work")
     elif session.get("effect_rate","full")!="full":
         raise ValueError("Unexpected reduced cadence")
+
+def randomized_blocks(modes,seed):
+    """Two blocks of three, each schedule in two positions, no adjacent repeats."""
+    import random
+    if len(modes)!=3 or len(set(modes))!=3:
+        raise ValueError("Randomized comparison needs three distinct schedules")
+    first=random.Random(seed).sample(list(modes),3)
+    return [first,first[1:]+first[:1]]
+
 
 def duel_jobs(plan):
     """One forward pass. Keep producer window changes distinct in the report."""

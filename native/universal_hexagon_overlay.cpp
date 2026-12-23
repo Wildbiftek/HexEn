@@ -1660,9 +1660,13 @@ struct FramePower {
     std::atomic<uint64_t>& restores;
     int thermal_poll_us;
 
-    void activate(HexagonSession& hex, const unified_panel::LadderPreset& pr) const {
+    void activate(HexagonSession& hex, const unified_panel::LadderPreset& pr,
+                  bool interrupt_first=false) const {
         if (relax && hex.is_idle_power_relaxed() && hex.set_idle_power_relaxed(false))
             restores.fetch_add(1, std::memory_order_relaxed);
+        // Decide the first pass vote once. Avoid a preset vote immediately
+        // followed by a second FastRPC call to disable polling.
+        if (interrupt_first && hex.set_rpc_polling_us_fast(0u)) return;
         if (poll) {
             if (defaults && thermal_poll_us >= 0) hex.set_rpc_polling_us_fast(uint32_t(thermal_poll_us));
             else hex.select_preset_polling(pr, defaults);
@@ -4618,9 +4622,11 @@ struct AsyncTeacherRunner {
     hexen::coop::Alignment coop_clock;
     // Only the display thread waits here. Release mu while sleeping so the
     // worker can publish the actual result, including its CPU decode.
-    void align_correction(OverlayState& st,std::unique_lock<std::mutex>& lock) {
-        const auto edge=st.cooperation.boundary();
-        const double delay=st.cooperation.policy==hexen::coop::Local ?
+    template<class BeforeWait>
+    void align_correction(OverlayState& st,std::unique_lock<std::mutex>& lock,BeforeWait before_wait) {
+        const bool local=st.cooperation.policy==hexen::coop::Local;
+        const auto edge=local ? hexen::coop::Boundary{} : st.cooperation.boundary();
+        const double delay=local ?
             coop_clock.local(now_ms(),st.align_cap_ms) : coop_clock.budget(edge,now_ms(),st.align_cap_ms);
         // begin() runs after the worker's rate/thermal gate. A cap must
         // still limit admission, but a job already running can be used.
@@ -4630,6 +4636,7 @@ struct AsyncTeacherRunner {
             align_timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                TIMER_MODIFY_STATE|SYNCHRONIZE);
         if(!align_timer || !ResetEvent(ready_event)) return;
+        before_wait();
         LARGE_INTEGER due; due.QuadPart=-LONGLONG(delay*10000);
         if(!SetWaitableTimer(align_timer,&due,0,nullptr,nullptr,FALSE)) return;
         const auto start=now_ms();
@@ -4643,8 +4650,10 @@ struct AsyncTeacherRunner {
         auto& stats=st.coop_stats;
         ++stats.checks;
         stats.requested+=delay; stats.wait+=elapsed; stats.hits+=caught;
-        const auto after=st.cooperation.boundary();
-        stats.crossed+=after.generation==edge.generation && after.signals>edge.signals;
+        if(!local) {
+            const auto after=st.cooperation.boundary();
+            stats.crossed+=after.generation==edge.generation && after.signals>edge.signals;
+        }
     }
     std::thread thr;
     bool started = false;
@@ -5349,10 +5358,9 @@ struct AsyncTeacherRunner {
                     cached_frame_idle(cached_idle, repeat, hex, st);
                     if (!repeat) {
                         const FramePower fp = frame_power(st, true);
-                        fp.activate(hex, pr);
-                        if (has_slack && st.rpc_polling_pass2_us < 0) {
-                            hex.set_rpc_polling_us_fast(0u);
-                        } else if (st.slack_eco && !st.sync_mode && !fp.poll) {
+                        const bool interrupt_first=has_slack && st.rpc_polling_pass2_us<0;
+                        fp.activate(hex, pr, interrupt_first);
+                        if (!interrupt_first && st.slack_eco && !st.sync_mode && !fp.poll) {
                             const int tp = st.thermal_guard.load(std::memory_order_relaxed)
                                 ? st.thermal_poll_us.load(std::memory_order_relaxed) : -1;
                             if (tp >= 0) hex.set_rpc_polling_us_fast(uint32_t(tp));
@@ -6903,6 +6911,9 @@ struct SessionTelemetry {
             {"hybrid_requested",hexen::wants_gpu(st.output.load())},{"hybrid_check",st.hybrid_check},
             {"camera_fov",st.camera_degrees.load()},{"hybrid_early",st.hybrid_early || hybrid.overlap_frames>0},{"split_proxy",st.split_proxy || hybrid.overlap_frames>0},
             {"direct_wgc",st.direct_wgc || hybrid.overlap_frames>0},
+            {"vk_warp",st.vk_trial.warp},{"vk_history_target",st.vk_trial.historyTarget},{"vk_variable",st.vk_trial.variableWarp},{"vk_warp_queue",st.vk_trial.warpQueue},{"vk_warp_predict",st.vk_trial.warpPredict},{"vk_warp_stages",st.vk_trial.warpStages},{"vk_warp_support",st.vk_trial.warpSupport},{"vk_warp_field",st.vk_trial.warpField},{"vk_field_compare",st.vk_trial.fieldCompare},
+            {"vk_field_box",st.vk_trial.fieldBox},{"vk_field_adaptive",st.vk_trial.fieldAdaptive},{"vk_field_cubic",st.vk_trial.fieldCubic},{"vk_cubic_bounded",st.vk_trial.fieldCubic},
+            {"vk_field_smart",st.vk_trial.fieldSmart},{"vk_field_lazy",st.vk_trial.fieldLazy},{"vk_latest_ready",st.vk_trial.latestReady},{"vk_warp_capture",st.vk_trial.warpCapture},{"vk_warp_guided",st.vk_trial.warpGuided},{"vk_warp_pair",st.vk_trial.warpPair},{"vk_warp_hierarchy",st.vk_trial.warpHierarchy},{"vk_warp_patch",st.vk_trial.warpPatch},{"vk_warp_probe",st.vk_trial.warpProbe},{"vk_warp_draw",st.vk_trial.warpDraw},
             {"vk_pre",st.vk_trial.pre},{"vk_one",st.vk_trial.one},{"vk_mailbox",st.vk_trial.mailbox},
             {"vk_forecast",st.vk_trial.forecast},{"vk_dx_direct",st.vk_trial.directQueue},{"vk_dx_wake",st.vk_trial.dxWake},{"vk_dx_uma",st.vk_trial.dxUma},{"vk_dx_time",st.vk_trial.dxTime},{"vk_dx_compute",st.vk_trial.dxCompute},{"vk_window",st.vk_trial.window},{"vk_elapsed",st.vk_trial.elapsed},{"vk_host",st.vk_trial.host},{"vk_pulse",st.vk_trial.pulse},{"vk_high",st.vk_trial.high},{"vk_ring",st.vk_trial.ring},{"vk_tiled",st.vk_trial.tiled},
             {"vk_lean",st.vk_trial.lean},{"vk_scan",st.vk_trial.scan},{"vk_fuse",st.vk_trial.fuse},{"vk_skip_ready_sem",st.vk_trial.skipReadySem},{"vk_high_compute",st.vk_trial.highCompute},{"vk_low_compute",st.vk_trial.lowCompute},{"vk_dx_compact",st.vk_trial.dxCompact},
@@ -8626,6 +8637,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                             }
                             if (wait==WAIT_FAILED) readbacks.disable();
+#ifdef HEXEN_ASYNC_VK
+                        } else if (vk && vk->trial.warp && st.vk_active && gpu && st.enabled &&
+                                   st.should_capture && !st.sync_mode && first_present_committed) {
+                            const double end=now_ms()+wgc_wait_ms;
+                            bool source=vk->warpIdle(wgc.signal->handle,[&]{
+                                return gen==st.target_generation.load() && st.should_capture && st.enabled &&
+                                       !st.sync_mode && !wgc.signal->closed.load() && !st.stop.load();
+                            });
+                            wait=source?WAIT_OBJECT_0:WaitForSingleObject(wgc.signal->handle,
+                                DWORD(std::max(0.,end-now_ms())));
+#endif
                         } else if (proxy_eligible()) {
                             // Prefer a ready game image. At most one proxy wake per
                             // capture wait, with no extension of the original deadline.
@@ -9056,7 +9078,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,st.vk_trial);
                                         vk->predictPresent=st.vk_predict_present;
-                                        if(st.vk_refresh) vk->refreshClock=[&](double& interval,double& remaining) {
+                                        if(st.vk_refresh || st.vk_trial.warp) vk->refreshClock=[&](double& interval,double& remaining) {
                                             // DWM timing is desktop-wide. Do not extrapolate that
                                             // clock onto a different monitor with another cadence.
                                             MONITORINFO mi{sizeof(mi)};
@@ -9079,6 +9101,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             }
                                             return query_dcomp_vblank(interval,remaining);
                                         };
+                                        if(st.vk_trial.warp) vk->warpClock=std::move(vk->refreshClock);
                                         vk->captureSplit=st.vk_split_input;
                                         vk->coalesceReady=st.vk_zero && st.vk_admit;
                                         vk->proxyNeeded=[&pipe]() -> bool {
@@ -9770,8 +9793,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 std::unique_lock<std::mutex> lock(pipe.mu);
                                 if(((dx12_chain && overlap) || (vk && st.cooperation.policy==hexen::coop::Local)) &&
                                    st.cooperation.policy>=hexen::coop::Align) {
-                                    if(send && !late) { offer_hybrid(temporal); pipe.cv_in.notify_one(); send=false; }
-                                    pipe.align_correction(st,lock);
+                                    // Only offer early when we are about to release the
+                                    // lock to wait. Otherwise notify after unlock as in Off.
+                                    pipe.align_correction(st,lock,[&] {
+                                        if(send && !late) { offer_hybrid(temporal); pipe.cv_in.notify_one(); send=false; }
+                                    });
                                 }
                                 if (pipe.err) std::rethrow_exception(pipe.err);
                                 if (st.capture_clock || phase_active) selection_at=now_ms();
@@ -10457,6 +10483,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     return true;
                                 };
                                 if(st.vk_smooth) sess_tel.hybrid.vk_pacing.trim=st.vk_trim;
+                                vk->sourceTime=captured_source_ms;
                                 if((late_select && !cadence_select && !detached) || !vk->present(gpu->wake,std::move(pickup),std::move(select),
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
                                     gpu.reset();
@@ -17704,6 +17731,45 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--vk-forecast") vk_trial.forecast=true;
             else if (arg == L"--vk-dx-compute") vk_trial.dxCompute=true;
             else if (arg == L"--vk-host") vk_trial.host=true;
+            else if (arg == L"--vk-warp-shadow") vk_trial.warp=1;
+            else if (arg == L"--vk-warp-fill") vk_trial.warp=2;
+            else if (arg == L"--vk-history-target") vk_trial.historyTarget=true;
+            else if (arg == L"--vk-variable") vk_trial.variableWarp=true;
+            else if (arg == L"--vk-warp-time") vk_trial.warpQueue=1;
+            else if (arg == L"--vk-warp-queue") vk_trial.warpQueue=2;
+            else if (arg == L"--vk-warp-precheck") vk_trial.warpQueue=3;
+            else if (arg == L"--vk-motion-observe") vk_trial.warpPredict=1;
+            else if (arg == L"--vk-motion-gate") vk_trial.warpPredict=2;
+            else if (arg == L"--vk-motion-idle") vk_trial.warpPredict=3;
+            else if (arg == L"--vk-motion-consensus-observe") vk_trial.warpPredict=4;
+            else if (arg == L"--vk-motion-consensus") vk_trial.warpPredict=5;
+            else if (arg == L"--vk-motion-coordinated") vk_trial.warpPredict=6;
+            else if (arg == L"--vk-warp-stages") vk_trial.warpStages=true;
+            else if (arg == L"--vk-field-compare") vk_trial.fieldCompare=true;
+            else if (arg == L"--vk-field-box") vk_trial.fieldBox=true;
+            else if (arg == L"--vk-field-adaptive") vk_trial.fieldAdaptive=true;
+            else if (arg == L"--vk-field-cubic") vk_trial.fieldCubic=true;
+            else if (arg == L"--vk-field-smart") vk_trial.fieldSmart=true;
+            else if (arg == L"--vk-field-lazy") vk_trial.fieldLazy=true;
+            else if (arg == L"--vk-warp-field") vk_trial.warpField=true;
+            else if (arg == L"--vk-latest-ready") vk_trial.latestReady=true;
+            else if (arg == L"--vk-warp-capture") vk_trial.warpCapture=true;
+            else if (arg == L"--vk-warp-guided") vk_trial.warpGuided=true;
+            else if (arg == L"--vk-warp-test-left40") vk_trial.warpTestDx=-40;
+            else if (arg == L"--vk-warp-test-right64") vk_trial.warpTestDx=64;
+            else if (arg == L"--vk-warp-pair") vk_trial.warpPair=true;
+            else if (arg == L"--vk-warp-hierarchy-shadow") vk_trial.warpHierarchy=true;
+            else if (arg == L"--vk-warp-support") vk_trial.warpSupport=true;
+            else if (arg == L"--vk-warp-draw-observe") vk_trial.warpDraw=1;
+            else if (arg == L"--vk-warp-draw-gate") vk_trial.warpDraw=2;
+            else if (arg == L"--vk-warp-draw-budget-observe") vk_trial.warpDraw=3;
+            else if (arg == L"--vk-warp-draw-budget-gate") vk_trial.warpDraw=4;
+            else if (arg == L"--vk-warp-probe-observe") vk_trial.warpProbe=1;
+            else if (arg == L"--vk-warp-probe-gate") vk_trial.warpProbe=2;
+            else if (arg == L"--vk-warp-probe-adaptive") vk_trial.warpProbe=3;
+            else if (arg == L"--vk-warp-probe-early") vk_trial.warpProbe=4;
+            else if (arg == L"--vk-warp-probe-early-observe") vk_trial.warpProbe=5;
+            else if (arg == L"--vk-warp-patch") vk_trial.warpPatch=true;
             else if (arg == L"--vk-pulse") vk_trial.pulse=true;
             else if (arg == L"--vk-high") vk_trial.high=true;
             else if (arg == L"--vk-ring") vk_trial.ring=true;
@@ -18456,6 +18522,45 @@ int wmain(int argc, wchar_t** argv) {
         if(vk_trial.high && (!vk_zero || !vk_batch || !vk_trial.pre || vk_trial.one || vk_trial.mailbox ||
             vk_lane || vk_trial.lean || vk_trial.scan || vk_trial.fuse || vk_trial.ring || vk_pack))
             throw std::runtime_error("Priority diagnostic requires the single graphics queue paired trial");
+        if(vk_trial.warpDraw && (vk_trial.warpProbe || vk_trial.warpPredict!=6 || vk_trial.warpPatch))
+            throw std::runtime_error("Real draw timing requires coordinated Framewarp without the separate probe");
+        if(vk_trial.warpProbe && (vk_trial.warpPredict!=6 || vk_trial.warpPatch))
+            throw std::runtime_error("Queue probe requires coordinated Framewarp with the ordinary matcher");
+        if(vk_trial.warpPatch && vk_trial.warpPredict!=6)
+            throw std::runtime_error("Framewarp patch trial requires coordinated prediction");
+        if(vk_trial.latestReady && (!vk_trial.warpCapture || vk_trial.mailbox))
+            throw std::runtime_error("Latest Ready requires the capture guide lab");
+        if((vk_trial.fieldSmart && vk_trial.fieldLazy) ||
+           ((vk_trial.fieldBox || vk_trial.fieldAdaptive || vk_trial.fieldCubic || vk_trial.fieldCompare || vk_trial.fieldSmart || vk_trial.fieldLazy) && !vk_trial.warpField))
+            throw std::runtime_error("Choose one regional scheduling policy, with regional motion enabled");
+        if(vk_trial.warpField && (!vk_trial.warpCapture || vk_trial.warpGuided))
+            throw std::runtime_error("Regional motion requires capture guides without the global-only search");
+        if(vk_trial.warpTestDx!=-4 && (!vk_verify || !(vk_trial.warpGuided || vk_trial.warpField)))
+            throw std::runtime_error("Wide pan reference requires guided verification");
+        if(vk_trial.warpGuided && !vk_trial.warpCapture)
+            throw std::runtime_error("Camera guidance requires capture guides");
+        if(vk_trial.warpCapture && (!vk_trial.warpSupport || vk_trial.warpHierarchy ||
+                                  vk_trial.warpPatch || vk_trial.warpProbe || !vk_trial.ring))
+            throw std::runtime_error("Capture guides require the coordinated motion audit and split descriptors");
+        if(vk_trial.warpPair && !vk_trial.warpHierarchy)
+            throw std::runtime_error("Paired motion diagnostics require hierarchy shadow");
+        if(vk_trial.warpHierarchy && (!vk_trial.warpSupport || vk_trial.warpPatch || vk_trial.warpProbe))
+            throw std::runtime_error("Hierarchy shadow requires the standard coordinated motion audit");
+        if(vk_trial.warpSupport && (!vk_trial.warpStages || vk_trial.warpPredict!=6))
+            throw std::runtime_error("Motion diagnostics require coordinated Framewarp and stage timestamps");
+        if(vk_trial.warpStages && vk_trial.warpQueue!=3)
+            throw std::runtime_error("Framewarp stage timing requires the sparse precheck");
+        if(vk_trial.warpPredict && (vk_trial.warpQueue!=3 || !vk_trial.historyTarget || vk_trial.scan))
+            throw std::runtime_error("Motion admission requires the three-slot Framewarp precheck path");
+        if(vk_trial.warpQueue && !vk_trial.variableWarp)
+            throw std::runtime_error("Warp queue timing requires variable cadence");
+        if(vk_trial.variableWarp && !vk_trial.warp)
+            throw std::runtime_error("Variable cadence requires Vulkan Framewarp");
+        if(vk_trial.historyTarget && (!vk_trial.warp || !vk_trial.tiled))
+            throw std::runtime_error("History target needs tiled Vulkan Framewarp");
+        if(vk_trial.warp && (!vk_zero || vk_lane!=2 || vk_trial.pre || vk_clocks || vk_refresh ||
+           vk_admit || vk_predict_present || vk_batch || vk_shadow || vk_trial.dxCompute || vk_capture))
+            throw std::runtime_error("Framewarp requires the timed direct compute Vulkan path");
         st.vk_trial=vk_trial;
         st.vk_predict_present=vk_predict_present;
         st.vk_refresh=vk_refresh;

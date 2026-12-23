@@ -1,5 +1,11 @@
 # HexEn change log
 
+## [r25 Split Times](R25_RELEASE.md) · 2026-12-23
+
+- Add external [Vulkan Framewarp trials](R25_FRAMEWARP.md) for original-frame guides, variable cadence, regional motion and adaptive spatial selection. Test competing estimators on identical input and count confirmed displays separately from predictions.
+- Add hardware area-filter checks, a live QCOM box proxy trial and optional Catmull–Rom projection. Keep the regular DX12 Overlap area path and existing model bundles.
+- Bound optical-flow diagnostics after an execution timeout and document [Clair Obscur cooperation compatibility](R24_COOPERATION.md). No game installation is needed for these Vulkan tests.
+
 ## [r24 Clean Air](R24_RELEASE.md) · 2026-12-22
 
 - Promote 2-pass Candidate B area-averaged proxy (`csAreaMid` -> `720×450` L2 `midTex` -> `areaProxy`) to default on DX12 Overlap (`--no-dx12-area-proxy` / `4tap` opt-out), cutting Hexagon V81 sub-pixel edit flicker `-48.97%` / `-33.21%` and running faster than 4-tap both offscreen and on live *Clair Obscur* HDR frames, with opt-in `--dx12-wide-refine` (`±8`) and `--dx12-discard`. See [the area-proxy and wide-refine study](R24_AREA_PROXY_AND_WIDE8.md).

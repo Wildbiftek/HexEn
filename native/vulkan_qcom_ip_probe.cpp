@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -23,9 +24,28 @@
 #include <vector>
 
 #include "json.hpp"
+#ifdef HEXEN_FRAMEWARP
+#include "warp_pyramid.hpp"
+#include "warp_seeds.hpp"
+#include "warp_single_seeds.hpp"
+#include "warp_field.hpp"
+#include "warp_adaptive.hpp"
+#include "warp_regional.hpp"
+#include "warp_bounded.hpp"
+#include "warp_coarse.hpp"
+#include "warp_recenter.hpp"
+#include "warp_wide.hpp"
+#include "warp_luma.hpp"
+#include "warp_match.hpp"
+#include "warp_gather.hpp"
+#include "warp_patch.hpp"
+#include "warp_reference.hpp"
+#include "warp_resolve.hpp"
+#else
 #include "qcom_box_filter_spv.hpp"
 #include "qcom_block_sad_spv.hpp"
 #include "qcom_scalar_sad_spv.hpp"
+#endif
 
 using Json = nlohmann::json;
 using Microsoft::WRL::ComPtr;
@@ -88,9 +108,47 @@ Json stats_ms(std::vector<double> v) {
 int main(int argc, char** argv) try {
     std::string out_path;
     bool scalar=false, identity=false;
+#ifdef HEXEN_FRAMEWARP
+    std::string input,result;
+    int width=0,height=0,scale=2,repeats=1,rate=0;
+    bool gather=false,cache=false,stream=false,patch=false,hierarchy=false,field=false,singleSeeds=false,adaptive=false;
+    int cubic=-1;
+    bool bounded=false;
+    float lead=.5f,priorRatio=1;
+#endif
     int search_seconds=0;
+#ifndef HEXEN_FRAMEWARP
+    int boxHeight=0;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--out" && i + 1 < argc) out_path = argv[++i];
+#ifdef HEXEN_FRAMEWARP
+        else if (std::string(argv[i]) == "--input" && i+1<argc) input=argv[++i];
+        else if (std::string(argv[i]) == "--result" && i+1<argc) result=argv[++i];
+        else if (std::string(argv[i]) == "--width" && i+1<argc) width=std::stoi(argv[++i]);
+        else if (std::string(argv[i]) == "--height" && i+1<argc) height=std::stoi(argv[++i]);
+        else if (std::string(argv[i]) == "--scale" && i+1<argc) scale=std::stoi(argv[++i]);
+        else if (std::string(argv[i]) == "--repeats" && i+1<argc) repeats=std::stoi(argv[++i]);
+        else if (std::string(argv[i]) == "--prior-ratio" && i+1<argc) priorRatio=std::stof(argv[++i]);
+        else if (std::string(argv[i]) == "--lead" && i+1<argc) lead=std::stof(argv[++i]);
+        else if (std::string(argv[i]) == "--gather") gather=true;
+        else if (std::string(argv[i]) == "--patch") patch=gather=true;
+        else if (std::string(argv[i]) == "--bounded") bounded=true;
+        else if (std::string(argv[i]) == "--cubic" && i+1<argc) cubic=std::stoi(argv[++i]);
+        else if (std::string(argv[i]) == "--adaptive") adaptive=field=gather=true;
+        else if (std::string(argv[i]) == "--field") field=gather=true;
+        else if (std::string(argv[i]) == "--field-single") singleSeeds=field=gather=true;
+        else if (std::string(argv[i]) == "--hierarchy") hierarchy=gather=true;
+        else if (std::string(argv[i]) == "--cache") cache=true;
+        else if (std::string(argv[i]) == "--stream") stream=true;
+        else if (std::string(argv[i]) == "--rate" && i+1<argc) rate=std::stoi(argv[++i]);
+#else
+        else if (std::string(argv[i]) == "--box-height" && i+1<argc) {
+            boxHeight=std::stoi(argv[++i]);
+            if(boxHeight!=192 && boxHeight!=224 && boxHeight!=256 && boxHeight!=288 && boxHeight!=360)
+                throw std::runtime_error("Use a supported neural grid height");
+        }
+#endif
         else if (std::string(argv[i]) == "--scalar-sad") scalar=true;
         else if (std::string(argv[i]) == "--identity") identity=true;
         else if (std::string(argv[i]) == "--search-seconds" && i+1<argc) {
@@ -199,6 +257,48 @@ int main(int argc, char** argv) try {
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = fam; qci.queueCount = 1; qci.pQueuePriorities = &qprio;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &sync2};
+#ifdef HEXEN_FRAMEWARP
+    if(width<96 || height<96 || width>4096 || height>4096 || (scale!=2 && scale!=4) || ((field || hierarchy) && (scale!=2 || patch || (field && hierarchy))) ||
+       !(priorRatio>=.5 && priorRatio<=2) || (priorRatio!=1 && (scale!=2 || stream)) ||
+       !(lead>=0 && lead<=1) || repeats<1 || repeats>10000 || (scalar && gather) ||
+       (rate && (!search_seconds || rate<1 || rate>240)) ||
+       (stream && (repeats!=1 || search_seconds)) || input.empty() || result.empty() || result==input)
+        throw std::runtime_error("Invalid framewarp parameters");
+    if(!has_ext("VK_QCOM_image_processing") || !ip1f.textureBlockMatch ||
+       !sync2.synchronization2 || !f2.features.shaderStorageImageExtendedFormats ||
+       ip1p.maxBlockMatchRegion.width<8 || ip1p.maxBlockMatchRegion.height<8 ||
+       (gather && (!has_ext("VK_QCOM_image_processing2") || !ip2f.textureBlockMatch2)))
+        throw std::runtime_error("Framewarp unavailable on this driver");
+    VkPhysicalDeviceCubicWeightsFeaturesQCOM weights{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUBIC_WEIGHTS_FEATURES_QCOM};
+    if(bounded && cubic!=0) throw std::runtime_error("Use bounded projection with Catmull-Rom");
+    if(cubic>=0) {
+        if(cubic>3 || !field || !has_ext(VK_EXT_FILTER_CUBIC_EXTENSION_NAME) ||
+           !has_ext(VK_QCOM_FILTER_CUBIC_WEIGHTS_EXTENSION_NAME))
+            throw std::runtime_error("Selectable cubic filter requires regional motion and QCOM support");
+        VkPhysicalDeviceFeatures2 caps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&weights};
+        p_vkGetPhysicalDeviceFeatures2(pd,&caps);
+        auto queryImage=reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+            get(inst,"vkGetPhysicalDeviceImageFormatProperties2"));
+        VkPhysicalDeviceImageViewImageFormatInfoEXT viewInfo{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT,nullptr,VK_IMAGE_VIEW_TYPE_2D};
+        VkPhysicalDeviceImageFormatInfo2 source{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,&viewInfo,
+            VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT};
+        VkFilterCubicImageViewImageFormatPropertiesEXT filter{
+            VK_STRUCTURE_TYPE_FILTER_CUBIC_IMAGE_VIEW_IMAGE_FORMAT_PROPERTIES_EXT};
+        VkImageFormatProperties2 properties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,&filter};
+        if(!weights.selectableCubicWeights ||
+           !queryImage || queryImage(pd,&source,&properties)!=VK_SUCCESS || !filter.filterCubic)
+            throw std::runtime_error("FP16 cubic weights unavailable");
+        dexts.push_back(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
+        dexts.push_back(VK_QCOM_FILTER_CUBIC_WEIGHTS_EXTENSION_NAME);
+        weights.pNext=sync2.pNext;
+        sync2.pNext=&weights;
+    }
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.shaderStorageImageExtendedFormats=VK_TRUE;
+    dci.pEnabledFeatures=&enabled;
+#endif
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = uint32_t(dexts.size()); dci.ppEnabledExtensionNames = dexts.data();
 
@@ -276,8 +376,8 @@ int main(int argc, char** argv) try {
         if (p_vkCreateImage(dev, &ci, nullptr, &im) != VK_SUCCESS) throw std::runtime_error("vkCreateImage");
         VkMemoryRequirements mr{}; p_vkGetImageMemoryRequirements(dev, im, &mr);
         VkDeviceMemory m = alloc_mem(mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        p_vkBindImageMemory(dev, im, m, 0);
         undo.fns.push_back([dev, im, p_vkDestroyImage] { p_vkDestroyImage(dev, im, nullptr); });
+        if(p_vkBindImageMemory(dev,im,m,0)!=VK_SUCCESS) throw std::runtime_error("vkBindImageMemory");
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = im; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -287,24 +387,25 @@ int main(int argc, char** argv) try {
     auto make_staging = [&](VkDeviceSize sz, VkBuffer& buf, void*& ptr) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = sz; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        p_vkCreateBuffer(dev, &bi, nullptr, &buf);
+        if(p_vkCreateBuffer(dev,&bi,nullptr,&buf)!=VK_SUCCESS) throw std::runtime_error("vkCreateBuffer");
         VkMemoryRequirements mr{}; p_vkGetBufferMemoryRequirements(dev, buf, &mr);
         VkDeviceMemory m = alloc_mem(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        p_vkBindBufferMemory(dev, buf, m, 0);
-        p_vkMapMemory(dev, m, 0, sz, 0, &ptr);
-        undo.fns.push_back([dev, m, buf, p_vkUnmapMemory, p_vkDestroyBuffer] { p_vkUnmapMemory(dev, m); p_vkDestroyBuffer(dev, buf, nullptr); });
+        undo.fns.push_back([dev,buf,p_vkDestroyBuffer]{p_vkDestroyBuffer(dev,buf,nullptr);});
+        if(p_vkBindBufferMemory(dev,buf,m,0)!=VK_SUCCESS || p_vkMapMemory(dev,m,0,sz,0,&ptr)!=VK_SUCCESS)
+            throw std::runtime_error("Cannot bind or map staging memory");
+        undo.fns.push_back([dev,m,p_vkUnmapMemory]{p_vkUnmapMemory(dev,m);});
     };
 
     VkCommandPool cp{};
     VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, fam};
-    p_vkCreateCommandPool(dev, &cpi, nullptr, &cp);
+    if(p_vkCreateCommandPool(dev,&cpi,nullptr,&cp)!=VK_SUCCESS) throw std::runtime_error("vkCreateCommandPool");
     undo.fns.push_back([dev, cp, p_vkDestroyCommandPool] { p_vkDestroyCommandPool(dev, cp, nullptr); });
     VkCommandBuffer cmd{};
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    p_vkAllocateCommandBuffers(dev, &cbai, &cmd);
+    if(p_vkAllocateCommandBuffers(dev,&cbai,&cmd)!=VK_SUCCESS) throw std::runtime_error("vkAllocateCommandBuffers");
     VkFence fence{};
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    p_vkCreateFence(dev, &fci, nullptr, &fence);
+    if(p_vkCreateFence(dev,&fci,nullptr,&fence)!=VK_SUCCESS) throw std::runtime_error("vkCreateFence");
     undo.fns.push_back([dev, fence, p_vkDestroyFence] { p_vkDestroyFence(dev, fence, nullptr); });
 
     const int64_t hz = qpc_hz();
@@ -315,10 +416,19 @@ int main(int argc, char** argv) try {
         p_vkCmdPipelineBarrier2(cmd, &dep);
     };
 
+#ifdef HEXEN_FRAMEWARP
+#include "qcom_framewarp.hpp"
+#else
     // 2. Dispatch real GPU textureBoxFilterQCOM (2880x1800 -> 384x224 RGBA16F) vs CPU oracle
     Json box_res = {{"dispatched", false}};
-    if (ip1f.textureBoxFilter && box_samp_res == VK_SUCCESS) {
-        constexpr uint32_t SW = 2880, SH = 1800, DW = 384, DH = 224;
+    if (ip1f.textureBoxFilter && box_samp_res == VK_SUCCESS &&
+        fmt_bits(VK_FORMAT_R16G16B16A16_SFLOAT).at("box_filter").get<bool>()) {
+        constexpr uint32_t SW = 2880, SH = 1800;
+        // Match the active image rectangle before edge padding in proxy().
+        const uint32_t DH=boxHeight?boxHeight:224, DW=boxHeight?(SW*DH+SH/2)/SH:384;
+        const float bw=float(SW)/DW, bh=boxHeight?float(SH)/DH:8.f;
+        if(bw>ip1p.maxBoxFilterBlockSize.width || bh>ip1p.maxBoxFilterBlockSize.height)
+            throw std::runtime_error("Requested box exceeds the device limit");
         const size_t src_bytes = size_t(SW) * SH * 8, dst_bytes = size_t(DW) * DH * 8;
         VkImage im_s{}, im_d{}; VkImageView iv_s{}, iv_d{};
         make_img(SW, SH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, im_s, iv_s);
@@ -336,6 +446,12 @@ int main(int argc, char** argv) try {
                 sp[k + 1] = float_to_f16(v * 0.6f + 0.2f);
                 sp[k + 2] = float_to_f16((x < SW / 2) ? 0.25f : 0.75f);
                 sp[k + 3] = float_to_f16(1.0f);
+                if(boxHeight){
+                    // Subpixel phases, diagonal edges and sparse scRGB highlights.
+                    sp[k]=float_to_f16((x^y)&1?1.f:0.f);
+                    sp[k+1]=float_to_f16((x+2*y)%19<7?.875f:.125f);
+                    sp[k+2]=float_to_f16((x+3*y)%47==0?6.f:-.0625f);
+                }
             }
         }
 
@@ -385,11 +501,20 @@ int main(int argc, char** argv) try {
             img_bar(im_d, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
             p_vkEndCommandBuffer(cmd);
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd};
-            p_vkResetFences(dev, 1, &fence); p_vkQueueSubmit(queue, 1, &si, fence); p_vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ULL);
+            auto submitBox=[&]{
+                if(p_vkResetFences(dev,1,&fence)!=VK_SUCCESS || p_vkQueueSubmit(queue,1,&si,fence)!=VK_SUCCESS)
+                    throw std::runtime_error("Box submission failed");
+                if(p_vkWaitForFences(dev,1,&fence,VK_TRUE,2000000000ULL)!=VK_SUCCESS){
+                    // Do not unwind device objects while an ICD still owns pending work.
+                    std::cerr<<"Box fence failed"<<std::endl;
+                    std::_Exit(3);
+                }
+            };
+            submitBox();
 
             // Benchmark box filter kernel + readback check
             std::vector<double> gpu_ms;
-            struct { uint32_t dw, dh; float bw, bh, idw, idh; } pc{DW, DH, 7.5f, 8.0f, 1.0f / DW, 1.0f / DH};
+            struct { uint32_t dw, dh; float bw, bh, idw, idh; } pc{DW, DH, bw, bh, 1.0f / DW, 1.0f / DH};
             for (int it = -5; it < 25; ++it) {
                 p_vkResetCommandBuffer(cmd, 0); p_vkBeginCommandBuffer(cmd, &bi);
                 p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -403,11 +528,46 @@ int main(int argc, char** argv) try {
                 }
                 p_vkEndCommandBuffer(cmd);
                 const int64_t t0 = qpc_now();
-                p_vkResetFences(dev, 1, &fence); p_vkQueueSubmit(queue, 1, &si, fence); p_vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ULL);
+                submitBox();
                 double dt = double(qpc_now() - t0) * 1000.0 / double(hz);
                 if (it >= 0 && it < 24) gpu_ms.push_back(dt);
             }
             const auto* dp_out = static_cast<const uint16_t*>(ptr_d);
+            if(boxHeight) {
+                // Exact area of overlap in integer units of 1/DW by 1/DH.
+                double box[3]{},tap[3]{},peak[3]{},mid[3]{};
+                for(uint32_t y=0;y<DH;y++) for(uint32_t x=0;x<DW;x++) {
+                    uint32_t l=x*SW,t=y*SH,r=l+SW,b=t+SH;
+                    double exact[3]{},four[3]{},area[3]{};
+                    // Geometric model of the DX12 area path. Replace each 4x4
+                    // block by its mean, then integrate the fractional edges.
+                    for(uint32_t j=4*(t/(4*DH));j*DH<b;j+=4) for(uint32_t i=4*(l/(4*DW));i*DW<r;i+=4){
+                        double weight=double(std::min(r,(i+4)*DW)-std::max(l,i*DW))*
+                            (std::min(b,(j+4)*DH)-std::max(t,j*DH))/(SW*SH*16);
+                        for(uint32_t v=0;v<4;v++) for(uint32_t u=0;u<4;u++)
+                            for(int c=0;c<3;c++) area[c]+=weight*f16_to_float(sp[4*((j+v)*SW+i+u)+c]);
+                    }
+                    for(uint32_t j=t/DH;j*DH<b;j++) for(uint32_t i=l/DW;i*DW<r;i++){
+                        double weight=double(std::min(r,(i+1)*DW)-std::max(l,i*DW))*
+                            (std::min(b,(j+1)*DH)-std::max(t,j*DH))/(SW*SH);
+                        for(int c=0;c<3;c++) exact[c]+=weight*f16_to_float(sp[4*(j*SW+i)+c]);
+                    }
+                    for(uint32_t v:{1u,3u}) for(uint32_t u:{1u,3u}){
+                        uint32_t i=(4*l+u*SW)/(4*DW),j=(4*t+v*SH)/(4*DH);
+                        for(int c=0;c<3;c++) four[c]+=.25*f16_to_float(sp[4*(j*SW+i)+c]);
+                    }
+                    for(int c=0;c<3;c++){
+                        double d=std::abs(f16_to_float(dp_out[4*(y*DW+x)+c])-exact[c]);
+                        if(!std::isfinite(d)) throw std::runtime_error("Nonfinite box result");
+                        box[c]+=d/(DW*DH);
+                        tap[c]+=std::abs(four[c]-exact[c])/(DW*DH);
+                        mid[c]+=std::abs(area[c]-exact[c])/(DW*DH);
+                        peak[c]=std::max(peak[c],d);
+                    }
+                }
+                box_res={{"dispatched",true},{"dst_size",{DW,DH}},{"box_size",{bw,bh}},
+                         {"box_mae",box},{"area_model_mae",mid},{"four_tap_mae",tap},{"box_max",peak},{"timing_ms",stats_ms(gpu_ms)}};
+            } else {
             double max_err = 0.0, sum_err = 0.0;
             size_t cnt = 0, nonfinite = 0;
             for (uint32_t y = 4; y < DH - 4; ++y) {
@@ -434,6 +594,7 @@ int main(int argc, char** argv) try {
                 {"numerically_validated", nonfinite == 0 && max_err < 0.015},
                 {"timing_ms", stats_ms(gpu_ms)},
             };
+            }
         } else {
             box_res = {{"dispatched", false}, {"pipeline_vk_result", int(pr)}};
         }
@@ -701,6 +862,7 @@ int main(int argc, char** argv) try {
     const std::string txt = out.dump(2) + "\n";
     if (!out_path.empty()) { std::ofstream f(out_path, std::ios::binary | std::ios::trunc); f << txt; }
     std::cout << txt;
+#endif
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

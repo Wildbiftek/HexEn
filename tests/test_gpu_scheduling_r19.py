@@ -129,6 +129,21 @@ class GpuSchedulingR19Tests(unittest.TestCase):
             self.assertEqual(len(rep["capabilities"]["vulkan_translation_layers"]), 1)
             self.assertEqual(rep["capabilities"]["vulkan_translation_layers"][0]["driver_name"], "Dozen")
 
+            gpu=cap["vulkan"][1]
+            gpu["advertised"]["VK_NV_optical_flow"]=True
+            cap["status"]["vulkan_flow_probe"]=3
+            cap["optical_flow"]=dict(driver=gpu["driver"],session=True,failed_stage="execute")
+            def checked():
+                (folder / "capability_report.json").write_text(json.dumps(cap), encoding="utf-8")
+                return capability_report(folder)["capabilities"]["vulkan_native"]
+            self.assertEqual(checked()["optical_flow_failed_stage"],"execute")
+            self.assertFalse(checked()["optical_flow_translation_verified"])
+            cap["status"]["vulkan_flow_probe"]=0
+            cap["optical_flow"]=dict(driver=gpu["driver"],translation_passed=True)
+            self.assertTrue(checked()["optical_flow_translation_verified"])
+            cap["optical_flow"]["driver"]+=1
+            self.assertFalse(checked()["optical_flow_translation_verified"])
+
             # If only Dozen is present on the same LUID, vulkan_native_present must remain False
             cap["vulkan"] = [cap["vulkan"][0]]
             (folder / "capability_report.json").write_text(json.dumps(cap), encoding="utf-8")

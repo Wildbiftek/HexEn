@@ -4,13 +4,15 @@
 
 # HexEn player manual
 
-**Upgrading to [r20 Power Band](docs/R20_RELEASE.md)?** Extract it into a new
-folder and copy your r15 model bundles into `models`. Use the same controls
-as r15. The [cooperative helpers and Vulkan trials](docs/R17_COOPERATIVE.md)
-are for developers who own the application's rendering loop. No Vulkan SDK
-is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
+**Upgrading to [r25 Split Times](docs/R25_RELEASE.md) from [r24 Clean Air](docs/R24_RELEASE.md)?** Extract it into a new
+folder and copy your existing model bundles into `models`. Eligible DX12 Overlap
+windows continue to use area averaging for neural input. No Vulkan SDK is needed to
+play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
+The [r25 Adreno framewarp lab](docs/R25_FRAMEWARP.md) now runs **Shadow** and
+**Fill** in the live Vulkan test player. Its [variable-cadence modes](docs/R25_FRAMEWARP.md#variable-cadence)
+use the last two source intervals and the display clock. Try them on generated HDR motion from a source checkout. The [regional matching comparison](docs/R25_FRAMEWARP.md#predicting-field-demand-and-comparing-identical-frames) tests two matchers on the same frames. These tests require a source checkout and Vulkan toolchain. [Adaptive motion, box filtering and bounded Catmull–Rom](docs/R25_FRAMEWARP.md#adaptive-spatial-matching-and-hdr-reconstruction) are developer trials. The portable player's controls and defaults are unchanged.
 
-**Trying the r21 source player?** In Async DX12 Overlap, use **Capture → DX12 cooperation → Local** to catch nearly finished corrections without a game add-on. For supported x64 DX12 games with the [optional ReShade add-on](docs/COOPERATIVE_ADDON.md), select the game window and try Observe before Align. The switch resets to Off on launch.
+**DX12 cooperation** starts Off. Local can catch nearly finished corrections in Async DX12 Overlap without a game add-on. Align also needs the [experimental ReShade add-on](docs/COOPERATIVE_ADDON.md). **For Clair Obscur on X2, keep cooperation Off and leave the game installation untouched.** See the [r24 compatibility results](docs/R24_COOPERATION.md).
 
 **Integrating a DX12 renderer?** The [bounded command submission example](docs/R17_COOPERATIVE.md#r21--limit-the-amount-of-work-in-flight) shows how to leave room for HexEn between groups of draws. It runs inside a participating renderer. Only the renderer can divide its own submissions.
 

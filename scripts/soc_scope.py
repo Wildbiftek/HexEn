@@ -348,6 +348,12 @@ def capability_report(folder):
     adapter = (dxgi or {}).get("adapter") or {}
 
     vk_ext = (native or {}).get("advertised") or {}
+    flow = cap.get("optical_flow") or {}
+    flow_status = (cap.get("status") or {}).get("vulkan_flow_probe")
+    # The extension, a valid session and validated translations are independent.
+    flow_pass = (bool(vk_ext.get("VK_NV_optical_flow")) and flow_status == 0 and
+                 flow.get("driver") is not None and flow.get("driver")==native.get("driver")
+                 and flow.get("translation_passed") is True and not flow.get("failed_stage"))
     qcom_tile = (native or {}).get("qcom_tile_memory_heap") or {}
     qcom_ip = (native or {}).get("qcom_image_processing") or {}
     gprio = (native or {}).get("global_priority") or {}
@@ -375,6 +381,11 @@ def capability_report(folder):
             "qcom_tile_memory_heap": qcom_tile,
             "present_wait": bool(vk_ext.get("VK_KHR_present_wait")),
             "optical_flow": bool(vk_ext.get("VK_NV_optical_flow")),
+            "optical_flow_translation_verified": flow_pass,
+            "optical_flow_probe_status": flow_status,
+            "optical_flow_failed_stage": flow.get("failed_stage"),
+            "fifo_latest_ready_feature": bool(native.get("fifo_latest_ready_feature")),
+            "buffer_marker_advertised": bool(vk_ext.get("VK_AMD_buffer_marker")),
         } if native else None,
         "vulkan_translation_layers": [
             {

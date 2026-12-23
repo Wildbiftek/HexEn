@@ -27,7 +27,43 @@ def shaders(typed=False,fragment=False,ahead=False,prime=False):
     entries = ["vkProxy", "vkFlow", "vkProxyShared"]
     entries.extend(["vs","vkFragment","vkFragmentShared"] if fragment else ["vkResolve","vkResolveShared"])
     if prime:
-        entries.extend(["vkFlowCapture","vkFragmentCapture","vkFlowTiled","vkFragmentTiled","vkFlowCaptureTiled","vkFragmentCaptureTiled"])
+        subprocess.run([compiler,"-V","--target-env","vulkan1.2","-DHEXEN_BOX_PROXY",
+                        "--vn","boxProxy_spv",ROOT/"tests/qcom_box_filter.comp",
+                        "-o",directory/"boxProxy.hpp"],check=True,timeout=30)
+        for name, flags in (("warpPyramid",["-DLUMA","-DPYRAMID"]),
+                            ("warpSeeds",["-DMATCH","-DGATHER","-DFIELD_SEED"]),
+                            ("warpAdaptive",["-DMATCH","-DGATHER","-DFIELD","-DADAPTIVE"]),
+                            ("warpField",["-DMATCH","-DGATHER","-DFIELD"]),
+                            ("warpFieldPrecheck",["-DPRECHECK","-DSUPPORT_AUDIT","-DFIELD","-DPROJECTION"]),
+                            ("warpFieldAudit",["-DLIVE_WARP","-DSUPPORT_AUDIT","-DFIELD","-DPROJECTION"]),
+                            ("warpCompactCheck",["-DPRECHECK","-DCHECK_WARP","-DSUPPORT_AUDIT"]),
+                            ("warpFieldCheck",["-DLIVE_WARP","-DCHECK_WARP","-DFIELD","-DPROJECTION"]),
+                            ("warpFieldApproved",["-DFIELD","-DPROJECTION"]),
+                            ("warpCapture",["-DCAPTURE_GUIDE"]),
+                            ("warpCapturePyramid",["-DCAPTURE_GUIDE","-DPYRAMID"]),
+                            ("warpReduce",["-DMATCH","-DREDUCE_CAMERA"]),
+                            ("warpGuided",["-DMATCH","-DGATHER","-DGUIDED"]),
+                            ("warpCamera",["-DMATCH","-DCAMERA"]),
+                            ("warpTraceSearch",["-DMATCH","-DGATHER","-DPAIR_TRACE"]),
+                            ("warpTraceCoarse",["-DMATCH","-DGATHER","-DCOARSE","-DPAIR_TRACE"]),
+                            ("warpTraceRecenter",["-DMATCH","-DGATHER","-DRECENTER","-DPAIR_TRACE"]),
+                            ("warpCoarse",["-DMATCH","-DGATHER","-DCOARSE"]),
+                            ("warpRecenter",["-DMATCH","-DGATHER","-DRECENTER"]),
+                            ("warpWideAudit",["-DPRECHECK","-DSUPPORT_AUDIT","-DWIDE_FIELD"]),
+                            ("warpGuide",["-DLUMA"]),("warpSearch",["-DMATCH","-DGATHER"]),
+                            ("warpSearchPatch",["-DMATCH","-DGATHER","-DCACHE_PATCH"]),
+                            ("warpPrecheckAudit",["-DPRECHECK","-DSUPPORT_AUDIT"]),
+                            ("warpOutputAudit",["-DLIVE_WARP","-DSUPPORT_AUDIT"]),
+                            ("warpPrecheck",["-DPRECHECK"]),("warpApproved",[]),
+                            ("warpOutput",["-DLIVE_WARP"]),("warpCheck",["-DLIVE_WARP","-DCHECK_WARP"])):
+            variants=[(name,flags)]
+            if "-DPROJECTION" in flags:
+                variants.append((name.replace("warpField","warpCubic"),[*flags,"-DBOUNDED_CUBIC"]))
+            for entry,options in variants:
+                subprocess.run([compiler,"-V","--target-env","vulkan1.2",*options,
+                                "--vn",entry+"_spv",ROOT/"native/qcom_framewarp.comp",
+                                "-o",directory/(entry+".hpp")],check=True,timeout=30)
+        entries.extend(["vkFlowCapture","vkFragmentCapture","vkFlowTiled","vkFragmentTiled","vkFlowCaptureTiled","vkFragmentCaptureTiled","vkFragmentHistoryTiled","vkFragmentPairHistoryTiled"])
         for name, flags in (("shadowLuma",["-DMAKE_LUMA"]),("shadowMatch",[]),("shadowWindow",["-DSHADOW_WINDOW"]),
                             ("shadowLumaTile",["-DMAKE_LUMA","-DSHADOW_HPM"]),
                             ("shadowMatchTile",["-DSHADOW_HPM"])):
@@ -36,11 +72,15 @@ def shaders(typed=False,fragment=False,ahead=False,prime=False):
                             "-o",directory/(name+".hpp")],check=True,timeout=30)
     for name in entries:
         entry = name
-        for suffix in ("Tiled","Capture","Shared"):
+        for suffix in ("Tiled","History","Pair","Capture","Shared"):
             entry = entry.removesuffix(suffix)
         flags = ["-DHEXEN_VK_SHARED"] if entry != name else []
         if "Tiled" in name:
             flags.append("-DHEXEN_VK_TILED")
+        if "Pair" in name:
+            flags.append("-DHEXEN_VK_PAIR")
+        if "History" in name:
+            flags.append("-DHEXEN_VK_HISTORY")
         if "Capture" in name:
             flags.append("-DHEXEN_VK_CAPTURE")
         stage="comp"

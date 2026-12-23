@@ -1,6 +1,8 @@
 # HexEn cooperative rendering for DX12 games
 
-This experimental add-on runs in **x64 DirectX 12 games that already support ReShade with full add-on support**. Use the r21 source player on Windows ARM64. The released r20 player does not send the activation signal. The add-on does not require weights, Python or a Vulkan SDK.
+This experimental add-on targets **x64 DirectX 12 games that already support ReShade with full add-on support**. The add-on does not require weights, Python or a Vulkan SDK.
+
+**Clair Obscur on Snapdragon X2, Windows ARM64** — avoid the ReShade 6.9.1 integration. The game crashed at launch twice in the ReShade runtime before the log showed HexEn loading. Selecting Off cannot prevent a runtime crash at game startup. Use the external player alone. See the [r24 trial](R24_COOPERATION.md).
 
 ## Try it
 
@@ -35,7 +37,7 @@ The add-on follows the presenting direct queue. ReShade reports each list before
 
 A short, session-local shared memory lease is scoped to the window and its process. It contains a mode, heartbeat and numeric counters. Game surfaces, input and neural weights stay outside this link. Loss of focus or pausing disarms pacing. If the player disappears, the heartbeat expires after 750 ms. A timer expiry resumes normal submission. Windows can schedule the waiting thread later than requested. Wait budgets do not guarantee a deadline. Rendering can still stall because the GPU is shared.
 
-For scripted runs, pass `--cooperative-rendering off|observe|limit|adaptive` to HexEn. The session log's `cooperative` section records frames, observed calls (groups), signals, waits, expired budgets (timeouts), elapsed wait time in microseconds, idle observations and faults. A budget expiry is distinct from a dropped frame. Empty counters indicate no participating window.
+For scripted runs, pass `--cooperative-rendering off|observe|limit|adaptive|align|local` to HexEn. The session log's `cooperative` section records frames, observed calls (groups), signals, waits, expired budgets (timeouts), elapsed wait time in microseconds, idle observations and faults. A budget expiry is distinct from a dropped frame. Local never opens a game link.
 
 ## Build from source
 

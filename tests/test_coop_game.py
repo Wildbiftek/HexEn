@@ -1,9 +1,18 @@
 """Policy checks independent of Windows and local game installations."""
 import unittest
-from scripts.coop_game import TRIALS, check_lease
+from scripts.coop_game import TRIALS, check_lease, near_misses
 
 
 class CooperativeGame(unittest.TestCase):
+    def test_near_miss_requires_work_in_flight_and_known_successor(self):
+        def sample(pick,seq,start,end,used=True):
+            return [0,pick,seq,0,0,start,0,end,0,used]
+        pair=[sample(20,1,2,19),sample(40,1,2,19)]
+        self.assertEqual(near_misses(pair+[sample(60,2,24,42)],3.8),dict(repeated=1,near=1))
+        for row in (sample(60,2,24,45),sample(60,2,41,42),sample(60,3,24,42),
+                    sample(60,2,24,42,False),sample(60,2,24,39)):
+            self.assertEqual(near_misses(pair+[row],3.8)["near"],0)
+
     def test_alignment(self):
         row=dict(policy=5,checks=10,hits=8,crossed=0,latch_ms=15,requested_ms=20)
         check_lease(row,"local")

@@ -16,6 +16,304 @@ class AsyncDuels(unittest.TestCase):
                         swap_chain_index="1",dropped="0",present_mode="8",
                         until_displayed_ms="12.5") for t,_ in self.calls]
 
+    def test_motion_admission_does_not_credit_unscored_skips(self):
+        from scripts.async_duel_report import motion_admission
+        rows=[[16,12,8,1,1,2],[0,0,0,0,0,8],[1,1,1,0,1,2],[64,64,64,1,0,1],
+              [2,1,0,0,-1,8],[12,4,3,1,-2,3]]
+        history=dict(suitability=rows,unknown=1,starts=6,idle_history=3,history_us=7,motion_probes=2)
+        observe=dict(history,suitability=rows[:4]+rows[-1:],idle_history=0,history_us=0,motion_probes=0)
+        stats=motion_admission(observe,1)
+        for key in ("pass","reject","miss","false_alarm","pending","unknown"):
+            self.assertEqual(stats[key],1)
+        self.assertEqual(stats["skipped"],0)
+        active=dict(history,suitability=rows[:1]+rows[3:],starts=4)
+        stats=motion_admission(active,3)
+        self.assertEqual((stats["skipped"],stats["reject"],stats["miss"]),(1,0,0))
+        for policy,bad in ((1,active),(2,active),(3,dict(active,starts=7)),(2,observe),
+                           (3,dict(active,motion_probes=5)),(3,dict(active,history_us=-1)),
+                           (3,dict(active,suitability=active["suitability"][:-1]+[[2,4,0,1,1,5]]))):
+            with self.assertRaises(ValueError):
+                motion_admission(bad,policy)
+
+    def test_consensus_uses_two_intervals_and_separates_skipped_candidates(self):
+        from scripts.async_duel_report import motion_admission
+        sample=[80,40,10,1,1,25,4,3]
+        other=[60,20,10,0,0,50,3,1]
+        history=dict(suitability=[sample,other],unknown=0,starts=2,idle_history=0,history_us=0,motion_probes=0)
+        agreement=motion_admission(history,4)["agreement"]
+        self.assertEqual(agreement["spatial"]["pass"],[0,0,0,0,1])
+        self.assertEqual(agreement["temporal"]["fail"],[0,1,0,0,0])
+        skipped=other[:4]+[-1]+other[5:]
+        active=dict(history,starts=1,suitability=[sample,skipped])
+        stats=motion_admission(active,5)
+        self.assertEqual(stats["agreement"]["temporal"]["skipped"],[0,1,0,0,0])
+        self.assertEqual(stats["reject"],0)
+        for invalid in ([],[1,2],[5,1],[3,-1],[3,2.5],[2,1,1]):
+            with self.assertRaises(ValueError):
+                motion_admission(dict(history,suitability=[sample,other[:6]+invalid]),4)
+        with self.assertRaises(ValueError):
+            motion_admission(active,4)
+        with self.assertRaises(ValueError):
+            motion_admission(dict(active,suitability=[sample,skipped[:6]+[3,2]]),5)
+
+    def test_motion_support_timing_excludes_skips_and_ambiguous_markers(self):
+        from scripts.async_duel_report import motion_admission
+        valid=[80,40,10,1,1,25,4,3]
+        skip=[60,20,10,0,-1,50,3,1]
+        history=dict(suitability=[valid,skip,valid,valid],unknown=0,starts=3,idle_history=0,
+                     history_us=0,motion_probes=0,timing=[[1,6,1,8,.1,5,2,1],[4,1,6,8,.1,5,2,1],
+                                                          [5,5,1,8,.1,5,2,1]])
+        self.assertEqual(motion_admission(history,5)["support_timing"],
+                         dict(ready=0,expired=3,interrupted=0,queued_late=1,finished_late=1))
+        history["timing"].pop()
+        self.assertIsNone(motion_admission(history,5)["support_timing"])
+
+    def test_randomized_three_way_blocks(self):
+        from scripts.async_schedules import randomized_blocks
+        for seed in range(12):
+            a,b=randomized_blocks(["a","b","c"],seed)
+            self.assertEqual([a,b],randomized_blocks(["a","b","c"],seed))
+            self.assertEqual(sorted(a),sorted(b))
+            self.assertNotEqual(a[-1],b[0])
+            self.assertTrue(all(x!=y for x,y in zip(a,b)))
+        with self.assertRaises(ValueError):
+            randomized_blocks(["a","b","a"],42)
+
+    def test_paired_field_diagnostics(self):
+        from scripts.async_duel_report import field_comparison
+        def votes(i,approved):
+            n=12 if approved else 2
+            return [i,1024,48,40,n,n,n,n,0,0,0,2]
+        h=dict(support=[votes(i,i%2) for i in range(4)],
+               original=[votes(i,i>=2) for i in range(4)],
+               timing=[[i,0,1,1,0,0,0,0] for i in range(4)],
+               stages=[[i,1,1,i%2] for i in range(4)])
+        self.assertEqual(field_comparison(h),dict(both=1,neither=1,compact_only=1,regional_only=1,
+                         attempts=4,regional_votes=28,compact_votes=28))
+        h["original"][0][0]=4
+        with self.assertRaises(ValueError):
+            field_comparison(h)
+        h["original"].pop(0)
+        with self.assertRaises(ValueError):
+            field_comparison(h)
+
+    def test_camera_guidance_only_counts_wide_approved_and_timely(self):
+        from scripts.async_duel_report import camera_guidance
+        h=dict(camera=[[i,3,80,55,50,4,dx,0,0,1] for i,dx in enumerate([8,10,-40,64])],
+               stages=[[i,1,1,int(i!=2)] for i in range(4)],
+               timing=[[i,1,2,3,.01,8,3,int(i==1)] for i in range(4)])
+        self.assertEqual(camera_guidance(h),dict(attempts=4,enhanced=4,confident=4,
+                         guided=3,outside=2,guided_pass=2,guided_ready=1))
+        for col,value in ((0,4),(1,5),(4,5),(5,2),(6,129),(7,-49),(9,0)):
+            row=h["camera"][0]
+            h["camera"][0]=row.copy()
+            h["camera"][0][col]=value
+            with self.assertRaises(ValueError):
+                camera_guidance(h)
+            h["camera"][0]=row
+        h["camera"].pop()
+        with self.assertRaises(ValueError):
+            camera_guidance(h)
+
+    def test_known_camera_direction_and_local_distractor(self):
+        row=[1,3,96,96,96,4,-40,0,0,1]
+        h=dict(camera=[row],original_camera=[row.copy()])
+        async_duel.check_camera_fixture(h,17)
+        for load in (11,14,18):
+            with self.assertRaises(ValueError):
+                async_duel.check_camera_fixture(h,load)
+        row[6]=8
+        with self.assertRaises(ValueError):
+            async_duel.check_camera_fixture(h,17)
+
+    def test_paired_motion_excludes_partial_enhancement_and_checks_counts(self):
+        from scripts.async_duel_report import paired_motion
+        from copy import deepcopy
+        rows=[[i,64,4,4,4,4,4,4,4,0,0,2] for i in (1,2)]
+        raw=[[i,64,4,4,4,4,3,3,4,0,0,2] for i in (1,2)]
+        reasons=[[i,4,60]+[0]*13+[60]+[0]*5 for i in (1,2)]
+        camera=[[i,i+1,36,32,24,4,-40,0,0,1] for i in (1,2)]
+        h=dict(support=rows,hierarchy=rows,reasons=reasons,camera=camera,
+               original=raw,original_wide=raw,original_reasons=reasons,original_camera=camera,
+               stages=[[i,0,1,1] for i in (1,2)],timing=[[i,0,1,2,.01,8,3,0] for i in (1,2)])
+        result=paired_motion(h)
+        self.assertEqual(result["totals"],dict(attempts=2,paired=1,original_only=0,
+                                              enhanced_only=1,both_camera=1,agree=1))
+        self.assertEqual(result["original"]["outside"],1)
+        self.assertEqual(result["enhanced"]["wide_small_seed"],60)
+        swap=dict(h,original=rows,original_wide=rows,support=raw,hierarchy=raw,
+                  stages=[[i,0,1,0] for i in (1,2)])
+        for code,key in enumerate(("original_ready","original_expired","original_interrupted")):
+            swap["timing"][1][-1]=code
+            self.assertEqual(paired_motion(swap)["totals"][key],1)
+        for field,index in (("original_camera",0),("camera",4),("reasons",2),("original_reasons",16)):
+            bad=deepcopy(h)
+            bad[field]=deepcopy(bad[field])
+            bad[field][1][index]=0
+            with self.assertRaises(ValueError):
+                paired_motion(bad)
+
+    def test_hierarchy_scores_only_new_same_frame_support(self):
+        from scripts.async_duel_report import hierarchy_shadow
+        samples=[[i,400,15,14,10,11,8,4,10,2,0,2] for i in range(1,4)]
+        wide=[[i,400,40,30,24,25,18,13,24,3,15,2] for i in range(1,4)]
+        h=dict(support=samples,hierarchy=wide,stages=[[i,0,1,0] for i in range(1,4)],
+               timing=[[i,0,1,2,.01,8,3,i-1] for i in range(1,4)])
+        c=hierarchy_shadow(h)["counts"]
+        self.assertEqual([c[k] for k in ("attempts","original","candidate","ready","expired","interrupted")],
+                         [3,0,3,1,1,1])
+        self.assertEqual([c[k] for k in ("matches","strong","exact","changed")],[75,48,42,30])
+        wide[1][6]=7
+        with self.assertRaises(ValueError):
+            hierarchy_shadow(h)
+        wide.pop()
+        with self.assertRaises(ValueError):
+            hierarchy_shadow(h)
+
+    def test_motion_support_agrees_with_both_gpu_acceptance_rules(self):
+        from scripts.async_duel_report import warp_support
+        h=dict(support=[[1,400,32,25,19,22,12,12,16,4,1,2],
+                        [2,400,40,29,23,26,20,8,20,2,4,3],
+                        [3,400,50,45,30,37,19,11,14,12,0,0]],
+               timing=[[n,0,1,2,.01,8,3,int(n==2)] for n in range(1,4)],
+               stages=[[n,0,1,int(n!=3)] for n in range(1,4)])
+        stats=warp_support(h)
+        self.assertEqual(stats["pass"]["attempts"],2)
+        self.assertEqual(stats["pass"]["ready"],1)
+        self.assertEqual(stats["reject"]["forced"],1)
+        self.assertEqual(stats["reject"]["near_pct"],9.25)
+        self.assertEqual(stats["reject"]["possible_ready"],1)
+        h["support"][2][5]=30
+        self.assertEqual(warp_support(h)["reject"]["possible_ready"],0)
+        h["support"][2][7]=12
+        with self.assertRaises(ValueError):
+            warp_support(h)
+        h["support"].pop()
+        with self.assertRaises(ValueError):
+            warp_support(h)
+
+    def test_real_draw_scoring_uses_only_actual_submissions(self):
+        from scripts.async_duel_report import warp_draw
+        h=dict(draws=[[1,1,2,.5,8,3,0],[2,10,3,1,5,7,1],[3,3,3,1,6,4,3],
+                      [4,1,2,.2,-.1,2,4],[5,-1,-1,-1,6,0,-1]],
+               starts=3,timing=[[1,.3,1,2,.1,7,3,0],[2,6,2,9,.1,4,3,1]],
+               predictions=[[1,1,.1,.5,15,20]])
+        c=warp_draw(h,1)["counts"]
+        self.assertEqual([c[k] for k in ("allow_ready","allow_fills","risk_expired","unknown_missing",
+                                         "source","deadline")],[1]*6)
+        with self.assertRaises(ValueError):
+            warp_draw(h,2)
+        h["draws"][1][-1]=2
+        with self.assertRaises(ValueError):
+            warp_draw(h,2)
+        h.update(starts=2,timing=h["timing"][:1])
+        self.assertEqual(warp_draw(h,2)["counts"]["veto"],1)
+        h["draws"][0][1]=-2
+        with self.assertRaises(ValueError):
+            warp_draw(h,2)
+
+    def test_draw_budget_rejects_stale_or_unmatched_measurements(self):
+        from scripts.async_duel_report import warp_draw
+        h=dict(draws=[[3,13,1,.5,8,10,1],[8,10,1,1,12,10,0]],starts=2,
+               timing=[[3,14,2,17,.01,8,3,1],[8,1,2,4,.01,12,3,0]],predictions=[])
+        self.assertEqual(warp_draw(h,3)["counts"]["risk_expired"],1)
+        h["timing"][0][0]=4
+        with self.assertRaises(ValueError):
+            warp_draw(h,3)
+        h["timing"]=h["timing"][1:]
+        h["starts"]=1
+        h["draws"][0][-1]=2
+        self.assertEqual(warp_draw(h,4)["counts"]["veto"],1)
+        with self.assertRaises(ValueError):
+            warp_draw(h,3)
+
+    def test_queue_probe_only_scores_matched_submissions(self):
+        from scripts.async_duel_report import warp_probe
+        h=dict(queue_probes=[[1,7,25,.5,.4,0],[2,8,40,1,9,1],[3,10,12,1,2,3],
+                             [4,1,20,2,-1,4],[5,5,20,.3,-2,5]],
+               probe_busy=0,probe_bypass=0,starts=2,
+               timing=[[1,.4,1,2,.1,5,3,0],[2,7,2,10,.1,6,3,1]],predictions=[[1,1,.1,.5,15,20]])
+        r=warp_probe(h,5)
+        self.assertEqual((r["invalid"],r["unretired"],r["motion"],r["source"],r["deadline"]),(1,1,1,1,1))
+        self.assertEqual(r["scored"]["pending"]["queued_late"],1)
+        self.assertEqual(r["scored"]["clear"]["submitted_fill"],1)
+        with self.assertRaises(ValueError):
+            warp_probe(h,2)
+        h["queue_probes"][1][-1]=2
+        with self.assertRaises(ValueError):
+            warp_probe(h,4)
+        h.update(starts=1,timing=h["timing"][:1])
+        self.assertEqual(warp_probe(h,4)["veto"],1)
+
+    def test_probe_cancellation_has_no_motion_verdict(self):
+        from scripts.async_duel_report import motion_admission
+        h=dict(suitability=[[30,20,10,1,-3,50,3,2],[30,20,10,1,1,50,3,2]],
+               unknown=0,starts=1,idle_history=0,history_us=0,motion_probes=0,
+               queue_probes=[[1,7,25,1,2,2]],timing=[[2,.4,1,2,.1,5,3,0]])
+        score=motion_admission(h,6)
+        self.assertEqual((score["canceled"],score["skipped"],score["support_timing"]["ready"]),(1,0,1))
+        with self.assertRaises(ValueError):
+            motion_admission(h,5)
+
+    def test_stage_profile_joins_expired_work_and_distinguishes_indirect_veto(self):
+        from scripts.async_duel_report import warp_stages
+        rows=[[1,0,1,0,1,2,1,0,0],[2,1,2,1,1,2,1,4,0],[3,0,0,1,1,2,0,5,0]]
+        timing=[[1,7,4,12,.1,5,3,1],[2,1,8,10,.1,6,3,1],[3,1,8,10,.1,4,3,1]]
+        result=warp_stages(dict(stages=rows,timing=timing))
+        self.assertEqual(result["missed"],dict(queue=1,resolve=1,uncertain=1))
+        self.assertEqual(result["supported_missed"],dict(resolve=1,uncertain=1))
+        self.assertEqual(result["groups"]["veto"]["n"],1)
+        self.assertEqual(result["groups"]["rebuild"]["n"],2)
+        self.assertEqual(result["longest"][0]["frame"],2)
+        for invalid in (rows[:-1],rows[::-1],[rows[0][:3]+[1]+rows[0][4:]]+rows[1:]):
+            with self.assertRaises(ValueError):
+                warp_stages(dict(stages=invalid,timing=timing))
+        timing[0][1]=-1
+        rows[1][-1]=500
+        self.assertEqual(warp_stages(dict(stages=rows,timing=timing))["invalid"],2)
+
+    def test_warp_residence_includes_misses_without_counting_host_polling(self):
+        from scripts.async_duel_report import warp_residence
+        rows=[[1,.5,2,3,.01,7,4,0],[4,22,3,55,.01,15,4,1],
+              [6,2,4,300,.02,9,4,2],[7,-1,3,8,.4,12,4,0]]
+        result=warp_residence(dict(starts=5,timing=rows))
+        self.assertEqual((result["invalid"],result["missing"]),(1,1))
+        self.assertEqual(result["all"]["total_ms"]["p50"],6)
+        self.assertEqual(result["expired"]["queue_over_budget"],1)
+        self.assertEqual(result["interrupted"]["total_ms"]["p50"],6)
+        for bad in (rows[::-1],[[1,9,3,2,.01,9,4,0]],[[1,float("nan"),1,3,0,9,4,0]]):
+            with self.assertRaises(ValueError):
+                warp_residence(dict(starts=5,timing=bad))
+
+    def test_pending_warp_is_not_an_expired_dispatch(self):
+        from scripts.async_duel_report import warp_attempts
+        history=dict(starts=10,busy=7,late=8,static=1,predictions=[[],[],[]],
+                     gates=dict(draw_wait=3,acquire=1,deadline=2,retirement=1,warp_wait=8,regional=1))
+        self.assertEqual(warp_attempts(history),dict(pending=3,expired=5,interrupted=2,completed=3))
+        for field,value in (("busy",2),("late",7),("starts",7),("static",3)):
+            with self.assertRaises(ValueError):
+                warp_attempts(dict(history,**{field:value}))
+
+    def test_warp_counts_only_confirmed_and_ordered_display_events(self):
+        from scripts.async_duel_report import warp_display
+        fills=[[i+1,2,.6,.5,t+50,t+60] for i,(t,_) in enumerate(self.calls)]
+        rows=self.rows+[dict(self.rows[0],present_start_qpc=str(row[4]+4)) for row in fills]
+        def report():
+            return warp_display(self.calls,fills,rows,1000,0,4000,20,4)
+        ok=report()
+        self.assertEqual((ok["real"],ok["fills"],ok["displayed_hz"]),(40,40,20))
+        self.assertEqual(ok["soc_mj_per_display"],250)
+        self.assertEqual(ok["gaps_ms"]["p95"],50)
+        self.assertEqual(ok["bursts"],dict(intervals=79,short=0,long=0,paired=0))
+        rows[-1]["dropped"]="1"
+        self.assertIsNone(report()["soc_mj_per_display"])
+        self.assertIsNone(report()["bursts"])
+        rows.pop()
+        self.assertFalse(report()["qualified"])
+        fills[0][4]=5
+        with self.assertRaises(ValueError):
+            report()
+
     def test_bridge_timeline_distinguishes_queue_and_readback(self):
         from scripts.async_duel_report import dx_proxy_stages
         row=[1,1.25,1.5,17,1,2]
@@ -217,6 +515,9 @@ class AsyncDuels(unittest.TestCase):
         self.assertEqual(pooled()["timed_hz"],8)
         self.assertEqual(pooled()["enhanced_pct"],80)
         self.assertEqual(pooled()["long"],2)
+        for mode in ("zero-compute-queue-fill","zero-compute-precheck-fill","zero-compute-precheck-fill-eco"):
+            with patch.dict(last,mode=mode,warp_display=dict(qualified=False)):
+                self.assertFalse(pooled()["qualified"])
         for bad in (dict(timed=39),dict(modes={"1":40}),dict(flagged=1)):
             with patch.dict(last["events"],bad):
                 self.assertEqual(pooled(),{"qualified":False})
@@ -245,6 +546,126 @@ class AsyncDuels(unittest.TestCase):
                  wgc_buffers=3,live_stages_ms={"capture_buffers":3})
         self.assertIsNone(pacing_stats(dict(row,vk_pre=True),"zero-compute-pre"))
         self.assertIsNone(pacing_stats(dict(row,vk_ring=True),"zero-compute-ring"))
+        warp=dict(copies=0,history_draws=70,skipped=20,history_checks=0,predictions=[])
+        dual=dict(row,vk_ring=True,vk_host=True,vk_tiled=True,vk_warp=1,vk_history_target=True,
+                  hybrid=dict(hybrid,vk_warp=warp,vk_gate=dict(gate,host_ms=1,grid_upload=50)))
+        self.assertIsNone(pacing_stats(dual,"zero-compute-target-shadow"))
+        self.assertIsNone(pacing_stats(dict(dual,vk_warp=2),"zero-compute-target-fill"))
+        gates=dict(clock=0,cadence=5,jitter=3,arrival=4,delay=0,fence=6,warmup=0,cooldown=2)
+        def variable(**changes):
+            data=dict(warp,starts=1,gates=gates,plan=[[40,30,39,.375,15]])
+            data.update(changes)
+            return dict(dual,vk_variable=True,hybrid=dict(dual["hybrid"],vk_warp=data))
+        self.assertIsNone(pacing_stats(variable(),"zero-compute-variable-shadow"))
+        self.assertIsNone(pacing_stats(dict(variable(),vk_warp=2),"zero-compute-variable-fill"))
+        timed=dict(variable(),vk_warp=2,vk_warp_queue=1)
+        scheduled=dict(timed,vk_warp_queue=2)
+        def precheck(**updates):
+            counters=dict(avoided=1,audits=0,prechecks=1,timing=[[1,.5,2,3,.01,7,4,0]])
+            counters.update(updates)
+            return dict(variable(**counters),vk_warp=2,vk_warp_queue=3)
+        for i,suffix in enumerate(("observe","gate","idle","consensus-observe","consensus","coordinated"),1):
+            route="zero-compute-motion-"+suffix+"-fill"
+            self.assertIsNone(pacing_stats(dict(precheck(),vk_warp_predict=i),route))
+            with self.assertRaises(ValueError):
+                pacing_stats(precheck(),route)
+        shadow=dict(precheck(stages=[[1,0,1,0,.1,.3,.1,0,0]]),vk_warp_predict=6,
+                    vk_warp_stages=True,vk_warp_support=True,vk_warp_hierarchy=True)
+        self.assertIsNone(pacing_stats(shadow,"zero-compute-hierarchy-shadow-fill"))
+        capture=dict(shadow,vk_warp_hierarchy=False,vk_warp_capture=True)
+        with self.assertRaises(ValueError):
+            pacing_stats(capture,"zero-compute-capture-guide-fill")
+        data=capture["hybrid"]["vk_warp"]
+        capture["hybrid"]=dict(capture["hybrid"],vk_warp=dict(data,capture_guides=data["history_draws"]))
+        self.assertIsNone(pacing_stats(capture,"zero-compute-capture-guide-fill"))
+        field=dict(capture,vk_warp_field=True)
+        with self.assertRaises(ValueError):
+            pacing_stats(field,"zero-compute-field-fill")
+        field["hybrid"]=dict(capture["hybrid"],vk_warp=dict(capture["hybrid"]["vk_warp"],capture_fields=2))
+        self.assertIsNone(pacing_stats(field,"zero-compute-field-fill"))
+        combined=dict(field,vk_field_adaptive=True,vk_field_cubic=True,vk_field_box=True)
+        for suffix in ("","-eco"):
+            self.assertIsNone(pacing_stats(combined,"zero-compute-field-combined-fill"+suffix))
+        for suffix,flags in (("box",dict(vk_field_box=True)),
+                             ("adaptive",dict(vk_field_adaptive=True)),
+                             ("cubic",dict(vk_field_cubic=True)),
+                             ("adaptive-cubic",dict(vk_field_cubic=True,vk_field_adaptive=True)),
+                             ("adaptive-compare",dict(vk_field_compare=True,vk_field_adaptive=True))):
+            mode=f"zero-compute-field-{suffix}-fill"
+            self.assertIsNone(pacing_stats(dict(field,**flags),mode))
+            with self.assertRaises(ValueError):
+                pacing_stats(field,mode)
+        with self.assertRaises(ValueError):
+            pacing_stats(field,"zero-compute-field-latest-fill")
+        self.assertIsNone(pacing_stats(dict(field,vk_latest_ready=True),"zero-compute-field-latest-fill"))
+        lazy=dict(field,vk_field_lazy=True)
+        data=dict(field["hybrid"]["vk_warp"],field_chances=2,capture_fields=0)
+        data["field_deferred"]=data["starts"]
+        lazy["hybrid"]=dict(field["hybrid"],vk_warp=data)
+        self.assertIsNone(pacing_stats(lazy,"zero-compute-field-lazy-fill"))
+        with self.assertRaises(ValueError):
+            pacing_stats(lazy,"zero-compute-field-smart-fill")
+        data["field_deferred"]-=1
+        with self.assertRaises(ValueError):
+            pacing_stats(lazy,"zero-compute-field-lazy-fill")
+        guided=dict(capture,vk_warp_guided=True)
+        self.assertIsNone(pacing_stats(guided,"zero-compute-camera-guide-fill"))
+        with self.assertRaises(ValueError):
+            pacing_stats(guided,"zero-compute-capture-guide-fill")
+        with self.assertRaises(ValueError):
+            pacing_stats(capture,"zero-compute-camera-guide-fill")
+        self.assertIsNone(pacing_stats(dict(shadow,vk_warp_pair=True),"zero-compute-pair-shadow-fill"))
+        with self.assertRaises(ValueError):
+            pacing_stats(shadow,"zero-compute-pair-shadow-fill")
+        with self.assertRaises(ValueError):
+            pacing_stats(shadow,"zero-compute-motion-coordinated-support-fill")
+        for policy,suffix in enumerate(("observe","gate","budget-observe","budget-gate"),1):
+            trial=dict(precheck(),vk_warp_predict=6,vk_warp_draw=policy)
+            self.assertIsNone(pacing_stats(trial,"zero-compute-draw-"+suffix+"-fill"))
+            with self.assertRaises(ValueError):
+                pacing_stats(trial,"zero-compute-motion-coordinated-fill")
+        for policy,suffix in enumerate(("observe","gate","adaptive","early","early-observe"),1):
+            trial=dict(precheck(),vk_warp_predict=6,vk_warp_probe=policy)
+            self.assertIsNone(pacing_stats(trial,"zero-compute-probe-"+suffix+"-fill"))
+            with self.assertRaises(ValueError):
+                pacing_stats(trial,"zero-compute-motion-coordinated-fill")
+        profiled=dict(precheck(stages=[[1,0,1,0,.1,.3,.1,0,0]]),vk_warp_stages=True)
+        self.assertIsNone(pacing_stats(profiled,"zero-compute-precheck-stages-fill"))
+        with self.assertRaises(ValueError):
+            pacing_stats(profiled,"zero-compute-precheck-fill")
+        suppressed=dict(precheck(gates=dict(gates,cooldown=0),idle_history=1,motion_cooldown=1),vk_warp_predict=6)
+        self.assertIsNone(pacing_stats(suppressed,"zero-compute-motion-coordinated-fill"))
+        self.assertIsNone(pacing_stats(dict(suppressed,vk_warp_patch=True),"zero-compute-motion-coordinated-patch-fill"))
+        with self.assertRaises(ValueError):
+            pacing_stats(suppressed,"zero-compute-motion-coordinated-patch-fill")
+        with self.assertRaises(ValueError):
+            pacing_stats(dict(suppressed,vk_warp_predict=5),"zero-compute-motion-consensus-fill")
+        self.assertIsNone(pacing_stats(precheck(),"zero-compute-precheck-fill"))
+        self.assertIsNone(pacing_stats(precheck(),"zero-compute-precheck-fill-eco"))
+        self.assertIsNone(pacing_stats(precheck(prechecks=0,avoided=0),"zero-compute-precheck-fill"))
+        for bad in (precheck(avoided=2),precheck(audits=1),precheck(timing=[]),scheduled):
+            with self.assertRaises(ValueError):
+                pacing_stats(bad,"zero-compute-precheck-fill")
+        self.assertIsNone(pacing_stats(timed,"zero-compute-timed-fill"))
+        self.assertIsNone(pacing_stats(scheduled,"zero-compute-queue-fill"))
+        self.assertIsNone(pacing_stats(dict(scheduled,vk_warp=1),"zero-compute-queue-shadow"))
+        with self.assertRaises(ValueError):
+            pacing_stats(scheduled,"zero-compute-variable-fill")
+        with self.assertRaises(ValueError):
+            pacing_stats(timed,"zero-compute-queue-fill")
+        for bad in (dual,variable(starts=2),variable(skipped=19,history_draws=71),
+                    variable(plan=[[40,10,30,.5,20]]),variable(plan=[[40,30,30,.5,15]])):
+            with self.assertRaises(ValueError):
+                pacing_stats(bad,"zero-compute-variable-shadow")
+        with self.assertRaises(ValueError):
+            pacing_stats(variable(),"zero-compute-target-shadow")
+        for bad in (dict(copies=1,history_draws=69),dict(skipped=21),dict(history_checks=71),
+                    dict(predictions=[[4,2,.8,.5,5,7]])):
+            with self.assertRaises(ValueError):
+                pacing_stats(dict(dual,hybrid=dict(dual["hybrid"],vk_warp=dict(warp,**bad))),
+                             "zero-compute-target-shadow")
+        with self.assertRaises(ValueError):
+            pacing_stats(dual,"zero-compute-warp-shadow")
         for flags,mode in [({"vk_pre":True},"zero-compute"),({},"zero-compute-one"),
                            ({"vk_ring":True,"vk_tiled":True},"zero-compute-tiled"),
                            ({"vk_fuse":True},"zero-compute-lean")]:

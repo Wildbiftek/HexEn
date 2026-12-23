@@ -70,7 +70,8 @@ def main():
                                          "shell32"], ["-municode"], [out])
     if args.vulkan_include:
         for probe in ("vulkan_surface_probe", "vulkan_flow_probe"):
-            check(f"native/{probe}.cpp", ["user32"], ["-I", args.vulkan_include.resolve()], structured=True)
+            check(f"native/{probe}.cpp", ["user32"], ["-I", args.vulkan_include.resolve()],
+                  arguments=["--isolate"] if probe=="vulkan_flow_probe" else [], structured=True)
     (out/"status.json").write_text(json.dumps(results, indent=2)+"\n", encoding="utf-8")
 
     def _read_optional_json(name):

@@ -2,6 +2,42 @@
 #extension GL_QCOM_image_processing : require
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#ifdef HEXEN_BOX_PROXY
+// Mirror AsyncVk::Frame. Generate both fitted grids directly in the
+// existing mapped proxy buffer. No full-resolution intermediate.
+layout(push_constant) uniform Frame {
+    ivec2 sourceSize, outputSize;
+    int action,hdr; float white; int rounded;
+    vec2 displacement; float gain,weight;
+    ivec2 origin; int lockMode,regional;
+    ivec2 firstGrid,secondGrid;
+    int splitX,splitMode; ivec2 pad;
+} pc;
+layout(binding=6) uniform sampler2D boxImage;
+layout(std430,binding=3) writeonly buffer Output { uvec2 pixels[]; };
+
+void main(){
+    ivec2 id=ivec2(gl_GlobalInvocationID.xy);
+    int stride=max(pc.firstGrid.x,pc.secondGrid.x);
+    if(id.x>=stride || id.y>=pc.firstGrid.y+pc.secondGrid.y) return;
+    int index=id.y*stride+id.x;
+    bool first=id.y<pc.firstGrid.y;
+    ivec2 grid=first?pc.firstGrid:pc.secondGrid;
+    if(id.x>=grid.x){ pixels[index]=uvec2(0); return; }
+    if(!first) id.y-=pc.firstGrid.y;
+    ivec2 fit=min(grid,(pc.sourceSize*grid.yx+pc.sourceSize.yx/2)/pc.sourceSize.yx);
+    ivec2 p=clamp(id-(grid-fit)/2,ivec2(0),fit-1);
+    vec2 box=vec2(pc.sourceSize)/vec2(fit);
+    vec2 uv=(vec2(pc.origin)+(vec2(p)+.5)*box)/vec2(textureSize(boxImage,0));
+    vec3 s=textureBoxFilterQCOM(boxImage,uv,box).rgb;
+    if(pc.hdr!=0){
+        vec3 x=max(s/pc.white,0.);
+        vec3 t=min(x,1.-.0625/max(x-.5,.25));
+        s=min(12.92*t,1.138*sqrt(t)-.138*t);
+    }
+    pixels[index]=uvec2(packHalf2x16(s.xy),packHalf2x16(vec2(s.z,1.)));
+}
+#else
 layout(push_constant) uniform PC {
     uvec2 dst_size;
     vec2 box_size;
@@ -18,3 +54,4 @@ void main() {
     vec4 val = textureBoxFilterQCOM(src_tex, uv, pc.box_size);
     imageStore(dst_img, ivec2(gid), val);
 }
+#endif
