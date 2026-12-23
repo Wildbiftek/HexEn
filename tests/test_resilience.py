@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
 
 from scripts.analyze_resilience_and_thermal import (
     analyze_governor_clock_rows,
@@ -84,6 +89,49 @@ class ResilienceAuditTests(unittest.TestCase):
             self.assertGreaterEqual(out["audit_3a_logs"]["worker_error_hits"], 1)
             self.assertGreaterEqual(out["audit_3a_logs"]["qnn_error_hits"], 1)
             self.assertEqual(out["audit_4a"]["transition_totals"].get("Warm:latency_creep_only"), 1)
+
+    def _compile_and_run_cpp(self, name: str) -> None:
+        compiler = shutil.which("g++" if os.name == "nt" else "c++")
+        if not compiler and os.name == "nt":
+            from scripts.run_universal_overlay import COMPILER
+            compiler = str(COMPILER) if COMPILER.is_file() else None
+        if not compiler:
+            self.skipTest("C++17 compiler unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / (f"{name}.exe" if os.name == "nt" else name)
+            flags = ["-static"] if os.name == "nt" else []
+            subprocess.run(
+                [compiler, "-std=c++17", "-O1", *flags, "-Inative", f"tests/{name}.cpp", "-o", str(exe)],
+                cwd=ROOT, check=True, timeout=120,
+            )
+            subprocess.run([str(exe)], cwd=folder, check=True, timeout=20)
+
+    def test_overlap_recovery_cpp(self) -> None:
+        self._compile_and_run_cpp("overlap_recovery")
+
+    def test_overlay_verify_overlap_recovery(self) -> None:
+        exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"
+        if not exe.is_file():
+            self.skipTest("Overlay executable not built")
+        from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
+        sdk, _ = resolve_runtime_sdk()
+        env = sdk_htp_environment(sdk) if sdk else None
+        with tempfile.TemporaryDirectory() as folder:
+            out_json = Path(folder) / "overlap_rec.json"
+            proc = subprocess.run(
+                [str(exe), "--verify-overlap-recovery", str(out_json)],
+                cwd=ROOT, env=env, capture_output=True, text=True, check=True, timeout=30,
+            )
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(rep["ok"], msg=proc.stdout)
+            self.assertFalse(rep["npu_blamed_dx12"])
+            self.assertTrue(rep["single_suspend"])
+            self.assertTrue(rep["single_recovered"])
+            self.assertLessEqual(rep["retries_executed"], 3)
+            self.assertTrue(rep["settled_dx11"])
+            self.assertTrue(rep["unlock_cleared"])
+            self.assertTrue(rep["resume_cleared"])
+            self.assertEqual(rep["outer_delays_ms"], [250, 500, 1000, 2000, 4000, 5000])
 
 
 if __name__ == "__main__":

@@ -39,9 +39,46 @@
 #include <d3dcompiler.h>
 #include "hybrid_shader.hpp"
 #include "frame_pipeline.hpp"
+#include "overlap_recovery.hpp"
 #include "partition_abort.hpp"
 #include "coop_link.hpp"
 #include "submission_window.hpp"
+
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE 0x02B1
+#endif
+#ifndef WTS_SESSION_LOCK
+#define WTS_SESSION_LOCK 0x7
+#endif
+#ifndef WTS_SESSION_UNLOCK
+#define WTS_SESSION_UNLOCK 0x8
+#endif
+#ifndef NOTIFY_FOR_THIS_SESSION
+#define NOTIFY_FOR_THIS_SESSION 0
+#endif
+#ifndef PBT_APMSUSPEND
+#define PBT_APMSUSPEND 0x0004
+#endif
+#ifndef PBT_APMRESUMESUSPEND
+#define PBT_APMRESUMESUSPEND 0x0007
+#endif
+#ifndef PBT_APMRESUMEAUTOMATIC
+#define PBT_APMRESUMEAUTOMATIC 0x0012
+#endif
+
+static bool wts_register_session_notifications(HWND hwnd, bool enable) {
+    if (!hwnd) return false;
+    static HMODULE wts_mod = LoadLibraryW(L"wtsapi32.dll");
+    if (!wts_mod) return false;
+    using RegFn = BOOL(WINAPI*)(HWND, DWORD);
+    using UnregFn = BOOL(WINAPI*)(HWND);
+    if (enable) {
+        static const auto pReg = reinterpret_cast<RegFn>(GetProcAddress(wts_mod, "WTSRegisterSessionNotification"));
+        return pReg && (pReg(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE);
+    }
+    static const auto pUnreg = reinterpret_cast<UnregFn>(GetProcAddress(wts_mod, "WTSUnRegisterSessionNotification"));
+    return pUnreg && (pUnreg(hwnd) != FALSE);
+}
 #include <dxgi1_6.h>
 #include <dcomp.h>
 #include <roapi.h>
@@ -3111,6 +3148,31 @@ struct OverlayState {
     std::atomic<hexen::Output> output{hexen::Output::Auto};
     std::atomic<bool> opaque_active{false};
     std::atomic<bool> hybrid_active{false}, dx12_active{false}, dx12_failed{false};
+    std::atomic<bool> overlap_recovery_enabled{false};
+    std::atomic<int> inject_overlap_fault_cause{-1};
+    std::atomic<int> inject_overlap_fault_remaining{0};
+    double overlap_retry_base_ms = hexen::resilience::OverlapRecoveryPolicy::kDefaultBaseBackoffMs;
+    std::atomic<bool> overlap_refocus_seen{false};
+    std::atomic<bool> overlap_unlock_resume_req{false};
+    std::atomic<uint64_t> overlap_unlock_events{0};
+    mutable std::mutex overlap_recovery_mu;
+    hexen::resilience::OverlapRecoveryPolicy overlap_recovery_policy;
+
+    bool on_unlock_or_resume_event() {
+        if (!overlap_recovery_enabled.load(std::memory_order_relaxed)) return false;
+        overlap_unlock_events.fetch_add(1, std::memory_order_relaxed);
+        bool retry_allowed = false;
+        {
+            std::lock_guard<std::mutex> lk(overlap_recovery_mu);
+            retry_allowed = overlap_recovery_policy.on_unlock_or_resume(now_ms());
+        }
+        overlap_unlock_resume_req.store(true, std::memory_order_release);
+        if (retry_allowed) {
+            dx12_failed.store(false, std::memory_order_release);
+        }
+        notify_worker();
+        return retry_allowed;
+    }
     bool release_overlap=false;
     int vk_lane=0;
     AsyncVk::Shadow vk_shadow=AsyncVk::Off;
@@ -4053,6 +4115,9 @@ void sync_overlay_window(OverlayState& st) {
     if (!should_show && st.lens_feed.wanted.load()) st.lens_feed.invalidate();
     const bool prev_sc = st.should_capture.exchange(should_show, std::memory_order_acq_rel);
     if (prev_sc != should_show) {
+        if (!prev_sc && should_show && screen && st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+            st.overlap_refocus_seen.store(true, std::memory_order_release);
+        }
         // An Alt+Tab out and back can complete while a present is pending.
         // Require a fresh image before making an opaque surface visible again.
         if ((st.opaque_active || hexen::wants_opaque(st.output.load())) && !should_show) st.invalidate_capture();
@@ -4235,6 +4300,20 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETTINGCHANGE:
             refresh_os_hdr_state(*st, st->tracked_display);
             return 0;
+        case WM_WTSSESSION_CHANGE:
+            if (wp == WTS_SESSION_UNLOCK) {
+                if (st->on_unlock_or_resume_event()) {
+                    st->set_toast("Session unlocked — DX12 Overlap retry ready", 3000.0);
+                }
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                if (st->on_unlock_or_resume_event()) {
+                    st->set_toast("System resumed — DX12 Overlap retry ready", 3000.0);
+                }
+            }
+            return TRUE;
         case WM_HOTKEY: {
             switch (int(wp)) {
                 case HK_TOGGLE: {
@@ -7017,6 +7096,26 @@ struct SessionTelemetry {
               {"checks",midpoint_checks},{"roll_pairs",midpoint_stats.rolls},{"roll_tiles",midpoint_stats.tiles},{"failed",midpoint_errors},{"processing_ms",midpoint_ms}}},
             {"effect_rate",hexen::rate_name(st.effect_rate.load())},{"effect_prediction",st.predict_effect.load()},
             {"presentation",hexen::output_name(st.output.load())},{"dx12_failed",st.dx12_failed.load()},
+            {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
+                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                const auto& p = st.overlap_recovery_policy;
+                return Json{
+                    {"enabled", true},
+                    {"retries_used", p.retries_used},
+                    {"max_retries", p.max_retries},
+                    {"total_faults", p.total_faults},
+                    {"overlap_suspended", p.overlap_suspended},
+                    {"session_dx12_disabled", p.session_dx12_disabled},
+                    {"permanent_dx12_unsupported", p.permanent_dx12_unsupported},
+                    {"overlap_ever_succeeded", p.overlap_ever_succeeded},
+                    {"has_last_cause", p.has_last_cause},
+                    {"last_cause", p.has_last_cause ? Json(hexen::resilience::cause_key(p.last_cause)) : Json(nullptr)},
+                    {"last_error", p.last_error},
+                    {"unlock_resume_resets", p.unlock_resume_resets},
+                    {"unlock_events", st.overlap_unlock_events.load(std::memory_order_relaxed)},
+                    {"consecutive_outer_recoveries", p.consecutive_outer_recoveries},
+                };
+            }() : Json(nullptr)},
             {"renderer_counts",{{"dx12",hybrid.dx12_frames},{"dx11_hybrid",hybrid.frames-hybrid.dx12_frames}}},
             {"hybrid_requested",hexen::wants_gpu(st.output.load())},{"hybrid_check",st.hybrid_check},
             {"camera_fov",st.camera_degrees.load()},{"hybrid_early",st.hybrid_early || hybrid.overlap_frames>0},{"split_proxy",st.split_proxy || hybrid.overlap_frames>0},
@@ -7533,6 +7632,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         bool request_overlap=false;
         bool opaque_failed=false;
         bool waitable_supported=true;
+        {
+            std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+            st.overlap_recovery_policy.base_backoff_ms = st.overlap_retry_base_ms;
+        }
         // Self-healing D3D11 + DirectComposition + Capture loop: survives fullscreen mode switches,
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
@@ -7540,6 +7643,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             request_overlap=overlap;
             st.vk_active=false;
             st.overlap_active=false;
+            bool site_is_dx12_init = false;
+            bool site_is_slot_stall = false;
             try {
                 auto readback=st.base_readback.effective(wants_stall());
                 st.allow_sync_midpoints=hexen::FeatureProfile::sync_midpoints(readback.queue,st.present_mailbox,waitable_supported);
@@ -7554,9 +7659,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 ComPtr<ID3D11Device> device;
                 ComPtr<ID3D11DeviceContext> ctx;
                 ComPtr<ID3D12CommandQueue> direct_capture;
-                if (overlap || (st.vk_on12 && !vk_failed) || (st.direct_wgc && !st.dx12_failed && st.output==hexen::Output::Dx12))
+                if (overlap || (st.vk_on12 && !vk_failed) || (st.direct_wgc && !st.dx12_failed && st.output==hexen::Output::Dx12)) {
+                    site_is_dx12_init = !st.overlap_recovery_policy.overlap_ever_succeeded;
                     Dx12Hybrid::create_capture(device,ctx,direct_capture,st.dx12_high && !st.isolate_queue);
-                else hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                    site_is_dx12_init = false;
+                } else hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                            nullptr, 0, D3D11_SDK_VERSION,
                                            device.GetAddressOf(), nullptr, ctx.GetAddressOf()),
@@ -8012,6 +8119,52 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     midpoint_history.network=active_motion;
                     pipe.alignment.motion=active_motion;
                     st.worker_loop_wakeups.fetch_add(1, std::memory_order_relaxed);
+                    if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                        if (st.overlap_unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
+                            consecutive_recoveries = 0;
+                            if (!overlap && !st.dx12_failed.load(std::memory_order_acquire) &&
+                                wants_stall() && st.release_overlap && hexen::wants_opaque(st.output.load())) {
+                                request_overlap = true;
+                                pipe.flush();
+                                readbacks.invalidate();
+                                if (st.dcomp_ready.exchange(false))
+                                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                                break;
+                            }
+                        }
+                        if (!overlap && st.dx12_failed.load(std::memory_order_acquire) &&
+                            wants_stall() && st.release_overlap && hexen::wants_opaque(st.output.load())) {
+                            bool do_retry = false;
+                            int retry_idx = 0;
+                            int retry_max = 3;
+                            {
+                                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                auto& pol = st.overlap_recovery_policy;
+                                if (pol.overlap_suspended && !pol.session_dx12_disabled && !pol.permanent_dx12_unsupported) {
+                                    hexen::resilience::QuietMomentSignals quiet{
+                                        !st.enabled.load(std::memory_order_relaxed),
+                                        st.overlap_refocus_seen.load(std::memory_order_relaxed),
+                                        st.target_generation.load(std::memory_order_relaxed) != pol.generation_at_suspend,
+                                    };
+                                    do_retry = pol.try_begin_retry(now_ms(), quiet);
+                                    retry_idx = pol.retries_used;
+                                    retry_max = pol.max_retries;
+                                }
+                            }
+                            if (do_retry) {
+                                st.overlap_refocus_seen.store(false, std::memory_order_release);
+                                st.dx12_failed.store(false, std::memory_order_release);
+                                request_overlap = true;
+                                st.set_toast("Retrying DX12 Overlap (" + std::to_string(retry_idx) + "/" +
+                                             std::to_string(retry_max) + ")", 2800.0);
+                                pipe.flush();
+                                readbacks.invalidate();
+                                if (st.dcomp_ready.exchange(false))
+                                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                                break;
+                            }
+                        }
+                    }
                     if (overlap && (st.sync_mode || !st.native_mode || st.monitor_mode ||
                         !hexen::wants_opaque(st.output.load()) || st.output==hexen::Output::Dx11 ||
                         !wants_stall() || st.dx12_failed)) request_overlap=false;
@@ -8469,13 +8622,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             ov_shadow.slot_free = true;
                             ov_shadow.slot_free_ms = now_ms();
                         }
-                        if (overlap && admission.strict && !admission.event)
+                        if (overlap && admission.strict && !admission.event) {
+                            site_is_slot_stall = true;
                             throw std::runtime_error("DX12 presentation lost its wait handle");
+                        }
                         if (admission.strict && admission.event && !admission.admitted) {
                             ++sess_tel.hybrid.balance.withheld;
                             // A permanently silent handle must not strand a player.
-                            if (overlap && ++admission.stalled_slices>=3)
+                            if (overlap && ++admission.stalled_slices>=3) {
+                                site_is_slot_stall = true;
                                 throw std::runtime_error("DX12 presentation stalled");
+                            }
                             if (dx12->selection)
                                 dx12->router.admission(sess_tel.admission.timeouts,*dx12->selection,now_ms());
                             continue;
@@ -9209,9 +9366,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 dx12->trace->init(*dx12,device.Get(),sess_tel.hybrid.queue_rows,st.dispatch_probe);
                                             }
                                         } catch(const std::exception& ex) {
-                                            if (overlap) throw;
-                                            st.dx12_failed=true;
-                                            st.set_toast("DX12 unavailable • using DX11",4000);
+                                            if (overlap) {
+                                                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                                site_is_dx12_init = !st.overlap_recovery_policy.overlap_ever_succeeded;
+                                                throw;
+                                            }
+                                            if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                                                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                                const auto cause = hexen::resilience::classify_failure(
+                                                    ex.what(), false, !st.overlap_recovery_policy.overlap_ever_succeeded, false, false);
+                                                if (st.overlap_recovery_policy.record_fault(cause, ex.what(), now_ms(), gen)) {
+                                                    st.dx12_failed = true;
+                                                    st.set_toast(st.overlap_recovery_policy.panel_reason_text(), 4000);
+                                                }
+                                            } else {
+                                                st.dx12_failed=true;
+                                                st.set_toast("DX12 unavailable • using DX11",4000);
+                                            }
                                             std::fprintf(stderr,"[dx12] %s\n",ex.what());
                                         }
                                     }
@@ -9371,8 +9542,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (request_overlap!=overlap) {
                                     // A direct capture device that loses the expected window format
                                     // must not alternate indefinitely with a working DX11 device.
-                                    if (overlap && (!target_window && !st.monitor_mode))
-                                        st.dx12_failed=true;
+                                    if (overlap && (!target_window && !st.monitor_mode)) {
+                                        if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                                            std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                            if (st.overlap_recovery_policy.record_fault(
+                                                    hexen::resilience::FailureCause::CaptureOrDisplay,
+                                                    "Window capture format incompatible with DX12 Overlap", now_ms(), gen)) {
+                                                st.dx12_failed = true;
+                                            }
+                                        } else {
+                                            st.dx12_failed=true;
+                                        }
+                                    }
                                     close_winrt(frame);
                                     dxgi_dup.release_frame();
                                     continue;
@@ -9546,7 +9727,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(!gpu->capture(src_tex.Get(),t_frame0,capture_lead,&borrowed,captured_source_ms)) {
                                     close_winrt(frame);continue;
                                 }
-                                if (overlap) ++sess_tel.hybrid.overlap_frames;
+                                if (overlap) {
+                                    ++sess_tel.hybrid.overlap_frames;
+                                    if (st.overlap_recovery_enabled.load(std::memory_order_relaxed) &&
+                                        sess_tel.hybrid.overlap_frames >= 2 &&
+                                        st.inject_overlap_fault_remaining.load(std::memory_order_acquire) > 0) {
+                                        const int rem = st.inject_overlap_fault_remaining.fetch_sub(1, std::memory_order_acq_rel);
+                                        if (rem > 0) {
+                                            const auto cause = static_cast<hexen::resilience::FailureCause>(
+                                                std::clamp(st.inject_overlap_fault_cause.load(std::memory_order_relaxed), 0, 4));
+                                            if (cause == hexen::resilience::FailureCause::SlotStall) site_is_slot_stall = true;
+                                            if (cause == hexen::resilience::FailureCause::Dx12Unsupported) site_is_dx12_init = true;
+                                            close_winrt(frame);
+                                            throw std::runtime_error(std::string("Injected overlap fault [") +
+                                                                     hexen::resilience::cause_key(cause) + "]");
+                                        }
+                                    }
+                                }
                                 staged_source=gpu->last;
                                 mapped_at=last_frame_ms=now_ms();
                                 stage.copy=copy_at?mapped_at-copy_at:0;
@@ -10663,6 +10860,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             publish_lens();
                             first_present_committed=true; // static frame reuse, no full-screen upload
                             consecutive_recoveries=0;
+                            if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                st.overlap_recovery_policy.note_outer_recovery_success();
+                            }
                             last_present_wall_ms=tp0;
                             if(sess_enabled) present_at=tp0;
                         } else if (using_test_synth) {
@@ -10880,6 +11081,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 hr_check(phr, "Present1");
                                 occ_streak = 0;
                                 consecutive_recoveries = 0;
+                                if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                                    std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                    st.overlap_recovery_policy.note_outer_recovery_success();
+                                    if (overlap) st.overlap_recovery_policy.overlap_ever_succeeded = true;
+                                }
                                 last_present_wall_ms = tp1_chk;
                                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
                                 acknowledge_test_frame();
@@ -11600,6 +11806,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         publish_lens();
                         first_present_committed=true;
                         consecutive_recoveries=0;
+                        if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                            std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                            st.overlap_recovery_policy.note_outer_recovery_success();
+                        }
                         last_present_wall_ms=tp1;
                     } else if (phr == DXGI_ERROR_WAS_STILL_DRAWING) {
                         st.present_busy.fetch_add(1, std::memory_order_relaxed);
@@ -11612,6 +11822,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         hr_check(phr, "Present1");
                         occ_streak = 0;
                         consecutive_recoveries = 0;
+                        if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                            std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                            st.overlap_recovery_policy.note_outer_recovery_success();
+                        }
                         last_present_wall_ms = tp1;
                         st.presented_frames.fetch_add(1, std::memory_order_relaxed);
                         acknowledge_test_frame();
@@ -11718,42 +11932,118 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #ifdef HEXEN_SCANOUT_LAB
                 if (st.scanout) throw;
 #endif
-                request_overlap=false;
-                st.overlap_active=false;
-                if(st.vk_active.exchange(false)) {
-                    ++sess_tel.hybrid.vk_failed;
-                    vk_failed=true;
-                    st.opaque_active=false;
-                    st.set_toast("Vulkan unavailable - restoring DX11",4000);
-                    std::fprintf(stderr,"[Vulkan] %s\n",rec_ex.what());
-                } else if((overlap || st.output.load()==hexen::Output::Dx12) && !st.dx12_failed.exchange(true)) {
-                    st.opaque_active=false;
-                    st.dx12_active=false;
-                    st.set_toast("DX12 unavailable • restoring DX11",4000);
-                } else if (st.opaque_active.exchange(false)) {
-                    ++sess_tel.opaque_fallbacks;
-                    opaque_failed=true;
-                }
-                st.dcomp_ready.store(false, std::memory_order_release);
-                st.capture_error(rec_ex.what());
-                PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
-                // Display recovery reuses the current model. A double load
-                // failure must go straight to the outer worker shutdown path.
-                if (!model) throw;
-                pipe.flush();
-                if (st.stop.load(std::memory_order_acquire)) break;
-                ++consecutive_recoveries;
-                st.recovery_events.fetch_add(1, std::memory_order_relaxed);
-                if (!quiet_logs) {
-                    std::fprintf(stderr, "[overlay] Display/DXGI reset (%s) — auto-recovering (#%d, Hexagon stays hot)...\n",
-                                 rec_ex.what(), consecutive_recoveries);
-                    std::fflush(stderr);
-                }
-                if (consecutive_recoveries >= 15) {
-                    throw;
-                }
-                for (int sl = 0; sl < 10 && !st.stop.load(std::memory_order_acquire); ++sl) {
-                    Sleep(25);
+                if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                    const uint64_t gen_now = st.target_generation.load(std::memory_order_relaxed);
+                    const bool rec_vk = st.vk_active.exchange(false);
+                    bool keep_overlap = false;
+                    int outer_delay_ms = 250;
+                    if (rec_vk) {
+                        ++sess_tel.hybrid.vk_failed;
+                        vk_failed = true;
+                        request_overlap = false;
+                        st.overlap_active = false;
+                        st.opaque_active = false;
+                        st.set_toast("Vulkan unavailable - restoring DX11", 4000);
+                        std::fprintf(stderr, "[Vulkan] %s\n", rec_ex.what());
+                    } else {
+                        const auto cause = hexen::resilience::classify_failure(
+                            rec_ex.what(), false, site_is_dx12_init, site_is_slot_stall, false);
+                        if (cause == hexen::resilience::FailureCause::NpuError) {
+                            // NPU faults must never be blamed on DX12 or disable Overlap.
+                            keep_overlap = overlap;
+                            std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                            st.overlap_recovery_policy.record_fault(cause, rec_ex.what(), now_ms(), gen_now);
+                            st.set_toast(hexen::resilience::cause_label(cause), 3500);
+                        } else if (overlap || st.output.load() == hexen::Output::Dx12) {
+                            std::string msg;
+                            st.overlap_refocus_seen.store(false, std::memory_order_release);
+                            {
+                                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                                auto& pol = st.overlap_recovery_policy;
+                                if (pol.record_fault(cause, rec_ex.what(), now_ms(), gen_now)) {
+                                    st.dx12_failed.store(true, std::memory_order_release);
+                                    st.opaque_active = false;
+                                    st.dx12_active = false;
+                                    msg = pol.panel_reason_text();
+                                }
+                            }
+                            request_overlap = false;
+                            st.overlap_active = false;
+                            if (!msg.empty()) st.set_toast(msg, 4000);
+                        } else if (st.opaque_active.exchange(false)) {
+                            request_overlap = false;
+                            st.overlap_active = false;
+                            ++sess_tel.opaque_fallbacks;
+                            opaque_failed = true;
+                        } else {
+                            request_overlap = false;
+                            st.overlap_active = false;
+                        }
+                    }
+                    if (!keep_overlap) request_overlap = false;
+                    st.dcomp_ready.store(false, std::memory_order_release);
+                    st.capture_error(rec_ex.what());
+                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                    if (!model) throw;
+                    pipe.flush();
+                    if (st.stop.load(std::memory_order_acquire)) break;
+                    ++consecutive_recoveries;
+                    st.recovery_events.fetch_add(1, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                        st.overlap_recovery_policy.consecutive_outer_recoveries = consecutive_recoveries;
+                        outer_delay_ms = st.overlap_recovery_policy.outer_recovery_delay_ms(consecutive_recoveries);
+                    }
+                    if (!quiet_logs) {
+                        std::fprintf(stderr, "[overlay] Display/DXGI reset (%s) — auto-recovering (#%d, delay=%d ms, Hexagon stays hot)...\n",
+                                     rec_ex.what(), consecutive_recoveries, outer_delay_ms);
+                        std::fflush(stderr);
+                    }
+                    if (consecutive_recoveries >= 15) {
+                        throw;
+                    }
+                    const int slices = std::max(1, (outer_delay_ms + 24) / 25);
+                    for (int sl = 0; sl < slices && !st.stop.load(std::memory_order_acquire); ++sl) {
+                        Sleep(25);
+                    }
+                } else {
+                    request_overlap=false;
+                    st.overlap_active=false;
+                    if(st.vk_active.exchange(false)) {
+                        ++sess_tel.hybrid.vk_failed;
+                        vk_failed=true;
+                        st.opaque_active=false;
+                        st.set_toast("Vulkan unavailable - restoring DX11",4000);
+                        std::fprintf(stderr,"[Vulkan] %s\n",rec_ex.what());
+                    } else if((overlap || st.output.load()==hexen::Output::Dx12) && !st.dx12_failed.exchange(true)) {
+                        st.opaque_active=false;
+                        st.dx12_active=false;
+                        st.set_toast("DX12 unavailable • restoring DX11",4000);
+                    } else if (st.opaque_active.exchange(false)) {
+                        ++sess_tel.opaque_fallbacks;
+                        opaque_failed=true;
+                    }
+                    st.dcomp_ready.store(false, std::memory_order_release);
+                    st.capture_error(rec_ex.what());
+                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                    // Display recovery reuses the current model. A double load
+                    // failure must go straight to the outer worker shutdown path.
+                    if (!model) throw;
+                    pipe.flush();
+                    if (st.stop.load(std::memory_order_acquire)) break;
+                    ++consecutive_recoveries;
+                    st.recovery_events.fetch_add(1, std::memory_order_relaxed);
+                    if (!quiet_logs) {
+                        std::fprintf(stderr, "[overlay] Display/DXGI reset (%s) — auto-recovering (#%d, Hexagon stays hot)...\n",
+                                     rec_ex.what(), consecutive_recoveries);
+                        std::fflush(stderr);
+                    }
+                    if (consecutive_recoveries >= 15) {
+                        throw;
+                    }
+                    for (int sl = 0; sl < 10 && !st.stop.load(std::memory_order_acquire); ++sl) {
+                        Sleep(25);
+                    }
                 }
             }
         }
@@ -12196,6 +12486,114 @@ int run_verify_sync_async(const fs::path& hexagon_dir, const fs::path& out_json,
     }
     std::cout << report.dump(2) << "\n";
     return all_parity_passed ? 0 : 1;
+}
+
+int run_verify_overlap_recovery(const fs::path& out_json) {
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = overlay_wnd_proc;
+    oc.hInstance = GetModuleHandleW(nullptr);
+    oc.lpszClassName = L"UniversalHexagonOverlapRecoveryVerifyWnd";
+    RegisterClassExW(&oc);
+
+    OverlayState st;
+    st.overlap_recovery_enabled.store(true);
+    HWND hw = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, oc.lpszClassName, L"HexEnOverlapVerify", WS_POPUP,
+        0, 0, 64, 64, nullptr, nullptr, oc.hInstance, &st);
+    if (!hw) throw std::runtime_error("CreateWindowExW failed in --verify-overlap-recovery");
+    st.overlay_hwnd = hw;
+    const bool wts_reg = wts_register_session_notifications(hw, true);
+
+    // 1. NPU fault must never blame or disable DX12.
+    bool npu_blamed_dx12 = false;
+    {
+        std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+        st.overlap_recovery_policy.base_backoff_ms = 50.0;
+        npu_blamed_dx12 = st.overlap_recovery_policy.record_fault(
+            hexen::resilience::FailureCause::NpuError, "graphExecute QNN=14001", 100.0, 1);
+    }
+
+    // 2. Single fault -> suspends -> recovers at quiet moment -> returns to Overlap.
+    bool single_suspend = false, single_recovered = false;
+    {
+        std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+        auto& pol = st.overlap_recovery_policy;
+        single_suspend = pol.record_fault(hexen::resilience::FailureCause::CaptureOrDisplay, "HDR toggle", 100.0, 1)
+            && !pol.session_dx12_disabled && pol.overlap_suspended;
+        const bool early = pol.try_begin_retry(120.0, {true, false, false});
+        const bool no_quiet = pol.try_begin_retry(200.0, {false, false, false});
+        single_recovered = !early && !no_quiet && pol.try_begin_retry(200.0, {true, false, false}) && pol.can_use_dx12();
+    }
+
+    // 3. Repeating fault -> hits retry cap of 3 and settles permanently on DX11.
+    int retries_before_settle = 0;
+    bool settled_dx11 = false;
+    std::string settled_reason;
+    {
+        std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+        auto& pol = st.overlap_recovery_policy;
+        double t = 300.0;
+        for (int k = 0; k < 5; ++k) {
+            pol.record_fault(hexen::resilience::FailureCause::SlotStall, "DX12 presentation stalled", t, 1);
+            t += pol.base_backoff_ms * 10.0;
+            if (pol.try_begin_retry(t, {false, true, false})) {
+                ++retries_before_settle;
+                t += 10.0;
+            }
+        }
+        settled_dx11 = pol.session_dx12_disabled && !pol.can_use_dx12() && (pol.retries_used <= pol.max_retries);
+        settled_reason = pol.panel_reason_text();
+    }
+
+    // 4. Real WM_WTSSESSION_CHANGE (WTS_SESSION_UNLOCK) & WM_POWERBROADCAST reset recovery via WndProc.
+    st.dx12_failed.store(true);
+    SendMessageW(hw, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+    const bool unlock_cleared = !st.dx12_failed.load() && (st.overlap_unlock_events.load() == 1);
+
+    {
+        std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+        st.overlap_recovery_policy.record_fault(hexen::resilience::FailureCause::DeviceRemoved, "DXGI_ERROR_DEVICE_REMOVED", 5000.0, 2);
+    }
+    st.dx12_failed.store(true);
+    SendMessageW(hw, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+    const bool resume_cleared = !st.dx12_failed.load() && (st.overlap_unlock_events.load() == 2);
+
+    // 5. Outer delay growth check.
+    std::vector<int> outer_delays;
+    {
+        std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+        for (int a = 1; a <= 6; ++a) outer_delays.push_back(st.overlap_recovery_policy.outer_recovery_delay_ms(a));
+    }
+
+    wts_register_session_notifications(hw, false);
+    st.overlay_hwnd = nullptr;
+    DestroyWindow(hw);
+
+    const bool ok = !npu_blamed_dx12 && single_suspend && single_recovered &&
+                    settled_dx11 && (retries_before_settle <= 3) &&
+                    unlock_cleared && resume_cleared &&
+                    outer_delays == std::vector<int>({250, 500, 1000, 2000, 4000, 5000});
+    Json rep = {
+        {"ok", ok},
+        {"wts_registered", wts_reg},
+        {"npu_blamed_dx12", npu_blamed_dx12},
+        {"single_suspend", single_suspend},
+        {"single_recovered", single_recovered},
+        {"retries_executed", retries_before_settle},
+        {"settled_dx11", settled_dx11},
+        {"settled_reason", settled_reason},
+        {"unlock_cleared", unlock_cleared},
+        {"resume_cleared", resume_cleared},
+        {"outer_delays_ms", outer_delays},
+    };
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return ok ? 0 : 1;
 }
 
 int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int threads, int passes,
@@ -17902,6 +18300,12 @@ int wmain(int argc, wchar_t** argv) {
     int wgc_policy=-1;
     int wgc_buffers=2;
     bool verify_sync_async = false;
+    bool verify_overlap_recovery = false;
+    fs::path verify_overlap_out;
+    bool overlap_recovery = false;
+    double overlap_retry_base_ms = hexen::resilience::OverlapRecoveryPolicy::kDefaultBaseBackoffMs;
+    int inject_overlap_fault_cause = -1;
+    int inject_overlap_fault_count = 0;
     bool audit_power = false;
     bool probe_c1 = false;
     bool verify_geometry = false;
@@ -18523,6 +18927,27 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--readback-whole") readback_whole=true;
             else if (arg == L"--readback-profile") readback_profile=true;
             else if (arg == L"--readback-trace") readback_trace=true;
+            else if (arg == L"--overlap-recovery") overlap_recovery = true;
+            else if (arg == L"--no-overlap-recovery") overlap_recovery = false;
+            else if (arg == L"--overlap-retry-base-ms") {
+                overlap_retry_base_ms = std::max(10.0, std::stod(need()));
+                overlap_recovery = true;
+            }
+            else if (arg == L"--inject-overlap-fault") {
+                hexen::resilience::FailureCause fc{};
+                int fcnt = 0;
+                const std::string spec = utf8_from_wide(need());
+                if (!hexen::resilience::parse_fault_spec(spec, fc, fcnt)) {
+                    throw std::runtime_error("Expected --inject-overlap-fault <capture|slot_stall|device_removed|npu|dx12_unsupported>[:count]");
+                }
+                inject_overlap_fault_cause = int(fc);
+                inject_overlap_fault_count = fcnt;
+                overlap_recovery = true;
+            }
+            else if (arg == L"--verify-overlap-recovery") {
+                verify_overlap_recovery = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') verify_overlap_out = fs::path(argv[++i]);
+            }
             else if (arg == L"--readback-depth") {
                 explicit_depth=true;
                 const auto value=need();
@@ -18723,6 +19148,9 @@ int wmain(int argc, wchar_t** argv) {
             if (!explicit_threads) {
                 threads = std::clamp(int(std::thread::hardware_concurrency()) / 2, 2, 6);
             }
+        }
+        if (verify_overlap_recovery) {
+            return run_verify_overlap_recovery(verify_overlap_out);
         }
         if (hexagon_dir.empty()) {
             throw std::runtime_error("Required: --config <hexagon_worker_dir>");
@@ -19030,6 +19458,10 @@ int wmain(int argc, wchar_t** argv) {
         if (share_cpu == 0) st.auto_prism_share.store(false);
         st.thermal_guard.store(thermal_guard);
         st.thermal_cadence.store(thermal_cadence);
+        st.overlap_recovery_enabled.store(overlap_recovery);
+        st.overlap_retry_base_ms = overlap_retry_base_ms;
+        st.inject_overlap_fault_cause.store(inject_overlap_fault_cause);
+        st.inject_overlap_fault_remaining.store(inject_overlap_fault_count);
         st.thermal_stride.store(1);
         st.thermal_cadence_gate.reset();
         st.partition_cut_abort.store(partition_cut_abort);
@@ -19428,6 +19860,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!ov_hwnd) throw std::runtime_error("CreateWindowExW failed");
         SetLayeredWindowAttributes(ov_hwnd, 0, 255, LWA_ALPHA);
         SetWindowDisplayAffinity(ov_hwnd, WDA_EXCLUDEFROMCAPTURE);
+        wts_register_session_notifications(ov_hwnd, true);
         st.overlay_hwnd = ov_hwnd;
 
         // Interactive Real-Time 1x+2x Control Panel (Insert / Ctrl+Alt+M to show/hide; WDA_EXCLUDEFROMCAPTURE!)
@@ -19554,10 +19987,22 @@ int wmain(int argc, wchar_t** argv) {
                 st.saved_renderer=p;
                 st.output=p;
                 st.dx12_failed=false;
+                {
+                    std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                    st.overlap_recovery_policy.reset_for_renderer_selection();
+                }
                 st.invalidate_capture();
                 save_overlay_prefs(st);
             };
             hooks.renderer_reason=[&st] {
+                if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                    std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                    if (st.overlap_recovery_policy.has_last_cause &&
+                        (st.dx12_failed.load(std::memory_order_relaxed) ||
+                         st.overlap_recovery_policy.overlap_suspended)) {
+                        return st.overlap_recovery_policy.panel_reason_text();
+                    }
+                }
                 const hexen::pipeline::Renderer r{st.output.load(),st.allow_auto_output.load(),
                     st.hybrid_active.load(),st.opaque_active.load(),st.dx12_failed.load()};
                 auto why=st.hybrid_blocker.load();
@@ -20141,6 +20586,7 @@ int wmain(int argc, wchar_t** argv) {
         KillTimer(ov_hwnd, TIMER_TRACK_ID);
         KillTimer(ov_hwnd, TIMER_EXIT_ID);
         for (int id = HK_TOGGLE; id <= HK_HDR_CYCLE; ++id) UnregisterHotKey(ov_hwnd, id);
+        wts_register_session_notifications(ov_hwnd, false);
         st.panel_ptr = nullptr;
         control_panel.destroy();
         DestroyWindow(ov_hwnd);
