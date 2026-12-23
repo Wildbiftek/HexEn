@@ -24,6 +24,20 @@ struct HybridStats {
     double slip_warm_ms=0;
     std::array<uint64_t,5> slip_window{};
     uint64_t slip_pending=0, slip_quality=0, slip_unconfirmed=0, slip_bypass=0;
+    std::array<uint64_t,slipstream::Governor::Count> governor_bins{};
+    uint64_t reserved=0, predictive_reject=0, cost_veto=0;
+    uint64_t rejoined=0, primed=0, slow_samples=0;
+    std::array<uint64_t,5> power_holds{};
+    std::array<uint64_t,slipstream::Governor::ModeCount> degrade_modes{};
+    std::array<uint64_t,slipstream::Governor::TrCount> degrade_reasons{};
+    uint64_t degrade_transitions=0, degrade_rejected=0, degrade_missed_real=0;
+    uint64_t degrade_recover_episodes=0, degrade_recover_frames=0;
+    uint64_t placement_skips=0, placement_good=0, placement_bad=0, placement_unknown=0;
+    void placement_grade(slipstream::PlacementGuard::Grade g) {
+        placement_good+=g==slipstream::PlacementGuard::Centered;
+        placement_bad+=g==slipstream::PlacementGuard::Uneven;
+        placement_unknown+=g==slipstream::PlacementGuard::Unknown;
+    }
     double slip_cpu_ms=0;
     std::array<uint64_t,16> slip_votes{};
     uint64_t slip_valid=0, slip_changed=0, slip_wide=0, slip_stable=0;
@@ -58,6 +72,12 @@ struct HybridStats {
     // QPC ms, window frames, window QNN mean, baseline, EMA, watts,
     // AC flag, consecutive hot votes, Hz cap, latest QNN ms, baseline samples.
     std::vector<std::array<double,11>> governor_clock;
+    struct OverlapRedrawShadow {
+        uint64_t frames=0, own_published=0, earlier_refresh=0, earlier_refresh_ready=0;
+        uint64_t draw_retired=0, slot_free=0;
+        // [present_ms, source_ms, pub_ms, slot_free_ms, next_refresh_ms, period_ms, next_wgc_ms, retired_at_pub, slot_free]
+        std::vector<std::array<double,9>> events;
+    } overlap_shadow;
     double seen_callback=0, slot_work_ms=0;
     uint64_t slot_checks=0, slot_wakes=0, slot_prepared=0, slot_offers=0;
     uint64_t staged_pairs=0, staged_used=0;
@@ -141,9 +161,15 @@ struct HybridStats {
                 {"blits",blits},{"plain_draws",plain_draws},{"proxy_only",proxy_only},
                 {"phase_targets",phase_targets},{"phase_delayed",phase_delayed},{"phase_wait_ms",phase_wait_ms},
                 {"slip",{{"layouts",player_layouts},{"sizes",slip_sizes},{"fused",slip_fused},{"calls",slip_calls},{"samples",slip_samples},{"supported",slip_supported},
-                         {"window",slip_window},{"pending",slip_pending},{"unconfirmed",slip_unconfirmed},{"bypassed",slip_bypass},{"quality_veto",slip_quality},
+                         {"window",slip_window},{"pending",slip_pending},{"unconfirmed",slip_unconfirmed},{"reserved",reserved},{"reservation_veto",predictive_reject},{"governor",governor_bins},{"draw_cost_veto",cost_veto},{"bypassed",slip_bypass},{"quality_veto",slip_quality},
                          {"before_draw_end",slip_early},{"early_supported",slip_early_valid},{"avoided_wait",slip_saved_wait},
-                         {"warm_samples",slip_warm},{"warm_ms",slip_warm_ms},{"power_veto",slip_power},{"age_veto",slip_age},{"period_veto",slip_period},
+                         {"rejoined",rejoined},{"primed",primed},{"slow_samples",slow_samples},{"power_holds",power_holds},
+                         {"degrade_modes",degrade_modes},{"degrade_reasons",degrade_reasons},
+                         {"degrade_transitions",degrade_transitions},{"degrade_rejected",degrade_rejected},
+                         {"degrade_missed_real",degrade_missed_real},
+                         {"degrade_recover_episodes",degrade_recover_episodes},
+                         {"degrade_recover_frames",degrade_recover_frames},
+                         {"placement_skips",placement_skips},{"placement_good",placement_good},{"placement_bad",placement_bad},{"placement_unknown",placement_unknown},{"warm_samples",slip_warm},{"warm_ms",slip_warm_ms},{"power_veto",slip_power},{"age_veto",slip_age},{"period_veto",slip_period},
                          {"busy",slip_busy},{"preempted",slip_source},{"backoff",slip_quiet},
                          {"eco",slip_eco},{"match_ms",slip_cpu_ms},{"votes",slip_votes},
                          {"valid",slip_valid},{"moving",slip_changed},{"wide",slip_wide},{"stable",slip_stable}}},
@@ -182,6 +208,14 @@ struct HybridStats {
                 {"samples", samples},
                 {"max_abs_error", worst},
                 {"cpu_frames", fallback},
+                {"overlap_redraw_shadow",{
+                    {"frames",overlap_shadow.frames},
+                    {"own_published",overlap_shadow.own_published},
+                    {"earlier_refresh",overlap_shadow.earlier_refresh},
+                    {"earlier_refresh_ready",overlap_shadow.earlier_refresh_ready},
+                    {"draw_retired",overlap_shadow.draw_retired},
+                    {"slot_free",overlap_shadow.slot_free},
+                    {"events",overlap_shadow.events}}},
                 {"reason", reason}};
     }
 };
@@ -336,7 +370,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -345,20 +379,22 @@ struct LiveHybrid {
         auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(dll, "D3DCompile"));
         if (!compile)
             throw std::runtime_error("No D3DCompile");
-        auto build = [&](const char* entry, const char* profile,bool projected=false) {
+        auto build = [&](const char* entry, const char* profile,bool projected=false,bool is_hold=false) {
             const bool is_cs = profile[0]=='c';
             std::vector<D3D_SHADER_MACRO> defines;
             defines.push_back({"HEXEN_LIVE", "1"});
-            if (is_cs) defines.push_back({"HEXEN_COMPUTE_PROXY", "1"});
-            if (is_cs && uma_proxy) defines.push_back({"HEXEN_UMA_PROXY", "1"});
-            if (is_cs && compact_g2_only) defines.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
-            if (area_proxy) defines.push_back({"HEXEN_AREA_PROXY", "1"});
+            if (is_cs && !is_hold) defines.push_back({"HEXEN_COMPUTE_PROXY", "1"});
+            if (is_cs && !is_hold && uma_proxy) defines.push_back({"HEXEN_UMA_PROXY", "1"});
+            if (is_cs && !is_hold && compact_g2_only) defines.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
+            if (area_proxy && !is_hold) defines.push_back({"HEXEN_AREA_PROXY", "1"});
             // Keep projection branches and the larger register footprint off
             // the real reconstruction. Only the extra draw uses the field.
-            const bool camera=camera_ps && (is_cs || projected);
+            const bool camera=camera_ps && (is_cs || projected || is_hold);
             if (camera) defines.push_back({"HEXEN_SLIP_CAMERA", "1"});
-            if (slip && (!camera_ps || camera)) defines.push_back({"HEXEN_SLIP", "1"});
-            if (wide_refine) defines.push_back({"HEXEN_WIDE_REFINE", "1"});
+            if (is_hold) defines.push_back({"HEXEN_HOLD_MASK_CS", "1"});
+            if (projected && cubic) defines.push_back({"HEXEN_GROUND_CUBIC", "1"});
+            if (slip && (!camera_ps || camera) && !is_hold) defines.push_back({"HEXEN_SLIP", "1"});
+            if (wide_refine && !is_hold) defines.push_back({"HEXEN_WIDE_REFINE", "1"});
             defines.push_back({nullptr, nullptr});
             ComPtr<ID3DBlob> shader, error;
             HRESULT hr = compile(
@@ -371,6 +407,7 @@ struct LiveHybrid {
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");
         if (camera_ps) *camera_ps=build("ps","ps_5_0",true);
+        if (hold_cs && camera_ps) *hold_cs=build("csHoldMask","cs_5_0",false,true);
         if (cs) *cs=build("csProxy","cs_5_0");
         if (area_mid && area_proxy) *area_mid=build("csAreaMid","cs_5_0");
         if (final_ps) *final_ps=build("psFinal","ps_5_0");
@@ -682,12 +719,15 @@ struct LiveHybrid {
             // Only use a proxy already picked up for neural inference. No
             // wake, extra readback, draw or wait during optional cooldown.
             auto& slot=dx->ring[found-ring];
-            if(slot.warm_motion && dx->slip && dx->slip->budget.recovering() &&
+            const bool prime=slot.prime_motion && dx->slip && (dx->slip->display.rejoining || slot.slow_prime);
+            if(slot.warm_motion && dx->slip && (prime || dx->slip->budget.recovering()) &&
                found->motion_stamp>dx->slip->motion.stamp) {
                 const double start=Dx12QueueTrace::clock_ms();
                 dx->read_motion(slot,found->motion_stamp);
                 stats.slip_warm_ms+=Dx12QueueTrace::clock_ms()-start;
                 ++stats.slip_warm;
+                stats.primed+=prime && !slot.slow_prime;
+                stats.slow_samples+=slot.slow_prime;
             }
             m.pData=slot.mapped;
             m.RowPitch=dx->compact_pitch;

@@ -499,8 +499,9 @@ class PanelStrip {
 public:
     static constexpr int tape_h=32;
     static constexpr UINT fold=WM_APP+523, dock_change=WM_APP+525;
-    int scale=1,headroom=0;
+    int scale=1,headroom=0,strip_h=tape_h;
     bool docked=true;
+    ~PanelStrip() { release_glass(); release_ticker_fonts(); }
     void set_docked(bool attached) {
         if(!attached && docked) GetWindowRect(window,&floating);
         docked=attached;
@@ -531,6 +532,7 @@ public:
         if(window) DestroyWindow(window);
         window=nullptr;
         feed=nullptr;
+        release_ticker_fonts();
     }
     bool shown() const { return visible; }
     void show(bool on) {
@@ -582,7 +584,8 @@ public:
         RECT r{};
         GetWindowRect(owner,&r);
         if(!lens) {
-            SetWindowPos(window,nullptr,r.left,r.bottom,r.right-r.left,tape_h,SWP_NOACTIVATE|SWP_NOZORDER);
+            const int th=strip_h>0?strip_h:tape_h;
+            SetWindowPos(window,nullptr,r.left,r.bottom,r.right-r.left,th,SWP_NOACTIVATE|SWP_NOZORDER);
             return;
         }
         RECT screen=destination(r,docked);
@@ -603,61 +606,100 @@ public:
         if(lens) return;
         char rate[128],power[160];
         if(lens_only)
-            std::snprintf(rate,sizeof(rate),"Lens only   /   NPU %.1f ms   /   %.0f fresh/s",t.npu_ms,t.fresh_hz);
+            std::snprintf(rate,sizeof(rate),"Lens only  ·  NPU %.1f ms  ·  %.0f fresh/s",t.npu_ms,t.fresh_hz);
         else if(enabled)
-            std::snprintf(rate,sizeof(rate),"%.0f FPS   /   NPU %.1f ms   /   %.0f fresh/s",
+            std::snprintf(rate,sizeof(rate),"%.0f FPS  ·  NPU %.1f ms  ·  %.0f fresh/s",
                           t.fps,t.npu_ms,t.fresh_hz);
-        else std::snprintf(rate,sizeof(rate),"Effect paused    /    Ctrl+Alt+F8 to resume");
+        else std::snprintf(rate,sizeof(rate),"Effect paused  ·  Ctrl+Alt+F8 to resume");
         std::string line;
+        auto append=[&](const char* part) {
+            if(!line.empty()) line+="  ·  ";
+            line+=part;
+        };
         auto rail=[&](const char* name,double watts) {
             if(watts<0) return;
-            std::snprintf(power,sizeof(power),"%s %.1f W    ",name,watts);
-            line+=power;
+            std::snprintf(power,sizeof(power),"%s %.1f W",name,watts);
+            append(power);
         };
         rail("NPU",t.npu_watts);
         rail("SoC",t.soc_watts);
         if((enabled || lens_only) && t.npu_watts>=.05 && t.sustained_tops>.05) {
             std::snprintf(power,sizeof(power),"%.2f TOPS/W",t.sustained_tops/t.npu_watts);
-            line+=power;
+            append(power);
         }
-        if(line.empty()) line="Power readings unavailable    /    See Tools for details";
+        if(line.empty()) line="Power readings unavailable  ·  See Diagnostics for details";
         char path[128];
-        std::snprintf(path,sizeof(path),"%d x %d    /    %s    /    %.1f%% suppressed",t.width,t.height,
+        std::snprintf(path,sizeof(path),"%d × %d  ·  %s  ·  %.1f%% suppressed",t.width,t.height,
                       t.is_dxgi?"DXGI":"WGC",t.suppressed_pct);
         stats={rate,line,t.width>0&&t.height>0?path:"Waiting for a capture source"};
         if(message.empty()) select_message();
     }
     void paint(HDC target,int w,int h) {
+        if(w<=0 || h<=0) return;
+        ensure_ticker_fonts(h);
         const bool tip=slot%2;
-        COLORREF accent=tip?RGB(255,189,94):RGB(158,245,112);
+        const COLORREF panel=RGB(21,23,26), well=hovering?RGB(25,28,31):RGB(16,19,22),
+                       wire=RGB(71,83,93), border=RGB(77,87,98), seam=RGB(36,42,47),
+                       white=RGB(241,243,246), muted=RGB(195,205,217),
+                       lime=RGB(188,246,113), green=RGB(33,45,30), green_edge=RGB(62,92,46),
+                       blue=RGB(118,196,255), blue_bg=RGB(24,38,52), blue_edge=RGB(62,102,136);
+        const COLORREF accent=tip?blue:lime, badge_bg=tip?blue_bg:green, badge_edge=tip?blue_edge:green_edge;
+        auto sc=[&](int v) { return MulDiv(v,h,tape_h); };
+        auto old_pen=SelectObject(target,GetStockObject(DC_PEN));
+        auto old_brush=SelectObject(target,GetStockObject(DC_BRUSH));
         auto fill=[&](int a,int b,int c,int d,COLORREF ink) {
             RECT r{a,b,c,d};
             SetDCBrushColor(target,ink);
             FillRect(target,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         };
-        fill(0,0,w,h,RGB(17,21,33));
-        fill(1,0,w-1,h-1,RGB(59,68,91));
-        fill(1,0,w-1,1,RGB(131,146,172));
-        fill(4,3,w-4,h-3,RGB(93,101,122));
-        fill(4,3,w-5,h-4,RGB(4,9,16));
-        fill(6,5,w-6,h-5,RGB(5,15,17));
-        fill(8,6,62,h-6,tip?RGB(54,35,20):RGB(22,46,34));
-        for(int x=66;x<w-21;x+=3) for(int y=7;y<h-6;y+=3)
-            fill(x,y,x+1,y+1,RGB(27,44,48));
-        for(int i=0;i<3;++i) fill(w-17+i*3,10,w-16+i*3,h-10,RGB(74,99,113));
-        auto prev=SelectObject(target,font);
+        auto round_box=[&](int a,int b,int c,int d,int radius,COLORREF bg,COLORREF edge) {
+            SetDCPenColor(target,edge);
+            SetDCBrushColor(target,bg);
+            RoundRect(target,a,b,c,d,radius,radius);
+        };
+        fill(0,0,w,h,wire);
+        fill(1,1,w-1,h-1,panel);
+        fill(1,0,w-1,1,seam);
+        const int pad_x=sc(8), pad_y=sc(4), well_r=sc(8);
+        round_box(pad_x,pad_y,w-pad_x,h-pad_y,well_r,well,hovering?border:seam);
+        const int badge_l=sc(12), badge_t=sc(6), badge_r=sc(84), badge_b=h-sc(6);
+        if(badge_r+sc(20)<w) {
+            round_box(badge_l,badge_t,badge_r,badge_b,sc(6),badge_bg,badge_edge);
+            const int dot_s=std::max(4,sc(5)), dot_x=sc(19), dot_y=(h-dot_s)/2;
+            round_box(dot_x,dot_y,dot_x+dot_s,dot_y+dot_s,dot_s,accent,accent);
+        }
+        auto prev_font=SelectObject(target,badge_font?badge_font:font);
         SetBkMode(target,TRANSPARENT);
         SetTextColor(target,accent);
-        RECT label{6,0,66,h};
-        DrawTextW(target,tip?L"TIP":slot%6==2?L"POWER":slot%6==4?L"INPUT":L"LIVE",-1,&label,
-                  DT_SINGLELINE|DT_VCENTER|DT_CENTER);
+        RECT badge_rc{sc(27),badge_t,badge_r-sc(4),badge_b};
+        DrawTextW(target,tip?L"TIP":slot%6==2?L"POWER":slot%6==4?L"INPUT":L"LIVE",-1,&badge_rc,
+                  DT_NOPREFIX|DT_SINGLELINE|DT_VCENTER|DT_CENTER);
+        const std::wstring wmsg=to_wide_strip(message);
+        SelectObject(target,body_font?body_font:font);
         SIZE extent{};
-        GetTextExtentPoint32A(target,message.data(),int(message.size()),&extent);
+        if(!wmsg.empty())
+            GetTextExtentPoint32W(target,wmsg.data(),int(wmsg.size()),&extent);
         length=extent.cx;
-        SetTextColor(target,accent);
-        RECT clip{74,0,w-18,h};
-        ExtTextOutA(target,74-scroll,(h-extent.cy)/2,ETO_CLIPPED,&clip,message.data(),UINT(message.size()),nullptr);
-        SelectObject(target,prev);
+        const int text_x=sc(94), text_r=w-sc(28);
+        if(text_r>text_x && !wmsg.empty()) {
+            SetTextColor(target,tip?muted:white);
+            RECT clip{text_x,pad_y,text_r,h-pad_y};
+            ExtTextOutW(target,text_x-scroll,(h-extent.cy)/2,ETO_CLIPPED,&clip,
+                        wmsg.data(),UINT(wmsg.size()),nullptr);
+        }
+        if(hovering) {
+            const int bw=std::max(2,sc(2)), bh=std::max(6,sc(10)), by=(h-bh)/2, bx=w-sc(21);
+            fill(bx,by,bx+bw,by+bh,accent);
+            fill(bx+bw+std::max(2,sc(2)),by,bx+bw*2+std::max(2,sc(2)),by+bh,accent);
+        } else {
+            SelectObject(target,icon_font?icon_font:font);
+            SetTextColor(target,RGB(140,152,166));
+            RECT chev{w-sc(25),pad_y,w-sc(10),h-pad_y};
+            DrawTextW(target,L"›",-1,&chev,DT_NOPREFIX|DT_SINGLELINE|DT_VCENTER|DT_CENTER);
+        }
+        SelectObject(target,prev_font);
+        SelectObject(target,old_brush);
+        SelectObject(target,old_pen);
     }
 #ifdef HEXEN_PANEL_TESTS
     friend struct PanelProbe;
@@ -668,12 +710,41 @@ private:
     LensFeed::Sample frame;
     LensArt art;
     HFONT font=nullptr;
+    int cached_font_h=0;
+    HFONT badge_font=nullptr,body_font=nullptr,icon_font=nullptr;
     bool lens=false,visible=false,has_frame=false,hovering=false,moved=false;
     POINT down{};
     RECT floating{},drag_start{};
     HDC glass_dc=nullptr;
     HBITMAP bitmap=nullptr;
     HGDIOBJ prior_bitmap=nullptr;
+
+    static std::wstring to_wide_strip(const std::string& text) {
+        if(text.empty()) return {};
+        const int need=MultiByteToWideChar(CP_UTF8,0,text.data(),int(text.size()),nullptr,0);
+        if(need<=0) return {};
+        std::wstring out(size_t(need),L'\0');
+        MultiByteToWideChar(CP_UTF8,0,text.data(),int(text.size()),&out[0],need);
+        return out;
+    }
+    void release_ticker_fonts() {
+        if(badge_font) DeleteObject(badge_font);
+        if(body_font) DeleteObject(body_font);
+        if(icon_font) DeleteObject(icon_font);
+        badge_font=body_font=icon_font=nullptr;
+        cached_font_h=0;
+    }
+    void ensure_ticker_fonts(int h) {
+        if(h<=0 || (cached_font_h==h && badge_font && body_font && icon_font)) return;
+        release_ticker_fonts();
+        badge_font=CreateFontW(-std::max(10,MulDiv(11,h,tape_h)),0,0,0,700,0,0,0,
+                               DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+        body_font=CreateFontW(-std::max(12,MulDiv(13,h,tape_h)),0,0,0,400,0,0,0,
+                              DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+        icon_font=CreateFontW(-std::max(12,MulDiv(14,h,tape_h)),0,0,0,400,0,0,0,
+                              DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+        cached_font_h=h;
+    }
     uint32_t* glass_pixels=nullptr;
     int slot=0,scroll=0,length=0;
     ULONGLONG elapsed=0,last_time=0;
@@ -780,6 +851,7 @@ private:
                 self->hovering=true;
                 TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,win,0};
                 TrackMouseEvent(&t);
+                if(!self->lens) InvalidateRect(win,nullptr,FALSE);
             }
             if(GetCapture()==win) {
                 ClientToScreen(win,&pt);
@@ -793,7 +865,10 @@ private:
                 }
             }
             return 0;
-        case WM_MOUSELEAVE: self->hovering=false; return 0;
+        case WM_MOUSELEAVE:
+            self->hovering=false;
+            if(!self->lens) InvalidateRect(win,nullptr,FALSE);
+            return 0;
         case WM_LBUTTONUP:
             if(GetCapture()!=win) return 0;
             ReleaseCapture();

@@ -125,7 +125,7 @@ int wmain(int argc, wchar_t** argv) {
         tex.MipLevels=tex.ArraySize=tex.SampleDesc.Count=1;
         std::vector<unsigned> pixels(size_t(tex.Width)*h);
         for (int y=0;y<h;++y) for (int x=0;x<int(tex.Width);++x) {
-            if(timed && stress>=10 && stress<=19) {
+            if(timed && stress>=10 && stress<=20) {
                 // Seamless textured card shared by the motion tests.
                 unsigned key=unsigned((x&1023)+1024*y);
                 key=(key^(key>>16))*0x7feb352du;
@@ -216,13 +216,16 @@ int wmain(int argc, wchar_t** argv) {
         // Each presented frame lasts this many refreshes. Move the next
         // frame by the same number of pixels to keep a constant velocity.
         constexpr UINT cadence[]={2,4,3,4};
-        const UINT ticks=timed && stress==13?cadence[frame%4]:UINT(interval);
+        // Hold one extra refresh then catch up on the next frame. The
+        // total distance and time stay constant across each 60-frame cycle.
+        const UINT ticks=timed && stress==20 ? (frame%60==30?3u:frame%60==31?1u:2u) :
+                         timed && stress==13?cadence[frame%4]:UINT(interval);
         if (scroll) {
             // Load 15 stops the patch for 60 frames, then moves it for 60.
             const UINT steps=(frame/120)*60+(frame%120>60?frame%120-60:0);
             const UINT x=timed && stress==18?(1024-(frame*64)%1024)%1024:timed && stress==17?(frame*40)%1024:
                 timed && stress==16?(frame*12)%1024:timed && stress==11?0:timed && stress==12?(frame*5)%1024:
-                timed && stress==15?(steps*4)%1024:timed && stress==13?travel:
+                timed && stress==15?(steps*4)%1024:timed && stress==20?(travel*2)%1024:timed && stress==13?travel:
                 timed && (stress==10 || stress==14)?(frame*4)%1024:((mixed ? frame-frame/4 : frame)*(fractional?5:6))%1024;
             ++frame;
             travel=(travel+ticks)%1024;

@@ -3,14 +3,16 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
+from itertools import groupby
 import json
 import math
 from pathlib import Path
+from statistics import median
 
 from scripts.benchmark_sustained_session import window_power
 from scripts.renderer_duel_report import dist
 from scripts.motion_shadow import shadow_stats
-from scripts.async_schedules import duel_jobs, DX12_MODES, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_MODES, CADENCE_MODES, CLOCK_MODES, LATE_MODES, check_cadence, pacing_stats
+from scripts.async_schedules import duel_jobs, DX12_MODES, DX12_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_MODES, CADENCE_MODES, CLOCK_MODES, LATE_MODES, check_cadence, pacing_stats
 
 
 def display_events(calls, events, hz, lo, hi):
@@ -499,7 +501,89 @@ def warp_display(calls, predictions, events, hz, lo, hi, joules, seconds):
                             [row[1] for row in predictions])
 
 
-def combined_display(merged,events,hz,lo,hi,joules,seconds,gpu=()):
+def transition_pacing(merged, observed, hz, joules, seconds):
+    """Score real frames and optional fills separately on a qualified Mode 8 trace."""
+    keys = sorted(observed)
+    real_idx = [i for i in keys if not merged[i][2]]
+    fill_idx = [i for i in keys if merged[i][2]]
+    real_times = [observed[i] for i in real_idx]
+    real_gaps = [b - a for a, b in zip(real_times, real_times[1:])]
+    comb_times = [observed[i] for i in keys]
+    comb_gaps = [b - a for a, b in zip(comb_times, comb_times[1:])]
+    real_rate = len(real_idx) / seconds if seconds > 0 else 0.0
+    cadence_band = "30->60" if 26 <= real_rate <= 33 else ("60->120" if 59 <= real_rate <= 61 else "other")
+    real_delays = [observed[i] - merged[i][1] * 1000 / hz for i in real_idx] if hz > 0 else []
+    fill_delays = [observed[i] - merged[i][1] * 1000 / hz for i in fill_idx] if hz > 0 else []
+    real_delay_ok = bool(real_delays) and min(real_delays) >= 0
+    fill_delay_ok = bool(fill_delays) and min(fill_delays) >= 0
+    tick = 1000.0 / 120.0
+    interval_kinds = []
+    for a, b in zip(real_idx, real_idx[1:]):
+        if b == a + 1:
+            interval_kinds.append("empty")
+        elif b == a + 2 and merged[a + 1][2]:
+            if cadence_band == "30->60":
+                left, right = observed[a + 1] - observed[a], observed[b] - observed[a + 1]
+                interval_kinds.append("paced" if abs(left - 2 * tick) <= .5 * tick and abs(right - 2 * tick) <= .5 * tick else "off_center")
+            elif cadence_band == "60->120":
+                interval_kinds.append("paced" if on_refresh(observed[a], observed[a + 1], observed[b]) else "off_center")
+            else:
+                interval_kinds.append("other_fill")
+        else:
+            raise ValueError("Ambiguous transition interval")
+    paced_fills = off_center_fills = empty_intervals = soc_mj_per_paced = None
+    consecutive_missed = recovery_intervals = None
+    if cadence_band in ("30->60", "60->120") and interval_kinds:
+        paced_fills = interval_kinds.count("paced")
+        off_center_fills = interval_kinds.count("off_center")
+        empty_intervals = interval_kinds.count("empty")
+        runs = [(k != "paced", len(list(grp))) for k, grp in groupby(interval_kinds)]
+        streaks = [n for missed, n in runs if missed]
+        ends_unrecovered = bool(runs and runs[-1][0])
+        recovered_runs = streaks[:-1] if ends_unrecovered else streaks
+        consecutive_missed = dict(
+            max_streak=max(streaks, default=0),
+            p95_streak=dist(streaks)["p95"] if streaks else 0.0,
+            streaks_ge_3=sum(n >= 3 for n in streaks),
+            total_missed_intervals=sum(streaks),
+        )
+        recovery_intervals = dict(
+            runs=len(streaks),
+            unrecovered=1 if ends_unrecovered else 0,
+            median_intervals=median(recovered_runs) if recovered_runs else None,
+            max_intervals=max(streaks, default=0),
+        )
+        useful_per_j = ((len(real_idx) + paced_fills) / joules) if joules > 0 else None
+        soc_mj_per_paced = (1000.0 * joules / (len(real_idx) + paced_fills)) if (len(real_idx) + paced_fills) else None
+    else:
+        useful_per_j = (len(real_idx) / joules) if joules > 0 else None
+    return dict(
+        cadence_band=cadence_band,
+        real_frames=len(real_idx),
+        fill_frames=len(fill_idx),
+        real_gaps_ms=dist(real_gaps) if real_gaps else None,
+        combined_gaps_ms=dist(comb_gaps) if comb_gaps else None,
+        real_delay_ms=dist(real_delays) if real_delay_ok else None,
+        fill_delay_ms=dist(fill_delays) if fill_delay_ok else None,
+        intervals=len(interval_kinds),
+        paced_fills=paced_fills,
+        off_center_fills=off_center_fills,
+        empty_intervals=empty_intervals,
+        useful_displays_per_joule=round(useful_per_j, 4) if useful_per_j is not None else None,
+        soc_mj_per_paced_image=soc_mj_per_paced,
+        consecutive_missed_midpoints=consecutive_missed,
+        recovery_intervals=recovery_intervals,
+        worst_transitions=dict(
+            real_gap_max_ms=round(max(real_gaps), 4) if real_gaps else None,
+            combined_gap_max_ms=round(max(comb_gaps), 4) if comb_gaps else None,
+            real_delay_max_ms=round(max(real_delays), 4) if real_delay_ok else None,
+            max_consecutive_missed_midpoints=consecutive_missed["max_streak"] if consecutive_missed else None,
+            max_recovery_intervals=recovery_intervals["max_intervals"] if recovery_intervals else None,
+        ),
+    )
+
+
+def combined_display(merged,events,hz,lo,hi,joules,seconds,gpu=(),*,score_120=False,captures=()):
     merged.sort()
     observed,quality=display_events([(a,b) for a,b,_ in merged],events,hz,lo,hi)
     gaps=display_gaps(observed,quality["expected"])
@@ -520,15 +604,149 @@ def combined_display(merged,events,hz,lo,hi,joules,seconds,gpu=()):
             placement=dict(samples=len(spans),before_ms=dist([a for a,b in spans]),
                            after_ms=dist([b for a,b in spans]),
                            midpoint_error_ms=dist([abs(a-b)/2 for a,b in spans]))
-    return dict(events=quality,qualified=valid,real=real,fills=fills,placement=placement,
+    result=dict(events=quality,qualified=valid,real=real,fills=fills,placement=placement,
+                refresh_pairs=refresh_pairs(merged,observed,joules,seconds) if valid and score_120 else None,
+                transition_pacing=transition_pacing(merged,observed,hz,joules,seconds) if valid else None,
                 displayed_hz=len(observed)/seconds if valid else None,
                 soc_mj_per_display=1000*joules/len(observed) if valid else None,
                 gaps_ms=dist(gaps) if valid else None,
                 bursts=burst_counts(gaps) if valid else None,
                 gpu_ms=dist(gpu) if gpu else None)
+    if score_120 and valid and 26<=real/seconds<=33:
+        result["slow_pairs"]=slow_pairs(merged,observed,joules)
+    if score_120 and captures:
+        indices=[i for i,row in enumerate(merged) if not row[2]]
+        paced=None
+        if result["refresh_pairs"]:
+            paced={j for j,i in enumerate(indices[:-1]) if merged[i+1][2] and i in observed and i+2 in observed
+                   and on_refresh(observed[i],observed[i+1],observed[i+2])}
+        result["recovery_60hz"]=recovery_stats([merged[i][:2] for i in indices],captures,
+            [row[:2] for row in merged if row[2]],lo,hi,paced)
+    return result
 
 
-def slip_display(calls, fills, events, hz, lo, hi, joules, seconds):
+def midpoint_room(calls, captures, observed, hz, phase=1.13):
+    """Counterfactual at 120 Hz on a qualified 60 Hz control. Never score displays from it."""
+    if len(captures)!=len(calls) or not observed:
+        return None
+    tick=1000/120
+    room=[]
+    already=0
+    counts={ms:0 for ms in (5.4,5.6,6.5,7.6)}
+    for i,shown in observed.items():
+        if i+1 not in observed:
+            continue
+        begin,following=captures[i][1],captures[i+1][1]
+        present=calls[i][1]*1000/hz
+        if not 0<begin<present<following:
+            continue
+        due=present+phase*tick
+        free=min(following,shown+tick)-due
+        room.append(free)
+        already+=shown<=due
+        if 1.65*tick<observed[i+1]-shown<2.35*tick:
+            for ms in counts:
+                counts[ms]+=free>=ms
+    return dict(intervals=len(room),already_shown=already,room_ms=dist(room),
+                modeled_fit={str(ms):n for ms,n in counts.items()}) if room else None
+
+
+def slow_headroom(calls, captures, observed, hz):
+    """Screen unfilled 120 Hz traces for confirmed display and time before the next drain."""
+    if len(captures)!=len(calls):
+        return None
+    target=2.13*1000/120
+    delays=[]
+    confirmed=uniform=general=0
+    for i,t in observed.items():
+        if i+1 not in observed:
+            continue
+        submitted=calls[i][1]*1000/hz
+        following=captures[i+1][1]
+        if not submitted>0 or not following>0:
+            return None
+        delays.append(t-submitted)
+        if t<=submitted+target:
+            confirmed+=1
+            room=following-submitted-target
+            uniform+=room>=5.4
+            general+=room>=7.6
+    if not delays:
+        return None
+    return dict(intervals=len(delays),by_target=confirmed,uniform_room=uniform,
+                general_room=general,present_end_to_display_ms=dist(delays))
+
+
+def slow_pairs(merged,observed,joules):
+    """Count correctly placed 30 → 60 fills on a qualified 120 Hz trace."""
+    real=[i for i in observed if not merged[i][2]]
+    tick=1000/120
+    paced=uneven=0
+    for i,j in zip(real,real[1:]):
+        if j==i+1:
+            continue
+        if j!=i+2 or not merged[i+1][2]:
+            raise ValueError("Ambiguous slow midpoint")
+        gaps=observed[i+1]-observed[i],observed[j]-observed[i+1]
+        if all(abs(x-2*tick)<=.5*tick for x in gaps):
+            paced+=1
+        else:
+            uneven+=1
+    return dict(intervals=len(real)-1,on_time=paced,off_center=uneven,
+                empty=len(real)-1-paced-uneven,soc_mj_per_paced_image=1000*joules/(len(real)+paced))
+
+
+def on_refresh(left,mid,right):
+    tick=1000/120
+    return max(abs(mid-left-tick),abs(right-mid-tick))<=tick*.25
+
+
+def refresh_pairs(merged, observed, joules, seconds):
+    """Score only interior 60 → 120 intervals on an already qualified trace."""
+    real=[i for i in observed if not merged[i][2]]
+    if len(real)<2 or not 59<=len(real)/seconds<=61:
+        return None
+    ok=off=0
+    for a,b in zip(real,real[1:]):
+        if b==a+1:
+            continue
+        if b!=a+2 or not merged[a+1][2]:
+            raise ValueError("Ambiguous midpoint")
+        if on_refresh(observed[a],observed[a+1],observed[b]):
+            ok+=1
+        else:
+            off+=1
+    return dict(intervals=len(real)-1, on_time=ok, off_center=off, empty=len(real)-1-ok-off,
+                coverage_pct=100*ok/(len(real)-1), soc_mj_per_paced_image=1000*joules/(len(real)+ok))
+
+
+def recovery_stats(calls, captures, fills, lo, hi, paced=None):
+    """Count submitted fills after a late callback followed by a catch-up at 60 Hz."""
+    if len(calls)!=len(captures):
+        return None
+    tick=1000/120
+    start=[a for a,_ in calls]
+    owners={bisect_right(start,a)-1 for a,_ in fills}
+    times=[row[0] for row in captures]
+    gaps=[(b-a)/tick for a,b in zip(times,times[1:])]
+    delays=[]
+    display=[]
+    # Require a steady lead-in and room for the same 12 source intervals
+    # on either schedule. Include failures even if no fill was attempted.
+    for i in range(6,len(calls)-12):
+        if start[i-6]<lo or start[i+12]>=hi or i-1 not in owners:
+            continue
+        if (2.5<gaps[i-1]<3.5 and 0.5<gaps[i]<1.5 and abs(gaps[i]+gaps[i-1]-4)<.35
+                and all(abs(g-2)<.35 for g in gaps[i-6:i-1])):
+            delays.append(next((j for j in range(12) if i+j in owners),12))
+            if paced is not None:
+                display.append(next((j for j in range(12) if i+j in paced),12))
+    return dict(pairs=len(delays),unrecovered_12=delays.count(12),
+                missed_before_paced_display_capped_12=dist(display) if display else None,
+                missed_before_submit_capped_12=dist(delays) if delays else None)
+
+
+def slip_display(calls, fills, events, hz, lo, hi, joules, seconds, captures=()):
     """Require a unique preceding real presentation for each optional draw."""
     starts=[a for a,_ in calls]
     merged=[(a,b,False) for a,b in calls]
@@ -540,7 +758,7 @@ def slip_display(calls, fills, events, hz, lo, hi, joules, seconds):
             raise ValueError("Unpaired DX12 fill")
         merged.append((a,b,True))
         last=index
-    return combined_display(merged,events,hz,lo,hi,joules,seconds)
+    return combined_display(merged,events,hz,lo,hi,joules,seconds,score_120=True,captures=captures)
 
 
 def display_gaps(events,expected):
@@ -625,6 +843,10 @@ def workload(session, mode):
     if mode.endswith("-eco"):
         if config["rpc_polling_us"]!=250 or config["use_preset_polling"]:
             raise ValueError("Polling override was not applied")
+    elif mode.endswith("-irq"):
+        if config["rpc_polling_us"] or config["rpc_polling_pass2_us"] or config["use_preset_polling"]:
+            raise ValueError("Expected interrupt-only pickup on both passes")
+        config["rpc_polling_pass2_us"]=-1
     elif not config["use_preset_polling"]:
         raise ValueError("Missing preset polling policy")
     del config["rpc_polling_us"], config["use_preset_polling"]
@@ -937,9 +1159,20 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
             raise ValueError("Incomplete camera observation or unexpected shadow present")
         with path.with_suffix(".csv").open(encoding="utf-8-sig",newline="") as stream:
             result["slip_display"]=slip_display(calls,slip["calls"],csv.DictReader(stream),
-                                                hz,lo,hi,rails["SOC"]["energy_j"],seconds)
+                                                hz,lo,hi,rails["SOC"]["energy_j"],seconds,h.get("capture_clock_ms",()))
         result["slip"]={k:v for k,v in slip.items() if k!="calls"}
         result["slip"]["submitted"]=len(slip["calls"])
+        if "degrade_transitions" in slip and duration>0:
+            result["slip"]["state_switches_per_min"]=round(slip["degrade_transitions"]*60/duration,4)
+        if (not slip["calls"] and result["slip_display"]["qualified"] and
+                23<=result["presented_hz"]<=33):
+            result["slow_headroom_120hz"]=slow_headroom(calls,h.get("capture_clock_ms",()),events,hz)
+        result["recovery_60hz"]=result["slip_display"].pop("recovery_60hz",None)
+        if (route=="dx12" and not slip["calls"] and result["slip_display"]["qualified"]
+                and 59<=result["source_hz"]<=61):
+            capture_times=h.get("capture_clock_ms",())
+            result["midpoint_model_120hz"]=midpoint_room(calls,capture_times,events,hz)
+            result["ground_model_120hz"]=midpoint_room(calls,capture_times,events,hz,1.03)
     if "vk_warp" in h:
         with path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
             result["warp_display"]=warp_display(calls,h["vk_warp"]["predictions"],csv.DictReader(stream),
@@ -1033,12 +1266,23 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
         raise ValueError("Player Framewarp did not run")
     if route.startswith("dx12-slip-") and (not ring or not h.get("direct_bytes") or
             session.get("dx12_warp") != (1 if route.endswith("shadow") else 2)
-            or session.get("warp_forecast",False) != (route=="dx12-slip-camera-forecast-auto")
-            or session.get("warp_adaptive",False) != (route in ("dx12-slip-camera-forecast-auto","dx12-slip-camera-adaptive-auto"))
-            or session.get("warp_early",False) != (route in ("dx12-slip-camera-early-auto","dx12-slip-camera-adaptive-auto","dx12-slip-camera-forecast-auto"))
+            or session.get("warp_cubic",False) != ("--dx12-warp-cubic" in DX12_TRIALS[route])
+            or session.get("ground",False) != ("--ground-effect" in DX12_TRIALS[route])
+            or session.get("ground_clock",False) != ("--ground-clock" in DX12_TRIALS[route])
+            or session.get("ground_fresh",False) != ("--ground-fresh" in DX12_TRIALS[route])
+            or session.get("ground_guard",False) != ("--ground-guard" in DX12_TRIALS[route])
+            or session.get("ground_taper",False) != ("--ground-taper" in DX12_TRIALS[route])
+            or session.get("ground_coast",False) != ("--ground-coast" in DX12_TRIALS[route])
+            or session.get("ground_advance",False) != ("--ground-advance" in DX12_TRIALS[route])
+            or session.get("ground_room",False) != ("--ground-room" in DX12_TRIALS[route])
+            or session.get("ground_recover",False) != ("--ground-recover" in DX12_TRIALS[route])
+            or session.get("warp_reserve",False) != ("--dx12-warp-reserve" in DX12_TRIALS[route])
+            or session.get("warp_forecast",False) != ("--dx12-warp-forecast" in DX12_TRIALS[route])
+            or session.get("warp_adaptive",False) != ("--dx12-warp-adaptive" in DX12_TRIALS[route])
+            or session.get("warp_early",False) != ("--dx12-warp-early" in DX12_TRIALS[route])
             or session.get("warp_camera",False) != route.startswith("dx12-slip-camera-")
-            or session.get("soc_governor") != route.endswith(("-auto","-uma"))
-            or session.get("dx12_uma_proxy") != route.endswith("-uma")):
+            or session.get("soc_governor") != ("--soc-governor" in DX12_TRIALS[route])
+            or session.get("dx12_uma_proxy") != ("--dx12-uma-proxy" in DX12_TRIALS[route])):
         raise ValueError("Unexpected Slipstream mode")
     if (session.get("vk_select",False)!=late or session.get("vk_hpm",False)!=(route in ("hpm","packed-hpm"))
             or session.get("vk_pack",False)!=direct or (not ring and bool(h.get("direct_bytes"))!=direct)):
@@ -1201,7 +1445,10 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                ("Dropped",lambda r:r["game_full_session"]["dropped"])])
     if any(r.get("mode","").startswith(("dx12-slip-","dx12-framewarp")) for r in runs.values()):
         page.append("<h2>DX12 Slipstream</h2><p>Display rates include fills only on complete ordered "
-                    "Mode 8 traces. Match counts and CPU time cover the whole session including warm-up.</p>")
+                    "Mode 8 traces. Match counts and CPU time cover the whole session including warm-up. "
+                    "For 60 FPS input the 120 Hz score credits an extra image only between two real images "
+                    "with both spacings within 25% of 8.33 ms. Energy per paced image counts real images "
+                    "plus these well-timed fills.</p>")
         table([("Fused draws",lambda r:r.get("slip",{}).get("fused")),
                ("Direct pack MiB",lambda r:r.get("direct_bytes",0)/1048576),
                ("Samples",lambda r:r.get("slip",{}).get("samples")),
@@ -1213,25 +1460,63 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                ("Before draw finished",lambda r:r.get("slip",{}).get("before_draw_end")),
                ("Early supported",lambda r:r.get("slip",{}).get("early_supported")),
                ("Avoided waits",lambda r:r.get("slip",{}).get("avoided_wait")),
+               *[(label,lambda r,i=i:(r.get("slip",{}).get("power_holds") or [None]*5)[i])
+                 for i,label in enumerate(("AC unavailable","Invalid power","Thermal veto","45 W veto","Rearming"))],
+               *[(label,lambda r,k=k:r.get("slip",{}).get("placement_"+k))
+                 for k,label in (("good","DXGI centered"),("bad","DXGI uneven"),("unknown","DXGI unobserved"),
+                                 ("skips","Placement cooldown"))],
+               ("Slow recovery samples",lambda r:r.get("slip",{}).get("slow_samples")),
                ("Warm samples",lambda r:r.get("slip",{}).get("warm_samples")),
+               ("Paired delays",lambda r:r.get("slip",{}).get("rejoined")),
+               ("Recovery samples",lambda r:r.get("slip",{}).get("primed")),
+               ("60 Hz delays after a fill",lambda r:(r.get("recovery_60hz") or {}).get("pairs")),
+               ("No submission in 12 intervals",lambda r:(r.get("recovery_60hz") or {}).get("unrecovered_12")),
+               ("Median misses before submission (cap 12)",lambda r:((r.get("recovery_60hz") or {})
+                    .get("missed_before_submit_capped_12") or {}).get("p50")),
+               ("Median misses before paced display (cap 12)",lambda r:((r.get("recovery_60hz") or {})
+                    .get("missed_before_paced_display_capped_12") or {}).get("p50")),
                ("Power vetoes",lambda r:r.get("slip",{}).get("power_veto")),
                ("Backoff",lambda r:r.get("slip",{}).get("backoff")),
                ("Power bypass",lambda r:r.get("slip",{}).get("bypassed")),
                ("Real draw pending",lambda r:r.get("slip",{}).get("pending")),
                ("Weak motion",lambda r:r.get("slip",{}).get("quality_veto")),
                ("Real unconfirmed",lambda r:r.get("slip",{}).get("unconfirmed")),
+               ("Reservations",lambda r:r.get("slip",{}).get("reserved")),
+               ("Reservation vetoes",lambda r:r.get("slip",{}).get("reservation_veto")),
+               ("Draw budget vetoes",lambda r:r.get("slip",{}).get("draw_cost_veto")),
+               *[(label,lambda r,i=i:(r.get("slip",{}).get("governor") or [None]*5)[i])
+                 for i,label in enumerate(("Power hold","Recovery","Base","Cruise","Fill eligible"))],
                *[(label,lambda r,i=i:(r.get("slip",{}).get("window") or [None]*5)[i])
                  for i,label in enumerate(("Ready","Cadence veto","GPU cooldown","Missing feedback","Learning"))],
                ("Match µs",lambda r:1000*r["slip"]["match_ms"]/r["slip"]["samples"]
                     if r.get("slip",{}).get("samples") else None),
                ("Full trace",lambda r:"Yes" if r.get("slip_display",{}).get("qualified") else "Excluded"),
                ("Fills seen",lambda r:r.get("slip_display",{}).get("fills")),
+               *[(label,lambda r,k=k:(r.get("slip_display",{}).get("refresh_pairs") or {}).get(k))
+                 for label,k in (("120 Hz coverage %","coverage_pct"),("Off-center","off_center"),
+                                 ("Empty intervals","empty"),("mJ/paced image","soc_mj_per_paced_image"))],
+               *[(label,lambda r,k=k:(r.get("slow_headroom_120hz") or {}).get(k))
+                 for k,label in (("intervals","Slow control intervals"),("by_target","Real shown by 17.75 ms"),
+                                 ("uniform_room","5.4 ms to spare"),("general_room","7.6 ms to spare"))],
+               ("30 Hz paced fills",lambda r:(r.get("slip_display",{}).get("slow_pairs") or {}).get("on_time")),
+               ("30 Hz off-center",lambda r:(r.get("slip_display",{}).get("slow_pairs") or {}).get("off_center")),
+               ("30 Hz mJ/paced",lambda r:(r.get("slip_display",{}).get("slow_pairs") or {}).get("soc_mj_per_paced_image")),
                ("Paired fills",lambda r:(r.get("slip_display",{}).get("placement") or {}).get("samples")),
                ("Midpoint error p95 ms",lambda r:((r.get("slip_display",{}).get("placement") or {})
                                                    .get("midpoint_error_ms") or {}).get("p95")),
                ("Display Hz",lambda r:r.get("slip_display",{}).get("displayed_hz")),
                ("Gap p50 ms",lambda r:(r.get("slip_display",{}).get("gaps_ms") or {}).get("p50")),
                ("Gap p95 ms",lambda r:(r.get("slip_display",{}).get("gaps_ms") or {}).get("p95")),
+               ("Real gap p95 ms",lambda r:((r.get("slip_display",{}).get("transition_pacing") or {}).get("real_gaps_ms") or {}).get("p95")),
+               ("Real gap p99 ms",lambda r:((r.get("slip_display",{}).get("transition_pacing") or {}).get("real_gaps_ms") or {}).get("p99")),
+               ("Real delay p95 ms",lambda r:((r.get("slip_display",{}).get("transition_pacing") or {}).get("real_delay_ms") or {}).get("p95")),
+               ("Max missed streak",lambda r:((r.get("slip_display",{}).get("transition_pacing") or {}).get("consecutive_missed_midpoints") or {}).get("max_streak")),
+               ("Useful displays/J",lambda r:(r.get("slip_display",{}).get("transition_pacing") or {}).get("useful_displays_per_joule")),
+               ("State switches/min",lambda r:r.get("slip",{}).get("state_switches_per_min")),
+               ("Degrade rejected",lambda r:r.get("slip",{}).get("degrade_rejected")),
+               ("Missed real deadlines",lambda r:r.get("slip",{}).get("degrade_missed_real")),
+               *[(label,lambda r,i=i:(r.get("slip",{}).get("degrade_modes") or [None]*4)[i])
+                 for i,label in enumerate(("Mode Full","Mode Economy","Mode Coast","Mode Recover"))],
                ("mJ/display",lambda r:r.get("slip_display",{}).get("soc_mj_per_display"))])
     if any(r.get("mode","").removesuffix("-eco").endswith(("-fill","-shadow")) and "warp_display" in r for r in runs.values()):
         page.append("<h2>Framewarp</h2><p>Display rate includes real images and predictions. "

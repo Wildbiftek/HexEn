@@ -358,17 +358,111 @@ float3 unpackRGB(uint2 raw) {
 #ifdef HEXEN_SLIP_CAMERA
 cbuffer CameraField:register(b3) { uint4 shifts[4]; };
 int tileIndex(int2 p) {
-    int2 cell=p*int2(5,3)/sourceSize;
+    // The numerator is integral. A quarter-unit bias protects exact
+    // boundaries against reciprocal rounding without crossing the next one
+    // (even the largest D3D12 texture only reaches 81915 in the numerator).
+    int2 cell=int2((p*float2(5,3)+.25)/float2(sourceSize));
     return cell.x+5*cell.y;
 }
 float2 shiftAt(int idx) {
     int word=int(shifts[idx/4][idx%4]);
     return float2((word<<16)>>16,word>>16)/64.;
 }
-float2 projectCamera(int2 p) {
+#ifdef HEXEN_HOLD_MASK_CS
+RWTexture2D<unorm float> holdOut:register(u0);
+SamplerState holdSampler:register(s0);
+groupshared float2 holdTile[12][12];
+groupshared uint holdCore[10][10];
+[numthreads(8,8,1)]
+void csHoldMask(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint gi:SV_GroupIndex) {
+    int2 fit=min(grid2,(sourceSize*grid2.yx+sourceSize.yx/2)/sourceSize.yx);
+    int2 off=(grid2-fit)/2;
+    int yOff=(viewPad.x&1)?0:grid1.y;
+    uint tw=1,th=1;
+    edits.GetDimensions(tw,th);
+    float2 invDim=1.0/float2(tw,th);
+    float2 scale=float2(sourceSize)/float2(fit);
+    float2 invScale=float2(fit)/float2(sourceSize);
+    int2 groupBase=int2(gid.xy)*8-2;
+    [loop] for(int idx=int(gi);idx<144;idx+=64) {
+        int ax=idx%12,ay=idx/12;
+        int2 c=clamp(groupBase+int2(ax,ay),0,grid2-1);
+        float2 pC=clamp((float2(c-off)+.5)*scale,0,float2(sourceSize-1));
+        int tIdx=tileIndex(int2(pC));
+        bool moving=(viewPad.y&65536)!=0 || (viewPad.y&(1<<tIdx))!=0;
+        float2 vHalf=moving ? shiftAt((viewPad.y&65536)?0:tIdx) : float2(0,0);
+        float2 vCell=(2.0*vHalf)*invScale;
+        float3 cur=image.Load(int3(c+int2(0,yOff),0)).rgb;
+        float3 pStill=edits.Load(int3(c+int2(0,yOff),0)).rgb;
+        float2 mv=clamp(float2(c)-vCell,0,float2(grid2-1));
+        float3 pMoved=edits.SampleLevel(holdSampler,(mv+float2(.5,.5+float(yOff)))*invDim,0).rgb;
+        holdTile[ay][ax]=float2(dot(abs(cur-pStill),float3(1,1,1)),
+                                moving?dot(abs(cur-pMoved),float3(1,1,1)):0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for(int bidx=int(gi);bidx<100;bidx+=64) {
+        int bx=bidx%10,by=bidx/10;
+        float eStill=0,eMoved=0;
+        [unroll] for(int dy=-1;dy<=1;++dy) [unroll] for(int dx=-1;dx<=1;++dx) {
+            float2 v=holdTile[by+1+dy][bx+1+dx];
+            eStill+=v.x;
+            eMoved+=v.y;
+        }
+        float2 ctr=holdTile[by+1][bx+1];
+        bool core=(ctr.x<.020) && ((eStill+.020<eMoved) || (ctr.x<.012 && ctr.x+.018<ctr.y));
+        holdCore[by][bx]=core?1u:0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int2 cell=int2(gid.xy)*8+int2(tid.xy);
+    if(any(cell>=grid2)) return;
+    int lx=int(tid.x),ly=int(tid.y);
+    bool hold=holdCore[ly+1][lx+1]!=0u;
+    if(!hold) {
+        uint nb=holdCore[ly][lx+1]|holdCore[ly+2][lx+1]|holdCore[ly+1][lx]|holdCore[ly+1][lx+2]|
+                holdCore[ly][lx]|holdCore[ly][lx+2]|holdCore[ly+2][lx]|holdCore[ly+2][lx+2];
+        if(nb!=0u) hold=true;
+    }
+    holdOut[cell]=hold?1.0:0.0;
+}
+#endif
+#endif
+#ifndef HEXEN_HOLD_MASK_CS
+#ifdef HEXEN_SLIP_CAMERA
+Texture2D<float> holdMask:register(t5);
+bool cellHeld(float2 px) {
+    int2 fit=min(grid2,(sourceSize*grid2.yx+sourceSize.yx/2)/sourceSize.yx);
+    float2 c=(grid2-fit)*.5+(px+.5)*(float2(fit)/float2(sourceSize))-.5;
+    int2 ic=clamp(int2(round(c)),0,grid2-1);
+    return holdMask.Load(int3(ic,0))>.5;
+}
+#ifdef HEXEN_GROUND_CUBIC
+float3 catmull(float3 a,float3 b,float3 c,float3 d,float t) {
+    return b+.5*t*(c-a+t*(2*a-5*b+4*c-d+t*(3*(b-c)+d-a)));
+}
+float3 cubicRow(int2 b,float t) {
+    return catmull(image.Load(int3(b-int2(1,0),0)).rgb,image.Load(int3(b,0)).rgb,
+                   image.Load(int3(b+int2(1,0),0)).rgb,image.Load(int3(b+int2(2,0),0)).rgb,t);
+}
+#endif
+float2 projectCameraRaw(int2 p) {
+    [branch] if(viewPad.y&65536) {
+        float2 uniformPoint=p-shiftAt(0);
+        return any(uniformPoint<0) || any(uniformPoint>sourceSize-1) ? float2(p) : uniformPoint;
+    }
     int idx=tileIndex(p);
     if(!(viewPad.y&(1<<idx))) return p;
     float2 center=shiftAt(idx);
+    [branch] if(viewPad.y&131072) {
+        float2 pointOnLayer=p-center;
+        if(any(pointOnLayer<0) || any(pointOnLayer>sourceSize-1)) return p;
+        int2 low=int2(pointOnLayer),high=int2(ceil(pointOnLayer));
+        [branch] if(tileIndex(low)==idx && tileIndex(high)==idx) return pointOnLayer;
+        [unroll] for(int tap=0;tap<4;tap++) {
+            int other=tileIndex(int2(tap&1?high.x:low.x,tap&2?high.y:low.y));
+            if(!(viewPad.y&(1<<other)) || any(shiftAt(other)!=center)) return p;
+        }
+        return pointOnLayer;
+    }
     float2 gridPos=clamp((p+.5)*float2(5,3)/sourceSize-.5,0,float2(4,2));
     int2 start=min(int2(gridPos),int2(3,1));
     float2 f=gridPos-start;
@@ -396,6 +490,11 @@ float2 projectCamera(int2 p) {
     }
     return q;
 }
+float2 projectCamera(int2 p) {
+    float2 q=projectCameraRaw(p);
+    if((viewPad.y&524288) && any(q!=float2(p)) && (cellHeld(float2(p)) || cellHeld(q))) return p;
+    return q;
+}
 #endif
 float4 reconstruct(int2 p) {
 #ifdef HEXEN_SLIP_CAMERA
@@ -412,6 +511,21 @@ float4 reconstruct(int2 p) {
         float3 top=lerp(image.Load(int3(lo,0)).rgb,image.Load(int3(hi.x,lo.y,0)).rgb,f.x);
         float3 bottom=lerp(image.Load(int3(lo.x,hi.y,0)).rgb,image.Load(int3(hi,0)).rgb,f.x);
         base=lerp(top,bottom,f.y);
+#ifdef HEXEN_GROUND_CUBIC
+        // Keep the entire footprint inside the accepted motion layer. At
+        // tile seams or crop borders retain the guarded bilinear projection.
+        int2 a=lo-origin-1,d=lo-origin+2;
+        [branch] if(all(a>=0) && all(d<sourceSize) &&
+                    tileIndex(a)==tileIndex(p) && tileIndex(d)==tileIndex(p)) {
+            float3 c=cubicRow(lo,f.x);
+            [branch] if(f.y!=0)
+                c=catmull(cubicRow(lo-int2(0,1),f.x),c,cubicRow(lo+int2(0,1),f.x),
+                          cubicRow(lo+int2(0,2),f.x),f.y);
+            float3 c00=image.Load(int3(lo,0)).rgb, c01=image.Load(int3(hi.x,lo.y,0)).rgb;
+            float3 c10=image.Load(int3(lo.x,hi.y,0)).rgb, c11=image.Load(int3(hi,0)).rgb;
+            base=clamp(c,min(min(c00,c01),min(c10,c11)),max(max(c00,c01),max(c10,c11)));
+        }
+#endif
     }
     if(action==0) return float4(base,1);
 #elif defined(HEXEN_ASYNC_VK)
@@ -709,6 +823,7 @@ void csResolve(uint3 id:SV_DispatchThreadID) {
     else value=reconstruct(p);
     compactOutput[id.xy]=value;
 }
+#endif
 #endif
 #endif
 )lab";

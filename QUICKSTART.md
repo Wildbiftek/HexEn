@@ -194,6 +194,8 @@ especially with two passes. See [measurements and lab controls](docs/NEURAL_HIST
 
 The initial Auto profile targets the Adreno X2-90 with driver 32.0.187.1 and Hexagon V81 on AC power. Use **Window** capture, Windows HDR, 2880 × 1800, 120 Hz, B 320 → 384, Async Full, Local motion and DX12 Overlap. Only steady 30 FPS motion qualifies. A prediction can bring visible updates close to 60 per second. The player skips fills on missing power or timing data, at 45 W or higher, or when a new source or a busy GPU takes priority. Monitor capture, Sync and the standalone player retain their own behavior.
 
+**Paused at 45 W SoC limit** means the power reading covers the whole chip, including the game. **Paused by thermal guard** can persist while the chip cools. Both messages apply only to the extra Framewarp image. Real frames and the selected neural effect continue. If power stays high, try the game's own frame cap and a less demanding scene before testing again.
+
 If text moves with the background or a turn looks uneven, switch Framewarp off. This mode estimates camera motion from the picture and cannot see newly exposed details. See the [timing and quality checks](docs/R26_SLIPSTREAM.md#display-forecast).
 
 ### Stall-aware refresh

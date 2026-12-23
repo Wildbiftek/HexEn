@@ -327,6 +327,21 @@ int main() {
         two.completed(30,.3);
     }
     assert(two.predicted_wait_ms(13,13*16.67,8,12*16.67+30)==0);
+    hexen::CorrectionCadence ground;
+    for(int i=1;i<=9;++i) {
+        ground.submitted(i,i*16.67,2);
+        ground.completed(16.5,1.8);
+    }
+    const double src=10*16.67;
+    const double yield=ground.ground_wait_ms(10,src,2,src+16);
+    assert(yield>2 && yield<=3.25);
+    assert(!ground.ground_wait_ms(10,src,2,src+12));
+    assert(!ground.ground_wait_ms(10,src,2,src+19));
+    assert(!ground.ground_wait_ms(10,src,3,src+16));
+    assert(!ground.ground_wait_ms(11,src,2,src+16));
+    assert(!ground.ground_wait_ms(10,src+2,2,src+18));
+    ground.waited(yield,false);
+    assert(!ground.ground_wait_ms(10,src,2,src+16));
     // Service at 38 ms on a 72 Hz input cannot sustain 30/s when locked.
     hexen::CorrectionCadence below;
     for(int i=1;i<=6;++i) {

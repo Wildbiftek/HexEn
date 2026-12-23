@@ -244,6 +244,20 @@ struct CorrectionCadence {
         if(!hit) cooldown=9;
     }
 
+    // A 60 Hz source can slowly drift a whole capture behind a nearly
+    // saturated worker. Only yield near the next offer if this input is
+    // likely to miss the second real draw's correction selection.
+    double ground_wait_ms(uint64_t pending,double stamp,int index,double now) const {
+        if(cooldown || samples<4 || stable<3 || index!=preset || pending!=seq+1 ||
+           !(period>=16 && period<=17.4 && duration>.9*period && duration<1.1*period) ||
+           deviation>1 || std::abs(stamp-capture-period)>1.1) return 0;
+        const double age=now-stamp;
+        if(age+duration<2*period-1.25 || age<period-1.5) return 0;
+        const double remaining=period+preparation-age;
+        if(!(remaining>0 && remaining<=3.0)) return 0;
+        const double delay=std::min(3.25,remaining+.65);
+        return delay<=credit ? delay : 0;
+    }
     double predicted_wait_ms(uint64_t pending,double stamp,int index,double now) const {
         if(cooldown || samples<4 || stable<3 || index!=preset || pending<=seq ||
            pending-seq>7 || !(period>0 && work>0 && now>=stamp)) return 0;

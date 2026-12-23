@@ -35,6 +35,23 @@ DX12_TRIALS={
     "dx12-slipstream":("--pass1-slipstream",),
     "dx12-p1-combo":("--dx12-uma-proxy","--dx12-host-grid","--identity-align-skip","--slack-eco"),
 }
+DX12_TRIALS["dx12-slip-camera-reserve-auto"]=(*DX12_TRIALS["dx12-slip-camera-forecast-auto"],"--dx12-warp-reserve")
+DX12_TRIALS["dx12-slip-camera-ground-auto"]=(*DX12_TRIALS["dx12-slip-camera-reserve-auto"],"--ground-effect")
+DX12_TRIALS["dx12-slip-camera-cubic-auto"]=(*DX12_TRIALS["dx12-slip-camera-ground-auto"],"--dx12-warp-cubic")
+DX12_TRIALS["dx12-slip-camera-clock-auto"]=(*DX12_TRIALS["dx12-slip-camera-ground-auto"],"--ground-clock")
+# The harness applies the same 250 us FastRPC control as other -eco trials.
+DX12_TRIALS["dx12-slip-camera-clock-eco"]=DX12_TRIALS["dx12-slip-camera-clock-auto"]
+DX12_TRIALS["dx12-slip-camera-fresh-eco"]=(*DX12_TRIALS["dx12-slip-camera-clock-eco"],"--ground-fresh")
+DX12_TRIALS["dx12-slip-camera-recover-eco"]=(*DX12_TRIALS["dx12-slip-camera-fresh-eco"],"--ground-recover")
+DX12_TRIALS["dx12-slip-camera-recover-irq"]=(*DX12_TRIALS["dx12-slip-camera-recover-eco"],
+    "--rpc-polling-us","0","--rpc-polling-pass2-us","0")
+for _pickup in ("eco","irq"):
+    DX12_TRIALS[f"dx12-slip-camera-room-{_pickup}"]=(*DX12_TRIALS[f"dx12-slip-camera-recover-{_pickup}"],"--ground-room")
+DX12_TRIALS["dx12-slip-camera-room-uma-eco"]=(*DX12_TRIALS["dx12-slip-camera-room-eco"],"--dx12-uma-proxy")
+DX12_TRIALS["dx12-slip-camera-advance-eco"]=(*DX12_TRIALS["dx12-slip-camera-room-uma-eco"],"--ground-advance")
+DX12_TRIALS["dx12-slip-camera-guard-eco"]=(*DX12_TRIALS["dx12-slip-camera-room-uma-eco"],"--ground-guard")
+DX12_TRIALS["dx12-slip-camera-taper-eco"]=(*DX12_TRIALS["dx12-slip-camera-recover-eco"],"--ground-taper")
+DX12_TRIALS["dx12-slip-camera-coast-eco"]=(*DX12_TRIALS["dx12-slip-camera-recover-eco"],"--ground-coast")
 DX12_MODES=("dx12","dx12-three",*DX12_TRIALS)
 ZERO_TIMED=("zero-gfx-time","zero-second-time","zero-compute-time","zero-compute-on12-time")
 AUTO_MODES=("zero-auto","zero-auto-admit","zero-auto-pack","zero-auto-on12")

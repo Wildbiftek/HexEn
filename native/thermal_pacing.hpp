@@ -1,7 +1,20 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <mutex>
 
 namespace overlay_extras {
+// Unified SoC Power-Band Thresholds (shared between ThermalPacingGovernor and Framewarp PowerGate)
+struct PowerBandLimits {
+    static constexpr double kOffWatts = 45.0;
+    static constexpr double kHardOffWatts = 48.0;
+    static constexpr double kOnWatts = 42.0;
+    static constexpr int kCoolSamplesNeeded = 2;
+    static constexpr double kMinOnMs = 4000.0;
+    static constexpr double kStaleMs = 3000.0;
+};
+
 // Thermally Aware SoC & Hexagon V81 Pacing Governor
 // -----------------------------------------------------------------------------
 enum class ThermalState : int {
@@ -23,7 +36,37 @@ struct ThermalPacingDecision {
     bool want_share_cpu = false;
     bool want_duty_cycle = true;
     double cap_npu_hz = 0.0;      // 0 = uncapped
+    int cap_frame_stride = 1;     // 1 = every game frame, 2 = every 2nd game frame (integer cadence)
     int recommended_poll_us = -1; // -1 = keep preset/default polling
+};
+
+struct ThermalCadenceGate {
+    uint64_t frame_counter = 0;
+    double last_frame_ms = -1.0;
+    bool last_decision = true;
+    std::mutex mu;
+
+    void reset() {
+        std::lock_guard<std::mutex> lk(mu);
+        frame_counter = 0;
+        last_frame_ms = -1.0;
+        last_decision = true;
+    }
+
+    // Decides once per unique captured frame timestamp (preserving decision across
+    // prepare_proxy -> select_hybrid calls on the same frame) whether NPU submission
+    // should proceed under an integer frame stride (1 = every frame, 2 = every 2nd frame).
+    bool allow(bool cadence_mode, int stride, bool resubmit, double frame_ms) {
+        std::lock_guard<std::mutex> lk(mu);
+        const int eff_stride = cadence_mode ? std::max(1, stride) : 1;
+        if (frame_ms <= 0.0 || frame_ms > last_frame_ms + 0.01) {
+            if (frame_ms > 0.0) last_frame_ms = frame_ms;
+            ++frame_counter;
+            last_decision = resubmit || eff_stride <= 1 || ((frame_counter % uint64_t(eff_stride)) == 1);
+            return last_decision;
+        }
+        return resubmit ? true : last_decision;
+    }
 };
 
 struct ThermalPacingGovernor {
@@ -146,16 +189,19 @@ struct ThermalPacingGovernor {
             d.want_share_cpu = true;
             d.want_duty_cycle = true;
             d.cap_npu_hz = 45.0;
+            d.cap_frame_stride = 2;
             d.recommended_poll_us = 0;
         } else if (state == ThermalState::Warm) {
             d.want_share_cpu = true;
             d.want_duty_cycle = true;
             d.cap_npu_hz = 60.0;
+            d.cap_frame_stride = 1;
             d.recommended_poll_us = 250;
         } else {
             d.want_share_cpu = false;
             d.want_duty_cycle = !duty_regressed && (last_qnn_ms > 0.1 && last_qnn_ms <= 17.5);
             d.cap_npu_hz = 0.0;
+            d.cap_frame_stride = 1;
             d.recommended_poll_us = -1;
         }
         return d;

@@ -458,7 +458,10 @@ private:
     int clip_h_=0, clip_w_=0;
     bool parked_=false;
     int reserved_tail() const {
-        return mini_mode_ || (folded_&2) ? 0 : PanelStrip::tape_h;
+        if(mini_mode_ || (folded_&2)) return 0;
+        return dashboard() && logical_w_>0
+            ? std::max(1,MulDiv(PanelStrip::tape_h,panel_w_,logical_w_))
+            : PanelStrip::tape_h;
     }
     int lens_room(RECT area) const {
         return std::max(0,int(area.bottom-area.top)-panel_h_-reserved_tail());
@@ -495,6 +498,9 @@ private:
         const bool room=!lens_.docked || LensShape::fit(panel_w_,lens_.scale,
             area.right-area.left,lens_.headroom).cy>0;
         lens_.show(use && !(folded_&1) && room);
+        marquee_.strip_h=dashboard() && logical_w_>0
+            ? std::max(1,MulDiv(PanelStrip::tape_h,panel_w_,logical_w_))
+            : PanelStrip::tape_h;
         if(use) {
             lens_.place();
             marquee_.place();

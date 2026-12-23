@@ -43,14 +43,25 @@ struct Lifetime {
     throw std::runtime_error(#fn)
 int main(int argc, char** argv) {
     bool extended = false, isolate = false, markers = false;
+    bool survey = false, preflight = false, small = false, noMarker = false;
+    uint32_t grid = 0, requestedFamily = ~0u;
+    std::string level = "medium";
     double contend_seconds = 0.0;
     std::string ready_file;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--extended") extended = true;
+        else if (a == "--survey") survey = true;
+        else if (a == "--preflight") preflight = true;
+        else if (a == "--small") small = true;
+        else if (a == "--no-marker") noMarker = true;
+        else if (a == "--grid" && i+1<argc) grid = std::strtoul(argv[++i], nullptr, 10);
+        else if (a == "--family" && i+1<argc) requestedFamily = std::strtoul(argv[++i], nullptr, 10);
+        else if (a == "--level" && i+1<argc) level = argv[++i];
         else if (a == "--isolate") isolate = true;
         else if (a == "--contend-seconds" && i + 1 < argc) contend_seconds = std::clamp(std::atof(argv[++i]), 0.2, 30.0);
         else if (a == "--ready-file" && i + 1 < argc) ready_file = argv[++i];
+        else return 1;
     }
     Json log;
     try {
@@ -102,7 +113,7 @@ int main(int argc, char** argv) {
                 pd = d;
                 cal_khr = has_cal;
                 for (auto &e : ext)
-                    if (isolate && std::string(e.extensionName) == VK_AMD_BUFFER_MARKER_EXTENSION_NAME)
+                    if (isolate && !noMarker && std::string(e.extensionName) == VK_AMD_BUFFER_MARKER_EXTENSION_NAME)
                         markers = true;
                 break;
             }
@@ -137,16 +148,20 @@ int main(int argc, char** argv) {
         bool out = format(VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV, "outputs", VK_FORMAT_R16G16B16A16_SFLOAT);
         if (!in || !out)
             throw std::runtime_error("need R8 and RGBA16F");
+        log["live_qualified"] = false;
         uint32_t family = ~0u;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
         std::vector<VkQueueFamilyProperties> queues(n);
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, queues.data());
-        for (uint32_t i = 0; i < n; i++)
-            if ((queues[i].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV) &&
+        for (uint32_t i = 0; i < n; i++) {
+            log["queues"].push_back({{"flags",queues[i].queueFlags},{"count",queues[i].queueCount},
+                                     {"timestamp_bits",queues[i].timestampValidBits}});
+            if (family == ~0u && (requestedFamily == ~0u || requestedFamily == i) &&
+                (queues[i].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV) &&
                 (queues[i].queueFlags & VK_QUEUE_TRANSFER_BIT)) {
                 family = i;
-                break;
             }
+        }
         if (family == ~0u)
             throw std::runtime_error("No combined transfer and flow queue");
         log["family"] = family;
@@ -181,7 +196,7 @@ int main(int argc, char** argv) {
         DEVICE(vkBindOpticalFlowSessionImageNV);
         DEVICE(vkCmdOpticalFlowExecuteNV);
         VkOpticalFlowSessionCreateInfoNV desc{VK_STRUCTURE_TYPE_OPTICAL_FLOW_SESSION_CREATE_INFO_NV};
-        constexpr uint32_t W = 640, H = 384;
+        const uint32_t W = small ? 256 : 640, H = small ? 256 : 384;
         if (W < props.minWidth || W > props.maxWidth || H < props.minHeight || H > props.maxHeight)
             throw std::runtime_error("fixture outside supported extent");
         desc.width = W;
@@ -189,13 +204,41 @@ int main(int argc, char** argv) {
         desc.imageFormat = VK_FORMAT_R8_UNORM;
         desc.flowVectorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
         for (uint32_t cell : {4, 8, 2, 1})
-            if (props.supportedOutputGridSizes & cell) {
+            if ((!grid || cell==grid) && (props.supportedOutputGridSizes & cell)) {
                 desc.outputGridSize = cell;
                 break;
             }
         if (!desc.outputGridSize)
             throw std::runtime_error("no supported grid");
-        desc.performanceLevel = VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM_NV;
+        if (level == "slow") desc.performanceLevel = VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_SLOW_NV;
+        else if (level == "medium") desc.performanceLevel = VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM_NV;
+        else if (level == "fast") desc.performanceLevel = VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_FAST_NV;
+        else throw std::runtime_error("Invalid performance level");
+        log["level"] = level;
+        log["size"] = {W,H};
+        log["grid"] = desc.outputGridSize;
+        LOAD(vkGetPhysicalDeviceFormatProperties2);
+        LOAD(vkGetPhysicalDeviceImageFormatProperties2);
+        if (survey) {
+            for (auto fmt : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT}) {
+                const bool output = fmt == desc.flowVectorFormat;
+                VkOpticalFlowImageFormatInfoNV purpose{VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV};
+                purpose.usage = output ? VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV : VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV;
+                for (auto tiling : {VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_TILING_LINEAR}) {
+                    Json row = {{"format",fmt},{"tiling",tiling},{"supported",Json::array()}};
+                    for (uint32_t mask=1; mask<32; ++mask) {
+                        VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                            &purpose,fmt,VK_IMAGE_TYPE_2D,tiling,mask,0};
+                        VkImageFormatProperties2 formats{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+                        if (vkGetPhysicalDeviceImageFormatProperties2(pd,&info,&formats) == VK_SUCCESS)
+                            row["supported"].push_back(mask);
+                    }
+                    log["survey"].push_back(row);
+                }
+            }
+            std::cout << log.dump() << std::endl;
+            return 0;
+        }
         VkOpticalFlowSessionNV session{};
         CHECK(vkCreateOpticalFlowSessionNV(device, &desc, nullptr, &session));
         Lifetime bindings;
@@ -280,6 +323,17 @@ int main(int argc, char** argv) {
             ci.samples = VK_SAMPLE_COUNT_1_BIT;
             ci.usage = i == 2 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT
                               : VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            VkFormatProperties3 fp{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+            VkFormatProperties2 props2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,&fp};
+            vkGetPhysicalDeviceFormatProperties2(pd,ci.format,&props2);
+            VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                &purpose,ci.format,ci.imageType,ci.tiling,ci.usage,ci.flags};
+            VkImageFormatProperties2 formats{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+            const auto supported = vkGetPhysicalDeviceImageFormatProperties2(pd,&info,&formats);
+            log["images"].push_back({{"features",fp.optimalTilingFeatures},{"supported",int(supported)}});
+            if (supported != VK_SUCCESS || formats.imageFormatProperties.maxExtent.width < ci.extent.width ||
+                formats.imageFormatProperties.maxExtent.height < ci.extent.height)
+                throw std::runtime_error("Unsupported flow image");
             VkImage im{};
             CHECK(vkCreateImage(device, &ci, nullptr, &im));
             vkGetImageMemoryRequirements(device, im, &req);
@@ -299,6 +353,11 @@ int main(int argc, char** argv) {
                                     : VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV;
             CHECK(vkBindOpticalFlowSessionImageNV(device, session, binding, view, general));
             image[i] = im;
+        }
+        if (preflight) {
+            log["preflight"] = true;
+            std::cout << log.dump(2) << std::endl;
+            return 0;
         }
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, family};
         VkCommandPool pool{};
@@ -411,9 +470,13 @@ int main(int argc, char** argv) {
         unsigned stage=0;
         const char* stageNames[]={"upload","execute","download"};
         auto waitForFlow = [&](const Fixture& f) {
+            LARGE_INTEGER start{}, end{};
+            QueryPerformanceCounter(&start);
             auto status = vkWaitForFences(device, 1, &fence, VK_TRUE, 3000000000ull);
             if (status != VK_SUCCESS) {
                 log["live_qualified"]=false;
+                QueryPerformanceCounter(&end);
+                log["wait_ms"] = (end.QuadPart-start.QuadPart)*1000./freq.QuadPart;
                 log["failed_stage"]=isolate?stageNames[stage]:"combined";
                 log["fixture"]=f.tag;
                 log["fence_result"]=int(status);

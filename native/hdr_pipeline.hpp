@@ -674,4 +674,22 @@ inline void tonemap_rgba16f_to_bgra8_srgb_neon(const uint8_t* src_f16, int src_p
     }
 }
 
+// Keep the entire finished frame available for immediate, pixel-aligned
+// recrops during drags. Run whole rows on the composition pool so vector
+// boundaries, scalar tails and output rounding match the serial converter.
+template<class Pool>
+inline void tonemap_lens(Pool& pool, const uint8_t* src, int src_pitch,
+                         uint8_t* dst, int dst_pitch, int w, int h, float inv_white_scale) {
+    if (!src || !dst || w <= 0 || h <= 0) return;
+    if (size_t(w)*h < 128*1024) {
+        tonemap_rgba16f_to_bgra8_srgb_neon(src,src_pitch,dst,dst_pitch,w,h,inv_white_scale);
+        return;
+    }
+    pool.compose_rows(h,[&](int, int first, int end) {
+        tonemap_rgba16f_to_bgra8_srgb_neon(src + size_t(first)*src_pitch,src_pitch,
+                                          dst + size_t(first)*dst_pitch,dst_pitch,
+                                          w,end-first,inv_white_scale);
+    });
+}
+
 } // namespace hexen_hdr

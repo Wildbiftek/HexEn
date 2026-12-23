@@ -2,6 +2,8 @@
 
 The r26 portable player adds a narrow Auto profile to DX12 Overlap. The portable r25 release is unchanged. See the [manual](../QUICKSTART.md#framewarp-auto) for setup. No game plug-in, Vulkan optical flow session or additional neural weights are involved. The source lab executable supports both backends.
 
+See [r27 Ground Effect](R27_GROUND_EFFECT.md) for the two-refresh lab trials and their current limits.
+
 ## From capture to a possible extra refresh
 
 1. The DX12 area shader stores fifteen 32 × 32 native-resolution luminance patches in unused alpha lanes of the existing compact RGBA16F output. Hexagon and the existing local refinement read the same RGB. No full-frame history texture, motion dispatch or second GPU readback is needed.

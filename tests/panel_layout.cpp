@@ -219,6 +219,76 @@ struct PanelProbe {
         assert(back.bottom+p.reserved_tail()<=area.bottom);
         SetWindowPos(p.hwnd(),nullptr,origin.left,origin.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
     }
+    // Exercise the actual layered window at compositor-paced positions.
+    // Every probe uses screen coordinates encoded in a generated image.
+    // No desktop pixels are sampled. DwmFlush is a pacing signal only.
+    static void drag_clock() {
+        HMODULE dwm=LoadLibraryExW(L"dwmapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        assert(dwm);
+        auto flush=reinterpret_cast<HRESULT(WINAPI*)()>(GetProcAddress(dwm,"DwmFlush"));
+        assert(flush);
+        RECT work{};
+        assert(SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0));
+        const int w=work.right-work.left,h=work.bottom-work.top;
+        HWND owner=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"HexEn generated crop",
+            WS_POPUP,work.left,work.top,396,40,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        assert(owner);
+        std::vector<uint8_t> pixels(size_t(w)*h*4);
+        auto color=[&](int x,int y){ return 0xff000000u | ((y*w+x)&0xffffff); };
+        for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+            auto c=color(x,y);
+            std::memcpy(pixels.data()+4*(y*w+x),&c,4);
+        }
+        using Clock=std::chrono::steady_clock;
+        for(int scale:{1,3}) {
+            PanelStrip pane;
+            LensFeed feed;
+            pane.create(owner,true,&feed,nullptr);
+            pane.scale=scale;
+            pane.headroom=h;
+            pane.show(true);
+            pane.set_docked(false);
+            auto input=pixels;
+            feed.publish(input,w,h,work.left,work.top,2,1.75f);
+            const int sw=pane.art.width,sh=pane.art.height;
+            assert(sw>0 && sh>0 && w>=sw && h>=sh);
+            std::vector<double> costs,intervals;
+            auto last=Clock::now();
+            for(int i=-24;i<360;i++) {
+                MSG msg{};
+                while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&msg);
+                const LONG x=work.left+LONG((w-sw)*(.5+.45*std::sin(i*.023)));
+                const LONG y=work.top+LONG((h-sh)*(.5+.4*std::cos(i*.031)));
+                const auto start=Clock::now();
+                pane.floating={x,y,x+sw,y+sh};
+                pane.place();
+                const auto finish=Clock::now();
+                RECT rect{};
+                assert(GetWindowRect(pane.window,&rect) && EqualRect(&rect,&pane.floating));
+                for(int dx:{-sw/8,0,sw/8}) for(int dy:{-sh/8,0,sh/8}) {
+                    int u=sw/2+dx,v=sh/2+dy,index=v*sw+u;
+                    auto c=color(x+u-work.left,y+v-work.top);
+                    assert(pane.has_frame && pane.frame.at(u,v)==c);
+                    assert(pane.glass_pixels[index]==LensArt::over(pane.art.backing[index],c));
+                }
+                assert(SUCCEEDED(flush()));
+                auto now=Clock::now();
+                if(i>=0) {
+                    costs.push_back(std::chrono::duration<double,std::milli>(finish-start).count());
+                    intervals.push_back(std::chrono::duration<double,std::milli>(now-last).count());
+                }
+                last=now;
+            }
+            std::sort(costs.begin(),costs.end());
+            std::sort(intervals.begin(),intervals.end());
+            std::printf("%dx %dx%d n=360 place p50 %.3f p95 %.3f p99 %.3f max %.3f ms, flush interval p50 %.3f p95 %.3f max %.3f ms, over 12.5 ms %d\n",
+                scale,sw,sh,costs[179],costs[341],costs[356],costs.back(),intervals[179],intervals[341],
+                intervals.back(),int(intervals.end()-std::upper_bound(intervals.begin(),intervals.end(),12.5)));
+            pane.destroy();
+        }
+        DestroyWindow(owner);
+        FreeLibrary(dwm);
+    }
     static void visible_strips(OverlayControlPanel& p,LensFeed& feed) {
         auto& l=p.lens_;
         auto& m=p.marquee_;
@@ -494,6 +564,8 @@ struct PanelProbe {
         l.visible=false;
         p.hooks_.get_enabled=enabled;
         m.update(t,true);
+        m.select_message();
+        assert(m.message.find("  ·  ")!=std::string::npos);
         m.advance();
         assert(m.slot==1);
         m.length=320;
@@ -585,6 +657,42 @@ struct PanelProbe {
         p.panel_h_=p.logical_h_;
         p.buttons_.clear();
     }
+    static void render_with_ticker(OverlayControlPanel& p,const std::filesystem::path& file,int slot,bool hovered) {
+        auto& m=p.marquee_;
+        const int prev_slot=m.slot, prev_scroll=m.scroll;
+        const bool prev_hover=m.hovering;
+        const auto t=p.hooks_.get_telemetry();
+        m.slot=slot;
+        m.scroll=0;
+        m.hovering=hovered;
+        m.update(t,!p.hooks_.get_enabled || p.hooks_.get_enabled());
+        m.select_message();
+        const int w=p.panel_width(), h=p.panel_height();
+        const int th=p.dashboard() && p.logical_w_>0 ? std::max(1,MulDiv(PanelStrip::tape_h,w,p.logical_w_)) : PanelStrip::tape_h;
+        HDC dc=CreateCompatibleDC(nullptr);
+        BITMAPINFO info{};
+        info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-(h+th),1,32,BI_RGB};
+        void* pixels=nullptr;
+        HBITMAP bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        assert(bmp && pixels);
+        auto previous=SelectObject(dc,bmp);
+        p.paint(dc);
+        SetViewportOrgEx(dc,0,h,nullptr);
+        m.paint(dc,w,th);
+        SetViewportOrgEx(dc,0,0,nullptr);
+        GdiFlush();
+        assert(m.length>0);
+        auto* pix=static_cast<uint32_t*>(pixels);
+        for(int i=0;i<w*(h+th);++i) pix[i]|=0xff000000;
+        assert(overlay_extras::write_bgra_png_wic(file,static_cast<const uint8_t*>(pixels),w,h+th,w*4));
+        SelectObject(dc,previous);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        m.slot=prev_slot;
+        m.scroll=prev_scroll;
+        m.hovering=prev_hover;
+        m.select_message();
+    }
     static void check(OverlayControlPanel& p,const std::filesystem::path& file) {
         assert(p.shows_power()==(p.dashboard() || p.mini_mode_ || p.marquee_.shown() || (!p.compact_ && p.page_==OverlayControlPanel::BtnKind::Tools)));
         for(size_t i=0;i<p.buttons_.size();++i) {
@@ -622,6 +730,11 @@ int wmain(int argc,wchar_t** argv) {
     using namespace unified_panel;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    if(argc==2 && std::wstring(argv[1])==L"--drag-clock") {
+        PanelProbe::drag_clock();
+        CoUninitialize();
+        return 0;
+    }
     if(argc==2 && std::wstring(argv[1])==L"--bench") {
         PanelProbe::benchmark();
         CoUninitialize();
@@ -999,6 +1112,11 @@ int wmain(int argc,wchar_t** argv) {
     p.create(GetModuleHandleW(nullptr),presets,{{"b","Preset B"}},std::move(live),false);
     if(argc==2) PanelProbe::logical_size(p);
     render("Dashboard");
+    if(argc==2) {
+        PanelProbe::render_with_ticker(p, std::filesystem::path(argv[1]) / "DashboardTicker.png", 0, false);
+        PanelProbe::render_with_ticker(p, std::filesystem::path(argv[1]) / "DashboardTickerTip.png", 1, false);
+        PanelProbe::render_with_ticker(p, std::filesystem::path(argv[1]) / "DashboardTickerHover.png", 2, true);
+    }
     click("Motion"); render("WarpMotion");
     click("Framewarp   ·   Auto"); render("WarpOff"); assert(!warp_on);
     click("Framewarp   ·   Off"); assert(warp_on);
@@ -1034,6 +1152,7 @@ int wmain(int argc,wchar_t** argv) {
     click("System");render("Renderer");click("DX12");
     assert(route==hexen::Output::Dx12);
     click("Compact");render("Small");
+    if(argc==2) PanelProbe::render_with_ticker(p, std::filesystem::path(argv[1]) / "CompactTicker.png", 0, false);
     click("Diagnostics");render("FromCompact");
     click("Compact");render("SmallAgain");
     click("Mini");render("Pill");click("Expand");render("Expanded");

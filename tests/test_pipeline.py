@@ -769,6 +769,9 @@ class PipelineTests(unittest.TestCase):
                              ["-municode","-Inative/third_party","-luser32","-lgdi32","-lole32",
                               "-lwindowscodecs","-luuid","-lshlwapi","-lshell32"])
 
+    def test_thermal_pacing(self):
+        self.compile_and_run("thermal_pacing")
+
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

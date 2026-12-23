@@ -30,6 +30,43 @@ def check_covered_source(renderer, source):
     return renderer
 
 
+def matched_game_metrics(full_renderer, displays, session=None):
+    """Compare trimmed-window game FPS (+1s..-3s) with whole-session game FPS and overlay FPS."""
+    _ = session
+    window_game_fps = (displays or {}).get("source", {}).get("submitted", {}).get("fps")
+    window_game_coverage = (displays or {}).get("source", {}).get("coverage")
+    full_session_game_fps = (full_renderer or {}).get("fps")
+    startup_fps_delta = (
+        float(full_session_game_fps) - float(window_game_fps)
+        if isinstance(full_session_game_fps, (int, float)) and isinstance(window_game_fps, (int, float))
+        else None
+    )
+    overlay_displayed_fps = (displays or {}).get("overlay", {}).get("displayed", {}).get("fps")
+    overlay_exceeds_game_fps = bool(
+        overlay_displayed_fps is not None and window_game_fps is not None
+        and overlay_displayed_fps > window_game_fps + 0.25
+    )
+    overlay_exceeds_full_game_fps = bool(
+        overlay_displayed_fps is not None and full_session_game_fps is not None
+        and overlay_displayed_fps > full_session_game_fps + 0.25
+    )
+    anomalies = []
+    if overlay_exceeds_game_fps:
+        anomalies.append("overlay_fps_exceeds_window_game_fps")
+    if overlay_exceeds_full_game_fps:
+        anomalies.append("overlay_fps_exceeds_full_game_fps")
+    return dict(
+        window_game_fps=window_game_fps,
+        window_game_coverage=window_game_coverage,
+        full_session_game_fps=full_session_game_fps,
+        startup_fps_delta=startup_fps_delta,
+        overlay_displayed_fps=overlay_displayed_fps,
+        overlay_exceeds_game_fps=overlay_exceeds_game_fps,
+        overlay_exceeds_full_game_fps=overlay_exceeds_full_game_fps,
+        anomalies=anomalies,
+    )
+
+
 @contextmanager
 def power_samples(root, enabled):
     """One sensor stream across reversed rounds, including gaps between arms."""
@@ -329,6 +366,7 @@ def run(args, root, key, arm, hwnd, env):
         composition = analyze(session)
         require(composition["presents"]==session["overall"]["overlay_presents_ok"],
                 "Missing presentation-manager submissions")
+    matched = None
     if paired:
         from scripts.display_lab import trace_summary
         lo,hi=session["qpc_window"]
@@ -347,6 +385,10 @@ def run(args, root, key, arm, hwnd, env):
                     displays["audit"]=from_csv(session, plane.path, window["qpc_window"], plane.pid)
                 except (ValueError, KeyError, OSError) as error:
                     displays["audit"]=dict(unavailable=str(error))
+        matched = matched_game_metrics(game, displays, session)
+        displays["matched_game"] = matched
+        if matched["anomalies"]:
+            print(f"Warning {key}: {matched['anomalies']}", flush=True)
         save(root/(key+".display.json"),displays)
     if not paired and session.get("opaque_frames",0):
         game=check_covered_source(game,{})
@@ -391,7 +433,7 @@ def run(args, root, key, arm, hwnd, env):
     stats = session.get("overall",{})
     power_rails = ((energy or {}).get("rails") or (energy or {}).get("window_power") or {})
     soc_w = (power_rails.get("SOC") or {}).get("mean_w")
-    return dict(key=key, arm=arm, renderer=game, composition=composition,
+    return dict(key=key, arm=arm, renderer=game, matched_game=matched, composition=composition,
                 soc_w=soc_w,
                 presentation=session.get("presentation"), effect_rate=session.get("effect_rate"),
                 opaque_frames=session.get("opaque_frames"), gpu_frames=session.get("hybrid",{}).get("frames"),

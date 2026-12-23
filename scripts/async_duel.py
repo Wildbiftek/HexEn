@@ -283,7 +283,9 @@ def run(target, env, path, args, mode, power):
         slip=h["slip"]
         if mode=="dx12-slip-camera-shadow" and slip["samples"]!=h["mapped"]:
             raise ValueError(f"Incomplete camera observation in {path.stem}")
-        opportunities=sum(slip.get("window",[])) if mode=="dx12-slip-camera-forecast-auto" else 0
+        opportunities=sum(slip.get("window",[])) if "--dx12-warp-forecast" in DX12_TRIALS[mode] else 0
+        if session.get("ground") and slip.get("governor"):
+            opportunities+=slip["governor"][0]  # Power veto before taking a lease.
         if not slip["samples"]+slip["backoff"]+opportunities or (mode.endswith("shadow") and slip["calls"]):
             raise ValueError("Inactive DX12 experiment or unexpected shadow present")
         print("Slipstream",slip["samples"],slip["supported"],len(slip["calls"]),
@@ -375,8 +377,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modes",nargs="+",choices=["vulkan","fragment","ahead","prime",*PICKUP_MODES,*CADENCE_MODES,"vulkan-eco",*DX12_MODES,"typed","typed-eco","staged","staged-late","shared-late"],default=["dx12","vulkan"])
     parser.add_argument("--seconds",type=int,default=15,choices=range(4,101))
-    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19),
-                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax")
+    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19,20),
+                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax. 20 inserts a 3+1 refresh delay once per second")
     parser.add_argument("--source-interval",type=int,default=1,choices=(1,2,3,4),
                         help="Generated DX11 producer refresh intervals per Present")
     parser.add_argument("--graphics",type=int,choices=(1,4,16),help="Add independent DX12 draws to the generated window test")
@@ -395,6 +397,8 @@ def main():
     parser.add_argument("--verify",action="store_true")
     parser.add_argument("--resize",action="store_true")
     args=parser.parse_args()
+    if args.load==20 and (args.source_interval!=2 or args.groups or args.pid):
+        parser.error("Load 20 requires a generated --source-interval 2 window")
     if args.scheduler:
         if not args.pid or "zero-compute-host-time" not in args.modes:
             parser.error("Scheduler correlation requires a game PID and zero-compute-host-time")

@@ -71,13 +71,20 @@ def run(args,root,listing,load,player,env,arm,i):
     if args.power:
         from scripts.benchmark_sustained_session import TelemetrySampler, window_power
         sampler=TelemetrySampler(native_exe=player)
+    from scripts.locked_lab_helpers import disable_power_throttling
     with subprocess.Popen([load,*(["--near-budget"] if args.near_budget else [])],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
+        if args.no_power_throttle:
+            disable_power_throttling(proc.pid)
         try:
             with path.with_suffix(".log").open("wb") as log:
                 if sampler:
                     sampler.start()
-                subprocess.run(cmd,env=env,check=True,timeout=70+args.seconds,cwd=c.ROOT,
-                               stdout=log,stderr=subprocess.STDOUT)
+                pproc=subprocess.Popen(cmd,env=env,cwd=c.ROOT,stdout=log,stderr=subprocess.STDOUT)
+                if args.no_power_throttle:
+                    disable_power_throttling(pproc.pid)
+                rc=pproc.wait(timeout=70+args.seconds)
+                if rc!=0:
+                    raise subprocess.CalledProcessError(rc,cmd)
         finally:
             try:
                 out,_=proc.communicate(b"q",timeout=10)
@@ -116,6 +123,7 @@ def main():
     ap.add_argument("--near-budget",action="store_true",help="Give each x64 task 3.9M iterations instead of 1.8M")
     ap.add_argument("--schedule",choices=("async","sync"),default="async")
     ap.add_argument("--power",action="store_true",help="Sample NPU and SoC watts during each replay")
+    ap.add_argument("--no-power-throttle",action="store_true",help="Lab-only: opt players/load out of Windows ProcessPowerThrottling")
     ap.add_argument("--arms",nargs="+",choices=("stock","four","share","quiet","combined","adaptive","poll250","interrupt"),default=["stock","share"])
     args=ap.parse_args()
     root=HOME/str(time.time_ns())

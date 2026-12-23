@@ -31,6 +31,7 @@ class Arm:
     cap: int = 0
     deadline: int = 0
     slack_eco: bool = False
+    thermal_cadence: bool = False
 
     def label(self):
         opts = [self.preset, self.mode, self.pair]
@@ -44,6 +45,8 @@ class Arm:
             opts.append(f"deadline{self.deadline}")
         if self.slack_eco:
             opts.append("slack")
+        if self.thermal_cadence:
+            opts.append("cadence")
         return "-".join(opts + [f"{self.threads}t"])
 
 
@@ -84,13 +87,15 @@ def candidates(manifest, args):
                         continue
                 slack_mode = getattr(args, "slack_eco", "off")
                 slack_opts = [False] if sync else {"off": [False], "on": [True], "both": [False, True]}[slack_mode]
-                for center,threads,motion,cap,deadline,slack_eco in itertools.product(
+                cadence_mode = getattr(args, "thermal_cadence", "off")
+                cadence_opts = [False] if sync else {"off": [False], "on": [True], "both": [False, True]}[cadence_mode]
+                for center,threads,motion,cap,deadline,slack_eco,thermal_cadence in itertools.product(
                         [60] if pair=="off" else args.centers, args.threads,
                         [False] if sync else {"on":[True],"off":[False],"both":[False,True]}[args.motion],
-                        [0] if sync else args.caps, args.deadlines if sync else [0], slack_opts):
+                        [0] if sync else args.caps, args.deadlines if sync else [0], slack_opts, cadence_opts):
                     if pair=="dense" and center>65:
                         continue
-                    yield Arm(pid,mode,pair,center,threads,motion,cap,deadline,slack_eco)
+                    yield Arm(pid,mode,pair,center,threads,motion,cap,deadline,slack_eco,thermal_cadence)
 
 
 def synthetic(folder, seed, stress):
@@ -180,6 +185,8 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
     cmd += ["--npu-deadline-hz",str(arm.deadline)] if arm.deadline else ["--no-npu-deadline"]
     if arm.slack_eco:
         cmd.append("--slack-eco")
+    if arm.thermal_cadence:
+        cmd.append("--thermal-cadence")
     launch(cmd)
     data = json.loads(report.read_bytes())
     report.unlink()
@@ -192,6 +199,7 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
             or cfg["max_npu_hz"]!=arm.cap or cfg["temporal_reprojection"]!=args.reproject
             or cfg["native_mode"]!=args.native or cfg["foveation"]["width"]!=arm.center
             or bool(data.get("slack_eco", False)) != arm.slack_eco
+            or bool(data.get("thermal_cadence", False)) != arm.thermal_cadence
             or data["fidelity"]["samples"]!=metrics["overlay_presents_ok"]):
         raise ValueError("Replay settings or sample counts differed from request")
     expected = "off" if args.compare_cadence or history else pan_mode or ("legacy" if args.pan_recovery else "off")
@@ -288,6 +296,7 @@ def _pick_stock_baseline(row, good):
         and x["arm"].get("deadline", 0) == arm.get("deadline", 0)
         and x["arm"].get("cap", 0) == arm.get("cap", 0)
         and bool(x["arm"].get("slack_eco", False)) == bool(arm.get("slack_eco", False))
+        and bool(x["arm"].get("thermal_cadence", False)) == bool(arm.get("thermal_cadence", False))
     ]
     if same_family:
         return min(same_family, key=lambda x: (x["error"], x["age"]))
@@ -474,6 +483,8 @@ def install(report, home=HOME):
         raise ValueError("Pan recovery is a replay experiment and cannot be installed")
     if settings.get("slack_eco", "off") != "off":
         raise ValueError("Slack-eco calibration is a replay experiment and cannot be installed")
+    if settings.get("thermal_cadence", "off") != "off":
+        raise ValueError("Thermal-cadence calibration is an opt-in experiment and cannot be installed")
     if settings.get("gpu_load") or report.get("installable") is False:
         raise ValueError("GPU-contended or non-installable calibration cannot be installed")
     if settings["seconds"] < 6 or settings["rounds"] < 2:
@@ -484,6 +495,8 @@ def install(report, home=HOME):
         if row["eligible"] and row["rounds"] == settings["rounds"]:
             if row["arm"].get("slack_eco"):
                 raise ValueError("Slack-eco calibration is a replay experiment and cannot be installed")
+            if row["arm"].get("thermal_cadence"):
+                raise ValueError("Thermal-cadence calibration is an opt-in experiment and cannot be installed")
             limit = settings.get("max_qnn_ms")
             if limit is not None and not 0 < (row.get("worst_qnn_p95") or 0) <= limit <= 500:
                 raise ValueError("Missing or over-budget QNN p95")
@@ -491,7 +504,7 @@ def install(report, home=HOME):
                 raise ValueError("No common power rail. Repeat with longer sampling windows")
             if first_eligible is None:
                 first_eligible = row
-            row_fields = {k: v for k, v in asdict(Arm(**row["arm"])).items() if k != "slack_eco"}
+            row_fields = {k: v for k, v in asdict(Arm(**row["arm"])).items() if k not in ("slack_eco", "thermal_cadence")}
             rows.append(dict(row_fields, age=row["age"]))
     if not 1 <= len(rows) <= 256:
         raise ValueError("Installation requires 1 to 256 qualified configurations")
@@ -530,6 +543,8 @@ def parser():
     p.add_argument("--deadlines",nargs="+",type=int,default=[60])
     p.add_argument("--slack-eco",choices=["off","on","both"],default="off",
                    help="Evaluate --slack-eco on Async arms (replay-only, never installs)")
+    p.add_argument("--thermal-cadence",choices=["off","on","both"],default="off",
+                   help="Evaluate --thermal-cadence integer frame stride on Async arms (opt-in lab, never installs)")
     p.add_argument("--gpu-load",action="store_true",
                    help="Run concurrent offscreen DX12 graphics load (preempt_producer) during replay calibration. Never installs.")
     p.add_argument("--gpu-load-chunks",type=int,default=4,
@@ -1256,7 +1271,7 @@ def main():
                 rail=top_row.get("rail"),
                 tradeoff=top_row.get("tradeoff") or {},
                 bypass_runs=bypass_runs,
-                **({"installable": False} if (args.gpu_load or args.slack_eco != "off") else {}),
+                **({"installable": False} if (args.gpu_load or args.slack_eco != "off" or args.thermal_cadence != "off") else {}),
                 **({"gpu_load_config": {"chunks": args.gpu_load_chunks, "rate": args.gpu_load_rate, "window": args.gpu_load_window}} if args.gpu_load else {}),
                 **({"model_fingerprint": model_fp} if model_fp else {}),
                 settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list","profile_home")})

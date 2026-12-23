@@ -669,6 +669,20 @@ Json handle_eval(D3DContext& dc, const Json& req) {
 
     // Populate compact_tex = current frame F_t proxy via GPU action=1
     dc.draw_pass(0, dc.compact_rtv.Get(), 1, Alignment{0, 0, 0, 0, 0, 0, 0, 0}, white, 1);
+    if (req.value("upload_fresh_compact", false)) {
+        // Override compact_tex grid2 slot [0..GW2, GH1..GH1+GH2] with exact area-proxy F_t
+        // (matching production csProxy HEXEN_AREA_PROXY).
+        std::vector<__fp16> fp16_fresh(size_t(D3DContext::GW2) * D3DContext::GH2 * 4);
+        const size_t n_cells = size_t(D3DContext::GW2) * D3DContext::GH2;
+        for (size_t i = 0; i < n_cells; ++i) {
+            fp16_fresh[4 * i + 0] = __fp16(fresh_proxy[3 * i + 0]);
+            fp16_fresh[4 * i + 1] = __fp16(fresh_proxy[3 * i + 1]);
+            fp16_fresh[4 * i + 2] = __fp16(fresh_proxy[3 * i + 2]);
+            fp16_fresh[4 * i + 3] = __fp16(1.0f);
+        }
+        D3D11_BOX box{0, UINT(D3DContext::GH1), 0, UINT(D3DContext::GW2), UINT(D3DContext::GH1 + D3DContext::GH2), 1};
+        dc.ctx->UpdateSubresource(dc.compact_tex.Get(), 0, &box, fp16_fresh.data(), UINT(D3DContext::GW2 * 8), 0);
+    }
 
     // 1. Fresh upper-bound arm (action=7, regional=2 HUD Guard, unit alpha)
     std::vector<__fp16> f_edit4;

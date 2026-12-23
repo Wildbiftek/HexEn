@@ -158,3 +158,49 @@ class PacingReportTests(unittest.TestCase):
                                  [[100,45100],[100,39100]]*4)
                 with self.assertRaisesRegex(ValueError,"motion"):
                     pacing_report.compare(*args,game_seconds=39,require_pan=True)
+
+    def test_matched_game_metrics_separates_startup_and_flags_overlay_anomalies(self):
+        # Mirror Run 1 0-dx12-direct-clock-blit: whole-session game FPS (19.42)
+        # includes startup stall while matched [+1s, -3s] window game FPS is 23.54
+        # and overlay displayed FPS is 23.92.
+        full_renderer = {"status": "measured", "fps": 19.42335714978194}
+        displays = {
+            "source": {"coverage": 0.834, "submitted": {"fps": 23.540569114244114}},
+            "overlay": {"displayed": {"fps": 23.923885351133762}},
+        }
+        m = pace_game.matched_game_metrics(full_renderer, displays, {})
+        self.assertAlmostEqual(m["window_game_fps"], 23.540569114244114, places=6)
+        self.assertAlmostEqual(m["window_game_coverage"], 0.834, places=4)
+        self.assertAlmostEqual(m["full_session_game_fps"], 19.42335714978194, places=6)
+        self.assertAlmostEqual(m["startup_fps_delta"], 19.42335714978194 - 23.540569114244114, places=6)
+        self.assertAlmostEqual(m["overlay_displayed_fps"], 23.923885351133762, places=6)
+        self.assertTrue(m["overlay_exceeds_game_fps"])
+        self.assertTrue(m["overlay_exceeds_full_game_fps"])
+        self.assertEqual(
+            m["anomalies"],
+            ["overlay_fps_exceeds_window_game_fps", "overlay_fps_exceeds_full_game_fps"],
+        )
+
+        # Overlap where full-session startup dilution makes full game FPS (19.39)
+        # look lower than overlay FPS (22.83), while matched-window game FPS
+        # (23.35) does not trigger the anomaly.
+        m_mixed = pace_game.matched_game_metrics(
+            {"status": "measured", "fps": 19.39},
+            {"source": {"coverage": 0.824, "submitted": {"fps": 23.35}},
+             "overlay": {"displayed": {"fps": 22.83}}},
+            {},
+        )
+        self.assertFalse(m_mixed["overlay_exceeds_game_fps"])
+        self.assertTrue(m_mixed["overlay_exceeds_full_game_fps"])
+        self.assertEqual(m_mixed["anomalies"], ["overlay_fps_exceeds_full_game_fps"])
+
+        # Clean run where overlay FPS stays below both full and matched game rates.
+        m_ok = pace_game.matched_game_metrics(
+            {"status": "measured", "fps": 23.5},
+            {"source": {"coverage": 0.90, "submitted": {"fps": 23.6}},
+             "overlay": {"displayed": {"fps": 23.0}}},
+            {},
+        )
+        self.assertFalse(m_ok["overlay_exceeds_game_fps"])
+        self.assertFalse(m_ok["overlay_exceeds_full_game_fps"])
+        self.assertEqual(m_ok["anomalies"], [])

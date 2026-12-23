@@ -20,6 +20,7 @@ from typing import Any, Callable
 import numpy as np
 
 from scripts import correction_plane_study as cps
+from scripts.proxy_area_study import downsample_proxy_area_hdr
 from scripts.run_universal_overlay import COMPILER, ROOT
 
 NATIVE_DIR = ROOT / "native"
@@ -245,6 +246,7 @@ code{{background:#1f242c;padding:2px 5px;border-radius:4px}}
 <h1>HexEn Offline Realignment Study (Real Shipping C++ + HLSL)</h1>
 <div class="box">
 <b>Decision:</b> <code>{gate['decision']}</code> &middot;
+<b>Proxy:</b> <code>{summary.get('proxy_mode', '4tap')}</code> &middot;
 <b>Resolution:</b> {summary['resolution'][0]}&times;{summary['resolution'][1]} &middot;
 <b>Unique NPU inferences:</b> {summary['npu_frames']} &middot;
 <b>Elapsed:</b> {summary['elapsed_s']}s
@@ -282,6 +284,7 @@ def run_study(
     infer_hook: Callable[[list[str], dict[str, np.ndarray], dict[str, np.ndarray], int, int, Path], dict[str, tuple[np.ndarray, np.ndarray]]] | None = None,
     resolution: tuple[int, int] = (cps.W_FULL, cps.H_FULL),
     quick_smoke: bool = False,
+    proxy_mode: str = "area",
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     w, h = resolution
@@ -520,16 +523,21 @@ def run_study(
 
     # 2. Generate proxies & run batched real Hexagon V81 Preset B inference
     keys = list(frame_specs.keys())
-    print(f"[1/4] Proxies & Hexagon V81 Preset B ({len(keys)} frames)...", flush=True)
+    print(f"[1/4] Proxies ({proxy_mode}) & Hexagon V81 Preset B ({len(keys)} frames)...", flush=True)
     proxies_320: dict[str, np.ndarray] = {}
     proxies_384: dict[str, np.ndarray] = {}
+    area_cache: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray]] = {}
     for k in keys:
         sp = frame_specs[k]
         img, _ = cps.render_hdr_scene(
             sp["shift_x"], sp["obj_dx"], sp["kind"], hud_cache, menu_cache, with_menu=sp["menu"], need_masks=False, w=w, h=h
         )
-        proxies_320[k] = cps.downsample_proxy_hdr(img, 320, 192, white=cps.WHITE_SCRGB)
-        proxies_384[k] = cps.downsample_proxy_hdr(img, 384, 224, white=cps.WHITE_SCRGB)
+        if proxy_mode == "area":
+            proxies_320[k] = downsample_proxy_area_hdr(img, 320, 192, white=cps.WHITE_SCRGB, proj_cache=area_cache)
+            proxies_384[k] = downsample_proxy_area_hdr(img, 384, 224, white=cps.WHITE_SCRGB, proj_cache=area_cache)
+        else:
+            proxies_320[k] = cps.downsample_proxy_hdr(img, 320, 192, white=cps.WHITE_SCRGB)
+            proxies_384[k] = cps.downsample_proxy_hdr(img, 384, 224, white=cps.WHITE_SCRGB)
         del img
     gc.collect()
 
@@ -632,6 +640,7 @@ def run_study(
                 "mask_path": slot_mask,
                 "fresh_proxy_path": proxy_files[now_k],
                 "fresh_edit_path": edit_files[now_k],
+                "upload_fresh_compact": (proxy_mode == "area"),
                 **req_base,
             }
             proc.stdin.write(json.dumps(payload) + "\n")
@@ -776,6 +785,7 @@ def run_study(
     go_gate = _evaluate_step1_go_gate(steady_out, trans_out)
     summary = {
         "schema": 1,
+        "proxy_mode": proxy_mode,
         "resolution": [w, h],
         "white_nits": cps.WHITE_NITS,
         "white_scrgb": cps.WHITE_SCRGB,
@@ -800,8 +810,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--quick-smoke", action="store_true")
+    ap.add_argument("--proxy", choices=("area", "4tap"), default="area")
     args = ap.parse_args()
-    s = run_study(out_dir=args.out, quick_smoke=args.quick_smoke)
+    s = run_study(out_dir=args.out, quick_smoke=args.quick_smoke, proxy_mode=args.proxy)
     print(f"Report: {s['report_html']}")
     print(f"Summary: {s['summary_json']}")
     print("Go/No-Go:", json.dumps(s["go_gate"]["decision"]))

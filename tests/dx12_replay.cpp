@@ -425,6 +425,22 @@ int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool 
 }
 
 static void check_slipstream() {
+    // Compare every displacement, including the asymmetric tail, maximum
+    // contrast, ties and each border. Avoid depending on final vote masks.
+    uint32_t seed=7;
+    for(int sample=0;sample<66;++sample) {
+        slipstream::Patch a{},b{};
+        if(sample==1) b.fill(255);
+        if(sample>=2) for(auto* patch:{&a,&b}) for(auto& pixel:*patch) {
+            seed=1664525u*seed+1013904223u;
+            pixel=uint8_t(seed>>24);
+        }
+        unsigned costs[289];
+        slipstream::camera_costs(a,b,costs);
+        for(int i=0;i<289;++i)
+            if(costs[i]!=slipstream::sad(a,b,i%17-8,i/17-8))
+                throw std::runtime_error("Camera cost mismatch");
+    }
     slipstream::Predictor m;
     auto step=[&](double t,int dx,int dy,int moving,bool repeat=false) {
         for(int k=0;k<15;++k) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
@@ -511,6 +527,114 @@ static void check_slipstream() {
         throw std::runtime_error("Slipstream scheduling");
     using Window=slipstream::DisplayWindow;
     using Reason=Window::Reason;
+    {
+        using P=slipstream::PlacementGuard;
+        P p;
+        p.arm(0xffffffffu,0xfffffffeu);
+        if(p.observe(0xfffffffeu,0xfffffffeu)!=P::None || p.observe(0xffffffffu,0)!=P::None ||
+           p.observe(0,2)!=P::Centered || p.observe(0,2)!=P::None)
+            throw std::runtime_error("Placement wrap");
+        p.arm(8,10);
+        if(p.observe(9,14)!=P::Unknown || p.strikes) throw std::runtime_error("Missed observation");
+        for(int n:{15,30,60,60}) {
+            for(int i=0;i<3;++i) {
+                p.arm(8,10);
+                p.observe(8,13);
+                if(p.observe(9,14)!=P::Uneven) throw std::runtime_error("Uneven spacing");
+            }
+            for(int i=0;i<n;++i) if(!p.skip()) throw std::runtime_error("Short cooldown");
+            if(p.skip()) throw std::runtime_error("Long cooldown");
+        }
+        p.arm(8,10);
+        p.observe(8,12);
+        if(p.observe(9,14)!=P::Centered || p.level) throw std::runtime_error("Did not rearm");
+    }
+    for(bool allow:{false,true}) {
+        constexpr double tick=1000./120;
+        Window w;
+        uint32_t id=1;
+        double t=10;
+        Window::Reason r{};
+        for(int i=0;i<14;++i) {
+            r=w.observe(t,5*tick,tick,true,id,5*id,true,true,allow);
+            w.submitted(++id,t);
+            t+=5*tick;
+        }
+        if((r==Window::Reason::Ready)!=allow) throw std::runtime_error("24 FPS opt-in");
+        if(allow && std::abs(w.target(0,1,5*tick,true)-1-2.13*tick)>.001)
+            throw std::runtime_error("24 FPS deadline");
+        using G=slipstream::Governor;
+        G g;
+        slipstream::Budget b;
+        auto plan=[&](double watts){ return g.plan(b,w,1,watts,4500,5000,false,5*tick,18,allow); };
+        if(plan(38).guides!=allow) throw std::runtime_error("24 FPS plan");
+        w.good=1; w.penalty=3;
+        auto d=plan(39);
+        if(d.guides!=allow || d.fuse || d.state!=G::Recovery)
+            throw std::runtime_error("Slow guide prewarm");
+        w.pending=true;
+        if(plan(39).guides) throw std::runtime_error("Prewarm under GPU load");
+        w.pending=false;
+        if(plan(45).guides || plan(43).state!=G::Power || G::hold(1,45,4500,5000,false)!=G::Ceiling ||
+           G::hold(1,41,4500,5000,true)!=G::Thermal || G::hold(1,39,2000,5000,false)!=G::Telemetry)
+            throw std::runtime_error("Slow guide ignored power veto");
+    }
+    for(int scenario=0;scenario<12;++scenario) {
+        Window w;
+        constexpr double tick=1000./120;
+        double t=100;
+        uint32_t id=0xfffffff3u,refresh=0xffffffe7u;
+        int prev=2;
+        auto step=[&](int ticks,int source,bool valid=true) {
+            t+=ticks*tick;
+            refresh+=prev;
+            prev=ticks;
+            const auto r=w.observe(t,source*tick,tick,valid,id,refresh,true,scenario!=1);
+            w.submitted(++id,t);
+            return r;
+        };
+        for(int i=0;i<12;++i) step(2,2);
+        if(scenario==11) { w.submitted(++id,t+tick); ++prev; }
+        const bool callback_only=scenario==8;
+        if(step(3,callback_only?2:3)==Reason::Ready) throw std::runtime_error("Filled a late capture");
+        if(scenario==11) {
+            // At the catch-up a recently shown fill can still be the last
+            // confirmation. Re-reading it must never count as progress.
+            const auto last=w.last_seen;
+            if(w.observe(t+tick,tick,tick,true,id-1,refresh,true,true)==Reason::Ready ||
+               !w.rejoining || w.good || w.last_seen!=last)
+                throw std::runtime_error("Catch-up baseline counted as progress");
+            if(w.observe(t+3*tick,2*tick,tick,true,id-1,refresh,true,true)==Reason::Ready || w.rejoining)
+                throw std::runtime_error("Repeated feedback after catch-up");
+            continue;
+        }
+        if(scenario==9 || scenario==10) {
+            const auto r=w.observe(t+tick,tick,tick,true,scenario==9?id-1:id,refresh+8,true,true);
+            if(r==Reason::Ready || w.rejoining) throw std::runtime_error("Stale or delayed catch-up feedback");
+            continue;
+        }
+        w.pending=scenario==2;
+        if(step(scenario==3?2:1,callback_only || scenario==4?2:1,scenario!=5)==Reason::Ready)
+            throw std::runtime_error("Filled a catch-up capture");
+        w.pending=false;
+        if(scenario>=1 && scenario<=5) {
+            if(w.rejoining || w.prime(2*tick)) throw std::runtime_error("Untrusted delay recovery");
+            continue;
+        }
+        if(!w.prime(2*tick) || w.prime(tick) || w.reserve(id,id-1,t+tick))
+            throw std::runtime_error("Recovery warm-up guard");
+        if(scenario==6 || scenario==7) {
+            w.pending=scenario==6;
+            if(step(2,2,scenario!=7)==Reason::Ready || w.rejoining)
+                throw std::runtime_error("Did not cancel recovery");
+            continue;
+        }
+        if(step(2,2)==Reason::Ready || !w.prime(2*tick) || step(2,2)==Reason::Ready ||
+           !w.prepare() || w.prime(2*tick) || step(2,2)!=Reason::Ready || !w.reserve(id,id-1,t+tick))
+            throw std::runtime_error("Expected third clean capture to qualify");
+        if(step(3,3)==Reason::Ready || step(1,1)==Reason::Ready || w.rejoining)
+            throw std::runtime_error("Repeated jitter treated as isolated");
+    }
     for(bool trial:{false,true}) for(int ticks:{1,2,3,4}) {
         Window w;
         uint32_t id=0xfffffff8u,refresh=0xfffffff8u;
@@ -535,6 +659,13 @@ static void check_slipstream() {
         }
         if(w.target(t,t+1,ticks*8.)>=t+1+ticks*4.+1.2)
             throw std::runtime_error("Late display target");
+        const auto at=t-ticks*8.;
+        if(w.reserve(id,id-1,at+8.5)!=(ticks==2) || w.reserve(id,id-1,at+7.9) ||
+           w.reserve(id,id,at+8.5) || w.reserve(id,id-3,at+8.5) || w.reserve(id,id-1,at+12.))
+            throw std::runtime_error("Predictive slot bounds");
+        w.pending=true;
+        if(w.reserve(id,id-1,at+8.5)) throw std::runtime_error("Reserved over pending real");
+        w.pending=false;
         for(int i=0;i<7;++i) w.motion_result(false);
         if(w.prepare()) throw std::runtime_error("Motion idle guard");
         for(int i=0;i<5;++i) step(ticks);
@@ -551,6 +682,72 @@ static void check_slipstream() {
         for(int i=0;i<8;++i) step(ticks);
         if(step(3)==Reason::Ready || w.prepare()) throw std::runtime_error("Missed cadence change");
         if(step(0)==Reason::Ready || w.draw || w.good) throw std::runtime_error("Invalid forecast reset");
+    }
+    {
+        using G=slipstream::Governor;
+        G gov;
+        slipstream::Budget b;
+        Window w;
+        w.steady=w.good=8; w.ticks=2; w.period=8.333;
+        auto plan=[&](int stamp,double watts,double dt=16.666,bool hot=false,int ac=1) {
+            return gov.plan(b,w,ac,watts,stamp,5000,hot,dt,17);
+        };
+        auto fast=plan(4000,24);
+        auto fuse=[&](double work) { return gov.plan(b,w,1,24,4000,5000,false,16.666,work).fuse; };
+        if(!fast.guides || fast.fuse || fast.economy || !fuse(10) || !fuse(13) ||
+           fuse(15) || fuse(13) || fuse(0) || plan(4000,24,8).guides)
+            throw std::runtime_error("Two-tick governor");
+        w.ticks=4;
+        for(int i=0;i<8;i++) plan(4000,26,33.333);
+        auto slow=plan(4000,26,33.333);
+        if(!slow.guides || slow.fuse || !slow.economy) throw std::runtime_error("Cruise slack");
+        if(std::abs(w.target(0,1,33.333,true,true)-1-1.42*w.period)>.001 ||
+           w.target(0,1,33.333,true,true)>=w.target(0,1,33.333,true) ||
+           w.reserve(3,2,21)) throw std::runtime_error("Loaded target needs real confirmation");
+        w.pending=true;
+        if(plan(4000,26,33.333).state!=G::Recovery) throw std::runtime_error("Real draw pressure");
+        w.pending=false;
+        if(plan(4000,45).state!=G::Power || plan(4100,38).state!=G::Power ||
+           plan(4100,38).state!=G::Power || plan(4200,38).state!=G::Recovery ||
+           plan(4300,24,33,false,0).state!=G::Power || plan(1500,15).state!=G::Power ||
+           plan(4500,20,33,true).state!=G::Power)
+            throw std::runtime_error("Power sample hysteresis");
+    }
+    {
+        // DXGI reports the preceding real frame at decision time. Replay a
+        // steady synthetic clock across Present ID and vblank wraparound.
+        // This tests admission capacity only, not hardware presentation.
+        Window w;
+        slipstream::Governor gov;
+        slipstream::Budget b;
+        const double tick=1000./120;
+        uint32_t id=0xfffffff0, last_real=id, refresh=0xfffffff0;
+        int admitted=0;
+        for(int n=0;n<600;++n) {
+            double t=100+n*2*tick;
+            const auto plan=gov.plan(b,w,1,22,t-10,t,false,2*tick,15);
+            const auto status=w.observe(t,2*tick,tick,n>0,last_real,refresh,true);
+            refresh+=2;
+            uint32_t previous=last_real;
+            last_real=++id;
+            w.submitted(id,t);
+            const double due=w.target(t-1,t,2*tick,true);
+            if(n && (due<t+tick || due>t+tick+.26 || due>=w.target(t-1,t,2*tick)))
+                throw std::runtime_error("Ground midpoint deadline outside early window");
+            if(plan.guides && status==Reason::Ready &&
+               w.reserve(id,previous,due) && gov.can_finish(due-(t-1),2*tick,true,false,false)) {
+                ++admitted;
+                w.submitted(++id,t+tick+.55);
+            }
+        }
+        std::printf("Ground 120 Hz virtual clock: %d/600 reservations including warmup\n",admitted);
+        // Five stable intervals before the first eligible midpoint.
+        if(admitted!=600-5 || gov.can_finish(11,2*tick,false,false,false) ||
+           !gov.can_finish(10,2*tick,false,false,false,true) ||
+           gov.can_finish(10,2*tick,true,true,true))
+            throw std::runtime_error("Predictive capacity or late fill");
+        gov.refused(b); gov.refused(b); gov.refused(b);
+        if(!b.quiet) throw std::runtime_error("No backoff for late feedback");
     }
     slipstream::Budget veto;
     if(veto.power_bypass(1,25,10,false) || !veto.power_bypass(0,25,1,false) ||
@@ -585,10 +782,189 @@ static void check_slipstream() {
     if(budget.economy || budget.quiet) throw std::runtime_error("Backoff recovery");
     budget.observe(33,17,8,1,true,20);
     if(!budget.quiet) throw std::runtime_error("No thermal veto");
+
+    // Checkpoint 02: unified graceful degradation (Taper vs DirectCoast)
+    {
+        using G=slipstream::Governor;
+        using P=slipstream::PlacementGuard;
+        using Policy=G::DegradePolicy;
+        constexpr double tick=1000./120;
+        for(Policy pol:{Policy::Taper,Policy::DirectCoast}) {
+            G g;
+            slipstream::Budget b;
+            Window w;
+            uint32_t id=0xfffffff4u, refresh=0xfffffff0u;
+            double t=1000;
+            bool entered_full=false, saw_economy=false, saw_coast=false, saw_recover=false, reopened=false;
+            for(int n=0;n<60;++n) {
+                const bool congested=(n>=18 && n<=25);
+                const bool soft_margin=(n>=12 && n<=16);
+                const bool relapse=(n==28 || n==29); // only 2 clean frames at 26..27 before relapse
+                const double delay=(congested || relapse) ? 21.5 : (soft_margin ? 16.0 : 12.0);
+                t+=4*tick;
+                refresh+=4;
+                const uint32_t cur=id;
+                id+=1;
+                w.submitted(cur,t-1.,false);
+                const double sync_t=(n>0) ? (t-1.+delay) : 0.;
+                w.observe(t,4*tick,tick,n>0,cur,refresh,true,true,false,sync_t);
+                g.note_real_delay(w);
+                const auto dec=g.plan_degrade(b,w,1,24.,t-10.,t,false,4*tick,16.,pol,false);
+                if(n==9 && dec.mode!=G::Full) throw std::runtime_error("Clean 30 FPS did not reach Full");
+                if(dec.mode==G::Full && n<12) entered_full=true;
+                if(soft_margin && pol==Policy::Taper && n>=14 && dec.mode==G::Economy) {
+                    saw_economy=true;
+                    if(!dec.fast_only || dec.fuse || !dec.guides || dec.allow_fresh_wait)
+                        throw std::runtime_error("Economy did not shed speculative flags");
+                }
+                if(soft_margin && pol==Policy::DirectCoast && n>=14 && dec.mode==G::Coast)
+                    saw_coast=true;
+                if(congested && n>=20) {
+                    if(dec.mode!=G::Coast || dec.guides || dec.allow_fill)
+                        throw std::runtime_error("Congestion did not coast cleanly");
+                    saw_coast=true;
+                }
+                if((relapse || n==30) && dec.allow_fill)
+                    throw std::runtime_error("Brief 2-frame gap triggered premature fill");
+                if(n>30 && dec.mode==G::Recover) {
+                    saw_recover=true;
+                    if(!dec.guides || dec.allow_fill)
+                        throw std::runtime_error("Recover failed to warm safely without fills");
+                }
+                if(n>=48 && dec.mode==G::Full) reopened=true;
+            }
+            if(!entered_full || !saw_coast || !saw_recover || !reopened)
+                throw std::runtime_error("Degrade state cycle incomplete");
+            if(pol==Policy::Taper && !saw_economy)
+                throw std::runtime_error("Taper never entered Economy on soft margin");
+            if(g.dynamic_queue_margin(w)<0 || g.mode_frames[G::Full]==0 || g.transitions<3 || g.missed_real_deadlines==0)
+                throw std::runtime_error("Missing Governor degrade telemetry");
+
+            // Dedicated fill-isolation check: real_delay_ms must ignore is_fill entries
+            {
+                Window w_fill;
+                for(int k=1;k<=5;++k) {
+                    const double tk=100.+k*4*tick;
+                    w_fill.submitted(uint32_t(k*2),tk-1.,false);
+                    w_fill.observe(tk,4*tick,tick,true,uint32_t(k*2),uint32_t(k*4),true,true,false,tk-1.+12.0);
+                }
+                if(std::abs(w_fill.real_delay_ms-12.0)>1e-6)
+                    throw std::runtime_error("Real baseline delay mismatch");
+                w_fill.submitted(99u,100.+22*tick,true);
+                w_fill.observe(100.+22.5*tick,4*tick,tick,true,99u,22u,true,true,false,100.+22*tick+4.0);
+                if(std::abs(w_fill.real_delay_ms-12.0)>1e-6)
+                    throw std::runtime_error("Fill delay leaked into real_delay_ms");
+            }
+
+            // Dynamic queue margin veto check
+            w.delay_known=true; w.ticks=4; w.real_delay_ema=16.5; // +3.0 ms over 13.5 ms baseline
+            if(g.can_finish(23.,33.33,false,false,false,false,g.dynamic_queue_margin(w)))
+                throw std::runtime_error("Dynamic margin failed to veto 7.6 ms fill");
+            if(!g.can_finish(23.,33.33,true,false,false,false,g.dynamic_queue_margin(w)))
+                throw std::runtime_error("Dynamic margin wrongly vetoed 5.4 ms uniform fill");
+
+            // Power / thermal / same-poll / cadence / placement guardrails under plan_degrade
+            G gp; slipstream::Budget bp; Window wp;
+            wp.steady=wp.good=8; wp.ticks=4; wp.period=tick;
+            for(int i=0;i<6;++i) gp.plan_degrade(bp,wp,1,22.,100.+i*33.,110.+i*33.,false,4*tick,15.,pol);
+            auto d_trip=gp.plan_degrade(bp,wp,1,46.,300.,310.,false,4*tick,15.,pol);
+            auto d_poll1=gp.plan_degrade(bp,wp,1,38.,350.,360.,false,4*tick,15.,pol);
+            auto d_dup=gp.plan_degrade(bp,wp,1,38.,350.,400.,false,4*tick,15.,pol);
+            if(d_trip.mode!=G::Coast || d_poll1.mode!=G::Coast || !gp.limited || d_dup.mode!=G::Coast || !gp.limited)
+                throw std::runtime_error("Identical poll timestamp rearmed degrade power trip");
+            auto d_poll2=gp.plan_degrade(bp,wp,1,38.,420.,430.,false,4*tick,15.,pol);
+            if(gp.limited || d_poll2.guides) throw std::runtime_error("Second distinct <42W failed to clear limit");
+            // Recover from power trip back to Full, then inject two Uneven placements -> Coast -> Recover -> Full
+            wp.delay_known=true; wp.real_delay_ms=12.0; wp.clean_delay_streak=6;
+            for(int k=1;k<=24;++k) {
+                const double tk=430.+k*4*tick;
+                bp.observe(4*tick,15.,tick,1.,false,24.);
+                gp.plan_degrade(bp,wp,1,24.,tk-10.,tk,false,4*tick,15.,pol);
+            }
+            if(gp.mode!=G::Full) throw std::runtime_error("Did not reopen Full after power recovery");
+            gp.note_placement(P::Uneven); gp.note_placement(P::Uneven);
+            auto d_place=gp.plan_degrade(bp,wp,1,24.,1250.,1260.,false,4*tick,15.,pol);
+            if(d_place.mode!=G::Coast || !gp.placement_tripped || d_place.changed_reason!=G::TrPlacementMiss)
+                throw std::runtime_error("Two uneven placements did not trigger Coast");
+            bool rec_after_place=false, full_after_place=false;
+            for(int k=1;k<=12;++k) {
+                const double tk=1260.+k*4*tick;
+                bp.observe(4*tick,15.,tick,1.,false,24.);
+                auto dp=gp.plan_degrade(bp,wp,1,24.,tk-10.,tk,false,4*tick,15.,pol);
+                if(dp.mode==G::Recover) rec_after_place=true;
+                if(dp.mode==G::Full) full_after_place=true;
+            }
+            if(!rec_after_place || !full_after_place || gp.placement_tripped)
+                throw std::runtime_error("Placement trip caused permanent lockout");
+            // Refresh change resets
+            wp.period=16.67;
+            auto d_ref=gp.plan_degrade(bp,wp,1,24.,1700.,1710.,false,4*16.67,15.,pol);
+            if(d_ref.mode!=G::Coast || gp.placement_tripped)
+                throw std::runtime_error("Refresh rate change did not reset degrade state");
+        }
+    }
+    // Step 1c: 2-second power-sample chatter & min-on-time PowerGate check
+    {
+        using PG=slipstream::PowerGate;
+        // Scenario A: 44.5 W baseline + 0.6 W fill tax with 2s samples over 60s.
+        // Trips OFF at 2s (45.1 W) and stays OFF for the entire remaining 58s (zero toggle chatter).
+        PG gateA;
+        slipstream::Budget budA;
+        bool stateA=true;
+        int off_on_off_cycles=0, transitionsA=0;
+        for(int s=0;s<30;++s) {
+            const double now=10000.+s*2000.;
+            const double stamp=now-200.;
+            const double watts=stateA ? 45.1 : 44.5;
+            const bool next_on=!gateA.bypass(budA,1,watts,stamp,now,false);
+            if(next_on!=stateA) {
+                ++transitionsA;
+                if(!next_on && off_on_off_cycles==0 && s>0 && transitionsA>1) ++off_on_off_cycles;
+            }
+            stateA=next_on;
+        }
+        if(transitionsA!=1 || off_on_off_cycles!=0 || stateA || !gateA.limited)
+            throw std::runtime_error("PowerGate chattered on 44.5W + 0.6W 2s samples");
+
+        // Scenario B: oscillating 41.5 W / 45.1 W with 2s samples:
+        // Requires 2 distinct <42 W samples (4s) to rearm, holds ON for >=4s kMinOnMs at 45.1 W,
+        // and trips immediately on thermal hot, battery, stale telemetry, or >=48 W hard ceiling.
+        PG gateB;
+        slipstream::Budget budB;
+        PG::Hold why=PG::Ready;
+        if(gateB.bypass(budB,1,45.1,9800,10000,false,&why) == false || why!=PG::Ceiling)
+            throw std::runtime_error("PowerGate failed initial 45.1 W trip");
+        // Duplicate stamp 9800 must not count toward cool samples
+        if(!gateB.bypass(budB,1,41.5,9800,11000,false,&why) || why!=PG::Rearm || gateB.cool_samples!=0)
+            throw std::runtime_error("PowerGate counted duplicate stamp");
+        // Sample 1 at 41.5 W (12s) -> still limited (Rearm); Sample 2 at 41.5 W (14s) -> rearms
+        if(!gateB.bypass(budB,1,41.5,11800,12000,false,&why) || why!=PG::Rearm)
+            throw std::runtime_error("PowerGate rearmed after 1 cool sample");
+        if(gateB.bypass(budB,1,41.5,13800,14000,false,&why) || why!=PG::Ready || gateB.limited)
+            throw std::runtime_error("PowerGate did not rearm after 2 distinct <42 W samples");
+        // At 16s (now - armed_at = 2s < 4s kMinOnMs), 45.1 W stays ON; at 18s (now - armed_at = 4s >= kMinOnMs), trips
+        if(gateB.bypass(budB,1,45.1,15800,16000,false,&why) || why!=PG::Ready)
+            throw std::runtime_error("PowerGate dropped before kMinOnMs min on-time");
+        if(!gateB.bypass(budB,1,45.1,17800,18000,false,&why) || why!=PG::Ceiling || !gateB.limited)
+            throw std::runtime_error("PowerGate failed to trip after kMinOnMs");
+        // Rearm again and verify immediate trips on >=48 W, hot, ac=0, and stale telemetry
+        gateB.bypass(budB,1,40.0,19800,20000,false);
+        if(gateB.bypass(budB,1,40.0,21800,22000,false,&why) || why!=PG::Ready)
+            throw std::runtime_error("Second rearm failed");
+        if(!gateB.bypass(budB,1,48.5,22800,23000,false,&why) || why!=PG::Ceiling)
+            throw std::runtime_error("Hard ceiling (>=48W) bypassed by min on-time");
+        PG gateC;
+        if(!gateC.bypass(budB,1,30.0,9800,10000,true,&why) || why!=PG::Thermal ||
+           !gateC.bypass(budB,0,30.0,9800,10000,false,&why) || why!=PG::Supply ||
+           !gateC.bypass(budB,1,30.0,6000,10000,false,&why) || why!=PG::Telemetry)
+            throw std::runtime_error("Immediate safety vetoes failed");
+    }
 }
-int main() try {
+int main(int argc,char** argv) try {
+    const bool cost_only=argc==2 && std::string(argv[1])=="--ground-cost";
     check_slipstream();
     std::vector<BYTE> expected;
+    if(!cost_only) {
     if (int rc=replay(false,expected)) return rc;
     puts("11on12 direct");
     if (int rc=replay(true,expected)) return rc;
@@ -629,6 +1005,7 @@ int main() try {
     puts("2x_320_384 SDR BGRA8 graphics + split 4");
     if (int rc=check_variant(320,192,384,224,DXGI_FORMAT_B8G8R8A8_UNORM,false,4)) return rc;
 
+    }
     auto percept_cpu = [](double v, double white) -> double {
         double x = std::max(0.0, v / white);
         double t = std::min(x, 1.0 - 0.0625 / std::max(x - 0.5, 0.25));
@@ -1015,8 +1392,106 @@ int main() try {
 
         // Compare a fill to independently addressing a completed FP16 draw.
         // Only the test build copies the presentation image for this oracle.
-        for(bool camera:{false,true}) {
-        const std::string slip_src=std::string(camera?"#define HEXEN_SLIP_CAMERA 1\n":"")+"#define HEXEN_SLIP 1\n"+shader_src;
+        if(cost_only) {
+            constexpr UINT W=2880,H=1800;
+            auto big=sdd;
+            big.Width=W; big.Height=H;
+            auto source=td;
+            source.Width=W; source.Height=H; source.Format=big.Format;
+            std::vector<__fp16> data(W*H*4);
+            for(size_t i=0;i<data.size();i++) data[i]=__fp16(i%4==3 ? 1.f : (int((i*719)%2111)-180)*.001f);
+            D3D11_SUBRESOURCE_DATA initial{data.data(),W*8,0};
+            ComPtr<ID3D11Texture2D> full;
+            check(d->CreateTexture2D(&source,&initial,&full),"ground surface");
+            std::vector<__fp16> data_b(W*H*4);
+            for(UINT y=0;y<H;y++) {
+                for(UINT x=0;x<W;x++) {
+                    const UINT sx=(x+12)%W;
+                    for(UINT c=0;c<4;c++) data_b[(size_t(y)*W+x)*4+c]=data[(size_t(y)*W+sx)*4+c];
+                }
+            }
+            D3D11_SUBRESOURCE_DATA initial_b{data_b.data(),W*8,0};
+            ComPtr<ID3D11Texture2D> full_b;
+            check(d->CreateTexture2D(&source,&initial_b,&full_b),"ground surface b");
+            const auto camera=std::string("#define HEXEN_SLIP 1\n#define HEXEN_SLIP_CAMERA 1\n")+shader_src;
+            auto cs=compile_custom(camera,"csProxy","cs_5_0",false,true,false);
+            auto hold_cs=compile_custom("#define HEXEN_HOLD_MASK_CS 1\n#define HEXEN_SLIP_CAMERA 1\n"+shader_src,"csHoldMask","cs_5_0",false,false,false);
+            for(bool cubic:{false,true,true,false}) {
+                auto ps=compile_custom((cubic?"#define HEXEN_GROUND_CUBIC 1\n":"")+camera,"ps","ps_5_0",false,true,false);
+                hexen::ProxyRouter::Stats stats;
+                Dx12Hybrid g(a.Get(),d.Get(),ctx.Get(),W,H,vs_a.Get(),ps_a.Get(),queue.Get(),
+                    false,false,cs.Get(),&stats,nullptr,320,192,384,224,big.Format,nullptr,
+                    false,true,false,false,mid_a.Get(),cs.Get(),ps.Get(),hold_cs.Get());
+                g.slip=std::make_unique<Dx12Hybrid::Slip>();
+                g.split_proxy=true;
+                ComPtr<IDXGISwapChain1> chain;
+                check(factory_dir->CreateSwapChainForComposition(g.queue.Get(),&big,nullptr,&chain),"ground swapchain");
+                UINT64 hz=0;
+                check(g.queue->GetTimestampFrequency(&hz),"ground frequency");
+                D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
+                check(g.dev->CreateQueryHeap(&desc,IID_PPV_ARGS(&g.fill_clock)),"ground clock");
+                BYTE* mapped=nullptr;
+                g.fill_times=g.buffer(16,false,&mapped);
+                auto wait=[&] {
+                    auto end=GetTickCount64()+3000;
+                    while(g.retired()<g.serial && GetTickCount64()<end) Sleep(1);
+                    if(g.retired()<g.serial) throw std::runtime_error("Ground cost timeout");
+                };
+                std::vector<__fp16> edit(zero_grid.size(),__fp16(.04f)),guide(zero_grid.size(),__fp16(.35f));
+                std::vector<double> times[8];
+                std::vector<BYTE> reference[2];
+                for(int n=0;n<288;n++) {
+                    const int sample=n%8;
+                    ID3D11Texture2D* src_tex=(sample==6)?full_b.Get():full.Get();
+                    Dx12Hybrid::Lease lease;
+                    if(!g.begin(src_tex,0,0,&lease)) throw std::runtime_error("Ground cost checkout");
+                    Settings params{W,H,W,H,0,1,white,0};
+                    g.render(nullptr,params,Pose{},false,false,nullptr,nullptr,true);
+                    g.render(chain.Get(),params,Pose{0,0,1,1,0,0,1,0},true,true,edit.data(),guide.data(),false,nullptr,1);
+                    wait();
+                    g.slip->field.shifts.fill(slipstream::Camera::encode(sample==0?2.f:2.5f,sample==2?.625f:0.f));
+                    if(sample==3 || sample==5) for(int k=0;k<15;++k) if(k%5>=3)
+                        g.slip->field.shifts[k]=slipstream::Camera::encode(6,0);
+                    // Cases 6 (hold off) and 7 (hold on) alternate full_b/full so csHoldMask hits hold==0 moving pan.
+                    const bool with_hold=(sample==7);
+                    g.fill(chain.Get(),*lease.slot,(sample==4 || sample==5)?0x4ffff:0xffff,with_hold);
+                    check(lease.release(),"Ground cost lease");
+                    wait();
+                    // Verify the shortcuts with the full correction active, outside the
+                    // measured samples. Skip row padding, which D3D12 leaves undefined.
+                    if(n<8 && (sample==1 || sample==3 || sample==4 || sample==5)) {
+                        auto& ref=reference[sample==3 || sample==5];
+                        if(sample<4) ref.assign(g.pixels,g.pixels+size_t(H)*g.stride);
+                        else {
+                            for(UINT y=0;y<H;++y)
+                                if(std::memcmp(ref.data()+size_t(y)*g.stride,g.pixels+size_t(y)*g.stride,W*8))
+                                    throw std::runtime_error("Ground specialized projection differs from general shader");
+                            std::vector<BYTE>().swap(ref);
+                        }
+                    }
+                    UINT64 t[2]; std::memcpy(t,mapped,sizeof(t));
+                    if(!hz || t[1]<=t[0]) throw std::runtime_error("Invalid draw clock");
+                    if(n>=32) times[sample].push_back(1000.*(t[1]-t[0])/hz);
+                }
+                for(int i=0;i<8;i++) {
+                    auto& v=times[i];
+                    std::sort(v.begin(),v.end());
+                    std::printf("Ground draw cubic=%d case=%d n=%zu p50=%.3f p95=%.3f ms\n",
+                              int(cubic),i,v.size(),v[v.size()/2],v[(v.size()*95)/100]);
+                }
+                const double no_hold=times[6][times[6].size()/2], on_hold=times[7][times[7].size()/2];
+                const double delta=on_hold-no_hold;
+                std::printf("Ground hold_delta cubic=%d: %.3f -> %.3f ms (delta=%+.3f ms)\n",
+                            int(cubic),no_hold,on_hold,delta);
+                if(delta>0.10)
+                    throw std::runtime_error("csHoldMask GPU delta exceeded 0.10 ms");
+            }
+            return 0;
+        }
+        auto hold_cs=compile_custom("#define HEXEN_HOLD_MASK_CS 1\n#define HEXEN_SLIP_CAMERA 1\n"+shader_src,"csHoldMask","cs_5_0",false,false,false);
+        for(int variant:{0,1,2}) {
+        const bool camera=variant!=0,cubic=variant==2;
+        const std::string slip_src=std::string(cubic?"#define HEXEN_GROUND_CUBIC 1\n":"")+std::string(camera?"#define HEXEN_SLIP_CAMERA 1\n":"")+"#define HEXEN_SLIP 1\n"+shader_src;
         auto slip_ps=compile_custom(slip_src,"ps","ps_5_0",false,true,false);
         auto slip_cs=compile_custom(slip_src,"csProxy","cs_5_0",false,true,false);
         for(bool uma:{false,true}) {
@@ -1024,7 +1499,7 @@ int main() try {
             hexen::ProxyRouter::Stats stats;
             Dx12Hybrid g(a.Get(),d.Get(),ctx.Get(),crop_w,crop_h,vs_a.Get(),camera?ps_a.Get():slip_ps.Get(),queue.Get(),
                          false,false,cs.Get(),&stats,nullptr,320,192,384,224,sdd.Format,nullptr,
-                         uma,true,false,false,mid_a.Get(),cs.Get(),camera?slip_ps.Get():nullptr);
+                         uma,true,false,false,mid_a.Get(),cs.Get(),camera?slip_ps.Get():nullptr,camera?hold_cs.Get():nullptr);
             g.slip=std::make_unique<Dx12Hybrid::Slip>();
             g.split_proxy=true;
             auto retire=[&] {
@@ -1054,7 +1529,7 @@ int main() try {
                 const bool layered=camera && frame==3;
                 if(layered) for(int i=0;i<15;i++)
                     if(i%5>=2) g.slip->field.shifts[i]=slipstream::Camera::encode(6,1);
-                g.fill(ch_dir.Get(),slot,camera ? pred.mask|0x8000 : pred.packed());
+                g.fill(ch_dir.Get(),slot,camera ? pred.mask|0x8000 : pred.packed(),false);
                 check(lease.release(),"Slipstream lease");
                 retire();
                 for(int y=0;y<int(crop_h);++y) for(int x=0;x<int(crop_w);++x) {
@@ -1069,7 +1544,14 @@ int main() try {
                         auto pair=reinterpret_cast<const __fp16*>(original.data()+v*g.stride+8*(u-1));
                         auto pixel=reinterpret_cast<const __fp16*>(g.pixels+y*g.stride+8*x);
                         for(int c=0;c<3;c++) {
-                            float ref=.5f*(float(pair[c])+float(pair[4+c]));
+                            float a=float(pair[c]), b=float(pair[4+c]);
+                            float ref=.5f*(a+b);
+                            auto tile=[&](int px,int py){return px*5/int(crop_w)+5*(py*3/int(crop_h));};
+                            if(cubic && u>=2 && u+1<int(crop_w) && v>=1 && v+2<int(crop_h) &&
+                               tile(u-2,v-1)==tile(x,y) && tile(u+1,v+2)==tile(x,y)) {
+                                float raw=(9*(a+b)-float(pair[c-4])-float(pair[c+8]))/16;
+                                ref=std::clamp(raw,std::min(a,b),std::max(a,b));
+                            }
                             if(!(std::abs(float(pixel[c])-ref)<.001f*std::max(1.f,std::abs(ref)))) {
                                 std::fprintf(stderr,"fractional (%d,%d) ch%d inputs %.6f %.6f expect %.6f got %.6f\n",
                                     x,y,c,float(pair[c]),float(pair[4+c]),ref,float(pixel[c]));
@@ -1084,9 +1566,272 @@ int main() try {
                 }
             }
             if(g.grid_uploads!=1 || g.grid_reuses!=3) throw std::runtime_error("Unexpected grid copy");
-            std::printf("Slipstream camera=%d UMA=%d: exact RGB and projected pixels, one grid upload\n",int(camera),int(uma));
+            std::printf("Slipstream camera=%d cubic=%d UMA=%d: exact RGB and projected pixels, one grid upload\n",int(camera),int(cubic),int(uma));
+            // Use the live DX12 alpha guides, CPU matcher and fill shader on
+            // continuous synthetic motion. The reference is evaluated at t=2.5
+            // without using the fitted field. Hold edges and rejected regions
+            // count toward the score. A zero edit isolates spatial fidelity.
+            if(camera && !uma) for(int scene=0;scene<6;++scene) {
+                const char* names[]={"pan","fractional","rotation","layers","hud","stop"};
+                auto signal=[&](int x,int y,double time) {
+                    double u=x,v=y;
+                    if(scene==2) {
+                        const double theta=time*.004;
+                        u=400+(x-400)*std::cos(theta)+(y-255)*std::sin(theta)-time*4;
+                        v=255-(x-400)*std::sin(theta)+(y-255)*std::cos(theta)-time;
+                    } else if(scene!=4 || y*3>=int(crop_h)) {
+                        u-= (scene==3 && x*5>=int(crop_w)*3 ? 12. :
+                             scene==1 ? 3.5 : 5.)*(scene==5?std::min(time,1.):time);
+                        if(scene==1) v-=time*1.25;
+                    }
+                    double t=.78+.26*std::sin(.79*u+.3*v)+.2*std::cos(.13*u-.76*v)
+                               +.11*std::sin(.27*u-.23*v)+.14*std::cos(.66*v+.31*u);
+                    return float(__fp16(t));
+                };
+                g.slip->motion.reset();
+                for(int frame=0;frame<3;++frame) {
+                    for(int y=0;y<int(crop_h);++y) for(int x=0;x<int(crop_w);++x) {
+                        auto* rgb=&tex_hdr[4*((y+oy)*tex_w+x+ox)];
+                        rgb[0]=rgb[1]=rgb[2]=__fp16(signal(x,y,frame));
+                    }
+                    ComPtr<ID3D11Texture2D> texture;
+                    D3D11_TEXTURE2D_DESC motion_desc{};
+                    src_tex->GetDesc(&motion_desc);
+                    D3D11_SUBRESOURCE_DATA hdr_data{tex_hdr.data(),tex_w*8u,0};
+                    check(d->CreateTexture2D(&motion_desc,&hdr_data,&texture),"motion source");
+                    Dx12Hybrid::Lease lease;
+                    if(!g.begin(texture.Get(),ox,oy,&lease)) throw std::runtime_error("motion checkout");
+                    auto& slot=*lease.slot;
+                    Settings params{int(crop_w),int(crop_h),int(crop_w),int(crop_h),0,1,white,0};
+                    g.render(nullptr,params,Pose{},false,false,nullptr,nullptr,true);
+                    g.render(ch_dir.Get(),params,Pose{0,0,0,1,0,0,1,0},true,false,
+                             zero_grid.data(),guide.data(),false,nullptr,1);
+                    retire();
+                    auto motion=g.read_motion(slot,100+frame*(1000./60));
+                    if(frame<2 && motion.packed()) throw std::runtime_error("No warmup");
+                    if(frame==2) {
+                        if((scene==5 && motion.packed()) || (scene==4 && (motion.mask&31)))
+                            throw std::runtime_error("Stop or stationary HUD projected");
+                        bool active=motion.packed() && motion.support>=10;
+                        if(active) { g.fill(ch_dir.Get(),slot,motion.packed()); retire(); }
+                        double hold=0,error=0;
+                        for(int y=0;y<int(crop_h);++y) for(int x=0;x<int(crop_w);++x) {
+                            const float latest=float(tex_hdr[4*((y+oy)*tex_w+x+ox)]);
+                            const float ref=signal(x,y,2.5);
+                            const float value=active?float(reinterpret_cast<const __fp16*>(g.pixels+y*g.stride)[4*x]):latest;
+                            if(!std::isfinite(value) || (scene==4 && y*3<int(crop_h) && value!=latest))
+                                throw std::runtime_error("Invalid motion pixel");
+                            hold+=std::abs(latest-ref);
+                            error+=std::abs(value-ref);
+                        }
+                        std::printf("Ground %s cubic=%d support=%d active=%d hold=%.6f predicted=%.6f\n",
+                              names[scene],int(cubic),int(motion.support),int(active),hold/(crop_w*crop_h),error/(crop_w*crop_h));
+                        if(scene==0 && (!active || error>=hold)) throw std::runtime_error("No pan gain");
+                    }
+                    check(lease.release(),"motion lease");
+                }
+            }
         }
         }
+    }
+
+    // 1b. Fixed HUD boxes on 2880x1800 pans (8, 12, 20 px/frame) without vs with 3x3 csHoldMask
+    {
+        auto check = Dx12Hybrid::check;
+        ComPtr<ID3D11Device> d;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<ID3D12CommandQueue> queue;
+        Dx12Hybrid::create_capture(d, ctx, queue);
+        ComPtr<IDXGIDevice> dx;
+        check(d.As(&dx), "hud dxgi");
+        ComPtr<IDXGIAdapter> a;
+        check(dx->GetAdapter(&a), "hud adapter");
+        ComPtr<IDXGIFactory2> factory;
+        check(a->GetParent(IID_PPV_ARGS(&factory)), "hud factory");
+
+        constexpr UINT W = 2880, H = 1800;
+        const auto cam_src = std::string("#define HEXEN_SLIP 1\n#define HEXEN_SLIP_CAMERA 1\n") + shader_src;
+        auto vs_s = compile_custom(shader_src, "vs", "vs_5_0", false, true, false);
+        auto ps_s = compile_custom(shader_src, "ps", "ps_5_0", false, true, false);
+        auto mid_s = compile_custom(shader_src, "csAreaMid", "cs_5_0", false, true, false);
+        auto cs_c = compile_custom(cam_src, "csProxy", "cs_5_0", false, true, false);
+        auto ps_c = compile_custom(cam_src, "ps", "ps_5_0", false, true, false);
+        auto hcs = compile_custom("#define HEXEN_HOLD_MASK_CS 1\n#define HEXEN_SLIP_CAMERA 1\n" + shader_src,
+                                  "csHoldMask", "cs_5_0", false, false, false);
+
+        hexen::ProxyRouter::Stats bal;
+        Dx12Hybrid g(a.Get(), d.Get(), ctx.Get(), W, H, vs_s.Get(), ps_s.Get(), queue.Get(),
+                     false, false, cs_c.Get(), &bal, nullptr, 320, 192, 384, 224,
+                     DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, false, true, false, false,
+                     mid_s.Get(), cs_c.Get(), ps_c.Get(), hcs.Get());
+        g.slip = std::make_unique<Dx12Hybrid::Slip>();
+        g.split_proxy = true;
+        DXGI_SWAP_CHAIN_DESC1 sd{W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, FALSE, {1, 0},
+                                 DXGI_USAGE_RENDER_TARGET_OUTPUT, 3, DXGI_SCALING_STRETCH,
+                                 DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0};
+        ComPtr<IDXGISwapChain1> chain;
+        check(factory->CreateSwapChainForComposition(g.queue.Get(), &sd, nullptr, &chain), "hud chain");
+
+        struct Box { const char* name; int x0, y0, x1, y1; };
+        const Box boxes[] = {
+            {"health",    80,   60,  600,  110},
+            {"subtitles", 1040, 1600, 1840, 1680},
+            {"ammo",      2500, 1640, 2800, 1720},
+            {"quest",     2380,  420, 2800,  640},
+            {"minimap",   80,   1380,  420, 1720},
+        };
+        auto box_idx = [&](int x, int y) -> int {
+            for (int b = 0; b < 5; ++b)
+                if (x >= boxes[b].x0 && x < boxes[b].x1 && y >= boxes[b].y0 && y < boxes[b].y1) return b;
+            return -1;
+        };
+
+        std::vector<__fp16> zero_grid(size_t(384) * 224 * 4, __fp16(0.0f));
+        std::vector<__fp16> guide_grid(size_t(384) * 224 * 4, __fp16(1.0f));
+        std::vector<__fp16> img(size_t(W) * H * 4);
+        D3D11_TEXTURE2D_DESC td{W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                                D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+
+        auto render_pan = [&](double pan_px, std::vector<__fp16>& dst) {
+            for (int y = 0; y < int(H); ++y) {
+                for (int x = 0; x < int(W); ++x) {
+                    const size_t k = (size_t(y) * W + x) * 4;
+                    const int b = box_idx(x, y);
+                    if (b >= 0) {
+                        const bool edge = (x - boxes[b].x0 < 3 || boxes[b].x1 - 1 - x < 3 ||
+                                           y - boxes[b].y0 < 3 || boxes[b].y1 - 1 - y < 3);
+                        const bool glyph = ((x + 2 * y) % 11 < 4);
+                        const float u = float(x - boxes[b].x0) / float(std::max(1, boxes[b].x1 - boxes[b].x0));
+                        const float v = float(y - boxes[b].y0) / float(std::max(1, boxes[b].y1 - boxes[b].y0));
+                        const float fine = 0.14f * std::sin(0.31f * float(x) + 0.23f * float(y));
+                        const float grad = 0.40f * u + 0.28f * v + fine;
+                        dst[k + 0] = __fp16(edge ? 0.95f : (glyph ? 0.65f : 0.22f) + grad + 0.04f * b);
+                        dst[k + 1] = __fp16(edge ? 0.88f : (glyph ? 0.60f : 0.25f) + 0.8f * grad + 0.04f * (4 - b));
+                        dst[k + 2] = __fp16(edge ? 0.35f : (glyph ? 0.58f : 0.28f) + 0.40f * (1.f - u) + 0.28f * v - fine);
+                    } else {
+                        const double u = double(x) - pan_px, v = double(y);
+                        const double bg0 = 0.45 + 0.22 * std::sin(0.065 * u + 0.025 * v) + 0.15 * std::cos(0.11 * u - 0.08 * v);
+                        const double bg1 = 0.42 + 0.20 * std::cos(0.055 * u - 0.035 * v) + 0.14 * std::sin(0.09 * v + 0.04 * u);
+                        const double bg2 = 0.38 + 0.18 * std::sin(0.045 * u + 0.065 * v);
+                        dst[k + 0] = __fp16(bg0);
+                        dst[k + 1] = __fp16(bg1);
+                        dst[k + 2] = __fp16(bg2);
+                    }
+                    dst[k + 3] = __fp16(1.0f);
+                }
+            }
+        };
+        auto retire = [&] {
+            const auto deadline = GetTickCount64() + 3000;
+            while (g.retired() < g.serial && GetTickCount64() < deadline) Sleep(1);
+            if (g.retired() < g.serial) throw std::runtime_error("HUD replay timeout");
+        };
+
+        std::string hud_fail;
+        for (int pan : {8, 12, 20}) {
+            // Confirm failing unheld baseline first, then enabled 3x3 hold.
+            for (bool enable_hold : {false, true}) {
+                g.slip->motion.reset();
+                g.invalidate_grids();
+                uint16_t final_mask = 0;
+                Dx12Hybrid::Slot* final_slot = nullptr;
+                ComPtr<ID3D11Texture2D> hold_tex;
+                Dx12Hybrid::Lease hold_lease;
+                for (int frame = 0; frame < 3; ++frame) {
+                    render_pan(double(frame) * pan, img);
+                    D3D11_SUBRESOURCE_DATA sd_init{img.data(), W * 8u, 0};
+                    ComPtr<ID3D11Texture2D> tex;
+                    check(d->CreateTexture2D(&td, &sd_init, &tex), "hud src");
+                    Dx12Hybrid::Lease lease;
+                    if (!g.begin(tex.Get(), 0, 0, &lease)) throw std::runtime_error("hud begin");
+                    auto& slot = *lease.slot;
+                    Settings params{W, H, W, H, 0, 1, 2.0f, 0};
+                    g.render(nullptr, params, Pose{}, false, false, nullptr, nullptr, true);
+                    g.render(chain.Get(), params, Pose{0, 0, 0, 1, 0, 0, 1, 0}, true, false,
+                             zero_grid.data(), guide_grid.data(), false, nullptr, 1);
+                    retire();
+                    auto motion = g.read_motion(slot, 100.0 + frame * (1000.0 / 30.0));
+                    if (frame < 2) {
+                        check(lease.release(), "hud release");
+                    } else {
+                        final_mask = motion.mask;
+                        final_slot = &slot;
+                        hold_tex = tex;
+                        hold_lease.owner = lease.owner;
+                        hold_lease.slot = lease.slot;
+                        hold_lease.image = std::move(lease.image);
+                        hold_lease.src = std::move(lease.src);
+                        lease.owner = nullptr;
+                    }
+                }
+                if (!final_mask || (final_mask & (1u << 10)))
+                    throw std::runtime_error("HUD minimap patch did not veto tile 10 at pan=" + std::to_string(pan));
+                g.fill(chain.Get(), *final_slot, final_mask | 0x8000u, enable_hold);
+                check(hold_lease.release(), "hud final lease");
+                retire();
+
+                uint64_t hud_total[5]{}, hud_moved[5]{};
+                int hmin_x[5]{9999,9999,9999,9999,9999}, hmax_x[5]{-1,-1,-1,-1,-1};
+                int hmin_y[5]{9999,9999,9999,9999,9999}, hmax_y[5]{-1,-1,-1,-1,-1};
+                uint64_t bg_eligible = 0, bg_held = 0;
+                for (int y = 0; y < int(H); ++y) {
+                    const int ty = (y * 3) / int(H);
+                    const auto* out_r = reinterpret_cast<const __fp16*>(g.pixels + size_t(y) * g.stride);
+                    const auto* src_r = img.data() + size_t(y) * W * 4;
+                    for (int x = 0; x < int(W); ++x) {
+                        const int tid = ((x * 5) / int(W)) + 5 * ty;
+                        const int b = box_idx(x, y);
+                        float max_d = 0.0f;
+                        for (int c = 0; c < 3; ++c)
+                            max_d = std::max(max_d, std::abs(float(out_r[4 * x + c]) - float(src_r[4 * x + c])));
+                        const bool changed = max_d > 0.004f;
+                        if (b >= 0) {
+                            ++hud_total[b];
+                            if (changed) {
+                                ++hud_moved[b];
+                                hmin_x[b]=std::min(hmin_x[b],x); hmax_x[b]=std::max(hmax_x[b],x);
+                                hmin_y[b]=std::min(hmin_y[b],y); hmax_y[b]=std::max(hmax_y[b],y);
+                            }
+                        } else if (final_mask & (1u << tid)) {
+                            const float hx = float(int16_t(g.slip->field.shifts[tid])) / 64.0f;
+                            const float hy = float(int16_t(g.slip->field.shifts[tid] >> 16)) / 64.0f;
+                            const int sx = int(std::round(float(x) - hx)), sy = int(std::round(float(y) - hy));
+                            // Exclude true disocclusion/tile seams that even unheld projection keeps stationary.
+                            if (sx >= 8 && sx < int(W) - 8 && sy >= 8 && sy < int(H) - 8 &&
+                                (((sx * 5) / int(W)) + 5 * ((sy * 3) / int(H))) == tid) {
+                                ++bg_eligible;
+                                if (!changed) ++bg_held;
+                            }
+                        }
+                    }
+                }
+                const uint64_t f4_tot = hud_total[0] + hud_total[1] + hud_total[2] + hud_total[3];
+                const uint64_t f4_mov = hud_moved[0] + hud_moved[1] + hud_moved[2] + hud_moved[3];
+                const double f4_pct = 100.0 * double(f4_mov) / double(f4_tot);
+                const double mm_pct = 100.0 * double(hud_moved[4]) / double(hud_total[4]);
+                const double bg_pct = 100.0 * double(bg_held) / double(std::max<uint64_t>(1, bg_eligible));
+                std::printf("HUD hold=%d pan=%d: 4boxes_moved=%.3f%% (h=%.2f%% s=%.2f%% a=%.2f%% q=%.2f%%) minimap=%.3f%% bg_held=%.3f%%\n",
+                            int(enable_hold), pan, f4_pct,
+                            100.0 * hud_moved[0] / hud_total[0], 100.0 * hud_moved[1] / hud_total[1],
+                            100.0 * hud_moved[2] / hud_total[2], 100.0 * hud_moved[3] / hud_total[3],
+                            mm_pct, bg_pct);
+                if (enable_hold && f4_mov > 0) {
+                    for (int b = 0; b < 4; ++b) if (hud_moved[b] > 0)
+                        std::printf("  box %s moved=%llu [%d..%d, %d..%d]\n", boxes[b].name,
+                                    (unsigned long long)hud_moved[b], hmin_x[b], hmax_x[b], hmin_y[b], hmax_y[b]);
+                }
+                if (!enable_hold) {
+                    if ((f4_pct < 90.0 || mm_pct > 0.0) && hud_fail.empty())
+                        hud_fail = "Expected failing unheld HUD baseline did not reproduce at pan=" + std::to_string(pan);
+                } else {
+                    if ((f4_pct > 0.0 || mm_pct > 0.0) && hud_fail.empty())
+                        hud_fail = "HUD pixels visibly moved with hold enabled at pan=" + std::to_string(pan) + ": " + std::to_string(f4_pct) + "%";
+                    if (bg_pct >= 1.0 && hud_fail.empty())
+                        hud_fail = "Background wrongly held >= 1% at pan=" + std::to_string(pan) + ": " + std::to_string(bg_pct) + "%";
+                }
+            }
+        }
+        if (!hud_fail.empty()) throw std::runtime_error(hud_fail);
     }
 
     // 2. Wide8 (HEXEN_WIDE_REFINE) +6 cell shift reach + hoisted vs unhoisted exact parity

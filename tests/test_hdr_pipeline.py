@@ -190,6 +190,30 @@ static void test_proxy_parity_and_compose_highlights() {
     }
 }
 
+static void test_lens_tonemap() {
+    // The viewport can move after publication. Check the whole surface,
+    // including odd rows, scalar tails and the untouched pitch padding.
+    for (int w : {93, 641, 1024}) {
+        constexpr int h=313;
+        const int sp=w*8+16, dp=w*4+12;
+        std::vector<__fp16> src(size_t(sp/2)*h);
+        for(size_t i=0;i<src.size();++i) src[i]=__fp16((int(i*719%1441)-25)/100.f);
+        auto pixels=reinterpret_cast<const uint8_t*>(src.data());
+        std::vector<uint8_t> reference(size_t(dp)*h,0xa5);
+        hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(pixels,sp,reference.data(),dp,w,h,0.4f);
+        for(int count : {1,4,8}) {
+            returnal_fast::ThreadPool pool(count);
+            pool.set_balance_compose(true);
+            for(bool shared : {false,true}) {
+                pool.set_share_cpu(shared);
+                std::vector<uint8_t> out(reference.size(),0xa5);
+                hexen_hdr::tonemap_lens(pool,pixels,sp,out.data(),dp,w,h,0.4f);
+                check(out==reference,"lens HDR conversion changed pixels or padding");
+            }
+        }
+    }
+}
+
 static void test_post_view_and_converters() {
     const int W = 96, H = 48;
     const auto hdr = hexen_hdr::HdrSurfaceParams::from_nits(240.0f);
@@ -366,6 +390,7 @@ static void test_live_d3d11_dcomp_hdr_swapchain() {
 int main() {
     test_identity_and_wcg();
     test_proxy_parity_and_compose_highlights();
+    test_lens_tonemap();
     test_post_view_and_converters();
     test_live_d3d11_dcomp_hdr_swapchain();
     std::printf("[hdr_test] ALL HDR PIPELINE TESTS PASSED\n");

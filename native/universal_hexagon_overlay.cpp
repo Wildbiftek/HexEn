@@ -167,6 +167,15 @@ double now_ms() {
     return double(t.QuadPart) * 1000.0 / double(freq.QuadPart);
 }
 
+inline double qpc_to_ms(LONGLONG qpc) {
+    static LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    return double(qpc) * 1000.0 / double(freq.QuadPart);
+}
+
 double now_us() {
     static LARGE_INTEGER freq = [] {
         LARGE_INTEGER f{};
@@ -2918,14 +2927,24 @@ struct OverlayState {
     std::atomic<bool> pass1_slipstream{false};
     std::atomic<double> elastic_source_period_ms{0.0};
     std::atomic<bool> thermal_share_cpu{false};
+    std::atomic<bool> thermal_cadence{false};
     std::atomic<int> thermal_state{0};
+    std::atomic<int> thermal_stride{1};
     std::atomic<double> thermal_cap_hz{0.0};
     std::atomic<int> thermal_poll_us{-1};
+    overlay_extras::ThermalCadenceGate thermal_cadence_gate;
     double effective_cap_hz() const {
         const double user = max_npu_hz.load(std::memory_order_relaxed);
-        const double guard = thermal_guard.load(std::memory_order_relaxed)
+        const double guard = (thermal_guard.load(std::memory_order_relaxed) &&
+                              !thermal_cadence.load(std::memory_order_relaxed))
             ? thermal_cap_hz.load(std::memory_order_relaxed) : 0.0;
         return user > 0 && guard > 0 ? std::min(user, guard) : std::max(user, guard);
+    }
+    bool allow_thermal_cadence(double frame_ms, bool resubmit = false) {
+        const bool on = thermal_guard.load(std::memory_order_relaxed) &&
+            thermal_cadence.load(std::memory_order_relaxed);
+        const int stride = on ? std::max(1, thermal_stride.load(std::memory_order_relaxed)) : 1;
+        return thermal_cadence_gate.allow(on, stride, resubmit, frame_ms);
     }
     bool replay_mode = false;
     bool include_lab_models = false;
@@ -3063,6 +3082,7 @@ struct OverlayState {
     std::atomic<bool> framewarp_supported{false}, framewarp_enabled{false};
     std::atomic<double> last_warp_ms{0};
     std::atomic<bool> framewarp_configured{false};
+    std::atomic<int> framewarp_power_hold{-1};
     bool readback_trace=false;
     bool refresh_window=false;
     int gate_ms=-1;
@@ -3120,7 +3140,12 @@ struct OverlayState {
     bool final_shader=false, adaptive_final=false, pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
     int slip_mode=0;
     bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
-    bool soc_governor=false;
+    bool soc_governor=false, warp_reserve=false, ground=false, warp_cubic=false;
+    bool ground_clock=false;
+    bool ground_fresh=false;
+    bool ground_recover=false,ground_room=false,ground_advance=false,ground_guard=false;
+    bool ground_taper=false,ground_coast=false;
+    std::atomic<double> ground_fresh_until{0};
     std::atomic<double> slip_eco_until{0};
     bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_area_proxy=false, dx12_wide_refine=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
@@ -4816,6 +4841,44 @@ struct AsyncTeacherRunner {
         return ready_seq>disp_seq && ready_capture_ms==stamp && pending_seq==finished_pending_seq &&
                !last_finished_aborted && last_hex_ms>0 && !paused && !pause_req && !err;
     }
+    ComPtr<ID3D12Fence> shadow_fence;
+    double shadow_target_source_ms = 0.0;
+    uint64_t shadow_target_done = 0;
+    double shadow_pub_ms = 0.0;
+    int shadow_retired_at_pub = -1;
+    void arm_overlap_shadow(ID3D12Fence* fence, double src_ms, uint64_t slot_done) {
+        std::lock_guard<std::mutex> lk(mu);
+        shadow_fence = fence;
+        shadow_target_source_ms = src_ms;
+        shadow_target_done = slot_done;
+        shadow_pub_ms = 0.0;
+        shadow_retired_at_pub = -1;
+        if (src_ms > 0.0 && ready_capture_ms == src_ms && ready_seq > 0 && !last_finished_aborted) {
+            shadow_pub_ms = (ready_time.published > 0.0) ? ready_time.published : now_ms();
+            shadow_retired_at_pub = (shadow_fence && shadow_fence->GetCompletedValue() >= shadow_target_done) ? 1 : 0;
+        }
+    }
+    void record_overlap_shadow_publish(double local_capture_ms, double pub_at_ms) {
+        if (shadow_target_source_ms > 0.0 && local_capture_ms == shadow_target_source_ms && shadow_pub_ms == 0.0) {
+            shadow_pub_ms = pub_at_ms;
+            shadow_retired_at_pub = (shadow_fence && shadow_fence->GetCompletedValue() >= shadow_target_done) ? 1 : 0;
+        }
+    }
+    void take_overlap_shadow(double src_ms, double& pub_ms, int& retired_at_pub) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (src_ms > 0.0 && shadow_target_source_ms == src_ms) {
+            pub_ms = shadow_pub_ms;
+            retired_at_pub = shadow_retired_at_pub;
+        } else {
+            pub_ms = 0.0;
+            retired_at_pub = -1;
+        }
+        shadow_target_source_ms = 0.0;
+        shadow_target_done = 0;
+        shadow_pub_ms = 0.0;
+        shadow_retired_at_pub = -1;
+        shadow_fence.Reset();
+    }
     float temporal_val = 0.30f;
 
     // Zero-copy owned immutable pair publication (default path)
@@ -5215,6 +5278,24 @@ struct AsyncTeacherRunner {
                                     }
                                 }
 #endif
+                                if(st.ground_fresh && !predicted_hold && cap_hz<=0 &&
+                                   st.pair_policy==hexen::PairPolicy::Auto && st.active_rate()==hexen::Rate::Full) {
+                                    const double start=now_ms();
+                                    const double delay=st.ground_fresh_until.load()>start
+                                        ? cadence.ground_wait_ms(pending_seq,pending_capture_ms,pending_preset,start) : 0;
+                                    if(delay>0) {
+                                        const auto old=pending_seq;
+                                        cv_in.wait_for(lk,std::chrono::microseconds(int64_t(delay*1000)),
+                                            [&] {return stop_req || pause_req || pending_seq!=old;});
+                                        if(stop_req || pause_req) continue;
+                                        const double waited=now_ms()-start;
+                                        ++pair_waits;
+                                        pair_wait_ms+=waited;
+                                        pair_hits+=pending_seq!=old;
+                                        cadence.waited(waited,pending_seq!=old);
+                                        predicted_hold=true;
+                                    }
+                                }
                                 const bool prefer_fresh = extended || st.pair_policy == hexen::PairPolicy::Always ||
                                     (st.pair_policy == hexen::PairPolicy::Auto &&
                                      alignment.prefer_fresh.load(std::memory_order_relaxed));
@@ -5731,7 +5812,7 @@ struct AsyncTeacherRunner {
                         published_pending_seq = consumed_seq;
                         last_finished_aborted = false;
                         cadence.work = (pair || extended) && !repeat ? now_ms() - last_infer_start_ms : 0;
-                        if(predictive) cadence.completed(cadence.work,local_preparation_ms);
+                        if(predictive || st.ground_fresh) cadence.completed(cadence.work,local_preparation_ms);
                         if (pickup_ms.size() < 20000 && !repeat && local_capture_ms > 0)
                             pickup_ms.push_back(last_infer_start_ms - local_capture_ms);
                         ready_capture_ms = local_capture_ms;
@@ -5741,6 +5822,7 @@ struct AsyncTeacherRunner {
                         if(coop_clock.start) coop_clock.published(now_ms(),source_time.full_work);
                         ready_time=source_time;
                         if (source_time.source>0) ready_time.published=now_ms();
+                        record_overlap_shadow_publish(local_capture_ms, ready_time.published > 0.0 ? ready_time.published : now_ms());
                         if (st.refresh_lock && source_time.full_work)
                             phase.completed(pidx,ready_time.published-last_infer_start_ms);
                         last_front_ms = f_ms;
@@ -5939,7 +6021,9 @@ struct AsyncTeacherRunner {
                             prod_publish_lock_us.push_back(lk_us);
                             prod_post_npu_cpu_ms.push_back(post_npu_cpu_ms + lk_us * 0.001);
                         }
+                        record_overlap_shadow_publish(local_capture_ms, now_ms());
                     }
+                    if (ready_event) SetEvent(ready_event);
                     cv_out.notify_all();
                 }
             } catch (...) {
@@ -5993,6 +6077,11 @@ struct AsyncTeacherRunner {
         abort_gate.reset_cut_tracking();
         next_expected_work_ms.store(0.0, std::memory_order_relaxed);
         prev_present_ms = 0.0;
+        shadow_target_source_ms = 0.0;
+        shadow_target_done = 0;
+        shadow_pub_ms = 0.0;
+        shadow_retired_at_pub = -1;
+        shadow_fence.Reset();
         if (err) {
             auto e = err; err = nullptr;
             lk.unlock();
@@ -6031,6 +6120,14 @@ struct AsyncTeacherRunner {
         alignment.prefer_fresh.store(false,std::memory_order_relaxed);
         abort_gate.reset();
         next_expected_work_ms.store(0.0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            shadow_target_source_ms = 0.0;
+            shadow_target_done = 0;
+            shadow_pub_ms = 0.0;
+            shadow_retired_at_pub = -1;
+            shadow_fence.Reset();
+        }
         bound_engine_ = nullptr;
         started = false;
     }
@@ -6874,6 +6971,8 @@ struct SessionTelemetry {
             {"target_arch",overlay_extras::target_arch_label(static_cast<overlay_extras::TargetArch>(st.target_arch.load()))},
             {"prism_emulated",overlay_extras::is_prism_arch(static_cast<overlay_extras::TargetArch>(st.target_arch.load()))},
             {"thermal_guard",st.thermal_guard.load()},
+            {"thermal_cadence",st.thermal_cadence.load()},
+            {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
             {"early_refresh",st.early_refresh},
@@ -6934,7 +7033,7 @@ struct SessionTelemetry {
             {"capture_clock",st.capture_clock},{"thermal_fresh",st.thermal_fresh},{"refresh_lock",st.refresh_lock},{"proxy_prime",st.proxy_prime},{"gpu_above",st.gpu_above},
             {"final_shader",st.final_shader},{"adaptive_final",st.adaptive_final},{"pack_graphics",st.pack_graphics},{"resolve_compute",st.resolve_compute},{"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
             {"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy},{"dx12_wide_refine",st.dx12_wide_refine},
-            {"dx12_warp",st.slip_mode},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},
+            {"dx12_warp",st.slip_mode},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},{"warp_reserve",st.warp_reserve},{"ground",st.ground},{"warp_cubic",st.warp_cubic},{"ground_clock",st.ground_clock},{"ground_fresh",st.ground_fresh},{"ground_recover",st.ground_recover},{"ground_room",st.ground_room},{"ground_advance",st.ground_advance},{"ground_guard",st.ground_guard},{"ground_taper",st.ground_taper},{"ground_coast",st.ground_coast},
             {"identity_align_skip",st.identity_align_skip},{"slack_eco",st.slack_eco},{"align_cap_ms",st.align_cap_ms},{"force_pass1_slipstream",st.force_pass1_slipstream},
             {"predictive",st.predictive || hybrid.overlap_frames>0},{"long_backoff",st.long_backoff || hybrid.overlap_frames>0},
             {"all_slot_waits",st.all_slot_waits || hybrid.overlap_frames>0},
@@ -7625,6 +7724,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 float sampled_white=0;
                 hexen::SlowCapture source_rate;
                 bool previous_redraw=false;
+                struct OverlapShadowState {
+                    bool active = false, slot_free = false;
+                    double source_ms = 0.0, present_ms = 0.0, next_refresh_ms = 0.0, period_ms = 0.0, slot_free_ms = 0.0;
+                    uint64_t slot_done = 0;
+                } ov_shadow;
                 double staged_source=0;
                 int identical_streak = 0;
                 int last_sync_out_gidx = -1;
@@ -7999,6 +8103,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (pipe.started && !pipe.is_paused()) {
                             pipe.flush();
                         }
+                        ov_shadow = {};
                         prev_src_sig.clear();
                         identical_streak = 0;
                         last_sync_out_gidx = -1;
@@ -8155,6 +8260,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.last_present_at.store(0);
                         st.capture_started_ms.store(now_ms());
                         pipe.flush();
+                        ov_shadow = {};
                         if(vk && vk->direct) vk->drain();
                         wgc.stop();
                         dxgi_dup.stop();
@@ -8290,7 +8396,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (gpu->has_first()) gpu->staged.prepare(gpu->last,gpu->first,gpu->second);
                                 else gpu->staged.prepare(gpu->last,gpu->second,gpu->first);
                                 ++stats.staged_pairs;
-                            } else if (!gpu->offered && proxy_eligible()) {
+                            } else if (!gpu->offered && proxy_eligible() && st.allow_thermal_cadence(gpu->last, false)) {
                                 {
                                     std::lock_guard<std::mutex> lock(pipe.mu);
                                     if (pipe.err) std::rethrow_exception(pipe.err);
@@ -8359,6 +8465,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (readback.queue>0 && admission.event && !using_test_synth && st.enabled.load() && !defer) {
                         admission.strict=(overlap || st.predictive) && dx12_chain && dx12 && gpu && !active_is_dxgi;
                         acquire_present(gpu!=nullptr,true);
+                        if (ov_shadow.active && !ov_shadow.slot_free && admission.admitted) {
+                            ov_shadow.slot_free = true;
+                            ov_shadow.slot_free_ms = now_ms();
+                        }
                         if (overlap && admission.strict && !admission.event)
                             throw std::runtime_error("DX12 presentation lost its wait handle");
                         if (admission.strict && admission.event && !admission.admitted) {
@@ -8761,6 +8871,37 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         if (!use_latched_staging_only && !readback_wake) {
                             if (wait != WAIT_OBJECT_0) throw std::runtime_error("WGC frame wait failed");
+                            if (ov_shadow.active) {
+                                const double wgc_arrived_ms = (wait_end > 0.0) ? wait_end : now_ms();
+                                double pub_ms = 0.0;
+                                int retired_at_pub = -1;
+                                pipe.take_overlap_shadow(ov_shadow.source_ms, pub_ms, retired_at_pub);
+                                const bool own_pub = (pub_ms > 0.0 && pub_ms < wgc_arrived_ms);
+                                const double r0 = ov_shadow.next_refresh_ms;
+                                const double p = ov_shadow.period_ms;
+                                auto ceil_ref = [&](double t) -> double {
+                                    return r0 + std::max(0.0, std::ceil((t - r0) / p)) * p;
+                                };
+                                const bool have_ref = (r0 > 0.0 && p > 0.0);
+                                const bool earlier = have_ref && own_pub &&
+                                    (ceil_ref(pub_ms) + 0.05 < ceil_ref(wgc_arrived_ms));
+                                const bool earlier_ready = earlier && (retired_at_pub == 1) && ov_shadow.slot_free &&
+                                    (ceil_ref(std::max(pub_ms, ov_shadow.slot_free_ms)) + 0.05 < ceil_ref(wgc_arrived_ms));
+                                auto& os = sess_tel.hybrid.overlap_shadow;
+                                ++os.frames;
+                                if (own_pub) ++os.own_published;
+                                if (earlier) ++os.earlier_refresh;
+                                if (earlier_ready) ++os.earlier_refresh_ready;
+                                if (own_pub && retired_at_pub == 1) ++os.draw_retired;
+                                if (ov_shadow.slot_free) ++os.slot_free;
+                                if (os.events.size() < 4096) {
+                                    os.events.push_back({ov_shadow.present_ms, ov_shadow.source_ms, pub_ms,
+                                                         ov_shadow.slot_free ? ov_shadow.slot_free_ms : 0.0,
+                                                         ov_shadow.next_refresh_ms, ov_shadow.period_ms,
+                                                         wgc_arrived_ms, double(retired_at_pub), ov_shadow.slot_free ? 1.0 : 0.0});
+                                }
+                                ov_shadow = {};
+                            }
                             if (st.gate_ms>0 && async_readback && readback.stall && !readbacks.pending() &&
                                 (!st.gate_pressure || readbacks.limited()) && readbacks.allow_upload(st.gate_load) &&
                                 first_present_committed && wgc_wait_ms==40 && st.enabled.load()) {
@@ -8999,7 +9140,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(use12) {
                                         try {
                                             auto make_renderer=[&](bool compute, bool auto_warp=false) {
-                                                ComPtr<ID3DBlob> cs,resolve,final_ps,area_mid,camera_ps;
+                                                ComPtr<ID3DBlob> cs,resolve,final_ps,area_mid,camera_ps,hold_cs;
                                                 const bool use_uma = compute && st.dx12_uma_proxy;
                                                 const bool g2_only = use_uma && !(overlap || st.adaptive_proxy);
                                                 const bool need_cs = compute || st.dx12_area_proxy;
@@ -9011,14 +9152,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     st.final_shader?std::addressof(final_ps):nullptr,
                                                     use_uma, g2_only, st.dx12_area_proxy, st.dx12_wide_refine,
                                                     st.dx12_area_proxy?std::addressof(area_mid):nullptr,slip,
-                                                    slip && st.warp_camera?std::addressof(camera_ps):nullptr);
+                                                    slip && st.warp_camera?std::addressof(camera_ps):nullptr,st.warp_cubic,
+                                                    slip && st.warp_camera?std::addressof(hold_cs):nullptr);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
                                                     cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
                                                     st.isolate_queue,compute?cs.Get():nullptr,compute && (overlap || st.adaptive_proxy) ?
                                                         &sess_tel.hybrid.balance : nullptr,resolve.Get(),
                                                     g1_w,g1_h,g2_w,g2_h,out_fmt,final_ps.Get(),
                                                     use_uma, st.dx12_grid_ring || auto_warp, st.dx12_host_grid, st.dx12_discard,
-                                                    area_mid.Get(), cs.Get(),camera_ps.Get());
+                                                    area_mid.Get(), cs.Get(),camera_ps.Get(),hold_cs.Get());
                                                 r->player_warp=auto_warp;
                                                 if(slip) r->slip=std::make_unique<Dx12Hybrid::Slip>();
                                                 r->camera_shadow=r->camera && st.slip_mode==1;
@@ -9316,10 +9458,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         auto& window=dx12->slip->display;
                                         if(dx12->player_warp) {
                                             auto& slip=*dx12->slip;
-                                            const double age=now_ms()-st.power_sample_ms.load();
+                                            const double tick=now_ms();
+                                            const double stamp=st.power_sample_ms.load();
                                             const bool hot=st.thermal_guard && thermal_gov.state==overlay_extras::ThermalState::Hot;
-                                            dx12->bypass_warp=slip.budget.power_bypass(st.live_ac,st.live_soc_watts,age,hot);
+                                            slipstream::Governor::Hold hold_reason=slipstream::Governor::Ready;
+                                            dx12->bypass_warp=slip.governor.power_gate.bypass(
+                                                slip.budget,st.live_ac,st.live_soc_watts,stamp,tick,hot,&hold_reason);
+                                            st.framewarp_power_hold.store(int(hold_reason),std::memory_order_relaxed);
                                             if(dx12->bypass_warp) {
+                                                ++sess_tel.hybrid.power_holds[size_t(hold_reason)];
                                                 ++sess_tel.hybrid.slip_bypass;
                                                 window.reset();
                                                 slip.motion.reset();
@@ -9332,6 +9479,68 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     const auto& budget=dx12->slip->budget;
                                     const bool early=st.warp_adaptive?budget.split_for_motion:st.warp_early;
                                     dx12->pack_graphics=dx12->prepare_motion && !early && !budget.quiet;
+                                    const auto degrade_policy=st.ground_taper ? slipstream::Governor::DegradePolicy::Taper :
+                                        st.ground_coast ? slipstream::Governor::DegradePolicy::DirectCoast :
+                                        slipstream::Governor::DegradePolicy::Off;
+                                    if(st.ground) {
+                                        auto& slip=*dx12->slip;
+                                        const auto tick=now_ms();
+                                        const auto stamp=st.power_sample_ms.load();
+                                        const bool hot=st.thermal_guard && thermal_gov.state==overlay_extras::ThermalState::Hot;
+                                        auto plan=(degrade_policy!=slipstream::Governor::DegradePolicy::Off) ?
+                                            slip.governor.plan_degrade(slip.budget,slip.display,st.live_ac,
+                                                st.live_soc_watts,stamp,tick,hot,captured_source_ms-budget.previous_source,
+                                                pipe.next_expected_work_ms.load(),degrade_policy,st.ground_room) :
+                                            slip.governor.plan(slip.budget,slip.display,st.live_ac,
+                                                st.live_soc_watts,stamp,tick,hot,captured_source_ms-budget.previous_source,
+                                                pipe.next_expected_work_ms.load(),st.ground_room);
+                                        slip.last_decision=plan;
+                                        if(degrade_policy==slipstream::Governor::DegradePolicy::Off && st.ground_guard) {
+                                            if(plan.state==slipstream::Governor::Power || slip.display.ticks!=4)
+                                                slip.placement={};
+                                            else if(slip.placement.skip()) {
+                                                ++sess_tel.hybrid.placement_skips;
+                                                plan={slipstream::Governor::Recovery,false,false,plan.economy};
+                                            }
+                                        }
+                                        if(degrade_policy!=slipstream::Governor::DegradePolicy::Off) {
+                                            ++sess_tel.hybrid.degrade_modes[size_t(plan.mode)];
+                                            if(plan.changed_reason!=slipstream::Governor::TrNone) {
+                                                ++sess_tel.hybrid.degrade_transitions;
+                                                ++sess_tel.hybrid.degrade_reasons[size_t(plan.changed_reason)];
+                                            }
+                                            if(plan.recovered_frames>0) {
+                                                ++sess_tel.hybrid.degrade_recover_episodes;
+                                                sess_tel.hybrid.degrade_recover_frames+=uint64_t(plan.recovered_frames);
+                                            }
+                                        }
+                                        ++sess_tel.hybrid.governor_bins[plan.state];
+                                        if(st.ground_fresh) st.ground_fresh_until.store(
+                                            plan.allow_fresh_wait && plan.state==slipstream::Governor::Fill && slip.display.ticks==2 ? tick+20 : 0);
+                                        dx12->bypass_warp=plan.state==slipstream::Governor::Power;
+                                        dx12->prepare_motion=plan.guides;
+                                        dx12->slow_prime=(degrade_policy!=slipstream::Governor::DegradePolicy::Off)
+                                            ? (plan.guides && plan.mode==slipstream::Governor::Recover)
+                                            : (st.ground_room && plan.guides && plan.state==slipstream::Governor::Recovery && slip.display.ticks>=4);
+                                        dx12->prime_motion=plan.guides &&
+                                            ((degrade_policy!=slipstream::Governor::DegradePolicy::Off && plan.mode==slipstream::Governor::Recover) ||
+                                             slip.display.prime(captured_source_ms-budget.previous_source));
+                                        dx12->pack_graphics=plan.fuse;
+                                        st.slip_eco_until.store(plan.economy ? tick+55 : 0);
+                                        if(dx12->bypass_warp) {
+                                            const auto reason=slipstream::Governor::hold(st.live_ac,st.live_soc_watts,stamp,tick,hot);
+                                            const auto recorded=(slip.governor.limited && reason==slipstream::Governor::Rearm)
+                                                ? slipstream::Governor::Rearm : reason;
+                                            st.framewarp_power_hold.store(int(recorded),std::memory_order_relaxed);
+                                            ++sess_tel.hybrid.power_holds[size_t(reason)];
+                                            ++sess_tel.hybrid.slip_bypass;
+                                            slip.display.reset();
+                                            slip.motion.reset();
+                                            slip.budget.previous_source=0;
+                                        } else {
+                                            st.framewarp_power_hold.store(int(slipstream::Governor::Ready),std::memory_order_relaxed);
+                                        }
+                                    }
                                     if(!dx12->pack_graphics) dx12->split_proxy=true;
                                 }
                                 if(!gpu->capture(src_tex.Get(),t_frame0,capture_lead,&borrowed,captured_source_ms)) {
@@ -9741,7 +9950,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const int count=hex.is_unified ? (engine.working(dispatched_preset).is_2x ? 2 : 1) : passes;
                         if (frame_is_hdr) {
                             lens_bgra_scratch.resize(size_t(ch) * size_t(cw) * 4u);
-                            hexen_hdr::tonemap_rgba16f_to_bgra8_srgb_neon(
+                            hexen_hdr::tonemap_lens(pool,
                                 dst_bgra.data(), dst_pitch, lens_bgra_scratch.data(), cw * 4, cw, ch, hdr_params.inv_white_scale);
                             st.lens_feed.publish(lens_bgra_scratch,cw,ch,tr.screen_x,tr.screen_y,count,boost);
                         } else {
@@ -9857,7 +10066,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         auto select_hybrid=[&](bool late) {
                             auto& hs=sess_tel.hybrid;
                             update_interval=gpu->cadence.interval;
-                            bool send=gpu->ready && !gpu->offered && !gpu->worker_owned;
+                            bool send=gpu->ready && !gpu->offered && !gpu->worker_owned &&
+                                      st.allow_thermal_cadence(gpu->last, resubmit_aborted);
                             double sample=0, period=0, remaining=0;
                             const bool phase_active=st.refresh_lock && dx12_chain && (overlap || st.all_slot_waits);
                             if (phase_active && t_frame0-last_phase_sample>=250) {
@@ -9956,7 +10166,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double early_selection=late_select && st.capture_clock ? now_ms() : 0;
                         if (gpu_frame) {
                             if(!late_select) select_hybrid(false);
-                            else if(cadence_select && gpu->ready && !gpu->offered && !gpu->worker_owned) {
+                            else if(cadence_select && gpu->ready && !gpu->offered && !gpu->worker_owned &&
+                                    st.allow_thermal_cadence(gpu->last, resubmit_aborted)) {
                                 // The capture thread already advanced EffectClock for this pair.
                                 // Keep its offer early. Only taking the result moves past acquisition.
                                 {
@@ -9981,7 +10192,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ++sess_tel.host_steps;
                                 if (defer) ++sess_tel.host_deferred;
                             } else if (!reduced && pipe.host_rate.clock.previous) pipe.host_rate.reset();
-                            const bool micro_activity_skip_submit = !resubmit_aborted && (defer || (!reduced &&
+                            const bool micro_activity_skip_submit = !resubmit_aborted && (defer ||
+                                !st.allow_thermal_cadence(t_frame0, false) ||
+                                (!reduced &&
                                 !pixels_unchanged && sig_changed_samples > 0 &&
                                 (sig_changed_samples * 125 < total_sig_samples) && sig_max_diff <= 28 &&
                                 st.thermal_guard.load(std::memory_order_relaxed) &&
@@ -10203,7 +10416,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 std::rethrow_exception(e);
                             }
                             uint64_t submitted_seq = pipe.pending_seq;
-                            if (!quiescent_drain_only) {
+                            if (!quiescent_drain_only && st.allow_thermal_cadence(t_frame0, resubmit_aborted)) {
                                 pipe.pause_req = false;
                                 pipe.pending_proxy.swap(pipe.disp_proxy_scratch);
                                 if (hex.is_unified) {
@@ -10467,6 +10680,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             };
                             const bool mark_gate=st.gate_ms>=0 && async_readback && readback.stall &&
                                 (!st.gate_pressure || readbacks.limited()) && readbacks.allow_upload(st.gate_load);
+                            uint64_t ov_slot_done = 0;
+                            double ov_src_ms = 0.0;
                             {
                                 ComPtr<ID3D11Texture2D> back;
 #ifdef HEXEN_SCANOUT_LAB
@@ -10487,6 +10702,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             0,0,0,0,0,0,0,0,gpu->grid1_w,gpu->grid1_h,gpu->grid2_w,gpu->grid2_h,0,0,{}};
                                         vk->render(input,nullptr,nullptr,0);
                                     } else finish_hybrid(back.Get());
+                                    ov_slot_done = borrowed.slot ? borrowed.slot->done : (dx12 ? dx12->serial : 0);
+                                    ov_src_ms = gpu->sampled_at;
                                     if(borrowed.owner && dx12 && dx12->slip && !dx12->split_proxy)
                                         ++sess_tel.hybrid.slip_fused;
                                     hold_slip=borrowed.owner && dx12 && dx12->slip && !dx12->bypass_warp && !dx12->camera_shadow && first_present_committed &&
@@ -10614,6 +10831,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             admission.presented();
                             const double tp1_chk = now_ms();
+                            if (phr == S_OK && sess_enabled && overlap && dx12_chain && dx12 && gpu_frame && !vk &&
+                                ov_src_ms > 0.0 && ov_slot_done > 0) {
+                                double p_ms = 0.0, r_ms = 0.0;
+                                const bool have_vb = query_dcomp_vblank(p_ms, r_ms);
+                                ov_shadow = {};
+                                ov_shadow.active = true;
+                                ov_shadow.source_ms = ov_src_ms;
+                                ov_shadow.present_ms = tp1_chk;
+                                ov_shadow.slot_done = ov_slot_done;
+                                ov_shadow.period_ms = have_vb ? p_ms : 0.0;
+                                ov_shadow.next_refresh_ms = have_vb ? (tp1_chk + r_ms) : 0.0;
+                                pipe.arm_overlap_shadow(dx12->completed.Get(), ov_src_ms, ov_slot_done);
+                            }
                             if (phr==S_OK && st.gate_hybrid && async_readback && first_present_committed)
                                 readbacks.refresh_budget.observe_gap(tp1_chk-last_present_wall_ms,
                                     !use_latched_staging_only,sess_tel.readbacks);
@@ -10798,12 +11028,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     const int prev_ts = st.thermal_state.exchange(int(td.state), std::memory_order_relaxed);
                                     st.thermal_share_cpu.store(td.want_share_cpu, std::memory_order_relaxed);
                                     st.thermal_cap_hz.store(td.cap_npu_hz, std::memory_order_relaxed);
+                                    st.thermal_stride.store(td.cap_frame_stride, std::memory_order_relaxed);
                                     st.thermal_poll_us.store(td.recommended_poll_us, std::memory_order_relaxed);
                                     hex.set_async_duty_mode(td.want_duty_cycle);
                                     if (prev_ts != int(td.state) && td.state != overlay_extras::ThermalState::Cool) {
+                                        const bool cad = st.thermal_cadence.load(std::memory_order_relaxed);
                                         st.set_toast(td.state == overlay_extras::ThermalState::Hot
-                                            ? "Thermal guard: Hot (45 Hz NPU + Duty)"
-                                            : "Thermal guard: Warm (60 Hz NPU + Duty)");
+                                            ? (cad ? "Thermal guard: Hot (1/2 frames + Duty)" : "Thermal guard: Hot (45 Hz NPU + Duty)")
+                                            : (cad ? "Thermal guard: Warm (1/1 frames + Duty)" : "Thermal guard: Warm (60 Hz NPU + Duty)"));
                                     }
                                 }
                             }
@@ -10858,6 +11090,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 slip.budget.previous_source=captured_source_ms;
                                 double period=0,remaining=0;
                                 if(!query_dcomp_vblank(period,remaining)) return;
+                                const auto degrade_policy=st.ground_taper ? slipstream::Governor::DegradePolicy::Taper :
+                                    st.ground_coast ? slipstream::Governor::DegradePolicy::DirectCoast :
+                                    slipstream::Governor::DegradePolicy::Off;
                                 auto& window=slip.display;
                                 bool opportunity=true;
                                 UINT real_id=0;
@@ -10868,8 +11103,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     DXGI_FRAME_STATISTICS feedback{};
                                     const bool valid=swapchain->GetLastPresentCount(&submitted)==S_OK &&
                                         swapchain->GetFrameStatistics(&feedback)==S_OK;
+                                    if((st.ground_guard || degrade_policy!=slipstream::Governor::DegradePolicy::Off) && valid) {
+                                        const auto g=slip.placement.observe(feedback.PresentCount,feedback.PresentRefreshCount);
+                                        stats.placement_grade(g);
+                                        if(degrade_policy!=slipstream::Governor::DegradePolicy::Off)
+                                            slip.governor.note_placement(g);
+                                    }
+                                    const double sync_ms=(degrade_policy!=slipstream::Governor::DegradePolicy::Off &&
+                                        valid && feedback.SyncQPCTime.QuadPart>0) ? qpc_to_ms(feedback.SyncQPCTime.QuadPart) : 0.0;
                                     const auto reason=window.observe(tp1,dt,period,valid,
-                                        feedback.PresentCount,feedback.PresentRefreshCount,!dx12->player_warp);
+                                        feedback.PresentCount,feedback.PresentRefreshCount,!dx12->player_warp,
+                                        st.ground_recover && !dx12->player_warp && (window.rejoining || !slip.budget.quiet),
+                                        st.ground_room,sync_ms);
+                                    if(degrade_policy!=slipstream::Governor::DegradePolicy::Off && slip.governor.note_real_delay(window))
+                                        ++stats.degrade_missed_real;
+                                    if(window.rejoining && !window.steady) {
+                                        ++stats.rejoined;
+                                        slip.motion.reset();
+                                    }
                                     window.submitted(submitted,tp1);
                                     real_id=submitted;
                                     ++stats.slip_window[size_t(reason)];
@@ -10880,28 +11131,49 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(govern) {
                                     double stamp=st.power_sample_ms.load();
                                     double watts=stamp>0 && tp1-stamp<3000 ? st.live_soc_watts.load() : -1;
-                                    if(dx12->player_warp && (st.live_ac!=1 || !(watts>0) ||
-                                       period<8.2 || period>8.5 || !st.framewarp_enabled)) {
+                                    if((dx12->player_warp || st.ground) && (st.live_ac!=1 || !(watts>0) ||
+                                       period<8.2 || period>8.5 || (dx12->player_warp && !st.framewarp_enabled))) {
                                         slip.motion.reset();
                                         window.reset();
                                         return;
                                     }
                                     const bool hot=st.thermal_guard && thermal_gov.state==overlay_extras::ThermalState::Hot;
-                                    stats.slip_power+=hot || watts>=45;
+                                    bool soft_power_ok=false;
+                                    if(dx12->player_warp || st.ground) {
+                                        slipstream::Governor::Hold hold_reason=slipstream::Governor::Ready;
+                                        const bool power_bad=slip.governor.power_gate.bypass(
+                                            budget,st.live_ac,watts,stamp,tp1,hot,&hold_reason);
+                                        st.framewarp_power_hold.store(int(hold_reason),std::memory_order_relaxed);
+                                        if(power_bad) {
+                                            ++stats.slip_power;
+                                            slip.motion.reset();
+                                            window.reset();
+                                            return;
+                                        }
+                                        soft_power_ok=true;
+                                    } else {
+                                        stats.slip_power+=hot || watts>=slipstream::PowerGate::kOffWatts;
+                                    }
                                     stats.slip_period+=period<=0 || dt<1.85*period || dt>60;
                                     stats.slip_age+=tp1-t_frame0>std::min(.35*dt,period);
-                                    budget.observe(dt,pipe.next_expected_work_ms.load(),period,tp1-t_frame0,hot,watts);
+                                    budget.observe(dt,pipe.next_expected_work_ms.load(),period,tp1-t_frame0,hot,watts,soft_power_ok);
                                     if(st.warp_adaptive) budget.cadence(dt);
                                     // Inference slack is independent of the optional draw.
                                     // Keep idle CPU polling low even while fills cool down.
-                                    st.slip_eco_until.store(budget.economy && (!budget.quiet || st.warp_adaptive)?tp1+100:0);
-                                    stats.slip_eco+=budget.economy;
+                                    if(!st.ground) st.slip_eco_until.store(budget.economy && (!budget.quiet || st.warp_adaptive)?tp1+100:0);
+                                    else if(budget.quiet || !budget.economy) st.slip_eco_until.store(0);
+                                    stats.slip_eco+=st.slip_eco_until.load()>tp1;
                                     if(budget.quiet) {
                                         ++stats.slip_quiet;
                                         if(!st.warp_adaptive || !budget.recovering()) slip.motion.reset();
                                         return;
                                     }
                                 }
+                                if(degrade_policy!=slipstream::Governor::DegradePolicy::Off && !slip.last_decision.allow_fill) {
+                                    if(slip.last_decision.mode==slipstream::Governor::Coast) slip.motion.reset();
+                                    return;
+                                }
+                                if(slot.slow_prime || (slot.prime_motion && window.rejoining)) return;
                                 if(!opportunity || !dx12->prepare_motion) {
                                     slip.motion.reset();
                                     return;
@@ -10909,7 +11181,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const bool paced=dt>=1.85*period && dt<=60;
                                 // Do not wait for a first-frame guide during overload.
                                 if(govern && !paced) return;
-                                const double due=st.warp_forecast ? window.target(t_frame0,tp1,dt) :
+                                const bool advance=st.ground_advance && window.ticks==4 && st.live_soc_watts.load()>=32;
+                                const double due=st.warp_forecast ? window.target(t_frame0,tp1,dt,st.ground,advance) :
                                     paced ? slipstream::deadline(t_frame0,tp1,dt,period) :
                                     t_frame0+std::min(8.,period);
                                 // Give the real input priority, including during our
@@ -10971,7 +11244,33 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(!scored) score();
                                 if(!prediction.packed() || !paced) return;
                                 ++stats.slip_supported;
-                                if(st.slip_mode==1 || newer(DWORD(std::max(0.,due-now_ms())))) return;
+                                if(st.slip_mode==1) return;
+                                if(st.ground_clock && (window.ticks==2 || advance)) {
+                                    // One interruptible wait. New WGC input wins a tie, and
+                                    // no timer is armed for a rejected prediction.
+                                    auto& timer=slip.midpoint_timer;
+                                    if(!timer) timer=CreateWaitableTimerExW(nullptr,nullptr,
+                                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_MODIFY_STATE|SYNCHRONIZE);
+                                    const double left=due-now_ms();
+                                    if(left>0) {
+                                        LARGE_INTEGER when{};
+                                        when.QuadPart=-std::max<LONGLONG>(1,LONGLONG(left*10000));
+                                        if(!timer || !SetWaitableTimer(timer,&when,0,nullptr,nullptr,FALSE)) {
+                                            ++stats.slip_busy;
+                                            return;
+                                        }
+                                        HANDLE handles[]={wgc.signal->handle,timer};
+                                        const DWORD outcome=WaitForMultipleObjects(2,handles,FALSE,DWORD(left)+2);
+                                        if(outcome!=WAIT_OBJECT_0+1) {
+                                            CancelWaitableTimer(timer);
+                                            if(outcome==WAIT_OBJECT_0) {
+                                                SetEvent(handles[0]);
+                                                ++stats.slip_source;
+                                            } else ++stats.slip_busy;
+                                            return;
+                                        }
+                                    }
+                                } else if(newer(DWORD(std::max(0.,due-now_ms())))) return;
                                 // Millisecond waits truncate. An early optional submission
                                 // can displace the preceding real frame at the compositor.
                                 if(st.warp_forecast && window.ticks==2) {
@@ -10979,11 +11278,59 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(now_ms()<earliest && (newer(1) || now_ms()<earliest)) return;
                                 }
                                 // The forecast controls preparation. The final decision
-                                // needs evidence that the real Present reached a refresh.
+                                // requires confirmation unless explicitly testing the two-tick forecast.
+                                UINT real_refresh=0;
                                 if(st.warp_forecast) {
                                     DXGI_FRAME_STATISTICS shown{};
-                                    if(swapchain->GetFrameStatistics(&shown)!=S_OK || shown.PresentCount!=real_id) {
+                                    const bool known=swapchain->GetFrameStatistics(&shown)==S_OK;
+                                    if((st.ground_guard || degrade_policy!=slipstream::Governor::DegradePolicy::Off) && known) {
+                                        real_refresh=shown.PresentRefreshCount;
+                                        const auto g=slip.placement.observe(shown.PresentCount,real_refresh);
+                                        stats.placement_grade(g);
+                                        if(degrade_policy!=slipstream::Governor::DegradePolicy::Off)
+                                            slip.governor.note_placement(g);
+                                        if(st.ground_guard && slip.placement.cooldown) return;
+                                    }
+                                    if(!known || shown.PresentCount!=real_id) {
                                         ++stats.slip_unconfirmed;
+                                        if(!known || !st.warp_reserve || !window.reserve(real_id,shown.PresentCount,now_ms())) {
+                                            stats.predictive_reject+=st.warp_reserve;
+                                            if(st.ground) {
+                                                if(degrade_policy!=slipstream::Governor::DegradePolicy::Off) {
+                                                    ++slip.governor.rejected_work;
+                                                    ++stats.degrade_rejected;
+                                                }
+                                                slip.governor.refused(budget);
+                                            }
+                                            return;
+                                        }
+                                        ++stats.reserved;
+                                    }
+                                }
+                                if(st.ground) {
+                                    const auto& field=slip.field;
+                                    const bool uniform=field.uniform(prediction.packed());
+                                    const bool separate=!uniform && field.separate(prediction.packed());
+                                    const bool vertical=st.warp_cubic && std::any_of(field.shifts.begin(),
+                                        field.shifts.begin()+15,[](uint32_t v){return (v>>16)!=0;});
+                                    if(degrade_policy!=slipstream::Governor::DegradePolicy::Off && slip.last_decision.fast_only &&
+                                       ((!uniform && !separate) || st.warp_cubic)) {
+                                        ++slip.governor.rejected_work;
+                                        ++stats.degrade_rejected;
+                                        ++stats.cost_veto;
+                                        return;
+                                    }
+                                    const double interval=std::min(dt,window.ticks*period);
+                                    const double margin=(degrade_policy!=slipstream::Governor::DegradePolicy::Off)
+                                        ? slip.governor.dynamic_queue_margin(window) : 0.0;
+                                    if(!slip.governor.can_finish(now_ms()-t_frame0,interval,uniform,st.warp_cubic,
+                                                               vertical,separate,margin)) {
+                                        ++stats.cost_veto;
+                                        if(degrade_policy!=slipstream::Governor::DegradePolicy::Off) {
+                                            ++slip.governor.rejected_work;
+                                            ++stats.degrade_rejected;
+                                        }
+                                        slip.governor.refused(budget);
                                         return;
                                     }
                                 }
@@ -10993,6 +11340,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     return;
                                 }
                                 if(newer(0) || !proxy_eligible() || st.stop || st.split_mode.load()!=0) return;
+                                if(st.ground_room || degrade_policy!=slipstream::Governor::DegradePolicy::Off) {
+                                    // Power can change while waiting for the next refresh.
+                                    const auto stamp=st.power_sample_ms.load();
+                                    const double watts=st.live_soc_watts.load();
+                                    const bool hot=st.thermal_guard && thermal_gov.state==overlay_extras::ThermalState::Hot;
+                                    slipstream::Governor::Hold hold_reason=slipstream::Governor::Ready;
+                                    if(slip.governor.power_gate.bypass(budget,st.live_ac,watts,stamp,now_ms(),hot,&hold_reason)) {
+                                        st.framewarp_power_hold.store(int(hold_reason),std::memory_order_relaxed);
+                                        ++stats.slip_power;
+                                        if(degrade_policy!=slipstream::Governor::DegradePolicy::Off) {
+                                            ++slip.governor.rejected_work;
+                                            ++stats.degrade_rejected;
+                                        }
+                                        slip.motion.reset();
+                                        return;
+                                    }
+                                }
                                 dx12->fill(swapchain.Get(),slot,prediction.packed());
                                 LARGE_INTEGER a{},b{};
                                 QueryPerformanceCounter(&a);
@@ -11002,12 +11366,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 hr_check(result,"Slipstream Present");
                                 if(result==S_OK) {
                                     budget.success();
+                                    slip.governor.refusals=0;
                                     if(dx12->player_warp) st.last_warp_ms=now_ms();
                                     if(st.warp_forecast) {
                                         UINT id=0;
                                         // Fills commonly retire during the following capture. Only
                                         // real-draw backlog predicts a lost refresh here.
-                                        if(swapchain->GetLastPresentCount(&id)==S_OK) window.submitted(id,now_ms());
+                                        if(swapchain->GetLastPresentCount(&id)==S_OK) {
+                                            window.submitted(id,now_ms(),true);
+                                            if((st.ground_guard || degrade_policy!=slipstream::Governor::DegradePolicy::Off) &&
+                                               window.ticks==4 && id==real_id+1u)
+                                                slip.placement.arm(id,real_refresh);
+                                        }
                                     }
                                     if(st.capture_clock && stats.slip_calls.size()<90000)
                                         stats.slip_calls.push_back({a.QuadPart,b.QuadPart});
@@ -17589,6 +17959,7 @@ int wmain(int argc, wchar_t** argv) {
     float hdr_white_nits_override = 0.0f;
     float nr_tone = 1.0f, nr_structure = 1.0f, nr_style = 0.0f;
     bool thermal_guard = true;
+    bool thermal_cadence = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -17596,7 +17967,11 @@ int wmain(int argc, wchar_t** argv) {
     bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
     int slip_mode=0;
     bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
-    bool soc_governor=false;
+    bool soc_governor=false, warp_reserve=false, ground=false, warp_cubic=false;
+    bool ground_clock=false;
+    bool ground_fresh=false;
+    bool ground_recover=false,ground_room=false,ground_advance=false,ground_guard=false;
+    bool ground_taper=false,ground_coast=false;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
@@ -17832,6 +18207,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--start-on") { start_on = true; explicit_start = true; }
             else if (arg == L"--thermal-guard") thermal_guard = true;
             else if (arg == L"--no-thermal-guard") thermal_guard = false;
+            else if (arg == L"--thermal-cadence") thermal_cadence = true;
+            else if (arg == L"--no-thermal-cadence") thermal_cadence = false;
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -18099,6 +18476,17 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-warp-early") warp_early=true;
             else if (arg == L"--dx12-warp-adaptive") warp_adaptive=true;
             else if (arg == L"--dx12-warp-forecast") warp_forecast=true;
+            else if (arg == L"--dx12-warp-reserve") warp_reserve=true;
+            else if (arg == L"--ground-effect") ground=true;
+            else if (arg == L"--ground-clock") ground_clock=true;
+            else if (arg == L"--ground-fresh") ground_fresh=true;
+            else if (arg == L"--ground-recover") ground_recover=true;
+            else if (arg == L"--ground-room") ground_room=true;
+            else if (arg == L"--ground-advance") ground_advance=true;
+            else if (arg == L"--ground-guard") ground_guard=true;
+            else if (arg == L"--ground-taper") ground_taper=true;
+            else if (arg == L"--ground-coast") ground_coast=true;
+            else if (arg == L"--dx12-warp-cubic") warp_cubic=true;
             else if (arg == L"--soc-governor") soc_governor=true;
             else if (arg == L"--dx12-grid-ring") dx12_grid_ring=true;
             else if (arg == L"--dx12-host-grid") dx12_host_grid=true;
@@ -18641,6 +19029,9 @@ int wmain(int argc, wchar_t** argv) {
         st.adaptive_share_cpu = share_cpu == 2;
         if (share_cpu == 0) st.auto_prism_share.store(false);
         st.thermal_guard.store(thermal_guard);
+        st.thermal_cadence.store(thermal_cadence);
+        st.thermal_stride.store(1);
+        st.thermal_cadence_gate.reset();
         st.partition_cut_abort.store(partition_cut_abort);
         st.include_lab_models = include_lab_models;
         st.show_all_presets = show_all_presets;
@@ -18689,6 +19080,17 @@ int wmain(int argc, wchar_t** argv) {
         st.warp_adaptive=warp_adaptive;
         st.warp_forecast=warp_forecast;
         st.soc_governor=soc_governor;
+        st.warp_reserve=warp_reserve;
+        st.ground=ground;
+        st.ground_clock=ground_clock;
+        st.ground_fresh=ground_fresh;
+        st.ground_recover=ground_recover;
+        st.ground_room=ground_room;
+        st.ground_advance=ground_advance;
+        st.ground_guard=ground_guard;
+        st.ground_taper=ground_taper;
+        st.ground_coast=ground_coast;
+        st.warp_cubic=warp_cubic;
         st.dx12_grid_ring = dx12_grid_ring || dx12_host_grid;
         st.dx12_host_grid = dx12_host_grid;
         st.dx12_discard = dx12_discard;
@@ -18909,6 +19311,20 @@ int wmain(int argc, wchar_t** argv) {
         if (slip_mode && (!st.release_overlap || !st.dx12_area_proxy || !async_events ||
                           session_seconds>90 || session_seconds<=0 || !st.dx12_grid_ring))
             throw std::runtime_error("DX12 warp needs timed Overlap, --async-events and --dx12-grid-ring");
+        if (ground_clock && !ground) throw std::runtime_error("Ground clock requires Ground Effect");
+        if (ground_fresh && !ground_clock) throw std::runtime_error("Fresh input trial requires Ground clock");
+        if (ground_taper && ground_coast) throw std::runtime_error("Choose one graceful degradation schedule");
+        if ((ground_taper || ground_coast) && !ground_recover)
+            throw std::runtime_error("Graceful degradation requires recovery");
+        if ((ground_taper || ground_coast) && (ground_guard || ground_room || ground_advance))
+            throw std::runtime_error("Graceful degradation replaces guard/room/advance trials");
+        if (ground_guard && !ground_room) throw std::runtime_error("Placement guard requires headroom trial");
+        if (ground_advance && !ground_room) throw std::runtime_error("Early slot requires headroom trial");
+        if (ground_room && !ground_recover) throw std::runtime_error("Headroom trial requires recovery");
+        if (ground_recover && !ground_fresh) throw std::runtime_error("Recovery trial requires fresh input policy");
+        if (st.warp_cubic && !ground) throw std::runtime_error("Cubic requires Ground Effect");
+        if ((ground && !warp_reserve) || (warp_reserve && !warp_forecast))
+            throw std::runtime_error("Ground Effect needs predictive DX12 forecast");
         if (warp_forecast && !warp_adaptive) throw std::runtime_error("Forecast needs adaptive motion");
         if (warp_adaptive && !warp_early) throw std::runtime_error("Adaptive motion needs early motion");
         if (warp_early && (!warp_camera || !soc_governor || slip_mode!=2))
@@ -19184,10 +19600,25 @@ int wmain(int argc, wchar_t** argv) {
             hooks.framewarp_status=[&st]() -> std::string {
                 if(!st.overlap_active || !st.local_motion) return "Needs HDR window, Overlap and Local motion";
                 if(!st.framewarp_configured) return "Needs B 320 → 384, Full, 2880 × 1800";
-                if(st.live_ac!=1) return "Waiting for AC power";
-                if(st.live_soc_watts>=45) return "Paused to limit power";
-                if(!(st.live_soc_watts>0) || now_ms()-st.power_sample_ms>3000)
-                    return "Waiting for SoC power reading";
+                const double stamp=st.power_sample_ms.load();
+                const double watts=st.live_soc_watts.load();
+                const bool hot=st.thermal_guard && st.thermal_state.load()==int(overlay_extras::ThermalState::Hot);
+                using Guard=slipstream::Governor;
+                const int latched=st.framewarp_power_hold.load(std::memory_order_relaxed);
+                Guard::Hold h=Guard::hold(st.live_ac,watts,stamp,now_ms(),hot);
+                if(latched>=0 && latched<int(Guard::Ready)) {
+                    if(h==Guard::Rearm) h=Guard::Hold(latched);
+                } else if(h==Guard::Rearm) {
+                    h=Guard::Ready;
+                }
+                switch(h) {
+                case Guard::Supply: return "Waiting for AC power";
+                case Guard::Telemetry: return "Waiting for SoC power reading";
+                case Guard::Thermal: return "Paused by thermal guard";
+                case Guard::Ceiling: return "Paused at 45 W SoC limit";
+                case Guard::Rearm: return "Cooling below 42 W";
+                case Guard::Ready: break;
+                }
                 if(st.last_warp_ms.load()>now_ms()-500) return "Filling spare refreshes";
                 return "Needs a steady 30 FPS pan at 120 Hz";
             };
