@@ -13,7 +13,7 @@ SOURCE=LAB/"coop_window.exe"
 POLICIES=("off","observe","limit","adaptive","align","local")
 ROUTES={"off-three":"dx12-three","off-vk":"zero-compute","adaptive-vk":"zero-compute"}
 TRIALS=(*POLICIES,*ROUTES,"local-eco","local-phase","align-eco","align-phase","adaptive-eco","adaptive-phase","off-eco",
-        "local-cap5","local-idskip","local-uma","local-ring","local-host-grid","local-slack","local-slipstream","local-p1-combo")
+        "local-cap5","local-idskip","local-uma","local-ring","local-host-grid","local-discard","local-host-grid-discard","local-slack","local-slipstream","local-p1-combo")
 
 
 def check_lease(row,policy,max_cap=3.8):

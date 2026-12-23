@@ -19,7 +19,9 @@ using Microsoft::WRL::ComPtr;
 #include "hybrid_shader.hpp"
 #define HEXEN_DX12_REPLAY
 #include "dx12_hybrid.hpp"
+#include <algorithm>
 #include <cmath>
+#include <sstream>
 struct Settings {
     int width, height, out_width, out_height, action, hdr;
     float white;
@@ -29,7 +31,7 @@ struct Pose {
     float x, y, gain, age;
     int cx, cy, lock, regional;
 };
-int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false) {
+int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false,bool discard=false) {
     auto check = Dx12Hybrid::check;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -46,14 +48,16 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     check(a->GetParent(IID_PPV_ARGS(&factory)), "factory");
     const bool compact_g2_only = uma_proxy && !alternate;
     auto compile = [uma_proxy, compact_g2_only](const char *entry, const char *profile) {
-        D3D_SHADER_MACRO defs[] = {{"HEXEN_LIVE", "1"}, {"HEXEN_REPLAY_WARP", "1"},
-                                  {profile[0]=='c'?"HEXEN_COMPUTE_PROXY":nullptr,"1"},
-                                  {(profile[0]=='c' && uma_proxy)?"HEXEN_UMA_PROXY":nullptr,"1"},
-                                  {(profile[0]=='c' && compact_g2_only)?"HEXEN_COMPACT_G2_ONLY":nullptr,"1"},
-                                  {nullptr, nullptr}};
+        std::vector<D3D_SHADER_MACRO> defs;
+        defs.push_back({"HEXEN_LIVE", "1"});
+        defs.push_back({"HEXEN_REPLAY_WARP", "1"});
+        if (profile[0] == 'c') defs.push_back({"HEXEN_COMPUTE_PROXY", "1"});
+        if (profile[0] == 'c' && uma_proxy) defs.push_back({"HEXEN_UMA_PROXY", "1"});
+        if (profile[0] == 'c' && compact_g2_only) defs.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
+        defs.push_back({nullptr, nullptr});
         ComPtr<ID3DBlob> code, err;
         Dx12Hybrid::check(
-            D3DCompile(hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defs, nullptr, entry,
+            D3DCompile(hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defs.data(), nullptr, entry,
                        profile, D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err),
             "shader");
         return code;
@@ -68,7 +72,7 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     hexen::ProxyRouter::Stats balance;
     Dx12Hybrid gpu(a.Get(), d.Get(), ctx.Get(), w, h, vs.Get(), ps.Get(),queue.Get(),false,isolate,cs.Get(),
                    alternate?&balance:nullptr,finish.Get(),320,192,384,224,Dx12Hybrid::kGridFmt,final_ps.Get(),
-                   uma_proxy,grid_ring,host_grid);
+                   uma_proxy,grid_ring,host_grid,discard);
     if (grid_ring && !gpu.grid_ring) return 30;
     if (host_grid) std::printf("  host_grid_fallback=%d\n", int(gpu.host_grid_fallback));
     gpu.pack_graphics=pack;
@@ -266,12 +270,13 @@ int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool 
     ComPtr<IDXGIFactory2> factory;
     check(a->GetParent(IID_PPV_ARGS(&factory)), "factory");
     auto compile = [](const char *entry, const char *profile) {
-        D3D_SHADER_MACRO defs[] = {{"HEXEN_LIVE", "1"},
-                                  {profile[0] == 'c' ? "HEXEN_COMPUTE_PROXY" : nullptr, "1"},
-                                  {nullptr, nullptr}};
+        std::vector<D3D_SHADER_MACRO> defs;
+        defs.push_back({"HEXEN_LIVE", "1"});
+        if (profile[0] == 'c') defs.push_back({"HEXEN_COMPUTE_PROXY", "1"});
+        defs.push_back({nullptr, nullptr});
         ComPtr<ID3DBlob> code, err;
         Dx12Hybrid::check(
-            D3DCompile(hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defs, nullptr, entry,
+            D3DCompile(hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defs.data(), nullptr, entry,
                        profile, D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err),
             "variant shader");
         return code;
@@ -446,6 +451,8 @@ int main() try {
     if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,false)) return rc;
     puts("11on12 host grid");
     if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,true)) return rc;
+    puts("11on12 host grid + discard");
+    if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,true,true)) return rc;
     puts("11on12 uma proxy + grid ring + compute resolve");
     if (int rc=replay(true,expected,false,true,false,true,false,false,false,true,true,false)) return rc;
     puts("1x_448 HDR compute + split 1");
@@ -457,7 +464,550 @@ int main() try {
     puts("1x_384 SDR BGRA8 compute + split 1");
     if (int rc=check_variant(0,0,384,224,DXGI_FORMAT_B8G8R8A8_UNORM,true,1)) return rc;
     puts("2x_320_384 SDR BGRA8 graphics + split 4");
-    return check_variant(320,192,384,224,DXGI_FORMAT_B8G8R8A8_UNORM,false,4);
+    if (int rc=check_variant(320,192,384,224,DXGI_FORMAT_B8G8R8A8_UNORM,false,4)) return rc;
+
+    auto percept_cpu = [](double v, double white) -> double {
+        double x = std::max(0.0, v / white);
+        double t = std::min(x, 1.0 - 0.0625 / std::max(x - 0.5, 0.25));
+        return std::min(12.92 * t, 1.138 * std::sqrt(t) - 0.138 * t);
+    };
+    auto aspect_fit = [](int sw, int sh, int gw, int gh) {
+        int sx = int(std::llround(double(sw) * double(gh) / double(sh)));
+        int sy = int(std::llround(double(sh) * double(gw) / double(sw)));
+        int fw = std::max(16, std::min(gw, sx));
+        int fh = std::max(16, std::min(gh, sy));
+        return std::pair<int, int>{fw, fh};
+    };
+    auto compile_custom = [](const std::string& src_code, const char* entry, const char* profile,
+                             bool uma_proxy, bool area_proxy, bool wide_refine) {
+        std::vector<D3D_SHADER_MACRO> defs;
+        defs.push_back({"HEXEN_LIVE", "1"});
+        if (profile[0] == 'c') defs.push_back({"HEXEN_COMPUTE_PROXY", "1"});
+        if (profile[0] == 'c' && uma_proxy) defs.push_back({"HEXEN_UMA_PROXY", "1"});
+        if (area_proxy) defs.push_back({"HEXEN_AREA_PROXY", "1"});
+        if (wide_refine) defs.push_back({"HEXEN_WIDE_REFINE", "1"});
+        defs.push_back({nullptr, nullptr});
+        ComPtr<ID3DBlob> code, err;
+        HRESULT hr = D3DCompile(src_code.data(), src_code.size(), nullptr, defs.data(), nullptr, entry,
+                                profile, D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+        if (FAILED(hr) && err) throw std::runtime_error(static_cast<const char*>(err->GetBufferPointer()));
+        Dx12Hybrid::check(hr, "custom shader");
+        return code;
+    };
+    auto read_flow_2d = [](Dx12Hybrid& gpu, UINT slot) {
+        const UINT fw = gpu.flow_w, fh = gpu.flow_h;
+        const UINT f_pitch = (fw * 8u + 255u) & ~255u;
+        BYTE* ptr = nullptr;
+        auto rb = gpu.buffer(f_pitch * fh, false, &ptr);
+        auto& s = gpu.ring[slot];
+        Dx12Hybrid::check(s.allocator->Reset(), "flow rb alloc");
+        Dx12Hybrid::check(s.list->Reset(s.allocator.Get(), nullptr), "flow rb list");
+        Dx12Hybrid::barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        auto src_l = Dx12Hybrid::location(s.flow.Get()), dst_l = Dx12Hybrid::location(rb.Get(), fw, fh, f_pitch);
+        s.list->CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, nullptr);
+        Dx12Hybrid::barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Dx12Hybrid::check(s.list->Close(), "flow rb close");
+        ID3D12CommandList* lists[] = {s.list.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        Dx12Hybrid::check(gpu.queue->Signal(gpu.completed.Get(), ++gpu.serial), "flow rb sig");
+        auto until = GetTickCount64() + 3000;
+        while (gpu.retired() < gpu.serial && GetTickCount64() < until) Sleep(1);
+        if (gpu.retired() < gpu.serial) throw std::runtime_error("flow readback timeout");
+        std::vector<__fp16> out(size_t(fw) * fh * 4);
+        for (UINT y = 0; y < fh; ++y)
+            std::memcpy(out.data() + size_t(y) * fw * 4, ptr + size_t(y) * f_pitch, fw * 8);
+        return out;
+    };
+
+    // 1. Area-proxy accuracy, non-zero WGC crop origin, WCG/HDR/Nyquist suppression, UMA, compute<->gfx & BGRA8 SDR
+    const std::string shader_src(hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1);
+    {
+        auto check = Dx12Hybrid::check;
+        ComPtr<ID3D11Device> d;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<ID3D12CommandQueue> queue;
+        Dx12Hybrid::create_capture(d, ctx, queue);
+        ComPtr<IDXGIDevice> dx;
+        check(d.As(&dx), "area dxgi");
+        ComPtr<IDXGIAdapter> a;
+        check(dx->GetAdapter(&a), "area adapter");
+
+        constexpr UINT crop_w = 801, crop_h = 511, tex_w = 848, tex_h = 544, ox = 17, oy = 13;
+        constexpr float white = 2.0f;
+        std::vector<__fp16> tex_hdr(size_t(tex_w) * tex_h * 4);
+        std::vector<float> crop_f32(size_t(crop_w) * crop_h * 3);
+        for (UINT y = 0; y < tex_h; ++y) {
+            for (UINT x = 0; x < tex_w; ++x) {
+                const size_t idx = (size_t(y) * tex_w + x) * 4;
+                if (x < ox || x >= ox + crop_w || y < oy || y >= oy + crop_h) {
+                    tex_hdr[idx + 0] = __fp16(9.0f);
+                    tex_hdr[idx + 1] = __fp16(9.0f);
+                    tex_hdr[idx + 2] = __fp16(9.0f);
+                    tex_hdr[idx + 3] = __fp16(1.0f);
+                    continue;
+                }
+                const UINT lx = x - ox, ly = y - oy;
+                float r = 0.08f + 0.65f * float(lx) / float(crop_w);
+                float g = 0.12f + 0.55f * float(ly) / float(crop_h);
+                float b = 0.18f + 0.30f * std::sin(0.03f * float(lx));
+                if (lx >= 40 && lx < 180 && ly >= 40 && ly < 180) { // WCG negative + saturated HDR
+                    r = -0.18f;
+                    g = 0.42f;
+                    b = 3.80f;
+                } else if (lx >= 100 && lx < 700 && ly >= 200 && ly < 420) { // Period-2 vertical Nyquist grating
+                    const float v = ((lx & 1) == 0) ? 1.85f : 0.04f;
+                    r = v;
+                    g = v * 0.9f;
+                    b = v * 0.7f;
+                }
+                tex_hdr[idx + 0] = __fp16(r);
+                tex_hdr[idx + 1] = __fp16(g);
+                tex_hdr[idx + 2] = __fp16(b);
+                tex_hdr[idx + 3] = __fp16(1.0f);
+                const size_t ci = (size_t(ly) * crop_w + lx) * 3;
+                crop_f32[ci + 0] = float(tex_hdr[idx + 0]);
+                crop_f32[ci + 1] = float(tex_hdr[idx + 1]);
+                crop_f32[ci + 2] = float(tex_hdr[idx + 2]);
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{tex_w, tex_h, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                                D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        D3D11_SUBRESOURCE_DATA sd{tex_hdr.data(), tex_w * 8u, 0};
+        ComPtr<ID3D11Texture2D> src_tex;
+        check(d->CreateTexture2D(&td, &sd, &src_tex), "area src");
+
+        auto vs_a = compile_custom(shader_src, "vs", "vs_5_0", false, true, false);
+        auto ps_a = compile_custom(shader_src, "ps", "ps_5_0", false, true, false);
+        auto cs_a = compile_custom(shader_src, "csProxy", "cs_5_0", false, true, false);
+        auto mid_a = compile_custom(shader_src, "csAreaMid", "cs_5_0", false, true, false);
+        hexen::ProxyRouter::Stats bal_a;
+        Dx12Hybrid gpu_area(a.Get(), d.Get(), ctx.Get(), crop_w, crop_h, vs_a.Get(), ps_a.Get(), queue.Get(),
+                            false, false, cs_a.Get(), &bal_a, nullptr, 320, 192, 384, 224,
+                            DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, false, false, false, false,
+                            mid_a.Get(), cs_a.Get());
+
+        auto run_proxy_only = [&](Dx12Hybrid& g, ID3D11Texture2D* t, UINT x0, UINT y0, int is_hdr, float w_val, bool cs_run) {
+            g.split_proxy = true;
+            g.router.state = cs_run ? hexen::ProxyRouter::State::Compute : hexen::ProxyRouter::State::Graphics;
+            Dx12Hybrid::Lease lease;
+            if (!g.begin(t, x0, y0, &lease)) throw std::runtime_error("area begin failed");
+            UINT slot = UINT(g.pending);
+            if (g.ring[slot].async_proxy != cs_run) throw std::runtime_error("Unexpected async_proxy routing");
+            g.render(nullptr, Settings{int(crop_w), int(crop_h), int(crop_w), int(crop_h), 0, is_hdr, w_val, 0},
+                     Pose{}, false, false, nullptr, nullptr, true);
+            check(lease.release(), "area lease");
+            auto until = GetTickCount64() + 3000;
+            while (g.retired() < g.serial && GetTickCount64() < until) Sleep(1);
+            if (g.retired() < g.serial) throw std::runtime_error("area proxy timeout");
+            std::vector<BYTE> snap(size_t(g.compact_h) * g.compact_pitch);
+            std::memcpy(snap.data(), g.ring[slot].mapped, snap.size());
+            g.pending = -1;
+            return std::pair<std::vector<BYTE>, UINT>{std::move(snap), g.compact_pitch};
+        };
+
+        auto cs_res = run_proxy_only(gpu_area, src_tex.Get(), ox, oy, 1, white, true);
+        auto gfx_res = run_proxy_only(gpu_area, src_tex.Get(), ox, oy, 1, white, false);
+        const auto& cs_bytes = cs_res.first;
+        const UINT area_pitch = cs_res.second;
+        const auto& gfx_bytes = gfx_res.first;
+        const UINT gfx_pitch = gfx_res.second;
+
+        // Compute <-> Graphics zero bit diffs + Candidate B 2-pass reference (< 0.0015)
+        const int mid_w = int((crop_w + 3u) / 4u), mid_h = int((crop_h + 3u) / 4u);
+        auto build_mid_cpu = [&](const auto& crop_rgb) {
+            std::vector<float> mid(size_t(mid_w) * mid_h * 3);
+            for (int my = 0; my < mid_h; ++my) {
+                const int y0 = my * 4, y1 = std::min(int(crop_h), y0 + 4);
+                for (int mx = 0; mx < mid_w; ++mx) {
+                    const int x0 = mx * 4, x1 = std::min(int(crop_w), x0 + 4);
+                    double acc[3]{};
+                    int cnt = 0;
+                    for (int yy = y0; yy < y1; ++yy) {
+                        for (int xx = x0; xx < x1; ++xx) {
+                            const size_t ci = (size_t(yy) * crop_w + xx) * 3;
+                            for (int c = 0; c < 3; ++c) acc[c] += double(crop_rgb[ci + c]);
+                            ++cnt;
+                        }
+                    }
+                    const size_t mi = (size_t(my) * mid_w + mx) * 3;
+                    for (int c = 0; c < 3; ++c) mid[mi + c] = float(__fp16(float(acc[c] / double(cnt))));
+                }
+            }
+            return mid;
+        };
+        auto eval_cand_b_box = [&](const std::vector<float>& mid, int px, int py, int fw, int fh, double out_rgb[3]) {
+            const double sx = double(crop_w) / double(fw), sy = double(crop_h) / double(fh);
+            const double ax = double(px) * sx, bx = double(px + 1) * sx;
+            const double ay = double(py) * sy, by = double(py + 1) * sy;
+            const int lo_mx = std::max(0, int(std::floor(ax * 0.25)));
+            const int hi_mx = std::max(lo_mx, std::min(mid_w - 1, int(std::floor((bx - 1e-5) * 0.25))));
+            const int lo_my = std::max(0, int(std::floor(ay * 0.25)));
+            const int hi_my = std::max(lo_my, std::min(mid_h - 1, int(std::floor((by - 1e-5) * 0.25))));
+            double acc[3]{}, wsum = 0.0;
+            for (int my = lo_my; my <= hi_my; ++my) {
+                const double wy = std::min(by, double(std::min<int>(int(crop_h), my * 4 + 4))) - std::max(ay, double(my * 4));
+                if (wy <= 0.0) continue;
+                double row_acc[3]{}, row_w = 0.0;
+                for (int mx = lo_mx; mx <= hi_mx; ++mx) {
+                    const double wx = std::min(bx, double(std::min<int>(int(crop_w), mx * 4 + 4))) - std::max(ax, double(mx * 4));
+                    if (wx <= 0.0) continue;
+                    const size_t mi = (size_t(my) * mid_w + mx) * 3;
+                    for (int c = 0; c < 3; ++c) row_acc[c] += double(mid[mi + c]) * wx;
+                    row_w += wx;
+                }
+                for (int c = 0; c < 3; ++c) acc[c] += row_acc[c] * wy;
+                wsum += row_w * wy;
+            }
+            const double inv_w = 1.0 / std::max(wsum, 1e-6);
+            for (int c = 0; c < 3; ++c) out_rgb[c] = acc[c] * inv_w;
+        };
+        const auto mid_hdr = build_mid_cpu(crop_f32);
+        double max_ref_err = 0.0;
+        size_t cs_gfx_diffs = 0;
+        auto check_grid = [&](int y_off, int gw, int gh) {
+            auto [fw, fh] = aspect_fit(int(crop_w), int(crop_h), gw, gh);
+            const int off_x = (gw - fw) / 2, off_y = (gh - fh) / 2;
+            for (int y = 0; y < gh; ++y) {
+                const auto* cr = reinterpret_cast<const __fp16*>(cs_bytes.data() + size_t(y_off + y) * area_pitch);
+                const auto* gr = reinterpret_cast<const __fp16*>(gfx_bytes.data() + size_t(y_off + y) * gfx_pitch);
+                const int py = std::clamp(y - off_y, 0, fh - 1);
+                for (int x = 0; x < gw; ++x) {
+                    for (int c = 0; c < 4; ++c) {
+                        if (!std::isfinite(float(cr[4 * x + c]))) throw std::runtime_error("Nonfinite area proxy");
+                        if (cr[4 * x + c] != gr[4 * x + c]) ++cs_gfx_diffs;
+                    }
+                    const int px = std::clamp(x - off_x, 0, fw - 1);
+                    double box_rgb[3]{};
+                    eval_cand_b_box(mid_hdr, px, py, fw, fh, box_rgb);
+                    for (int c = 0; c < 3; ++c) {
+                        const double ref = percept_cpu(box_rgb[c], white);
+                        max_ref_err = std::max(max_ref_err, std::abs(double(float(cr[4 * x + c])) - ref));
+                    }
+                }
+            }
+        };
+        check_grid(0, 320, 192);
+        check_grid(192, 384, 224);
+        if (cs_gfx_diffs != 0) throw std::runtime_error("Area csProxy vs ps diff: " + std::to_string(cs_gfx_diffs));
+        if (max_ref_err >= 0.0015) throw std::runtime_error("Area proxy err >= 0.0015: " + std::to_string(max_ref_err));
+
+        // Verify UMA + Area matches non-UMA csProxy to 0 bit diffs
+        auto cs_uma = compile_custom(shader_src, "csProxy", "cs_5_0", true, true, false);
+        hexen::ProxyRouter::Stats bal_uma;
+        Dx12Hybrid gpu_uma(a.Get(), d.Get(), ctx.Get(), crop_w, crop_h, vs_a.Get(), ps_a.Get(), queue.Get(),
+                           false, false, cs_uma.Get(), &bal_uma, nullptr, 320, 192, 384, 224,
+                           DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, true, false, false, false,
+                           mid_a.Get(), cs_uma.Get());
+        auto [uma_bytes, uma_pitch] = run_proxy_only(gpu_uma, src_tex.Get(), ox, oy, 1, white, true);
+        size_t uma_diffs = 0;
+        for (UINT y = 0; y < 416; ++y) {
+            UINT gw = y < 192 ? 320u : 384u;
+            if (std::memcmp(uma_bytes.data() + size_t(y) * uma_pitch, cs_bytes.data() + size_t(y) * area_pitch, gw * 8u))
+                ++uma_diffs;
+        }
+        if (uma_diffs != 0) throw std::runtime_error("UMA + Area proxy diff rows: " + std::to_string(uma_diffs));
+
+        // Verify 2-px Nyquist grating suppression vs 4-tap csProxy
+        auto vs_4t = compile_custom(shader_src, "vs", "vs_5_0", false, false, false);
+        auto ps_4t = compile_custom(shader_src, "ps", "ps_5_0", false, false, false);
+        auto cs_4t = compile_custom(shader_src, "csProxy", "cs_5_0", false, false, false);
+        hexen::ProxyRouter::Stats bal_4t;
+        Dx12Hybrid gpu_4t(a.Get(), d.Get(), ctx.Get(), crop_w, crop_h, vs_4t.Get(), ps_4t.Get(), queue.Get(),
+                          false, false, cs_4t.Get(), &bal_4t, nullptr, 320, 192, 384, 224,
+                          DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, false);
+        auto [b4t, p4t] = run_proxy_only(gpu_4t, src_tex.Get(), ox, oy, 1, white, true);
+        double var_area = 0.0, var_4t = 0.0, mean_a = 0.0, mean_4 = 0.0;
+        int cnt = 0;
+        std::vector<double> va, v4;
+        for (int y = 290; y < 370; ++y) {
+            const auto* ar = reinterpret_cast<const __fp16*>(cs_bytes.data() + size_t(y) * area_pitch);
+            const auto* r4 = reinterpret_cast<const __fp16*>(b4t.data() + size_t(y) * p4t);
+            for (int x = 80; x < 300; ++x) {
+                double fa = float(ar[4 * x]), f4 = float(r4[4 * x]);
+                va.push_back(fa);
+                v4.push_back(f4);
+                mean_a += fa;
+                mean_4 += f4;
+                ++cnt;
+            }
+        }
+        mean_a /= cnt;
+        mean_4 /= cnt;
+        for (int k = 0; k < cnt; ++k) {
+            var_area += (va[k] - mean_a) * (va[k] - mean_a);
+            var_4t += (v4[k] - mean_4) * (v4[k] - mean_4);
+        }
+        if (!(var_area < 0.05 * var_4t))
+            throw std::runtime_error("Area proxy did not suppress period-2 Nyquist grating vs 4-tap: var_area=" +
+                                     std::to_string(var_area) + " var_4t=" + std::to_string(var_4t) +
+                                     " ratio=" + std::to_string(var_area / std::max(1e-12, var_4t)));
+
+        // BGRA8 SDR check at non-zero origin
+        std::vector<BYTE> tex_sdr(size_t(tex_w) * tex_h * 4, 255);
+        std::vector<double> crop_sdr(size_t(crop_w) * crop_h * 3);
+        for (UINT y = 0; y < tex_h; ++y) {
+            for (UINT x = 0; x < tex_w; ++x) {
+                BYTE* q = tex_sdr.data() + (size_t(y) * tex_w + x) * 4;
+                if (x < ox || x >= ox + crop_w || y < oy || y >= oy + crop_h) {
+                    q[0] = q[1] = q[2] = 250;
+                    continue;
+                }
+                const UINT lx = x - ox, ly = y - oy;
+                BYTE br = BYTE(20 + (lx * 190) / crop_w);
+                BYTE bg = BYTE(30 + (ly * 170) / crop_h);
+                BYTE bb = BYTE((lx % 4 < 2) ? 230 : 25);
+                q[2] = br;
+                q[1] = bg;
+                q[0] = bb;
+                const size_t ci = (size_t(ly) * crop_w + lx) * 3;
+                crop_sdr[ci + 0] = double(br) / 255.0;
+                crop_sdr[ci + 1] = double(bg) / 255.0;
+                crop_sdr[ci + 2] = double(bb) / 255.0;
+            }
+        }
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.pSysMem = tex_sdr.data();
+        sd.SysMemPitch = tex_w * 4u;
+        ComPtr<ID3D11Texture2D> sdr_tex;
+        check(d->CreateTexture2D(&td, &sd, &sdr_tex), "area sdr src");
+        hexen::ProxyRouter::Stats bal_sdr;
+        Dx12Hybrid gpu_sdr(a.Get(), d.Get(), ctx.Get(), crop_w, crop_h, vs_a.Get(), ps_a.Get(), queue.Get(),
+                           false, false, cs_a.Get(), &bal_sdr, nullptr, 320, 192, 384, 224,
+                           DXGI_FORMAT_B8G8R8A8_UNORM, nullptr, false, false, false, false,
+                           mid_a.Get(), cs_a.Get());
+        auto [sdr_cs, spitch] = run_proxy_only(gpu_sdr, sdr_tex.Get(), ox, oy, 0, 1.0f, true);
+        auto [sdr_gfx, sgpitch] = run_proxy_only(gpu_sdr, sdr_tex.Get(), ox, oy, 0, 1.0f, false);
+        const auto mid_sdr = build_mid_cpu(crop_sdr);
+        double max_sdr_err = 0.0;
+        size_t sdr_diffs = 0;
+        auto [fw2, fh2] = aspect_fit(int(crop_w), int(crop_h), 384, 224);
+        const int sx2_off = (384 - fw2) / 2, sy2_off = (224 - fh2) / 2;
+        for (int y = 0; y < 224; ++y) {
+            const auto* cr = reinterpret_cast<const __fp16*>(sdr_cs.data() + size_t(192 + y) * spitch);
+            const auto* gr = reinterpret_cast<const __fp16*>(sdr_gfx.data() + size_t(192 + y) * sgpitch);
+            const int py = std::clamp(y - sy2_off, 0, fh2 - 1);
+            for (int x = 0; x < 384; ++x) {
+                for (int c = 0; c < 4; ++c) sdr_diffs += (cr[4 * x + c] != gr[4 * x + c]);
+                const int px = std::clamp(x - sx2_off, 0, fw2 - 1);
+                double box_rgb[3]{};
+                eval_cand_b_box(mid_sdr, px, py, fw2, fh2, box_rgb);
+                for (int c = 0; c < 3; ++c)
+                    max_sdr_err = std::max(max_sdr_err, std::abs(double(float(cr[4 * x + c])) - box_rgb[c]));
+            }
+        }
+        if (sdr_diffs != 0 || max_sdr_err >= 0.002)
+            throw std::runtime_error("Area SDR proxy check failed");
+        std::printf("area_proxy check: max_hdr_err=%.6f max_sdr_err=%.6f cs_gfx_diffs=%zu uma_diffs=%zu var_ratio=%.4f\n",
+                    max_ref_err, max_sdr_err, cs_gfx_diffs, uma_diffs, var_area / std::max(1e-12, var_4t));
+
+        // Direct-only non-split Dx12Hybrid full swapchain frame check (cs == nullptr, area_mid + area_out)
+        ComPtr<IDXGIFactory2> factory_dir;
+        check(a->GetParent(IID_PPV_ARGS(&factory_dir)), "area dir factory");
+        Dx12Hybrid gpu_dir(a.Get(), d.Get(), ctx.Get(), crop_w, crop_h, vs_a.Get(), ps_a.Get(), queue.Get(),
+                           false, false, nullptr, nullptr, nullptr, 320, 192, 384, 224,
+                           DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, false, false, false, false,
+                           mid_a.Get(), cs_a.Get());
+        DXGI_SWAP_CHAIN_DESC1 sdd{};
+        sdd.Width = crop_w;
+        sdd.Height = crop_h;
+        sdd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        sdd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sdd.BufferCount = 3;
+        sdd.SampleDesc.Count = 1;
+        sdd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        sdd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        ComPtr<IDXGISwapChain1> ch_dir;
+        check(factory_dir->CreateSwapChainForComposition(gpu_dir.queue.Get(), &sdd, nullptr, &ch_dir), "area dir chain");
+        std::vector<__fp16> zero_grid(size_t(384) * 224 * 4, __fp16(0.0f));
+        gpu_dir.split_proxy = false;
+        Dx12Hybrid::Lease l_dir;
+        if (!gpu_dir.begin(src_tex.Get(), ox, oy, &l_dir)) throw std::runtime_error("area dir begin failed");
+        const UINT dslot = UINT(gpu_dir.pending);
+        gpu_dir.render(ch_dir.Get(), Settings{int(crop_w), int(crop_h), int(crop_w), int(crop_h), 0, 1, white, 0},
+                       Pose{0, 0, 1.35f, 1.0f, 0, 0, 1, 0}, true, false,
+                       zero_grid.data(), zero_grid.data(), false, l_dir.image.Get(), 1u);
+        check(l_dir.release(), "area dir lease");
+        auto until_dir = GetTickCount64() + 3000;
+        while (gpu_dir.retired() < gpu_dir.serial && GetTickCount64() < until_dir) Sleep(1);
+        if (gpu_dir.retired() < gpu_dir.serial) throw std::runtime_error("area dir full timeout");
+        size_t cs_dir_diffs = 0, dir_nonfin = 0;
+        for (UINT y = 192; y < 416; ++y) {
+            if (std::memcmp(gpu_dir.ring[dslot].mapped + size_t(y) * gpu_dir.compact_pitch,
+                            cs_bytes.data() + size_t(y) * area_pitch, 384u * 8u)) {
+                ++cs_dir_diffs;
+            }
+        }
+        for (UINT y = 0; y < crop_h; ++y) {
+            const auto* px = reinterpret_cast<const __fp16*>(gpu_dir.pixels + size_t(y) * gpu_dir.stride);
+            for (UINT x = 0; x < crop_w; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    if (!std::isfinite(float(px[4 * x + c]))) ++dir_nonfin;
+                }
+            }
+        }
+        if (cs_dir_diffs != 0 || dir_nonfin != 0)
+            throw std::runtime_error("Area Direct full check failed: cs_dir_diffs=" + std::to_string(cs_dir_diffs) +
+                                     " nonfin=" + std::to_string(dir_nonfin));
+        std::printf("area_dir_full check: cs_dir_diffs=%zu nonfin=%zu\n", cs_dir_diffs, dir_nonfin);
+    }
+
+    // 2. Wide8 (HEXEN_WIDE_REFINE) +6 cell shift reach + hoisted vs unhoisted exact parity
+    {
+        auto check = Dx12Hybrid::check;
+        ComPtr<ID3D11Device> d;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<ID3D12CommandQueue> queue;
+        Dx12Hybrid::create_capture(d, ctx, queue);
+        ComPtr<IDXGIDevice> dx;
+        check(d.As(&dx), "w8 dxgi");
+        ComPtr<IDXGIAdapter> a;
+        check(dx->GetAdapter(&a), "w8 adapter");
+        ComPtr<IDXGIFactory2> factory;
+        check(a->GetParent(IID_PPV_ARGS(&factory)), "w8 factory");
+
+        constexpr UINT w = 800, h = 512;
+        auto [fw, fh] = aspect_fit(int(w), int(h), 384, 224);
+        const int px_shift = int(std::lround(6.0 * double(w) / double(fw))); // +6 grid cells (> +-4, <= +-8)
+        auto make_patch = [&](int sx_off) {
+            std::vector<__fp16> img(size_t(w) * h * 4);
+            for (UINT y = 0; y < h; ++y) {
+                for (UINT x = 0; x < w; ++x) {
+                    const size_t k = (size_t(y) * w + x) * 4;
+                    const bool in_p = (int(x) >= 160 + sx_off && int(x) < 340 + sx_off && y >= 96 && y < 304);
+                    if (in_p) {
+                        const int lx = int(x) - sx_off, ly = int(y);
+                        auto hash = [&](int ch) {
+                            unsigned v = unsigned(lx * 37 + ly * 17 + ch * 53) * 2654435761u;
+                            return 0.25f + 1.15f * float((v >> 20) & 255u) / 255.0f;
+                        };
+                        img[k + 0] = __fp16(hash(0));
+                        img[k + 1] = __fp16(hash(1));
+                        img[k + 2] = __fp16(hash(2));
+                    } else {
+                        img[k + 0] = __fp16(0.18f);
+                        img[k + 1] = __fp16(0.22f);
+                        img[k + 2] = __fp16(0.26f);
+                    }
+                    img[k + 3] = __fp16(1.0f);
+                }
+            }
+            return img;
+        };
+        auto img0 = make_patch(0), img1 = make_patch(px_shift);
+        D3D11_TEXTURE2D_DESC td{w, h, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                                D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        D3D11_SUBRESOURCE_DATA sd0{img0.data(), w * 8u, 0}, sd1{img1.data(), w * 8u, 0};
+        ComPtr<ID3D11Texture2D> tex0, tex1;
+        check(d->CreateTexture2D(&td, &sd0, &tex0), "w8 t0");
+        check(d->CreateTexture2D(&td, &sd1, &tex1), "w8 t1");
+
+        // Unhoisted +-8 reference shader built from shipping +-4 code
+        std::string unhoisted_src = shader_src;
+        auto rep1 = [&](const std::string& from, const std::string& to) {
+            size_t pos = unhoisted_src.find(from);
+            if (pos == std::string::npos || unhoisted_src.find(from, pos + from.size()) != std::string::npos)
+                throw std::runtime_error("Unhoisted anchor error: " + from);
+            unhoisted_src.replace(pos, from.size(), to);
+        };
+        rep1("for(int i=-1;i<81;i++)", "for(int i=-1;i<289;i++)");
+        rep1("i%9-4,i/9-4", "i%17-8,i/17-8");
+        rep1("if(i==40) continue;", "if(i==144) continue;");
+
+        auto vs_s = compile_custom(shader_src, "vs", "vs_5_0", false, false, false);
+        auto ps_s = compile_custom(shader_src, "ps", "ps_5_0", false, false, false);
+        auto cs_s = compile_custom(shader_src, "csProxy", "cs_5_0", false, false, false);
+        auto vs_w = compile_custom(shader_src, "vs", "vs_5_0", false, false, true);
+        auto ps_w = compile_custom(shader_src, "ps", "ps_5_0", false, false, true);
+        auto vs_u = compile_custom(unhoisted_src, "vs", "vs_5_0", false, false, false);
+        auto ps_u = compile_custom(unhoisted_src, "ps", "ps_5_0", false, false, false);
+
+        auto build_grid_from = [&](ID3D11Texture2D* tex, std::vector<__fp16>& g_out, std::vector<__fp16>& e_out) {
+            Dx12Hybrid g(a.Get(), d.Get(), ctx.Get(), w, h, vs_s.Get(), ps_s.Get(), queue.Get(),
+                         false, false, cs_s.Get(), nullptr, nullptr, 320, 192, 384, 224);
+            g.split_proxy = true;
+            Dx12Hybrid::Lease l;
+            if (!g.begin(tex, 0, 0, &l)) throw std::runtime_error("w8 grid begin");
+            UINT slot = UINT(g.pending);
+            g.render(nullptr, Settings{int(w), int(h), int(w), int(h), 0, 1, 2.0f, 0}, Pose{}, false, false, nullptr, nullptr, true);
+            check(l.release(), "w8 grid lease");
+            auto until = GetTickCount64() + 3000;
+            while (g.retired() < g.serial && GetTickCount64() < until) Sleep(1);
+            g_out.resize(size_t(384) * 224 * 4);
+            e_out.assign(size_t(384) * 224 * 4, __fp16(0.0f));
+            for (int y = 0; y < 224; ++y) {
+                std::memcpy(g_out.data() + size_t(y) * 384 * 4, g.ring[slot].mapped + size_t(192 + y) * g.compact_pitch, 384 * 8);
+                for (int x = 0; x < 384; ++x) {
+                    const size_t o = (size_t(y) * 384 + x) * 4;
+                    if (float(g_out[o + 0]) > 0.35f) {
+                        e_out[o + 0] = __fp16(0.14f);
+                        e_out[o + 2] = __fp16(-0.06f);
+                    }
+                    g_out[o + 3] = __fp16(1.0f);
+                }
+            }
+        };
+        std::vector<__fp16> g0, e0, g1, e1;
+        build_grid_from(tex0.Get(), g0, e0);
+        build_grid_from(tex1.Get(), g1, e1);
+
+        auto run_reconstruct = [&](ID3DBlob* vblob, ID3DBlob* pblob, bool refine,
+                                   const std::vector<__fp16>& ed, const std::vector<__fp16>& gd) {
+            Dx12Hybrid g(a.Get(), d.Get(), ctx.Get(), w, h, vblob, pblob, queue.Get(),
+                         false, false, nullptr, nullptr, nullptr, 320, 192, 384, 224);
+            DXGI_SWAP_CHAIN_DESC1 sdsc{w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, FALSE, {1, 0},
+                                       DXGI_USAGE_RENDER_TARGET_OUTPUT, 3, DXGI_SCALING_STRETCH,
+                                       DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0};
+            ComPtr<IDXGISwapChain1> ch;
+            check(factory->CreateSwapChainForComposition(g.queue.Get(), &sdsc, nullptr, &ch), "w8 chain");
+            Dx12Hybrid::Lease l;
+            if (!g.begin(tex1.Get(), 0, 0, &l)) throw std::runtime_error("w8 rec begin");
+            UINT slot = UINT(g.pending);
+            g.render(ch.Get(), Settings{int(w), int(h), int(w), int(h), 0, 1, 2.0f, 0},
+                     Pose{0, 0, 1.35f, 1.0f, 0, 0, 1, refine ? 3 : 2}, true, refine,
+                     ed.data(), gd.data(), false, l.image.Get(), 1u);
+            check(l.release(), "w8 rec lease");
+            auto until = GetTickCount64() + 3000;
+            while (g.retired() < g.serial && GetTickCount64() < until) Sleep(1);
+            if (g.retired() < g.serial) throw std::runtime_error("w8 rec timeout");
+            std::vector<__fp16> pix(size_t(w) * h * 4);
+            for (UINT y = 0; y < h; ++y)
+                std::memcpy(pix.data() + size_t(y) * w * 4, g.pixels + size_t(y) * g.stride, w * 8);
+            std::vector<__fp16> flow;
+            if (refine) flow = read_flow_2d(g, slot);
+            return std::pair<std::vector<__fp16>, std::vector<__fp16>>{std::move(pix), std::move(flow)};
+        };
+
+        auto [fresh_pix, _f0] = run_reconstruct(vs_s.Get(), ps_s.Get(), false, e1, g1);
+        auto [ship_pix, ship_flow] = run_reconstruct(vs_s.Get(), ps_s.Get(), true, e0, g0);
+        auto [wide_pix, wide_flow] = run_reconstruct(vs_w.Get(), ps_w.Get(), true, e0, g0);
+        auto [unhoist_pix, unhoist_flow] = run_reconstruct(vs_u.Get(), ps_u.Get(), true, e0, g0);
+
+        int nz_wide = 0;
+        size_t flow_diffs = 0;
+        for (size_t i = 0; i < wide_flow.size(); i += 4) {
+            if (std::abs(float(wide_flow[i])) > 1e-3f || std::abs(float(wide_flow[i + 1])) > 1e-3f) ++nz_wide;
+            for (int c = 0; c < 4; ++c) flow_diffs += (wide_flow[i + c] != unhoist_flow[i + c]);
+        }
+        size_t pix_diffs = 0;
+        double mae_ship = 0.0, mae_wide = 0.0;
+        for (size_t i = 0; i < wide_pix.size(); ++i) {
+            if (wide_pix[i] != unhoist_pix[i]) ++pix_diffs;
+            if ((i & 3u) == 3u) continue;
+            mae_ship += std::abs(double(float(ship_pix[i])) - double(float(fresh_pix[i])));
+            mae_wide += std::abs(double(float(wide_pix[i])) - double(float(fresh_pix[i])));
+        }
+        mae_ship /= double(size_t(w) * h * 3);
+        mae_wide /= double(size_t(w) * h * 3);
+        if (nz_wide == 0 || !(mae_wide < mae_ship) || flow_diffs != 0 || pix_diffs != 0)
+            throw std::runtime_error("Wide8 check failed: nz=" + std::to_string(nz_wide) +
+                                     " mae_ship=" + std::to_string(mae_ship) +
+                                     " mae_wide=" + std::to_string(mae_wide) +
+                                     " flow_diffs=" + std::to_string(flow_diffs) +
+                                     " pix_diffs=" + std::to_string(pix_diffs));
+        std::printf("wide8 check: nz_flow=%d mae_ship=%.6f mae_wide=%.6f flow_diffs=%zu pix_diffs=%zu\n",
+                    nz_wide, mae_ship, mae_wide, flow_diffs, pix_diffs);
+    }
+    return 0;
 } catch (const std::exception &ex) {
     fprintf(stderr, "%s\n", ex.what());
     return 1;

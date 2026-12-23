@@ -358,6 +358,8 @@ def capability_report(folder):
         "dxgi_graphics_preemption": dxgi_preempt.get("graphics_name"),
         "dxgi_compute_preemption": dxgi_preempt.get("compute_name"),
         "d3d12_queues": d3d12.get("queues", []),
+        "d3d12_hags": d3d12.get("hags"),
+        "d3d12_queue_groupings": d3d12.get("hardware_scheduling_queue_groupings"),
         "d3d12_dynamic_global_priority": d3d12.get("dynamic_global_priority"),
         "vulkan_native_present": native is not None,
         "vulkan_native": {
@@ -1034,6 +1036,77 @@ def vk_contention_report(folder):
     }
 
 
+def _summarize_inframe_series(series):
+    """Extract compact Go/No-Go metrics from one Item 3a in-frame series."""
+    if not isinstance(series, dict):
+        raise ValueError("Missing in-frame series dictionary")
+    gates = series.get("round_gates") or {}
+    if not isinstance(gates, dict):
+        raise ValueError("Invalid round_gates in in-frame series")
+    frame_vals = [float(g["added_frame_p95_ms"]) for g in gates.values() if g.get("added_frame_p95_ms") is not None]
+    gpu_vals = [float(g["added_total_gpu_p95_ms"]) for g in gates.values() if g.get("added_total_gpu_p95_ms") is not None]
+    rec_vals = [float(g["reconstruct_gpu_p95_ms"]) for g in gates.values() if g.get("reconstruct_gpu_p95_ms") is not None]
+    timeouts = sum(int(g.get("timeouts", 0)) for g in gates.values())
+    return {
+        "all_rounds_go": bool(series.get("all_rounds_go")),
+        "rounds": len(gates),
+        "worst_added_frame_p95_ms": round(max(frame_vals), 4) if frame_vals else None,
+        "worst_added_gpu_p95_ms": round(max(gpu_vals), 4) if gpu_vals else None,
+        "max_reconstruct_gpu_p95_ms": round(max(rec_vals), 4) if rec_vals else None,
+        "total_timeouts": timeouts,
+    }
+
+
+def inframe_report(folder):
+    """Build a non-installable SoC scope report from scripts/inframe_lab.py (Item 3a)."""
+    folder = Path(folder)
+    study = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+    if not isinstance(study, dict) or study.get("item") != "3a_inframe_dx12_fixture":
+        raise ValueError("Not an Item 3a inframe_lab summary.json")
+    offscreen_raw = study.get("offscreen_series")
+    if not isinstance(offscreen_raw, dict):
+        raise ValueError("Missing offscreen_series in Item 3a summary.json")
+    platform = study.get("platform") or platform_key()
+    _check_platform(platform)
+    offscreen = _summarize_inframe_series(offscreen_raw)
+    windowed_raw = study.get("windowed_series")
+    windowed = _summarize_inframe_series(windowed_raw) if isinstance(windowed_raw, dict) else None
+    verify_ok = bool((study.get("verify") or {}).get("verify_ok"))
+    all_go = bool(verify_ok and offscreen["all_rounds_go"] and (windowed is None or windowed["all_rounds_go"]))
+    scope = {
+        "schema": 1,
+        "kind": "inframe_report",
+        "platform": platform,
+        "item": study["item"],
+        "groups": study.get("groups"),
+        "loops": study.get("loops"),
+        "seconds": study.get("seconds"),
+        "has_windowed": windowed is not None,
+    }
+    return {
+        "schema": 1,
+        "kind": "inframe_report",
+        "scope": scope,
+        "key": fingerprint(scope),
+        "verify_ok": verify_ok,
+        "groups": study.get("groups"),
+        "loops": study.get("loops"),
+        "seconds": study.get("seconds"),
+        "offscreen": offscreen,
+        "windowed": windowed,
+        "all_go": all_go,
+        "installable": False,
+        "live_qualified": False,
+        "synthetic_only": True,
+        "promotion_allowed": False,
+        "developer_recommendation": (
+            f"Item 3a in-frame fixture (groups={study.get('groups')}): verify_ok={verify_ok}, "
+            f"all_go={all_go}, offscreen_worst_added_p95={offscreen['worst_added_frame_p95_ms']} ms. "
+            "Lab fixture only; keeps shipping DX12 Overlap Auto default untouched."
+        ),
+    }
+
+
 def cache(folder):
     """Keep lab choices separate from the player's live calibration."""
     folder = Path(folder)
@@ -1053,6 +1126,15 @@ def cache(folder):
         result=capability_report(folder)
     elif (folder/"comparison.json").exists():
         result=lane_report(folder)
+    elif not (folder/"producer.json").exists() and (folder/"summary.json").exists():
+        try:
+            summary_doc = json.loads((folder/"summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            summary_doc = None
+        if isinstance(summary_doc, dict) and summary_doc.get("item") == "3a_inframe_dx12_fixture":
+            result = inframe_report(folder)
+        else:
+            result = screen(folder)
     else:
         result=screen(folder)
     home=Path(__file__).resolve().parents[1]/"results"/"soc"

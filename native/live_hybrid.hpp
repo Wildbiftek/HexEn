@@ -271,7 +271,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -282,14 +282,17 @@ struct LiveHybrid {
             throw std::runtime_error("No D3DCompile");
         auto build = [&](const char* entry, const char* profile) {
             const bool is_cs = profile[0]=='c';
-            D3D_SHADER_MACRO defines[] = {{"HEXEN_LIVE", "1"},
-                {is_cs?"HEXEN_COMPUTE_PROXY":nullptr,"1"},
-                {(is_cs && uma_proxy)?"HEXEN_UMA_PROXY":nullptr,"1"},
-                {(is_cs && compact_g2_only)?"HEXEN_COMPACT_G2_ONLY":nullptr,"1"},
-                {nullptr, nullptr}};
+            std::vector<D3D_SHADER_MACRO> defines;
+            defines.push_back({"HEXEN_LIVE", "1"});
+            if (is_cs) defines.push_back({"HEXEN_COMPUTE_PROXY", "1"});
+            if (is_cs && uma_proxy) defines.push_back({"HEXEN_UMA_PROXY", "1"});
+            if (is_cs && compact_g2_only) defines.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
+            if (area_proxy) defines.push_back({"HEXEN_AREA_PROXY", "1"});
+            if (wide_refine) defines.push_back({"HEXEN_WIDE_REFINE", "1"});
+            defines.push_back({nullptr, nullptr});
             ComPtr<ID3DBlob> shader, error;
             HRESULT hr = compile(
-                hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defines, nullptr, entry, profile,
+                hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defines.data(), nullptr, entry, profile,
                 D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &error);
             if (FAILED(hr) && error)
                 throw std::runtime_error((char*)error->GetBufferPointer());
@@ -298,6 +301,7 @@ struct LiveHybrid {
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");
         if (cs) *cs=build("csProxy","cs_5_0");
+        if (area_mid && area_proxy) *area_mid=build("csAreaMid","cs_5_0");
         if (final_ps) *final_ps=build("psFinal","ps_5_0");
         if (resolve) *resolve=build("csResolve","cs_5_0");
         return {v,p};

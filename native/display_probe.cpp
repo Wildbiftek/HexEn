@@ -33,6 +33,7 @@
 #include "hybrid_shader.hpp"
 #include "effect_cadence.hpp"
 #include "submission_window.hpp"
+#include "vk_correction_pacing.hpp"
 
 namespace Capture = ABI::Windows::Graphics::Capture;
 namespace DirectX = ABI::Windows::Graphics::DirectX;
@@ -513,6 +514,7 @@ void replay(Device& d, Json& out) {
         float sub_dx, sub_dy, weight;
         bool accept;
         const universal_teacher::LocalMotion* motion;
+        bool identity_match = false;
     };
     auto render = [&](const std::vector<__fp16>& src, Match& match, int lag=0, bool hold=false) {
         c->UpdateSubresource(base.Get(), 0, nullptr, src.data(), w * 8, 0);

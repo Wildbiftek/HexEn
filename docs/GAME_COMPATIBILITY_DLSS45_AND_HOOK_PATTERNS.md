@@ -143,7 +143,7 @@ To run an in-process hook with Hexagon V81 on Snapdragon X2, split the pipeline 
   - Composites HexEn's DLSS 5 neural residual and interactive `Insert` HUD **directly onto the game's backbuffer before scanout**.
 - **What it gains over the external desktop overlay**:
   - Works in **true DX11/DX12 Exclusive Fullscreen** with zero `SkyrimPrefs.ini` edits or DWM dependency.
-  - Guarantees **exact `0.0`-frame lockstep** between game frame and neural edit.
+  - Displays the game's own **current-frame pixels** without WGC capture or DWM copy delay (only blocking Sync gives a same-frame neural edit; in Async mode, the neural edit itself is still at least one game frame old and still requires realignment).
   - Eliminates Windows Graphics Capture (WGC) and the extra DirectComposition swapchain entirely.
   - Optionally exposes the game's **hardware depth buffer** via ReShade's depth-buffer tracking (useful for skybox or post-depth UI masking).
 - **Limitation for DLSS 4.5**: `Present`-time hooks only see post-tonemapped Color (+ heuristic Depth), **not** per-object 2D Motion Vectors or sub-pixel camera jitter.

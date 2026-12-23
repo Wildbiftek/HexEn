@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import itertools
 import json
@@ -11,6 +12,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = ROOT / "results" / "pipeline"
@@ -28,6 +30,7 @@ class Arm:
     motion: bool = False
     cap: int = 0
     deadline: int = 0
+    slack_eco: bool = False
 
     def label(self):
         opts = [self.preset, self.mode, self.pair]
@@ -39,6 +42,8 @@ class Arm:
             opts.append(f"cap{self.cap}")
         if self.deadline:
             opts.append(f"deadline{self.deadline}")
+        if self.slack_eco:
+            opts.append("slack")
         return "-".join(opts + [f"{self.threads}t"])
 
 
@@ -77,13 +82,15 @@ def candidates(manifest, args):
                         continue
                     if pair in BOTH and not leg(p["pass2"], 2 if pair == "fast" else 1):
                         continue
-                for center,threads,motion,cap,deadline in itertools.product(
+                slack_mode = getattr(args, "slack_eco", "off")
+                slack_opts = [False] if sync else {"off": [False], "on": [True], "both": [False, True]}[slack_mode]
+                for center,threads,motion,cap,deadline,slack_eco in itertools.product(
                         [60] if pair=="off" else args.centers, args.threads,
                         [False] if sync else {"on":[True],"off":[False],"both":[False,True]}[args.motion],
-                        [0] if sync else args.caps, args.deadlines if sync else [0]):
+                        [0] if sync else args.caps, args.deadlines if sync else [0], slack_opts):
                     if pair=="dense" and center>65:
                         continue
-                    yield Arm(pid,mode,pair,center,threads,motion,cap,deadline)
+                    yield Arm(pid,mode,pair,center,threads,motion,cap,deadline,slack_eco)
 
 
 def synthetic(folder, seed, stress):
@@ -171,6 +178,8 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
         cmd.append("--replay-pan-recovery")
     cmd.append("--temporal-reprojection" if args.reproject else "--no-temporal-reprojection")
     cmd += ["--npu-deadline-hz",str(arm.deadline)] if arm.deadline else ["--no-npu-deadline"]
+    if arm.slack_eco:
+        cmd.append("--slack-eco")
     launch(cmd)
     data = json.loads(report.read_bytes())
     report.unlink()
@@ -182,6 +191,7 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
             or bool(cfg["foveated_preset"]) != (arm.pair!="off")
             or cfg["max_npu_hz"]!=arm.cap or cfg["temporal_reprojection"]!=args.reproject
             or cfg["native_mode"]!=args.native or cfg["foveation"]["width"]!=arm.center
+            or bool(data.get("slack_eco", False)) != arm.slack_eco
             or data["fidelity"]["samples"]!=metrics["overlay_presents_ok"]):
         raise ValueError("Replay settings or sample counts differed from request")
     expected = "off" if args.compare_cadence or history else pan_mode or ("legacy" if args.pan_recovery else "off")
@@ -206,6 +216,7 @@ def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
                 fps=metrics["game_fps_avg"],fresh=metrics["fresh_corrections_per_s"],
                 age=metrics["correction_age_p95_ms"],qnn=metrics["qnn_ms_med"],qnn_p95=metrics["qnn_ms_p95"],
                 reject=metrics["suppressed_edits"]/metrics["overlay_presents_ok"],
+                qpc_window=data.get("qpc_window"), qpc_frequency=data.get("qpc_frequency"),
                 cpu=data["process_cpu"]["ms_per_fresh_effect"],rails=rails,**data["fidelity"])
 
 
@@ -276,6 +287,7 @@ def _pick_stock_baseline(row, good):
         and x["arm"]["motion"] == arm["motion"]
         and x["arm"].get("deadline", 0) == arm.get("deadline", 0)
         and x["arm"].get("cap", 0) == arm.get("cap", 0)
+        and bool(x["arm"].get("slack_eco", False)) == bool(arm.get("slack_eco", False))
     ]
     if same_family:
         return min(same_family, key=lambda x: (x["error"], x["age"]))
@@ -460,12 +472,18 @@ def install(report, home=HOME):
         raise ValueError("Cadence comparisons cannot be installed")
     if settings.get("pan_recovery") or settings.get("compare_pans"):
         raise ValueError("Pan recovery is a replay experiment and cannot be installed")
+    if settings.get("slack_eco", "off") != "off":
+        raise ValueError("Slack-eco calibration is a replay experiment and cannot be installed")
+    if settings.get("gpu_load") or report.get("installable") is False:
+        raise ValueError("GPU-contended or non-installable calibration cannot be installed")
     if settings["seconds"] < 6 or settings["rounds"] < 2:
         raise ValueError("Installation requires at least two rounds of six seconds or longer")
     rows = []
     first_eligible = None
     for row in report["rows"]:
         if row["eligible"] and row["rounds"] == settings["rounds"]:
+            if row["arm"].get("slack_eco"):
+                raise ValueError("Slack-eco calibration is a replay experiment and cannot be installed")
             limit = settings.get("max_qnn_ms")
             if limit is not None and not 0 < (row.get("worst_qnn_p95") or 0) <= limit <= 500:
                 raise ValueError("Missing or over-budget QNN p95")
@@ -473,7 +491,8 @@ def install(report, home=HOME):
                 raise ValueError("No common power rail. Repeat with longer sampling windows")
             if first_eligible is None:
                 first_eligible = row
-            rows.append(dict(asdict(Arm(**row["arm"])), age=row["age"]))
+            row_fields = {k: v for k, v in asdict(Arm(**row["arm"])).items() if k != "slack_eco"}
+            rows.append(dict(row_fields, age=row["age"]))
     if not 1 <= len(rows) <= 256:
         raise ValueError("Installation requires 1 to 256 qualified configurations")
     objective = report.get("objective") or settings.get("objective") or "balanced"
@@ -509,6 +528,16 @@ def parser():
     p.add_argument("--motion",choices=["on","off","both"],default="on")
     p.add_argument("--caps",nargs="+",type=int,default=[0])
     p.add_argument("--deadlines",nargs="+",type=int,default=[60])
+    p.add_argument("--slack-eco",choices=["off","on","both"],default="off",
+                   help="Evaluate --slack-eco on Async arms (replay-only, never installs)")
+    p.add_argument("--gpu-load",action="store_true",
+                   help="Run concurrent offscreen DX12 graphics load (preempt_producer) during replay calibration. Never installs.")
+    p.add_argument("--gpu-load-chunks",type=int,default=4,
+                   help="DX12 command-list groups per batch for --gpu-load (must divide 32: 1,2,4,8,16,32)")
+    p.add_argument("--gpu-load-rate",type=int,default=0,
+                   help="Producer batches/s cap for --gpu-load (0=uncapped 100%% duty, e.g. 45 for ~10-12%% headroom)")
+    p.add_argument("--gpu-load-window",type=int,default=0,
+                   help="Cooperative in-flight group window depth for --gpu-load (0=unbounded, 1..8, e.g. 2)")
     p.add_argument("--hz",type=int,default=120)
     p.add_argument("--boost",type=float,default=1.)
     p.add_argument("--native",action="store_true")
@@ -558,8 +587,8 @@ def parser():
     action.add_argument("--rollback-profile",type=str,metavar="PROFILE_KEY",
                         help="Restore .json.bak of an Auto profile key")
     action.add_argument("--list",action="store_true")
-    action.add_argument("--gpu-sched-lab",choices=["quick","full","replay","report","lpac"],
-                        help="Run or summarize HexEn's integrated GPU scheduling, bridge, LPAC, and Vulkan qualification lab")
+    action.add_argument("--gpu-sched-lab",choices=["quick","full","replay","report","lpac","inframe"],
+                        help="Run or summarize HexEn's integrated GPU scheduling, bridge, LPAC, in-frame, and Vulkan qualification lab")
     p.add_argument("--lpac-mode",choices=["dry-run","quick","full","resume","trace","replay","explain"],
                    default="quick",help="Sub-mode for --gpu-sched-lab lpac")
     p.add_argument("--lpac-dir",type=Path,default=None,
@@ -803,6 +832,22 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
             vk = caps.get("vulkan_native") or {}
             tl = caps.get("vulkan_translation_layers") or []
             detail = f"vk_native={vk.get('api_decoded', 'none')} translation_layers={len(tl)}"
+            hags = (caps.get("d3d12_hags") or {}).get("status")
+            qgrp = (caps.get("d3d12_queue_groupings") or {}).get("compute_queues_per_3d_queue")
+            dynp = (caps.get("d3d12_dynamic_global_priority") or {}).get("any_elevated_non_realtime_applied")
+            extra = [f"{k}={v}" for k, v in (("hags", hags), ("qgrp", qgrp), ("dynprio", dynp)) if v is not None]
+            if extra:
+                detail += " " + " ".join(extra)
+        elif kind == "vk_contention_report":
+            host_xfer = data.get("d3d11_external_host_transfer")
+            dozen_diag = "vk-dozen-async" in (data.get("pdh_engines") or {})
+            detail = f"d3d11_host_xfer={host_xfer} dozen_diag={dozen_diag}"
+        elif kind == "inframe_report":
+            off = data.get("offscreen") or {}
+            detail = (
+                f"groups={data.get('groups')} verify_ok={data.get('verify_ok')} "
+                f"all_go={data.get('all_go')} worst_added_p95={off.get('worst_added_frame_p95_ms')}ms"
+            )
         elif kind == "preempt_report":
             cmp_p = (data.get("comparisons") or {}).get("priority") or {}
             detail = f"priority_arms={len(cmp_p)} elevated_lab={data.get('elevated_priority', False)}"
@@ -839,10 +884,11 @@ def _summarize_soc_cache(soc_dir: Path, graphics_home: Path):
     print(f"Companion graphics profiles ({graphics_home}): {installed or 'none installed (default Auto untouched)'}")
     print("Unlocked-desktop live verification commands (run manually when display is unlocked):")
     print("  1. python -B -m scripts.graphics_lab --panel --wgc --auto-vulkan --cache")
-    print("  2. python -B -m scripts.pace_game --pid <GamePID> --bundle models/dlss5_presetb_unified --display-events --measure-energy --thermal-samples --rounds 2 --seconds 17 --arms dx12-direct-clock-overlap dx12-direct-clock-adaptive dx12-direct-clock-predict")
-    print("  3. python -B -m scripts.display_lab --seconds 15 --rounds 2 --trace --gpu-time")
-    print("  4. python -B -m scripts.collect_scheduler --elevate")
-    print("  5. .\\HexEn.ps1 --tune-pipeline --gpu-sched-lab report")
+    print("  2. python -B -m scripts.pace_game --pid <GamePID> --bundle models/dlss5_presetb_unified --display-events --measure-energy --thermal-samples --rounds 2 --seconds 17 --arms off dx12-direct-clock-blit dx12-direct-clock-overlap")
+    print("  3. python -B -m scripts.pace_game --pid <GamePID> --bundle models/dlss5_presetb_unified --display-events --measure-energy --thermal-samples --rounds 2 --seconds 17 --arms dx12-direct-clock-overlap dx12-direct-clock-adaptive dx12-direct-clock-predict")
+    print("  4. python -B -m scripts.display_lab --seconds 15 --rounds 2 --trace --gpu-time")
+    print("  5. python -B -m scripts.collect_scheduler --elevate")
+    print("  6. .\\HexEn.ps1 --tune-pipeline --gpu-sched-lab report")
 
 
 def run_gpu_sched_lab(mode: str, graphics_home: Path | None = None, *, lpac_mode: str = "quick", lpac_dir: Path | None = None):
@@ -859,6 +905,10 @@ def run_gpu_sched_lab(mode: str, graphics_home: Path | None = None, *, lpac_mode
         subprocess.run(cmd, cwd=ROOT, check=True)
         if lpac_mode != "dry-run":
             _summarize_soc_cache(soc_dir, home)
+        return
+    if mode == "inframe":
+        subprocess.run([*py, "scripts.inframe_lab", "--cache"], cwd=ROOT, check=True)
+        _summarize_soc_cache(soc_dir, home)
         return
     if mode == "replay":
         cmds = [
@@ -885,6 +935,109 @@ def run_gpu_sched_lab(mode: str, graphics_home: Path | None = None, *, lpac_mode
     for cmd in cmds:
         subprocess.run(cmd, cwd=ROOT, check=True)
     _summarize_soc_cache(soc_dir, home)
+
+
+def _build_gpu_load_cmd(prod_exe: Path, args, duration_s: float) -> list[str]:
+    prod_secs = min(60, max(4, int(math.ceil(duration_s)) + 6))
+    cmd = [
+        str(prod_exe),
+        "--mode",
+        "dx12-gfx",
+        "--depth",
+        "2",
+        "--chunks",
+        str(args.gpu_load_chunks),
+        "--seconds",
+        str(prod_secs),
+    ]
+    if args.gpu_load_rate > 0 or args.gpu_load_window > 0:
+        cmd.extend([
+            "--cooperative",
+            "--window",
+            str(args.gpu_load_window),
+            "--rate",
+            str(args.gpu_load_rate),
+        ])
+    return cmd
+
+
+@contextmanager
+def _gpu_load_context(prod_exe: Path | None, args, duration_s: float):
+    """Run offscreen DX12 contention across one replay measurement when --gpu-load is enabled."""
+    if not getattr(args, "gpu_load", False) or prod_exe is None:
+        yield None
+        return
+    cmd = _build_gpu_load_cmd(prod_exe, args, duration_s)
+    info: dict[str, object] = {}
+    with subprocess.Popen(
+        cmd,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as proc:
+        ready_line = b""
+        ready_timer = threading.Timer(20.0, proc.kill)
+        ready_timer.daemon = True
+        ready_timer.start()
+        try:
+            assert proc.stdout is not None
+            ready_line = proc.stdout.readline()
+        finally:
+            ready_timer.cancel()
+        parts = ready_line.split()
+        if len(parts) != 4 or parts[0] != b"READY":
+            rest = b""
+            try:
+                rest, _ = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            detail = (ready_line + rest).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"GPU contention producer failed before READY: {detail}")
+        try:
+            yield info
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            raise
+        raw_out, _ = proc.communicate(timeout=max(20, int(math.ceil(duration_s)) + 20))
+        if proc.returncode:
+            detail = raw_out.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"GPU contention producer exited {proc.returncode}: {detail}")
+        payload = json.loads(raw_out)
+        if int(payload.get("timeouts", 0)) != 0 or int(payload.get("batches", 0)) <= 0:
+            raise RuntimeError(
+                f"GPU contention producer invalid run: timeouts={payload.get('timeouts')} batches={payload.get('batches')}"
+            )
+        info.update({
+            "mode": payload.get("mode"),
+            "chunks": payload.get("chunks"),
+            "rate": payload.get("rate", 0),
+            "window": payload.get("window", 0),
+            "cooperative": bool(payload.get("cooperative", False)),
+            "batches": int(payload.get("batches", 0)),
+            "batches_per_s": float(payload.get("batches_per_s", 0.0)),
+            "achieved_duty_pct": float(payload.get("achieved_duty_pct", 0.0)),
+            "timeouts": int(payload.get("timeouts", 0)),
+            "checksum": payload.get("checksum"),
+            "checksum_verified": bool(payload.get("checksum_verified", False)),
+            "start_qpc": int(payload.get("start_qpc", 0)),
+            "end_qpc": int(payload.get("end_qpc", 0)),
+            "hz": int(payload.get("hz", 0)),
+        })
+
+
+def _attach_gpu_coverage(info: dict[str, object], qpc_window, qpc_frequency) -> None:
+    if isinstance(qpc_window, (list, tuple)) and len(qpc_window) == 2 and qpc_frequency:
+        lo, hi = int(qpc_window[0]), int(qpc_window[1])
+        hz = int(qpc_frequency)
+        info["covered_window"] = bool(
+            hz == int(info.get("hz", 0))
+            and int(info.get("start_qpc", 0)) <= lo + hz
+            and int(info.get("end_qpc", 0)) >= hi - hz
+        )
 
 
 def main():
@@ -937,6 +1090,22 @@ def main():
         home = args.profile_home.resolve() if args.profile_home else HOME
         install(json.loads(args.install_report.read_bytes()), home=home)
         return
+    if args.slack_eco != "off":
+        if args.install:
+            raise ValueError("Slack-eco calibration is a replay experiment and cannot be installed")
+        if args.mode == "sync":
+            raise ValueError("--slack-eco requires --mode async or --mode both")
+    if args.gpu_load:
+        if args.install:
+            raise ValueError("GPU-contended calibration is a lab study and cannot be installed")
+        if args.gpu_load_chunks not in (1, 2, 4, 8, 16, 32):
+            raise ValueError("--gpu-load-chunks must divide 32 (1, 2, 4, 8, 16, 32)")
+        if not 0 <= args.gpu_load_rate <= 240:
+            raise ValueError("--gpu-load-rate must be in [0, 240]")
+        if not 0 <= args.gpu_load_window <= 8:
+            raise ValueError("--gpu-load-window must be in [0, 8]")
+        if args.warmup + args.seconds > 54:
+            raise ValueError("--gpu-load supports warmup + seconds <= 54")
     if args.max_qnn_ms is not None and (not 0 < args.max_qnn_ms <= 500 or args.compare_cadence or args.compare_pans):
         raise ValueError("Use a QNN budget in (0, 500] ms on a ranked calibration")
     if args.min_fps is None:
@@ -1002,9 +1171,14 @@ def main():
         b_data["correction_energy"] = {"window_power": window_power(snaps_fn(), b_data["wall_window_epoch_ms"])}
         return b_data
 
+    prod_exe = None
+    if args.gpu_load:
+        from scripts.pace_dx11 import graphics_producer
+        prod_exe = graphics_producer()
     sampler=TelemetrySampler(native_exe=exe)
     runs=[]
     bypass_runs=[]
+    load_duration_s = float(args.warmup + args.seconds)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         listing,ref=prepare(Path(tmp),args,launch)
         sampler.start()
@@ -1014,13 +1188,22 @@ def main():
             for n in range(args.rounds):
                 b_data = None
                 if args.interleave_bypass and n % 2 == 0:
-                    b_data = measure_bypass(listing, arms[0].preset, n, sampler.snapshot_samples)
-                    bypass_runs.append(dict(round=n+1, elapsed_s=b_data.get("elapsed_s"),
-                                            window_power=b_data["correction_energy"]["window_power"],
-                                            npu_calls=b_data["counters"]["npu_calls"]))
+                    with _gpu_load_context(prod_exe, args, load_duration_s) as gpu_info:
+                        b_data = measure_bypass(listing, arms[0].preset, n, sampler.snapshot_samples)
+                    b_entry = dict(round=n+1, elapsed_s=b_data.get("elapsed_s"),
+                                   window_power=b_data["correction_energy"]["window_power"],
+                                   npu_calls=b_data["counters"]["npu_calls"])
+                    if gpu_info is not None:
+                        _attach_gpu_coverage(gpu_info, b_data.get("qpc_window"), b_data.get("qpc_frequency"))
+                        b_entry["gpu_load"] = dict(gpu_info)
+                    bypass_runs.append(b_entry)
                 round_runs = []
                 for arm,mode in (plan if n%2==0 else reversed(plan)):
-                    r=measure(arm,args,listing,ref,launch,sampler,mode)
+                    with _gpu_load_context(prod_exe, args, load_duration_s) as gpu_info:
+                        r=measure(arm,args,listing,ref,launch,sampler,mode)
+                    if gpu_info is not None:
+                        _attach_gpu_coverage(gpu_info, r.get("qpc_window"), r.get("qpc_frequency"))
+                        r["gpu_load"] = dict(gpu_info)
                     r["round"]=n+1
                     round_runs.append(r)
                     runs.append(r)
@@ -1029,10 +1212,15 @@ def main():
                           f'{r["reject"]:.1%} suppressed',
                           {k:int(v["gross_mj_per_fresh"]) for k,v in r["rails"].items()},flush=True)
                 if args.interleave_bypass and n % 2 == 1:
-                    b_data = measure_bypass(listing, arms[0].preset, n, sampler.snapshot_samples)
-                    bypass_runs.append(dict(round=n+1, elapsed_s=b_data.get("elapsed_s"),
-                                            window_power=b_data["correction_energy"]["window_power"],
-                                            npu_calls=b_data["counters"]["npu_calls"]))
+                    with _gpu_load_context(prod_exe, args, load_duration_s) as gpu_info:
+                        b_data = measure_bypass(listing, arms[0].preset, n, sampler.snapshot_samples)
+                    b_entry = dict(round=n+1, elapsed_s=b_data.get("elapsed_s"),
+                                   window_power=b_data["correction_energy"]["window_power"],
+                                   npu_calls=b_data["counters"]["npu_calls"])
+                    if gpu_info is not None:
+                        _attach_gpu_coverage(gpu_info, b_data.get("qpc_window"), b_data.get("qpc_frequency"))
+                        b_entry["gpu_load"] = dict(gpu_info)
+                    bypass_runs.append(b_entry)
                 if b_data is not None:
                     rail_inc = "SOC" if args.rail in ("auto", "SOC") else args.rail
                     for rr in round_runs:
@@ -1068,6 +1256,8 @@ def main():
                 rail=top_row.get("rail"),
                 tradeoff=top_row.get("tradeoff") or {},
                 bypass_runs=bypass_runs,
+                **({"installable": False} if (args.gpu_load or args.slack_eco != "off") else {}),
+                **({"gpu_load_config": {"chunks": args.gpu_load_chunks, "rate": args.gpu_load_rate, "window": args.gpu_load_window}} if args.gpu_load else {}),
                 **({"model_fingerprint": model_fp} if model_fp else {}),
                 settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list","profile_home")})
     (folder/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))

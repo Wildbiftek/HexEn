@@ -236,6 +236,7 @@ for _variant in ("split","compute","adaptive","backoff","predict","overlap"):
 
 for _variant,_extra in (("phase",["--refresh-lock"]),("adaptive-final",["--dx12-adaptive-final"]),
                         ("final",["--dx12-final-shader"]),("pack",["--dx12-pack"]),("resolve",["--dx12-resolve"]),("fixed",["--dx12-fixed"]),
+                        ("area",["--dx12-area-proxy"]),("4tap",["--no-dx12-area-proxy"]),("wide8",["--dx12-wide-refine"]),("area-wide8",["--dx12-area-proxy","--dx12-wide-refine"]),
                         ("one",["--readback-stall","--present-queue","1"]),
                         ("isolated-high",["--dx12-isolate","--dx12-high"])):
     RENDERER_TRIALS["dx12-direct-clock-"+_variant+"-overlap"] = [
@@ -308,6 +309,14 @@ def verify_renderer(info, arm):
         raise ValueError("Wrong final draw shader")
     if info.get("adaptive_final",False)!=arm.endswith("-adaptive-final-overlap"):
         raise ValueError("Wrong final draw policy")
+    expect_area = overlap and not arm.endswith(("-resolve-overlap", "-4tap-overlap"))
+    if "dx12_area_proxy" in info:
+        if bool(info["dx12_area_proxy"]) != expect_area:
+            raise ValueError("Unexpected DX12 area-proxy state")
+    elif arm.endswith(("-area-overlap", "-area-wide8-overlap", "-4tap-overlap")):
+        raise ValueError("Missing DX12 area-proxy telemetry")
+    if bool(info.get("dx12_wide_refine",False))!=arm.endswith(("-wide8-overlap","-area-wide8-overlap")):
+        raise ValueError("Unexpected DX12 wide refineMotion state")
     if arm.endswith("-final-overlap"):
         verify_final_draw(h, info.get("adaptive_final", False))
     if info.get("pack_graphics",False)!=arm.endswith("-pack-overlap"):

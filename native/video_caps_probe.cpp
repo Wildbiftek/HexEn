@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "json.hpp"
+#include "d3d12_dyn_priority.hpp"
 
 using Json = nlohmann::json;
 using Microsoft::WRL::ComPtr;
@@ -321,17 +322,11 @@ int main(int argc, char** argv) {
             {"render_passes_tier", SUCCEEDED(support) ? int(tier.RenderPassesTier) : -1},
         };
 
-#ifdef D3D12_COMMAND_QUEUE_GLOBAL_PRIORITY_NORMAL
-        doc["d3d12"]["dynamic_global_priority"] = {
-            {"headers_present", true},
-            {"reason", "headers expose D3D12 dynamic global priority constants"},
-        };
-#else
-        doc["d3d12"]["dynamic_global_priority"] = {
-            {"headers_present", false},
-            {"reason", "bundled llvm-mingw d3d12.h lacks Agility SDK dynamic global priority interfaces (D3D12_COMMAND_QUEUE_GLOBAL_PRIORITY_*)"},
-        };
-#endif
+        doc["d3d12"]["hags"] = hexen::d3d12_dyn::probe_windows_hags();
+        doc["d3d12"]["hardware_scheduling_queue_groupings"] =
+            hexen::d3d12_dyn::probe_queue_groupings(dev.Get());
+        doc["d3d12"]["dynamic_global_priority"] =
+            hexen::d3d12_dyn::probe_dynamic_priority(dev.Get());
 
         if (!json_mode) {
             std::printf("LUID %llu\n", luid12);
@@ -339,8 +334,19 @@ int main(int argc, char** argv) {
                 std::printf("UMA %d coherent %d tile_based %d\n", arch.UMA, arch.CacheCoherentUMA, arch.TileBasedRenderer);
             std::printf("RenderPasses query=%08lx valid=%d tier=%d\n", query, SUCCEEDED(query) && valid.RenderPassesValid,
                         SUCCEEDED(support) ? int(tier.RenderPassesTier) : -1);
-            std::printf("DynamicGlobalPriority headers_present=%d\n",
-                        doc["d3d12"]["dynamic_global_priority"]["headers_present"].get<bool>() ? 1 : 0);
+            const auto& hags = doc["d3d12"]["hags"];
+            const auto& grp = doc["d3d12"]["hardware_scheduling_queue_groupings"];
+            const auto& dyn = doc["d3d12"]["dynamic_global_priority"];
+            std::printf("HAGS status=%s (present=%d) | QueueGroupings hr=%s supported=%d compute_per_3d=%u\n",
+                        hags["status"].get<std::string>().c_str(),
+                        hags["present"].get<bool>() ? 1 : 0,
+                        grp["hr"].get<std::string>().c_str(),
+                        grp["supported"].get<bool>() ? 1 : 0,
+                        grp["compute_queues_per_3d_queue"].get<unsigned>());
+            std::printf("DynamicGlobalPriority headers_present=%d dev9=%s elevated_applied=%d\n",
+                        dyn["headers_present"].get<bool>() ? 1 : 0,
+                        dyn["device9_hr"].get<std::string>().c_str(),
+                        dyn["any_elevated_non_realtime_applied"].get<bool>() ? 1 : 0);
         }
 
         Json queues_json = Json::array();

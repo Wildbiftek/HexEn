@@ -58,7 +58,7 @@ def main():
             results[name] = str(error)
         print(name, results[name], flush=True)
 
-    check("native/video_caps_probe.cpp", ["d3d11", "d3d12", "dxgi"], json_flag="--json")
+    check("native/video_caps_probe.cpp", ["d3d11", "d3d12", "dxgi", "advapi32"], json_flag="--json")
     check("tests/frame_pipeline.cpp")
     check("tests/cooperative.cpp", ["d3d11","d3d12"])
     check("tests/starvation_replay.cpp")

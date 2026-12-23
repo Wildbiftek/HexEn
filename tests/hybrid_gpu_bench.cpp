@@ -401,16 +401,18 @@ float4 reconstruct(int2 p) {
 }
 
 static ComPtr<ID3DBlob> compile_shader(const std::string& source, const char* entry, const char* profile,
-                                       bool ieee_strict = true, bool uma_proxy = false) {
-    D3D_SHADER_MACRO defs[] = {
-        {"HEXEN_LIVE", "1"},
-        {profile[0] == 'c' ? "HEXEN_COMPUTE_PROXY" : nullptr, "1"},
-        {(profile[0] == 'c' && uma_proxy) ? "HEXEN_UMA_PROXY" : nullptr, "1"},
-        {nullptr, nullptr},
-    };
+                                       bool ieee_strict = true, bool uma_proxy = false,
+                                       bool area_proxy = false, bool wide_refine = false) {
+    std::vector<D3D_SHADER_MACRO> defs;
+    defs.push_back({"HEXEN_LIVE", "1"});
+    if (profile[0] == 'c') defs.push_back({"HEXEN_COMPUTE_PROXY", "1"});
+    if (profile[0] == 'c' && uma_proxy) defs.push_back({"HEXEN_UMA_PROXY", "1"});
+    if (area_proxy) defs.push_back({"HEXEN_AREA_PROXY", "1"});
+    if (wide_refine) defs.push_back({"HEXEN_WIDE_REFINE", "1"});
+    defs.push_back({nullptr, nullptr});
     UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | (ieee_strict ? D3DCOMPILE_IEEE_STRICTNESS : 0u);
     ComPtr<ID3DBlob> blob, err;
-    HRESULT hr = D3DCompile(source.data(), source.size(), nullptr, defs, nullptr, entry, profile,
+    HRESULT hr = D3DCompile(source.data(), source.size(), nullptr, defs.data(), nullptr, entry, profile,
                             flags, 0, &blob, &err);
     if (FAILED(hr)) {
         std::string msg = err ? std::string((const char*)err->GetBufferPointer(), err->GetBufferSize()) : "compile error";
@@ -663,18 +665,23 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
     const std::string arm_src = build_shader_source(arm);
 
     const bool use_uma_proxy = (arm == "dx12_uma_proxy");
-    const bool use_host_grid = (arm == "dx12_host_grid");
+    const bool use_discard = (arm == "dx12_discard" || arm == "dx12_host_grid_discard");
+    const bool use_host_grid = (arm == "dx12_host_grid" || arm == "dx12_host_grid_discard");
     const bool use_grid_ring = (arm == "dx12_grid_ring" || use_host_grid);
+    const bool use_area_proxy = (arm == "dx12_area_proxy" || arm == "dx12_area_wide8");
+    const bool use_wide8 = (arm == "dx12_wide8" || arm == "dx12_area_wide8");
 
-    auto build_blobs = [](const std::string& s, bool ps_strict, bool uma = false) {
-        return std::make_tuple(compile_shader(s, "vs", "vs_5_0", true),
-                               compile_shader(s, "ps", "ps_5_0", ps_strict),
-                               compile_shader(s, "csProxy", "cs_5_0", true, uma));
+    auto build_blobs = [](const std::string& s, bool ps_strict, bool uma = false, bool area = false, bool wide8 = false) {
+        return std::make_tuple(compile_shader(s, "vs", "vs_5_0", true, false, area, wide8),
+                               compile_shader(s, "ps", "ps_5_0", ps_strict, false, area, wide8),
+                               compile_shader(s, "csProxy", "cs_5_0", true, uma, area, wide8),
+                               area ? compile_shader(s, "csAreaMid", "cs_5_0", true, uma, true, wide8) : ComPtr<ID3DBlob>{});
     };
-    auto [b_vs, b_ps, b_cs] = build_blobs(base_src, true);
-    auto [a_vs, a_ps, a_cs] = (relaxed_ps || arm == "refine_hoist" || arm == "refine_coarse_fine" || use_uma_proxy)
-        ? build_blobs(arm_src, !relaxed_ps, use_uma_proxy)
-        : std::make_tuple(b_vs, b_ps, b_cs);
+    auto [b_vs, b_ps, b_cs, b_mid] = build_blobs(base_src, true);
+    auto [a_vs, a_ps, a_cs, a_mid] = (relaxed_ps || arm == "refine_hoist" || arm == "refine_coarse_fine" ||
+                                      use_uma_proxy || use_area_proxy || use_wide8)
+        ? build_blobs(arm_src, !relaxed_ps, use_uma_proxy, use_area_proxy, use_wide8)
+        : std::make_tuple(b_vs, b_ps, b_cs, b_mid);
 
     // Optional lab DXIL from the local DXC study. Keep the FXC reference and
     // precision-matched proxy unchanged. Never load shader files in the player.
@@ -702,7 +709,8 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
     Dx12Hybrid gpu(adapter.Get(), d11.Get(), ctx11.Get(), kW, kH, a_vs.Get(), a_ps.Get(),
                    direct_queue.Get(), false, false, a_cs.Get(), &router_stats, nullptr,
                    320, 192, 384, 224, Dx12Hybrid::kGridFmt, nullptr,
-                   use_uma_proxy, use_grid_ring, use_host_grid);
+                   use_uma_proxy, use_grid_ring, use_host_grid, use_discard,
+                   a_mid.Get(), use_area_proxy ? a_cs.Get() : nullptr);
 
     const bool use_dirty_skip = (specialized || arm == "dirty_skip" || arm=="dxc32" || arm=="dxc16" ||
                                  use_uma_proxy || use_grid_ring);
@@ -776,33 +784,38 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         UINT i = UINT(gpu.pending);
         auto& s = gpu.ring[i];
         hr_check(s.allocator->Reset(), "guide alloc");
-        hr_check(s.list->Reset(s.allocator.Get(), base_pso.Get()), "guide list");
-        s.list->SetGraphicsRootSignature(gpu.root.Get());
-        ID3D12DescriptorHeap* heaps[] = {gpu.srv.Get()};
-        s.list->SetDescriptorHeaps(1, heaps);
-        s.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        Dx12Hybrid::barrier(s, s.compact.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        hr_check(s.list->Reset(s.allocator.Get(), use_area_proxy ? nullptr : base_pso.Get()), "guide list");
         Settings prm{kW, kH, kCW, kCH, 1, 1, 2.0f, 1};
         Pose pose{};
-        D3D12_VIEWPORT vp{0, 0, float(kCW), float(kCH), 0, 1};
-        D3D12_RECT sc{0, 0, kCW, kCH};
-        s.list->RSSetViewports(1, &vp);
-        s.list->RSSetScissorRects(1, &sc);
-        auto rtv = gpu.target(3 * i);
-        s.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        auto tab = gpu.srv->GetGPUDescriptorHandleForHeapStart();
-        tab.ptr += gpu.si * (15 * i);
-        auto gv = gpu.grid_view();
-        s.list->SetGraphicsRoot32BitConstants(0, 8, &prm, 0);
-        s.list->SetGraphicsRoot32BitConstants(1, 8, &pose, 0);
-        s.list->SetGraphicsRoot32BitConstants(2, 8, &gv, 0);
-        s.list->SetGraphicsRootDescriptorTable(3, tab);
-        s.list->DrawInstanced(3, 1, 0, 0);
-        Dx12Hybrid::barrier(s, s.compact.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        auto src_l = Dx12Hybrid::location(s.compact.Get()),
-             dst_l = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
-        s.list->CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, nullptr);
-        Dx12Hybrid::barrier(s, s.compact.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (use_area_proxy) {
+            gpu.dispatch_area_proxy(s.list.Get(), i, prm, pose, D3D12_RESOURCE_STATE_COMMON);
+        } else {
+            s.list->SetGraphicsRootSignature(gpu.root.Get());
+            ID3D12DescriptorHeap* heaps[] = {gpu.srv.Get()};
+            s.list->SetDescriptorHeaps(1, heaps);
+            s.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            Dx12Hybrid::barrier(s, s.compact.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            D3D12_VIEWPORT vp{0, 0, float(kCW), float(kCH), 0, 1};
+            D3D12_RECT sc{0, 0, kCW, kCH};
+            s.list->RSSetViewports(1, &vp);
+            s.list->RSSetScissorRects(1, &sc);
+            auto rtv = gpu.target(3 * i);
+            s.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            auto tab = gpu.srv->GetGPUDescriptorHandleForHeapStart();
+            tab.ptr += gpu.si * (15 * i);
+            auto gv = gpu.grid_view();
+            s.list->SetGraphicsRoot32BitConstants(0, 8, &prm, 0);
+            s.list->SetGraphicsRoot32BitConstants(1, 8, &pose, 0);
+            s.list->SetGraphicsRoot32BitConstants(2, 8, &gv, 0);
+            s.list->SetGraphicsRootDescriptorTable(3, tab);
+            s.list->DrawInstanced(3, 1, 0, 0);
+            Dx12Hybrid::barrier(s, s.compact.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            auto src_l = Dx12Hybrid::location(s.compact.Get()),
+                 dst_l = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
+            s.list->CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, nullptr);
+            Dx12Hybrid::barrier(s, s.compact.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        Dx12Hybrid::barrier(s, rt_tex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         hr_check(s.list->Close(), "guide close");
         ID3D12CommandList* lists[] = {s.list.Get()};
         gpu.queue->ExecuteCommandLists(1, lists);
@@ -814,6 +827,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         for (int y = 0; y < kGH; ++y) {
             std::memcpy(guides_out.data() + size_t(y) * kGW * 4, s.mapped + size_t(192 + y) * Dx12Hybrid::pitch, kGW * 8);
         }
+        s.current_input = nullptr;
         gpu.pending = -1;
     };
 
@@ -859,38 +873,46 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         if (async_proxy) {
             auto* ccmd = s.compute_list.Get();
             hr_check(s.compute_alloc->Reset(), "cs alloc");
-            hr_check(ccmd->Reset(s.compute_alloc.Get(), gpu.compute_pso.Get()), "cs list");
-            ccmd->SetComputeRootSignature(gpu.compute_root.Get());
-            ID3D12DescriptorHeap* heaps[] = {gpu.srv.Get()};
-            ccmd->SetDescriptorHeaps(1, heaps);
-            Settings prm{kW, kH, kCW, kCH, 1, 1, 2.0f, 1};
-            Pose pose{};
-            auto gv = gpu.grid_view();
-            ccmd->SetComputeRoot32BitConstants(0, 8, &prm, 0);
-            ccmd->SetComputeRoot32BitConstants(1, 8, &pose, 0);
-            ccmd->SetComputeRoot32BitConstants(2, 8, &gv, 0);
-            auto t0 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
-            t0.ptr += gpu.si * 15 * i;
-            auto t1 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
-            t1.ptr += gpu.si * (15 * kSlots + 2 * i);
-            ccmd->SetComputeRootDescriptorTable(3, t0);
-            ccmd->SetComputeRootDescriptorTable(4, t1);
-            if (record_ts) ccmd->EndQuery(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
-            D3D12_RESOURCE_BARRIER b1{};
-            b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-            ccmd->ResourceBarrier(1, &b1);
-            ccmd->Dispatch(kCW / 8, kCH / 8, 1);
-            if (gpu.uma_proxy) {
-                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
-                ccmd->ResourceBarrier(1, &b1);
+            hr_check(ccmd->Reset(s.compute_alloc.Get(), gpu.area_proxy ? gpu.mid_pso.Get() : gpu.compute_pso.Get()), "cs list");
+            if (gpu.area_proxy) {
+                if (record_ts) ccmd->EndQuery(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
+                Settings prm{kW, kH, kCW, kCH, 1, 1, 2.0f, 1};
+                Pose pose{};
+                gpu.dispatch_area_proxy(ccmd, i, prm, pose, D3D12_RESOURCE_STATE_COMMON);
             } else {
-                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                ccmd->SetComputeRootSignature(gpu.compute_root.Get());
+                ID3D12DescriptorHeap* heaps[] = {gpu.srv.Get()};
+                ccmd->SetDescriptorHeaps(1, heaps);
+                Settings prm{kW, kH, kCW, kCH, 1, 1, 2.0f, 1};
+                Pose pose{};
+                auto gv = gpu.grid_view();
+                ccmd->SetComputeRoot32BitConstants(0, 8, &prm, 0);
+                ccmd->SetComputeRoot32BitConstants(1, 8, &pose, 0);
+                ccmd->SetComputeRoot32BitConstants(2, 8, &gv, 0);
+                auto t0 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
+                t0.ptr += gpu.si * 15 * i;
+                auto t1 = gpu.srv->GetGPUDescriptorHandleForHeapStart();
+                t1.ptr += gpu.si * (15 * kSlots + 2 * i);
+                ccmd->SetComputeRootDescriptorTable(3, t0);
+                ccmd->SetComputeRootDescriptorTable(4, t1);
+                if (record_ts) ccmd->EndQuery(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
+                D3D12_RESOURCE_BARRIER b1{};
+                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
                 ccmd->ResourceBarrier(1, &b1);
-                auto from = Dx12Hybrid::location(s.compact.Get()),
-                     to = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
-                ccmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-                b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
-                ccmd->ResourceBarrier(1, &b1);
+                if (gpu.discard_targets) ccmd->DiscardResource(s.compact.Get(), nullptr);
+                ccmd->Dispatch(kCW / 8, kCH / 8, 1);
+                if (gpu.uma_proxy) {
+                    b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+                    ccmd->ResourceBarrier(1, &b1);
+                } else {
+                    b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    ccmd->ResourceBarrier(1, &b1);
+                    auto from = Dx12Hybrid::location(s.compact.Get()),
+                         to = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
+                    ccmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                    b1.Transition = {s.compact.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+                    ccmd->ResourceBarrier(1, &b1);
+                }
             }
             if (record_ts) {
                 ccmd->EndQuery(compute_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i + 1);
@@ -937,21 +959,35 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
         const UINT qbase = 8 * i;
 
+        bool direct_area_read = false;
         if (!async_proxy && do_proxy_gfx) {
-            if (pso_to_use != base_pso.Get()) cmd->SetPipelineState(base_pso.Get());
             if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 0);
-            Dx12Hybrid::barrier(s, s.compact.Get(), common, rt);
-            draw_pass(0, gpu.target(3 * i), kCW, kCH, 1, Pose{});
-            Dx12Hybrid::barrier(s, s.compact.Get(), rt, copy);
-            if (gpu.uma_proxy) Dx12Hybrid::barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            auto src_l = Dx12Hybrid::location(s.compact.Get()),
-                 dst_l = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
-            cmd->CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, nullptr);
-            if (gpu.uma_proxy) Dx12Hybrid::barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Dx12Hybrid::barrier(s, s.compact.Get(), copy, common);
+            if (gpu.area_proxy) {
+                Settings prm{kW, kH, kCW, kCH, 1, 1, 2.0f, 1};
+                Pose pose{};
+                gpu.dispatch_area_proxy(cmd, i, prm, pose, read);
+                direct_area_read = true;
+                if (s.current_input)
+                    Dx12Hybrid::barrier(s, s.current_input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, read);
+                cmd->SetGraphicsRootSignature(gpu.root.Get());
+                cmd->SetPipelineState(pso_to_use);
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            } else {
+                if (pso_to_use != base_pso.Get()) cmd->SetPipelineState(base_pso.Get());
+                Dx12Hybrid::barrier(s, s.compact.Get(), common, rt);
+                if (gpu.discard_targets) cmd->DiscardResource(s.compact.Get(), nullptr);
+                draw_pass(0, gpu.target(3 * i), kCW, kCH, 1, Pose{});
+                Dx12Hybrid::barrier(s, s.compact.Get(), rt, copy);
+                if (gpu.uma_proxy) Dx12Hybrid::barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                auto src_l = Dx12Hybrid::location(s.compact.Get()),
+                     dst_l = Dx12Hybrid::location(s.read.Get(), gpu.compact_w, gpu.compact_h, gpu.compact_pitch);
+                cmd->CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, nullptr);
+                if (gpu.uma_proxy) Dx12Hybrid::barrier(s, s.read.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Dx12Hybrid::barrier(s, s.compact.Get(), copy, common);
+                if (!specialized && pso_to_use != base_pso.Get()) cmd->SetPipelineState(pso_to_use);
+            }
             if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 1);
             s.proxy = gpu.serial;
-            if (!specialized && pso_to_use != base_pso.Get()) cmd->SetPipelineState(pso_to_use);
         }
 
         const uint64_t t_pack0 = qpc_now();
@@ -997,6 +1033,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         if (do_refine) {
             if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 4);
             Dx12Hybrid::barrier(s, s.flow.Get(), common, rt);
+            if (gpu.discard_targets) cmd->DiscardResource(s.flow.Get(), nullptr);
             draw_pass(1, gpu.target(3 * i + 1), kFW, kFH, 2, pose);
             Dx12Hybrid::barrier(s, s.flow.Get(), rt, common);
             if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 5);
@@ -1006,6 +1043,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         if (record_ts) cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 6);
         if (specialized && pso_to_use != base_pso.Get()) cmd->SetPipelineState(pso_to_use);
         // rt_tex stays in RENDER_TARGET between frames except when read back outside timing
+        if (gpu.discard_targets) cmd->DiscardResource(rt_tex.Get(), nullptr);
         draw_pass(2, rt_heap->GetCPUDescriptorHandleForHeapStart(), kW, kH, 7, pose);
         if (record_ts) {
             cmd->EndQuery(direct_qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qbase + 7);
@@ -1013,6 +1051,10 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
                                   direct_ts_buf.Get(), qbase * sizeof(UINT64));
         }
 
+        if (direct_area_read) {
+            Dx12Hybrid::barrier(s, s.compact.Get(), read, common);
+            if (s.current_input) Dx12Hybrid::barrier(s, s.current_input, read, common);
+        }
         hr_check(cmd->Close(), "dir close");
         ID3D12CommandList* lists[] = {cmd};
         gpu.queue->ExecuteCommandLists(1, lists);
@@ -1020,6 +1062,7 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         s.done = gpu.serial;
         if (used_pair >= 0) gpu.pairs[used_pair].retired = std::max(gpu.pairs[used_pair].retired, gpu.serial);
         hr_check(lease.release(), "lease rel");
+        s.current_input = nullptr;
         gpu.pending = -1;
         return i;
     };
@@ -1067,7 +1110,11 @@ static Dx12ArmResult run_dx12_arm(const std::string& arm, int warmup, int iters,
         const BYTE* r_row = ref_proxy_bytes + size_t(y) * Dx12Hybrid::pitch;
         const BYTE* c_row = gpu.ring[arm_cs_slot].mapped + size_t(y) * Dx12Hybrid::pitch;
         for (UINT b = 0; b < w * 8; ++b) {
-            if (a_row[b] != r_row[b] || c_row[b] != r_row[b]) ++res.readback_diff_bytes;
+            if (use_area_proxy) {
+                if (a_row[b] != c_row[b]) ++res.readback_diff_bytes;
+            } else if (a_row[b] != r_row[b] || c_row[b] != r_row[b]) {
+                ++res.readback_diff_bytes;
+            }
         }
     }
 

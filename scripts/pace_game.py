@@ -46,9 +46,37 @@ def power_samples(root, enabled):
         save(root / "power.json", sampler.snapshot_samples())
 
 
+def hags_registry_state():
+    """Read HKLM GraphicsDrivers HwSchMode without modifying registry state."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers") as key:
+            val, _ = winreg.QueryValueEx(key, "HwSchMode")
+        raw = int(val)
+        status = {1: "disabled", 2: "enabled"}.get(raw, "unknown")
+        return dict(present=True, raw_dword=raw, status=status)
+    except FileNotFoundError:
+        return dict(present=False, raw_dword=None, status="default_or_unset")
+    except OSError as error:
+        return dict(present=False, raw_dword=None, status="unavailable", error=str(error))
+
+
 def save_energy(dest, session, sampler):
-    from scripts.benchmark_sustained_session import correction_energy
-    result = correction_energy(session, sampler.snapshot_samples())
+    from scripts.benchmark_sustained_session import correction_energy, window_power
+    samples_list = sampler.snapshot_samples()
+    if "overall" in session:
+        result = correction_energy(session, samples_list)
+    else:
+        start, end = session["wall_window_epoch_ms"]
+        wp = window_power(samples_list, (start, end))
+        result = dict(
+            fresh_corrections=0,
+            display_attribution="unavailable",
+            overlapping_rails_non_additive=True,
+            rails={},
+            window_power=wp,
+            status="bypass" if wp else "unavailable",
+        )
     save(dest.with_suffix(".energy.json"), result)
     return result
 
@@ -230,6 +258,7 @@ def run(args, root, key, arm, hwnd, env):
         time.sleep(.6)
         require(trace.proc and trace.proc.poll() is None, "PresentMon failed to start")
         require(foreground(hwnd,args.pid), "Game left foreground during startup")
+        wall_start_ms = time.time() * 1000.0
         start = tick()
         with (root / (key+".log")).open("wb") as out:
             proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT) if cmd else None
@@ -254,6 +283,7 @@ def run(args, root, key, arm, hwnd, env):
                     proc.terminate()
                     proc.wait(timeout=5)
         end = tick()
+        wall_end_ms = time.time() * 1000.0
         # The service can take several seconds to deliver the final batch.
         # Focus after the measured window has closed cannot change that data.
         require(foreground(hwnd,args.pid), "Focus lost during measurement")
@@ -262,11 +292,12 @@ def run(args, root, key, arm, hwnd, env):
             plane.stop()
         trace.stop()
     admission_failure = False
+    energy = None
     if cmd:
         require(proc.returncode == 0, "Overlay failed")
         session = read(dest)
         if getattr(args, "power", None):
-            save_energy(dest, session, args.power)
+            energy = save_energy(dest, session, args.power)
         require(session["config"]["enabled"] and session["config"]["preset"] == args.preset
                 and not session["config"]["sync_mode"] and session["config"]["local_motion"]
                 and (session["counters"]["npu_calls"] == 0 if passthrough_control(arm)
@@ -285,8 +316,11 @@ def run(args, root, key, arm, hwnd, env):
     else:
         freq = ct.c_longlong()
         ct.windll.kernel32.QueryPerformanceFrequency(ct.byref(freq))
-        session = dict(qpc_window=[start,end], qpc_frequency=freq.value, elapsed_s=(end-start)/freq.value)
+        session = dict(qpc_window=[start,end], qpc_frequency=freq.value, elapsed_s=(end-start)/freq.value,
+                       wall_window_epoch_ms=[wall_start_ms, wall_end_ms])
         save(dest,session)
+        if getattr(args, "power", None):
+            energy = save_energy(dest, session, args.power)
     game = trace.summarize(session)
     managed = arm=="hybrid-scanout"
     composition = None
@@ -355,7 +389,10 @@ def run(args, root, key, arm, hwnd, env):
         save(root / (key+".pulse.json"), dict(start=first, end=last, frequency=frequency,
                                              batches=batches, copies=args.gpu_pulse))
     stats = session.get("overall",{})
+    power_rails = ((energy or {}).get("rails") or (energy or {}).get("window_power") or {})
+    soc_w = (power_rails.get("SOC") or {}).get("mean_w")
     return dict(key=key, arm=arm, renderer=game, composition=composition,
+                soc_w=soc_w,
                 presentation=session.get("presentation"), effect_rate=session.get("effect_rate"),
                 opaque_frames=session.get("opaque_frames"), gpu_frames=session.get("hybrid",{}).get("frames"),
                 admission_failure=admission_failure, resolution=session.get("resolution"),
@@ -436,9 +473,10 @@ def main():
     root.mkdir(parents=True)
     print(root.name,flush=True)
     env=fc.sdk_htp_environment(fc.resolve_runtime_sdk()[0])
-    if set(args.arms).intersection(RENDERER_TRIALS):
+    if set(args.arms).intersection(RENDERER_TRIALS) or args.display_events:
         save(root/"renderer_run.json", dict(player=digest(overlay.EXE_PATH), arms=args.arms,
-                                           rounds=args.rounds, seconds=args.seconds))
+                                           rounds=args.rounds, seconds=args.seconds,
+                                           hags=hags_registry_state()))
     rows, rejected=[], []
     with fc.device(), thermal_samples(root,args.thermal_samples), clock_samples(root/"clock.json", args.gpu_clock), \
             power_samples(root,args.measure_energy) as power:

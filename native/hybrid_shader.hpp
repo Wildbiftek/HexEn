@@ -145,10 +145,84 @@ RWTexture2D<float4> compactOutput:register(u0);
 #ifdef HEXEN_UMA_PROXY
 RWStructuredBuffer<uint2> cpuGrid:register(u1);
 #endif
+#ifdef HEXEN_AREA_PROXY
+Texture2D<float4> areaMidTex:register(t5);
+RWTexture2D<float4> areaMidOut:register(u2);
+SamplerState areaSampler:register(s0);
+[numthreads(8,8,1)]
+void csAreaMid(uint3 id:SV_DispatchThreadID) {
+    int2 midSize=(sourceSize+3)/4;
+    int2 m=int2(id.xy);
+    if(m.x>=midSize.x || m.y>=midSize.y) return;
+    int2 s0=m*4;
+    if(s0.x+4<=sourceSize.x && s0.y+4<=sourceSize.y) {
+        uint tw,th;
+        image.GetDimensions(tw,th);
+        float2 invTex=1.0/float2(tw,th);
+        float2 base=float2(origin+s0);
+        float3 s=(image.SampleLevel(areaSampler,(base+float2(1,1))*invTex,0).rgb+
+                  image.SampleLevel(areaSampler,(base+float2(3,1))*invTex,0).rgb+
+                  image.SampleLevel(areaSampler,(base+float2(1,3))*invTex,0).rgb+
+                  image.SampleLevel(areaSampler,(base+float2(3,3))*invTex,0).rgb)*.25;
+        areaMidOut[m]=float4(s,1);
+    } else {
+        int2 s1=min(sourceSize,s0+4);
+        float3 acc=0;
+        float cnt=0;
+        [loop] for(int y=s0.y;y<s1.y;++y) {
+            [loop] for(int x=s0.x;x<s1.x;++x) {
+                acc+=image.Load(int3(int2(x,y)+origin,0)).rgb;
+                cnt+=1;
+            }
+        }
+        areaMidOut[m]=float4(acc/max(cnt,1.),1);
+    }
+}
+float4 areaProxy(int2 p) {
+    bool first=grid1.y>0 && p.y<grid1.y;
+    int2 grid=first?grid1:grid2;
+    if(first && p.x>=grid1.x) return 0;
+    if(!first) {
+        p.y-=grid1.y;
+        if(p.x>=grid2.x || p.y>=grid2.y) return 0;
+    }
+    int2 bound=sourceSize*grid.yx;
+    int2 fit=min(grid,(bound+sourceSize.yx/2)/sourceSize.yx);
+    p=clamp(p-(grid-fit)/2,0,fit-1);
+    int2 midSize=(sourceSize+3)/4;
+    float2 scale=float2(sourceSize)/float2(fit);
+    float2 aF=float2(p)*scale;
+    float2 bF=float2(p+1)*scale;
+    int2 loM=max(int2(0,0),int2(floor(aF*.25)));
+    int2 hiM=max(loM,min(midSize-1,int2(floor((bF-1e-5)*.25))));
+    float3 acc=0;
+    float wSum=0;
+    [loop] for(int my=loM.y;my<=hiM.y;++my) {
+        float wy=min(bF.y,float(min(sourceSize.y,my*4+4)))-max(aF.y,float(my*4));
+        if(wy<=0) continue;
+        float3 rowAcc=0;
+        float rowW=0;
+        [loop] for(int mx=loM.x;mx<=hiM.x;++mx) {
+            float wx=min(bF.x,float(min(sourceSize.x,mx*4+4)))-max(aF.x,float(mx*4));
+            if(wx<=0) continue;
+            rowAcc+=areaMidTex.Load(int3(mx,my,0)).rgb*wx;
+            rowW+=wx;
+        }
+        acc+=rowAcc*wy;
+        wSum+=rowW*wy;
+    }
+    float3 s=acc/max(wSum,1e-6);
+    return float4(hdrMode?percept(s):s,1);
+}
+#endif
 [numthreads(8,8,1)]
 void csProxy(uint3 id:SV_DispatchThreadID) {
     if(id.x>=uint(max(grid1.x,grid2.x)) || id.y>=uint(grid1.y+grid2.y)) return;
+#ifdef HEXEN_AREA_PROXY
+    float4 v=areaProxy(int2(id.xy));
+#else
     float4 v=proxy(int2(id.xy));
+#endif
 #ifdef HEXEN_UMA_PROXY
     if(id.y>=uint(grid1.y) && id.x<uint(grid2.x))
 #ifdef HEXEN_COMPACT_G2_ONLY
@@ -173,6 +247,44 @@ Texture2D<float4> residualFlow:register(t4);
 #ifdef HEXEN_LIVE
 // The CPU fits the last completed proxy. Refine against this capture before
 // lighting it, without waiting for its readback. One vector per 16x16 tile.
+#ifdef HEXEN_WIDE_REFINE
+float4 refineMotion(int2 tile) {
+    int2 center=min(tile*16+8,grid2-7);
+    int2 prior=int2(round(displacement));
+    float3 now[9];
+    [unroll] for(int j=0;j<9;j++) {
+        int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
+#ifdef HEXEN_ASYNC_VK
+        now[j]=currentAt(p);
+#else
+        now[j]=currentProxy.Load(int3(p+int2(0,(viewPad.x&1)?0:grid1.y),0)).rgb;
+#endif
+    }
+    float best=1e5, runner=1e5, initial=0;
+    int2 chosen=0;
+    [loop] for(int i=-1;i<289;i++) {
+        int2 d=i<0 ? int2(0,0) : int2(i%17-8,i/17-8);
+        if(i==144) continue;
+        float cost=0;
+        [unroll] for(int j=0;j<9;j++) {
+            int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
+            float4 ref=guides.Load(int3(p-prior-d,0));
+            float err=dot(abs(now[j]-ref.rgb),float3(1,1,1));
+            cost+=ref.a>.5 ? min(.25,err) : .25;
+        }
+        if(i<0) {
+            initial=cost;
+            if(cost<.05) return 0;
+        }
+        cost+=.012*dot(abs(float2(d)),float2(1,1));
+        if(cost<best) {runner=best; best=cost; chosen=d;}
+        else runner=min(runner,cost);
+    }
+    // Ambiguity, occlusions and cuts never authorize a new displacement.
+    if(best>=.77*initial || best>.82 || runner-best<.020) return 0;
+    return float4(float2(prior+chosen)-displacement,0,0);
+}
+#else
 float4 refineMotion(int2 tile) {
     int2 center=min(tile*16+8,grid2-7);
     int2 prior=int2(round(displacement));
@@ -206,6 +318,7 @@ float4 refineMotion(int2 tile) {
     if(best>=.77*initial || best>.82 || runner-best<.020) return 0;
     return float4(float2(prior+chosen)-displacement,0,0);
 }
+#endif
 #endif
 float3 invCurve(float3 p) { return p*p*(.758+.242*p); }
 

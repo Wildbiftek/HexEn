@@ -223,6 +223,13 @@ int main() try {
         check(vkEnumerateDeviceExtensionProperties(dev, nullptr, &n, extensions.data()));
         for (auto key : kProbeExts)
             info["advertised"][key] = has(key);
+        std::vector<std::string> qcom_exts;
+        for (const auto& ext : extensions) {
+            if (std::strncmp(ext.extensionName, "VK_QCOM_", 8) == 0)
+                qcom_exts.emplace_back(ext.extensionName);
+        }
+        std::sort(qcom_exts.begin(), qcom_exts.end());
+        info["qcom_extensions"] = qcom_exts;
 
         if (app.apiVersion >= VK_API_VERSION_1_1 && properties.apiVersion >= VK_API_VERSION_1_1 &&
             vkGetPhysicalDeviceProperties2 && vkGetPhysicalDeviceFeatures2) {

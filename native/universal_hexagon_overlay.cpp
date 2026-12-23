@@ -3108,7 +3108,7 @@ struct OverlayState {
     hexen::SubmissionWindow::Mode submission=hexen::SubmissionWindow::Off;
     Dx12Hybrid::Work dx12_work=Dx12Hybrid::Work::Full;
     bool final_shader=false, adaptive_final=false, pack_graphics=false, resolve_compute=false, isolate_queue=false, gpu_above=false, compute_proxy=false, hwnd_flip=false, adaptive_proxy=false;
-    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
+    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_area_proxy=false, dx12_wide_refine=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false,thermal_fresh=true,refresh_lock=false;
@@ -6911,7 +6911,7 @@ struct SessionTelemetry {
             {"overlap_frames",hybrid.overlap_frames},{"release_overlap",st.release_overlap},
             {"capture_clock",st.capture_clock},{"thermal_fresh",st.thermal_fresh},{"refresh_lock",st.refresh_lock},{"proxy_prime",st.proxy_prime},{"gpu_above",st.gpu_above},
             {"final_shader",st.final_shader},{"adaptive_final",st.adaptive_final},{"pack_graphics",st.pack_graphics},{"resolve_compute",st.resolve_compute},{"compute_proxy",st.compute_proxy},{"hwnd_flip",st.hwnd_flip},{"adaptive_proxy",st.adaptive_proxy || hybrid.overlap_frames>0},
-            {"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},
+            {"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy},{"dx12_wide_refine",st.dx12_wide_refine},
             {"identity_align_skip",st.identity_align_skip},{"slack_eco",st.slack_eco},{"align_cap_ms",st.align_cap_ms},{"force_pass1_slipstream",st.force_pass1_slipstream},
             {"predictive",st.predictive || hybrid.overlap_frames>0},{"long_backoff",st.long_backoff || hybrid.overlap_frames>0},
             {"all_slot_waits",st.all_slot_waits || hybrid.overlap_frames>0},
@@ -8955,19 +8955,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(use12) {
                                         try {
                                             auto make_renderer=[&](bool compute) {
-                                                ComPtr<ID3DBlob> cs,resolve,final_ps;
+                                                ComPtr<ID3DBlob> cs,resolve,final_ps,area_mid;
                                                 const bool use_uma = compute && st.dx12_uma_proxy;
                                                 const bool g2_only = use_uma && !(overlap || st.adaptive_proxy);
-                                                auto [v,p]=LiveHybrid::bytecode(compute?std::addressof(cs):nullptr,
+                                                const bool need_cs = compute || st.dx12_area_proxy;
+                                                auto [v,p]=LiveHybrid::bytecode(need_cs?std::addressof(cs):nullptr,
                                                     st.resolve_compute?std::addressof(resolve):nullptr,
                                                     st.final_shader?std::addressof(final_ps):nullptr,
-                                                    use_uma, g2_only);
+                                                    use_uma, g2_only, st.dx12_area_proxy, st.dx12_wide_refine,
+                                                    st.dx12_area_proxy?std::addressof(area_mid):nullptr);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
                                                     cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
-                                                    st.isolate_queue,cs.Get(),compute && (overlap || st.adaptive_proxy) ?
+                                                    st.isolate_queue,compute?cs.Get():nullptr,compute && (overlap || st.adaptive_proxy) ?
                                                         &sess_tel.hybrid.balance : nullptr,resolve.Get(),
                                                     g1_w,g1_h,g2_w,g2_h,out_fmt,final_ps.Get(),
-                                                    use_uma, st.dx12_grid_ring, st.dx12_host_grid);
+                                                    use_uma, st.dx12_grid_ring, st.dx12_host_grid, st.dx12_discard,
+                                                    area_mid.Get(), cs.Get());
                                                 if (bool(r->compute)!=compute) throw std::runtime_error("Wrong proxy queue");
                                                 return r;
                                             };
@@ -17311,7 +17314,8 @@ int wmain(int argc, wchar_t** argv) {
     bool elastic_sync = true;
     bool force_elastic_sync = false;
     bool pass1_slipstream = false;
-    bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false;
+    bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
+    int dx12_area_proxy_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
     bool include_lab_models = false;
@@ -17768,6 +17772,10 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-uma-proxy") dx12_uma_proxy=true;
             else if (arg == L"--dx12-grid-ring") dx12_grid_ring=true;
             else if (arg == L"--dx12-host-grid") dx12_host_grid=true;
+            else if (arg == L"--dx12-discard") dx12_discard=true;
+            else if (arg == L"--dx12-area-proxy") dx12_area_proxy_override=1;
+            else if (arg == L"--no-dx12-area-proxy") dx12_area_proxy_override=0;
+            else if (arg == L"--dx12-wide-refine") dx12_wide_refine=true;
             else if (arg == L"--identity-align-skip") identity_align_skip=true;
             else if (arg == L"--slack-eco") slack_eco=true;
             else if (arg == L"--align-cap-ms") align_cap_ms=std::clamp(std::stod(need()), 0.5, 12.0);
@@ -18346,6 +18354,8 @@ int wmain(int argc, wchar_t** argv) {
         st.dx12_uma_proxy = dx12_uma_proxy;
         st.dx12_grid_ring = dx12_grid_ring || dx12_host_grid;
         st.dx12_host_grid = dx12_host_grid;
+        st.dx12_discard = dx12_discard;
+        st.dx12_wide_refine = dx12_wide_refine;
         st.relax_idle_power.store(relax_idle_power);
         st.session_log_path = session_log_path;
         st.session_seconds = session_seconds;
@@ -18518,6 +18528,10 @@ int wmain(int argc, wchar_t** argv) {
         st.adaptive_proxy=adaptive_proxy;
         st.predictive=predictive;
         st.all_slot_waits=all_slot_waits;
+        const bool default_area_proxy = (st.release_overlap || all_slot_waits) && !resolve_compute;
+        st.dx12_area_proxy = (dx12_area_proxy_override >= 0) ? (dx12_area_proxy_override != 0) : default_area_proxy;
+        if (st.dx12_area_proxy && resolve_compute)
+            throw std::runtime_error("DX12 area proxy cannot combine with compute resolve");
         st.long_backoff=long_backoff;
         if (hwnd_flip && (!direct_wgc || !capture_clock || session_seconds>90))
             throw std::runtime_error("HWND flip trial needs timed direct DX12");
