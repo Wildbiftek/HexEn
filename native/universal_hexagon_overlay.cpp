@@ -40,9 +40,12 @@
 #include "hybrid_shader.hpp"
 #include "frame_pipeline.hpp"
 #include "overlap_recovery.hpp"
+#include "npu_recovery.hpp"
 #include "partition_abort.hpp"
 #include "coop_link.hpp"
 #include "submission_window.hpp"
+#include <tlhelp32.h>
+#include <psapi.h>
 
 #ifndef WM_WTSSESSION_CHANGE
 #define WM_WTSSESSION_CHANGE 0x02B1
@@ -340,8 +343,59 @@ void hr_check(HRESULT hr, const char* stage) {
 
 void qcheck(Qnn_ErrorHandle_t e, const char* label) {
     if (e != QNN_SUCCESS) {
-        throw std::runtime_error(std::string(label) + " QNN=" + std::to_string(uint64_t(e)));
+        const std::string msg = std::string(label) + " QNN=" + std::to_string(uint64_t(e));
+        if (label && std::strncmp(label, "graphExecute", 12) == 0) {
+            throw hexen::resilience::NpuExecutionError(msg, uint64_t(e), false);
+        }
+        throw std::runtime_error(msg);
     }
+}
+
+struct ProcessHealthSample {
+    double private_mb = 0.0;
+    double working_set_mb = 0.0;
+    uint32_t handles = 0;
+    uint32_t threads = 0;
+};
+
+inline ProcessHealthSample sample_process_health() {
+    ProcessHealthSample out{};
+    HANDLE self = GetCurrentProcess();
+    DWORD hcnt = 0;
+    if (GetProcessHandleCount(self, &hcnt)) out.handles = uint32_t(hcnt);
+
+    using GetMemFn = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    static GetMemFn pGetMem = []() -> GetMemFn {
+        if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+            if (auto fn = reinterpret_cast<GetMemFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo"))) return fn;
+        }
+        if (HMODULE ps = LoadLibraryW(L"psapi.dll")) {
+            if (auto fn = reinterpret_cast<GetMemFn>(GetProcAddress(ps, "GetProcessMemoryInfo"))) return fn;
+        }
+        return nullptr;
+    }();
+    if (pGetMem) {
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (pGetMem(self, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+            out.private_mb = double(pmc.PrivateUsage) / (1024.0 * 1024.0);
+            out.working_set_mb = double(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+        }
+    }
+
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == pid) ++out.threads;
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+    return out;
 }
 
 bool restricted_desktop_session();
@@ -576,7 +630,14 @@ struct HexagonSession {
     qnn_dep_check::HtpPlatformCaps htp_caps{};
     std::atomic<uint64_t> aborted_partition_runs{0};
     std::atomic<uint64_t> aborted_partition_stages_saved{0};
+    std::atomic<uint64_t> exec_calls_since_load{0};
+    std::function<void(const char*)> before_exec_hook;
     double load_ms = 0.0;
+
+    void maybe_inject_exec_fault(const char* op) {
+        exec_calls_since_load.fetch_add(1, std::memory_order_relaxed);
+        if (before_exec_hook) before_exec_hook(op);
+    }
 
     struct UnifiedGraphSlot {
         std::string name;
@@ -1222,6 +1283,8 @@ public:
             explicit GraphScope(std::atomic<bool>* f):flag(f) { if(flag) flag->store(true); }
             ~GraphScope() { if(flag) flag->store(false); }
         } active(enhancement_active);
+        const std::string exec_op = "graphExecute:" + slot.name;
+        maybe_inject_exec_fault(exec_op.c_str());
         const auto rc = slot.partition
             ? slot.partition->execute_abortable(api, std::forward<AbortPred>(should_abort), &aborted, &stages_ran, &tin, &tout)
             : api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr);
@@ -1229,7 +1292,7 @@ public:
             const double us = (now_ms() - start_ms) * 1000.0;
             measured_graph_us->fetch_add(uint64_t(us + 0.5), std::memory_order_relaxed);
         }
-        if (rc != QNN_SUCCESS) qcheck(rc, ("graphExecute:" + slot.name).c_str());
+        if (rc != QNN_SUCCESS) qcheck(rc, exec_op.c_str());
         if (aborted && slot.partition) {
             aborted_partition_runs.fetch_add(1, std::memory_order_relaxed);
             if (slot.partition->stage_count() > stages_ran) {
@@ -1361,12 +1424,14 @@ public:
             tin.v1.clientBuf = {in_u16, in_bytes};
         }
         if (ion_out) {
+            maybe_inject_exec_fault("graphExecute");
             qcheck(api.graphExecute(graph, &tin, 1, &tout, 1, nullptr, nullptr), "graphExecute");
             if (reinterpret_cast<uint8_t*>(out_u16) != ion_out) std::memcpy(out_u16, ion_out, out_bytes);
             return;
         }
         tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
         tout.v1.clientBuf = {out_u16, out_bytes};
+        maybe_inject_exec_fault("graphExecute");
         qcheck(api.graphExecute(graph, &tin, 1, &tout, 1, nullptr, nullptr), "graphExecute");
     }
 
@@ -1384,6 +1449,7 @@ public:
             q_in[state_in_idx].v1.clientBuf = {s_in.data(), uint32_t(s_in.size())};
             q_out[state_out_idx].v1.clientBuf = {s_out.data(), uint32_t(s_out.size())};
         }
+        maybe_inject_exec_fault("graphExecute");
         qcheck(api.graphExecute(graph, q_in.data(), uint32_t(q_in.size()),
                                 q_out.data(), uint32_t(q_out.size()), nullptr, nullptr),
                "graphExecute");
@@ -3158,17 +3224,40 @@ struct OverlayState {
     mutable std::mutex overlap_recovery_mu;
     hexen::resilience::OverlapRecoveryPolicy overlap_recovery_policy;
 
+    std::atomic<bool> npu_recovery_enabled{false};
+    std::atomic<bool> npu_recovery_degraded{false};
+    std::atomic<bool> npu_inject_active{false};
+    std::atomic<bool> npu_unlock_resume_req{false};
+    std::atomic<uint64_t> npu_rebuilds_succeeded{0};
+    mutable std::mutex npu_recovery_mu;
+    mutable hexen::resilience::NpuInjectionSpec npu_inject_spec{};
+    mutable uint64_t npu_inject_global_calls = 0;
+    hexen::resilience::NpuRecoveryPolicy npu_recovery_policy{};
+
     bool on_unlock_or_resume_event() {
-        if (!overlap_recovery_enabled.load(std::memory_order_relaxed)) return false;
+        const bool ov_en = overlap_recovery_enabled.load(std::memory_order_relaxed);
+        const bool npu_en = npu_recovery_enabled.load(std::memory_order_relaxed);
+        if (!ov_en && !npu_en) return false;
         overlap_unlock_events.fetch_add(1, std::memory_order_relaxed);
         bool retry_allowed = false;
-        {
-            std::lock_guard<std::mutex> lk(overlap_recovery_mu);
-            retry_allowed = overlap_recovery_policy.on_unlock_or_resume(now_ms());
+        if (ov_en) {
+            {
+                std::lock_guard<std::mutex> lk(overlap_recovery_mu);
+                retry_allowed = overlap_recovery_policy.on_unlock_or_resume(now_ms());
+            }
+            overlap_unlock_resume_req.store(true, std::memory_order_release);
+            if (retry_allowed) {
+                dx12_failed.store(false, std::memory_order_release);
+            }
         }
-        overlap_unlock_resume_req.store(true, std::memory_order_release);
-        if (retry_allowed) {
-            dx12_failed.store(false, std::memory_order_release);
+        if (npu_en) {
+            {
+                std::lock_guard<std::mutex> lk(npu_recovery_mu);
+                npu_recovery_policy.reset_on_unlock_or_switch();
+            }
+            npu_recovery_degraded.store(false, std::memory_order_release);
+            npu_unlock_resume_req.store(true, std::memory_order_release);
+            retry_allowed = true;
         }
         notify_worker();
         return retry_allowed;
@@ -6177,9 +6266,11 @@ struct AsyncTeacherRunner {
 #endif
             stop_req = true;
             pause_req = false;
+            err = nullptr;
         }
         cv_in.notify_all();
         if (thr.joinable()) thr.join();
+        err = nullptr;
         ready_inputs={}; disp_inputs={};
         ready_effect.reset();
         disp_effect.reset();
@@ -7116,6 +7207,21 @@ struct SessionTelemetry {
                     {"consecutive_outer_recoveries", p.consecutive_outer_recoveries},
                 };
             }() : Json(nullptr)},
+            {"npu_recovery", st.npu_recovery_enabled.load() ? [&]() {
+                std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                const auto& p = st.npu_recovery_policy;
+                return Json{
+                    {"enabled", true},
+                    {"total_faults", p.total_faults},
+                    {"total_rebuilds", p.total_rebuilds},
+                    {"rebuilds_succeeded", st.npu_rebuilds_succeeded.load(std::memory_order_relaxed)},
+                    {"consecutive_rebuilds", p.consecutive_rebuilds},
+                    {"max_consecutive_rebuilds", p.max_consecutive_rebuilds},
+                    {"degraded_passthrough", p.degraded_passthrough},
+                    {"last_error", p.last_error},
+                    {"status_message", p.status_message()},
+                };
+            }() : Json(nullptr)},
             {"renderer_counts",{{"dx12",hybrid.dx12_frames},{"dx11_hybrid",hybrid.frames-hybrid.dx12_frames}}},
             {"hybrid_requested",hexen::wants_gpu(st.output.load())},{"hybrid_check",st.hybrid_check},
             {"camera_fov",st.camera_degrees.load()},{"hybrid_early",st.hybrid_early || hybrid.overlap_frames>0},{"split_proxy",st.split_proxy || hybrid.overlap_frames>0},
@@ -7346,6 +7452,24 @@ struct WorkerModel {
         engine.set_fast_npu_lift(st.fast_npu_lift.load(std::memory_order_relaxed));
         engine.set_temporal_reprojection(st.temporal_reprojection);
         engine.set_nr_conditioning(st.nr_style, st.nr_tone, st.nr_structure);
+        if (st.npu_inject_active.load(std::memory_order_relaxed)) {
+            hex.before_exec_hook = [&st, hptr = &hex](const char* op) {
+                const uint64_t local_calls = hptr->exec_calls_since_load.load(std::memory_order_relaxed);
+                bool fire = false;
+                uint64_t gcall = 0;
+                {
+                    std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                    gcall = ++st.npu_inject_global_calls;
+                    fire = st.npu_inject_spec.should_fail(gcall, local_calls);
+                }
+                if (fire) {
+                    throw hexen::resilience::NpuExecutionError(
+                        std::string(op ? op : "graphExecute") + " QNN=14001 [injected call=" +
+                            std::to_string(gcall) + "]",
+                        14001, true);
+                }
+            };
+        }
         if (w > 0 && h > 0) engine.configure(w, h);
     }
 };
@@ -7395,6 +7519,17 @@ bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
             st.num_presets.store(int(st.presets.size()), std::memory_order_release);
             st.active_preset_idx.store(selected, std::memory_order_release);
             hwnd = st.overlay_hwnd;
+        }
+        if (st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+            st.npu_recovery_policy.reset_on_unlock_or_switch();
+            if (st.npu_inject_active.load(std::memory_order_relaxed)) {
+                st.npu_inject_spec.note_rebuild();
+            }
+            st.npu_recovery_degraded.store(false, std::memory_order_release);
+        } else if (st.npu_inject_active.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+            st.npu_inject_spec.note_rebuild();
         }
     } catch (const std::exception& failed) {
         // Don't clobber a newer selection made while this load was in flight.
@@ -7621,6 +7756,117 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         const DXGI_PRESENT_PARAMETERS present_params{};
         int consecutive_recoveries = 0;
         double last_fse_warn_ms = 0.0;
+        bool npu_rebuild_pending = false;
+        double npu_rebuild_due_ms = 0.0;
+        fs::path last_model_dir = model ? model->hex.model_dir : hexagon_dir;
+        auto npu_hold_off = [&]() -> bool {
+            return st.npu_recovery_enabled.load(std::memory_order_relaxed) &&
+                   (npu_rebuild_pending || st.npu_recovery_degraded.load(std::memory_order_acquire));
+        };
+        auto mark_npu_healthy = [&]() {
+            if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) return;
+            bool restored = false;
+            {
+                std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                restored = (st.npu_recovery_policy.consecutive_rebuilds > 0);
+                st.npu_recovery_policy.note_healthy_correction();
+            }
+            if (restored) {
+                st.set_toast("Hexagon NPU recovered", 2600.0);
+                if (st.panel_ptr) st.panel_ptr->repaint();
+            }
+        };
+        auto trigger_npu_fault = [&](const std::string& msg) {
+            pipe.shutdown();
+            int delay_ms = 500;
+            bool do_retry = false;
+            std::string toast;
+            {
+                std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                do_retry = st.npu_recovery_policy.on_fault(msg, &delay_ms);
+                toast = st.npu_recovery_policy.status_message();
+            }
+            if (do_retry) {
+                npu_rebuild_pending = true;
+                npu_rebuild_due_ms = now_ms() + double(delay_ms);
+                st.npu_recovery_degraded.store(false, std::memory_order_release);
+            } else {
+                npu_rebuild_pending = false;
+                st.npu_recovery_degraded.store(true, std::memory_order_release);
+            }
+            if (!toast.empty()) st.set_toast(toast, 4000.0);
+            if (!quiet_logs) {
+                std::fprintf(stderr, "[overlay] Hexagon NPU fault (%s) -> %s\n",
+                             msg.c_str(),
+                             do_retry ? ("rebuilding in " + std::to_string(delay_ms) + " ms").c_str()
+                                      : "degraded clean passthrough");
+                std::fflush(stderr);
+            }
+            if (st.panel_ptr) st.panel_ptr->repaint();
+        };
+        auto handle_npu_exception_in_loop = [&](const std::exception_ptr& ep) {
+            std::string msg = "NPU execution failed";
+            if (ep) {
+                try {
+                    std::rethrow_exception(ep);
+                } catch (const std::exception& ex) {
+                    msg = ex.what();
+                } catch (...) {}
+            }
+            trigger_npu_fault(msg);
+        };
+        auto rebuild_npu_model_now = [&](int w_hint, int h_hint) -> bool {
+            pipe.shutdown();
+            if (model) last_model_dir = model->hex.model_dir;
+            try {
+                model.reset();
+                model = std::make_unique<WorkerModel>(last_model_dir, st, w_hint, h_hint);
+                if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
+                st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
+                update_fallback_gop(model->hex, model->engine);
+                auto_gov.reset();
+                elastic_ctrl.reset();
+                idle_timer.reset();
+                st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
+                thermal_gov.select_preset(-1);
+                {
+                    std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                    st.npu_recovery_policy.on_rebuild_succeeded();
+                    if (st.npu_inject_active.load(std::memory_order_relaxed)) {
+                        st.npu_inject_spec.note_rebuild();
+                    }
+                }
+                st.npu_rebuilds_succeeded.fetch_add(1, std::memory_order_relaxed);
+                npu_rebuild_pending = false;
+                st.npu_recovery_degraded.store(false, std::memory_order_release);
+                if (!quiet_logs) {
+                    log_hex_ready(model->hex, model->engine);
+                }
+                return true;
+            } catch (const std::exception& rbx) {
+                std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                st.npu_recovery_policy.on_rebuild_failed(rbx.what());
+                if (st.npu_recovery_policy.degraded_passthrough) {
+                    npu_rebuild_pending = false;
+                    st.npu_recovery_degraded.store(true, std::memory_order_release);
+                    st.set_toast(st.npu_recovery_policy.status_message(), 4000.0);
+                } else {
+                    int next_delay = 500;
+                    const bool more = st.npu_recovery_policy.on_fault(rbx.what(), &next_delay);
+                    if (more) {
+                        npu_rebuild_pending = true;
+                        npu_rebuild_due_ms = now_ms() + double(next_delay);
+                        st.set_toast(st.npu_recovery_policy.status_message(), 4000.0);
+                    } else {
+                        npu_rebuild_pending = false;
+                        st.npu_recovery_degraded.store(true, std::memory_order_release);
+                        st.set_toast(st.npu_recovery_policy.status_message(), 4000.0);
+                    }
+                }
+                if (st.panel_ptr) st.panel_ptr->repaint();
+                return false;
+            }
+        };
         auto wants_stall=[&]() {
             return st.stall_requested.load() && !st.sync_mode.load() &&
                 st.capture_mode.load()!=int(CaptureBackend::Dxgi) && !st.test_synth_capture_active.load();
@@ -7686,7 +7932,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 st.have_hdr_texture=profile.hdr_texture;
                 st.allow_auto_output=profile.auto_output();
                 st.framewarp_supported=st.framewarp_player && profile.auto_output() && profile.hdr_texture &&
-                    npu_ok && model->hex.detected_htp_arch==81 && gpu_ver==qnn_dep_check::Ver4{32,0,187,1} &&
+                    npu_ok && (model && model->hex.detected_htp_arch==81) && gpu_ver==qnn_dep_check::Ver4{32,0,187,1} &&
                     std::wstring(capture_adapter.Description).find(L"X2-90")!=std::wstring::npos;
                 if(!profile.auto_output()) st.output=hexen::Output::Compatible;
                 const auto set_gpu_hint=[](IDXGIDevice1* target, INT requested) {
@@ -8197,7 +8443,31 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         prev_src_sig.clear();
                         identical_streak = 0;
                         last_sync_out_gidx = -1;
+                        if (model) last_model_dir = model->hex.model_dir;
                         if (st.panel_ptr) st.panel_ptr->repaint();
+                    }
+
+                    if (st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                        if (st.npu_unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
+                            npu_rebuild_pending = false;
+                            if (!model) rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h);
+                            if (gpu) gpu->offered = false;
+                            if (st.panel_ptr) st.panel_ptr->repaint();
+                        }
+                        if (npu_rebuild_pending && now_ms() >= npu_rebuild_due_ms) {
+                            if (rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h)) {
+                                if (gpu) gpu->offered = false;
+                                prev_src_sig.clear();
+                                identical_streak = 0;
+                                last_sync_out_gidx = -1;
+                            }
+                            if (st.panel_ptr) st.panel_ptr->repaint();
+                        }
+                    }
+
+                    if (!model) {
+                        Sleep(16);
+                        continue;
                     }
 
                     auto& hex = model->hex;
@@ -8549,11 +8819,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (gpu->has_first()) gpu->staged.prepare(gpu->last,gpu->first,gpu->second);
                                 else gpu->staged.prepare(gpu->last,gpu->second,gpu->first);
                                 ++stats.staged_pairs;
-                            } else if (!gpu->offered && proxy_eligible() && st.allow_thermal_cadence(gpu->last, false)) {
+                            } else if (!gpu->offered && proxy_eligible() && !npu_hold_off() && st.allow_thermal_cadence(gpu->last, false)) {
+                                bool had_pipe_err = false;
+                                std::exception_ptr pipe_ep;
                                 {
                                     std::lock_guard<std::mutex> lock(pipe.mu);
-                                    if (pipe.err) std::rethrow_exception(pipe.err);
-                                    offer_hybrid(st.temporal.load());
+                                    if (pipe.err) {
+                                        if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                            std::rethrow_exception(pipe.err);
+                                        }
+                                        pipe_ep = pipe.err;
+                                        pipe.err = nullptr;
+                                        had_pipe_err = true;
+                                    } else {
+                                        offer_hybrid(st.temporal.load());
+                                    }
+                                }
+                                if (had_pipe_err) {
+                                    handle_npu_exception_in_loop(pipe_ep);
+                                    if (gpu) gpu->offered = false;
+                                    return;
                                 }
                                 ++stats.early_offers;
                                 stats.slot_offers+=slot;
@@ -10181,7 +10466,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const bool can_nocopy_cur_proxy = fast_host && !legacy_cp_disp && !quiescent_drain_only && !need_settle_wait;
                         bool mixed_res_2x = false;
                         if (hex.is_unified) {
-                            if (!pipe.started) {
+                            if (!pipe.started && !npu_hold_off()) {
                                 pipe.start_unified(hex, st, engine, 2);
                             }
                             // Both input samplers and the producer must use the same pair.
@@ -10191,7 +10476,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             mixed_res_2x = (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx);
                             if (gpu_frame) {
                                 pack_ms=mapped_at-t_frame0;
-                            } else if (!quiescent_drain_only) {
+                            } else if (!quiescent_drain_only && !npu_hold_off()) {
                                 if (readback.budget) {
                                     sampled_capture=t_frame0;
                                     sampled_cfg=cur_cfg_key;
@@ -10232,11 +10517,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 pack_ms = now_ms() - t0;
                             }
                         } else {
-                            if (!pipe.started) {
+                            if (!pipe.started && !npu_hold_off()) {
                                 const int npu_thr = engine.teacher->is_pure() ? 2 : threads;
                                 pipe.start(hex, st, *engine.teacher, npu_thr);
                             }
-                            if (!quiescent_drain_only) {
+                            if (!quiescent_drain_only && !npu_hold_off()) {
                                 const double t0 = now_ms();
                                 if (frame_is_hdr) engine.teacher->downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.disp_proxy_scratch, hdr_params.inv_white_scale, pool);
                                 else engine.teacher->downsample_proxy(src_ptr, src_pitch, pipe.disp_proxy_scratch, pool);
@@ -10263,6 +10548,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         auto select_hybrid=[&](bool late) {
                             auto& hs=sess_tel.hybrid;
                             update_interval=gpu->cadence.interval;
+                            if (npu_hold_off()) {
+                                have_edit = false;
+                                aligned.accept = false;
+                                shift_precomputed = true;
+                                return;
+                            }
                             bool send=gpu->ready && !gpu->offered && !gpu->worker_owned &&
                                       st.allow_thermal_cadence(gpu->last, resubmit_aborted);
                             double sample=0, period=0, remaining=0;
@@ -10271,6 +10562,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (!query_dcomp_vblank(period,remaining)) period=0;
                                 last_phase_sample=sample=now_ms();
                             }
+                            bool npu_err_caught = false;
+                            std::exception_ptr npu_ep;
                             {
                                 std::unique_lock<std::mutex> lock(pipe.mu);
                                 if(((dx12_chain && overlap) || (vk && st.cooperation.policy==hexen::coop::Local)) &&
@@ -10281,7 +10574,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         if(send && !late) { offer_hybrid(temporal); pipe.cv_in.notify_one(); send=false; }
                                     });
                                 }
-                                if (pipe.err) std::rethrow_exception(pipe.err);
+                                if (pipe.err) {
+                                    if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                        std::rethrow_exception(pipe.err);
+                                    }
+                                    npu_ep = pipe.err;
+                                    pipe.err = nullptr;
+                                    npu_err_caught = true;
+                                } else {
                                 if (st.capture_clock || phase_active) selection_at=now_ms();
 #ifdef HEXEN_ASYNC_VK
                                 if(late && st.vk_admit) pipe.admission.selection(selection_at);
@@ -10311,7 +10611,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 hex_ms=pipe.last_hex_ms;
                                 back_ms=pipe.last_back_ms;
                                 if (send) offer_hybrid(temporal);
+                                }
                             }
+                            if (npu_err_caught) {
+                                handle_npu_exception_in_loop(npu_ep);
+                                if (gpu) gpu->offered = false;
+                                have_edit = false;
+                                aligned.accept = false;
+                                shift_precomputed = true;
+                                return;
+                            }
+                            if (got_new_ready) mark_npu_healthy();
                             if (send || (late && st.vk_admit && !st.vk_trim)) pipe.cv_in.notify_one();
                             // The newest effect can already belong to this frame. Never
                             // match it against an older alignment grid. Its input timeline
@@ -10363,16 +10673,34 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double early_selection=late_select && st.capture_clock ? now_ms() : 0;
                         if (gpu_frame) {
                             if(!late_select) select_hybrid(false);
-                            else if(cadence_select && gpu->ready && !gpu->offered && !gpu->worker_owned &&
+                            else if(cadence_select && !npu_hold_off() && gpu->ready && !gpu->offered && !gpu->worker_owned &&
                                     st.allow_thermal_cadence(gpu->last, resubmit_aborted)) {
                                 // The capture thread already advanced EffectClock for this pair.
                                 // Keep its offer early. Only taking the result moves past acquisition.
+                                bool had_pipe_err = false;
+                                std::exception_ptr pipe_ep;
                                 {
                                     std::lock_guard<std::mutex> lock(pipe.mu);
-                                    if(pipe.err) std::rethrow_exception(pipe.err);
-                                    offer_hybrid(temporal);
+                                    if (pipe.err) {
+                                        if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                            std::rethrow_exception(pipe.err);
+                                        }
+                                        pipe_ep = pipe.err;
+                                        pipe.err = nullptr;
+                                        had_pipe_err = true;
+                                    } else {
+                                        offer_hybrid(temporal);
+                                    }
                                 }
-                                pipe.cv_in.notify_one();
+                                if (had_pipe_err) {
+                                    handle_npu_exception_in_loop(pipe_ep);
+                                    if (gpu) gpu->offered = false;
+                                    have_edit = false;
+                                    aligned.accept = false;
+                                    shift_precomputed = true;
+                                } else {
+                                    pipe.cv_in.notify_one();
+                                }
                             }
                         } else if (can_nocopy_cur_proxy) {
                             const bool reduced=hex.is_unified && local_motion &&
@@ -10419,7 +10747,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
 
                             // No speculative wait in the overlap experiment.
-                            if (st.overlap_inference) elastic_wait_ms=0;
+                            if (st.overlap_inference || npu_hold_off()) elastic_wait_ms=0;
                             if (elastic_wait_ms > 0.0) {
                                 // Elastic Sync: producer is idle and active preset fits inside this frame's
                                 // micro-deadline. Submit Frame N FIRST and wait up to `elastic_wait_ms`:
@@ -10427,71 +10755,91 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 // - Miss => instant non-blocking Async fallback (0 dropped frames / 0 jank!)
                                 uint64_t es_seq = 0;
                                 bool es_hit = false;
+                                bool es_npu_err = false;
+                                std::exception_ptr es_ep;
                                 {
                                     std::unique_lock<std::mutex> lk(pipe.mu);
                                     if (pipe.err) {
-                                        auto e = pipe.err; pipe.err = nullptr;
+                                        if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                            auto e = pipe.err; pipe.err = nullptr;
+                                            lk.unlock();
+                                            if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
+                                            std::rethrow_exception(e);
+                                        }
+                                        es_ep = pipe.err; pipe.err = nullptr;
+                                        es_npu_err = true;
+                                    } else {
+                                        ++pipe.elastic_sync_attempts;
+                                        pipe.pause_req = false;
+                                        pipe.pending_proxy.swap(pipe.disp_proxy_scratch);
+                                        pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
+                                        pipe.pending_preset = cur_preset;
+                                        pipe.stamp_pending(t_frame0, staged_source, st.pair_policy);
+                                        pipe.pending_capture_lead_ms = capture_lead;
+                                        es_seq = pipe.advance_pending_seq(t_frame0);
+                                        pipe.temporal_val = temporal;
                                         lk.unlock();
-                                        if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
-                                        std::rethrow_exception(e);
-                                    }
-                                    ++pipe.elastic_sync_attempts;
-                                    pipe.pause_req = false;
-                                    pipe.pending_proxy.swap(pipe.disp_proxy_scratch);
-                                    pipe.pending_proxy2.swap(pipe.disp_proxy2_scratch);
-                                    pipe.pending_preset = cur_preset;
-                                    pipe.stamp_pending(t_frame0, staged_source, st.pair_policy);
-                                    pipe.pending_capture_lead_ms = capture_lead;
-                                    es_seq = pipe.advance_pending_seq(t_frame0);
-                                    pipe.temporal_val = temporal;
-                                    lk.unlock();
-                                    pipe.cv_in.notify_one();
-                                    lk.lock();
-                                    last_micro_npu_dispatch_ms = t_frame0;
+                                        pipe.cv_in.notify_one();
+                                        lk.lock();
+                                        last_micro_npu_dispatch_ms = t_frame0;
 
-                                    const auto deadline_us = std::chrono::microseconds(int64_t(elastic_wait_ms * 1000.0));
-                                    pipe.cv_out.wait_for(lk, deadline_us, [&]() {
-                                        return (pipe.ready_effect && pipe.ready_effect->source_seq == es_seq) ||
-                                               pipe.err != nullptr || pipe.stop_req || pipe.pause_req;
-                                    });
-                                    if (pipe.err) {
-                                        auto e = pipe.err; pipe.err = nullptr;
-                                        lk.unlock();
-                                        if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
-                                        std::rethrow_exception(e);
+                                        const auto deadline_us = std::chrono::microseconds(int64_t(elastic_wait_ms * 1000.0));
+                                        pipe.cv_out.wait_for(lk, deadline_us, [&]() {
+                                            return (pipe.ready_effect && pipe.ready_effect->source_seq == es_seq) ||
+                                                   pipe.err != nullptr || pipe.stop_req || pipe.pause_req;
+                                        });
+                                        if (pipe.err) {
+                                            if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                                auto e = pipe.err; pipe.err = nullptr;
+                                                lk.unlock();
+                                                if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
+                                                std::rethrow_exception(e);
+                                            }
+                                            es_ep = pipe.err; pipe.err = nullptr;
+                                            es_npu_err = true;
+                                        }
                                     }
-                                    const double dlk0 = now_us();
-                                    got_new_ready = (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
-                                                     !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
-                                    if (got_new_ready) {
-                                        pipe.disp_inputs.swap(pipe.ready_inputs);
-                                        pipe.mark_taken();
-                                        pipe.disp_effect = pipe.ready_effect;
-                                        pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
-                                        pipe.disp_seq = pipe.disp_effect->ready_seq;
-                                        pipe.disp_capture_ms = pipe.disp_effect->capture_ms;
-                                        pipe.disp_capture_lead_ms = pipe.disp_effect->capture_lead_ms;
-                                    }
-                                    cur_eff = pipe.disp_effect;
-                                    es_hit = (cur_eff && cur_eff->source_seq == es_seq &&
-                                              !cur_eff->edit.empty() && !cur_eff->proxy.empty());
-                                    if (es_hit) ++pipe.elastic_sync_hits;
-                                    if (joined && es_hit) ++sess_tel.admission.join_hits;
-                                    have_edit = (cur_eff && cur_eff->ready_seq > 0 &&
-                                                 !cur_eff->edit.empty() && !cur_eff->proxy.empty());
-                                    disp_gidx = pipe.disp_out_gidx;
-                                    front_ms = pipe.last_front_ms;
-                                    hex_ms = pipe.last_hex_ms;
-                                    back_ms = pipe.last_back_ms;
-                                    disp_lk_us = now_us() - dlk0;
-                                    if (got_new_ready) {
-                                        ++pipe.fresh_effects_consumed;
-                                        if (pipe.disp_consume_lock_us.size() < 20000) {
-                                            pipe.disp_consume_lock_us.push_back(disp_lk_us);
+                                    if (!es_npu_err) {
+                                        const double dlk0 = now_us();
+                                        got_new_ready = (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
+                                                         !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
+                                        if (got_new_ready) {
+                                            pipe.disp_inputs.swap(pipe.ready_inputs);
+                                            pipe.mark_taken();
+                                            pipe.disp_effect = pipe.ready_effect;
+                                            pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
+                                            pipe.disp_seq = pipe.disp_effect->ready_seq;
+                                            pipe.disp_capture_ms = pipe.disp_effect->capture_ms;
+                                            pipe.disp_capture_lead_ms = pipe.disp_effect->capture_lead_ms;
+                                        }
+                                        cur_eff = pipe.disp_effect;
+                                        es_hit = (cur_eff && cur_eff->source_seq == es_seq &&
+                                                  !cur_eff->edit.empty() && !cur_eff->proxy.empty());
+                                        if (es_hit) ++pipe.elastic_sync_hits;
+                                        if (joined && es_hit) ++sess_tel.admission.join_hits;
+                                        have_edit = (cur_eff && cur_eff->ready_seq > 0 &&
+                                                     !cur_eff->edit.empty() && !cur_eff->proxy.empty());
+                                        disp_gidx = pipe.disp_out_gidx;
+                                        front_ms = pipe.last_front_ms;
+                                        hex_ms = pipe.last_hex_ms;
+                                        back_ms = pipe.last_back_ms;
+                                        disp_lk_us = now_us() - dlk0;
+                                        if (got_new_ready) {
+                                            ++pipe.fresh_effects_consumed;
+                                            if (pipe.disp_consume_lock_us.size() < 20000) {
+                                                pipe.disp_consume_lock_us.push_back(disp_lk_us);
+                                            }
                                         }
                                     }
                                 }
-                                if (!joined) elastic_ctrl.observe_wait_result(es_hit);
+                                if (es_npu_err) {
+                                    handle_npu_exception_in_loop(es_ep);
+                                    have_edit = false;
+                                    got_new_ready = false;
+                                } else {
+                                    if (got_new_ready) mark_npu_healthy();
+                                    if (!joined) elastic_ctrl.observe_wait_result(es_hit);
+                                }
                                 shift_precomputed = true;
                                 if (have_edit) {
                                     if (es_hit) {
@@ -10518,16 +10866,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             // Latch the published pair before handing off the current proxy.
                             // Unified local matching can overlap inference on the same input.
                             bool have_steady_eff = false;
+                            bool steady_npu_err = false;
+                            std::exception_ptr steady_ep;
                             {
                                 std::unique_lock<std::mutex> lk(pipe.mu);
                                 if (!st.overlap_inference && (st.temporal_reprojection || local_motion) && !pool.share_cpu())
                                     pipe.catch_near_ready(lk, eff_cap_hz);
                                 if (pipe.err) {
-                                    auto e = pipe.err; pipe.err = nullptr;
-                                    lk.unlock();
-                                    if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
-                                    std::rethrow_exception(e);
-                                }
+                                    if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                        auto e = pipe.err; pipe.err = nullptr;
+                                        lk.unlock();
+                                        if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
+                                        std::rethrow_exception(e);
+                                    }
+                                    steady_ep = pipe.err; pipe.err = nullptr;
+                                    steady_npu_err = true;
+                                } else {
                                 const double dlk0 = now_us();
                                 got_new_ready = (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
                                                  !pipe.ready_effect->edit.empty() && !pipe.ready_effect->proxy.empty());
@@ -10553,8 +10907,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         pipe.disp_consume_lock_us.push_back(disp_lk_us);
                                     }
                                 }
+                                }
                             }
-                            if (have_steady_eff) {
+                            if (steady_npu_err) {
+                                handle_npu_exception_in_loop(steady_ep);
+                                have_edit = false;
+                                got_new_ready = false;
+                            } else {
+                                if (got_new_ready) mark_npu_healthy();
+                            }
+                            if (!steady_npu_err && have_steady_eff) {
                                 have_edit = true;
                                 auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
                                 const universal_teacher::ProxyView cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
@@ -10604,14 +10966,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         // A deferred GPU selection still owns the entire input path.
                         // The CPU staging vectors are empty on Hybrid frames.
-                        if (!gpu_frame && !shift_precomputed) {
+                        if (!gpu_frame && !shift_precomputed && !npu_hold_off()) {
+                            bool nocopy_npu_err = false;
+                            std::exception_ptr nocopy_ep;
+                            {
                             std::unique_lock<std::mutex> lk(pipe.mu);
                             if (pipe.err) {
-                                auto e = pipe.err; pipe.err = nullptr;
-                                lk.unlock();
-                                if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
-                                std::rethrow_exception(e);
-                            }
+                                if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                    auto e = pipe.err; pipe.err = nullptr;
+                                    lk.unlock();
+                                    if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
+                                    std::rethrow_exception(e);
+                                }
+                                nocopy_ep = pipe.err; pipe.err = nullptr;
+                                nocopy_npu_err = true;
+                            } else {
                             uint64_t submitted_seq = pipe.pending_seq;
                             if (!quiescent_drain_only && st.allow_thermal_cadence(t_frame0, resubmit_aborted)) {
                                 pipe.pause_req = false;
@@ -10641,12 +11010,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
 
                             if (pipe.err) {
-                                auto e = pipe.err; pipe.err = nullptr;
-                                lk.unlock();
-                                if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
-                                std::rethrow_exception(e);
+                                if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                    auto e = pipe.err; pipe.err = nullptr;
+                                    lk.unlock();
+                                    if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
+                                    std::rethrow_exception(e);
+                                }
+                                nocopy_ep = pipe.err; pipe.err = nullptr;
+                                nocopy_npu_err = true;
                             }
-
+                            }
+                            if (!nocopy_npu_err) {
                             const double dlk0 = now_us();
                             if (legacy_cp_disp) {
                                 got_new_ready = (pipe.ready_seq > pipe.disp_seq && !pipe.ready_edit.empty());
@@ -10694,10 +11068,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.disp_consume_lock_us.push_back(disp_lk_us);
                                 }
                             }
+                            }
+                        }
+                        if (nocopy_npu_err) {
+                            handle_npu_exception_in_loop(nocopy_ep);
+                            have_edit = false;
+                            got_new_ready = false;
+                        } else if (got_new_ready) {
+                            mark_npu_healthy();
+                        }
                         }
 
                         st.live_interval.store(update_interval,std::memory_order_relaxed);
-                        if (!have_edit && !gpu_frame) {
+                        const bool cpu_npu_passthrough = !have_edit && !gpu_frame && npu_hold_off() && !lens_only;
+                        if (!have_edit && !gpu_frame && !cpu_npu_passthrough) {
                             if (!using_test_synth) ctx->Unmap(staging.Get(), 0);
                             if (quiescent_drain_only) {
                                 st.quiescent_skips.fetch_add(1, std::memory_order_relaxed);
@@ -10708,7 +11092,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
 
                         const double t3 = now_ms();
-                        if (!gpu_frame) {
+                        if (!gpu_frame && cpu_npu_passthrough) {
+                            if (!using_test_synth) {
+                                const size_t row_bytes = std::min(size_t(src_pitch), size_t(dst_pitch));
+                                for (int ry = 0; ry < ch; ++ry) {
+                                    std::memcpy(dst_bgra.data() + size_t(ry) * size_t(dst_pitch),
+                                                src_ptr + size_t(ry) * size_t(src_pitch), row_bytes);
+                                }
+                            }
+                        } else if (!gpu_frame) {
                             auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
                             const std::vector<float>& eff_edit = aligned.predicted ? *aligned.predicted :
                                 legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
@@ -10897,7 +11289,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (gpu_frame) {
                                     if (st.dx12_work!=Dx12Hybrid::Work::Full)
                                         gpu->passthrough(swapchain.Get(),borrowed.image.Get());
-                                    else if(late_select) {
+                                    else if (npu_hold_off()) {
+                                        DisplayAlignment::Result passthrough_match{};
+                                        gpu->finish(back.Get(), nullptr, passthrough_match, 0.f,
+                                                    pv.surface_lock, false, false, now_ms(), 0.0, 0.0, false,
+                                                    scanout_view, swapchain.Get(), pv.image, split_mode_cur, split_x);
+                                    } else if(late_select) {
                                         // The pre-wait dispatch only consumes geometry and HDR constants.
                                         AsyncVk::Frame input{cw,ch,cw,ch,0,1,gpu->white,1,
                                             0,0,0,0,0,0,0,0,gpu->grid1_w,gpu->grid1_h,gpu->grid2_w,gpu->grid2_h,0,0,{}};
@@ -10905,9 +11302,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     } else finish_hybrid(back.Get());
                                     ov_slot_done = borrowed.slot ? borrowed.slot->done : (dx12 ? dx12->serial : 0);
                                     ov_src_ms = gpu->sampled_at;
-                                    if(borrowed.owner && dx12 && dx12->slip && !dx12->split_proxy)
+                                    if(borrowed.owner && dx12 && dx12->slip && !dx12->split_proxy && !npu_hold_off())
                                         ++sess_tel.hybrid.slip_fused;
-                                    hold_slip=borrowed.owner && dx12 && dx12->slip && !dx12->bypass_warp && !dx12->camera_shadow && first_present_committed &&
+                                    hold_slip=!npu_hold_off() && borrowed.owner && dx12 && dx12->slip && !dx12->bypass_warp && !dx12->camera_shadow && first_present_committed &&
                                         !recording && !split_mode_cur && !capture_is_monitor_space && admission.event;
                                     if(!hold_slip) hr_check(borrowed.release(),"Return WGC input");
                                     // Diagnostic D3D11 reference still samples the WGC surface
@@ -11610,7 +12007,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const int pidx = dispatched_preset;
                         const bool is_4k_tile = hex.unified_presets[size_t(pidx)].is_tile_ref;
                         int out_gidx = last_sync_out_gidx;
-                        if (!reuse_sync_edit) {
+                        bool sync_npu_passthrough = npu_hold_off();
+                        if (!reuse_sync_edit && !sync_npu_passthrough) {
                             const auto votes = frame_power(st, false);
                             if (is_4k_tile) {
                                 st.set_toast("Computing " + hex.unified_presets[size_t(pidx)].short_label +
@@ -11619,28 +12017,46 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             engine.recurrence.at=t_frame0;
                             engine.sync_wp_cfg = {wp_mode_cur, wp_pct_cur};
-                            out_gidx = engine.run_unified_infer_sync(
-                                pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
-                                pack_ms, qnn_ms, dec_ms, st.npu_calls,
-                                nullptr, nullptr, nullptr, nullptr,
-                                st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
-                                frame_is_hdr ? &hdr_params : nullptr);
-                            st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
-                            if (qnn_ms > 0) idle_timer.reset();
-                            else note_npu_idle();
-                            last_sync_out_gidx = out_gidx;
-                            if (is_4k_tile) {
-                                char tb[96];
-                                std::snprintf(tb, sizeof(tb), "%s Ready (%.0f ms NPU)",
-                                              hex.unified_presets[size_t(pidx)].short_label.c_str(), qnn_ms);
-                                st.set_toast(tb);
-                                if (st.panel_ptr) st.panel_ptr->repaint();
+                            try {
+                                out_gidx = engine.run_unified_infer_sync(
+                                    pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
+                                    pack_ms, qnn_ms, dec_ms, st.npu_calls,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
+                                    frame_is_hdr ? &hdr_params : nullptr);
+                                st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
+                                if (qnn_ms > 0) {
+                                    idle_timer.reset();
+                                    mark_npu_healthy();
+                                } else note_npu_idle();
+                                last_sync_out_gidx = out_gidx;
+                                if (is_4k_tile) {
+                                    char tb[96];
+                                    std::snprintf(tb, sizeof(tb), "%s Ready (%.0f ms NPU)",
+                                                  hex.unified_presets[size_t(pidx)].short_label.c_str(), qnn_ms);
+                                    st.set_toast(tb);
+                                    if (st.panel_ptr) st.panel_ptr->repaint();
+                                }
+                            } catch (const hexen::resilience::NpuExecutionError& nx) {
+                                if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) throw;
+                                trigger_npu_fault(nx.what());
+                                sync_npu_passthrough = true;
+                                qnn_ms = 0.0;
                             }
                         }
-                        engine.compose_unified_sync(out_gidx, src_ptr, src_pitch,
-                                                    dst_bgra.data(), dst_pitch,
-                                                    strength, boost, use_native, pool, comp_ms, split_x, pv_ptr,
-                                                    frame_is_hdr ? &hdr_params : nullptr);
+                        if (sync_npu_passthrough) {
+                            const size_t row_bytes = std::min(size_t(src_pitch), size_t(dst_pitch));
+                            for (int ry = 0; ry < ch; ++ry) {
+                                std::memcpy(dst_bgra.data() + size_t(ry) * size_t(dst_pitch),
+                                            src_ptr + size_t(ry) * size_t(src_pitch), row_bytes);
+                            }
+                            comp_ms = 0.0;
+                        } else {
+                            engine.compose_unified_sync(out_gidx, src_ptr, src_pitch,
+                                                        dst_bgra.data(), dst_pitch,
+                                                        strength, boost, use_native, pool, comp_ms, split_x, pv_ptr,
+                                                        frame_is_hdr ? &hdr_params : nullptr);
+                        }
                         if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
                             if (split_mode_cur > 0) {
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
@@ -11932,6 +12348,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #ifdef HEXEN_SCANOUT_LAB
                 if (st.scanout) throw;
 #endif
+                const bool is_npu_ex =
+                    (dynamic_cast<const hexen::resilience::NpuExecutionError*>(&rec_ex) != nullptr) ||
+                    (hexen::resilience::classify_failure(
+                         rec_ex.what(), false, site_is_dx12_init, site_is_slot_stall, false) ==
+                     hexen::resilience::FailureCause::NpuError);
+                if (st.npu_recovery_enabled.load(std::memory_order_relaxed) && is_npu_ex) {
+                    // Preserve Overlap / DX12 untouched; shut down producer instead of pipe.flush().
+                    request_overlap = overlap;
+                    trigger_npu_fault(rec_ex.what());
+                    if (st.stop.load(std::memory_order_acquire)) break;
+                    continue;
+                }
                 if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
                     const uint64_t gen_now = st.target_generation.load(std::memory_order_relaxed);
                     const bool rec_vk = st.vk_active.exchange(false);
@@ -12586,6 +13014,342 @@ int run_verify_overlap_recovery(const fs::path& out_json) {
         {"unlock_cleared", unlock_cleared},
         {"resume_cleared", resume_cleared},
         {"outer_delays_ms", outer_delays},
+    };
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return ok ? 0 : 1;
+}
+
+int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_json) {
+    constexpr int kW = 2880;
+    constexpr int kH = 1800;
+    constexpr int kPitch = kW * 4;
+    std::vector<std::vector<uint8_t>> bgra_variants(2, std::vector<uint8_t>(size_t(kH) * size_t(kPitch), 0));
+    for (int v = 0; v < 2; ++v) {
+        auto& bgra = bgra_variants[size_t(v)];
+        for (int y = 0; y < kH; ++y) {
+            uint8_t* row = bgra.data() + size_t(y) * size_t(kPitch);
+            const uint8_t gy = uint8_t((y * 255) / kH);
+            const uint8_t shift = uint8_t(v ? 97 : 0);
+            for (int x = 0; x < kW; ++x) {
+                row[x * 4 + 0] = uint8_t((x + gy + shift) & 0xFF);
+                row[x * 4 + 1] = uint8_t(gy ^ shift);
+                row[x * 4 + 2] = uint8_t((x * 3 + (v ? 131 : 0)) & 0xFF);
+                row[x * 4 + 3] = 255;
+            }
+        }
+    }
+    int frame_variant = 0;
+
+    returnal_fast::ThreadPool pool(2);
+    OverlayState vst;
+    vst.use_prefs = false;
+    vst.local_motion.store(false);
+    vst.auto_preset.store(false);
+    vst.npu_recovery_enabled.store(true);
+    vst.npu_inject_active.store(true);
+
+    auto pick_preset = [](const HexagonSession& hex) -> int {
+        for (int i = 0; i < int(hex.unified_presets.size()); ++i) {
+            if (hex.unified_presets[size_t(i)].id == "1x_384") return i;
+        }
+        return hex.default_preset_idx;
+    };
+
+    auto submit_once = [&](AsyncTeacherRunner& p, WorkerModel& m, int pidx, int timeout_ms, std::string& err_msg) -> bool {
+        const auto& bgra = bgra_variants[size_t((frame_variant++) & 1)];
+        const auto& pr = m.engine.working(pidx);
+        m.engine.unified_engines[size_t(pr.pass1_idx)]->downsample_proxy(
+            bgra.data(), kPitch, p.disp_proxy_scratch, pool);
+        if (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx) {
+            m.engine.unified_engines[size_t(pr.pass2_idx)]->downsample_proxy(
+                bgra.data(), kPitch, p.disp_proxy2_scratch, pool);
+        } else {
+            p.disp_proxy2_scratch.clear();
+        }
+        std::unique_lock<std::mutex> lk(p.mu);
+        p.pause_req = false;
+        p.pending_proxy.swap(p.disp_proxy_scratch);
+        p.pending_proxy2.swap(p.disp_proxy2_scratch);
+        p.pending_preset = pidx;
+        const double ts = now_ms();
+        p.stamp_pending(ts, ts, hexen::PairPolicy::Off);
+        const uint64_t sub_seq = p.advance_pending_seq(ts);
+        p.temporal_val = 0.0f;
+        lk.unlock();
+        p.cv_in.notify_one();
+        lk.lock();
+        p.cv_out.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return p.finished_pending_seq == sub_seq || p.err != nullptr || p.paused;
+        });
+        if (p.err) {
+            try {
+                std::rethrow_exception(p.err);
+            } catch (const std::exception& ex) {
+                err_msg = ex.what();
+            } catch (...) {
+                err_msg = "non-std NPU exception";
+            }
+            return false;
+        }
+        return p.finished_pending_seq == sub_seq && p.fresh_effects_published > 0;
+    };
+
+    // (A) Reproduce 3b Outcome A: uncleared pipe.err causes pipe.flush() inside catch to rethrow & exit.
+    bool repro_a_faulted = false, repro_a_started_after_fault = false, repro_a_flush_rethrew = false;
+    {
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+        const int pidx = pick_preset(model->hex);
+        {
+            std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+            vst.npu_inject_spec = {2, false, 0, 0};
+            vst.npu_inject_global_calls = 0;
+        }
+        AsyncTeacherRunner pipe;
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        std::string emsg;
+        const bool ok1 = submit_once(pipe, *model, pidx, 5000, emsg);
+        const bool ok2 = submit_once(pipe, *model, pidx, 5000, emsg);
+        repro_a_faulted = ok1 && !ok2 && (pipe.err != nullptr);
+        repro_a_started_after_fault = pipe.started;
+        try {
+            // Simulate uncleared catch site (e.g. prepare_proxy / select_hybrid rethrowing pipe.err):
+            if (pipe.err) std::rethrow_exception(pipe.err);
+        } catch (const std::exception&) {
+            try {
+                pipe.flush();
+            } catch (const std::exception&) {
+                repro_a_flush_rethrew = true;
+            }
+        }
+        pipe.shutdown();
+    }
+
+    // (B) Reproduce 3b Outcome B: cleared pipe.err stops flush() from throwing, leaving dead thread with started==true.
+    bool repro_b_flush_rethrew = true, repro_b_started_stuck = false, repro_b_starved = false;
+    {
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+        const int pidx = pick_preset(model->hex);
+        {
+            std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+            vst.npu_inject_spec = {2, false, 0, 0};
+            vst.npu_inject_global_calls = 0;
+        }
+        AsyncTeacherRunner pipe;
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        std::string emsg;
+        const bool ok1 = submit_once(pipe, *model, pidx, 5000, emsg);
+        const bool ok2 = submit_once(pipe, *model, pidx, 5000, emsg);
+        if (ok1 && !ok2 && pipe.err) {
+            try {
+                auto e = pipe.err;
+                pipe.err = nullptr;
+                std::rethrow_exception(e);
+            } catch (const std::exception&) {
+                try {
+                    pipe.flush();
+                    repro_b_flush_rethrew = false;
+                } catch (...) {
+                    repro_b_flush_rethrew = true;
+                }
+            }
+            repro_b_started_stuck = pipe.started;
+            const uint64_t pub_before = pipe.fresh_effects_published;
+            std::string dummy_err;
+            const bool ok3 = submit_once(pipe, *model, pidx, 120, dummy_err);
+            repro_b_starved = !ok3 && (pipe.fresh_effects_published == pub_before);
+        }
+        pipe.shutdown();
+    }
+
+    // (C) Step 3c: single fault -> pipe.shutdown() -> rebuild WorkerModel -> restart -> corrections return.
+    bool single_recovered = false;
+    int single_delay_ms = -1;
+    uint64_t single_pub_after = 0;
+    {
+        vst.npu_recovery_policy = {};
+        {
+            std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+            vst.npu_inject_spec = {2, false, 0, 0};
+            vst.npu_inject_global_calls = 0;
+        }
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+        const int pidx = pick_preset(model->hex);
+        AsyncTeacherRunner pipe;
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        std::string emsg;
+        const bool ok1 = submit_once(pipe, *model, pidx, 5000, emsg);
+        const bool ok2 = submit_once(pipe, *model, pidx, 5000, emsg);
+        if (ok1 && !ok2) {
+            pipe.shutdown();
+            const bool should_retry = vst.npu_recovery_policy.on_fault(emsg, &single_delay_ms);
+            if (should_retry) {
+                model.reset();
+                model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+                vst.npu_recovery_policy.on_rebuild_succeeded();
+                {
+                    std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+                    vst.npu_inject_spec.note_rebuild();
+                }
+                pipe.start_unified(model->hex, vst, model->engine, 2);
+                const bool ok3 = submit_once(pipe, *model, pidx, 5000, emsg);
+                if (ok3) {
+                    vst.npu_recovery_policy.note_healthy_correction();
+                    single_pub_after = pipe.fresh_effects_published;
+                    single_recovered = (vst.npu_recovery_policy.consecutive_rebuilds == 0) && !vst.npu_recovery_policy.degraded_passthrough;
+                }
+            }
+        }
+        pipe.shutdown();
+    }
+
+    // (D) Step 3c: 50 repeated fault+rebuild cycles on live V81 -> verify memory/handles/threads flatness.
+    constexpr int kRepeatCycles = 50;
+    int repeat_rebuilds_completed = 0;
+    bool repeat_degraded = false;
+    Json repeat_samples = Json::array();
+    {
+        vst.npu_recovery_policy = {};
+        {
+            std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+            vst.npu_inject_spec = {2, false, uint64_t(kRepeatCycles), 2};
+            vst.npu_inject_global_calls = 0;
+        }
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+        const int pidx = pick_preset(model->hex);
+        AsyncTeacherRunner pipe;
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        auto record_sample = [&](int cyc) {
+            const auto hs = sample_process_health();
+            repeat_samples.push_back({
+                {"cycle", cyc},
+                {"private_mb", hs.private_mb},
+                {"working_set_mb", hs.working_set_mb},
+                {"handles", hs.handles},
+                {"threads", hs.threads},
+            });
+        };
+        record_sample(0);
+        for (int c = 1; c <= kRepeatCycles; ++c) {
+            std::string emsg;
+            const bool ok_h = submit_once(pipe, *model, pidx, 5000, emsg);
+            if (ok_h) vst.npu_recovery_policy.note_healthy_correction();
+            const bool ok_f = submit_once(pipe, *model, pidx, 5000, emsg);
+            if (ok_f) break;
+            pipe.shutdown();
+            int dms = 0;
+            if (!vst.npu_recovery_policy.on_fault(emsg, &dms)) {
+                repeat_degraded = true;
+                break;
+            }
+            model.reset();
+            model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+            vst.npu_recovery_policy.on_rebuild_succeeded();
+            {
+                std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+                vst.npu_inject_spec.note_rebuild();
+            }
+            pipe.start_unified(model->hex, vst, model->engine, 2);
+            ++repeat_rebuilds_completed;
+            if ((c % 5) == 0) record_sample(c);
+        }
+        pipe.shutdown();
+    }
+    double repeat_priv_delta_after5 = 0.0;
+    int64_t repeat_handle_delta_after5 = 0;
+    int64_t repeat_thread_delta_after5 = 0;
+    if (repeat_samples.size() >= 3) {
+        const auto& s5 = repeat_samples[1];
+        const auto& s_end = repeat_samples.back();
+        repeat_priv_delta_after5 = s_end["private_mb"].get<double>() - s5["private_mb"].get<double>();
+        repeat_handle_delta_after5 = int64_t(s_end["handles"].get<uint32_t>()) - int64_t(s5["handles"].get<uint32_t>());
+        repeat_thread_delta_after5 = int64_t(s_end["threads"].get<uint32_t>()) - int64_t(s5["threads"].get<uint32_t>());
+    }
+
+    // (E) Step 3c: permanent fault exhausts 3 retries (500, 1500, 3500 ms) -> clean passthrough, never closes.
+    std::vector<int> perm_delays;
+    bool perm_degraded = false;
+    std::string perm_status;
+    {
+        vst.npu_recovery_policy = {};
+        {
+            std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+            vst.npu_inject_spec = {1, true, 0, 0};
+            vst.npu_inject_global_calls = 0;
+        }
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+        const int pidx = pick_preset(model->hex);
+        AsyncTeacherRunner pipe;
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            std::string emsg;
+            const bool ok_step = submit_once(pipe, *model, pidx, 5000, emsg);
+            if (ok_step) break;
+            pipe.shutdown();
+            int dms = -1;
+            if (!vst.npu_recovery_policy.on_fault(emsg, &dms)) {
+                perm_degraded = vst.npu_recovery_policy.degraded_passthrough;
+                perm_status = vst.npu_recovery_policy.status_message();
+                break;
+            }
+            perm_delays.push_back(dms);
+            model.reset();
+            model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+            vst.npu_recovery_policy.on_rebuild_succeeded();
+            {
+                std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+                vst.npu_inject_spec.note_rebuild();
+            }
+            pipe.start_unified(model->hex, vst, model->engine, 2);
+        }
+        pipe.shutdown();
+    }
+
+    const bool leak_flat = (repeat_rebuilds_completed == kRepeatCycles) && !repeat_degraded &&
+                           (repeat_priv_delta_after5 < 50.0) && (repeat_handle_delta_after5 < 100);
+    const bool ok = repro_a_faulted && repro_a_started_after_fault && repro_a_flush_rethrew &&
+                    !repro_b_flush_rethrew && repro_b_started_stuck && repro_b_starved &&
+                    single_recovered && (single_delay_ms == 500) && (single_pub_after >= 1) &&
+                    leak_flat &&
+                    (perm_delays == std::vector<int>({500, 1500, 3500})) && perm_degraded &&
+                    (perm_status == "NPU unavailable — showing clean game picture");
+
+    Json rep = {
+        {"ok", ok},
+        {"bundle", hexagon_dir.filename().string()},
+        {"repro_3b_outcome_a", {
+            {"faulted_after_healthy_frame", repro_a_faulted},
+            {"started_remained_true", repro_a_started_after_fault},
+            {"flush_rethrew_into_worker_exit", repro_a_flush_rethrew},
+        }},
+        {"repro_3b_outcome_b", {
+            {"flush_rethrew", repro_b_flush_rethrew},
+            {"started_remained_true", repro_b_started_stuck},
+            {"dead_thread_starved_corrections", repro_b_starved},
+        }},
+        {"recovery_3c_single", {
+            {"delay_ms", single_delay_ms},
+            {"recovered_and_cleared_streak", single_recovered},
+            {"published_after_rebuild", single_pub_after},
+        }},
+        {"recovery_3c_repeat50", {
+            {"cycles_completed", repeat_rebuilds_completed},
+            {"entered_degraded_unexpectedly", repeat_degraded},
+            {"private_mb_delta_after_cycle5", repeat_priv_delta_after5},
+            {"handle_delta_after_cycle5", repeat_handle_delta_after5},
+            {"thread_delta_after_cycle5", repeat_thread_delta_after5},
+            {"leak_flat", leak_flat},
+            {"samples", repeat_samples},
+        }},
+        {"recovery_3c_permanent", {
+            {"retry_delays_ms", perm_delays},
+            {"degraded_passthrough", perm_degraded},
+            {"status_message", perm_status},
+        }},
     };
     if (!out_json.empty()) {
         if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
@@ -18306,6 +19070,11 @@ int wmain(int argc, wchar_t** argv) {
     double overlap_retry_base_ms = hexen::resilience::OverlapRecoveryPolicy::kDefaultBaseBackoffMs;
     int inject_overlap_fault_cause = -1;
     int inject_overlap_fault_count = 0;
+    bool verify_npu_recovery = false;
+    fs::path verify_npu_out;
+    bool npu_recovery = false;
+    bool npu_inject_active = false;
+    hexen::resilience::NpuInjectionSpec npu_inject_spec{};
     bool audit_power = false;
     bool probe_c1 = false;
     bool verify_geometry = false;
@@ -18948,6 +19717,19 @@ int wmain(int argc, wchar_t** argv) {
                 verify_overlap_recovery = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_overlap_out = fs::path(argv[++i]);
             }
+            else if (arg == L"--npu-recovery") npu_recovery = true;
+            else if (arg == L"--no-npu-recovery") npu_recovery = false;
+            else if (arg == L"--inject-npu-fail") {
+                const std::string spec = utf8_from_wide(need());
+                if (!hexen::resilience::parse_npu_injection_spec(spec, npu_inject_spec)) {
+                    throw std::runtime_error("Expected --inject-npu-fail <N>[:permanent|:repeat:<K>[:step]]");
+                }
+                npu_inject_active = true;
+            }
+            else if (arg == L"--verify-npu-recovery") {
+                verify_npu_recovery = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') verify_npu_out = fs::path(argv[++i]);
+            }
             else if (arg == L"--readback-depth") {
                 explicit_depth=true;
                 const auto value=need();
@@ -19151,6 +19933,11 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (verify_overlap_recovery) {
             return run_verify_overlap_recovery(verify_overlap_out);
+        }
+        if (verify_npu_recovery) {
+            if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
+            if (hexagon_dir.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --verify-npu-recovery");
+            return run_verify_npu_recovery(hexagon_dir, verify_npu_out);
         }
         if (hexagon_dir.empty()) {
             throw std::runtime_error("Required: --config <hexagon_worker_dir>");
@@ -19462,6 +20249,13 @@ int wmain(int argc, wchar_t** argv) {
         st.overlap_retry_base_ms = overlap_retry_base_ms;
         st.inject_overlap_fault_cause.store(inject_overlap_fault_cause);
         st.inject_overlap_fault_remaining.store(inject_overlap_fault_count);
+        st.npu_recovery_enabled.store(npu_recovery);
+        st.npu_inject_active.store(npu_inject_active);
+        if (npu_inject_active) {
+            std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+            st.npu_inject_spec = npu_inject_spec;
+            st.npu_inject_global_calls = 0;
+        }
         st.thermal_stride.store(1);
         st.thermal_cadence_gate.reset();
         st.partition_cut_abort.store(partition_cut_abort);
@@ -19995,6 +20789,11 @@ int wmain(int argc, wchar_t** argv) {
                 save_overlay_prefs(st);
             };
             hooks.renderer_reason=[&st] {
+                if (st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                    std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                    const std::string npu_msg = st.npu_recovery_policy.status_message();
+                    if (!npu_msg.empty()) return npu_msg;
+                }
                 if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                     if (st.overlap_recovery_policy.has_last_cause &&

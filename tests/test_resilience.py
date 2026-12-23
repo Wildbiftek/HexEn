@@ -133,6 +133,38 @@ class ResilienceAuditTests(unittest.TestCase):
             self.assertTrue(rep["resume_cleared"])
             self.assertEqual(rep["outer_delays_ms"], [250, 500, 1000, 2000, 4000, 5000])
 
+    def test_npu_recovery_cpp(self) -> None:
+        self._compile_and_run_cpp("npu_recovery")
+
+    def test_overlay_verify_npu_recovery(self) -> None:
+        exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"
+        model_dir = ROOT / "models" / "dlss5_presetb_unified"
+        if not exe.is_file():
+            self.skipTest("Overlay executable not built")
+        if not (model_dir / "unified_manifest.json").is_file():
+            self.skipTest("Unified model bundle unavailable")
+        from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
+        sdk, _ = resolve_runtime_sdk()
+        env = sdk_htp_environment(sdk) if sdk else None
+        out_dir = ROOT / "results" / "locked_resilience" / "1798052000"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_json = out_dir / "step3_npu_verify.json"
+        proc = subprocess.run(
+            [str(exe), "--config", str(model_dir), "--verify-npu-recovery", str(out_json)],
+            cwd=ROOT, env=env, capture_output=True, text=True, check=True, timeout=240,
+        )
+        rep = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertTrue(rep["ok"], msg=proc.stdout)
+        self.assertTrue(rep["repro_3b_outcome_a"]["flush_rethrew_into_worker_exit"])
+        self.assertFalse(rep["repro_3b_outcome_b"]["flush_rethrew"])
+        self.assertTrue(rep["repro_3b_outcome_b"]["started_remained_true"])
+        self.assertTrue(rep["repro_3b_outcome_b"]["dead_thread_starved_corrections"])
+        self.assertTrue(rep["recovery_3c_single"]["recovered_and_cleared_streak"])
+        self.assertEqual(rep["recovery_3c_repeat50"]["cycles_completed"], 50)
+        self.assertTrue(rep["recovery_3c_repeat50"]["leak_flat"])
+        self.assertEqual(rep["recovery_3c_permanent"]["retry_delays_ms"], [500, 1500, 3500])
+        self.assertTrue(rep["recovery_3c_permanent"]["degraded_passthrough"])
+
 
 if __name__ == "__main__":
     unittest.main()
