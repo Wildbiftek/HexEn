@@ -165,6 +165,28 @@ class ResilienceAuditTests(unittest.TestCase):
         self.assertEqual(rep["recovery_3c_permanent"]["retry_delays_ms"], [500, 1500, 3500])
         self.assertTrue(rep["recovery_3c_permanent"]["degraded_passthrough"])
 
+    def test_stress_family_switches_two(self) -> None:
+        exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"
+        model_b = ROOT / "models" / "dlss5_presetb_unified"
+        model_a = ROOT / "models" / "dlss5_preseta_unified"
+        if not exe.is_file():
+            self.skipTest("Overlay executable not built")
+        if not ((model_b / "unified_manifest.json").is_file() and (model_a / "unified_manifest.json").is_file()):
+            self.skipTest("Preset A and Preset B unified bundles required")
+        from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
+        sdk, _ = resolve_runtime_sdk()
+        env = sdk_htp_environment(sdk) if sdk else None
+        with tempfile.TemporaryDirectory() as folder:
+            out_json = Path(folder) / "switches_2.json"
+            proc = subprocess.run(
+                [str(exe), "--config", str(model_b), "--stress-family-switches", "2", str(out_json)],
+                cwd=ROOT, env=env, capture_output=True, text=True, check=True, timeout=120,
+            )
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(rep["ok"], msg=proc.stdout)
+            self.assertEqual(rep["switches_completed"], 2)
+            self.assertEqual(rep["inferences_ok"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

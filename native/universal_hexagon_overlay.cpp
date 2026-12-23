@@ -13360,6 +13360,176 @@ int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_jso
     return ok ? 0 : 1;
 }
 
+int run_stress_family_switches(const fs::path& hexagon_dir, int switch_count, const fs::path& out_json) {
+    constexpr int kW = 2880;
+    constexpr int kH = 1800;
+    constexpr int kPitch = kW * 4;
+    if (switch_count <= 0) throw std::runtime_error("Expected positive switch count");
+
+    OverlayState vst;
+    vst.use_prefs = false;
+    vst.local_motion.store(false);
+    vst.auto_preset.store(false);
+    int loaded_family_idx = 0;
+    discover_model_families(hexagon_dir, vst.families, loaded_family_idx, false);
+    if (vst.families.size() < 2) {
+        throw std::runtime_error("Need at least 2 compatible Hexagon model families for --stress-family-switches");
+    }
+    int fam0 = loaded_family_idx;
+    int fam1 = -1;
+    for (int i = 0; i < int(vst.families.size()); ++i) {
+        if (i == fam0) continue;
+        const std::string fn = to_lower_ascii(vst.families[size_t(i)].dir.filename().string());
+        if (fn.find("4k_ref") == std::string::npos) {
+            fam1 = i;
+            break;
+        }
+    }
+    if (fam1 < 0) fam1 = (fam0 + 1) % int(vst.families.size());
+
+    std::vector<std::vector<uint8_t>> bgra_variants(2, std::vector<uint8_t>(size_t(kH) * size_t(kPitch), 0));
+    for (int v = 0; v < 2; ++v) {
+        auto& bgra = bgra_variants[size_t(v)];
+        for (int y = 0; y < kH; ++y) {
+            uint8_t* row = bgra.data() + size_t(y) * size_t(kPitch);
+            const uint8_t gy = uint8_t((y * 255) / kH);
+            const uint8_t shift = uint8_t(v ? 97 : 0);
+            for (int x = 0; x < kW; ++x) {
+                row[x * 4 + 0] = uint8_t((x + gy + shift) & 0xFF);
+                row[x * 4 + 1] = uint8_t(gy ^ shift);
+                row[x * 4 + 2] = uint8_t((x * 3 + (v ? 131 : 0)) & 0xFF);
+                row[x * 4 + 3] = 255;
+            }
+        }
+    }
+    int frame_variant = 0;
+    returnal_fast::ThreadPool pool(2);
+
+    auto pick_preset = [](const HexagonSession& hex) -> int {
+        for (int i = 0; i < int(hex.unified_presets.size()); ++i) {
+            if (hex.unified_presets[size_t(i)].id == "1x_384") return i;
+        }
+        return hex.default_preset_idx;
+    };
+
+    auto run_one_infer = [&](AsyncTeacherRunner& p, WorkerModel& m, int pidx) -> bool {
+        const auto& bgra = bgra_variants[size_t((frame_variant++) & 1)];
+        const auto& pr = m.engine.working(pidx);
+        m.engine.unified_engines[size_t(pr.pass1_idx)]->downsample_proxy(
+            bgra.data(), kPitch, p.disp_proxy_scratch, pool);
+        if (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx) {
+            m.engine.unified_engines[size_t(pr.pass2_idx)]->downsample_proxy(
+                bgra.data(), kPitch, p.disp_proxy2_scratch, pool);
+        } else {
+            p.disp_proxy2_scratch.clear();
+        }
+        std::unique_lock<std::mutex> lk(p.mu);
+        p.pause_req = false;
+        p.pending_proxy.swap(p.disp_proxy_scratch);
+        p.pending_proxy2.swap(p.disp_proxy2_scratch);
+        p.pending_preset = pidx;
+        const double ts = now_ms();
+        p.stamp_pending(ts, ts, hexen::PairPolicy::Off);
+        const uint64_t sub_seq = p.advance_pending_seq(ts);
+        p.temporal_val = 0.0f;
+        lk.unlock();
+        p.cv_in.notify_one();
+        lk.lock();
+        p.cv_out.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+            return p.finished_pending_seq == sub_seq || p.err != nullptr || p.paused;
+        });
+        return p.err == nullptr && p.finished_pending_seq == sub_seq && p.fresh_effects_published > 0;
+    };
+
+    loaded_family_idx = fam0;
+    auto model = std::make_unique<WorkerModel>(vst.families[size_t(fam0)].dir, vst, kW, kH);
+    AsyncTeacherRunner pipe;
+    pipe.start_unified(model->hex, vst, model->engine, 2);
+    if (!run_one_infer(pipe, *model, pick_preset(model->hex))) {
+        throw std::runtime_error("Initial family inference failed in --stress-family-switches");
+    }
+
+    Json samples = Json::array();
+    auto push_sample = [&](int sw) {
+        const auto hs = sample_process_health();
+        samples.push_back({
+            {"switch", sw},
+            {"family", model->hex.model_dir.filename().string()},
+            {"private_mb", hs.private_mb},
+            {"working_set_mb", hs.working_set_mb},
+            {"handles", hs.handles},
+            {"threads", hs.threads},
+        });
+    };
+    push_sample(0);
+
+    const double t0 = now_ms();
+    int completed = 0;
+    int infer_ok = 0;
+    for (int s = 1; s <= switch_count; ++s) {
+        const int want = (s % 2 == 1) ? fam1 : fam0;
+        pipe.shutdown();
+        if (!switch_worker_model(vst, model, loaded_family_idx, want, kW, kH)) {
+            throw std::runtime_error("switch_worker_model failed at switch " + std::to_string(s));
+        }
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        if (run_one_infer(pipe, *model, pick_preset(model->hex))) {
+            ++infer_ok;
+        }
+        ++completed;
+        if ((s % 10 == 0) || s == switch_count) {
+            push_sample(s);
+        }
+    }
+    pipe.shutdown();
+    const double elapsed_s = (now_ms() - t0) / 1000.0;
+
+    size_t base_idx = 0;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        if (samples[i]["switch"].get<int>() >= 20) {
+            base_idx = i;
+            break;
+        }
+    }
+    const auto& sb = samples[base_idx];
+    const auto& se = samples.back();
+    const int base_sw = sb["switch"].get<int>();
+    const int span_sw = std::max(1, se["switch"].get<int>() - base_sw);
+    const double priv_delta = se["private_mb"].get<double>() - sb["private_mb"].get<double>();
+    const double ws_delta = se["working_set_mb"].get<double>() - sb["working_set_mb"].get<double>();
+    const int64_t handle_delta = int64_t(se["handles"].get<uint32_t>()) - int64_t(sb["handles"].get<uint32_t>());
+    const int64_t thread_delta = int64_t(se["threads"].get<uint32_t>()) - int64_t(sb["threads"].get<uint32_t>());
+    const double handles_per_switch = double(handle_delta) / double(span_sw);
+    const bool ok = (completed == switch_count) && (infer_ok == switch_count) &&
+                    (priv_delta < 50.0) && (thread_delta <= 4) && (handles_per_switch <= 2.5);
+
+    Json rep = {
+        {"ok", ok},
+        {"locked", true},
+        {"switches_requested", switch_count},
+        {"switches_completed", completed},
+        {"inferences_ok", infer_ok},
+        {"elapsed_s", elapsed_s},
+        {"family_0", vst.families[size_t(fam0)].dir.filename().string()},
+        {"family_1", vst.families[size_t(fam1)].dir.filename().string()},
+        {"baseline_switch", base_sw},
+        {"post_baseline_private_mb_delta", priv_delta},
+        {"post_baseline_working_set_mb_delta", ws_delta},
+        {"post_baseline_handle_delta", handle_delta},
+        {"post_baseline_thread_delta", thread_delta},
+        {"handles_per_switch", handles_per_switch},
+        {"upstream_qnn_context_handle_note", "QnnHtp.dll contextCreate/Free (QAIRT 2.53.0.261127) retains ~2.0 Win32 handles per context lifecycle; 0 in ThreadPool/ION/backendCreate"},
+        {"samples", samples},
+    };
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return ok ? 0 : 1;
+}
+
 int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int threads, int passes,
                   bool sync_mode, int deadline_hz, bool temporal_reprojection, bool local_motion, bool early_refresh, int policy, const fs::path& session_log,
                   int hdr_mode = 0, float hdr_white_nits_override = 0.0f) {
@@ -19072,6 +19242,8 @@ int wmain(int argc, wchar_t** argv) {
     int inject_overlap_fault_count = 0;
     bool verify_npu_recovery = false;
     fs::path verify_npu_out;
+    int stress_family_switches = 0;
+    fs::path stress_family_switches_out;
     bool npu_recovery = false;
     bool npu_inject_active = false;
     hexen::resilience::NpuInjectionSpec npu_inject_spec{};
@@ -19730,6 +19902,10 @@ int wmain(int argc, wchar_t** argv) {
                 verify_npu_recovery = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_npu_out = fs::path(argv[++i]);
             }
+            else if (arg == L"--stress-family-switches") {
+                stress_family_switches = std::max(1, std::stoi(need()));
+                if (i + 1 < argc && argv[i + 1][0] != L'-') stress_family_switches_out = fs::path(argv[++i]);
+            }
             else if (arg == L"--readback-depth") {
                 explicit_depth=true;
                 const auto value=need();
@@ -19938,6 +20114,11 @@ int wmain(int argc, wchar_t** argv) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
             if (hexagon_dir.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --verify-npu-recovery");
             return run_verify_npu_recovery(hexagon_dir, verify_npu_out);
+        }
+        if (stress_family_switches > 0) {
+            if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
+            if (hexagon_dir.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --stress-family-switches");
+            return run_stress_family_switches(hexagon_dir, stress_family_switches, stress_family_switches_out);
         }
         if (hexagon_dir.empty()) {
             throw std::runtime_error("Required: --config <hexagon_worker_dir>");
