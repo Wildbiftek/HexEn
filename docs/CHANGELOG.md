@@ -1,5 +1,12 @@
 # HexEn change log
 
+## [r24 Clean Air](R24_RELEASE.md) · 2026-12-22
+
+- Promote 2-pass Candidate B area-averaged proxy (`csAreaMid` -> `720×450` L2 `midTex` -> `areaProxy`) to default on DX12 Overlap (`--no-dx12-area-proxy` / `4tap` opt-out), cutting Hexagon V81 sub-pixel edit flicker `-48.97%` / `-33.21%` and running faster than 4-tap both offscreen and on live *Clair Obscur* HDR frames, with opt-in `--dx12-wide-refine` (`±8`) and `--dx12-discard`. See [the area-proxy and wide-refine study](R24_AREA_PROXY_AND_WIDE8.md).
+- Fix partitioned-graph (`g_640`) post-cut async starvation, retire aborted partition sequences so `--self-test` and `--verify-sync-async` parity waits never hang, fix the blank `1x_640` lens when Effect is off, and roll back partial ION edge allocations cleanly to `bind_raw`.
+- Harden onboarding, SDK lookup, launchers, and CI: warn and record unknown DLSS 5 SHA-256 hashes with bounded PE resource walks, fail strictly on invalid explicit `--qnn-sdk` paths, verify weight topology before reporting a DLL ready, harden `.cmd` / `HexEn.ps1` special-character paths and pip-less `.venv` repair, add `windows-11-arm` CI with pinned `llvm-mingw`, add the paired FP32-reference fidelity gate, and update 8-stage A640 and neutral anti-cheat docs.
+- Record r21–r24 GPU contention and visual studies: [async Vulkan](R21_ASYNC_VULKAN.md), [Vulkan LPAC](R22_VULKAN_LPAC.md), [HAGS / inbox dynamic priority / x64 inline fixture](R23_GPU_CONTENTION_PROBES.md), [correction-plane no-go closeout](R24_CORRECTION_PLANE_NOGO.md), autotuner `--gpu-load` / `--slack-eco` / `--gpu-sched-lab` arms, and live *Clair Obscur* `off` vs `blit` vs `overlap` telemetry. Existing model bundles work without reconversion.
+
 ## [r20 Power Band](R20_RELEASE.md) · 2026-12-21
 
 - Add quick manual detail and update-rate choices, clearer status marks,

@@ -23,29 +23,27 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r20 · POWER BAND](docs/R20_RELEASE.md)**
-The floodlights come on. Hexagon calls the lighting, Adreno paints the
-track, and the pit crew skips the tire change when the rubber's still good.
-Hybrid now handles eligible single and double passes in SDR and HDR.
-The pit wall counts **fresh corrections per joule**. Even an 80 TOPS
-race car has to make it home on one tank.
+**[GRAND PRIX r24 · CLEAN AIR](docs/R24_RELEASE.md)**
+Out of the dirty wake and into **Clean Air**. Candidate B's 2-pass area-averaged
+proxy replaces 4-tap point sampling as the default on **DX12 Overlap** — cutting
+sub-pixel neural edit shimmer by nearly half on Hexagon V81 while lapping
+Adreno X2-90 faster than the 4-tap path it replaced. Partitioned `g_640` graphs
+no longer stall after hard scene cuts, and **No reconversion is required** for existing `models/`.
 
-**[DOWNLOAD r20 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r20)**
+**[DOWNLOAD r24 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261222-r24)**
 
 ```text
-     ░▒▓█  H E X E N   •   S T A G E   2 0  █▓▒░
+     ░▒▓█  H E X E N   •   S T A G E   2 4  █▓▒░
        __                                    __
-   ___/  ╲___      P O W E R    B A N D     /  ╲___
+   ___/  ╲___      C L E A N      A I R     /  ╲___
   ╱   ╲__╱   ╲_____________________________╱╲__╱   ╲
   ╲___╱  ╲___╱                             ╲___╱  ╲___╱
 
-  DX12      ├─ PRESENT ─┤░░ WAIT ░░├─ NEXT FRAME ─►
-  HEXAGON                ├─ LIGHTING ─┤
-                         ▲
-                   FOUND SOME TIME!
+  WGC FRAME ├─ 4×4 L2 AREA MID ─┤ AREA PROXY ├─► HEXAGON V81
+                                  -49% SHIMMER & FASTER GPU!
 ```
 
-**Lap 20. Midnight. The pit crew has stolen a stopwatch.** Windows is still finding a place to put the next picture. The old crew waits for the green light. The new crew leans over the wall and yells *“Hexagon! You're up!”*
+**Lap 24. Clean aero. Zero dirty air on the intake.** Windows is still finding a place to put the next picture. Instead of feeding Hexagon four jagged point samples per cell, **DX12 Overlap** now drafts through a `720×450` L2-resident intermediate and hands the NPU crisp area-averaged tiles while the swap chain is busy.
 
 **DX12 Overlap** lets Hexagon get to work on the next lighting correction while the swap chain is busy. On eligible X2 SDR and HDR windows, **Output Auto** does the shifting for you. Press **Insert → System** to see what's actually running. Click a stage on the [new pipeline panel](docs/R15_PIPELINE.md#walk-a-frame-through-the-panel) to tune it.
 
