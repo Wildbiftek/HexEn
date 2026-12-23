@@ -6,8 +6,12 @@ import unittest
 import numpy as np
 
 from scripts import realignment_study as rs
+from tests.cadence_fixture import synthetic_cadence
 
 
+# An emulated Python process can report AMD64 on an ARM64 host.
+@unittest.skipUnless(rs.COMPILER.is_file() and rs.COMPILER.name.startswith("aarch64"),
+                     "Native Windows ARM64 replay uses NEON and D3D11")
 class RealignmentStudyTests(unittest.TestCase):
     def test_cpp_realign_replay_self_test(self):
         info = rs.run_cpp_self_test()
@@ -31,7 +35,7 @@ class RealignmentStudyTests(unittest.TestCase):
                 out[k] = (g, ed.astype(np.float32))
             return out
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, synthetic_cadence(tmp):
             summary = rs.run_study(
                 out_dir=Path(tmp) / "realign_smoke",
                 infer_hook=fake_npu,

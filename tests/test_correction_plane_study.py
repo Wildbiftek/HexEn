@@ -6,6 +6,7 @@ import unittest
 import numpy as np
 
 from scripts import correction_plane_study as cps
+from tests.cadence_fixture import synthetic_cadence
 
 
 class CorrectionPlaneStudyTests(unittest.TestCase):
@@ -108,9 +109,6 @@ class CorrectionPlaneStudyTests(unittest.TestCase):
         self.assertLess(abs(pd_d["dark_obj"]["worst_crush"]), abs(pd_a["dark_obj"]["worst_crush"]))
         self.assertLess(abs(pd_a["hdr_obj"]["worst_crush"]), abs(pd_d["hdr_obj"]["worst_crush"]))
 
-        rows = cps.load_recorded_cadence(count=12)
-        self.assertEqual(len(rows), 12)
-
         def fake_npu(keys, p320, p384, w, h, logs_dir):
             out = {}
             for k in keys:
@@ -123,7 +121,10 @@ class CorrectionPlaneStudyTests(unittest.TestCase):
                 out[k] = (g, ed.astype(np.float32))
             return out
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, synthetic_cadence(tmp):
+            rows = cps.load_recorded_cadence(count=12)
+            self.assertEqual(len(rows), 12)
+            self.assertEqual(rows[0], {"between_presents_ms": 40, "until_displayed_ms": 72})
             summary = cps.run_study(
                 out_dir=Path(tmp) / "smoke",
                 infer_hook=fake_npu,

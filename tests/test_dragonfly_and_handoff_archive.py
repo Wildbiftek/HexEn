@@ -526,9 +526,13 @@ int main() {
 
     def test_partition_abort_gate_without_qairt(self):
         """Compile and run QAIRT-free host C++ tests for PartitionAbortGate (CI-safe)."""
+        import shutil
         from scripts.run_universal_overlay import _discover_compiler
 
-        cxx = _discover_compiler()
+        # Use the same host toolchain as test_pipeline for this portable test.
+        # The hosted x64 Clang can lag the installed Visual Studio STL.
+        host = shutil.which("g++")
+        cxx = Path(host) if host else _discover_compiler()
         if not cxx.is_file():
             self.skipTest("C++ compiler unavailable")
 

@@ -362,10 +362,14 @@ struct PanelProbe {
         l.place(); m.place();
         auto body=position(p.hwnd());
         geometry();
-        for(int x:{12,160,280}) {
+        // A short work area can park the panel and expose Raise at x=12.
+        // The open grip between Raise and Dock must drag in either state.
+        for(int x:{80,160,280}) {
             LPARAM xy=MAKELPARAM(body.left+x,body.top+45);
             assert(SendMessageW(p.hwnd(),WM_NCHITTEST,0,xy)==HTCAPTION);
         }
+        LPARAM left=MAKELPARAM(body.left+12,body.top+45);
+        assert(SendMessageW(p.hwnd(),WM_NCHITTEST,0,left)==(p.parked_?HTCLIENT:HTCAPTION));
         for(HWND win:{l.window,m.window}) {
             assert(GetWindowLongPtrW(win,GWL_EXSTYLE)&WS_EX_NOACTIVATE);
             assert(SendMessageW(win,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE);
