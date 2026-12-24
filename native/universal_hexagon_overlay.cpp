@@ -7172,6 +7172,11 @@ struct SessionTelemetry {
 
     void write_report(const fs::path& out_path, OverlayState& st, const HexagonSession& hex,
                       int width, int height, const Json* async_stats = nullptr) const {
+        write_report(out_path, st, &hex, width, height, async_stats);
+    }
+
+    void write_report(const fs::path& out_path, OverlayState& st, const HexagonSession* hex,
+                      int width, int height, const Json* async_stats = nullptr) const {
         if (!active || out_path.empty()) return;
         const double total_s = std::max(0.001, elapsed_s());
         const double win_len = (total_s >= 600.0) ? 300.0 : (total_s / 3.0);
@@ -7191,10 +7196,10 @@ struct SessionTelemetry {
             center_grids=st.pair_center;
             const int pidx = st.live_preset();
             const int work = st.foveated_preset.load();
-            if (hex.is_unified && work>=0 && work<int(hex.unified_presets.size()))
-                foveated_id=st.pair_id.empty() ? hex.unified_presets[work].id : st.pair_id;
-            if (hex.is_unified && pidx >= 0 && pidx < int(hex.unified_presets.size())) {
-                preset_id = hex.unified_presets[size_t(pidx)].id;
+            if (hex && hex->is_unified && work>=0 && work<int(hex->unified_presets.size()))
+                foveated_id=st.pair_id.empty() ? hex->unified_presets[work].id : st.pair_id;
+            if (hex && hex->is_unified && pidx >= 0 && pidx < int(hex->unified_presets.size())) {
+                preset_id = hex->unified_presets[size_t(pidx)].id;
             }
         }
         const CpuTimesMs cpu_end = get_process_cpu_times_ms();
@@ -7229,9 +7234,9 @@ struct SessionTelemetry {
             {"qpc_window", {start_qpc.QuadPart, end_qpc.QuadPart}},
             {"qpc_frequency", qpc_frequency.QuadPart},
             {"resolution", {width, height}},
-            {"pipeline_key",hex.pipeline_key},
-            {"neural_variant",neural::settings(hex.unified_preset_tag=="preset-a"?0:1,
-                neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()).variant},
+            {"pipeline_key", hex ? Json(hex->pipeline_key) : Json(nullptr)},
+            {"neural_variant", hex ? neural::settings(hex->unified_preset_tag=="preset-a"?0:1,
+                neural::command[hex->unified_preset_tag=="preset-a"?0:1].load()).variant : 0},
             {"share_cpu",st.share_cpu.load()},
             {"effective_share_cpu",st.compute_effective_share_cpu()},
             {"adaptive_share_cpu",st.adaptive_share_cpu},
@@ -7293,6 +7298,7 @@ struct SessionTelemetry {
                     {"enabled", true},
                     {"retries_used", p.retries_used},
                     {"max_retries", p.max_retries},
+                    {"retries_replenished", p.retries_replenished},
                     {"total_faults", p.total_faults},
                     {"overlap_suspended", p.overlap_suspended},
                     {"session_dx12_disabled", p.session_dx12_disabled},
@@ -7308,7 +7314,7 @@ struct SessionTelemetry {
             }() : Json(nullptr)},
             {"npu_recovery", st.npu_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
-                const auto& p = st.npu_recovery_policy;
+                auto& p = st.npu_recovery_policy;
                 return Json{
                     {"enabled", true},
                     {"total_faults", p.total_faults},
@@ -7316,6 +7322,8 @@ struct SessionTelemetry {
                     {"rebuilds_succeeded", st.npu_rebuilds_succeeded.load(std::memory_order_relaxed)},
                     {"consecutive_rebuilds", p.consecutive_rebuilds},
                     {"max_consecutive_rebuilds", p.max_consecutive_rebuilds},
+                    {"rebuilds_in_window", p.rebuilds_in_window(now_ms())},
+                    {"max_rebuilds_per_window", p.max_rebuilds_per_window},
                     {"degraded_passthrough", p.degraded_passthrough},
                     {"last_error", p.last_error},
                     {"status_message", p.status_message()},
@@ -7439,9 +7447,9 @@ struct SessionTelemetry {
             {"capture", st.capture_report()},
             {"counters", {
                 {"npu_calls", st.npu_calls.load(std::memory_order_relaxed)},
-                {"reused_graph_calls", hex.reused_graph_calls.load(std::memory_order_relaxed)},
-                {"reused_first_only", hex.reused_first_only.load(std::memory_order_relaxed)},
-                {"returned_corrections", hex.returned_corrections.load(std::memory_order_relaxed)},
+                {"reused_graph_calls", hex ? hex->reused_graph_calls.load(std::memory_order_relaxed) : 0},
+                {"reused_first_only", hex ? hex->reused_first_only.load(std::memory_order_relaxed) : 0},
+                {"returned_corrections", hex ? hex->returned_corrections.load(std::memory_order_relaxed) : 0},
                 {"presented_frames", st.presented_frames.load(std::memory_order_relaxed)},
                 {"present_occluded", st.present_occluded.load(std::memory_order_relaxed)},
                 {"present_busy", st.present_busy.load(std::memory_order_relaxed)},
@@ -7455,7 +7463,7 @@ struct SessionTelemetry {
                 {"ac_line_status", int(sps.ACLineStatus)},
                 {"battery_percent", int(sps.BatteryLifePercent)},
             } : Json(nullptr)},
-            {"power_audit", hex.power_audit_json()},
+            {"power_audit", hex ? hex->power_audit_json() : Json(nullptr)},
             {"overall", overall_j},
             {"opening_window", summarize_range(0.0, std::min(total_s, win_len))},
             {"final_window", summarize_range(std::max(0.0, total_s - win_len), total_s)},
@@ -7591,7 +7599,7 @@ bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
     st.family_switching.store(true, std::memory_order_release);
     if (st.panel_ptr) st.panel_ptr->repaint();
 
-    const auto previous_dir = model->hex.model_dir;
+    const fs::path previous_dir = model ? model->hex.model_dir : fs::path{};
     const auto& next_dir = st.families.at(size_t(requested)).dir;
     std::string preset_id;
     {
@@ -7609,6 +7617,14 @@ bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
         load_presets_metadata(next_dir, preset_id, presets, selected, header, title, st.show_all_presets);
         // Keep only one HTP context resident during a family switch.
         model.reset();
+        bool inject_reload_fail = false;
+        if (st.npu_inject_active.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+            inject_reload_fail = st.npu_inject_spec.should_fail_reload();
+        }
+        if (inject_reload_fail) {
+            throw hexen::resilience::NpuExecutionError("WorkerModel switch reload failed [injected]", 14002, true);
+        }
         auto next = std::make_unique<WorkerModel>(next_dir, st, w, h);
         if (!next->hex.is_unified) header = next->hex.model_label();
         {
@@ -7639,18 +7655,23 @@ bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
             st.npu_inject_spec.note_rebuild();
         }
     } catch (const std::exception& failed) {
-        // Don't clobber a newer selection made while this load was in flight.
-        st.active_family_idx.compare_exchange_strong(requested, loaded_family_idx, std::memory_order_acq_rel);
-        if (!model) {
+        if (!previous_dir.empty()) {
+            // Don't clobber a newer selection made while this load was in flight.
+            st.active_family_idx.compare_exchange_strong(requested, loaded_family_idx, std::memory_order_acq_rel);
+        }
+        if (!model && !previous_dir.empty()) {
             try {
                 model = std::make_unique<WorkerModel>(previous_dir, st, w, h);
             } catch (const std::exception& rollback) {
-                throw std::runtime_error(std::string("Model switch failed: ") + failed.what() +
-                                         ". Restoring previous model failed: " + rollback.what());
+                if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                    throw std::runtime_error(std::string("Model switch failed: ") + failed.what() +
+                                             ". Restoring previous model failed: " + rollback.what());
+                }
             }
         }
-        std::fprintf(stderr, "[overlay] Model switch failed (%s). Keeping previous model.\n", failed.what());
-        st.set_toast("Switch failed. Previous model active.");
+        std::fprintf(stderr, "[overlay] Model switch failed (%s).%s\n",
+                     failed.what(), model ? " Keeping previous model." : "");
+        st.set_toast(model ? "Switch failed. Previous model active." : "Requested model load failed.");
         return false;
     }
     if (hwnd) PostMessageW(hwnd, WM_OVERLAY_REBUILD_PANEL, 0, 0);
@@ -7679,6 +7700,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         st.display_mmcss_active.store(display_mmcss.active(), std::memory_order_relaxed);
         int loaded_family_idx = st.active_family_idx.load(std::memory_order_acquire);
         auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 0, 0);
+        const bool initial_model_loaded = (model != nullptr);
+        bool prev_enabled_for_npu = st.enabled.load(std::memory_order_relaxed);
         st.neural_family.store(!model->hex.is_unified ? -1 : model->hex.unified_preset_tag=="preset-a"?0:1);
         st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
         st.detected_htp_arch.store(model->hex.detected_htp_arch, std::memory_order_relaxed);
@@ -7894,7 +7917,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             std::string toast;
             {
                 std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
-                do_retry = st.npu_recovery_policy.on_fault(msg, &delay_ms);
+                do_retry = st.npu_recovery_policy.on_fault(msg, now_ms(), &delay_ms);
                 toast = st.npu_recovery_policy.status_message();
             }
             if (do_retry) {
@@ -7930,7 +7953,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             pipe.shutdown();
             if (model) last_model_dir = model->hex.model_dir;
             try {
+                bool inject_reload_fail = false;
+                if (st.npu_inject_active.load(std::memory_order_relaxed)) {
+                    std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                    inject_reload_fail = st.npu_inject_spec.should_fail_reload();
+                }
                 model.reset();
+                if (inject_reload_fail) {
+                    throw hexen::resilience::NpuExecutionError("WorkerModel reload failed [injected]", 14002, true);
+                }
                 model = std::make_unique<WorkerModel>(last_model_dir, st, w_hint, h_hint);
                 if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
                 st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
@@ -7963,7 +7994,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     st.set_toast(st.npu_recovery_policy.status_message(), 4000.0);
                 } else {
                     int next_delay = 500;
-                    const bool more = st.npu_recovery_policy.on_fault(rbx.what(), &next_delay);
+                    const bool more = st.npu_recovery_policy.on_fault(rbx.what(), now_ms(), &next_delay);
                     if (more) {
                         npu_rebuild_pending = true;
                         npu_rebuild_due_ms = now_ms() + double(next_delay);
@@ -8487,6 +8518,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     dst_bgra.assign(size_t(w) * size_t(h + 2) * bpp, 0);
                 };
 
+                auto hide_overlay_for_npu_recovery = [&]() {
+                    first_present_committed = false;
+                    const bool cleared = st.dcomp_ready.exchange(false, std::memory_order_acq_rel);
+                    if ((cleared || st.overlay_visible.load(std::memory_order_relaxed)) && st.overlay_hwnd) {
+                        PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                    }
+                };
+
                 while (!st.stop.load(std::memory_order_acquire)) {
                     auto* active_motion=st.refine_tiles.load()?motion.get():nullptr;
                     midpoint_history.network=active_motion;
@@ -8557,40 +8596,79 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int want_fam = st.active_family_idx.load(std::memory_order_acquire);
                     if (want_fam != loaded_family_idx && want_fam >= 0 && want_fam < int(st.families.size())) {
                         pipe.shutdown();
-                        const bool changed = switch_worker_model(st, model, loaded_family_idx, want_fam, cur_w, cur_h);
-                        if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
-                        st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
-                        update_fallback_gop(model->hex, model->engine);
-                        auto_gov.reset();
-                        elastic_ctrl.reset();
-                        idle_timer.reset();
-                        st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
-                        if (changed) {
-                            thermal_gov.select_preset(-1); // Keep the existing power cap through a model switch.
-                            log_hex_ready(model->hex, model->engine);
+                        const bool was_null = !model;
+                        if (was_null) {
+                            hide_overlay_for_npu_recovery();
+                            last_model_dir = st.families[size_t(want_fam)].dir;
+                            std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                            st.npu_recovery_policy.reset_on_unlock_or_switch();
+                            st.npu_recovery_degraded.store(false, std::memory_order_release);
+                            npu_rebuild_pending = false;
                         }
-                        reset_stats(now_ms());
-                        prev_src_sig.clear();
-                        identical_streak = 0;
-                        last_sync_out_gidx = -1;
-                        if (model) last_model_dir = model->hex.model_dir;
+                        const bool changed = switch_worker_model(st, model, loaded_family_idx, want_fam, cur_w, cur_h);
+                        if (model) {
+                            if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
+                            st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
+                            update_fallback_gop(model->hex, model->engine);
+                            auto_gov.reset();
+                            elastic_ctrl.reset();
+                            idle_timer.reset();
+                            st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
+                            if (changed) {
+                                thermal_gov.select_preset(-1); // Keep the existing power cap through a model switch.
+                                log_hex_ready(model->hex, model->engine);
+                            }
+                            reset_stats(now_ms());
+                            prev_src_sig.clear();
+                            identical_streak = 0;
+                            last_sync_out_gidx = -1;
+                            last_model_dir = model->hex.model_dir;
+                        } else {
+                            // Requested load while !model failed: advance loaded_family_idx so we don't spin every 16 ms.
+                            loaded_family_idx = want_fam;
+                            last_model_dir = st.families[size_t(want_fam)].dir;
+                            hide_overlay_for_npu_recovery();
+                            if (st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                                trigger_npu_fault("Model load failed during family switch");
+                            } else {
+                                throw std::runtime_error("Model load failed during family switch");
+                            }
+                        }
                         if (st.panel_ptr) st.panel_ptr->repaint();
                     }
+
+                    const bool cur_enabled_for_npu = st.enabled.load(std::memory_order_relaxed);
+                    if (!prev_enabled_for_npu && cur_enabled_for_npu && st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
+                        bool need_toggle_rebuild = !model;
+                        {
+                            std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
+                            if (st.npu_recovery_policy.degraded_passthrough || !model) {
+                                st.npu_recovery_policy.reset_on_unlock_or_switch();
+                                need_toggle_rebuild = need_toggle_rebuild || !model;
+                            }
+                        }
+                        st.npu_recovery_degraded.store(false, std::memory_order_release);
+                        if (need_toggle_rebuild) {
+                            npu_rebuild_pending = true;
+                            npu_rebuild_due_ms = now_ms();
+                        }
+                    }
+                    prev_enabled_for_npu = cur_enabled_for_npu;
 
                     if (st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
                         if (st.npu_unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
                             npu_rebuild_pending = false;
-                            if (!model) rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h);
+                            if (!model) {
+                                hide_overlay_for_npu_recovery();
+                                rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h);
+                            }
                             if (gpu) gpu->offered = false;
                             if (st.panel_ptr) st.panel_ptr->repaint();
                         }
                         if (npu_rebuild_pending && now_ms() >= npu_rebuild_due_ms) {
-                            // The model constructor blocks this worker. Give the game
-                            // back the screen until the replacement has a new frame.
-                            if(matched_route && st.dcomp_ready.exchange(false)) {
-                                first_present_committed=false;
-                                PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
-                            }
+                            // The model constructor blocks this worker on every route. Hide the
+                            // overlay until a new frame from the rebuilt model is ready.
+                            hide_overlay_for_npu_recovery();
                             if (rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h)) {
                                 if (gpu) gpu->offered = false;
                                 prev_src_sig.clear();
@@ -8601,7 +8679,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     }
 
+                    if (sess_enabled && st.session_seconds > 0 &&
+                        (sess_tel.elapsed_s() >= double(st.session_seconds) || (st.sync_verify && sess_tel.sync_checks.size()>=6))) {
+                        st.stop.store(true, std::memory_order_release);
+                        if (st.overlay_hwnd) PostMessageW(st.overlay_hwnd, WM_CLOSE, 0, 0);
+                        break;
+                    }
+
                     if (!model) {
+                        hide_overlay_for_npu_recovery();
                         Sleep(16);
                         continue;
                     }
@@ -8638,12 +8724,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
                     }
 
-                    if (sess_enabled && st.session_seconds > 0 &&
-                        (sess_tel.elapsed_s() >= double(st.session_seconds) || (st.sync_verify && sess_tel.sync_checks.size()>=6))) {
-                        st.stop.store(true, std::memory_order_release);
-                        if (st.overlay_hwnd) PostMessageW(st.overlay_hwnd, WM_CLOSE, 0, 0);
-                        break;
-                    }
+                    // Apaused capture removal point kept before frame check; session timeout checked above !model.
 
                     const bool active = st.needs_frames() &&
                                         st.should_capture.load(std::memory_order_acquire);
@@ -11839,7 +11920,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
                                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                                     st.overlap_recovery_policy.note_outer_recovery_success();
-                                    if (overlap) st.overlap_recovery_policy.overlap_ever_succeeded = true;
+                                    if (overlap) {
+                                        st.overlap_recovery_policy.overlap_ever_succeeded = true;
+                                        if (phr == S_OK) st.overlap_recovery_policy.note_healthy_tick(tp1_chk);
+                                    }
                                 }
                                 last_present_wall_ms = tp1_chk;
                                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
@@ -12888,7 +12972,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         consecutive_recoveries = 0;
                         if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
                             std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
-                            if(gpu_frame) st.overlap_recovery_policy.overlap_ever_succeeded=true;
+                            if(gpu_frame) {
+                                st.overlap_recovery_policy.overlap_ever_succeeded=true;
+                                if (phr == S_OK) st.overlap_recovery_policy.note_healthy_tick(tp1);
+                            }
                             st.overlap_recovery_policy.note_outer_recovery_success();
                         }
                         last_present_wall_ms = tp1;
@@ -13083,8 +13170,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     st.dcomp_ready.store(false, std::memory_order_release);
                     st.capture_error(rec_ex.what());
                     PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
-                    if (!model) throw;
-                    pipe.flush();
+                    if (!model && (!st.npu_recovery_enabled.load(std::memory_order_relaxed) || !initial_model_loaded)) throw;
+                    if (model) pipe.flush();
+                    else pipe.shutdown();
                     if (st.stop.load(std::memory_order_acquire)) break;
                     ++consecutive_recoveries;
                     st.recovery_events.fetch_add(1, std::memory_order_relaxed);
@@ -13126,9 +13214,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     st.capture_error(rec_ex.what());
                     PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                     // Display recovery reuses the current model. A double load
-                    // failure must go straight to the outer worker shutdown path.
-                    if (!model) throw;
-                    pipe.flush();
+                    // failure must go straight to the outer worker shutdown path unless NPU recovery is waiting.
+                    if (!model && (!st.npu_recovery_enabled.load(std::memory_order_relaxed) || !initial_model_loaded)) throw;
+                    if (model) pipe.flush();
+                    else pipe.shutdown();
                     if (st.stop.load(std::memory_order_acquire)) break;
                     ++consecutive_recoveries;
                     st.recovery_events.fetch_add(1, std::memory_order_relaxed);
@@ -13162,8 +13251,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #endif
         pipe.shutdown();
         st.join_snapshot_thread();
-        if (sess_enabled && model) {
-            sess_tel.write_report(st.session_log_path, st, model->hex, last_known_w, last_known_h, &worker_async_stats);
+        if (sess_enabled) {
+            sess_tel.write_report(st.session_log_path, st, model ? &model->hex : nullptr, last_known_w, last_known_h, &worker_async_stats);
             if (!quiet_logs) {
                 std::fprintf(stderr, "[overlay] Wrote sustained session log -> %s (%.1f s)\n",
                              st.session_log_path.string().c_str(), sess_tel.elapsed_s());
@@ -13885,6 +13974,7 @@ int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_jso
     Json repeat_samples = Json::array();
     {
         vst.npu_recovery_policy = {};
+        vst.npu_recovery_policy.max_rebuilds_per_window = 0; // Raised only inside the 50-cycle stress leak test.
         {
             std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
             vst.npu_inject_spec = {2, false, uint64_t(kRepeatCycles), 2};
@@ -13913,7 +14003,7 @@ int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_jso
             if (ok_f) break;
             pipe.shutdown();
             int dms = 0;
-            if (!vst.npu_recovery_policy.on_fault(emsg, &dms)) {
+            if (!vst.npu_recovery_policy.on_fault(emsg, now_ms(), &dms)) {
                 repeat_degraded = true;
                 break;
             }
@@ -13962,7 +14052,7 @@ int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_jso
             if (ok_step) break;
             pipe.shutdown();
             int dms = -1;
-            if (!vst.npu_recovery_policy.on_fault(emsg, &dms)) {
+            if (!vst.npu_recovery_policy.on_fault(emsg, now_ms(), &dms)) {
                 perm_degraded = vst.npu_recovery_policy.degraded_passthrough;
                 perm_status = vst.npu_recovery_policy.status_message();
                 break;
@@ -13980,12 +14070,63 @@ int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_jso
         pipe.shutdown();
     }
 
+    // (F) Step 1a + 1c + 1e: reload fault injection recovers on retry, exhausts cleanly when >3,
+    // and switch_worker_model with nullptr model loads the target family without crashing.
+    bool reload_recovered_ok = false, null_switch_ok = false;
+    {
+        vst.npu_recovery_policy = {};
+        {
+            std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+            vst.npu_inject_spec = {1, false, 0, 0};
+            vst.npu_inject_spec.reload_fail_remaining = 2;
+            vst.npu_inject_global_calls = 0;
+        }
+        int loaded_fam = 0;
+        discover_model_families(hexagon_dir, vst.families, loaded_fam, false);
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+        const int pidx = pick_preset(model->hex);
+        AsyncTeacherRunner pipe;
+        pipe.start_unified(model->hex, vst, model->engine, 2);
+        std::string emsg;
+        const bool ok_fail = submit_once(pipe, *model, pidx, 5000, emsg);
+        if (!ok_fail) {
+            pipe.shutdown();
+            int dms = 0;
+            if (vst.npu_recovery_policy.on_fault(emsg, now_ms(), &dms)) {
+                for (int r = 0; r < 3; ++r) {
+                    bool inj = false;
+                    {
+                        std::lock_guard<std::mutex> lk(vst.npu_recovery_mu);
+                        inj = vst.npu_inject_spec.should_fail_reload();
+                    }
+                    model.reset();
+                    if (inj) {
+                        vst.npu_recovery_policy.on_rebuild_failed("injected reload");
+                        if (!vst.npu_recovery_policy.on_fault("injected reload", now_ms(), &dms)) break;
+                    } else {
+                        model = std::make_unique<WorkerModel>(hexagon_dir, vst, kW, kH);
+                        vst.npu_recovery_policy.on_rebuild_succeeded();
+                        pipe.start_unified(model->hex, vst, model->engine, 2);
+                        reload_recovered_ok = submit_once(pipe, *model, pick_preset(model->hex), 5000, emsg);
+                        break;
+                    }
+                }
+            }
+        }
+        pipe.shutdown();
+        model.reset();
+        if (!vst.families.empty()) {
+            const int target_fam = (loaded_fam + 1) % int(vst.families.size());
+            null_switch_ok = switch_worker_model(vst, model, loaded_fam, target_fam, kW, kH) && (model != nullptr);
+        }
+    }
+
     const bool leak_flat = (repeat_rebuilds_completed == kRepeatCycles) && !repeat_degraded &&
                            (repeat_priv_delta_after5 < 50.0) && (repeat_handle_delta_after5 < 100);
     const bool ok = repro_a_faulted && repro_a_started_after_fault && repro_a_flush_rethrew &&
                     !repro_b_flush_rethrew && repro_b_started_stuck && repro_b_starved &&
                     single_recovered && (single_delay_ms == 500) && (single_pub_after >= 1) &&
-                    leak_flat &&
+                    leak_flat && reload_recovered_ok && null_switch_ok &&
                     (perm_delays == std::vector<int>({500, 1500, 3500})) && perm_degraded &&
                     (perm_status == "NPU unavailable — showing clean game picture");
 
@@ -14015,6 +14156,10 @@ int run_verify_npu_recovery(const fs::path& hexagon_dir, const fs::path& out_jso
             {"thread_delta_after_cycle5", repeat_thread_delta_after5},
             {"leak_flat", leak_flat},
             {"samples", repeat_samples},
+        }},
+        {"recovery_reload_and_null_switch", {
+            {"reload_recovered_ok", reload_recovered_ok},
+            {"null_switch_ok", null_switch_ok},
         }},
         {"recovery_3c_permanent", {
             {"retry_delays_ms", perm_delays},
@@ -20633,9 +20778,20 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-npu-recovery") { npu_recovery = false; disable_npu_retry=true; }
             else if (arg == L"--inject-npu-fail") {
                 const std::string spec = utf8_from_wide(need());
-                if (!hexen::resilience::parse_npu_injection_spec(spec, npu_inject_spec)) {
-                    throw std::runtime_error("Expected --inject-npu-fail <N>[:permanent|:repeat:<K>[:step]]");
+                hexen::resilience::NpuInjectionSpec parsed{};
+                if (!hexen::resilience::parse_npu_injection_spec(spec, parsed)) {
+                    throw std::runtime_error("Expected --inject-npu-fail <N>[:permanent|:repeat:<K>[:step]|:reload:<K>] or reload:<K>");
                 }
+                const uint64_t keep_reload = npu_inject_spec.reload_fail_remaining;
+                npu_inject_spec = parsed;
+                if (keep_reload > 0 && npu_inject_spec.reload_fail_remaining == 0)
+                    npu_inject_spec.reload_fail_remaining = keep_reload;
+                npu_inject_active = true;
+            }
+            else if (arg == L"--inject-npu-reload-fail") {
+                const int k = std::stoi(need());
+                if (k < 1) throw std::runtime_error("Expected --inject-npu-reload-fail <K>=1..");
+                npu_inject_spec.reload_fail_remaining = uint64_t(k);
                 npu_inject_active = true;
             }
             else if (arg == L"--verify-npu-recovery") {

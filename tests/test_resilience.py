@@ -183,6 +183,8 @@ class ResilienceAuditTests(unittest.TestCase):
         self.assertTrue(rep["recovery_3c_repeat50"]["leak_flat"])
         self.assertEqual(rep["recovery_3c_permanent"]["retry_delays_ms"], [500, 1500, 3500])
         self.assertTrue(rep["recovery_3c_permanent"]["degraded_passthrough"])
+        self.assertTrue(rep["recovery_reload_and_null_switch"]["reload_recovered_ok"])
+        self.assertTrue(rep["recovery_reload_and_null_switch"]["null_switch_ok"])
 
     def test_stress_family_switches_two(self) -> None:
         exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"

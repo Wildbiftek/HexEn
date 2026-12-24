@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace hexen::resilience {
 
@@ -22,12 +23,21 @@ struct NpuInjectionSpec {
 
     uint64_t faults_fired = 0;
     uint64_t rebuilds_seen = 0;
+    uint64_t reload_fail_remaining = 0;
+    uint64_t reload_faults_fired = 0;
 
-    bool enabled() const { return trigger_call > 0; }
+    bool enabled() const { return trigger_call > 0 || reload_fail_remaining > 0; }
+
+    bool should_fail_reload() {
+        if (reload_fail_remaining == 0) return false;
+        --reload_fail_remaining;
+        ++reload_faults_fired;
+        return true;
+    }
 
     // Called at each inference step using 1-based global_call (or calls since last rebuild).
     bool should_fail(uint64_t global_call, uint64_t calls_since_rebuild) {
-        if (!enabled()) return false;
+        if (trigger_call == 0) return false;
         if (permanent) {
             // Fail at trigger_call, and immediately on the first inference after each rebuild.
             if (global_call >= trigger_call && (rebuilds_seen == 0 || calls_since_rebuild >= 1)) {
@@ -71,6 +81,11 @@ inline bool parse_npu_injection_spec(const std::string& raw, NpuInjectionSpec& o
             return false;
         }
     };
+    if (raw.rfind("reload:", 0) == 0) {
+        if (!parse_u64(raw.substr(7), spec.reload_fail_remaining)) return false;
+        out = spec;
+        return true;
+    }
     size_t p1 = raw.find(':');
     if (p1 == std::string::npos) {
         if (!parse_u64(raw, spec.trigger_call)) return false;
@@ -81,6 +96,11 @@ inline bool parse_npu_injection_spec(const std::string& raw, NpuInjectionSpec& o
     const std::string rest = raw.substr(p1 + 1);
     if (rest == "permanent") {
         spec.permanent = true;
+        out = spec;
+        return true;
+    }
+    if (rest.rfind("reload:", 0) == 0) {
+        if (!parse_u64(rest.substr(7), spec.reload_fail_remaining)) return false;
         out = spec;
         return true;
     }
@@ -102,14 +122,19 @@ inline bool parse_npu_injection_spec(const std::string& raw, NpuInjectionSpec& o
 
 struct NpuRecoveryPolicy {
     static constexpr int kDefaultMaxRebuilds = 3;
+    static constexpr int kDefaultMaxRebuildsPerWindow = 3;
+    static constexpr double kDefaultRebuildWindowMs = 600000.0; // 10 minutes
 
     int max_consecutive_rebuilds = kDefaultMaxRebuilds;
+    int max_rebuilds_per_window = kDefaultMaxRebuildsPerWindow;
+    double rebuild_window_ms = kDefaultRebuildWindowMs;
     int consecutive_rebuilds = 0;
     int healthy_calls_since_rebuild = 0;
     uint64_t total_faults = 0;
     uint64_t total_rebuilds = 0;
     bool degraded_passthrough = false;
     std::string last_error;
+    std::vector<double> rebuild_timestamps_ms;
 
     static int retry_delay_ms(int attempt_1based) {
         switch (attempt_1based) {
@@ -119,34 +144,58 @@ struct NpuRecoveryPolicy {
         }
     }
 
+    void prune_window(double now_ms_val) {
+        if (rebuild_window_ms <= 0.0 || now_ms_val <= 0.0) return;
+        rebuild_timestamps_ms.erase(
+            std::remove_if(rebuild_timestamps_ms.begin(), rebuild_timestamps_ms.end(),
+                           [&](double ts) { return ts > 0.0 && (now_ms_val - ts) > rebuild_window_ms; }),
+            rebuild_timestamps_ms.end());
+    }
+
+    int rebuilds_in_window(double now_ms_val) {
+        prune_window(now_ms_val);
+        return int(rebuild_timestamps_ms.size());
+    }
+
     void reset_on_unlock_or_switch() {
         consecutive_rebuilds = 0;
         healthy_calls_since_rebuild = 0;
         degraded_passthrough = false;
         last_error.clear();
+        rebuild_timestamps_ms.clear();
     }
 
     void note_healthy_correction() {
         ++healthy_calls_since_rebuild;
         if (healthy_calls_since_rebuild >= 1) {
+            // Reset immediate consecutive backoff only; keep the 10-minute window history
+            // so a single healthy frame cannot mask an intermittent thrash loop.
             consecutive_rebuilds = 0;
         }
     }
 
     // Returns true if another rebuild attempt should proceed (and outputs wait_ms);
     // returns false once retries are exhausted -> enters clean degraded_passthrough.
-    bool on_fault(const std::string& msg, int* out_delay_ms = nullptr) {
+    bool on_fault(const std::string& msg, double now_ms_val, int* out_delay_ms = nullptr) {
         ++total_faults;
         last_error = msg;
-        if (degraded_passthrough || consecutive_rebuilds >= max_consecutive_rebuilds) {
+        prune_window(now_ms_val);
+        const bool window_exhausted =
+            (max_rebuilds_per_window > 0) && (int(rebuild_timestamps_ms.size()) >= max_rebuilds_per_window);
+        if (degraded_passthrough || consecutive_rebuilds >= max_consecutive_rebuilds || window_exhausted) {
             degraded_passthrough = true;
             if (out_delay_ms) *out_delay_ms = 0;
             return false;
         }
         ++consecutive_rebuilds;
+        rebuild_timestamps_ms.push_back(now_ms_val);
         healthy_calls_since_rebuild = 0;
         if (out_delay_ms) *out_delay_ms = retry_delay_ms(consecutive_rebuilds);
         return true;
+    }
+
+    bool on_fault(const std::string& msg, int* out_delay_ms = nullptr) {
+        return on_fault(msg, 0.0, out_delay_ms);
     }
 
     void on_rebuild_succeeded() {

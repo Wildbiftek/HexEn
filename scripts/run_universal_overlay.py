@@ -224,6 +224,9 @@ SOURCES = [
     NATIVE_DIR / "neu_player_trial.hpp",
     NATIVE_DIR / "partition_abort.hpp",
     NATIVE_DIR / "vk_correction_pacing.hpp",
+    NATIVE_DIR / "npu_recovery.hpp",
+    NATIVE_DIR / "overlap_recovery.hpp",
+    NATIVE_DIR / "sync_audit.hpp",
     THIRD_PARTY_HEADERS / "json.hpp",
 ]
 

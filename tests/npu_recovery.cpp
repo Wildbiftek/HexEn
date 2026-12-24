@@ -7,15 +7,53 @@ int main() {
     // 1. Single NPU fault -> rebuilds with 500 ms delay -> healthy correction clears consecutive count.
     NpuRecoveryPolicy pol;
     int wait_ms = -1;
-    assert(pol.on_fault("graphExecute:g_384 QNN=14001", &wait_ms));
+    assert(pol.on_fault("graphExecute:g_384 QNN=14001", 1000.0, &wait_ms));
     assert(wait_ms == 500);
     assert(pol.consecutive_rebuilds == 1 && !pol.degraded_passthrough);
     pol.on_rebuild_succeeded();
     pol.note_healthy_correction();
     assert(pol.consecutive_rebuilds == 0);
     assert(pol.total_rebuilds == 1);
+    assert(pol.rebuilds_in_window(1000.0) == 1);
 
-    // 2. Repeating failure with healthy corrections in between sustains 50+ recoveries cleanly.
+    // 1b. Rolling 3-rebuilds-in-10-minutes cap holds even with healthy corrections in between.
+    {
+        NpuRecoveryPolicy win_pol;
+        int d = -1;
+        assert(win_pol.on_fault("fault1", 10000.0, &d) && d == 500);
+        win_pol.on_rebuild_succeeded();
+        win_pol.note_healthy_correction();
+        assert(win_pol.consecutive_rebuilds == 0);
+
+        assert(win_pol.on_fault("fault2", 20000.0, &d) && d == 500);
+        win_pol.on_rebuild_succeeded();
+        win_pol.note_healthy_correction();
+
+        assert(win_pol.on_fault("fault3", 30000.0, &d) && d == 500);
+        win_pol.on_rebuild_succeeded();
+        win_pol.note_healthy_correction();
+
+        // 4th fault inside 10 minutes -> degraded passthrough despite healthy corrections!
+        assert(!win_pol.on_fault("fault4", 40000.0, &d) && d == 0);
+        assert(win_pol.degraded_passthrough);
+
+        // Once unlocked / switched / toggled, budget clears and rebuilds work again; or after >10 min expires.
+        win_pol.reset_on_unlock_or_switch();
+        assert(!win_pol.degraded_passthrough && win_pol.rebuilds_in_window(41000.0) == 0);
+        assert(win_pol.on_fault("fault_after_reset1", 100000.0, &d));
+        assert(win_pol.on_fault("fault_after_reset2", 110000.0, &d));
+        assert(win_pol.on_fault("fault_after_reset3", 120000.0, &d));
+        assert(!win_pol.on_fault("fault_still_in_window", 700000.0, &d));
+        win_pol.degraded_passthrough = false;
+        win_pol.consecutive_rebuilds = 0;
+        // At 700001 ms, entry at 100000 ms is >600000 ms old and expires -> slot frees!
+        assert(win_pol.on_fault("fault_after_expiry", 700001.0, &d));
+    }
+
+    // 2. Repeating failure with healthy corrections in between sustains 50+ recoveries in the leak test
+    // when the window cap is explicitly lifted for stress testing.
+    NpuRecoveryPolicy leak_pol;
+    leak_pol.max_rebuilds_per_window = 0;
     NpuInjectionSpec rep_spec{};
     rep_spec.trigger_call = 2;
     rep_spec.repeat_count = 50;
@@ -25,17 +63,17 @@ int main() {
         ++since_rebuild;
         if (rep_spec.should_fail(g, since_rebuild)) {
             int d = 0;
-            assert(pol.on_fault("npu_injected", &d));
-            pol.on_rebuild_succeeded();
+            assert(leak_pol.on_fault("npu_injected", double(g) * 100.0, &d));
+            leak_pol.on_rebuild_succeeded();
             rep_spec.note_rebuild();
             since_rebuild = 0;
         } else {
-            pol.note_healthy_correction();
+            leak_pol.note_healthy_correction();
         }
     }
     assert(rep_spec.faults_fired == 50);
-    assert(pol.total_rebuilds == 51);
-    assert(!pol.degraded_passthrough);
+    assert(leak_pol.total_rebuilds == 50);
+    assert(!leak_pol.degraded_passthrough);
 
     // 3. Permanent failure (no healthy corrections between faults) exhausts 3 rebuilds -> passthrough.
     NpuRecoveryPolicy perm_pol;
@@ -50,7 +88,7 @@ int main() {
         ++since_rebuild;
         if (perm_spec.should_fail(g, since_rebuild)) {
             int d = -1;
-            if (perm_pol.on_fault("npu_injected permanent", &d)) {
+            if (perm_pol.on_fault("npu_injected permanent", double(g) * 1000.0, &d)) {
                 assert(d == expected_delays[seen_delays++]);
                 perm_pol.on_rebuild_succeeded();
                 perm_spec.note_rebuild();
@@ -70,12 +108,16 @@ int main() {
     perm_pol.reset_on_unlock_or_switch();
     assert(!perm_pol.degraded_passthrough && perm_pol.consecutive_rebuilds == 0);
 
-    // 5. CLI spec parser checks.
+    // 5. CLI spec parser checks, including reload fault injection.
     NpuInjectionSpec parsed{};
-    assert(parse_npu_injection_spec("5", parsed) && parsed.trigger_call == 5 && !parsed.permanent && parsed.repeat_count == 0);
+    assert(parse_npu_injection_spec("5", parsed) && parsed.trigger_call == 5 && !parsed.permanent && parsed.repeat_count == 0 && parsed.reload_fail_remaining == 0);
     assert(parse_npu_injection_spec("3:permanent", parsed) && parsed.trigger_call == 3 && parsed.permanent);
     assert(parse_npu_injection_spec("4:repeat:50", parsed) && parsed.trigger_call == 4 && parsed.repeat_count == 50 && parsed.period_calls == 4);
     assert(parse_npu_injection_spec("5:repeat:50:2", parsed) && parsed.trigger_call == 5 && parsed.repeat_count == 50 && parsed.period_calls == 2);
+    assert(parse_npu_injection_spec("reload:2", parsed) && parsed.enabled() && parsed.trigger_call == 0 && parsed.reload_fail_remaining == 2);
+    assert(parse_npu_injection_spec("5:reload:3", parsed) && parsed.trigger_call == 5 && parsed.reload_fail_remaining == 3);
+    assert(parsed.should_fail_reload() && parsed.reload_fail_remaining == 2 && parsed.reload_faults_fired == 1);
+    assert(parsed.should_fail_reload() && parsed.should_fail_reload() && !parsed.should_fail_reload());
     assert(!parse_npu_injection_spec("", parsed));
     assert(!parse_npu_injection_spec("0:permanent", parsed));
     assert(!parse_npu_injection_spec("5:bogus", parsed));

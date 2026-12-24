@@ -76,5 +76,17 @@ int main() {
     assert(parse_fault_spec("slot_stall:4", pc, pcnt) && pc == FailureCause::SlotStall && pcnt == 4);
     assert(parse_fault_spec("npu", pc, pcnt) && pc == FailureCause::NpuError && pcnt == 1);
     assert(!parse_fault_spec("invalid_cause", pc, pcnt));
+    // 7. Replenish 1 DX12 retry after each 10 healthy minutes (600000 ms).
+    OverlapRecoveryPolicy rep_pol;
+    assert(rep_pol.record_fault(FailureCause::SlotStall, "DX12 presentation stalled", 1000.0, 1));
+    assert(rep_pol.try_begin_retry(32000.0, {true, false, false}));
+    assert(rep_pol.record_fault(FailureCause::SlotStall, "DX12 presentation stalled", 40000.0, 1));
+    assert(rep_pol.try_begin_retry(100000.0, {true, false, false}));
+    assert(rep_pol.retries_used == 2);
+    assert(!rep_pol.note_healthy_tick(100000.0));
+    assert(!rep_pol.note_healthy_tick(699999.0));
+    assert(rep_pol.note_healthy_tick(700000.0) && rep_pol.retries_used == 1 && rep_pol.retries_replenished == 1);
+    assert(rep_pol.note_healthy_tick(1300000.0) && rep_pol.retries_used == 0 && rep_pol.retries_replenished == 2);
+    assert(!rep_pol.note_healthy_tick(1900000.0) && rep_pol.retries_used == 0);
     return 0;
 }

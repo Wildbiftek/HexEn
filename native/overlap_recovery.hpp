@@ -135,6 +135,7 @@ struct QuietMomentSignals {
 struct OverlapRecoveryPolicy {
     static constexpr int kDefaultMaxRetries = 3;
     static constexpr double kDefaultBaseBackoffMs = 30000.0;
+    static constexpr double kHealthyReplenishMs = 600000.0; // 10 healthy minutes earns 1 retry back
     static constexpr int kMaxOuterRecoveries = 15;
     static constexpr int kMaxOuterDelayMs = 5000;
 
@@ -145,6 +146,7 @@ struct OverlapRecoveryPolicy {
     int total_faults = 0;
     int consecutive_outer_recoveries = 0;
     uint64_t unlock_resume_resets = 0;
+    uint64_t retries_replenished = 0;
 
     bool overlap_suspended = false;
     bool session_dx12_disabled = false;
@@ -156,6 +158,7 @@ struct OverlapRecoveryPolicy {
 
     double suspended_at_ms = 0.0;
     double next_retry_after_ms = 0.0;
+    double healthy_since_ms = -1.0;
     uint64_t generation_at_suspend = 0;
 
     void reset_for_renderer_selection() {
@@ -169,6 +172,7 @@ struct OverlapRecoveryPolicy {
         last_error.clear();
         suspended_at_ms = 0.0;
         next_retry_after_ms = 0.0;
+        healthy_since_ms = -1.0;
         generation_at_suspend = 0;
     }
 
@@ -194,6 +198,7 @@ struct OverlapRecoveryPolicy {
         if (cause == FailureCause::NpuError) {
             return false;
         }
+        healthy_since_ms = -1.0;
         ++total_faults;
         if (cause == FailureCause::Dx12Unsupported) {
             permanent_dx12_unsupported = true;
@@ -240,9 +245,30 @@ struct OverlapRecoveryPolicy {
         consecutive_outer_recoveries = 0;
     }
 
+    bool note_healthy_tick(double now_ms_val) {
+        if (overlap_suspended || session_dx12_disabled || permanent_dx12_unsupported || retries_used <= 0) {
+            healthy_since_ms = -1.0;
+            return false;
+        }
+        if (healthy_since_ms < 0.0) {
+            healthy_since_ms = now_ms_val;
+            return false;
+        }
+        bool replenished = false;
+        while (retries_used > 0 && (now_ms_val - healthy_since_ms) >= kHealthyReplenishMs) {
+            --retries_used;
+            ++retries_replenished;
+            healthy_since_ms += kHealthyReplenishMs;
+            replenished = true;
+        }
+        if (retries_used <= 0) healthy_since_ms = -1.0;
+        return replenished;
+    }
+
     bool on_unlock_or_resume(double now_ms_val) {
         ++unlock_resume_resets;
         consecutive_outer_recoveries = 0;
+        healthy_since_ms = -1.0;
         if (permanent_dx12_unsupported) {
             return false;
         }
