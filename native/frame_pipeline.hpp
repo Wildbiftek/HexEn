@@ -182,6 +182,71 @@ struct SyncInputPolicy {
     }
 };
 
+struct MatchedSyncGate {
+    bool sync_player = false;
+    bool tested_hardware = false;
+    bool dx12_failed = false;
+    Output output = Output::Auto;
+    bool enabled = true;
+    bool sync_frame_gen = false;
+    bool target_window = false;
+    bool hdr = false;
+    bool auto_preset = false;
+    bool calibrated_preset = false;
+    bool image_active = false;
+    bool fast_npu_lift = true;
+    bool legacy_bridge = false;
+    bool legacy_async_copy = false;
+    bool history_active = false;
+    int split_mode = 0;
+    bool split_present = false;
+    bool present_mailbox = false;
+    bool family_ok = false;
+    bool pure_proxy = false;
+    bool grid_layout_ok = false;
+    bool post_extras = false;
+    int passes = 1;
+};
+
+inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
+    if (!g.enabled)
+        return "Effect is off";
+    if (!g.sync_player)
+        return "Matched Sync disabled for this session";
+    if (!g.tested_hardware)
+        return "Matched Sync needs tested Adreno X2-90 driver 32.0.187.1 with Hexagon V81";
+    if (g.dx12_failed)
+        return "DX12 failed; using CPU Sync (or reset renderer)";
+    if (g.output != Output::Auto && g.output != Output::Dx12)
+        return "Matched Sync needs Auto or DX12 output";
+    if (g.sync_frame_gen)
+        return "turn off Sync Frame Gen for Matched Sync";
+    if (!g.target_window)
+        return "Matched Sync needs a bordered/borderless game window via Window WGC";
+    if (!g.hdr)
+        return "Matched Sync needs Windows HDR (16-bit FP16)";
+    if (g.auto_preset || g.calibrated_preset)
+        return "turn off Auto preset for Matched Sync";
+    if (g.image_active)
+        return "reset Image controls for Matched Sync";
+    if (g.history_active)
+        return "turn off Neural History for Matched Sync";
+    if (g.split_mode >= 1 && g.split_mode <= 4)
+        return "turn off Split View for Matched Sync";
+    if (g.split_mode == 5 || g.post_extras)
+        return "turn off Foveation, Loupe, X-Ray and recording";
+    if (!g.family_ok)
+        return "Matched Sync needs Preset A or B (non-tiled unified)";
+    if (!g.pure_proxy)
+        return "Matched Sync requires pure proxy inputs";
+    if (!g.grid_layout_ok)
+        return "Matched Sync needs a tested native A or B grid";
+    if (g.passes != 1 || !g.fast_npu_lift || g.legacy_bridge || g.legacy_async_copy ||
+        g.present_mailbox || g.split_present)
+        return "turn off Mailbox, Legacy options and multi-pass for Matched Sync";
+    return nullptr;
+}
+
 struct Renderer {
     Output request;
     bool qualified, hybrid, exact, failed;

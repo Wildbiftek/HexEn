@@ -153,7 +153,49 @@ static void check_sync_input() {
     assert(!gate.shared && !gate.samples);
 }
 
+static void check_matched_sync_blocker() {
+    auto eligible = []() {
+        MatchedSyncGate g;
+        g.sync_player = true;
+        g.tested_hardware = true;
+        g.target_window = true;
+        g.hdr = true;
+        g.family_ok = true;
+        g.pure_proxy = true;
+        g.grid_layout_ok = true;
+        return g;
+    };
+    assert(matched_sync_blocker(eligible()) == nullptr);
+    auto check_blocked = [&](auto mutate, const char* needle) {
+        MatchedSyncGate g = eligible();
+        mutate(g);
+        const char* reason = matched_sync_blocker(g);
+        assert(reason != nullptr);
+        assert(std::string_view(reason).find(needle) != std::string_view::npos);
+    };
+    check_blocked([](MatchedSyncGate& g) { g.enabled = false; }, "Effect is off");
+    check_blocked([](MatchedSyncGate& g) { g.sync_player = false; }, "disabled");
+    check_blocked([](MatchedSyncGate& g) { g.tested_hardware = false; }, "32.0.187.1");
+    check_blocked([](MatchedSyncGate& g) { g.dx12_failed = true; }, "DX12 failed");
+    check_blocked([](MatchedSyncGate& g) { g.output = Output::Dx11; }, "Auto or DX12");
+    check_blocked([](MatchedSyncGate& g) { g.sync_frame_gen = true; }, "Frame Gen");
+    check_blocked([](MatchedSyncGate& g) { g.target_window = false; }, "Window WGC");
+    check_blocked([](MatchedSyncGate& g) { g.hdr = false; }, "Windows HDR");
+    check_blocked([](MatchedSyncGate& g) { g.auto_preset = true; }, "Auto preset");
+    check_blocked([](MatchedSyncGate& g) { g.calibrated_preset = true; }, "Auto preset");
+    check_blocked([](MatchedSyncGate& g) { g.image_active = true; }, "Image controls");
+    check_blocked([](MatchedSyncGate& g) { g.history_active = true; }, "Neural History");
+    check_blocked([](MatchedSyncGate& g) { g.split_mode = 1; }, "Split View");
+    check_blocked([](MatchedSyncGate& g) { g.split_mode = 5; }, "Loupe");
+    check_blocked([](MatchedSyncGate& g) { g.post_extras = true; }, "Foveation");
+    check_blocked([](MatchedSyncGate& g) { g.family_ok = false; }, "Preset A or B");
+    check_blocked([](MatchedSyncGate& g) { g.pure_proxy = false; }, "pure proxy");
+    check_blocked([](MatchedSyncGate& g) { g.grid_layout_ok = false; }, "native A or B grid");
+    check_blocked([](MatchedSyncGate& g) { g.present_mailbox = true; }, "Mailbox");
+}
+
 int main() {
+    check_matched_sync_blocker();
     check_sync_input();
     check_submission_window();
     camera::ResidualWindow input;

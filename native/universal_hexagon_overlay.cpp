@@ -9840,14 +9840,60 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !wgc_monitor_fallback && !st.monitor_mode && frame && eligible_window_fmt;
                             const int sync_family=hex.unified_preset_tag=="preset-a"?0:
                                                   hex.unified_preset_tag=="preset-b"?1:-1;
-                            const bool probe_sync=st.sync_player && tested_x2 && st.sync_mode && !sync_interpolate &&
-                                (policy==hexen::Output::Auto || policy==hexen::Output::Dx12) &&
-                                target_window && want_hdr && !st.auto_preset && !st.image.load().active() &&
-                                st.fast_npu_lift && sync_family>=0 &&
-                                !neural::settings(sync_family,neural::command[sync_family].load()).variant &&
-                                !st.split_mode && !st.legacy_bridge && !st.dx12_failed && !st.present_mailbox &&
-                                !st.split_present &&
-                                !st.record_samples && !latch_still_mode && !st.legacy_async_copy;
+                            const int sync_index=requested_preset(false);
+                            const auto sync_focus=st.live_focus();
+                            bool sync_preset_ok=false, sync_pure_ok=false, sync_grid_ok=false;
+                            if (hex.is_unified && hex.is_teacher && sync_index>=0 &&
+                                sync_index<int(hex.unified_presets.size()) &&
+                                !hex.unified_presets[size_t(sync_index)].is_tile_ref &&
+                                hex.unified_presets[size_t(sync_index)].pass1_idx>=0) {
+                                const auto& sp=hex.unified_presets[size_t(sync_index)];
+                                const bool smp=sp.is_2x && sp.pass2_idx>=0 && sp.pass2_idx!=sp.pass1_idx;
+                                const int sop=(sp.is_2x && sp.pass2_idx>=0) ? sp.pass2_idx : sp.pass1_idx;
+                                if (sop>=0 && sop<int(engine.unified_engines.size()) &&
+                                    sp.pass1_idx<int(engine.unified_engines.size())) {
+                                    sync_preset_ok=(sync_family>=0);
+                                    sync_pure_ok=engine.unified_engines[size_t(sp.pass1_idx)]->is_pure() &&
+                                                 engine.unified_engines[size_t(sop)]->is_pure();
+                                    const int sg1w=smp ? engine.unified_engines[size_t(sp.pass1_idx)]->grid_w() : 0;
+                                    const int sg1h=smp ? engine.unified_engines[size_t(sp.pass1_idx)]->grid_h() : 0;
+                                    const int sg2w=engine.unified_engines[size_t(sop)]->grid_w();
+                                    const int sg2h=engine.unified_engines[size_t(sop)]->grid_h();
+                                    sync_grid_ok=hexen::pipeline::matched_layout(sp.id,sp.is_2x,sg1w,sg1h,sg2w,sg2h) &&
+                                                 (!sp.is_2x || sp.pass2_idx>=0) &&
+                                                 (sg2w % 8)==0 && (!smp || (sg1w % 8)==0) &&
+                                                 cw>=sg2w && ch>=sg2h;
+                                }
+                            }
+                            hexen::pipeline::MatchedSyncGate sync_gate{};
+                            sync_gate.sync_player = st.sync_player;
+                            sync_gate.tested_hardware = tested_x2;
+                            sync_gate.dx12_failed = st.dx12_failed.load(std::memory_order_relaxed);
+                            sync_gate.output = policy;
+                            sync_gate.enabled = st.enabled.load(std::memory_order_relaxed);
+                            sync_gate.sync_frame_gen = sync_interpolate;
+                            sync_gate.target_window = target_window;
+                            sync_gate.hdr = want_hdr;
+                            sync_gate.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
+                            sync_gate.calibrated_preset = st.calibrated_idx.load(std::memory_order_relaxed) >= 0;
+                            sync_gate.image_active = st.image.load().active();
+                            sync_gate.fast_npu_lift = st.fast_npu_lift.load(std::memory_order_relaxed);
+                            sync_gate.legacy_bridge = st.legacy_bridge.load(std::memory_order_relaxed);
+                            sync_gate.legacy_async_copy = st.legacy_async_copy.load(std::memory_order_relaxed);
+                            sync_gate.history_active = sync_family>=0 &&
+                                (neural::settings(sync_family,neural::command[sync_family].load()).variant!=0);
+                            sync_gate.split_mode = st.split_mode.load(std::memory_order_relaxed);
+                            sync_gate.split_present = st.split_present;
+                            sync_gate.present_mailbox = st.present_mailbox;
+                            sync_gate.family_ok = sync_preset_ok;
+                            sync_gate.pure_proxy = sync_pure_ok;
+                            sync_gate.grid_layout_ok = sync_grid_ok;
+                            sync_gate.post_extras = sync_focus.enabled || sync_focus.preview || sync_focus.outline ||
+                                st.xray_mode.load() || st.snapshot_requested.load() ||
+                                st.capture_first_post_resume_bgra.load() || st.record_samples.load() || latch_still_mode;
+                            sync_gate.passes = requested_passes(false);
+                            const char* sync_blocker = hexen::pipeline::matched_sync_blocker(sync_gate);
+                            const bool probe_sync = st.sync_mode && (sync_blocker == nullptr);
                             const bool normal_output=st.enabled && (!st.sync_mode || sync_interpolate || matched_route || probe_sync) && !st.split_present &&
                                 !st.record_samples && !latch_still_mode && !st.legacy_async_copy;
                             DWORD affinity=0;
@@ -10119,6 +10165,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (st.first_frame_ms.load() < 0)
                                 st.first_frame_ms.store(arrived - st.capture_started_ms.load());
 
+                            if (st.sync_mode.load() && !st.sync_matched && !hexen::wants_gpu(policy) && !gpu) {
+                                st.hybrid_blocker = sync_blocker;
+                            }
                             if (hexen::wants_gpu(policy) || gpu) {
                                 const int index=requested_preset(false);
                                 auto& hs=sess_tel.hybrid;
@@ -10128,6 +10177,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 bool mixed_pair = false;
                                 int out_pidx = -1;
                                 if (!hexen::wants_gpu(policy)) unsupported="disabled";
+                                else if (st.sync_mode.load() && !st.sync_matched) {
+                                    unsupported = sync_blocker;
+                                }
                                 else if (!hex.is_unified || !hex.is_teacher || index<0 ||
                                          index>=int(hex.unified_presets.size()) ||
                                          hex.unified_presets[index].is_tile_ref ||
@@ -10150,22 +10202,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         else if (active_is_dxgi || capture_is_monitor_space || !frame || cw<g2_w || ch<g2_h ||
                                                  !eligible_window_fmt)
                                             unsupported="requires HDR FP16 or SDR BGRA8 Window WGC";
-                                        else if (!st.enabled.load() || (st.sync_mode.load() && !(st.sync_matched || probe_sync)) || requested_passes(false)!=1 ||
+                                        else if (!st.enabled.load() || requested_passes(false)!=1 ||
                                                  !st.native_mode.load() || st.legacy_async_copy.load() ||
                                                  st.split_present || st.calibrated_idx.load()>=0)
                                             unsupported="use manual Native Async with one capture device";
-                                        else if (probe_sync && (!engine.unified_engines[size_t(pair.pass1_idx)]->is_pure() ||
-                                                 !engine.unified_engines[size_t(out_pidx)]->is_pure()))
-                                            unsupported="Matched Sync requires pure proxy inputs";
-                                        else if (probe_sync && (!hexen::pipeline::matched_layout(pair.id,pair.is_2x,g1_w,g1_h,g2_w,g2_h)
-                                                 || (pair.is_2x && pair.pass2_idx<0)))
-                                            unsupported="Matched Sync needs a tested native A or B grid";
                                         else if (focus.enabled || focus.preview || focus.outline ||
                                                  st.split_mode.load()==5 || st.xray_mode.load() ||
                                                  st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
                                                  st.record_samples.load() || latch_still_mode)
                                             unsupported="turn off Foveation, Loupe, X-Ray and recording";
                                     }
+                                }
+                                if (unsupported == nullptr && st.sync_mode.load() && (st.sync_matched || probe_sync)) {
+                                    // Compute Matched Sync grid extents on the fast path when sync_blocker passed.
+                                    const auto& pair = hex.unified_presets[index];
+                                    mixed_pair = pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
+                                    out_pidx = (pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
+                                    g1_w = mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)]->grid_w() : 0;
+                                    g1_h = mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)]->grid_h() : 0;
+                                    g2_w = engine.unified_engines[size_t(out_pidx)]->grid_w();
+                                    g2_h = engine.unified_engines[size_t(out_pidx)]->grid_h();
                                 }
                                 st.hybrid_blocker=unsupported;
                                 const hexen::pipeline::Renderer candidate{policy,st.allow_auto_output.load(),
@@ -22019,6 +22075,8 @@ int wmain(int argc, wchar_t** argv) {
                 const hexen::pipeline::Renderer r{st.output.load(),st.allow_auto_output.load(),
                     st.hybrid_active.load(),st.opaque_active.load(),st.dx12_failed.load()};
                 auto why=st.hybrid_blocker.load();
+                if(st.sync_mode.load() && !st.hybrid_active.load() && !r.failed && why && r.request!=hexen::Output::Compatible)
+                    return std::string("Matched Sync unavailable   ·   ")+why;
                 if(r.qualified && !r.failed && !r.hybrid && why && r.request!=hexen::Output::Compatible)
                     return std::string("DX12 unavailable   ·   ")+why;
                 return std::string(r.dx12_blocker()?r.dx12_blocker():"");
