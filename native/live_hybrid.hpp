@@ -802,7 +802,7 @@ struct LiveHybrid {
         gate.ticket=matched_fence;
         gate.bytes=dx->grid_bytes;
         gate.fence=dx->edits_ready.Get();
-        dx->render(chain,Settings{width,height,width,height,0,1,white,1},
+        dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                    Alignment{0,0,scale,1,0,0,0,hud?2:0},true,false,
                    s.write,nullptr,false,nullptr,++grid_version,0,0,&gate);
     }
@@ -852,7 +852,7 @@ struct LiveHybrid {
         const BYTE* slot=corrected && packed_upload ? dx->ring[dx->pending].write : nullptr;
         const void* e=slot ? slot : static_cast<const void*>(edit.data.data());
         const void* g=slot && !dx->resident_guide ? slot+dx->grid_bytes : static_cast<const void*>(guide.data.data());
-        dx->render(chain,Settings{width,height,width,height,0,1,white,1},
+        dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                    Alignment{0,0,scale,1,0,0,0,hud?2:0},corrected,false,
                    corrected?e:nullptr,corrected && !dx->resident_guide?g:nullptr,
                    false,nullptr,corrected?++grid_version:0);

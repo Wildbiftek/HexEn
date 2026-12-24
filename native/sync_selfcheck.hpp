@@ -43,6 +43,8 @@ class SyncSelfCheckCache {
 public:
     static constexpr double kRmsLimit = 0.0005;
     static constexpr double kMaxLimit = 0.01;
+    static constexpr double kSdrRmsLimit = 1.0 / 255.0;
+    static constexpr double kSdrMaxLimit = 4.0 / 255.0;
     static constexpr int kFrames = 6;
 
     std::map<std::string, SyncSelfCheckEntry> entries;
@@ -51,6 +53,12 @@ public:
         return std::isfinite(worst_rms) && std::isfinite(worst_max) &&
                worst_rms >= 0.0 && worst_max >= 0.0 &&
                worst_rms <= kRmsLimit && worst_max <= kMaxLimit;
+    }
+
+    static bool sdr_metrics_pass(double worst_rms, double worst_max) {
+        return std::isfinite(worst_rms) && std::isfinite(worst_max) &&
+               worst_rms >= 0.0 && worst_max >= 0.0 &&
+               worst_rms <= kSdrRmsLimit && worst_max <= kSdrMaxLimit;
     }
 
     const SyncSelfCheckEntry* find(const std::string& driver_ver,
@@ -99,6 +107,33 @@ inline void fill_synthetic_hdr_frame_f32(int frame_idx, int w, int h, std::vecto
             out_rgba[idx + 1] = g;
             out_rgba[idx + 2] = b;
             out_rgba[idx + 3] = 1.0f;
+        }
+    }
+}
+
+inline void fill_synthetic_sdr_frame_bgra8(int frame_idx, int w, int h, std::vector<uint8_t>& out_bgra) {
+    out_bgra.resize(size_t(w) * size_t(h) * 4u);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float fx = float((x + frame_idx * 37) % w) / float(w);
+            const float fy = float((y + frame_idx * 23) % h) / float(h);
+            const bool hud = (y >= 20 && y < 36 && x >= 40 && x < 240);
+            const bool bright_patch = ((x / 32 + y / 32 + frame_idx) % 11) == 0;
+            float r = 0.08f + 0.62f * fx + (bright_patch ? 0.24f : 0.0f);
+            float g = 0.07f + 0.56f * fy + (bright_patch ? 0.14f : 0.0f);
+            float b = 0.06f + 0.48f * std::fabs(std::sin(fx * 6.0f + float(frame_idx)));
+            if (hud) {
+                r = g = b = 245.0f / 255.0f;
+            }
+            const auto to_u8 = [](float v) -> uint8_t {
+                const int iv = int(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+                return uint8_t(std::clamp(iv, 0, 255));
+            };
+            const size_t idx = (size_t(y) * size_t(w) + size_t(x)) * 4u;
+            out_bgra[idx + 0] = to_u8(b);
+            out_bgra[idx + 1] = to_u8(g);
+            out_bgra[idx + 2] = to_u8(r);
+            out_bgra[idx + 3] = 255u;
         }
     }
 }

@@ -194,6 +194,7 @@ struct MatchedSyncGate {
     bool sync_frame_gen = false;
     bool target_window = false;
     bool hdr = false;
+    bool allow_sdr = false;
     bool auto_preset = false;
     bool calibrated_preset = false;
     bool image_active = false;
@@ -234,7 +235,7 @@ inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
         return "turn off Sync Frame Gen for Matched Sync";
     if (!g.target_window)
         return "Matched Sync needs a bordered/borderless game window via Window WGC";
-    if (!g.hdr)
+    if (!g.hdr && !g.allow_sdr)
         return "Matched Sync needs Windows HDR (16-bit FP16)";
     if (g.auto_preset || g.calibrated_preset)
         return "turn off Auto preset for Matched Sync";

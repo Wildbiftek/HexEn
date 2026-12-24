@@ -138,7 +138,7 @@ float4 proxy(int2 p) {
 #endif
     if (reserved && hdrMode) return float4(perceptRN(halfRN(halfRN(halfRN(top)+halfRN(bottom))*.25)),1);
     float3 s=(top+bottom)*.25;
-    return float4(hdrMode?percept(s):s,1);
+    return float4(hdrMode?percept(s):(reserved?halfRN(s):s),1);
 }
 #ifdef HEXEN_COMPUTE_PROXY
 RWTexture2D<float4> compactOutput:register(u0);

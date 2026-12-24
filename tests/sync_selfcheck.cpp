@@ -59,5 +59,16 @@ int main() {
     }
     assert(max_v > 1.5f); // Contains specular highlights > white.
     assert(diffs > 100000);
+
+    // 5. SDR self-check limits and BGRA8 generator.
+    assert(SyncSelfCheckCache::sdr_metrics_pass(1.0 / 255.0, 4.0 / 255.0));
+    assert(!SyncSelfCheckCache::sdr_metrics_pass(1.05 / 255.0, 2.0 / 255.0));
+    assert(!SyncSelfCheckCache::sdr_metrics_pass(0.5 / 255.0, 4.1 / 255.0));
+    std::vector<uint8_t> s0, s5;
+    hexen::sync::fill_synthetic_sdr_frame_bgra8(0, 640, 360, s0);
+    hexen::sync::fill_synthetic_sdr_frame_bgra8(5, 640, 360, s5);
+    assert(s0.size() == 640u * 360u * 4u);
+    assert(s0[(24 * 640 + 60) * 4 + 3] == 255u);
+    assert(s0 != s5);
     return 0;
 }

@@ -195,6 +195,12 @@ static void check_matched_sync_blocker() {
     check_blocked([](MatchedSyncGate& g) { g.sync_frame_gen = true; }, "Frame Gen");
     check_blocked([](MatchedSyncGate& g) { g.target_window = false; }, "Window WGC");
     check_blocked([](MatchedSyncGate& g) { g.hdr = false; }, "Windows HDR");
+    {
+        MatchedSyncGate g = eligible();
+        g.hdr = false;
+        g.allow_sdr = true;
+        assert(matched_sync_blocker(g) == nullptr);
+    }
     check_blocked([](MatchedSyncGate& g) { g.auto_preset = true; }, "Auto preset");
     check_blocked([](MatchedSyncGate& g) { g.calibrated_preset = true; }, "Auto preset");
     check_blocked([](MatchedSyncGate& g) { g.image_active = true; }, "Image controls");

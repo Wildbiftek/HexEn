@@ -682,6 +682,8 @@ def main() -> int:
                     help="Overlap next frame DX12 GPU proxy capture across 3 slots while Hexagon V81 computes.")
     ap.add_argument("--sync-selfcheck", action="store_true",
                     help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check.")
+    ap.add_argument("--sync-sdr", action="store_true",
+                    help="Enable experimental Matched Sync DX12 path for 8-bit SDR BGRA8 windows.")
     ap.add_argument("--effect-rate",choices=("quality","full","half","quarter","adaptive","adaptive-half"),
                     metavar="{quality,adaptive,adaptive-half}",
                     help="Manual Async with Local motion. Half+ (adaptive-half) targets every other capture and refreshes on changes.")
@@ -1117,6 +1119,8 @@ def main() -> int:
         cmd.append("--sync-overlap")
     if args.sync_selfcheck:
         cmd.append("--sync-selfcheck")
+    if args.sync_sdr:
+        cmd.append("--sync-sdr")
     if args.effect_rate:
         cmd.extend(["--effect-rate",args.effect_rate])
     if args.effect_prediction is not None:
