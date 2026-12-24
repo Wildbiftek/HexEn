@@ -86,13 +86,13 @@ int main() {
     assert(ag.evaluate(ladder, 0, true, 4.0, 8.0, 2000.0, true, true) == -1);  // Hot blocks step-up at lightest
 
     // Step 4a SyncThermalPacer: Cool/Warm are inert; Hot prefers interrupt poll, Auto step-down,
-    // or integer 1/2 WGC stride on >= 40 FPS sources with hysteresis release >= 29 ms.
+    // or integer 1/2 WGC stride on >= ~49 FPS sources (<= 20.5 ms 12-sample mean, release >= 24.0 ms).
     SyncThermalPacer pacer;
     assert(!pacer.evaluate_capture(true, ThermalState::Cool, false, false).stride_active);
     assert(!pacer.evaluate_capture(true, ThermalState::Warm, false, false).stride_active);
 
-    // Feed 60 FPS source timestamps (16.67 ms): 5 timestamps -> 4 intervals
-    for (int i = 0; i < 5; ++i) pacer.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
+    // Feed 60 FPS source timestamps (16.67 ms): 13 timestamps -> 12 intervals (meets kMinIntervalSamples=12)
+    for (int i = 0; i < 13; ++i) pacer.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
     // Hot with Auto step-down available -> override_poll_us = 0, no frame stride
     auto sd = pacer.evaluate_capture(true, ThermalState::Hot, true, false, 0);
     assert(sd.override_poll_us == 0 && !sd.stride_active && !sd.skip_frame && sd.min_cadence_m == 1);
@@ -111,25 +111,38 @@ int main() {
     sd = pacer.evaluate_capture(true, ThermalState::Hot, false, true, 0);
     assert(sd.override_poll_us == 0 && sd.stride_active && !sd.skip_frame && sd.min_cadence_m == 2);
 
-    // Hysteresis holds between 25 ms and 29 ms (~27 ms median)
+    // Hysteresis holds at 22.5 ms (< 24.0 ms) and releases once >= 24.0 ms (25.0 ms)
     SyncThermalPacer pacer_hyst;
-    for (int i = 0; i < 6; ++i) pacer_hyst.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
+    for (int i = 0; i < 13; ++i) pacer_hyst.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
     assert(pacer_hyst.evaluate_capture(true, ThermalState::Hot, false, false).stride_active);
-    double ts_h = 1100.0;
+    double ts_h = 1000.0 + 12.0 * 16.6667;
     for (int i = 0; i < 16; ++i) {
-        ts_h += 27.0;
+        ts_h += 22.5;
         pacer_hyst.observe_source_stamps({ts_h}, ts_h);
     }
-    assert(pacer_hyst.would_stride(false)); // stays engaged below 29 ms
+    assert(pacer_hyst.would_stride(false)); // stays engaged below 24.0 ms
     for (int i = 0; i < 16; ++i) {
-        ts_h += 31.0;
+        ts_h += 25.0;
         pacer_hyst.observe_source_stamps({ts_h}, ts_h);
     }
-    assert(!pacer_hyst.would_stride(false)); // releases once >= 29 ms
+    assert(!pacer_hyst.would_stride(false)); // releases once >= 24.0 ms
+
+    // Regression: 120 Hz WGC-quantized ~36.7 FPS stream (~27.4 ms mean with frequent 25.0 ms 3-tick runs)
+    // must use interrupt poll (0 us) ONLY and NEVER engage 1/2 stride.
+    SyncThermalPacer pacer_36;
+    const double q120[] = {25.0, 25.0, 33.3333, 25.0, 33.3333, 16.6667, 41.6667};
+    double ts_36 = 5000.0;
+    pacer_36.observe_source_stamps({ts_36}, ts_36);
+    for (int i = 0; i < 32; ++i) {
+        ts_36 += q120[i % 7];
+        pacer_36.observe_source_stamps({ts_36}, ts_36);
+        auto d36 = pacer_36.evaluate_capture(true, ThermalState::Hot, false, false, 0);
+        assert(d36.override_poll_us == 0 && !d36.stride_active && !d36.skip_frame && d36.min_cadence_m == 1);
+    }
 
     // Heavy 24-30 FPS game (33.33 ms): Hot uses interrupt poll (0 us) only, never 1/2 stride
     SyncThermalPacer pacer_slow;
-    for (int i = 0; i < 6; ++i) pacer_slow.observe_source_stamps({2000.0 + i * 33.3333}, 2000.0 + i * 33.3333);
+    for (int i = 0; i < 14; ++i) pacer_slow.observe_source_stamps({2000.0 + i * 33.3333}, 2000.0 + i * 33.3333);
     sd = pacer_slow.evaluate_capture(true, ThermalState::Hot, false, false);
     assert(sd.override_poll_us == 0 && !sd.stride_active && !sd.skip_frame && sd.min_cadence_m == 1);
 

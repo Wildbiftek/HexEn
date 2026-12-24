@@ -326,11 +326,11 @@ private:
 // (which causes 16.7/33.3 ms beat judder at 60/120 Hz) and instead switches HTP
 // completion to interrupt-only polling (0 us), prefers Auto-preset step-down on
 // CPU Sync when lighter tiers remain, or applies an integer 1/2 WGC capture
-// stride when sustained source period <= 25 ms (>= 40 FPS, hysteresis release >= 29 ms).
+// stride when sustained 12-sample mean period <= 20.5 ms (>= ~49 FPS, hysteresis release >= 24.0 ms).
 struct SyncThermalPacer {
-    static constexpr double kEngagePeriodMs = 25.0;
-    static constexpr double kReleasePeriodMs = 29.0;
-    static constexpr size_t kMinIntervalSamples = 4;
+    static constexpr double kEngagePeriodMs = 20.5;
+    static constexpr double kReleasePeriodMs = 24.0;
+    static constexpr size_t kMinIntervalSamples = 12;
     static constexpr size_t kRingCap = 16;
 
     struct Decision {
@@ -377,11 +377,18 @@ struct SyncThermalPacer {
         return (n & 1u) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
     }
 
+    double mean_source_ms() const {
+        if (intervals_.empty()) return 0.0;
+        double sum = 0.0;
+        for (double dt : intervals_) sum += dt;
+        return sum / double(intervals_.size());
+    }
+
     bool would_stride(bool auto_can_step_down) const {
         if (auto_can_step_down || intervals_.size() < kMinIntervalSamples) return false;
-        const double med = median_source_ms();
-        if (med <= 0.0) return false;
-        return stride_active_ ? (med < kReleasePeriodMs) : (med <= kEngagePeriodMs);
+        const double avg = mean_source_ms();
+        if (avg <= 0.0) return false;
+        return stride_active_ ? (avg < kReleasePeriodMs) : (avg <= kEngagePeriodMs);
     }
 
     Decision evaluate_capture(bool action_enabled, ThermalState state, bool auto_can_step_down,
