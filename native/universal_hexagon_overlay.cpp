@@ -43,6 +43,7 @@
 #include "npu_recovery.hpp"
 #include "partition_abort.hpp"
 #include "sync_cadence.hpp"
+#include "sync_overlap.hpp"
 #include "coop_link.hpp"
 #include "submission_window.hpp"
 #include <tlhelp32.h>
@@ -3339,7 +3340,7 @@ struct OverlayState {
     bool sync_linear=false,sync_priority=false;
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
-    bool sync_fg_hold4=false, sync_cadence=false;
+    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
     uint64_t merged_waits=0, precision_waits=0;
     bool fence_pack=false, draw_fit=false;
@@ -6739,6 +6740,7 @@ struct SessionTelemetry {
     std::vector<std::array<double,26>> sync_frames;
     uint64_t sync_cancelled=0;
     hexen::sync::CadenceLock::Stats sync_cadence_stats{};
+    uint64_t sync_overlap_frames=0, sync_overlap_replaced=0, sync_overlap_busy=0;
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -7404,6 +7406,10 @@ struct SessionTelemetry {
                 {"last_game_ms",sync_cadence_stats.last_game_ms},
                 {"last_refresh_ms",sync_cadence_stats.last_refresh_ms},
                 {"last_work_p95_ms",sync_cadence_stats.last_work_p95_ms}}},
+            {"sync_overlap",{{"enabled",st.sync_overlap},
+                {"overlapped_frames",sync_overlap_frames},
+                {"replaced_pending",sync_overlap_replaced},
+                {"busy_skips",sync_overlap_busy}}},
             {"present_sync_interval", (ran_player_sync && st.sync_flip) ? 0 : ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
                                        (!st.sync_mode.load(std::memory_order_relaxed) || st.sync_matched)) ? 0 : 1},
             {"config", {
@@ -7758,6 +7764,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         int prev_thermal_mode_kind = -1;
         bool prev_auto_preset_state = st.auto_preset.load(std::memory_order_relaxed);
         hexen::sync::CadenceLock cadence_lock;
+        hexen::sync::SyncNpuThread sync_npu_thread(st.npu_wakeup_prio.load(std::memory_order_relaxed));
         auto launch_snapshot_trio = [&](const uint8_t* raw_p, int raw_pitch,
                                         const uint8_t* enh_p, int enh_pitch,
                                         int w, int h, const std::string& ptag,
@@ -8119,7 +8126,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hr_check(dxgi_dev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency(1)");
 
                 WgcCapture wgc;
-                wgc.buffers=player_route ? 3 : st.wgc_buffers;
+                wgc.buffers=(player_route || st.sync_overlap) ? 3 : st.wgc_buffers;
                 wgc.trace=st.readback_trace || st.capture_clock;
                 wgc.attach_device(device.Get());
                 DesktopDupCapture dxgi_dup;
@@ -8169,6 +8176,28 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 readbacks.init(device.Get(),readback.depth,st.readback_whole,sess_enabled && st.readback_profile,
                                sess_enabled && st.completion_probe ? now_ms : nullptr);
                 if (st.readback_trace && readbacks.enabled()) readbacks.trace.clock=now_ms;
+                struct PendingSyncFrame {
+                    bool valid = false;
+                    LiveHybrid::MatchedTicket ticket{};
+                    Dx12Hybrid::Lease lease;
+                    ComPtr<Capture::IDirect3D11CaptureFrame> frame;
+                    D3D11_TEXTURE2D_DESC td{};
+                    double source_ms = 0.0, t_frame0 = 0.0, copy_at = 0.0, submitted_at = 0.0;
+                    double wait_begin = 0.0, wait_end = 0.0, capture_lead = -1.0;
+                    int content_w = 0, content_h = 0;
+                    int cw = 0, ch = 0, cx = 0, cy = 0;
+                    bool want_hdr = false;
+                    uint64_t gen = 0;
+                    int preset_idx = -1, family_idx = -1;
+                    void clear() {
+                        lease.release();
+                        if (frame) { close_winrt(frame); frame.Reset(); }
+                        valid = false;
+                        ticket = {};
+                    }
+                    ~PendingSyncFrame() { clear(); }
+                } pending_next;
+                hexen::sync::OverlapSlotTracker overlap_tracker;
                 int cur_w = 0, cur_h = 0;
                 bool swapchain_is_hdr = false;
                 bool swapchain_want_hdr = false;
@@ -8926,6 +8955,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const uint64_t gen = st.target_generation.load(std::memory_order_acquire);
                     const int want_cap_mode = st.capture_mode.load(std::memory_order_acquire);
                     auto retry_attach = [&](const char* message) {
+                        pending_next.clear();
+                        overlap_tracker.reset();
                         if (st.dcomp_ready.exchange(false)) PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                         if(vk && vk->direct) vk->drain();
                         wgc.stop();
@@ -8968,6 +8999,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.last_frame_at.store(0);
                         st.last_present_at.store(0);
                         st.capture_started_ms.store(now_ms());
+                        pending_next.clear();
+                        overlap_tracker.reset();
                         pipe.flush();
                         ov_shadow = {};
                         if(vk && vk->direct) vk->drain();
@@ -9243,6 +9276,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     double wait_begin=0, wait_end=0, copy_at=0, mapped_at=0, present_at=0;
                     UINT cadence_sync_interval = 1u;
                     bool cadence_took_frame = false;
+                    overlap_tracker.finish_active();
+                    LiveHybrid::MatchedTicket cur_ticket{};
+                    bool overlap_promoted = false;
+                    D3D11_TEXTURE2D_DESC promoted_td{};
+                    int promoted_cw = 0, promoted_ch = 0, promoted_cx = 0, promoted_cy = 0;
+                    bool promoted_want_hdr = false;
+                    double promoted_submitted_at = 0.0;
                     auto check_static_view_dirty = [&]() -> bool {
                         if (!has_valid_staging || !staging || cur_w < 16 || cur_h < 16 || !first_present_committed) return false;
                         const bool lens_only=!st.enabled.load();
@@ -9335,6 +9375,46 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             capture_is_monitor_space = true;
                         }
                     } else {
+                        if (pending_next.valid) {
+                            const bool can_promote = st.sync_overlap && matched_route && gpu && dx12 && dx12->resident_guide &&
+                                !active_is_dxgi && !st.monitor_mode && !wgc_monitor_fallback &&
+                                st.sync_mode.load(std::memory_order_relaxed) && st.enabled.load(std::memory_order_relaxed) &&
+                                st.should_capture.load(std::memory_order_relaxed) && !st.sync_frame_gen.load(std::memory_order_relaxed) &&
+                                !st.sync_cadence && st.native_mode.load(std::memory_order_relaxed) &&
+                                st.split_mode.load(std::memory_order_relaxed) == 0 && !st.image.load().active() &&
+                                pending_next.gen == st.target_generation.load() &&
+                                pending_next.family_idx == loaded_family_idx &&
+                                pending_next.preset_idx == requested_preset(false);
+                            if (can_promote) {
+                                int promoted_slot = -1;
+                                uint64_t promoted_id = 0;
+                                overlap_tracker.take_pending(promoted_slot, promoted_id);
+                                cur_ticket = pending_next.ticket;
+                                borrowed = std::move(pending_next.lease);
+                                frame = std::move(pending_next.frame);
+                                promoted_td = pending_next.td;
+                                promoted_cw = pending_next.cw;
+                                promoted_ch = pending_next.ch;
+                                promoted_cx = pending_next.cx;
+                                promoted_cy = pending_next.cy;
+                                promoted_want_hdr = pending_next.want_hdr;
+                                promoted_submitted_at = pending_next.submitted_at;
+                                wait_begin = pending_next.wait_begin;
+                                wait_end = pending_next.wait_end;
+                                copy_at = pending_next.copy_at;
+                                captured_source_ms = pending_next.source_ms;
+                                content_w = pending_next.content_w;
+                                content_h = pending_next.content_h;
+                                capture_is_monitor_space = false;
+                                pending_next.valid = false;
+                                pending_next.ticket = {};
+                                overlap_promoted = true;
+                            } else {
+                                pending_next.clear();
+                                overlap_tracker.reset();
+                            }
+                        }
+                        if (!overlap_promoted) {
                         if (!wgc.signal) {
                             retry_attach("WGC: missing frame signal");
                             continue;
@@ -9801,7 +9881,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             capture_is_monitor_space = st.monitor_mode.load(std::memory_order_acquire) || wgc_monitor_fallback;
                             const bool want_cadence = st.sync_cadence && st.sync_mode.load(std::memory_order_relaxed) &&
                                 st.enabled.load(std::memory_order_relaxed) && !st.sync_frame_gen.load(std::memory_order_relaxed) &&
-                                !active_is_dxgi && !capture_is_monitor_space;
+                                !active_is_dxgi && !capture_is_monitor_space && !overlap_promoted;
                             if (want_cadence) {
                                 double vb_p = 0.0, vb_r = 0.0;
                                 query_dcomp_vblank(vb_p, vb_r);
@@ -9817,6 +9897,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             } else {
                                 cadence_lock.reset();
                             }
+                        }
                         }
                     }
 
@@ -9835,8 +9916,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                     int cw = cur_w;
                     int ch = cur_h;
-                    double t_frame0 = now_ms();
-                    const uint64_t sync_id=(matched_route || st.sync_trace) ? ++sess_tel.sync_sequence : 0;
+                    double t_frame0 = overlap_promoted ? copy_at : now_ms();
+                    const uint64_t sync_id = overlap_promoted ? cur_ticket.source_id : ((matched_route || st.sync_trace) ? ++sess_tel.sync_sequence : 0);
 #ifdef HEXEN_ASYNC_VK
                     const bool audit_sync=st.sync_verify && sync_id%9==5 && sess_tel.sync_checks.size()<6;
 #endif
@@ -9899,7 +9980,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     } else {
                         if (!use_latched_staging_only && !readback_wake) {
                             D3D11_TEXTURE2D_DESC td{};
-                            src_tex->GetDesc(&td);
+                            if (overlap_promoted) td = promoted_td;
+                            else src_tex->GetDesc(&td);
 
                             // Compute client crop strictly within captured surface bounds (supports per-window WGC AND monitor-space DXGI/WGC)
                             const int avail_w = std::min(int(td.Width), content_w);
@@ -9919,6 +10001,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             const int cy = std::clamp(raw_cy, 0, std::max(0, avail_h - 16));
                             cw = std::clamp(tr.width, 16, std::max(16, avail_w - cx));
                             ch = std::clamp(tr.height, 16, std::max(16, avail_h - cy));
+                            if (overlap_promoted && (cw != promoted_cw || ch != promoted_ch ||
+                                cx != promoted_cx || cy != promoted_cy || want_hdr != promoted_want_hdr)) {
+                                borrowed.release();
+                                close_winrt(frame);
+                                overlap_tracker.finish_active();
+                                overlap_tracker.reset();
+                                continue;
+                            }
 
                             if (cw != cur_w || ch != cur_h || want_hdr != swapchain_want_hdr) pipe.flush();
                             const auto policy=st.sync_matched && !matched_route ? hexen::Output::Compatible : st.output.load();
@@ -10011,6 +10101,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                               dx12->grid1_w!=g1_w || dx12->grid1_h!=g1_h ||
                                               dx12->grid2_w!=g2_w || dx12->grid2_h!=g2_h));
                                 if(dx12_changed) {
+                                    pending_next.clear();
+                                    overlap_tracker.reset();
                                     gpu.reset();
                                     dx12.reset();
                                     if(use12) {
@@ -10550,7 +10642,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                                 if(dx12 && dx12->adaptive_input)
                                     dx12->shared_input=st.sync_cycle ? (sync_id&1)!=0 : sync_input.shared;
-                                if(!gpu->capture(src_tex.Get(),t_frame0,capture_lead,&borrowed,captured_source_ms)) {
+                                if (overlap_promoted) {
+                                    if (!gpu_frame || !matched_route || !dx12 || !dx12->resident_guide ||
+                                        !st.sync_mode.load() || !st.enabled.load()) {
+                                        borrowed.release();
+                                        close_winrt(frame);
+                                        overlap_tracker.finish_active();
+                                        overlap_tracker.reset();
+                                        continue;
+                                    }
+                                } else if (matched_route) {
+                                    if (!gpu->capture_matched_slot(src_tex.Get(), sync_id, t_frame0, capture_lead,
+                                            &borrowed, overlap_tracker.in_use_mask(), cur_ticket)) {
+                                        close_winrt(frame);
+                                        continue;
+                                    }
+                                } else if (!gpu->capture(src_tex.Get(), t_frame0, capture_lead, &borrowed, captured_source_ms)) {
                                     close_winrt(frame);continue;
                                 }
                                 if(dx12 && dx12->witness) {
@@ -10579,13 +10686,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         }
                                     }
                                 }
-                                const double submitted_at=now_ms();
+                                const double submitted_at = overlap_promoted ? promoted_submitted_at : now_ms();
                                 if(matched_route) {
                                     if(!borrowed.owner) {
                                         src_tex.Reset();
                                         close_winrt(frame);
                                     }
-                                    gpu->await_matched(sync_id,borrowed,engine.u_delta1,engine.u_next_hi);
+                                    gpu->await_matched_slot(cur_ticket, borrowed, engine.u_delta1, engine.u_next_hi);
 #ifdef HEXEN_ASYNC_VK
                                     if(audit_sync) {
                                         if(gpu->has_first()) gpu->first=engine.u_delta1;
@@ -10596,7 +10703,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 staged_source=gpu->last;
                                 mapped_at=last_frame_ms=matched_route ? now_ms() : submitted_at;
                                 stage.copy=copy_at?submitted_at-copy_at:0;
-                                if(dx12 && dx12->adaptive_input) sync_input.observe(t_frame0,mapped_at);
+                                if(dx12 && dx12->adaptive_input && !overlap_promoted) sync_input.observe(t_frame0,mapped_at);
                                 stage.map=mapped_at-submitted_at;
                                 if (sess_enabled && sess_tel.requested_at.size()<90000)
                                     sess_tel.requested_at.emplace(t_frame0,t_frame0);
@@ -12766,12 +12873,132 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                    hud_guard_cur,edit_gate);
                             }
                             try {
+                                const bool use_sync_overlap = st.sync_overlap && matched_route && gpu_frame && dx12 &&
+                                    dx12->resident_guide && !is_4k_tile && !reuse_sync_edit && !sync_npu_passthrough &&
+                                    !st.sync_ahead && !st.sync_cadence && !active_is_dxgi && wgc.signal;
+                                if (use_sync_overlap) {
+                                    overlap_tracker.begin_active(cur_ticket.slot, sync_id);
+                                    struct SyncJoinGuard {
+                                        hexen::sync::SyncNpuThread& thr;
+                                        bool active = true;
+                                        ~SyncJoinGuard() {
+                                            if (active) {
+                                                try { thr.wait(); } catch (...) {}
+                                            }
+                                        }
+                                    };
+                                    sync_npu_thread.start([&]() {
+                                        out_gidx = engine.run_unified_infer_sync(
+                                            pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
+                                            pack_ms, qnn_ms, dec_ms, st.npu_calls,
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
+                                            frame_is_hdr ? &hdr_params : nullptr, gpu_frame);
+                                    });
+                                    SyncJoinGuard join_guard{sync_npu_thread};
+                                    try {
+                                        HANDLE wait_h[2] = {sync_npu_thread.done_event(), wgc.signal->handle};
+                                        bool stop_polling_next = false;
+                                        for (;;) {
+                                            const DWORD dw = WaitForMultipleObjects(stop_polling_next ? 1u : 2u, wait_h, FALSE, 250u);
+                                            if (dw == WAIT_OBJECT_0) break;
+                                            if (dw == WAIT_OBJECT_0 + 1) {
+                                                size_t ndrop = 0;
+                                                std::vector<double> nrel_ts;
+                                                double n_src_ms = 0.0;
+                                                const double nw_begin = now_ms();
+                                                auto nf = wgc.drain_latest(ndrop, sess_enabled ? &nrel_ts : nullptr, &n_src_ms);
+                                                const double nw_end = now_ms();
+                                                if (sess_enabled && !nrel_ts.empty()) sess_tel.record_wgc_timestamps(nrel_ts);
+                                                if (sess_enabled) sess_tel.dropped_captures += ndrop;
+                                                if (!nf || !st.needs_frames() || !st.should_capture.load(std::memory_order_acquire) ||
+                                                    !st.enabled.load(std::memory_order_relaxed) ||
+                                                    st.target_generation.load() != gen || !st.sync_mode.load(std::memory_order_relaxed)) {
+                                                    close_winrt(nf);
+                                                    stop_polling_next = true;
+                                                    continue;
+                                                }
+                                                ABI::Windows::Graphics::SizeInt32 nf_sz{};
+                                                if (FAILED(nf->get_ContentSize(&nf_sz)) ||
+                                                    nf_sz.Width != wgc.pool_size.Width || nf_sz.Height != wgc.pool_size.Height) {
+                                                    close_winrt(nf);
+                                                    stop_polling_next = true;
+                                                    continue;
+                                                }
+                                                ComPtr<DirectX::Direct3D11::IDirect3DSurface> nsurf;
+                                                ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> nacc;
+                                                ComPtr<ID3D11Texture2D> ntex;
+                                                D3D11_TEXTURE2D_DESC ntd{};
+                                                if (FAILED(nf->get_Surface(nsurf.GetAddressOf())) || !nsurf ||
+                                                    FAILED(nsurf.As(&nacc)) || !nacc ||
+                                                    FAILED(nacc->GetInterface(IID_PPV_ARGS(ntex.GetAddressOf()))) || !ntex) {
+                                                    close_winrt(nf);
+                                                    stop_polling_next = true;
+                                                    continue;
+                                                }
+                                                ntex->GetDesc(&ntd);
+                                                if (ntd.Format != (want_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM)) {
+                                                    close_winrt(nf);
+                                                    stop_polling_next = true;
+                                                    continue;
+                                                }
+                                                pending_next.clear();
+                                                overlap_tracker.clear_pending();
+                                                Dx12Hybrid::Lease nlease;
+                                                LiveHybrid::MatchedTicket nticket;
+                                                const double nt0 = now_ms();
+                                                const uint64_t next_id = ++sess_tel.sync_sequence;
+                                                const double nlead = SessionTelemetry::capture_lead(n_src_ms, nt0);
+                                                if (gpu->capture_matched_slot(ntex.Get(), next_id, n_src_ms, nlead,
+                                                        &nlease, overlap_tracker.next_capture_mask(), nticket)) {
+                                                    pending_next.valid = true;
+                                                    pending_next.ticket = nticket;
+                                                    pending_next.lease = std::move(nlease);
+                                                    pending_next.frame = std::move(nf);
+                                                    pending_next.td = ntd;
+                                                    pending_next.source_ms = n_src_ms;
+                                                    pending_next.t_frame0 = nt0;
+                                                    pending_next.copy_at = nt0;
+                                                    pending_next.submitted_at = now_ms();
+                                                    pending_next.wait_begin = nw_begin;
+                                                    pending_next.wait_end = nw_end;
+                                                    pending_next.capture_lead = nlead;
+                                                    pending_next.content_w = int(nf_sz.Width);
+                                                    pending_next.content_h = int(nf_sz.Height);
+                                                    pending_next.cw = cw;
+                                                    pending_next.ch = ch;
+                                                    pending_next.cx = gpu->cx;
+                                                    pending_next.cy = gpu->cy;
+                                                    pending_next.want_hdr = want_hdr;
+                                                    pending_next.gen = gen;
+                                                    pending_next.preset_idx = active_preset_cur;
+                                                    pending_next.family_idx = loaded_family_idx;
+                                                    overlap_tracker.stage_pending(nticket.slot, next_id);
+                                                } else {
+                                                    overlap_tracker.note_busy_skip();
+                                                    close_winrt(nf);
+                                                }
+                                            }
+                                            if (st.stop.load(std::memory_order_acquire)) break;
+                                        }
+                                    } catch (...) {
+                                        pending_next.clear();
+                                        overlap_tracker.clear_pending();
+                                        join_guard.active = false;
+                                        try { sync_npu_thread.wait(); } catch (...) {}
+                                        overlap_tracker.finish_active();
+                                        throw;
+                                    }
+                                    join_guard.active = false;
+                                    sync_npu_thread.wait();
+                                } else {
                                 out_gidx = engine.run_unified_infer_sync(
                                     pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
                                     pack_ms, qnn_ms, dec_ms, st.npu_calls,
                                     nullptr, nullptr, nullptr, nullptr,
                                     st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
                                     frame_is_hdr ? &hdr_params : nullptr,gpu_frame);
+                                }
                                 st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
                                 if (qnn_ms > 0) {
                                     idle_timer.reset();
@@ -12786,6 +13013,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if (st.panel_ptr) st.panel_ptr->repaint();
                                 }
                             } catch (const hexen::resilience::NpuExecutionError& nx) {
+                                pending_next.clear();
+                                overlap_tracker.finish_active();
+                                overlap_tracker.reset();
                                 if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) throw;
                                 if(edit_gate.fence) {
                                     hr_check(edit_gate.release(true),"Cancel queued matched draw");
@@ -12807,7 +13037,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 throw std::runtime_error("Matched Sync lost its correction or changed image settings");
                             const double pack_gpu=now_ms();
                             auto& slot=engine.unified_engines.at(size_t(out_gidx))->slot(0);
-                            gpu->pack_matched(slot.edit_grid,slot.proxy,st.sync_upload || player_route,edit_gate);
+                            if (edit_gate.slot) {
+                                gpu->pack_matched(slot.edit_grid,slot.proxy,st.sync_upload || player_route,edit_gate);
+                            } else {
+                                gpu->pack_matched_slot(cur_ticket, slot.edit_grid, slot.proxy, st.sync_upload || player_route);
+                            }
                             if(edit_gate.fence) {
                                 edit_gate.published=now_ms();
                                 hr_check(edit_gate.release(false),"Publish matched edit");
@@ -13016,10 +13250,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
 #endif
                         if(edit_gate.slot) gpu->finish_matched(sync_id,t_frame0,edit_gate);
-                        else gpu->draw_matched(swapchain.Get(),sync_id,t_frame0,boost*strength/255.f,hud_guard_cur,!sync_npu_passthrough);
+                        else gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough);
                         if(dx12->shared_input) ++sess_tel.sync_shared_frames;
                         if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
                         if(dx12->linear_edit && !sync_npu_passthrough) ++sess_tel.sync_linear_frames;
+                        if (sess_enabled) {
+                            sess_tel.sync_overlap_frames = overlap_tracker.overlapped_frames;
+                            sess_tel.sync_overlap_replaced = overlap_tracker.replaced_pending;
+                            sess_tel.sync_overlap_busy = overlap_tracker.busy_skips;
+                        }
 #ifdef HEXEN_ASYNC_VK
                         if(audit_sync) {
                             if(dx12->retired()<dx12->serial) {
@@ -13037,6 +13276,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hr_check(borrowed.release(),"Return matched WGC input");
                             close_winrt(frame);
                         }
+                        overlap_tracker.finish_active();
                     } else if (!lens_only && !using_test_synth) {
                         ComPtr<ID3D11Texture2D> back;
                         hr_check(swapchain->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())), "GetBuffer(0)");
@@ -19959,6 +20199,190 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
     return all_ok ? 0 : 1;
 }
 
+int run_verify_sync_overlap(const fs::path& hexagon_dir, const fs::path& out_json) {
+    OverlayState st;
+    st.use_prefs = false;
+    WorkerModel model(hexagon_dir, st, 0, 0);
+    if (!model.hex.is_unified || !model.hex.is_teacher || model.hex.unified_presets.empty())
+        throw std::runtime_error("--verify-sync-overlap requires a unified teacher bundle");
+    const int pidx = model.hex.default_preset_idx;
+    const auto& pair = model.hex.unified_presets[size_t(pidx)];
+    const bool mixed = pair.is_2x && pair.pass2_idx >= 0 && pair.pass2_idx != pair.pass1_idx;
+    const int out_pidx = (pair.is_2x && pair.pass2_idx >= 0) ? pair.pass2_idx : pair.pass1_idx;
+    const int g1_w = mixed ? model.engine.unified_engines[size_t(pair.pass1_idx)]->grid_w() : 0;
+    const int g1_h = mixed ? model.engine.unified_engines[size_t(pair.pass1_idx)]->grid_h() : 0;
+    const int g2_w = model.engine.unified_engines[size_t(out_pidx)]->grid_w();
+    const int g2_h = model.engine.unified_engines[size_t(out_pidx)]->grid_h();
+
+    const int W = 640, H = 360;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D12CommandQueue> cq;
+    Dx12Hybrid::create_capture(dev, ctx, cq, false);
+    ComPtr<IDXGIDevice1> dxgi_dev;
+    ComPtr<IDXGIAdapter> adapter;
+    hr_check(dev.As(&dxgi_dev), "SyncOverlap DXGI");
+    hr_check(dxgi_dev->GetAdapter(&adapter), "SyncOverlap Adapter");
+
+    ComPtr<ID3DBlob> cs_dummy;
+    auto [vs_b, ps_b] = LiveHybrid::bytecode(&cs_dummy, nullptr, nullptr, false, false, false, false, nullptr,
+                                             false, nullptr, false, nullptr, true, true, true, false);
+    auto dx12 = std::make_unique<Dx12Hybrid>(adapter.Get(), dev.Get(), ctx.Get(), UINT(W), UINT(H),
+                                             vs_b.Get(), ps_b.Get(), cq.Get(), false, false, cs_dummy.Get(),
+                                             nullptr, nullptr, UINT(g1_w), UINT(g1_h), UINT(g2_w), UINT(g2_h),
+                                             DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, false, false, false, false,
+                                             nullptr, nullptr, nullptr, nullptr, true, false, false);
+    dx12->split_proxy = true;
+    dx12->draw_fit = true;
+    HybridStats hs;
+    LiveHybrid gpu(dev.Get(), ctx.Get(), hs, false, nullptr, dx12.get(), g1_w, g1_h, g2_w, g2_h,
+                   DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto hdr_params = hexen_hdr::HdrSurfaceParams::from_nits(200.0f);
+    gpu.configure(W, H, 0, 0, pidx, 0, 1, hdr_params.sdr_white_scale);
+    auto offscreen_rt = dx12->create_offscreen_rt();
+
+    constexpr int kFrames = 6;
+    std::vector<std::vector<__fp16>> raw_frames(kFrames, std::vector<__fp16>(size_t(W) * H * 4));
+    std::vector<ComPtr<ID3D11Texture2D>> d3d_texs(kFrames);
+    for (int f = 0; f < kFrames; ++f) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const float fx = float((x + f * 37) % W) / float(W);
+                const float fy = float((y + f * 23) % H) / float(H);
+                const bool hud = (y >= 20 && y < 36 && x >= 40 && x < 240);
+                const bool peak = ((x / 32 + y / 32 + f) % 11) == 0;
+                float r = 0.08f + 0.65f * fx + (peak ? 1.5f : 0.0f);
+                float g = 0.06f + 0.55f * fy + (hud ? 1.1f : 0.0f);
+                float b = 0.05f + 0.45f * std::fabs(std::sin(fx * 6.0f + float(f)));
+                if (hud) r = g = b = 1.15f;
+                const size_t idx = (size_t(y) * W + x) * 4;
+                raw_frames[f][idx + 0] = __fp16(r);
+                raw_frames[f][idx + 1] = __fp16(g);
+                raw_frames[f][idx + 2] = __fp16(b);
+                raw_frames[f][idx + 3] = __fp16(1.0f);
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = UINT(W); td.Height = UINT(H);
+        td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{raw_frames[f].data(), UINT(W * 8), 0};
+        hr_check(dev->CreateTexture2D(&td, &init, d3d_texs[f].GetAddressOf()), "Create overlap test texture");
+    }
+
+    returnal_fast::ThreadPool pool(4);
+    hexen::sync::SyncNpuThread npu_thr(false);
+    hexen::sync::OverlapSlotTracker tracker;
+
+    Dx12Hybrid::Lease cur_lease;
+    LiveHybrid::MatchedTicket cur_tk;
+    if (!gpu.capture_matched_slot(d3d_texs[0].Get(), 1, 100.0, 0.0, &cur_lease, 0u, cur_tk))
+        throw std::runtime_error("Initial overlap slot capture failed");
+
+    double worst_rms = 0.0, worst_max = 0.0;
+    int overlapped_slots = 0;
+    std::vector<__fp16> gpu_out(size_t(W) * H * 4);
+    std::vector<uint8_t> cpu_out(size_t(W) * H * 8);
+    Json frame_reports = Json::array();
+
+    for (int f = 0; f < kFrames; ++f) {
+        model.engine.configure(W, H);
+        model.engine.recurrence.reset();
+        model.engine.last_sync_input = {};
+        tracker.begin_active(cur_tk.slot, uint64_t(f + 1));
+        gpu.await_matched_slot(cur_tk, cur_lease, model.engine.u_delta1, model.engine.u_next_hi);
+
+        double pm = 0, qm = 0, dm = 0, cm = 0;
+        std::atomic<uint64_t> calls{0};
+        int out_gidx = -1;
+        npu_thr.start([&]() {
+            out_gidx = model.engine.run_unified_infer_sync(
+                pidx, nullptr, W, H, W * 8, 0.0f, pool, pm, qm, dm, calls,
+                nullptr, nullptr, nullptr, nullptr, false, true, nullptr, &hdr_params, true);
+        });
+
+        Dx12Hybrid::Lease next_lease;
+        LiveHybrid::MatchedTicket next_tk;
+        if (f + 1 < kFrames) {
+            if (!gpu.capture_matched_slot(d3d_texs[f + 1].Get(), uint64_t(f + 2), 100.0 + (f + 1) * 16.0, 0.0,
+                    &next_lease, tracker.next_capture_mask(), next_tk))
+                throw std::runtime_error("Next overlap slot capture failed");
+            if (next_tk.slot == cur_tk.slot)
+                throw std::runtime_error("Overlap slot collided with active slot");
+            tracker.stage_pending(next_tk.slot, uint64_t(f + 2));
+            ++overlapped_slots;
+        }
+        npu_thr.wait();
+
+        auto& eng_slot = model.engine.unified_engines.at(size_t(out_gidx))->slot(0);
+        gpu.pack_matched_slot(cur_tk, eng_slot.edit_grid, eng_slot.proxy, true);
+        gpu.draw_matched_slot(nullptr, cur_tk, 1.35f, true, true, offscreen_rt.Get());
+        dx12->readback_texture(offscreen_rt.Get(), gpu_out.data(), UINT(W * 8));
+        hr_check(cur_lease.release(), "Release overlap check lease");
+        tracker.finish_active();
+
+        model.engine.recurrence.reset();
+        model.engine.last_sync_input = {};
+        std::atomic<uint64_t> cpu_calls{0};
+        const auto* src_bytes = reinterpret_cast<const uint8_t*>(raw_frames[f].data());
+        int cpu_idx = model.engine.run_unified_infer_sync(
+            pidx, src_bytes, W, H, W * 8, 0.0f, pool, pm, qm, dm, cpu_calls,
+            nullptr, nullptr, nullptr, nullptr, false, true, nullptr, &hdr_params, false);
+        overlay_extras::OverlayPostView pv{};
+        pv.hud_guard = true;
+        model.engine.compose_unified_sync(cpu_idx, src_bytes, W * 8, cpu_out.data(), W * 8,
+                                          255.0f, 1.35f, true, pool, cm, 0, &pv, &hdr_params);
+        const auto* ref_f16 = reinterpret_cast<const __fp16*>(cpu_out.data());
+        double sq = 0.0, mx = 0.0, eff_sq = 0.0;
+        uint64_t n = 0;
+        for (size_t px = 0; px < size_t(W) * H; ++px) {
+            for (int c = 0; c < 3; ++c) {
+                const double g = float(gpu_out[px * 4 + c]);
+                const double r = float(ref_f16[px * 4 + c]);
+                const double s = float(raw_frames[f][px * 4 + c]);
+                const double d = std::abs(g - r);
+                sq += d * d;
+                mx = std::max(mx, d);
+                eff_sq += (r - s) * (r - s);
+                ++n;
+            }
+        }
+        const double rms = std::sqrt(sq / double(n));
+        const double eff_rms = std::sqrt(eff_sq / double(n));
+        worst_rms = std::max(worst_rms, rms);
+        worst_max = std::max(worst_max, mx);
+        frame_reports.push_back({{"frame", f}, {"slot", cur_tk.slot}, {"rms", rms}, {"max", mx}, {"effect_rms", eff_rms}});
+
+        if (f + 1 < kFrames) {
+            int tmp_s = -1; uint64_t tmp_id = 0;
+            tracker.take_pending(tmp_s, tmp_id);
+            cur_lease = std::move(next_lease);
+            cur_tk = next_tk;
+        }
+    }
+    const bool passed = (overlapped_slots == kFrames - 1) && (worst_rms <= 0.0005) && (worst_max <= 0.01);
+    Json rep = {
+        {"passed", passed},
+        {"frames", kFrames},
+        {"overlapped_slots", overlapped_slots},
+        {"worst_rms", worst_rms},
+        {"worst_max", worst_max},
+        {"rms_limit", 0.0005},
+        {"max_limit", 0.01},
+        {"details", std::move(frame_reports)},
+    };
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return passed ? 0 : 1;
+}
+
 } // namespace
 
 // Direct double-click startup. Resolve from the executable, even when a
@@ -20289,7 +20713,8 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_linear=false,sync_priority=false;
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
-    bool sync_fg_hold4=false, sync_cadence=false;
+    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
+    fs::path verify_sync_overlap_out;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
@@ -20628,6 +21053,11 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--sync-frame-gen") sync_frame_gen=true;
             else if (arg == L"--sync-fg-hold4") sync_fg_hold4=true;
             else if (arg == L"--sync-cadence") sync_cadence=true;
+            else if (arg == L"--sync-overlap") sync_overlap=true;
+            else if (arg == L"--verify-sync-overlap") {
+                verify_sync_overlap = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') verify_sync_overlap_out = fs::path(argv[++i]);
+            }
             else if (arg == L"--no-sync-frame-gen") sync_frame_gen=false;
             else if (arg == L"--effect-prediction") predict_effect=true;
             else if (arg == L"--no-effect-prediction") predict_effect=false;
@@ -21159,6 +21589,11 @@ int wmain(int argc, wchar_t** argv) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
             if (hexagon_dir.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --verify-npu-recovery");
             return run_verify_npu_recovery(hexagon_dir, verify_npu_out);
+        }
+        if (verify_sync_overlap) {
+            if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
+            if (hexagon_dir.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --verify-sync-overlap");
+            return run_verify_sync_overlap(hexagon_dir, verify_sync_overlap_out);
         }
         if (stress_family_switches > 0) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
@@ -21737,6 +22172,7 @@ int wmain(int argc, wchar_t** argv) {
         st.sync_resident=sync_resident;
         st.sync_fg_hold4=sync_fg_hold4;
         st.sync_cadence=sync_cadence;
+        st.sync_overlap=sync_overlap;
         st.sync_upload=sync_upload;
         if(sync_verify && (!sync_matched || temporal!=0.f || npu_inject_active || eff_overlap_recovery))
             throw std::runtime_error("Sync verification needs matched mode with --temporal 0");

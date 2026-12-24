@@ -263,6 +263,23 @@ struct Dx12Hybrid {
         Lease()=default;
         Lease(const Lease&)=delete;
         Lease& operator=(const Lease&)=delete;
+        Lease(Lease&& o) noexcept
+            : owner(o.owner), slot(o.slot), image(std::move(o.image)), src(std::move(o.src)) {
+            o.owner = nullptr;
+            o.slot = nullptr;
+        }
+        Lease& operator=(Lease&& o) noexcept {
+            if (this != &o) {
+                release();
+                owner = o.owner;
+                slot = o.slot;
+                image = std::move(o.image);
+                src = std::move(o.src);
+                o.owner = nullptr;
+                o.slot = nullptr;
+            }
+            return *this;
+        }
         HRESULT release() noexcept {
             if (!owner) return S_OK;
 #ifdef HEXEN_SCANOUT_LAB
@@ -270,10 +287,29 @@ struct Dx12Hybrid {
 #else
             constexpr HRESULT joined=S_OK;
 #endif
-            // Return the producer fence itself if the device lost the join.
-            auto fence=FAILED(joined) ? owner->proxy_done.Get() : owner->completed.Get();
-            UINT64 value=slot->done;
-            HRESULT hr=owner->interop->ReturnUnderlyingResource(src.Get(),value?1:0,&value,&fence);
+            ID3D12Fence* fences[2]{};
+            UINT64 values[2]{};
+            UINT n = 0;
+            if (slot->done) {
+                fences[n] = FAILED(joined) ? owner->proxy_done.Get() : owner->completed.Get();
+                values[n] = slot->done;
+                ++n;
+            }
+            if (slot->proxy && slot->async_proxy && owner->proxy_done) {
+                const UINT64 pv = owner->proxy_done->GetCompletedValue();
+                if (pv < slot->proxy) {
+                    ID3D12Fence* pf = owner->proxy_done.Get();
+                    if (n == 1 && fences[0] == pf) {
+                        values[0] = std::max(values[0], UINT64(slot->proxy));
+                    } else {
+                        fences[n] = pf;
+                        values[n] = slot->proxy;
+                        ++n;
+                    }
+                }
+            }
+            HRESULT hr = owner->interop->ReturnUnderlyingResource(
+                src.Get(), n, n ? values : nullptr, n ? fences : nullptr);
             image.Reset();
             src.Reset();
             owner=nullptr;
@@ -888,6 +924,61 @@ struct Dx12Hybrid {
         }
         return p;
     }
+    ComPtr<ID3D12CommandAllocator> rb_alloc;
+    ComPtr<ID3D12GraphicsCommandList> rb_list;
+    Resource prod_readback;
+    BYTE* prod_readback_ptr = nullptr;
+    UINT prod_readback_pitch = 0, prod_readback_bytes = 0;
+
+    Resource create_offscreen_rt() {
+        return texture(width, height, false, true, false, true, fmt);
+    }
+
+    void readback_texture(ID3D12Resource* tex, void* dst, UINT dst_row_bytes) {
+        if (!tex || !dst || !dst_row_bytes) throw std::runtime_error("Invalid DX12 readback target");
+        const UINT bpp = (fmt == kGridFmt) ? 8u : 4u;
+        const UINT pitch = (width * bpp + 255u) & ~255u;
+        const UINT bytes = pitch * height;
+        if (!prod_readback || prod_readback_bytes < bytes) {
+            prod_readback = buffer(bytes, false, &prod_readback_ptr);
+            prod_readback_pitch = pitch;
+            prod_readback_bytes = bytes;
+        }
+        if (!rb_alloc) {
+            check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&rb_alloc)), "readback alloc");
+            check(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, rb_alloc.Get(), nullptr, IID_PPV_ARGS(&rb_list)), "readback list");
+            check(rb_list->Close(), "readback close init");
+        }
+        if (retired() < serial) {
+            HANDLE ev = notify_draw(serial);
+            if (!ev || WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0 || retired() < serial)
+                throw std::runtime_error("DX12 readback fence timeout");
+        }
+        check(rb_alloc->Reset(), "readback alloc reset");
+        check(rb_list->Reset(rb_alloc.Get(), nullptr), "readback list reset");
+        D3D12_RESOURCE_BARRIER to_copy{};
+        to_copy.Transition = {tex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        rb_list->ResourceBarrier(1, &to_copy);
+        auto src_loc = location(tex), dst_loc = location(prod_readback.Get(), width, height, prod_readback_pitch, 0, fmt);
+        rb_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+        D3D12_RESOURCE_BARRIER to_common{};
+        to_common.Transition = {tex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+        rb_list->ResourceBarrier(1, &to_common);
+        check(rb_list->Close(), "readback list close");
+        ID3D12CommandList* lists[] = {rb_list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        check(queue->Signal(completed.Get(), ++serial), "readback signal");
+        HANDLE ev = notify_draw(serial);
+        if (!ev || WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0 || retired() < serial)
+            throw std::runtime_error("DX12 readback wait timeout");
+        const UINT copy_bytes = std::min(dst_row_bytes, width * bpp);
+        auto* out_b = static_cast<BYTE*>(dst);
+        for (UINT y = 0; y < height; ++y) {
+            std::memcpy(out_b + size_t(y) * dst_row_bytes,
+                        prod_readback_ptr + size_t(y) * prod_readback_pitch, copy_bytes);
+        }
+    }
+
     uint64_t retired() {
         auto n = completed->GetCompletedValue();
         if (n == UINT64_MAX)
@@ -934,27 +1025,37 @@ struct Dx12Hybrid {
     // The caller already found a retired slot. Prefer a spare only when
     // split proxy + draw + fill wrapped the fence back onto live history.
     static UINT prefer_spare(UINT first, UINT keep, UINT consumed, const Slot* candidates,
-                             uint64_t done, uint64_t acquired_value) {
+                             uint64_t done, uint64_t acquired_value, UINT in_use_mask = 0,
+                             uint64_t proxy_done_val = UINT64_MAX) {
         if (keep & (1u<<first)) {
             for (UINT k=1; k<slots; ++k) {
                 UINT other=(first+k)%slots;
-                if ((consumed & ~keep & (1u<<other)) &&
-                    candidates[other].done<=done && candidates[other].input<=acquired_value)
+                const bool proxy_ok = !candidates[other].proxy ||
+                    candidates[other].proxy <= (candidates[other].async_proxy ? proxy_done_val : done);
+                if (!(in_use_mask & (1u<<other)) && (consumed & ~keep & (1u<<other)) &&
+                    candidates[other].done<=done && candidates[other].input<=acquired_value && proxy_ok)
                     return other;
             }
         }
         return first; // No extra wait, no eviction of an unread proxy.
     }
     bool begin(ID3D11Texture2D *src, UINT x, UINT y, Lease* lease=nullptr,
-               UINT keep=0, UINT consumed=0) {
+               UINT keep=0, UINT consumed=0, UINT in_use_mask=0) {
         pending = -1;
         auto done = retired();
         auto acquired_value = acquired ? acquired->GetCompletedValue() : 0;
+        uint64_t proxy_done_val = UINT64_MAX;
+        if (proxy_done) {
+            proxy_done_val = proxy_done->GetCompletedValue();
+            if (proxy_done_val == UINT64_MAX)
+                throw std::runtime_error("DX12 proxy device removed");
+        }
         for (UINT n = 0; n < slots; ++n) {
             UINT i = (serial + n) % slots;
-            if (ring[i].done > done || ring[i].input > acquired_value)
+            const bool proxy_busy = ring[i].proxy && !motion_ready(ring[i]);
+            if ((in_use_mask & (1u << i)) != 0 || ring[i].done > done || ring[i].input > acquired_value || proxy_busy)
                 continue;
-            const UINT selected=prefer_spare(i,keep,consumed,ring,done,acquired_value);
+            const UINT selected=prefer_spare(i,keep,consumed,ring,done,acquired_value,in_use_mask,proxy_done_val);
             used_spare=selected!=i;
             i=selected;
             auto &s = ring[i];
@@ -1453,14 +1554,17 @@ struct Dx12Hybrid {
     void render(IDXGISwapChain1 *chain, Settings params, Pose pose, bool accepted, bool refine,
                 const void *edits, const void *guides, bool proxy_only = false,
                 ID3D12Resource* borrowed=nullptr, uint64_t grid_version=0,
-                int split_x=0, int split_mode=0, EditGate* gate=nullptr) {
-        if (pending < 0)
+                int split_x=0, int split_mode=0, EditGate* gate=nullptr,
+                int explicit_slot = -1, uint64_t expected_proxy_serial = 0,
+                ID3D12Resource* offscreen_rt = nullptr) {
+        const int slot_i = (explicit_slot >= 0) ? explicit_slot : pending;
+        if (slot_i < 0 || slot_i >= int(slots))
             throw std::runtime_error("DX12 missing source");
         const bool blit=work==Work::Blit;
         if (work!=Work::Full && (!interop || split_proxy || proxy_only || accepted || refine ||
                                 (blit && !borrowed)))
             throw std::runtime_error("Invalid direct passthrough");
-        UINT i = UINT(pending);
+        UINT i = UINT(slot_i);
         auto &s = ring[i];
         if (s.async_proxy && proxy_only) {
             compact_compute(i,params,pose);
@@ -1471,6 +1575,9 @@ struct Dx12Hybrid {
         ComPtr<IDXGISwapChain3> swap;
         Resource back;
         if (!proxy_only) {
+            if (offscreen_rt) {
+                back = offscreen_rt;
+            } else
 #ifdef HEXEN_SCANOUT_LAB
             if(surface_output) back=surface_output;
             else
@@ -1481,7 +1588,7 @@ struct Dx12Hybrid {
             }
             if (resolve_pso) {
                 resolve_compute(i,params,pose,accepted,refine,edits,guides,back.Get(),grid_version,split_x,split_mode);
-                pending=-1;
+                if (explicit_slot < 0 || pending == explicit_slot) pending = -1;
                 return;
             }
             if (!blit) dev->CreateRenderTargetView(back.Get(), nullptr, target(3 * i + 2));
@@ -1609,9 +1716,10 @@ struct Dx12Hybrid {
                 return;
             }
         } else {
-            if (s.proxy != serial)
+            const uint64_t want_proxy = expected_proxy_serial ? expected_proxy_serial : serial;
+            if (s.proxy != want_proxy)
                 throw std::runtime_error("DX12 stale proxy");
-            ++serial;
+            if (explicit_slot >= 0) ++serial;
         }
         if (trace) trace->mark(cmd,i,2);
         if (accepted && grid_ring) {
@@ -1702,6 +1810,6 @@ struct Dx12Hybrid {
         }
         if (schedule) schedule->stamp(*this,cmd,i);
         execute();
-        pending = -1;
+        if (explicit_slot < 0 || pending == explicit_slot) pending = -1;
     }
 };

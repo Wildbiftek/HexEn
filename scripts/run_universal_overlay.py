@@ -227,6 +227,7 @@ SOURCES = [
     NATIVE_DIR / "npu_recovery.hpp",
     NATIVE_DIR / "overlap_recovery.hpp",
     NATIVE_DIR / "sync_cadence.hpp",
+    NATIVE_DIR / "sync_overlap.hpp",
     NATIVE_DIR / "sync_audit.hpp",
     THIRD_PARTY_HEADERS / "json.hpp",
 ]

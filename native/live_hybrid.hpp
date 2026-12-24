@@ -858,6 +858,122 @@ struct LiveHybrid {
                    false,nullptr,corrected?++grid_version:0);
         count_matched(corrected,slot!=nullptr);
     }
+
+    // Per-slot explicit Matched Sync ticket API (supports --sync-overlap multi-slot
+    // pipelining without relying on single global dx->pending or matched_source).
+    struct MatchedTicket {
+        int slot = -1;
+        uint64_t source_id = 0;
+        uint64_t proxy_fence = 0;
+        double stamp = 0.0;
+        double lead = -1.0;
+        bool packed = false;
+    };
+
+    bool capture_matched_slot(ID3D11Texture2D* input, uint64_t id, double stamp, double capture_lead,
+                              Dx12Hybrid::Lease* lease, UINT in_use_mask, MatchedTicket& out) {
+        out = {};
+        if (!dx || !dx->split_proxy || !id) throw std::runtime_error("Matched capture needs split DX12 proxy");
+        if (!dx->begin(input, cx, cy, lease, 0, 0, in_use_mask)) {
+            ++stats.dx12_pressure;
+            return false;
+        }
+        const int slot_idx = dx->pending;
+        ring[slot_idx].stamp = 0;
+        ring[slot_idx].motion_stamp = 0.0;
+        dx->render(nullptr, Settings{width, height, width, height, 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1},
+                   Alignment{}, false, false, nullptr, nullptr, true, nullptr, 0, 0, 0, nullptr, slot_idx);
+        out.slot = slot_idx;
+        out.source_id = id;
+        out.proxy_fence = dx->ring[slot_idx].proxy;
+        out.stamp = stamp;
+        out.lead = capture_lead;
+        out.packed = false;
+        sampled_at = stamp;
+        dx_lead = capture_lead;
+        if (dx->interop) ++stats.direct_inputs;
+        else {
+            ++stats.copies;
+            stats.dx12_bytes += uint64_t(width) * height * (is_hdr() ? 8u : 4u);
+        }
+        return true;
+    }
+
+    void await_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease,
+                            std::vector<float>& low_out, std::vector<float>& high_out) {
+        if (!dx || !dx->split_proxy || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
+            (dx->interop && (lease.owner != dx || lease.slot != &dx->ring[tk.slot])))
+            throw std::runtime_error("No matched input");
+        auto& slot = dx->ring[tk.slot];
+        if (!slot.proxy || slot.proxy != tk.proxy_fence)
+            throw std::runtime_error("Wrong matched proxy slot");
+        if (!dx->motion_ready(slot)) {
+            if (!wake) wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!wake || !ResetEvent(wake) ||
+                FAILED(dx->proxy_fence(UINT(tk.slot))->SetEventOnCompletion(slot.proxy, wake)) ||
+                WaitForSingleObject(wake, 500) != WAIT_OBJECT_0 || !dx->motion_ready(slot))
+                throw std::runtime_error("Matched proxy fence timed out");
+        }
+        bool same = false;
+        if (has_first()) {
+            low_out.resize(size_t(grid1_w) * grid1_h * 3);
+            unpack(slot.mapped, dx->compact_pitch, grid1_w, grid1_h, low_out.data(), same);
+        }
+        auto& output = has_first() ? high_out : low_out;
+        output.resize(size_t(grid2_w) * grid2_h * 3);
+        unpack(static_cast<const BYTE*>(slot.mapped) + size_t(grid1_h) * dx->compact_pitch,
+               dx->compact_pitch, grid2_w, grid2_h, output.data(), same);
+        matched_fence = slot.proxy;
+        matched_source = tk.source_id;
+        last = tk.stamp;
+        ++stats.mapped;
+    }
+
+    void pack_matched_slot(MatchedTicket& tk, const std::vector<float>& rgb, const std::vector<float>& proxy_rgb,
+                           bool upload) {
+        const size_t cells = size_t(grid2_w) * grid2_h;
+        if (rgb.size() != cells * 3 || proxy_rgb.size() != cells * 3 ||
+            ((!dx || !dx->resident_guide) && (edit.data.size() != 4 * cells || guide.data.size() != 4 * cells)))
+            throw std::runtime_error("Wrong matched correction size");
+        if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
+            dx->ring[tk.slot].proxy != tk.proxy_fence)
+            throw std::runtime_error("Missing matched upload slot");
+        BYTE* dst = dx->ring[tk.slot].write;
+        const bool slot_upload = upload && dst && !dx->grid_ring && dx->grid_pitch == UINT(grid2_w) * 8u;
+        auto* e = slot_upload ? reinterpret_cast<__fp16*>(dst) : edit.data.data();
+        if (dx->resident_guide) {
+            if (!slot_upload) throw std::runtime_error("Missing matched edit upload");
+            for (size_t i = 0; i < cells; i += 4) {
+                const auto v = vld3q_f32(rgb.data() + 3 * i);
+                float16x4x4_t out{};
+                for (int c = 0; c < 3; c++) out.val[c] = vcvt_f16_f32(v.val[c]);
+                vst4_f16(e + 4 * i, out);
+            }
+        } else {
+            auto* g = slot_upload ? reinterpret_cast<__fp16*>(dst + dx->grid_bytes) : guide.data.data();
+            for (size_t i = 0; i < cells; i += 4)
+                pack_four(rgb.data() + 3 * i, proxy_rgb.data() + 3 * i, vdup_n_f16(1.f), e + 4 * i, g + 4 * i);
+        }
+        tk.packed = slot_upload;
+        packed_upload = slot_upload;
+        packed_source = tk.source_id;
+    }
+
+    void draw_matched_slot(IDXGISwapChain1* chain, const MatchedTicket& tk, float scale, bool hud,
+                           bool corrected, ID3D12Resource* offscreen_rt = nullptr) {
+        if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
+            dx->ring[tk.slot].proxy != tk.proxy_fence || (corrected && dx->resident_guide && !tk.packed))
+            throw std::runtime_error("Stale matched correction");
+        const BYTE* slot_ptr = (corrected && tk.packed) ? dx->ring[tk.slot].write : nullptr;
+        const void* e = slot_ptr ? slot_ptr : static_cast<const void*>(edit.data.data());
+        const void* g = (slot_ptr && !dx->resident_guide) ? (slot_ptr + dx->grid_bytes) : static_cast<const void*>(guide.data.data());
+        dx->render(chain, Settings{width, height, width, height, 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1},
+                   Alignment{0, 0, scale, 1, 0, 0, 0, hud ? 2 : 0}, corrected, false,
+                   corrected ? e : nullptr, (corrected && !dx->resident_guide) ? g : nullptr,
+                   false, nullptr, corrected ? ++grid_version : 0,
+                   0, 0, nullptr, tk.slot, tk.proxy_fence, offscreen_rt);
+        count_matched(corrected, slot_ptr != nullptr);
+    }
     void count_matched(bool corrected,bool slot) {
         if(!corrected) ++stats.unedited;
         if(slot && dx->resident_guide) ++stats.resident_draws;
