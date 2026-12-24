@@ -2494,3 +2494,428 @@ before considering any change to prediction acceptance.
 & $py -m scripts.async_duel --modes dx12-slip-camera-tracks-shadow dx12-framewarp dx12-framewarp-tracks dx12-framewarp-tracks-fixed --pid $gameId --seconds 14 --warmup-seconds 4 --display-audit --once
 & $py -m scripts.async_duel_report results/async-vulkan/RUN
 ```
+
+## Post-r27 experiments · acceleration and CPU polling
+
+The portable r27 release predates these timed experiments. Player defaults
+are unchanged. Use a source build and the DX12 Async comparison harness.
+
+### How much motion fits three intervals?
+
+On a 30 FPS camera pan, a 25 ms capture followed by a 41.7 ms capture
+can represent two equal game steps. The acceleration trial tests two
+clocks on the same original image guides. One uses actual capture
+intervals. The other assumes a capped game with equal steps. The second
+clock cannot contribute individual votes to the first. A tie favors
+measured time.
+
+Velocity belongs at the midpoint of a pair of frames. The matcher
+compares successive velocity changes over their midpoint intervals,
+requires a consistent heading and bounds both acceleration and the
+prediction error. It considers three intervals of 22–45 ms totaling
+88–112 ms, after ordinary and two-layer tracking have both abstained.
+A missed match, a reversal or a stationary HUD region cannot supply a
+vote. A candidate needs at least ten regions in spatially consistent
+groups across all three intervals. The reverse search can remove
+regions and break a group. Only a verified current shift can reach the
+shader. Acceleration changes confidence, never the projection distance.
+
+The estimator retains one additional array of 15 displacement vectors
+(180 bytes on this build) and an interval. It uses the existing alpha
+guides, image buffers and reverse search. Identical candidate sets
+share one spatial check. Only the better supported clock proceeds to
+reverse verification. No new GPU readback or neural pass is needed.
+
+### When to shorten the FastRPC wait
+
+On the two-pass path, require six consecutive jobs with at least 8 ms
+estimated slack after the input queue and full inference work. Try
+250 µs while at least 5 ms remain, between 26 and 42 ms source periods.
+A motion prediction reserves the ordinary policy for 135 ms. Thermal
+and existing idle policies retain priority. Explicit polling overrides
+are incompatible with this timed trial. The driver call is cached when
+the polling request matches the previous one.
+
+### Clair Obscur
+
+Ten short trials in a Low detail borderless HDR view at 2880 × 1800,
+30 FPS cap and 120 Hz. Each trial ran 13–14 seconds. The display and
+power report trims startup and boundary samples. Motion counters cover
+the session. Only numeric counters were saved.
+
+* During the first pan, the observer measured 358 inputs and 325
+  comparable pairs. Ordinary matching reached ten regions 49 times.
+  Among 205 rejected fields eligible for acceleration testing, the
+  measured clock produced 367 consistent region observations and the
+  fixed clock produced 511. Neither formed a verified field. The three
+  active passes had only three motion samples between them under the
+  power and recovery guards. No fills reached the display.
+* From a stationary viewpoint, the control delivered 29.80 / 29.92
+  fresh corrections per second at 38.17 / 38.34 W. Adaptive polling
+  delivered 29.87 / 27.81 at 39.10 / 37.98 W. The mean cost rose
+  from 1.281 to 1.337 J per fresh correction. The worker requested a
+  short wait for 91 of 790 jobs with zero request failures. Leave
+  preset polling in place.
+* During the last gentle pan, the acceleration trial ran at 39.16 W
+  with 41 motion samples. Ordinary matching accepted eight, and DXGI
+  confirmed two fills. They split their intervals into 4+4 and 4+1
+  refreshes. Neither was rescued by acceleration. The other run drew
+  44.90 W and the power guard left zero samples. The difference in
+  scene load prevents attributing a speed or power win to the matcher.
+
+DXGI confirmed 1,970 real presentations and two extra presentations.
+There were zero overlay hides. Separate game timing had gaps in the
+last six trials, so the throughput above is for fresh corrections only.
+
+### Generated acceleration and stop-start tests
+
+In a 13-second run on the two moving layers with a fixed HUD, the shadow
+estimator found 245 additional fields from 367 eligible triples. The
+measured clock won 232 and the fixed clock won 13. All 2,450 reverse
+checks passed. The shadow mode never issued an extra draw. With both
+changes active, DXGI confirmed 86 fills, 85 centered, in 181 measured
+intervals. Tracking alone produced zero fills in 182 intervals. Power
+rose from 16.39 to 18.01 W. Neither rate describes game FPS.
+
+To isolate polling, keep acceleration on in all four 15-second trials
+under generated GPU contention. Reverse run order after the first pair.
+Include only the common scored interval after warmup and boundary trim.
+
+| CPU wait | Centered / intervals | Confirmed fills | SoC W | Fresh corrections/s | J/confirmed display |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Preset | 67/242 + 58/240 | 86 + 65 | 33.33 / 36.06 | 30.11 / 30.03 | 0.817 / 0.946 |
+| Adaptive | 97/241 + 100/241 | 115 + 115 | 35.28 / 35.15 | 29.87 / 30.00 | 0.797 / 0.794 |
+
+Energy per confirmed overlay display counts real and extra displays.
+Energy per fresh neural correction counts only new Hexagon results.
+The former improved in both orders. The latter and total power changed
+direction between orders. These are short screens for further tests.
+Stop-start motion produced no fills across the 2880 × 1800, 1920 × 1200,
+2880 × 1800 resize cycle. The middle size correctly disabled the path.
+
+Keep both changes experimental. A synthetic timing benefit does not
+establish image quality during gameplay. Before another active test,
+compare the tracker with the verified display opportunities on the
+same real frames. Record how many supported fields lose their slot to
+power, thermal recovery, an unavailable buffer or a newer source.
+
+Rebuild the timing player and run from the repository root. The generated
+source moves two textured layers by 2/4/6/8/6/4 and 8/12/16/20/16/12
+pixels per interval. One real image spans four refreshes. The competing
+GPU producer submits four groups at 29 batches/s.
+
+```powershell
+& $py -m scripts.async_vulkan
+& $py -m scripts.async_duel --modes dx12-slip-camera-accel-shadow dx12-framewarp-tracks dx12-framewarp-tracks-both --load 23 --source-interval 4 --seconds 13 --warmup-seconds 4 --display-audit --once
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-accel dx12-framewarp-tracks-both --load 23 --source-interval 4 --groups 4 --rate 29 --seconds 15 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-poll dx12-framewarp-tracks --pid $gameId --seconds 14 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel_report results/async-vulkan/RUN
+```
+
+## Where Framewarp loses a display opportunity
+
+The timed DX12 player has an independent motion observer. It reads camera
+samples in the unused alpha lanes of the two existing neural input grids.
+It keeps its own compact history across scheduling holds, even if the live
+matcher has to restart. It adds motion scoring and can request guide
+generation during a hold. It adds no readback or GPU submission. Only
+the live matcher can drive a draw. The usual motion, HUD, power, thermal,
+source preemption and display checks still apply.
+
+Each capture carries a record through pickup and presentation. The report
+links the exact real and optional Present calls to Windows display IDs.
+A missing guide stays unknown. An observer score of ten or more means
+motion support only. A guide picked up after a deadline cannot prove
+an on-time prediction was possible. The empty four-refresh count requires
+consecutive real IDs in one epoch with both display times known. No
+interpolation of missing IDs is allowed.
+
+### Clair Obscur
+
+Ten short runs used Low, a requested 30 FPS cap, borderless 2880 × 1800
+HDR and 120 Hz. Only numeric telemetry was retained. The three diagnostic
+runs scored 1,229 of 1,232 captures across the full sessions.
+
+* The first pan produced seven supported fields among 387 mapped inputs.
+  Six arrived during the 45 W hold and one during thermal recovery.
+  The control without extra scoring drew 47.20 W versus 47.85 W in the
+  diagnostic. Neither reached live motion scoring.
+* In the lighter pan the two observers scored 427 and 415 inputs. Neither
+  found a qualifying field. The 40.17 W run delivered 29.91 fresh
+  corrections/s. Of 53 live checks, 32 had comparable histories. Eight
+  had at least ten stable regions, yet no more than two regions on any
+  one frame passed spatial consensus. Of 480 region observations, 226
+  were stable and 163 failed the residual check. The other run was in
+  power bypass, including rearm, after startup.
+* Across all ten scored windows DXGI confirmed 1,914 real overlay
+  displays, zero fills and zero overlay hides. Some independent game
+  timing streams had gaps. These are overlay rates only.
+
+The six middle trials ran in forward and reverse order without observer
+scoring. Each ran 13 seconds. Power and correction rates use the trimmed
+interval. Copy and retry counters cover the full session.
+
+| Schedule | Fresh corrections/s | SoC W | J/fresh |
+| --- | ---: | ---: | ---: |
+| Acceleration control | 26.48 / 29.27 | 46.93 / 43.89 | 1.772 / 1.500 |
+| Power hold handoff | 28.33 / 28.15 | 46.35 / 46.07 | 1.636 / 1.637 |
+| Confirmation retry | 28.39 / 22.21 | 46.68 / 45.36 | 1.644 / 2.042 |
+
+During a hold the handoff gives the worker ownership of the first RGB
+grid. The ordinary copy resumes when Auto is active. CPU polling can
+shorten only during ceiling or rearm holds with measured slack and no
+higher priority policy. Only two of 683 jobs used the short wait. The
+two sessions avoided 680 copies with zero restores, 478.125 MiB of logical
+payload at 320 × 192 × 3 floats. Physical memory traffic was not measured.
+Energy per correction changed direction between orders. No game run
+invoked the confirmation retry, so its FPS variation cannot be credited
+to the new wait.
+
+### Isolated confirmation timing
+
+On a protected 30 → 120 Hz flip, if Windows still shows the immediately
+preceding known ID, the trial allows one interruptible recheck 1.5 ms
+after the original confirmation target. It requires the exact real ID,
+a retired fill fence, no new capture and the original deadline. It reuses
+the prepared buffer without redrawing. A late frame gets no extension.
+
+Generated accelerating layers with a fixed HUD used four competing
+graphics groups at 29 batches/s. Each row combines two scored windows.
+A centered fill divides four refreshes into 2 + 2.
+
+| Duration per arm | Schedule | Centered / real intervals | Confirmed fills | SoC W |
+| --- | --- | ---: | ---: | ---: |
+| 15 s | Control | 92 / 479 | 113 | 36.68 / 35.20 |
+| 15 s | Retry | 113 / 480 | 142 | 34.67 / 34.96 |
+| 19 s | Control | 155 / 724 | 180 | 35.13 / 35.50 |
+| 19 s | Retry | 163 / 723 | 194 | 35.49 / 34.88 |
+
+The longer repeat reversed the starting order and tagged retry Presents.
+Of 25 full-session retries, four returned the real ID. Three tagged
+Presents fell in the scored windows and DXGI confirmed all three at
+2 + 2. Overall centered fills went from 83 to 73 in one pair and from 72
+to 90 in the other. Do not attribute the aggregate difference to retries.
+Keep both schedules experimental. The next useful motion test is a
+read-only comparison of neighboring displacements under perspective
+changes, with reverse and occlusion checks before any new fill is shown.
+
+The generated transfer oracle passed 372 checks with 62 handoffs and no
+restores. Static input produced zero supported fields or fills. The
+stop-start resize trial deactivated at 1920 × 1200 and reactivated at
+2880 × 1800. Native replay checked ID wrap, the deadline, projected
+pixels and HUD protection.
+
+```powershell
+& $py -m scripts.async_vulkan
+& $py -m scripts.async_duel --pid $gameId --modes dx12-framewarp-tracks-audit dx12-framewarp-tracks-accel --once --seconds 14 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel --pid $gameId --modes dx12-framewarp-tracks-accel dx12-framewarp-tracks-relief dx12-framewarp-tracks-retry --seconds 13 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-retry dx12-framewarp-tracks-accel --load 23 --source-interval 4 --groups 4 --rate 29 --seconds 19 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-relief-check --load 23 --source-interval 4 --seconds 13 --warmup-seconds 4 --display-audit --once
+& $py -m scripts.async_duel_report results/async-vulkan/RUN
+```
+
+## Perspective-aware camera consensus
+
+These timed DX12 Overlap experiments target the existing 2880 × 1800 HDR
+Auto route with B 320 → 384. Ordinary player defaults are unchanged.
+The camera model uses the 5 × 3 tile centers and their 25/24 vertical
+spacing in horizontal tile units. Given an image position p relative to
+the center, a first-order pinhole model predicts displacement
+
+```text
+t + k p dot(p,t) + z p + r perpendicular(p)
+```
+
+Here t is central motion, z is expansion, r is roll and k controls
+perspective. Opposite patches cancel the odd terms when added. Seven
+opposite pairs and six fixed choices of k bound the search. Both
+intervals must fit with one k. This is an image-space consistency check
+without game camera matrices or a depth buffer.
+
+* Keep every field accepted by the previous matcher. Only try to recover
+  rejects with at least ten stable measurements. Remove isolated tips
+  until each kept region has two neighbors. Verify motion in reverse
+  at the same scale and refit after a lost region.
+* Use the measured half displacement in each verified region. The model
+  supplies confidence only. Keep unverified regions fixed and keep the
+  HUD mask, occlusion, real-frame priority and power guards.
+* Reuse the existing compact guides and completed inverse searches
+  within the same frame. Clear their validity bits on every advance.
+  No new capture copy, full-resolution history, GPU dispatch for motion
+  estimation or neural pass is needed. Displaying a fill still costs a draw.
+* In perspective audit mode only the independent observer uses the model.
+  A second, observer-only test lets local speeds vary from 0.5× to 2×
+  while checking heading and scale consistency across two intervals.
+  These depth votes never change a projected pixel or count as a live fill.
+
+### Clair Obscur on Low at the 30 FPS cap
+
+Six 13-second trials ran observer, control and active, then the reverse
+order. Two 16-second follow-ups measured the depth hypothesis. All used
+gentle pans, 120 Hz borderless HDR, timings and aggregate counts only.
+Power and fresh rates omit warmup and boundary samples. Motion counts
+include the entire session.
+
+| Route | Fresh corrections/s | SoC W | Extra displays |
+| --- | ---: | ---: | ---: |
+| Acceleration control | 29.17 / 29.40 | 48.11 / 41.12 | 0 |
+| Perspective | 29.87 / 28.59 | 45.08 / 43.47 | 0 |
+
+All eight scored windows together contained 1,596 confirmed real
+displays, no unresolved overlay IDs and no overlay hides. Independent
+game timing had gaps, so these figures describe the overlay only.
+Power and timing checks left just eight live samples in the two active
+trials. The continuous observer found 44 eligible rejected fields over
+717 inputs in the first comparison and 92 over 877 in the follow-up.
+None passed the rigid model. In the follow-up no rigid fit reached ten
+regions even before pruning. Allowing different apparent speeds raised
+26 fields to ten regions, 11 survived neighborhood pruning and four
+passed the reverse check. The regular observer had five supported
+fields across the same 877 inputs. Power averaged 46.11 W in each run.
+A shadow acceptance does not establish that a display slot was free.
+
+### Generated turning scene and energy
+
+Load 24 moves rectangular textured tiles at the predicted center
+velocities for yaw, roll and expansion. The top row stays fixed. It
+tests known shifts and boundaries. A real 3D scene needs a separate
+visual check. The HUD and isolated local movement controls remain separate.
+With no competing GPU producer, the observer passed 367 additional
+fields without affecting the display. In the active trial DXGI confirmed
+157 perspective fills and 151 landed at 2 + 2 refreshes.
+
+The loaded comparison used four competing graphics groups at 29 batches/s
+in both orders. Each trial ran 15 seconds. The table combines the two
+trimmed windows per route, about 16 seconds total per route.
+
+| Route | Real + fills | Centered | Displays/s | SoC W | J/display |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Acceleration control | 483 + 0 | 0 | 30.01 | 34.59 | 1.153 |
+| Perspective | 483 + 205 | 176 | 42.78 | 35.37 | 0.827 |
+
+All 205 extra displays were tagged perspective fills. Among intervals
+with both real neighbors known, 27 were 2 + 3 and one was 1 + 3.
+Total power rose about 0.78 W. Energy per confirmed display fell 28.3%.
+Fresh corrections remained near 30/s. The 582 active motion checks all
+used the existing RGB unpack. No second guide read was needed. Native
+replay verified the exact encoded shifts, stationary center, ordinary
+pans, occlusion, reversal, expiry and HUD behavior. Reusing a previous
+reverse result within a frame passed replay, though no inverse searches
+were reusable on this particular loaded scene.
+
+A separate ARM64 microbenchmark compared all 289 costs against the
+existing NEON kernel. Staging rows and extracting overlapping vectors
+took roughly 397 ns versus 296 ns for the current kernel. Changing the
+offset group width or hoisting source loads also failed to improve it.
+Retain the existing kernel. Keep the perspective route experimental.
+The next game test should associate each verified depth candidate
+with actual spare refreshes, and validate depth boundaries under
+continuous rotation before allowing variable-depth fills.
+
+```powershell
+& $py -m scripts.async_vulkan
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-perspective-audit dx12-framewarp-tracks-perspective --load 24 --source-interval 4 --seconds 13 --warmup-seconds 4 --display-audit --once
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-accel dx12-framewarp-tracks-perspective --load 24 --source-interval 4 --groups 4 --rate 29 --seconds 15 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel --pid $gameId --modes dx12-framewarp-tracks-perspective-audit dx12-framewarp-tracks-accel dx12-framewarp-tracks-perspective --seconds 13 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel_report results/async-vulkan/RUN
+```
+
+## Variable-depth perspective and display opportunities
+
+Two timed DX12 schedules extend the perspective study. The depth observer
+scores original compact guides continuously and never supplies its vectors
+to the draw. Active depth is the last fallback after an unsuccessful rigid
+fit. All release defaults and power, cadence, deadline and HUD checks stay
+in place. The inferred scale is a consistency test, not scene geometry.
+
+Each patch must point along the estimated flow (positive dot product and
+absolute cross product at most 0.20 times the dot). The projected speed
+ratio must be between 0.5 and 2 in both intervals and differ by at most
+22% of the smaller ratio. Require ten surviving patches, two neighbors per
+patch, retained anchors and a reverse check. If the reverse pass removes
+a patch, refit before accepting. Send only the measured local half shifts.
+Reuse the same compact guide pair, prior search results and output mask.
+The live search abandons fits that can no longer beat the incumbent.
+Observation retains exact support histograms.
+
+The report binds recovered observer fields to their source opportunity.
+It calls a four-refresh interval empty only between adjacent confirmed real
+IDs on the same chain with no fill and no recorded hide. It estimates the
+player's cutoff one millisecond before the first refresh after the real
+display by interpolating bracketing DXGI sync ticks (8.2–8.5 ms per tick,
+at most eight ticks apart). Missing evidence stays unknown. An early
+observer result means the motion estimate was ready by that cutoff.
+The reported admission reason still applies. Only a separate active fill
+with its own DXGI ID counts as a display.
+
+Load 25 adds two interior speed changes to load 24. The native test checks
+exact local shifts, a stationary top row, occlusion, a direction reversal
+and history expiry. In a clean generated run the observer identified 181
+early four-refresh openings among 182 measured real displays. The active
+run delivered 182 real and 158 additional confirmed displays. Of 157 fills
+with both real neighbors known, 154 were centered, two were 2 + 3 and one
+was 3 + 1. This short test verifies delivery and does not establish visual
+quality on continuously varying depth.
+
+### Clair Obscur on X2 Elite Extreme
+
+Low, in-game 30 FPS cap, 2880 × 1800 HDR at 120 Hz. We used six
+13-second runs in opposite orders and two 17-second observer runs in
+a lighter view. The final pass of the main sequence may include the
+end of the pan. No captured images or game vectors were saved.
+
+* The six trimmed windows confirmed 1,042 real overlay displays and no
+  fills. Average SoC readings per run ranged from 45.81 to 48.83 W.
+  No active motion evaluations ran. The observer attributed 326 of 349
+  measured decisions to the power ceiling or thermal hold. Across both
+  full observer passes, 91 fields reached perspective testing, 16 reached
+  ten raw scale votes and only one survived spatial pruning. Eight of
+  its ten regions passed reverse matching. Do not infer a speed difference
+  between the two active matchers here.
+* The lighter observer passes averaged 40.63 W over the scored windows.
+  The independent game clock had gaps. DXGI confirmed 604 measured real
+  overlay displays with no hides. Across the two complete passes, 972
+  mapped inputs produced one new rigid field and 19 additional variable
+  fields. Of the latter, 13 had a confirmed four-tick gap and an early
+  estimate. The player stopped six during warmup, two at telemetry,
+  two at cadence, one under pressure and two at motion.
+* Restricting to the trimmed windows leaves six additional estimates,
+  four early four-tick gaps and just two motion rejections with three
+  successive live scores. The other two were warmup and pressure. These
+  were observer-only opportunities. GPU completion, HUD retention and
+  eventual display were not demonstrated in the game. Keep depth opt-in.
+
+### Generated load and CPU work
+
+Four competing graphics groups at 29 batches/s, 15 seconds per pass in
+both orders. Each route contributed about 16.1 seconds of measured time.
+The power figure covers the SoC. Energy divides the same interval's
+joules by confirmed overlay displays, including predictions.
+
+| Load 25 | DXGI real + extra | Displays/s | Fresh corrections/s | SoC W | J/display |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rigid perspective | 483 + 0 | 30.00 | 29.94 | 35.10 | 1.170 |
+| Variable depth | 484 + 237 | 44.79 | 29.94 | 35.34 | 0.789 |
+
+Energy per confirmed display fell 32.6%. Absolute consumption increased
+0.24 W in this short comparison. All 585 active guide samples used the
+existing unpack. DXGI confirmed every measured ID with no hides. One
+variable pass lacked complete PresentMon coverage, so only the other
+contributed joint spacing data (102 centered out of 123). A separate
+repeat confirmed 98 fills and centered 82 of 97 bracketed fills. The
+repeat is excluded from the table. Startup, sustained power and long-term
+thermal behavior need separate testing.
+
+On this ARM64 CPU, synthetic rigid plus fallback fitting took a median
+3.97 µs with bounded search and 7.45 µs with exhaustive peak counting.
+The selected masks agreed for 2,048 generated inputs in both fits.
+This is a fit-only comparison with the diagnostic path. Exhaustive testing
+of all 32,768 occupancy masks agreed with the reference neighborhood check.
+
+```powershell
+& $py -m scripts.async_vulkan
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-depth-audit dx12-framewarp-tracks-depth --load 25 --source-interval 4 --seconds 13 --warmup-seconds 4 --display-audit --once
+& $py -m scripts.async_duel --modes dx12-framewarp-tracks-perspective dx12-framewarp-tracks-depth --load 25 --source-interval 4 --groups 4 --rate 29 --seconds 15 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel --pid $gameId --modes dx12-framewarp-tracks-depth-audit dx12-framewarp-tracks-perspective dx12-framewarp-tracks-depth --seconds 13 --warmup-seconds 4 --display-audit
+& $py -m scripts.async_duel_report results/async-vulkan/RUN
+```

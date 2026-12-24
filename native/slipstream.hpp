@@ -71,6 +71,24 @@ inline Vote match(const Patch& a,const Patch& b) {
     return v;
 }
 
+// Worker-local hysteresis. Use the shorter CPU wait only after multiple
+// full jobs have fit with room to spare. Return immediately on a miss.
+struct PollWindow {
+    unsigned streak=0;
+    bool saving=false;
+    bool update(double period,double work,double queue,bool reserve) {
+        const double slack=period-work-queue;
+        if(reserve || !(period>=26 && period<=42 && work>0 && queue>=0 && slack>=5)) {
+            streak=0;
+            saving=false;
+        } else if(!saving) {
+            if(slack<8) streak=0;
+            else if(++streak>=6) saving=true;
+        }
+        return saving;
+    }
+};
+
 struct Prediction {
     int dx=0,dy=0;
     uint32_t mask=0;
@@ -170,8 +188,15 @@ struct MotionAudit {
     enum Clock { Tested, Timed, Equal, Both, RejectedToStable, StableToRejected,
                  Cluster, Verified, Skew, SkewGain, ClockCount };
     std::array<uint64_t,ClockCount> clock{};
+    enum AccelBin { Triples, Measured, Uniform, Spatial, BackChecks, BackPassed, TimedWins, FixedWins, AccelCount };
+    std::array<uint64_t,AccelCount> accel{};
     enum TrackBin { Dual, Regions, Mature, Clusters, Checks, Passed, Recovered, TrackCount };
     std::array<uint64_t,TrackCount> tracks{};
+    enum LensBin { Eligible, Fit, Search, Matched, Reused, LensVerified, Won, LensCount };
+    std::array<uint64_t,LensCount> lens{};
+    // Observer-only peak support before neighborhood and reverse checks.
+    std::array<uint64_t,16> rigid_peak{},scaled_peak{};
+    std::array<uint64_t,4> scaled{};
 };
 inline Flow locate_known(const Patch& a,const Patch& b,int scale,CameraCosts& cost,
                          unsigned still,MotionAudit::Bin& reason) {
@@ -343,14 +368,17 @@ struct Camera {
                std::max(a.speed(),b.speed())<=4*std::min(a.speed(),b.speed());
     }
     static uint32_t layer_mask(const std::array<Flow,15>& votes,
-                               const std::array<Flow,15>& previous,bool directions=false) {
+                               const std::array<Flow,15>& previous,bool directions=false,
+                               unsigned eligible=0x7fff,const std::array<Flow,15>* oldest=nullptr) {
         const auto agrees=directions ? heading : same_layer;
         uint32_t compatible[15]{},adjacent[15]{};
-        for(int i=0;i<15;++i) if(votes[i].valid) {
+        for(int i=0;i<15;++i) if((eligible&(1u<<i)) && votes[i].valid) {
             for(int j=i+1;j<15;++j) {
+                if(!(eligible&(1u<<j))) continue;
                 const int distance=std::max(std::abs(i%5-j%5),j/5-i/5);
                 if(distance>2 || !agrees(votes[i],votes[j]) ||
-                   !agrees(previous[i],previous[j])) continue;
+                   !agrees(previous[i],previous[j]) ||
+                   (oldest && !agrees((*oldest)[i],(*oldest)[j]))) continue;
                 compatible[i]|=1u<<j;
                 compatible[j]|=1u<<i;
                 if(distance==1) {
@@ -480,28 +508,217 @@ struct Camera {
         auto mask=layer_mask(estimate,prior);
         if(population(mask)<10) return {};
         if(audit) ++audit->tracks[A::Clusters];
+        const auto verified=reverse_mask(m,j,coarse_mask,mask,audit?&audit->tracks[A::Checks]:nullptr);
+        if(verified!=mask) mask=layer_mask(estimate,prior,false,verified);
+        const unsigned n=population(mask);
+        if(n<10) return {};
+        if(audit) ++audit->tracks[A::Recovered];
+        return project(mask,n);
+    }
+    // First-order pinhole flow. In tile coordinates t is image-plane
+    // translation at the center, k is squared tile width / focal length,
+    // z is radial expansion, r is roll. Opposite patch centers cancel
+    // the odd part, so two measured vectors determine a hypothesis.
+    struct Lens {
+        float tx,ty,z,r,k;
+        static constexpr float x(int i) { return float(i%5-2); }
+        static constexpr float y(int i) { return float(i/5-1)*(25.f/24.f); } // 2880 x 1800
+        static Lens fit(const std::array<Flow,15>& f,int i,float k) {
+            const auto a=f[i], b=f[14-i];
+            const float u=x(i),v=y(i),d=u*u+v*v;
+            const float mx=(a.x+b.x)*.5f,my=(a.y+b.y)*.5f;
+            const float q=k*(u*mx+v*my)/(1+k*d);
+            const float dx=(a.x-b.x)*.5f,dy=(a.y-b.y)*.5f;
+            return {mx-u*q,my-v*q,(u*dx+v*dy)/d,(u*dy-v*dx)/d,k};
+        }
+        // Allow depth to change the local magnitude
+        // within 2x, retaining heading and nearly the same scale in time.
+        float depth_scale(int i,Flow a) const {
+            const float u=x(i),v=y(i),radial=z+k*(u*tx+v*ty);
+            const float dx=tx+u*radial-r*v,dy=ty+v*radial+r*u;
+            const float dot=dx*a.x+dy*a.y;
+            if(!a.valid || dot<=0 || std::abs(dx*a.y-dy*a.x)>.20f*dot) return 0;
+            const float scale=dot/(dx*dx+dy*dy);
+            return scale>=.5f && scale<=2.f?scale:0;
+        }
+        bool agrees(int i,Flow a) const {
+            const float u=x(i),v=y(i),radial=z+k*(u*tx+v*ty);
+            const float dx=tx+u*radial-r*v,dy=ty+v*radial+r*u;
+            const float epsilon=(a.wide?1.35f:.55f)+.075f*a.speed();
+            return a.valid && dx*a.x+dy*a.y>0 &&
+                   (dx-a.x)*(dx-a.x)+(dy-a.y)*(dy-a.y)<=epsilon*epsilon;
+        }
+    };
+    // No single isolated vote may borrow confidence from the other side
+    // of a gap. The two anchors must also survive the reverse search.
+    static unsigned neighborhood(unsigned bits) {
+        unsigned keep=0;
+        for(int i=0;i<15;++i) if(bits&(1u<<i)) {
+            // Count up to two neighbors without wrapping across row boundaries.
+            const unsigned row=(i%5==0?3u:i%5==4?24u:7u<<(i%5-1))<<(i/5*5);
+            const unsigned neighbors=bits&(row|row<<5|row>>5)&~(1u<<i);
+            if(neighbors&(neighbors-1)) keep|=1u<<i;
+        }
+        return keep;
+    }
+    static unsigned perspective_fit(const std::array<Flow,15>& votes,const std::array<Flow,15>& before,
+                                    unsigned eligible,unsigned* peak=nullptr,bool scaled=false) {
+        const unsigned available=population(eligible);
+        unsigned best=0,n=9;
+        for(int i=0;i<7;++i) {
+            const unsigned pair=(1u<<i)|(1u<<(14-i));
+            if((eligible&pair)!=pair) continue;
+            for(float k:{0.f,.09f,.16f,.25f,.36f,.5f}) {
+                const auto a=Lens::fit(votes,i,k), b=Lens::fit(before,i,k);
+                unsigned bits=0,ceiling=available;
+                for(int t=0;t<15;++t) if(eligible&(1u<<t)) {
+                    if(scaled) {
+                        const float k0=a.depth_scale(t,votes[t]), k1=b.depth_scale(t,before[t]);
+                        if(k0 && k1 && std::abs(k0-k1)<=.22f*std::min(k0,k1)) bits|=1u<<t;
+                    } else if(a.agrees(t,votes[t]) && b.agrees(t,before[t])) bits|=1u<<t;
+                    // The diagnostic needs the exact peak even for failed fits.
+                    if(!peak && !(bits&(1u<<t)) && --ceiling<=n) break;
+                }
+                const auto support=population(bits);
+                if(peak) *peak=std::max(*peak,support);
+                if(support<=n) continue;
+                do {
+                    const auto keep=neighborhood(bits);
+                    if(keep==bits) break;
+                    bits=keep;
+                } while(population(bits)>n);
+                const auto count=population(bits);
+                if(count<=n || (bits&pair)!=pair) continue;
+                best=bits;
+                n=count;
+                if(bits==eligible) return best;
+            }
+        }
+        return best;
+    }
+    bool perspective=false,probe_scale=false,variable_depth=false;
+    unsigned perspective_mask=0,depth_mask=0;
+    unsigned perspective_support(const std::array<Flow,15>& votes,const std::array<Flow,15>& before,
+                                 const Predictor& m,int j,unsigned coarse_mask,MotionAudit* audit) {
+        unsigned eligible=0;
+        for(int i=0;i<15;i++) if(votes[i].valid && heading(votes[i],before[i])) eligible|=1u<<i;
+        if(population(eligible)<10) return 0;
+        using A=MotionAudit;
+        if(audit) ++audit->lens[A::Eligible];
+        unsigned peak=0;
+        unsigned mask=perspective_fit(votes,before,eligible,probe_scale?&peak:nullptr);
+        depth_mask=0;
+        if(probe_scale && audit) ++audit->rigid_peak[peak];
+        if(!mask && (probe_scale || variable_depth)) {
+            unsigned support=0;
+            const auto extra=perspective_fit(votes,before,eligible,probe_scale?&support:nullptr,true);
+            if(probe_scale && audit) ++audit->scaled_peak[support];
+            if(!extra) return 0;
+            if(audit) ++audit->scaled[0];
+            auto good=extra&verified_bits;
+            good|=reverse_mask(m,j,coarse_mask,extra&~searched,audit?&audit->scaled[1]:nullptr);
+            // Refit after reverse rejection so neither lost anchors nor isolated
+            // patches leak into the shader. Project only measured displacements.
+            if(population(good)>=10) {
+                const unsigned kept=extra==good?good:perspective_fit(votes,before,good,nullptr,true);
+                if(kept && audit) ++audit->scaled[3];
+                if(variable_depth) depth_mask=kept;
+            }
+            return 0;
+        }
+        if(!mask) return 0;
+        if(audit) ++audit->lens[A::Fit];
+        // Reuse completed reverse searches from this exact pair of guides.
+        const unsigned cached=mask&searched;
+        const auto fresh=reverse_mask(m,j,coarse_mask,mask&~searched,audit?&audit->lens[A::Search]:nullptr);
+        const unsigned checked=fresh|(cached&verified_bits);
+        if(audit) {
+            audit->lens[A::Reused]+=population(cached);
+            audit->lens[A::LensVerified]+=population(checked);
+        }
+        if(population(checked)<10) return 0;
+        if(checked!=mask) mask=perspective_fit(votes,before,checked);
+        if(mask && audit) ++audit->lens[A::Won];
+        return mask;
+    }
+    unsigned searched=0,verified_bits=0;
+    unsigned reverse_mask(const Predictor& m,int j,unsigned coarse_mask,unsigned mask,
+                          uint64_t* counts) {
+        if(perspective) searched|=mask;
         CameraCosts costs;
-        bool rejected=false;
         for(int i=0;i<15;++i) {
             if(!(mask&(1u<<i))) continue;
             const int scale=!prior[i].wide?1:(coarse_mask&(1u<<i))?8:4;
             const Field* guide=scale==1?m.frames:scale==4?mid:coarse;
             const auto back=locate(guide[1-j][i],guide[j][i],scale,costs);
-            if(audit) ++audit->tracks[A::Checks];
-            if(!prior[i].agrees(back,-1,.45f*scale)) {
-                estimate[i]={};
-                rejected=true;
-            } else if(audit) ++audit->tracks[A::Passed];
+            if(counts) ++counts[0];
+            if(!prior[i].agrees(back,-1,.45f*scale)) mask&=~(1u<<i);
+            else if(counts) ++counts[1];
         }
-        // Removing vertices cannot create a new supporting triple.
-        if(rejected) mask=layer_mask(estimate,prior);
-        const unsigned n=population(mask);
-        if(n<10) return {};
-        if(audit) ++audit->tracks[A::Recovered];
+        if(perspective) verified_bits|=mask;
+        return mask;
+    }
+    Prediction project(uint32_t mask,unsigned n) {
         shifts={};
         for(int i=0;i<15;++i) if(mask&(1u<<i))
             shifts[i]=encode(.5f*prior[i].x,.5f*prior[i].y);
         return {0,0,mask|0x8000u|0x20000u,n};
+    }
+    // A flow measures displacement over an interval. Compare velocities
+    // at interval midpoints before projecting a constant acceleration.
+    // Fixed cadence is a separate hypothesis for a capped game when
+    // capture timestamps jitter. Never mix clocks across one field.
+    bool acceleration=false;
+    std::array<Flow,15> older{};
+    double older_dt=0;
+    static bool consistent(Flow a,Flow b,Flow c,float t0,float t1,float t2) {
+        if(!heading(a,b) || !heading(b,c) || !heading(a,c)) return false;
+        const float r0=t1/t0,r2=t1/t2;
+        const float ax=b.x-a.x*r0,ay=b.y-a.y*r0;
+        const float bx=c.x*r2-b.x,by=c.y*r2-b.y;
+        const float limit=(a.wide||b.wide||c.wide?3.f:1.4f)+.30f*b.speed();
+        if(std::max({std::abs(ax),std::abs(ay),std::abs(bx),std::abs(by)})>limit) return false;
+        const float ratio=(t1+t2)/(t0+t1);
+        const float error=(a.wide||b.wide||c.wide?1.2f:.45f)+.08f*b.speed();
+        return std::abs(bx-ratio*ax)<=error && std::abs(by-ratio*ay)<=error;
+    }
+    Prediction accelerated(const Predictor& m,int j,unsigned coarse_mask,
+                           double dt,double prev,const std::array<Flow,15>& before,
+                           MotionAudit* audit) {
+        using A=MotionAudit;
+        if(std::min({dt,prev,older_dt})<22 || std::max({dt,prev,older_dt})>45 ||
+           std::abs(dt+prev+older_dt-100)>12) return {};
+        if(audit) ++audit->accel[A::Triples];
+        uint32_t measured=0,uniform=0;
+        for(int i=0;i<15;i++) {
+            auto a=older[i],b=before[i],c=prior[i];
+            if(consistent(a,b,c,float(older_dt),float(prev),float(dt))) measured|=1u<<i;
+            if(consistent(a,b,c,1,1,1)) uniform|=1u<<i;
+        }
+        if(audit) {
+            audit->accel[A::Measured]+=population(measured);
+            audit->accel[A::Uniform]+=population(uniform);
+        }
+        if(population(measured)<10 && population(uniform)<10) return {};
+        // Preserve the old acceptance and all its vectors. Only try to
+        // recover a rejected field, using one clock and one reverse search.
+        auto group=[&](uint32_t bits) {
+            if(population(bits)<10) return 0u;
+            return layer_mask(prior,before,false,bits,&older);
+        };
+        const auto mt=group(measured),ut=uniform==measured?mt:group(uniform);
+        const bool fixed=population(ut)>population(mt);
+        unsigned mask=fixed?ut:mt;
+        if(population(mask)<10) return {};
+        if(audit) ++audit->accel[A::Spatial];
+        const auto verified=reverse_mask(m,j,coarse_mask,mask,audit?&audit->accel[A::BackChecks]:nullptr);
+        if(verified!=mask) mask=group(verified);
+        const auto count=population(mask);
+        if(count<10) return {};
+        if(audit) ++audit->accel[fixed?A::FixedWins:A::TimedWins];
+        // Project the current measured shift only. Acceleration is used
+        // for confidence, never to push the image beyond observed motion.
+        return project(mask,count);
     }
     // A capped renderer can make equal steps even if capture intervals
     // alternate by one display tick. Score that hypothesis on the exact
@@ -556,6 +773,7 @@ struct Camera {
         std::array<Flow,15> extra{};
         bool new_vote=false;
         used_layers=used_reverse=false;
+        depth_mask=perspective_mask=searched=verified_bits=0;
         inverse_checks=inverse_valid=0;
         unsigned coarse_mask=0, fixed=0;
         comparable=ratio>=.6f && ratio<=1.65f;
@@ -615,7 +833,7 @@ struct Camera {
             }
             // Keep the previous displacement available for layer checks.
             // The rejected patch may not lend support on either interval.
-            if(depth || probe) extra[i]=prior[i];
+            if(depth || probe || acceleration) extra[i]=prior[i];
             prior[i]=v;
         }
         const double previous_interval=m.interval;
@@ -627,9 +845,24 @@ struct Camera {
         if(probe && comparable && audit) clock_probe(m,j,coarse_mask,dt,previous_interval,votes,extra,*audit);
         if(tracking) {
             if(!comparable) history={};
-            if(fresh) {
-                const auto candidate=tracked(m,j,coarse_mask,fixed,audit);
-                if(candidate.mask) { used_layers=true; return candidate; }
+            Prediction candidate{};
+            if(fresh) candidate=tracked(m,j,coarse_mask,fixed,audit);
+            if(acceleration) {
+                if(comparable && !candidate.mask && base_support<10 && valid>=10)
+                    candidate=accelerated(m,j,coarse_mask,dt,previous_interval,extra,audit);
+                // Rotate only vectors. The original compact images already
+                // in the predictor suffice for the reverse check.
+                older_dt=comparable?previous_interval:0;
+                if(comparable) older=extra;
+            }
+            if(candidate.mask) { used_layers=true; return candidate; }
+            if(perspective && acceleration && base_support<10 && stable>=10) {
+                perspective_mask=perspective_support(votes,extra,m,j,coarse_mask,audit);
+                const unsigned supported=perspective_mask|depth_mask;
+                if(supported) {
+                    used_layers=true;
+                    return project(supported,population(supported));
+                }
             }
         }
         // Never change the vectors or mask of an existing Auto prediction.
@@ -881,6 +1114,15 @@ struct DisplayWindow {
              ready>=present && period>=8.2 && period<=8.5 && ticks==4)) return 0;
         const double edge=sync+std::ceil((ready-sync)/period)*period;
         return edge+.75;
+    }
+    // Give DXGI one short chance to publish a protected flip. Never
+    // roll into a second target refresh or use a guessed display ID.
+    double retry_confirmation(uint32_t real,uint32_t shown,double now,double dt,double first) const {
+        if(shown!=seen || real-shown!=1 || !reserve_protected(real,shown,now,dt)) return 0;
+        const auto& item=history[real%history.size()];
+        const double retry=first+1.5;
+        return first>=item.at && now>=first && now<retry &&
+               retry<=item.at+2*period ? retry : 0;
     }
     bool protect_real(double dt) const {
         return ticks==4 && steady>=5 && good>=3 && !pending && !penalty && !rest &&

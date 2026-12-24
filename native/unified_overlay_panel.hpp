@@ -308,6 +308,7 @@ public:
         }
         if (!vis) finish_drag();
         visible_ = vis;
+        bind_grab(vis);
         if(!vis) sync_strips();
         if (vis) {
             if (stop_timer_when_hidden_ && !timer_active_) {
@@ -914,6 +915,46 @@ private:
         } else add(BtnKind::PinApp,"Pin App",0,inner_w);
         y_footer_=y+31;
         panel_h_=y_footer_+26;
+    }
+
+    static constexpr int kGrab=0x4847;
+    bool grab_bound_=false;
+    void bind_grab(bool enable) {
+        if(enable==grab_bound_) return;
+        if(enable) {
+            grab_bound_=RegisterHotKey(hwnd_,kGrab,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'G')!=FALSE;
+            if(!grab_bound_) std::fprintf(stderr,"HexEn: Ctrl+Alt+G unavailable (%lu)\n",GetLastError());
+        } else {
+            UnregisterHotKey(hwnd_,kGrab);
+            grab_bound_=false;
+        }
+    }
+    bool grab_safe(POINT pt) const {
+        const int i=hit_test(pt);
+        // A modal sheet covers the entire panel with a click-away backdrop.
+        return i<0 || (dashboard() && sheet_ && buttons_[i].text=="Dismiss");
+    }
+    POINT grab_point() const {
+        // Land on the title or drag strip, away from switches and the close button.
+        const int y=dashboard()?MulDiv(panel_h_,mini_mode_ ? 22 : 26,logical_h_):
+                    mini_mode_ ? panel_h_/2 : grip_top+grip_h/2;
+        int best=0,run=0,x=-1;
+        for(int i=0;i<panel_w_;++i) {
+            run=grab_safe({i,y}) ? run+1 : 0;
+            if(run>best) { best=run; x=i-run/2; }
+        }
+        return {x,y};
+    }
+    void grab_cursor() {
+        if(!grab_bound_ || !visible_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) || GetCapture()) return;
+        for(int key:{VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2})
+            if(GetAsyncKeyState(key)&0x8000) return;
+        UpdateWindow(hwnd_);
+        POINT pt=grab_point();
+        RECT clip{};
+        if(pt.x<0 || !grab_safe(pt) || !ClientToScreen(hwnd_,&pt) || !GetClipCursor(&clip) ||
+           !PtInRect(&clip,pt) || WindowFromPoint(pt)!=hwnd_) return;
+        SetCursorPos(pt.x,pt.y);
     }
 
     int hit_test(POINT pt) const {
@@ -2279,6 +2320,13 @@ private:
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
 
         switch (msg) {
+            case WM_DESTROY:
+                self->bind_grab(false);
+                self->visible_=false;
+                return 0;
+            case WM_HOTKEY:
+                if(wp==kGrab) { self->grab_cursor(); return 0; }
+                return DefWindowProcW(hwnd,msg,wp,lp);
             case WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE;
             case WM_SETCURSOR:

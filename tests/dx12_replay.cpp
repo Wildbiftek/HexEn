@@ -650,6 +650,209 @@ static void check_slipstream() {
         }
         if(depth.advance(input,500).packed()) throw std::runtime_error("Stale layered motion");
     }
+    {
+        using Camera=slipstream::Camera;
+        using Flow=slipstream::Flow;
+        Flow two{2,0,true,false},four{4,0,true,false},six{6,0,true,false};
+        if(!Camera::consistent(two,four,six,33,33,33) ||
+           !Camera::consistent({3,0,true,false},four,{5,0,true,false},24,32,40) ||
+           Camera::consistent(two,four,two,33,33,33) ||
+           Camera::consistent(two,four,{-6,0,true,false},33,33,33) ||
+           Camera::consistent(two,{},six,33,33,33))
+            throw std::runtime_error("Acceleration clock or discontinuity");
+        slipstream::PollWindow window;
+        for(int k=0;k<5;k++) if(window.update(33,20,1,false))
+            throw std::runtime_error("Polling before sustained headroom");
+        if(!window.update(33,20,1,false) || !window.update(33,26,1,false) ||
+           window.update(33,20,1,true) || window.update(33,20,1,false))
+            throw std::runtime_error("Polling hysteresis or motion veto");
+        for(int k=0;k<6;k++) window.update(33,20,1,false);
+        if(window.update(33,20,10,false) || window.update(16,5,0,false))
+            throw std::runtime_error("Polling across a late pickup or cadence change");
+    }
+    // A three-interval ramp changes velocity too quickly for either
+    // stationary-velocity tracker. Preserve the first row as a fixed HUD.
+    {
+        using A=slipstream::MotionAudit;
+        for(bool corrupt:{false,true}) {
+            slipstream::Camera camera;
+            camera.acceleration=camera.tracking=true;
+            slipstream::Predictor source;
+            A audit;
+            constexpr int displacement[]={0,2,6,12};
+            for(int f=0;f<4;++f) {
+                for(int i=0;i<15;++i) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                    const int pos=i<5?0:displacement[f];
+                    unsigned h=unsigned(x+256-pos+257*y+65537*i)*0x7feb352du;
+                    auto v=uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+                    // For a +6 forward shift the search never reads the
+                    // rightmost 6 columns of the prior center. Corrupt them
+                    // after the previous interval to isolate reverse rejection.
+                    if(corrupt && i==7 && f==3 && x>=18 && x<24)
+                        source.frames[1-source.index][i][32*y+x]^=255;
+                    source.current()[i][32*y+x]=v;
+                }
+                auto p=camera.advance(source,1+33.*f,&audit);
+                if(f<3 && p.packed()) throw std::runtime_error("Premature ramp fill");
+                if(f==3 && !corrupt) {
+                    if(p.packed()!=0x2ffe0u || audit.accel[A::TimedWins]!=1)
+                        throw std::runtime_error("Acceleration recovery missing");
+                    for(int i=0;i<15;++i) if(camera.shifts[i]!=camera.encode(i<5?0.f:3.f,0))
+                        throw std::runtime_error("Ramp changed current motion");
+                }
+                if(f==3 && corrupt && (p.packed() || audit.accel[A::BackPassed]!=9))
+                    throw std::runtime_error("Acceleration failed reverse veto");
+            }
+            if(camera.advance(source,900,&audit).packed() || camera.older_dt)
+                throw std::runtime_error("Stale acceleration");
+        }
+    }
+    // Exact perspective yaw + roll in patch units, plus a fixed HUD,
+    // too much occlusion, a direction reversal and a broken time history.
+    {
+        using A=slipstream::MotionAudit;
+        using Camera=slipstream::Camera;
+        for(int mode=0;mode<5;++mode) {
+            Camera c;
+            c.tracking=c.acceleration=c.perspective=true;
+            slipstream::Predictor input;
+            A counts{};
+            for(int f=0;f<=3;++f) {
+                for(int i=0;i<15;++i) {
+                    const int u=i%5-2,v=i/5-1;
+                    const bool held=(mode==1 && i<4) || (mode==2 && i<5);
+                    const int sx=held?0:mode==4?4:2+u*u-2*v,sy=held||mode==4?0:u*v+2*u;
+                    const int step=mode==3 && f>=2?2-f:f;
+                    for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                        unsigned h=unsigned(256+x-step*sx+257*(256+y-step*sy)+65537*i)*0x7feb352du;
+                        input.current()[i][32*y+x]=uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+                    }
+                }
+                auto result=c.advance(input,1+33.*f,&counts);
+                if(f<2 || mode==2 || (mode==3 && f==2)) {
+                    if(result.packed()) throw std::runtime_error("Unsafe perspective prediction");
+                    continue;
+                }
+                if(mode==4) {
+                    if(result.packed()!=0xffffu || c.perspective_mask || counts.lens[A::Eligible])
+                        throw std::runtime_error("Changed ordinary pan");
+                    continue;
+                }
+                // Region 12 is the stationary center of rotation.
+                unsigned mask=mode==1?0x6ff0u:0x6fffu;
+                if(result.packed()!=(0x28000u|mask) || c.perspective_mask!=mask)
+                    throw std::runtime_error("Perspective support mode="+std::to_string(mode)+" mask="+
+                        std::to_string(c.perspective_mask)+" ordinary="+std::to_string(c.base_support));
+                for(int i=0;i<15;++i) {
+                    const int u=i%5-2,v=i/5-1;
+                    const float step=mode==3?-.5f:.5f;
+                    if(c.shifts[i]!=((mask&(1u<<i))?Camera::encode(step*(2+u*u-2*v),step*(u*v+2*u)):0))
+                        throw std::runtime_error("Perspective shift mismatch");
+                }
+            }
+            if(mode==1) {
+                const auto before=c.prior;
+                input.current()[7].fill(0);
+                c.searched=c.verified_bits=0;
+                if(c.perspective_support(c.prior,before,input,1-input.index,0,&counts))
+                    throw std::runtime_error("Perspective accepted disocclusion");
+            }
+            if(c.advance(input,600,&counts).packed() || c.perspective_mask)
+                throw std::runtime_error("Perspective stale history");
+        }
+    }
+    // Load 24 uses a fixed top row and the quantized center shifts below.
+    // Compare every shader constant, including zero shifts under the HUD.
+    {
+        using A=slipstream::MotionAudit;
+        using Camera=slipstream::Camera;
+        Camera c;
+        c.tracking=c.acceleration=c.perspective=true;
+        slipstream::Predictor input;
+        A audit{};
+        for(int f=0;f<5;++f) {
+            for(int i=0;i<15;++i) {
+                int u=i%5-2,v=i/5-1;
+                int dx=i<5?0:2+u*u-2*v+u,dy=i<5?0:u*v+2*u+v;
+                for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                    unsigned h=unsigned(x+256+dx*f+257*(y+256+dy*f)+65537*i)*0x7feb352du;
+                    input.current()[i][32*y+x]=uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+                }
+            }
+            auto p=c.advance(input,1+33.*f,&audit);
+            if(f<2) continue;
+            if(p.packed()!=0x2ffe0u || !c.perspective_mask)
+                throw std::runtime_error("Unexpected load 24 coverage");
+            for(int i=0;i<15;++i) {
+                int u=i%5-2,v=i/5-1;
+                auto expected=i<5?0u:Camera::encode(-.5f*(2+u*u-2*v+u),-.5f*(u*v+2*u+v));
+                if(c.shifts[i]!=expected) throw std::runtime_error("Wrong load 24 displacement");
+            }
+        }
+        // Every possible 5x3 mask, including the two ends of each row.
+        for(unsigned mask=0;mask<32768;++mask) {
+            unsigned keep=0;
+            for(int i=0;i<15;++i) if(mask&(1u<<i)) {
+                int neighbors=0;
+                for(int j=0;j<15;++j)
+                    if((mask&(1u<<j)) && i!=j && std::abs(i%5-j%5)<=1 && std::abs(i/5-j/5)<=1)
+                        ++neighbors;
+                if(neighbors>=2) keep|=1u<<i;
+            }
+            if(Camera::neighborhood(mask)!=keep) throw std::runtime_error("Neighborhood wrap");
+        }
+        // Load 25. Keep the top row still, change speed on two interior
+        // tiles. Require both measured intervals and exact local shifts.
+        for(int test=0;test<5;++test) {
+            Camera d;
+            d.tracking=d.acceleration=d.perspective=true;
+            d.variable_depth=test!=1;
+            slipstream::Predictor guides;
+            for(int f=0;f<3;++f) {
+                std::array<unsigned,15> expected{};
+                for(int i=0;i<15;++i) {
+                    const int u=i%5-2,v=i/5-1;
+                    const int twice=i<5 || (test==2 && i==7)?0:i==6?4:i==8?3:2;
+                    const int dx=(2+u*u-2*v+u)*twice/2,dy=(u*v+2*u+v)*twice/2;
+                    const int t=test==3 && f==2?0:f;
+                    expected[i]=twice?Camera::encode(-.5f*dx,-.5f*dy):0;
+                    for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                        unsigned h=unsigned(x+256+dx*t+257*(y+256+dy*t)+65537*i)*0x7feb352du;
+                        guides.current()[i][32*y+x]=uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+                    }
+                }
+                auto result=d.advance(guides,test==4 && f==2?500:1+33.*f,nullptr);
+                if(!test && f==2) {
+                    if(result.packed()!=0x2ffe0u || d.depth_mask!=0x7fe0 || d.perspective_mask)
+                        throw std::runtime_error("Missing depth coverage "+std::to_string(result.packed()));
+                    for(int i=0;i<15;++i) if(expected[i]!=d.shifts[i])
+                        throw std::runtime_error("Depth shift mismatch");
+                } else if(result.packed() || d.depth_mask) throw std::runtime_error("Unsafe depth "+std::to_string(test));
+            }
+        }
+        const auto searches=audit.lens[A::Search];
+        if(!c.perspective_support(c.prior,c.prior,input,1-input.index,0,&audit) ||
+           searches!=audit.lens[A::Search] || audit.lens[A::Reused]!=10)
+            throw std::runtime_error("Repeated a completed inverse search");
+        // Vary apparent speed by depth while retaining the measured heading.
+        // This is diagnostic only, with no projection or acceptance change.
+        std::array<slipstream::Flow,15> depth{};
+        for(int i=0;i<15;i++) {
+            const float u=Camera::Lens::x(i),v=Camera::Lens::y(i);
+            const float k=(i==0 || i==14)?1.f:(i&1)?.60f:1.65f;
+            depth[i]={k*(3+u*u*.75f-2*v),k*(.75f*u*v+2*u),true,false};
+        }
+        if(Camera::perspective_fit(depth,depth,0x7fff) ||
+           Camera::perspective_fit(depth,depth,0x7fff,nullptr,true)!=0x7fff)
+            throw std::runtime_error("Depth diagnostic failed to isolate speed variation");
+        const auto saved=c.shifts;
+        c.probe_scale=true;
+        c.prior=depth;
+        c.searched=c.verified_bits=0;
+        if(c.perspective_support(depth,depth,input,1-input.index,0,&audit) ||
+           !audit.scaled[0] || c.shifts!=saved)
+            throw std::runtime_error("Depth observer changed a displayed shift");
+    }
     // Learned speeds must survive a short occlusion without applying the
     // hidden layer or inventing motion on the first sample of a crossing.
     {
@@ -992,6 +1195,12 @@ static void check_slipstream() {
                p.reserve_protected(0,UINT32_MAX,109,16.67) ||
                p.reserve_protected(0,0,109,33.33))
                 throw std::runtime_error("Invalid protected reservation");
+            if(p.retry_confirmation(0,UINT32_MAX,109,33.33,108.5)!=110 ||
+               p.retry_confirmation(0,UINT32_MAX,111,33.33,108.5) ||
+               p.retry_confirmation(0,UINT32_MAX,116,33.33,116) ||
+               p.retry_confirmation(0,UINT32_MAX-1,109,33.33,108.5) ||
+               p.retry_confirmation(0,UINT32_MAX,109,16.67,108.5))
+                throw std::runtime_error("Unsafe protected ID retry");
             if(!p.protect_real(33.34) || p.protect_real(16.66) || p.protect_real(41.67))
                 throw std::runtime_error("Wrong real protection cadence");
             p.pending=true;

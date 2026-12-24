@@ -72,6 +72,60 @@ class AsyncDuels(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(dict(s,tracks=counts))
 
+    def test_perspective_only_counts_verified_new_fields(self):
+        s=dict(samples=4,comparable=2,stable=22,stable_fields=2,phase_matches=0,
+               fused_guides=4,intervals=[1,0,1,0,2],region_loss=[8]+[0]*10+[22],
+               base_votes=[4]+[0]*15,votes=[3]+[0]*9+[1]+[0]*5,layer_fields=1,
+               tracks=[0]*7,acceleration=[0]*8,lens=[2,1,8,7,3,10,1],
+               observer_lens=[0]*7,lens_calls=[],lens_indices=[])
+        def check(**changes):
+            async_duel.check_camera_votes("dx12-framewarp-tracks-perspective",dict(
+                warp_tracks=True,warp_accel=True,warp_perspective=True,warp_fuse=True,
+                warp_phase=False,hybrid=dict(slip=dict(s,**changes))))
+        check()
+        for counts in ([2,1,8,7,2,10,1],[2,1,8,7,3,9,1],[2,1,8,7,3,10,0]):
+            with self.assertRaises(ValueError):
+                check(lens=counts)
+        with self.assertRaises(ValueError):
+            check(observer_lens=s["lens"],lens_indices=[0])
+        def depth(counts):
+            slip=dict(s,lens=[2,0,0,0,0,0,0],live_scaled=counts,depth_calls=[],depth_tags=[],
+                      scaled=[0]*4,rigid_peak=[0]*16,scaled_peak=[0]*16)
+            async_duel.check_camera_votes("dx12-framewarp-tracks-depth",dict(
+                warp_tracks=True,warp_accel=True,warp_perspective=True,warp_depth=True,
+                warp_fuse=True,warp_phase=False,hybrid=dict(slip=slip)))
+        depth([1,10,10,1])
+        for bad in ([1,10,11,1],[0,0,0,1],[1,16,10,1],[1,10,10,0]):
+            with self.assertRaises(ValueError):
+                depth(bad)
+
+    def test_acceleration_conserves_fields_and_polling(self):
+        s=dict(samples=6,comparable=4,stable=19,stable_fields=0,phase_matches=0,
+               fused_guides=6,intervals=[1,0,1,0,4],region_loss=[41]+[0]*10+[19],
+               base_votes=[6]+[0]*15,votes=[4]+[0]*9+[2]+[0]*5,layer_fields=2,
+               tracks=[1,5,0,0,0,0,0],acceleration=[3,18,20,2,21,20,1,1])
+        def check(slip,counts):
+            async_duel.check_camera_votes("dx12-framewarp-tracks-both",dict(warp_tracks=True,
+                warp_accel=True,warp_poll=True,poll_counts=counts,
+                warp_fuse=True,warp_phase=False,hybrid=dict(slip=slip)))
+        check(s,[6,5,1,0])
+        session=dict(warp_tracks=True,warp_accel=True,warp_fuse=True,warp_phase=False,warp_retry=True)
+        def retry(attempts,matches):
+            async_duel.check_camera_votes("dx12-framewarp-tracks-retry",dict(session,
+                hybrid=dict(slip=dict(s,prepared_fills=2,confirmation_retries=attempts,retry_matches=matches))))
+        retry(2,1)
+        for a,b in ((3,1),(1,2),(0,-1)):
+            with self.assertRaises(ValueError):
+                retry(a,b)
+        for i,v in ((0,5),(1,46),(3,1),(4,31),(5,19),(6,0),(7,2)):
+            a=s["acceleration"].copy()
+            a[i]=v
+            with self.assertRaises(ValueError):
+                check(dict(s,acceleration=a),[6,5,1,0])
+        for bad in ([1,1,0,1],[1,1,3,0],[0,0,0,0]):
+            with self.assertRaises(ValueError):
+                check(s,bad)
+
     def test_layer_recovery_needs_stable_evidence(self):
         s=dict(samples=3,comparable=2,phase_matches=0,fused_guides=3,
                base_votes=[1]+[0]*7+[1]+[0]*6+[1],votes=[1]+[0]*9+[1]+[0]*4+[1],

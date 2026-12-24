@@ -32,6 +32,8 @@ struct Dx12Hybrid {
         int last_real_slot=-1, prev_real_slot=-1;
     };
     std::unique_ptr<Slip> slip;
+    // Timed diagnostic only. Independent compact history never feeds a draw.
+    std::unique_ptr<Slip> witness;
     bool trim_proxy=false;
     uint64_t skipped_proxy_bytes=0;
     bool camera=false, camera_shadow=false, recover_motion=false, prime_motion=false;
@@ -70,6 +72,7 @@ struct Dx12Hybrid {
 #endif
         bool slow_prime=false, async_proxy=false, warm_motion=false, prime_motion=false;
         unsigned generation=0;
+        int opportunity=-1;
         double submitted=0, delta=0;
         int origin_x=0, origin_y=0, pair=-1;
     };
@@ -1033,7 +1036,7 @@ struct Dx12Hybrid {
         s.slow_prime=prepare_motion && slow_prime;
         s.prime_motion=prepare_motion && (prime_motion || s.slow_prime);
         s.warm_motion=prepare_motion && recover_motion && slip && (s.prime_motion || slip->budget.recovering());
-        if(slip && (!prepare_motion || (slip->budget.quiet>1 && !pack_graphics && !s.warm_motion))) gv.pad1=-1;
+        if(slip && !witness && (!prepare_motion || (slip->budget.quiet>1 && !pack_graphics && !s.warm_motion))) gv.pad1=-1;
         cmd->SetComputeRoot32BitConstants(2, 8, &gv, 0);
         auto base_gpu = srv->GetGPUDescriptorHandleForHeapStart();
         auto t0 = base_gpu; t0.ptr += si * (15 * i);

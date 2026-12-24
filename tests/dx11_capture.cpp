@@ -126,10 +126,10 @@ int wmain(int argc, wchar_t** argv) {
     ComPtr<ID3D11Texture2D> card;
     if (scroll) {
         D3D11_TEXTURE2D_DESC tex{};
-        tex.Width=w+1024; tex.Height=h; tex.Format=desc.BufferDesc.Format;
+        tex.Width=w+1024; tex.Height=h+(timed && (stress==24 || stress==25)?256:0); tex.Format=desc.BufferDesc.Format;
         tex.MipLevels=tex.ArraySize=tex.SampleDesc.Count=1;
-        std::vector<unsigned> pixels(size_t(tex.Width)*h);
-        for (int y=0;y<h;++y) for (int x=0;x<int(tex.Width);++x) {
+        std::vector<unsigned> pixels(size_t(tex.Width)*tex.Height);
+        for (int y=0;y<int(tex.Height);++y) for (int x=0;x<int(tex.Width);++x) {
             if(timed && stress==21) {
                 // A 14 px pan is 3.5 samples at the middle level. Several
                 // nonparallel waves wrap at 1024 px without a visible seam.
@@ -139,9 +139,9 @@ int wmain(int argc, wchar_t** argv) {
                 pixels[size_t(y)*tex.Width+x]=0xff000000u | (l<<16) | (l<<8) | l;
                 continue;
             }
-            if(timed && ((stress>=10 && stress<=20) || stress==22)) {
+            if(timed && ((stress>=10 && stress<=20) || stress==22 || stress==23 || stress==24 || stress==25)) {
                 // Seamless textured card shared by the motion tests.
-                unsigned key=unsigned((x&1023)+1024*y);
+                unsigned key=unsigned((x&1023)+1024*(stress>=24?(y&255):y));
                 key=(key^(key>>16))*0x7feb352du;
                 key=(key^(key>>15))*0x846ca68bu;
                 unsigned l=45+((key^(key>>16))&63)+((x/16+y/16)%2)*85;
@@ -262,10 +262,27 @@ int wmain(int argc, wchar_t** argv) {
                     } else if (flush && (i+1)%34==0) ctx->Flush();
                 }
                 ctx->CopyResource(buffer.Get(),scratch[0].Get());
-            } else if(timed && stress==22) {
+            } else if(timed && (stress==24 || stress==25)) {
+                // Sample a known yaw, roll and expansion field at the 15
+                // tile centers. The top row stays fixed under the HUD.
+                for(int row=0;row<3;++row) for(int col=0;col<5;++col) {
+                    const int u=col-2,v=row-1;
+                    // Two interior tiles have different apparent depths.
+                    const int twice=stress==25 && !v ? (u==-1?4:u==1?3:2) : 2;
+                    const UINT sx=row?((frame-1)*((2+u*u-2*v+u)*twice/2))&1023u:0;
+                    const UINT sy=row?((frame-1)*((u*v+2*u+v)*twice/2))&255u:0;
+                    const UINT l=col*w/5,t=row*h/3;
+                    const D3D11_BOX box{sx+l,sy+t,0,sx+UINT((col+1)*w/5),sy+UINT((row+1)*h/3),1};
+                    ctx->CopySubresourceRegion(buffer.Get(),0,l,t,0,card.Get(),0,&box);
+                }
+            } else if(timed && (stress==22 || stress==23)) {
                 // Both depth edges bend at the middle column. Each visible
                 // layer has a pair of tips without two straight neighbors.
-                const UINT a=((frame-1)*5)%1024,b=((frame-1)*12)%1024;
+                // Integral of periodic 2,4,6,8,6,4 and 8,12,16,20,16,12 ramps.
+                constexpr UINT farOffset[]={0,2,6,12,20,26},nearOffset[]={0,8,20,36,56,72};
+                const UINT index=frame-1;
+                const UINT a=(stress==22?index*5:(index/6)*30+farOffset[index%6])%1024;
+                const UINT b=(stress==22?index*12:(index/6)*84+nearOffset[index%6])%1024;
                 const UINT left=UINT(w)*2/5,top=UINT(h)*2/3;
                 const D3D11_BOX base{a,0,0,a+UINT(w),UINT(h),1};
                 const D3D11_BOX upper{b,0,0,b+left,top,1};

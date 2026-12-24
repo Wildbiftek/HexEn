@@ -1228,9 +1228,11 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
         result["bursts"]=burst_counts(visible)
     if dx and "slip" in h:
         slip=h["slip"]
-        shadow_camera=route in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow")
+        shadow_camera=route in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow","dx12-slip-camera-accel-shadow")
         if shadow_camera or route.startswith("dx12-framewarp"):
             result["camera_stats"]=camera_stats(slip,shadow=shadow_camera)
+            if session.get("warp_poll"):
+                result["poll_counts"]=session["poll_counts"]
         if shadow_camera and (slip["samples"]!=h["mapped"] or slip["calls"]):
             raise ValueError("Incomplete camera observation or unexpected shadow present")
         with path.with_suffix(".csv").open(encoding="utf-8-sig",newline="") as stream:
@@ -1240,7 +1242,7 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
             from scripts.presentation_audit import framewarp_audit
             with path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
                 result["dxgi_audit"]=framewarp_audit(session,csv.DictReader(stream),(lo,hi))
-        result["slip"]={k:v for k,v in slip.items() if k not in ("calls","layer_calls")}
+        result["slip"]={k:v for k,v in slip.items() if k not in ("calls","layer_calls","retry_calls","lens_indices","lens_calls","depth_tags","depth_calls")}
         result["low_grid"]={k:h.get(k,0) for k in ("low_swaps","low_restores","low_compares","low_checks")}
         result["slip"]["submitted"]=len(slip["calls"])
         if "degrade_transitions" in slip and duration>0:
@@ -1623,6 +1625,22 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                ("Capture clock only / equal steps only / both / verified extras",
                    lambda r:[r["camera_stats"]["clock"][k] for k in ("timed_only","equal_only","both","verified")]
                    if r.get("camera_stats",{}).get("clock") else None),
+               ("Protected confirmation retries / matched IDs",lambda r:[r["slip"][k] for k in
+                    ("confirmation_retries","retry_matches")] if "confirmation_retries" in r.get("slip",{}) else None),
+               ("Confirmed retry fills and refresh intervals",lambda r:r.get("dxgi_audit",{}).get("retry_fill")),
+               ("Perspective fits and reverse checks",lambda r:r.get("camera_stats",{}).get("lens")),
+               ("Observer perspective fits and reverse checks",lambda r:r.get("camera_stats",{}).get("observer_lens")),
+               ("Peak support with fixed and variable depth",lambda r:r.get("camera_stats",{}).get("depth_probe")),
+               ("Additional observer decisions",lambda r:r.get("dxgi_audit",{}).get("opportunities",{}).get("perspective_added")),
+               ("Variable depth verification",lambda r:r.get("camera_stats",{}).get("live_depth")),
+               ("Depth opportunity timing",lambda r:r.get("dxgi_audit",{}).get("opportunities",{}).get("depth")),
+               ("Depth fill spacing",lambda r:r.get("dxgi_audit",{}).get("depth_fill")),
+               ("Perspective fill spacing",lambda r:r.get("dxgi_audit",{}).get("perspective_fill")),
+               ("Observer-supported decisions",lambda r:r.get("dxgi_audit",{}).get("opportunities",{}).get("shadow_supported")),
+               ("Empty four-refresh intervals with observer support",lambda r:r.get("dxgi_audit",{}).get("opportunities",{}).get("empty_four_tick")),
+               ("Normal / short CPU waits / switches / failures",lambda r:r.get("poll_counts")),
+               ("Eligible triples / measured votes / fixed votes / groups / reverse checks / passed / measured wins / fixed wins",
+                    lambda r:r.get("slip",{}).get("acceleration")),
                ("Nominal duty samples",lambda r:r.get("slip",{}).get("nominal_samples")),
                ("Core cap backed off",lambda r:r.get("slip",{}).get("cap_backoff")),
                ("Dual regions / mature regions / mature fields / clusters / reverse checks / passed / recovered",

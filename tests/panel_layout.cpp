@@ -12,6 +12,26 @@
 
 namespace unified_panel {
 struct PanelProbe {
+    static void grab(OverlayControlPanel& p) {
+        POINT before{},after{},hidden{};
+        assert(GetCursorPos(&before));
+        HWND focus=GetForegroundWindow();
+        p.show(true);
+        assert(p.grab_bound_);
+        UpdateWindow(p.hwnd_);
+        POINT target=p.grab_point();
+        assert(ClientToScreen(p.hwnd_,&target));
+        SendMessageW(p.hwnd_,WM_HOTKEY,p.kGrab,0);
+        GetCursorPos(&after);
+        p.show(false);
+        SetCursorPos(before.x,before.y);
+        SendMessageW(p.hwnd_,WM_HOTKEY,p.kGrab,0);
+        GetCursorPos(&hidden);
+        assert(!p.grab_bound_ && hidden.x==before.x && hidden.y==before.y);
+        std::fprintf(stderr,"grab %ld,%ld => %ld,%ld expected %ld,%ld focus %d\n",before.x,before.y,after.x,after.y,target.x,target.y,focus==GetForegroundWindow());
+        assert(after.x==target.x && after.y==target.y && focus==GetForegroundWindow());
+        std::puts("Panel cursor, focus and hidden checks passed");
+    }
     static constexpr int base_w=666,base_h=338;
     static void geometry() {
         LensFeed gate;
@@ -717,6 +737,8 @@ struct PanelProbe {
         auto previous=SelectObject(dc,bmp);
         p.paint(dc);
         GdiFlush();
+        auto grab=p.grab_point();
+        assert(grab.x>0 && grab.x<w && grab.y>0 && grab.y<h && p.grab_safe(grab));
         if(p.dashboard()) {
             const auto* data=static_cast<const uint32_t*>(pixels);
             auto rail=[&](int x,int y) { assert((data[y*w+x]&0xffffff)==0x47535d); };
@@ -1118,6 +1140,7 @@ int wmain(int argc,wchar_t** argv) {
     t.width=2880;t.height=1800;t.fresh_hz=27;t.fps=58;t.hdr_active=true;
     t.arch_badge="Fixture";
     p.create(GetModuleHandleW(nullptr),presets,{{"b","Preset B"}},std::move(live),false);
+    if(argc==3 && std::wstring(argv[2])==L"--grab") PanelProbe::grab(p);
     if(argc==2) PanelProbe::logical_size(p);
     render("Dashboard");
     if(argc==2) {

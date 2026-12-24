@@ -3014,6 +3014,11 @@ struct OverlayState {
     std::atomic<bool> enabled{true};
     std::atomic<bool> overlay_visible{false};
     std::atomic<uint32_t> overlay_hides{0};
+    bool warp_accel=false,warp_poll=false,warp_audit=false;
+    bool warp_retry=false,warp_relief=false;
+    bool warp_perspective=false,warp_depth=false;
+    std::atomic<double> poll_reserve_until{0};
+    std::atomic<unsigned> poll_short_jobs{0},poll_normal_jobs{0},poll_switches{0},poll_failed{0};
     bool warp_fixed=false,warp_cap=false,warp_tracks=false,warp_nominal=false,warp_ring=false,trim_proxy=false,warp_phase=false,warp_fuse=false,warp_seed=false,warp_layers=false,warp_parallax=false;
     int warp_transfer=0;
     std::atomic<bool> should_capture{false};
@@ -5408,6 +5413,7 @@ struct AsyncTeacherRunner {
                 }
             } slip_cache;
             double p2_slip_ema_ms = 0.0;
+            slipstream::PollWindow poll_window;
             double full_work_ema_ms = 0.0;
             int ema_preset = -1;
             // A returning correction advances temporal history while the resident ION
@@ -5664,10 +5670,27 @@ struct AsyncTeacherRunner {
                     if (!returning) held_key.reset();
                     cached_frame_idle(cached_idle, repeat, hex, st);
                     if (!repeat) {
-                        const FramePower fp = frame_power(st, true);
+                        FramePower fp = frame_power(st, true);
+                        bool short_wait=false;
+                        if(st.warp_poll) {
+                            const bool before=poll_window.saving;
+                            const int hold=st.framewarp_power_hold.load(std::memory_order_relaxed);
+                            const bool eligible=hold==slipstream::PowerGate::Ceiling || hold==slipstream::PowerGate::Rearm;
+                            short_wait=poll_window.update(period_slack,full_work_ema_ms,
+                                source_time.started-source_time.queued,
+                                (st.warp_relief && !eligible) || !pair || ema_preset!=pidx || fp.override_poll_us>=0 || has_slack ||
+                                source_time.started<st.poll_reserve_until.load(std::memory_order_relaxed));
+                            if(before!=short_wait) ++st.poll_switches;
+                            if(short_wait) fp.override_poll_us=250;
+                        }
                         const bool interrupt_first=has_slack && st.rpc_polling_pass2_us<0 &&
                             (!st.soc_governor || st.use_preset_polling);
                         fp.activate(hex, pr, interrupt_first);
+                        if(st.warp_poll) {
+                            if(!short_wait) ++st.poll_normal_jobs;
+                            else if(hex.cur_active_poll_us==250) ++st.poll_short_jobs;
+                            else ++st.poll_failed;
+                        }
                         if (!interrupt_first && (st.slack_eco || st.soc_governor) && !st.sync_mode && !fp.poll) {
                             const int tp = st.thermal_guard.load(std::memory_order_relaxed)
                                 ? st.thermal_poll_us.load(std::memory_order_relaxed) : -1;
@@ -7319,7 +7342,9 @@ struct SessionTelemetry {
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
             {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy && !ran_player_sync},{"dx12_wide_refine",st.dx12_wide_refine},
-            {"dx12_warp",st.slip_mode},{"warp_phase",st.warp_phase},{"warp_fuse",st.warp_fuse},{"warp_seed",st.warp_seed},{"warp_fixed",st.warp_fixed},{"warp_cap",st.warp_cap},{"warp_nominal",st.warp_nominal},{"warp_tracks",st.warp_tracks},{"warp_ring",st.warp_ring},{"warp_layers",st.warp_layers},{"warp_parallax",st.warp_parallax},{"warp_transfer",st.warp_transfer},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},{"warp_reserve",st.warp_reserve},{"ground",st.ground},{"warp_cubic",st.warp_cubic},{"ground_clock",st.ground_clock},{"ground_fresh",st.ground_fresh},{"ground_recover",st.ground_recover},{"ground_room",st.ground_room},{"ground_advance",st.ground_advance},{"ground_guard",st.ground_guard},{"ground_taper",st.ground_taper},{"ground_coast",st.ground_coast},{"ground_steady",st.ground_steady},
+            {"dx12_warp",st.slip_mode},{"warp_phase",st.warp_phase},{"warp_fuse",st.warp_fuse},{"warp_seed",st.warp_seed},{"warp_fixed",st.warp_fixed},{"warp_cap",st.warp_cap},{"warp_nominal",st.warp_nominal},{"warp_depth",st.warp_depth},{"warp_perspective",st.warp_perspective},{"warp_retry",st.warp_retry},{"warp_relief",st.warp_relief},{"warp_audit",st.warp_audit},{"warp_accel",st.warp_accel},{"warp_poll",st.warp_poll},
+            {"poll_counts",{st.poll_normal_jobs.load(),st.poll_short_jobs.load(),st.poll_switches.load(),st.poll_failed.load()}},
+            {"warp_tracks",st.warp_tracks},{"warp_ring",st.warp_ring},{"warp_layers",st.warp_layers},{"warp_parallax",st.warp_parallax},{"warp_transfer",st.warp_transfer},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},{"warp_reserve",st.warp_reserve},{"ground",st.ground},{"warp_cubic",st.warp_cubic},{"ground_clock",st.ground_clock},{"ground_fresh",st.ground_fresh},{"ground_recover",st.ground_recover},{"ground_room",st.ground_room},{"ground_advance",st.ground_advance},{"ground_guard",st.ground_guard},{"ground_taper",st.ground_taper},{"ground_coast",st.ground_coast},{"ground_steady",st.ground_steady},
             {"identity_align_skip",st.identity_align_skip},{"slack_eco",st.slack_eco},{"align_cap_ms",st.align_cap_ms},{"force_pass1_slipstream",st.force_pass1_slipstream},
             {"predictive",st.predictive || hybrid.overlap_frames>0},{"long_backoff",st.long_backoff || hybrid.overlap_frames>0},
             {"all_slot_waits",st.all_slot_waits || hybrid.overlap_frames>0},
@@ -9039,6 +9064,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     ComPtr<Capture::IDirect3D11CaptureFrame> frame;
                     ComPtr<ID3D11Texture2D> src_tex;
                     Dx12Hybrid::Lease borrowed;
+                    HybridStats::Opportunity* opportunity_row=nullptr;
+                    auto mark_opportunity=[&](const char* why) {
+                        if(opportunity_row) opportunity_row->stage=why;
+                    };
                     // A cancelled checkout must not carry its split decision
                     // into a later frame that bypasses the scheduling hook.
                     if (dx12 && dx12->schedule) dx12->split_proxy=false;
@@ -9812,6 +9841,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     r->slip=std::make_unique<Dx12Hybrid::Slip>();
                                                     r->slip->field.refine=auto_warp && st.warp_phase;
                                                     r->slip->field.tracking=st.warp_tracks;
+                                                    r->slip->field.acceleration=st.warp_accel;
+                                                    // In an audit, only the independent observer can
+                                                    // use perspective votes. Its shifts never reach the GPU.
+                                                    r->slip->field.perspective=auto_warp && st.warp_perspective && !st.warp_audit;
+                                                    r->slip->field.variable_depth=r->slip->field.perspective && st.warp_depth;
+                                                    if(auto_warp && st.warp_audit) {
+                                                        r->witness=std::make_unique<Dx12Hybrid::Slip>();
+                                                        r->witness->field.tracking=r->witness->field.acceleration=true;
+                                                        r->witness->field.perspective=st.warp_perspective;
+                                                        r->witness->field.probe_scale=st.warp_perspective;
+                                                        r->witness->field.variable_depth=st.warp_depth;
+                                                    }
                                                     r->slip->field.depth=auto_warp && st.warp_layers;
                                                     r->slip->field.parallax=auto_warp && st.warp_parallax;
                                                     r->slip->fuse_alpha=(auto_warp && st.warp_fuse) || (r->camera && st.slip_mode==1);
@@ -10123,6 +10164,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 dx12.get(),g1_w,g1_h,g2_w,g2_h,td.Format,vk.get());
                                             gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
                                             gpu->transfer_low=dx12 && dx12->player_warp && st.warp_transfer && !st.proxy_stage;
+                                            gpu->transfer_on_hold=st.warp_relief;
                                             gpu->check_low=gpu->transfer_low && st.warp_transfer==2;
                                             if (overlap || st.hybrid_early || (vk && !st.vk_late)) gpu->enable_wake();
                                             hs.reason.clear();
@@ -10284,6 +10326,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     dx12->shared_input=st.sync_cycle ? (sync_id&1)!=0 : sync_input.shared;
                                 if(!gpu->capture(src_tex.Get(),t_frame0,capture_lead,&borrowed,captured_source_ms)) {
                                     close_winrt(frame);continue;
+                                }
+                                if(dx12 && dx12->witness) {
+                                    opportunity_row=&sess_tel.hybrid.opportunities.back();
+                                    if(dx12->bypass_warp) {
+                                        constexpr const char* reasons[]={"supply","telemetry","thermal","ceiling","rearm"};
+                                        unsigned k=unsigned(st.framewarp_power_hold.load());
+                                        mark_opportunity(k<5?reasons[k]:"power");
+                                    }
                                 }
                                 if (overlap || matched_route) {
                                     if(overlap) ++sess_tel.hybrid.overlap_frames;
@@ -11724,6 +11774,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (phr==S_OK && opaque_chain) ++sess_tel.opaque_frames;
                             if (phr==S_OK && st.capture_clock && gpu_frame && (dx12_chain || vk) && drain_end &&
                                 sess_tel.hybrid.capture_clock.size()<90000) {
+                                if(opportunity_row) opportunity_row->real=begin_call.QuadPart;
                                 sess_tel.hybrid.api_calls.push_back({begin_call.QuadPart,end_call.QuadPart});
                                 sess_tel.hybrid.capture_clock.push_back({ready_callback,drain_begin,drain_end,present_at});
                                 const auto& dt=pipe.display_time;
@@ -12000,15 +12051,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 auto& slip=*dx12->slip;
                                 auto& stats=sess_tel.hybrid;
                                 auto& slot=*borrowed.slot;
+                                mark_opportunity("lease");
                                 if(phr!=S_OK || slip.slot<0 || !proxy_eligible() ||
                                    &slot!=dx12->ring+slip.slot || captured_source_ms<=0) return;
                                 const double dt=captured_source_ms-slip.budget.previous_source;
                                 slip.budget.previous_source=captured_source_ms;
                                 double period=0,remaining=0;
+                                mark_opportunity("refresh");
                                 if(!query_dcomp_vblank(period,remaining)) return;
                                 const auto degrade_policy=st.degrade_policy();
                                 auto& window=slip.display;
                                 bool opportunity=true;
+                                auto window_reason=slipstream::DisplayWindow::Reason::Ready;
                                 UINT real_id=0;
                                 double fill_sync=0;
                                 if(st.warp_forecast) {
@@ -12042,6 +12096,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     window.submitted(submitted,tp1);
                                     real_id=submitted;
                                     ++stats.slip_window[size_t(reason)];
+                                    window_reason=reason;
                                     opportunity=reason==slipstream::DisplayWindow::Reason::Ready;
                                 }
                                 auto& budget=slip.budget;
@@ -12049,6 +12104,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(govern) {
                                     double stamp=st.power_sample_ms.load();
                                     double watts=stamp>0 && tp1-stamp<3000 ? st.live_soc_watts.load() : -1;
+                                    mark_opportunity("guard");
                                     if((dx12->player_warp || st.ground) && (st.live_ac!=1 || !(watts>0) ||
                                        period<8.2 || period>8.5 || (dx12->player_warp && !st.framewarp_enabled))) {
                                         slip.motion.reset();
@@ -12059,6 +12115,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     bool soft_power_ok=false;
                                     if(dx12->player_warp || st.ground) {
                                         slipstream::Governor::Hold hold_reason=slipstream::Governor::Ready;
+                                        mark_opportunity("power_check");
                                         const bool power_bad=slip.governor.power_gate.bypass(
                                             budget,st.live_ac,watts,stamp,tp1,hot,&hold_reason);
                                         st.framewarp_power_hold.store(int(hold_reason),std::memory_order_relaxed);
@@ -12081,23 +12138,29 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(!st.ground) st.slip_eco_until.store(budget.economy && (!budget.quiet || st.warp_adaptive)?tp1+100:0);
                                     else if(budget.quiet || !budget.economy) st.slip_eco_until.store(0);
                                     stats.slip_eco+=st.slip_eco_until.load()>tp1;
+                                    mark_opportunity("cooldown");
                                     if(budget.quiet) {
                                         ++stats.slip_quiet;
                                         if(!st.warp_adaptive || !budget.recovering()) slip.motion.reset();
                                         return;
                                     }
                                 }
+                                mark_opportunity("policy");
                                 if(degrade_policy!=slipstream::Governor::DegradePolicy::Off && !slip.last_decision.allow_fill) {
                                     if(slip.last_decision.mode==slipstream::Governor::Coast) slip.motion.reset();
                                     return;
                                 }
+                                mark_opportunity("priming");
                                 if(slot.slow_prime || (slot.prime_motion && window.rejoining)) return;
                                 if(!opportunity || !dx12->prepare_motion) {
+                                    constexpr const char* misses[]={"no_guide","cadence","pressure","feedback","warmup"};
+                                    mark_opportunity(window.rest?"rest":misses[unsigned(window_reason)]);
                                     slip.motion.reset();
                                     return;
                                 }
                                 const bool paced=dt>=1.85*period && dt<=60;
                                 // Do not wait for a first-frame guide during overload.
+                                mark_opportunity("interval");
                                 if(govern && !paced) return;
                                 const bool advance=st.ground_advance && window.ticks==4 && st.live_soc_watts.load()>=32;
                                 const double nominal_due=st.warp_forecast ? window.target(t_frame0,tp1,dt,st.ground,advance) :
@@ -12105,6 +12168,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     t_frame0+std::min(8.,period);
                                 double due=nominal_due-(st.quiet_present && window.ticks==4 ? .8 : 0.);
                                 const bool prefill=protected_flip && window.protect_real(dt);
+                                mark_opportunity("unprotected");
                                 if(fenced && !prefill) return;
                                 if(prefill) due=std::min(due,tp1+1.95*period);
 #ifdef HEXEN_SCANOUT_LAB
@@ -12122,9 +12186,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     DWORD r=WaitForSingleObject(wgc.signal->handle,ms);
                                     if(r==WAIT_TIMEOUT) return false;
                                     if(r==WAIT_OBJECT_0) SetEvent(wgc.signal->handle);
-                                    ++stats.slip_source;
+                                    mark_opportunity("new_source"); ++stats.slip_source;
                                     return true;
                                 };
+                                mark_opportunity("proxy");
                                 if(newer(0)) return;
                                 slipstream::Prediction prediction{};
                                 bool scored=false;
@@ -12135,12 +12200,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(proxy_eligible() && gpu->last<gpu->sampled_at) prepare_proxy(false,&slot);
                                     prediction=sess_enabled ? stats.measure_motion(*dx12,slot,captured_source_ms)
                                                             : dx12->read_motion(slot,captured_source_ms);
+                                    mark_opportunity("motion");
                                     const bool missing_hold=dx12->player_warp && prediction.packed() && !dx12->can_hold();
-                                    if(missing_hold) ++stats.missing_hold;
+                                    if(opportunity_row) opportunity_row->live=prediction.packed()?int(prediction.support):0;
+                                    if(missing_hold) { mark_opportunity("hud_history"); ++stats.missing_hold; }
                                     if(missing_hold || (st.warp_forecast && prediction.packed() && prediction.support<10)) {
                                         ++stats.slip_quality;
                                         prediction.mask=0;
                                     }
+                                    if(prediction.packed()) mark_opportunity("real_fence");
+                                    if(st.warp_poll && prediction.packed())
+                                        st.poll_reserve_until.store(now_ms()+135.,std::memory_order_relaxed);
                                     if(st.warp_forecast) window.motion_result(prediction.packed()!=0);
                                     scored=true;
                                 };
@@ -12150,7 +12220,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         DWORD(std::max(0.,due-now_ms())));
                                     if(status==WAIT_OBJECT_0) {
                                         SetEvent(events[0]);
-                                        ++stats.slip_source;
+                                        mark_opportunity("new_source"); ++stats.slip_source;
                                         return;
                                     }
                                     if(status==WAIT_OBJECT_0+1) prepare_proxy(false,&slot);
@@ -12174,7 +12244,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         DWORD(std::max(0.,due-now_ms())));
                                     if(status==WAIT_OBJECT_0) {
                                         SetEvent(events[0]);
-                                        ++stats.slip_source;
+                                        mark_opportunity("new_source"); ++stats.slip_source;
                                         return;
                                     }
                                     if(status!=WAIT_OBJECT_0+1 || dx12->retired()<slot.done) {
@@ -12199,6 +12269,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(st.slip_mode==1) return;
                                 bool precise=st.quiet_present || (st.ground_clock && (window.ticks==2 || advance));
                                 if(prefill) {
+                                    mark_opportunity("early_slot");
                                     if(!admission.try_redraw()) { ++stats.late_slots; return; }
                                     // Start drawing now. Only presentation waits for confirmation.
                                     due=std::min(due,now_ms());
@@ -12217,6 +12288,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(left>0) {
                                         LARGE_INTEGER when{};
                                         when.QuadPart=-std::max<LONGLONG>(1,LONGLONG(left*10000));
+                                        mark_opportunity("timer");
                                         if(!timer || !SetWaitableTimer(timer,&when,0,nullptr,nullptr,FALSE)) {
                                             ++stats.slip_busy;
                                             return false;
@@ -12228,7 +12300,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             CancelWaitableTimer(timer);
                                             if(outcome==WAIT_OBJECT_0) {
                                                 SetEvent(handles[0]);
-                                                ++stats.slip_source;
+                                                mark_opportunity("new_source"); ++stats.slip_source;
                                             } else ++stats.slip_busy;
                                             return false;
                                         }
@@ -12238,6 +12310,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(precise) {
                                     if(!wait_midpoint(due)) return;
                                 } else if(newer(DWORD(std::max(0.,due-now_ms())))) return;
+                                mark_opportunity("real_fence");
                                 if(merge && dx12->retired()<slot.done) {
                                     ++stats.slip_busy;
                                     if(govern) budget.missed();
@@ -12264,6 +12337,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             slip.governor.note_placement(g);
                                         if(st.ground_guard && slip.placement.cooldown) return;
                                     }
+                                    mark_opportunity("real_unconfirmed");
                                     if(!known || shown.PresentCount!=real_id) {
                                         ++stats.slip_unconfirmed;
                                         bool reserved=known && st.warp_reserve && window.reserve(real_id,shown.PresentCount,now_ms());
@@ -12283,6 +12357,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         ++stats.reserved;
                                     }
                                 }
+                                mark_opportunity("draw_budget");
                                 if(st.ground || prefill) {
                                     const auto& field=slip.field;
                                     const bool uniform=field.uniform(prediction.packed());
@@ -12310,11 +12385,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         return;
                                     }
                                 }
-                                if(now_ms()>due+2.5 || !admission.try_redraw()) {
+                                mark_opportunity("late_or_busy");
+                                const bool late=now_ms()>due+2.5;
+                                if(late || !admission.try_redraw()) {
+                                    mark_opportunity(late?"deadline":"slot");
                                     ++stats.slip_busy;
                                     if(govern) budget.missed();
                                     return;
                                 }
+                                mark_opportunity("cancelled");
                                 if(newer(0) || !proxy_eligible() || st.stop || st.split_mode.load()!=0) return;
                                 auto power_blocked=[&] {
                                     // Power can change while waiting for the next refresh.
@@ -12334,13 +12413,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     return false;
                                 };
+                                mark_opportunity("power_final");
                                 if((st.ground_room || prefill || degrade_policy!=slipstream::Governor::DegradePolicy::Off) &&
                                    power_blocked()) return;
                                 const double confirm=prefill?window.next_confirmation(tp1,now_ms(),fill_sync):0;
+                                mark_opportunity("no_boundary");
                                 if(prefill && !(confirm>0 && confirm<=tp1+2*period)) {
                                     ++stats.late_slots;
                                     return;
                                 }
+                                bool recovered_id=false;
                                 dx12->fill(swapchain.Get(),slot,prediction.packed());
                                 if(prefill) {
                                     ++stats.prepared_fills;
@@ -12349,13 +12431,27 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     // by the next draw on the same queue.
                                     if(!wait_midpoint(confirm)) return;
                                     DXGI_FRAME_STATISTICS current{};
-                                    if(swapchain->GetFrameStatistics(&current)!=S_OK || current.PresentCount!=real_id)
-                                        return;
+                                    mark_opportunity("confirm");
+                                    if(swapchain->GetFrameStatistics(&current)!=S_OK) return;
+                                    if(current.PresentCount!=real_id) {
+                                        if(!st.warp_retry) return;
+                                        const double retry=window.retry_confirmation(real_id,current.PresentCount,now_ms(),dt,confirm);
+                                        if(!retry || power_blocked() || newer(0)) return;
+                                        ++stats.confirmation_retries;
+                                        if(!wait_midpoint(retry)) return;
+                                        mark_opportunity("retry");
+                                        if(swapchain->GetFrameStatistics(&current)!=S_OK || current.PresentCount!=real_id)
+                                            return;
+                                        ++stats.retry_matches;
+                                        recovered_id=true;
+                                    }
                                     const double at=now_ms();
                                     const double shown=window.present_time(qpc_to_ms(current.SyncQPCTime.QuadPart),
                                         period,current.SyncRefreshCount,current.PresentRefreshCount,at);
                                     const double cutoff=shown+period-1.; // leave 1 ms for DXGI admission
+                                    mark_opportunity("missed_boundary");
                                     if(!(shown>0 && at<cutoff)) return;
+                                    mark_opportunity("fill_fence");
                                     if(dx12->retired()<slot.done) {
                                         const auto fence=dx12->notify_draw(slot.done);
                                         if(!fence) return;
@@ -12365,6 +12461,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         if(status==WAIT_OBJECT_0) SetEvent(events[0]);
                                         if(status!=WAIT_OBJECT_0+1 || dx12->retired()<slot.done) return;
                                     }
+                                    mark_opportunity("final_veto");
                                     if(st.stop || !st.framewarp_enabled || !proxy_eligible() ||
                                        st.split_mode.load()!=0 || power_blocked() || newer(0) ||
                                        now_ms()>=std::min(cutoff,tp1+2.5*period)) return;
@@ -12372,11 +12469,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 } else ++stats.standard_fills;
                                 LARGE_INTEGER a{},b{};
                                 QueryPerformanceCounter(&a);
+                                mark_opportunity("present");
                                 const HRESULT result=swapchain->Present1(1,0,&present_params);
                                 QueryPerformanceCounter(&b);
                                 admission.presented();
                                 hr_check(result,"Slipstream Present");
                                 if(result==S_OK) {
+                                    if(opportunity_row) {
+                                        opportunity_row->fill=a.QuadPart;
+                                        mark_opportunity("submitted");
+                                    }
                                     budget.success();
                                     slip.governor.refusals=0;
                                     if(dx12->player_warp) st.last_warp_ms=now_ms();
@@ -12401,6 +12503,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     if(st.capture_clock && stats.slip_calls.size()<90000) {
                                         stats.slip_calls.push_back({a.QuadPart,b.QuadPart});
+                                        if(slip.field.perspective_mask) stats.lens_calls.push_back(a.QuadPart);
+                                        if(slip.field.depth_mask) stats.depth_calls.push_back(a.QuadPart);
+                                        if(recovered_id) stats.retry_calls.push_back(a.QuadPart);
                                         if(slip.field.used_layers) stats.layer_calls.push_back(a.QuadPart);
                                     }
                                 }
@@ -19781,6 +19886,8 @@ int wmain(int argc, wchar_t** argv) {
     AsyncVk::Shadow vk_shadow=AsyncVk::Off;
     AsyncVk::Trial vk_trial{};
     bool vk_predict_present=false,vk_refresh=false,vk_zero=false,vk_on12=false,vk_hint=false,vk_capture=false,vk_split_input=false,vk_ahead=false,vk_smooth=false,vk_admit=false,vk_trim=false,vk_clocks=false,vk_batch=false;
+    bool warp_accel=false,warp_poll=false,warp_audit=false,warp_perspective=false,warp_depth=false;
+    bool warp_retry=false,warp_relief=false;
     bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false,vk_verify=false,async_events=false,async_display_audit=false,warp_fixed=false,warp_cap=false,warp_tracks=false,warp_nominal=false,warp_ring=false,trim_proxy=false,warp_phase=false,warp_separate=false,warp_seed=false,warp_layers=false,warp_parallax=false;
     int warp_transfer=0;
     bool hybrid=false,hybrid_check=false,regional=true,hybrid_early=false,opaque_test=false,split_proxy=false,direct_wgc=false;
@@ -20454,6 +20561,13 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-warp-cap") warp_cap=warp_nominal=true;
             else if (arg == L"--dx12-warp-nominal") warp_nominal=true;
             else if (arg == L"--dx12-warp-tracks") warp_tracks=true;
+            else if (arg == L"--dx12-warp-accel") warp_accel=true;
+            else if (arg == L"--dx12-warp-retry") warp_retry=true;
+            else if (arg == L"--dx12-warp-relief") warp_relief=true;
+            else if (arg == L"--dx12-warp-perspective") warp_perspective=true;
+            else if (arg == L"--dx12-warp-depth") warp_depth=true;
+            else if (arg == L"--dx12-warp-audit") warp_audit=true;
+            else if (arg == L"--dx12-warp-poll") warp_poll=true;
             else if (arg == L"--dx12-warp-ring") warp_ring=true;
             else if (arg == L"--dx12-warp-layers") warp_layers=true;
             else if (arg == L"--dx12-warp-parallax") warp_layers=warp_parallax=true;
@@ -21511,6 +21625,24 @@ int wmain(int argc, wchar_t** argv) {
                           !async_events || session_seconds<=0 || session_seconds>90 || interactive_tray ||
                           st.output!=hexen::Output::Dx12))
             throw std::runtime_error("Track trial requires timed DX12 camera shadow or Auto");
+        if((warp_poll || warp_accel) && (!warp_tracks || warp_nominal ||
+            (warp_poll && (!st.framewarp_player || !st.use_preset_polling))))
+            throw std::runtime_error("Motion trials require timed tracks and automatic polling");
+        if(warp_audit && (!warp_accel || !st.framewarp_player || !async_display_audit || !warp_tracks))
+            throw std::runtime_error("Opportunity audit requires timed acceleration Auto and display audit");
+        if((warp_retry || warp_relief) && (!warp_accel || !st.framewarp_player || !async_display_audit ||
+           (warp_relief && (!warp_poll || !warp_transfer))))
+            throw std::runtime_error("Framewarp scheduling trials require timed acceleration and display audit");
+        st.warp_retry=warp_retry;
+        st.warp_relief=warp_relief;
+        if(warp_perspective && (!warp_accel || !st.framewarp_player || !async_display_audit || warp_separate))
+            throw std::runtime_error("Perspective trial requires timed Auto, acceleration, fused guides and display audit");
+        if(warp_depth && !warp_perspective) throw std::runtime_error("Depth requires a perspective trial");
+        st.warp_depth=warp_depth;
+        st.warp_perspective=warp_perspective;
+        st.warp_audit=warp_audit;
+        st.warp_accel=warp_accel;
+        st.warp_poll=warp_poll;
         st.warp_tracks=warp_tracks;
         st.warp_nominal=warp_nominal;
         st.warp_fixed=warp_fixed;
@@ -22213,6 +22345,7 @@ int wmain(int argc, wchar_t** argv) {
                      "         Ctrl+Alt+C          : Split / Cursor Wipe / Neural Loupe (Off/50/25/75/Cursor/Loupe)\n"
                      "         Ctrl+Alt+D          : Neural X-Ray View (Off / 4x Relighting Delta / AO-Bounce Heatmap)\n"
                      "         Ctrl+Alt+P          : Matched Before / After / Split lossless PNG snapshot\n"
+                     "         Ctrl+Alt+G          : Move cursor to visible panel\n"
                      "         Ctrl+Alt+N          : Collapse / Expand Corner Mini-Pill (244x28)\n"
                      "         Ctrl+Alt+H          : Toggle Highlight / White HUD Text Protection Guard\n"
                      "         Ctrl+Alt+A          : Toggle Auto-Cadence Preset Governor\n"

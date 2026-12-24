@@ -108,7 +108,7 @@ Both start at 100% strength with **Async**, **Quality**, **Local motion** and **
 
 - **Automatic PRISM `x64`/`x86` detection + Thermal SoC Guard** (automatically engages lock-free cooperative CPU sharing when an emulated game is active and runs Hexagon V81 Duty-Cycle / 60 Hz / 45 Hz thermal pacing under sustained load)
 
-Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during gameplay, **Ctrl+Alt+F8** to toggle Bypass, and **Ctrl+Alt+C** to cycle Split / Cursor Wipe / Neural Loupe. To pick a specific game window at launch, run `.\HexEn.ps1 --pick`.
+Press **Insert** (or **Ctrl+Alt+M**) to hide or show the control panel during gameplay, **Ctrl+Alt+G** to move the pointer onto it, **Ctrl+Alt+F8** to toggle Bypass, and **Ctrl+Alt+C** to cycle Split / Cursor Wipe / Neural Loupe. To pick a specific game window at launch, run `.\HexEn.ps1 --pick`.
 
 <a id="tray-mode"></a>
 ## Quiet tray mode
@@ -618,6 +618,7 @@ After restarting, match the tested settings and press **Ctrl+Alt+A** to enable A
 | Hotkey | Action |
 | :--- | :--- |
 | **`Insert`** / **`Ctrl+Alt+M`** | Show / Hide floating Control Panel *(click without losing game focus)* |
+| **`Ctrl+Alt+G`** | Move the pointer to the visible panel or mini-pill without clicking or taking focus. The shortcut is released when hidden and respects games that confine the pointer. |
 | **`Ctrl+Alt+N`** | Collapse / Expand compact **Corner Mini-Pill** (`244×28`) |
 | **`Ctrl+Alt+F5`** | Hot-swap live between **Preset B ↔ Preset A ↔ User `models\*` Bundles** |
 | **`Ctrl+Alt+F6`** | Lock to the foreground game window. Press again on that window to capture its monitor. |

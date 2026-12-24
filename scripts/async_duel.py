@@ -58,10 +58,50 @@ def check_camera_votes(mode,session):
     slip=session["hybrid"]["slip"]
     args=DX12_TRIALS[mode]
     phase="--dx12-warp-phase" in args
-    fuse="--dx12-warp-separate" not in args
+    fuse="--dx12-warp-separate" not in args and "--dx12-warp-shadow" not in args
     reverse="--dx12-warp-parallax" in args
     tracks="--dx12-warp-tracks" in args
     layers="--dx12-warp-layers" in args or reverse
+    if ("--dx12-warp-audit" in args)!=session.get("warp_audit",False):
+        raise ValueError("Wrong opportunity diagnostic")
+    perspective="--dx12-warp-perspective" in args
+    if perspective!=session.get("warp_perspective",False):
+        raise ValueError("Wrong perspective trial")
+    depth="--dx12-warp-depth" in args
+    if depth!=session.get("warp_depth",False):
+        raise ValueError("Wrong depth trial")
+    observer=session.get("warp_audit",False)
+    if ((not perspective or observer) and any(slip.get("lens",[])) or
+            (not perspective or not observer) and any(slip.get("observer_lens",[])) or
+            perspective and not {"lens","observer_lens","lens_indices","lens_calls"}<=slip.keys()):
+        raise ValueError("Mixed live and observer perspective state")
+    if (depth and not {"live_scaled","scaled","depth_calls","depth_tags"}<=slip.keys() or
+            (not depth or observer) and (any(slip.get("live_scaled",[])) or slip.get("depth_calls")) or
+            (not depth or not observer) and slip.get("depth_tags") or
+            depth and observer and len(slip["depth_tags"])!=slip["scaled"][-1]):
+        raise ValueError("Mixed live and observer depth state")
+    retry="--dx12-warp-retry" in args
+    relief="--dx12-warp-relief" in args
+    attempts=slip.get("confirmation_retries",0)
+    if (retry!=session.get("warp_retry",False) or relief!=session.get("warp_relief",False)
+            or (attempts and not retry) or not 0<=slip.get("retry_matches",0)<=attempts<=slip.get("prepared_fills",0)):
+        raise ValueError("Wrong protected confirmation policy")
+    if relief:
+        h=session["hybrid"]
+        check="--dx12-warp-transfer-check" in args
+        if (session.get("warp_transfer")!=(2 if check else 1)
+                or not 0<=h["low_restores"]<=h["low_swaps"]<=h["offers"]
+                or bool(h["low_checks"])!=check or (check and not h["low_swaps"])):
+            raise ValueError("Invalid power-hold handoff")
+    accel="--dx12-warp-accel" in args
+    poll="--dx12-warp-poll" in args
+    counts=session.get("poll_counts",[0]*4)
+    if (accel!=session.get("warp_accel",False) or poll!=session.get("warp_poll",False)
+            or len(counts)!=4 or any(type(i)!=int or i<0 for i in counts) or counts[3]
+            or bool(sum(counts[:2]))!=poll or counts[2]>sum(counts[:2])
+            or (accel and "acceleration" not in slip)
+            or (not accel and any(slip.get("acceleration",[])))):
+        raise ValueError("Unexpected acceleration or polling state")
     if (tracks!=session.get("warp_tracks",False) or
             ("--dx12-warp-fixed" in args)!=session.get("warp_fixed",False) or
             bool({"--dx12-warp-cap","--dx12-warp-fixed"}.intersection(args))!=session.get("warp_cap",False) or
@@ -75,6 +115,8 @@ def check_camera_votes(mode,session):
         raise ValueError("Unexpected camera configuration")
     n=slip["samples"]
     camera_stats(slip)
+    if tracks and slip["tracks"][-1]+sum(slip.get("acceleration",[])[-2:])+slip.get("lens",[0])[-1]+slip.get("live_scaled",[0])[-1]!=slip["layer_fields"]:
+        raise ValueError("Unattributed recovered field")
     old,new=slip["base_votes"],slip["votes"]
     if (len(old)!=16 or len(new)!=16 or sum(old)!=n or sum(new)!=n or
             any(x<0 for x in old+new) or
@@ -83,7 +125,7 @@ def check_camera_votes(mode,session):
             not 0<=sum(new[10:])<=slip["comparable"]<=n or
             not 0<=slip.get("seeded_accepted",0)<=slip.get("seeded",0)<=slip["comparable"] or
             not 0<=slip["phase_matches"]<=(15*n if phase else 0) or
-            not 0<=slip["fused_guides"]<=(n if fuse else 0) or
+            not 0<=slip["fused_guides"]<=(n if fuse or "--dx12-warp-shadow" in args else 0) or
             not 0<=slip.get("inverse_valid",0)<=slip.get("inverse_checks",0)<=(15*n if reverse else 0) or
             not 0<=slip.get("reverse_fields",0)<=(slip.get("layer_fields",0) if reverse else 0) or
             3*slip.get("reverse_fields",0)>slip.get("inverse_valid",0) or
@@ -373,9 +415,11 @@ def run(target, env, path, args, mode, power, shared=None):
         check_fenced_fills(h["slip"])
     if mode.startswith("dx12-slip-"):
         slip=h["slip"]
-        if mode in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow"):
+        if mode in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow","dx12-slip-camera-accel-shadow"):
+            if "--dx12-warp-tracks" in DX12_TRIALS[mode]:
+                check_camera_votes(mode,session)
             camera_stats(slip,shadow=True)
-        if mode in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow") and slip["samples"]!=h["mapped"]:
+        if mode in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow","dx12-slip-camera-accel-shadow") and slip["samples"]!=h["mapped"]:
             raise ValueError(f"Incomplete camera observation in {path.stem}")
         opportunities=sum(slip.get("window",[])) if "--dx12-warp-forecast" in DX12_TRIALS[mode] else 0
         if session.get("ground") and slip.get("governor"):
@@ -471,8 +515,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modes",nargs="+",choices=["vulkan","fragment","ahead","prime",*PICKUP_MODES,*CADENCE_MODES,"vulkan-eco",*DX12_MODES,"typed","typed-eco","staged","staged-late","shared-late"],default=["dx12","vulkan"])
     parser.add_argument("--seconds",type=int,default=15,choices=range(4,101))
-    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19,20,21,22),
-                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax. 20 inserts a 3+1 refresh delay once per second. 21 moves 3.5 middle-guide samples per frame. 22 tests stepped 5/12 px motion layers")
+    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25),
+                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax. 20 inserts a 3+1 refresh delay once per second. 21 moves 3.5 middle-guide samples per frame. 22 tests stepped 5/12 px motion layers. 23 accelerates both layers independently. 24 samples yaw, roll and zoom under a fixed HUD. 25 adds two local depth changes")
     parser.add_argument("--source-interval",type=int,default=1,choices=(1,2,3,4),
                         help="Generated DX11 producer refresh intervals per Present")
     parser.add_argument("--graphics",type=int,choices=(1,4,16),help="Add independent DX12 draws to the generated window test")
@@ -497,6 +541,13 @@ def main():
                         help="Predeclare four seconds for display-mode stabilization. Keep full traces.")
     parser.add_argument("--resize",action="store_true")
     args=parser.parse_args()
+    flags={flag for mode in args.modes for flag in DX12_TRIALS.get(mode,())}
+    if not args.display_audit and flags.intersection(("--dx12-warp-audit","--dx12-warp-retry","--dx12-warp-relief","--dx12-warp-perspective")):
+        parser.error("Framewarp scheduling trials require --display-audit")
+    if args.resize and "--dx12-warp-audit" in flags:
+        parser.error("The opportunity observer needs a continuous eligible capture size")
+    if args.pid and "--dx12-warp-relief" in flags and "--dx12-warp-transfer-check" in flags:
+        parser.error("Validate power-hold transfers with generated inputs")
     if args.warmup_seconds and args.seconds<13:
         parser.error("Four-second display warmup needs at least 13 seconds per trial")
     if args.load==20 and (args.source_interval!=2 or args.groups or args.pid):

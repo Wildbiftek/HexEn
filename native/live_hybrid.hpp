@@ -7,6 +7,17 @@
 // alone owns the immediate context and all resources in this object.
 #include "dx12_hybrid.hpp"
 struct HybridStats {
+    // Capture-thread ledger. A slot can be picked up after its opportunity
+    // closed. Bind by capture index, never by proximity to a display time.
+    struct Opportunity {
+        const char* stage="inactive";
+        int observed=-1,live=-1;
+        long long real=0,fill=0;
+        friend void to_json(Json& j,const Opportunity& o) {
+            j=Json::array({o.real,o.fill,o.observed,o.live,o.stage});
+        }
+    };
+    std::vector<Opportunity> opportunities;
     hexen::ProxyRouter::Stats balance;
     hexen::FinalDrawPolicy::Stats final_draw;
     hexen::SubmissionWindow::Stats window;
@@ -16,6 +27,7 @@ struct HybridStats {
     std::vector<std::array<double,4>> capture_clock;
     std::vector<std::array<long long,2>> api_calls;
     std::vector<std::array<long long,2>> slip_calls;
+    std::vector<long long> retry_calls;
     std::vector<long long> layer_calls;
     std::vector<std::array<int,2>> slip_sizes;
     std::vector<std::array<int,3>> player_layouts;
@@ -40,9 +52,12 @@ struct HybridStats {
         placement_bad+=g==slipstream::PlacementGuard::Uneven;
         placement_unknown+=g==slipstream::PlacementGuard::Unknown;
     }
-    slipstream::MotionAudit motion_audit{};
+    slipstream::MotionAudit motion_audit{},observer_audit{};
+    std::vector<int> lens_indices;
+    std::vector<long long> lens_calls,depth_calls;
+    std::vector<std::array<long long,2>> depth_tags; // source opportunity, observer completion QPC
     bool cap_backoff=false;
-    uint64_t nominal_samples=0;
+    uint64_t nominal_samples=0, confirmation_retries=0, retry_matches=0;
     uint64_t protected_slots=0,missing_hold=0;
     uint64_t low_swaps=0,low_restores=0,low_compares=0,low_checks=0;
     uint64_t inverse_checks=0,inverse_valid=0,reverse_fields=0;
@@ -193,7 +208,7 @@ struct HybridStats {
                 {"blits",blits},{"plain_draws",plain_draws},{"proxy_only",proxy_only},
                 {"phase_targets",phase_targets},{"phase_delayed",phase_delayed},{"phase_wait_ms",phase_wait_ms},
                 {"slip",{{"protected_reals",protected_reals},{"late_fences",late_fences},{"late_slots",late_slots},
-                         {"cap_backoff",cap_backoff},{"nominal_samples",nominal_samples},{"tracks",motion_audit.tracks},{"clock_probe",motion_audit.clock},{"region_loss",motion_audit.regions},{"intervals",motion_audit.intervals},{"protected_slots",protected_slots},{"missing_hold",missing_hold},{"prepared_fills",prepared_fills},{"confirmed_fills",confirmed_fills},{"standard_fills",standard_fills},{"layouts",player_layouts},{"sizes",slip_sizes},{"fused",slip_fused},{"calls",slip_calls},{"layer_calls",layer_calls},{"samples",slip_samples},{"supported",slip_supported},
+                         {"cap_backoff",cap_backoff},{"nominal_samples",nominal_samples},{"confirmation_retries",confirmation_retries},{"retry_matches",retry_matches},{"retry_calls",retry_calls},{"lens",motion_audit.lens},{"observer_lens",observer_audit.lens},{"rigid_peak",observer_audit.rigid_peak},{"scaled_peak",observer_audit.scaled_peak},{"scaled",observer_audit.scaled},{"live_scaled",motion_audit.scaled},{"depth_tags",depth_tags},{"depth_calls",depth_calls},{"lens_calls",lens_calls},{"lens_indices",lens_indices},{"acceleration",motion_audit.accel},{"tracks",motion_audit.tracks},{"clock_probe",motion_audit.clock},{"region_loss",motion_audit.regions},{"intervals",motion_audit.intervals},{"protected_slots",protected_slots},{"missing_hold",missing_hold},{"prepared_fills",prepared_fills},{"confirmed_fills",confirmed_fills},{"standard_fills",standard_fills},{"layouts",player_layouts},{"sizes",slip_sizes},{"fused",slip_fused},{"calls",slip_calls},{"layer_calls",layer_calls},{"samples",slip_samples},{"supported",slip_supported},
                          {"window",slip_window},{"pending",slip_pending},{"unconfirmed",slip_unconfirmed},{"reserved",reserved},{"reservation_veto",predictive_reject},{"governor",governor_bins},{"draw_cost_veto",cost_veto},{"bypassed",slip_bypass},{"quality_veto",slip_quality},
                          {"before_draw_end",slip_early},{"early_supported",slip_early_valid},{"avoided_wait",slip_saved_wait},
                          {"rejoined",rejoined},{"primed",primed},{"slow_samples",slow_samples},{"power_holds",power_holds},
@@ -209,7 +224,7 @@ struct HybridStats {
                          {"stable_fields",slip_stable_fields},{"layer_fields",slip_layer_fields},{"base_votes",slip_base_votes},{"comparable",slip_comparable},{"stationary",slip_stationary},
                          {"phase_matches",slip_restored},{"fused_guides",slip_fused_guides},
                          {"valid",slip_valid},{"moving",slip_changed},{"wide",slip_wide},{"stable",slip_stable}}},
-                {"api_calls",api_calls},{"capture_clock_ms",capture_clock},{"effect_clock_ms",effect_clock},{"early_selection_ms",early_selection_ms},{"governor_clock",governor_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
+                {"opportunities",opportunities},{"api_calls",api_calls},{"capture_clock_ms",capture_clock},{"effect_clock_ms",effect_clock},{"early_selection_ms",early_selection_ms},{"governor_clock",governor_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
                 {"staged_pairs",staged_pairs},{"staged_used",staged_used},
                 {"slot_prepared",slot_prepared},{"slot_offers",slot_offers},{"slot_work_ms",slot_work_ms},
                 {"submission",{{"checks",window.checks},{"pending",window.pending},{"hot",window.hot},
@@ -355,6 +370,10 @@ struct LiveHybrid {
         // WGC timestamps can lead the CPU clock. Preserve their relative
         // spacing for motion without claiming a negative capture latency.
         ring[dx->pending].motion_stamp=motion_stamp;
+        if(dx->witness) {
+            dx->ring[dx->pending].opportunity=int(stats.opportunities.size());
+            stats.opportunities.emplace_back();
+        }
         if(dx->split_proxy)
             dx->render(nullptr,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                        Alignment{},false,false,nullptr,nullptr,true);
@@ -387,7 +406,7 @@ struct LiveHybrid {
     const std::vector<float>* generated=nullptr;
     bool awaiting_settle=false;
     std::vector<float> first, second, check1, check2, tune_scratch;
-    bool transfer_low=false,check_low=false;
+    bool transfer_low=false,check_low=false,transfer_on_hold=false;
     int latest_slot=-1,reference_slot=-1;
     uint64_t reference_proxy=0;
     std::vector<float> low_oracle;
@@ -851,13 +870,17 @@ struct LiveHybrid {
 
     template<bool Guide=false>
     static void unpack(const void* data, size_t pitch, int w, int h, float* dest, bool& same,
-                       Dx12Hybrid::Slip* slip=nullptr,int offset=0) {
+                       Dx12Hybrid::Slip* slip=nullptr,int offset=0,Dx12Hybrid::Slip* mirror=nullptr) {
         for(int y=0;y<h;++y) {
             auto p=reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(data)+y*pitch);
             auto q=dest+size_t(y)*w*3;
-            auto block=[&](int x,uint8_t* alpha) {
+            auto block=[&](int x,uint8_t* alpha,uint8_t* other=nullptr) {
                 auto v=vld4q_f16(p+4*x);
-                if(alpha) vst1_u8(alpha,vqmovn_u16(vcvtq_u16_f16(v.val[3])));
+                if(alpha) {
+                    auto bytes=vqmovn_u16(vcvtq_u16_f16(v.val[3]));
+                    vst1_u8(alpha,bytes);
+                    if(other) vst1_u8(other,bytes);
+                }
                 for (int half = 0; half < 2; ++half) {
                     float32x4x3_t rgb;
                     for (int k = 0; k < 3; ++k)
@@ -878,7 +901,8 @@ struct LiveHybrid {
                 if(y+offset<288) {
                     for(int tile=0;tile<5;++tile) {
                         auto* row=slip->guide_row(y+offset,tile);
-                        for(int x=0;x<32;x+=8) block(tile*32+x,row+x);
+                        auto* other=mirror?mirror->guide_row(y+offset,tile):nullptr;
+                        for(int x=0;x<32;x+=8) block(tile*32+x,row+x,other?other+x:nullptr);
                     }
                     start=160;
                 }
@@ -908,7 +932,7 @@ struct LiveHybrid {
     void offer_first(std::vector<float>& pending) {
         if(reference_slot>=0) restore_first();
         if(transfer_low && latest_slot>=0 && first.size()==pending.size() &&
-           dx && dx->player_warp && dx->ring[latest_slot].proxy) {
+           dx && dx->player_warp && (!transfer_on_hold || dx->bypass_warp) && dx->ring[latest_slot].proxy) {
             reference_slot=latest_slot;
             reference_proxy=dx->ring[latest_slot].proxy;
             first.swap(pending);
@@ -1060,20 +1084,37 @@ struct LiveHybrid {
         bool ignore_low=false;
         bool& same_low=reference_slot>=0 ? ignore_low : same;
         auto high=static_cast<const BYTE*>(m.pData)+size_t(grid1_h)*m.RowPitch;
-        if(scoring && dx && dx->slip && dx->slip->fuse_alpha && dx->camera &&
-           scoring==&dx->ring[found-ring] && scoring->proxy && grid1_w>=160 && grid2_w>=160 &&
-           grid1_h>0 && grid1_h+grid2_h>=288) {
-            unpack<true>(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same_low,dx->slip.get());
-            unpack<true>(high,m.RowPitch,grid2_w,grid2_h,second.data(),same,dx->slip.get(),grid1_h);
-            dx->slip->unpacked_proxy=scoring->proxy;
-            if(seed) {
+        auto* witness=dx && found->motion_stamp>0?dx->witness.get():nullptr;
+        const bool fused=scoring && dx && dx->slip && dx->slip->fuse_alpha && dx->camera &&
+            scoring==&dx->ring[found-ring] && scoring->proxy;
+        if((fused || witness) && grid1_w>=160 && grid2_w>=160 && grid1_h>0 && grid1_h+grid2_h>=288) {
+            auto* dest=fused?dx->slip.get():witness;
+            auto* mirror=fused?witness:nullptr;
+            unpack<true>(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same_low,dest,0,mirror);
+            unpack<true>(high,m.RowPitch,grid2_w,grid2_h,second.data(),same,dest,grid1_h,mirror);
+            if(witness) {
+                const auto& current=dx->ring[found-ring];
+                auto& record=stats.opportunities.at(current.opportunity);
+                if(record.observed!=-1) throw std::runtime_error("Duplicate opportunity pickup");
+                auto pred=witness->field.advance(witness->motion,found->motion_stamp,
+                    witness->field.perspective?&stats.observer_audit:nullptr);
+                if(witness->field.perspective_mask) stats.lens_indices.push_back(current.opportunity);
+                if(witness->field.depth_mask) {
+                    LARGE_INTEGER done{};
+                    QueryPerformanceCounter(&done);
+                    stats.depth_tags.push_back({current.opportunity,done.QuadPart});
+                }
+                record.observed=pred.packed()?int(pred.support):0;
+            }
+            if(fused) dx->slip->unpacked_proxy=scoring->proxy;
+            if(seed && fused) {
                 const double start=Dx12QueueTrace::clock_ms();
                 dx->read_motion(*scoring,found->motion_stamp);
                 dx->slip->seed_left=2;
                 stats.slip_warm_ms+=Dx12QueueTrace::clock_ms()-start;
                 ++stats.slip_warm;
                 ++stats.slow_samples;
-            } else ++stats.slip_fused_guides;
+            } else if(fused) ++stats.slip_fused_guides;
         } else {
             if(has_first() && (!worker || verify))
                 unpack(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same_low);

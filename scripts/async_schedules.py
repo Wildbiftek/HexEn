@@ -27,6 +27,52 @@ def camera_stats(slip,shadow=False):
             raise ValueError("Inconsistent track support")
         out["tracks"]=dict(dual=dual,regions=regions,mature=mature,clusters=clusters,
                            checks=checks,passed=passed,recovered=recovered)
+    if "acceleration" in slip:
+        a=slip["acceleration"]
+        if "tracks" not in slip or len(a)!=8 or any(type(x)!=int or x<0 for x in a):
+            raise ValueError("Invalid acceleration counters")
+        triples,mt,ut,spatial,checks,passed,timed,fixed=a
+        wins=timed+fixed
+        if not (wins<=spatial<=triples<=pairs[-1] and max(mt,ut)<=15*triples and
+                10*spatial<=mt+ut and 10*spatial<=checks<=15*spatial and
+                10*wins<=passed<=checks and wins+recovered<=slip["layer_fields"]):
+            raise ValueError("Inconsistent acceleration support")
+        out["acceleration"]=dict(triples=triples,measured=mt,uniform=ut,spatial=spatial,
+                                 checks=checks,passed=passed,timed=timed,fixed=fixed)
+    for key in ("lens","observer_lens"):
+        if key not in slip:
+            continue
+        values=slip[key]
+        if len(values)!=7 or any(type(x)!=int or x<0 for x in values):
+            raise ValueError("Invalid perspective counts")
+        eligible,fit,search,matched,reused,verified,won=values
+        if not (won<=fit<=eligible and 10*fit<=search+reused<=15*fit and matched<=search and
+                matched<=verified<=matched+reused and verified>=10*won and
+                (key!="lens" or eligible<=pairs[-1]) and
+                (key!="observer_lens" or won==len(slip.get("lens_indices",[])))):
+            raise ValueError("Inconsistent perspective results")
+        out[key]=dict(eligible=eligible,fit=fit,search=search,matched=matched,reused=reused,verified=verified,won=won)
+    if "live_scaled" in slip:
+        counts=slip["live_scaled"]
+        if len(counts)!=4 or any(type(x)!=int or x<0 for x in counts):
+            raise ValueError("Invalid depth counts")
+        candidates,searched,passed,wins=counts
+        lens=out["lens"]
+        if not (wins<=candidates<=lens["eligible"]-lens["fit"] and passed<=searched<=15*candidates):
+            raise ValueError("Inconsistent depth results")
+        out["live_depth"]=dict(candidates=candidates,searched=searched,passed=passed,verified=wins)
+    if "scaled" in slip:
+        rigid,scaled,checks=slip["rigid_peak"],slip["scaled_peak"],slip["scaled"]
+        if (len(rigid)!=16 or len(scaled)!=16 or len(checks)!=4 or
+                any(type(x)!=int or x<0 for x in rigid+scaled+checks)):
+            raise ValueError("Invalid perspective observer histograms")
+        candidates,searched,passed,wins=checks
+        fit=out["observer_lens"]["fit"]
+        if (sum(rigid)!=out["observer_lens"]["eligible"] or sum(rigid[10:])<fit or
+                sum(scaled)+fit!=sum(rigid) or not wins<=candidates<=sum(scaled[10:]) or
+                not passed<=searched<=15*candidates):
+            raise ValueError("Inconsistent perspective observer histograms")
+        out["depth_probe"]=dict(rigid=rigid,scaled=scaled,candidates=candidates,verified=wins)
     if "clock_probe" in slip and shadow:
         c=slip["clock_probe"]
         if len(c)!=10 or any(type(x)!=int or x<0 for x in c):
@@ -53,6 +99,20 @@ DX12_TRIALS={
     "dx12-framewarp":("--framewarp-auto",),
     "dx12-framewarp-nominal":("--framewarp-auto","--dx12-warp-nominal"),
     "dx12-framewarp-compact":("--framewarp-auto",),
+    "dx12-framewarp-tracks-poll":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-poll"),
+    "dx12-framewarp-tracks-depth":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-perspective","--dx12-warp-depth"),
+    "dx12-framewarp-tracks-depth-audit":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-perspective","--dx12-warp-depth","--dx12-warp-audit"),
+    "dx12-framewarp-tracks-perspective":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-perspective"),
+    "dx12-framewarp-tracks-perspective-audit":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-perspective","--dx12-warp-audit"),
+    "dx12-framewarp-tracks-retry":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-retry"),
+    "dx12-framewarp-tracks-retry-audit":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-retry","--dx12-warp-audit"),
+    "dx12-framewarp-tracks-relief":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-poll","--dx12-warp-transfer","--dx12-warp-relief"),
+    "dx12-framewarp-tracks-relief-check":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-poll","--dx12-warp-transfer-check","--dx12-warp-relief"),
+    "dx12-framewarp-tracks-relief-audit":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-poll","--dx12-warp-transfer","--dx12-warp-relief","--dx12-warp-audit"),
+    "dx12-framewarp-tracks-audit":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-audit"),
+    "dx12-framewarp-tracks-accel":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel"),
+    "dx12-framewarp-tracks-both":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-accel","--dx12-warp-poll"),
+    "dx12-slip-camera-accel-shadow":("--dx12-grid-ring","--dx12-warp-shadow","--dx12-warp-camera","--dx12-warp-tracks","--dx12-warp-accel"),
     "dx12-framewarp-tracks":("--framewarp-auto","--dx12-warp-tracks"),
     "dx12-framewarp-tracks-eco":("--framewarp-auto","--dx12-warp-tracks"),
     "dx12-framewarp-tracks-irq":("--framewarp-auto","--dx12-warp-tracks","--rpc-polling-us","0","--rpc-polling-pass2-us","0"),

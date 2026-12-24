@@ -89,6 +89,99 @@ def audit(session, rows, window, pid=None, *, confirmed_out=None, flagged_out=No
                 long_gaps=long_gaps, adjacent_gaps_refreshes=dict(sorted(Counter(gaps.values()).items())))
 
 
+def opportunities(session, seen, window):
+    """Credit only a bound real/optional pair. Unmapped guides remain unknown."""
+    h=session["hybrid"]
+    records=h.get("opportunities",[])
+    real=[t for t,_ in h["api_calls"]]
+    fills=[t for t,_ in h["slip"]["calls"]]
+    if not records or any(len(row)!=5 for row in records):
+        raise ValueError("Missing opportunity records")
+    if ([a for a,_,_,_,_ in records if a]!=real or [b for _,b,_,_,_ in records if b]!=fills
+            or len(set(real+fills))!=len(real)+len(fills)):
+        raise ValueError("Opportunity identity mismatch")
+    stages,usable,live,missed=Counter(),Counter(),Counter(),Counter()
+    perspective=set(h["slip"].get("lens_indices",[]))
+    if (len(perspective)!=len(h["slip"].get("lens_indices",[])) or
+            any(type(i)!=int or not 0<=i<len(records) or records[i][2]<10 for i in perspective)):
+        raise ValueError("Unbound observer perspective prediction")
+    depth={}
+    for i,done in h["slip"].get("depth_tags",[]):
+        if (type(i)!=int or type(done)!=int or done<=0 or i in depth or i in perspective or
+                not 0<=i<len(records) or records[i][2]<10 or not session.get("warp_depth")):
+            raise ValueError("Unbound observer depth prediction")
+        depth[i]=done
+    # Bound the observer's finish against the same first-refresh-minus-1ms
+    # cutoff used by the 120 Hz player. SyncQPC timestamps refer to sync ticks,
+    # so only interpolate between two observed ticks in a continuous epoch.
+    clocks={}
+    if depth:
+        for e,start,_,_,_,_,hr,_,_,tick,qpc,_ in session["presentation_samples"]:
+            if not hr and tick and 0<qpc<=start:
+                clocks.setdefault(e,set()).add((tick,qpc))
+        clocks={e:sorted(samples) for e,samples in clocks.items()}
+    def readiness(e,t,done):
+        samples=clocks.get(e,[])
+        at=bisect.bisect_left(samples,(t+1,))
+        if not 0<at<len(samples):
+            return "unknown"
+        x,a=samples[at-1]
+        y,b=samples[at]
+        hz=session["qpc_frequency"]
+        if y-x>8 or not 8.2<=(b-a)*1000/((y-x)*hz)<=8.5:
+            return "unknown"
+        return "early" if done+hz/1000<a+(t+1-x)*(b-a)/(y-x) else "late"
+    recovered,empty,history=Counter(),Counter(),Counter()
+    timing={k:Counter() for k in ("early","late","unknown")}
+    added,available=Counter(),Counter()
+    unscored=confirmed=0
+    lo,hi=window
+    for i,(a,b,shadow,actual,why) in enumerate(records):
+        if (not why or type(shadow)!=int or type(actual)!=int or
+                min(shadow,actual)<-1 or max(shadow,actual)>15 or
+                (why=="submitted")!=bool(b) or (b and (actual<10 or not a or b<=a or
+                (i+1<len(records) and records[i+1][0] and b>=records[i+1][0])))):
+            raise ValueError("Inconsistent motion decision")
+        if not lo<=a<hi or not a:
+            continue
+        stages[why]+=1
+        unscored+=shadow<0
+        if actual>=10:
+            live[why]+=1
+        if b in seen and b:
+            confirmed+=1
+        if shadow<10:
+            continue
+        usable[why]+=1
+        if i in perspective:
+            added[why]+=1
+        if i in depth:
+            recovered[why]+=1
+        if b or i+1==len(records):
+            continue
+        other=records[i+1][0]
+        if a in seen and other in seen and lo<=other<hi:
+            e,j,t=seen[a]
+            f,k,u=seen[other]
+            if e==f and k==j+1 and u-t==4:
+                missed[why]+=1
+                if i in perspective:
+                    available[why]+=1
+                if i in depth and session.get("overlay_hides")==0:
+                    empty[why]+=1
+                    status=readiness(e,t,depth[i])
+                    timing[status][why]+=1
+                    # Three live samples are necessary for two intervals.
+                    # They do not guarantee comparable cadence or a free GPU.
+                    if status=="early" and i>=2 and all(lo<=r[0]<hi and r[3]>=0 for r in records[i-2:i+1]):
+                        history[why]+=1
+    return dict(all_frames=dict(stages),unmapped=unscored,shadow_supported=dict(usable),
+                depth=dict(added=dict(recovered),four_tick=dict(empty),early_three_live=dict(history),
+                           **{k:dict(v) for k,v in timing.items()}),
+                perspective_added=dict(added),perspective_empty=dict(available),
+                live_supported=dict(live),empty_four_tick=dict(missed),confirmed=confirmed)
+
+
 def framewarp_audit(session, rows, window):
     """Secondary DXGI evidence only. Never invent a PresentMon display time."""
     lo, hi = window
@@ -102,12 +195,39 @@ def framewarp_audit(session, rows, window):
     seen = {}
     dropped = set()
     result = audit(session, rows, window, confirmed_out=seen, flagged_out=dropped)
+    if session.get("warp_audit"):
+        result["opportunities"]=opportunities(session,seen,window)
     result["overlay_hides_session"] = session.get("overlay_hides")
     for name, calls in (("real", real), ("fill", fills)):
         ids = set(calls)
         result[name] = dict(calls=len(ids), confirmed=len(ids.intersection(seen)),
                             flagged=len(ids & dropped),
                             flagged_confirmed=len(ids.intersection(dropped, seen)))
+    lens=set()
+    if session.get("warp_perspective"):
+        tags=hybrid["slip"]["lens_calls"]
+        if (len(tags)>hybrid["slip"]["lens"][-1] or len(set(tags))!=len(tags)
+                or not set(tags).issubset(hybrid["slip"]["layer_calls"])):
+            raise ValueError("Unbound perspective fill")
+        lens=set(tags).intersection(fills)
+        result["perspective_fill"]=dict(calls=len(lens),confirmed=len(lens & seen.keys()))
+    depth=set()
+    if session.get("warp_depth"):
+        s=hybrid["slip"]
+        tags=s["depth_calls"]
+        if (len(tags)>s["live_scaled"][-1] or len(set(tags))!=len(tags) or
+                set(tags).intersection(s["lens_calls"]) or not set(tags).issubset(s["layer_calls"])):
+            raise ValueError("Unbound depth fill")
+        depth=set(tags).intersection(fills)
+        result["depth_fill"]=dict(calls=len(depth),confirmed=len(depth & seen.keys()))
+    retry=set()
+    if "retry_calls" in hybrid["slip"]:
+        tags=hybrid["slip"]["retry_calls"]
+        if (len(tags)>hybrid["slip"]["retry_matches"] or len(tags)!=len(set(tags))
+                or not set(tags).issubset(t for t,_ in hybrid["slip"]["calls"])):
+            raise ValueError("Invalid protected retry identity")
+        retry=set(tags).intersection(fills)
+        result["retry_fill"]=dict(calls=len(retry),confirmed=len(retry & seen.keys()))
     if "layer_calls" in hybrid["slip"]:
         tags=[a for a in hybrid["slip"]["layer_calls"] if lo<=a<hi]
         if len(set(tags))!=len(tags) or not set(tags).issubset(fills):
@@ -126,13 +246,28 @@ def framewarp_audit(session, rows, window):
     real_ids = set(real)
     positions = [i for i,a in enumerate(ordered) if a in real_ids]
     pairs = Counter()
+    recovered = Counter()
+    lens_pairs = Counter()
+    depth_pairs = Counter()
     for i,j in zip(positions, positions[1:]):
         if j == i+2:
             a,b,c = (r[2] for r in timeline[i:j+1])
             pairs[f"{b-a}+{c-b}"] += 1
+            if ordered[i+1] in depth:
+                depth_pairs[f"{b-a}+{c-b}"] += 1
+            if ordered[i+1] in lens:
+                lens_pairs[f"{b-a}+{c-b}"] += 1
+            if ordered[i+1] in retry:
+                recovered[f"{b-a}+{c-b}"] += 1
         elif j != i+1:
             raise ValueError("Multiple fills between real displays")
     if len(positions) >= 2:
+        if "depth_fill" in result:
+            result["depth_fill"]["pairs"]=dict(depth_pairs)
+        if "perspective_fill" in result:
+            result["perspective_fill"]["pairs"]=dict(lens_pairs)
+        if "retry_fill" in result:
+            result["retry_fill"]["pairs"]=dict(recovered)
         result["spacing"] = dict(intervals=len(positions)-1, pairs=dict(pairs),
                                  empty=len(positions)-1-sum(pairs.values()))
     return result
