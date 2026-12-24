@@ -1816,7 +1816,7 @@ struct AnyStudentEngine {
     std::vector<float> u_next_hi;
     overlay_extras::LastNpuInput last_sync_input;
     overlay_extras::WhitePointAnchorTracker sync_wp_tracker;
-    overlay_extras::WhitePointConfig sync_wp_cfg{};
+    overlay_extras::WhitePointConfig sync_wp_cfg{0, 100};
     int live_sync_wp_pct = 100;
     int foveated_preset = -1;
     foveated::Plan focus_plan{};
@@ -2573,7 +2573,7 @@ struct AnyStudentEngine {
         if(conditioned) nt.pass[0].publish(e1,S1.proxy,S1.proxy,out1,pool);
         double interp_ms = 0.0, lift2_ms = 0.0;
         const bool want_sub = (out_bridge_interp_ms != nullptr) || (out_bridge_lift2_ms != nullptr);
-        if (same_pair && can_reuse && !e1.has_custom_white_point()) {
+        if (same_pair && can_reuse) {
             u_proxy_hi.swap(S1.proxy);
             e2.lift_same_grid_pass2(S2, u_proxy_hi, out1, in2, pool,
                                     want_sub ? &interp_ms : nullptr, want_sub ? &lift2_ms : nullptr);
@@ -3098,7 +3098,7 @@ struct OverlayState {
     }
     std::atomic<bool> local_motion{true};
     std::atomic<int> surface_lock{1};      // 0=Off, 1=Balanced, 2=Strict (Async anti-detachment)
-    std::atomic<int> white_point_mode{0};  // 0=Off, 1=Auto Damped, 2=Manual
+    std::atomic<int> white_point_mode{1};  // 0=Off, 1=Auto Damped, 2=Manual
     std::atomic<int> white_point_pct{100}; // 70..150%
     std::atomic<int> live_wp_pct{100};
     float nr_style = 0.0f;                 // lab CLI [-0.08..+0.08]
@@ -5914,7 +5914,7 @@ struct AsyncTeacherRunner {
                         }
                         if (!partition_aborted) {
                             if(cond) first.publish(e1,local_p1,local_p1,out1,npu_pool);
-                            if (same_pair && direct && !legacy_br && !e1.has_custom_white_point()) {
+                            if (same_pair && direct && !legacy_br) {
                                 e2.lift_same_grid_pass2(S2, local_p1, out1, in2, npu_pool, &br_interp_ms, &br_lift2_ms,
                                                         cond ? &second : nullptr);
                             } else {
@@ -7377,7 +7377,7 @@ struct SessionTelemetry {
             {"quiet_worker",st.quiet_worker},{"quiet_present",st.quiet_present},
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
-            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy && !ran_player_sync},{"dx12_wide_refine",st.dx12_wide_refine},
+            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_wide_refine",st.dx12_wide_refine},
             {"dx12_warp",st.slip_mode},{"warp_phase",st.warp_phase},{"warp_fuse",st.warp_fuse},{"warp_seed",st.warp_seed},{"warp_fixed",st.warp_fixed},{"warp_cap",st.warp_cap},{"warp_nominal",st.warp_nominal},{"warp_depth",st.warp_depth},{"warp_perspective",st.warp_perspective},{"warp_retry",st.warp_retry},{"warp_relief",st.warp_relief},{"warp_audit",st.warp_audit},{"warp_accel",st.warp_accel},{"warp_poll",st.warp_poll},
             {"poll_counts",{st.poll_normal_jobs.load(),st.poll_short_jobs.load(),st.poll_switches.load(),st.poll_failed.load()}},
             {"warp_tracks",st.warp_tracks},{"warp_ring",st.warp_ring},{"warp_layers",st.warp_layers},{"warp_parallax",st.warp_parallax},{"warp_transfer",st.warp_transfer},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},{"warp_reserve",st.warp_reserve},{"ground",st.ground},{"warp_cubic",st.warp_cubic},{"ground_clock",st.ground_clock},{"ground_fresh",st.ground_fresh},{"ground_recover",st.ground_recover},{"ground_room",st.ground_room},{"ground_advance",st.ground_advance},{"ground_guard",st.ground_guard},{"ground_taper",st.ground_taper},{"ground_coast",st.ground_coast},{"ground_steady",st.ground_steady},
@@ -7591,7 +7591,7 @@ struct WorkerModel {
             !hex.unified_presets[manual].is_tile_ref && st.passes.load()==1 &&
             st.strength_pct.load()==100 && st.temporal.load()==.30f && !st.image.load().active() &&
             !st.hud_guard.load() && !st.record_samples.load() && st.pair_policy==hexen::PairPolicy::Auto &&
-            st.white_point_mode.load(std::memory_order_relaxed) == 0) {
+            st.white_point_mode.load(std::memory_order_relaxed) <= 1) {
             const double now=now_ms();
             choice=governor.choose({current_power(now),threads,sync ? st.deadline_hz.load() : 0,
                 st.max_npu_hz.load(),st.boost.load(),sync,hex.unified_presets[manual].is_2x,
@@ -8635,7 +8635,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 struct FrameConfigKey {
                     int w = 0, h = 0, preset = -1, family = -1, strength = -1, boost_idx = -1, split_x = -1, passes = -1;
                     int split_mode = 0, xray_mode = 0, cursor_qx = -1, cursor_qy = -1;
-                    int surface_lock = 1, wp_mode = 0, wp_pct = 100;
+                    int surface_lock = 1, wp_mode = 1, wp_pct = 100;
                     int hdr_white_nits = 240;
                     bool hdr_active = false;
                     bool native = false, sync = false, hud_guard = false, local_motion = false;
@@ -10630,7 +10630,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 const bool use_uma = compute && (st.dx12_uma_proxy || st.sync_shared || shared_sync);
                                                 const bool sync_draw = shared_sync || st.sync_draw;
                                                 const bool g2_only = use_uma && !shared_sync && !(overlap || st.adaptive_proxy);
-                                                const bool area=st.dx12_area_proxy && !matched_route;
+                                                const bool area=st.dx12_area_proxy && (!matched_route || !st.sync_verify);
                                                 const bool resident=player_route || st.sync_resident;
                                                 const bool need_cs = compute || area;
                                                 const bool slip=(auto_warp || st.slip_mode) && compute && overlap && direct_capture &&
@@ -21090,7 +21090,7 @@ int wmain(int argc, wchar_t** argv) {
     bool local_motion = true, has_motion_arg = false;
     int surface_lock = 1;
     bool has_surface_lock_arg = false;
-    int white_point_mode = 0;
+    int white_point_mode = 1;
     int white_point_pct = 100;
     bool has_wp_arg = false;
     int hdr_mode = 0;
@@ -22368,6 +22368,7 @@ int wmain(int argc, wchar_t** argv) {
         st.settle_repeats=settle_repeats;
         st.local_motion.store(local_motion);
         st.surface_lock.store(std::clamp(surface_lock, 0, 2));
+        if ((sync_verify || selftest || !replay_reference.empty()) && !has_wp_arg) white_point_mode = 0;
         st.white_point_mode.store(std::clamp(white_point_mode, 0, 2));
         st.white_point_pct.store(std::clamp(white_point_pct, 70, 150));
         st.live_wp_pct.store(white_point_mode == 2 ? std::clamp(white_point_pct, 70, 150) : 100);

@@ -579,7 +579,7 @@ struct Dx12Hybrid {
 #else
                                resolve ||
 #endif
-                               area_proxy || !cs || !direct || stats ||
+                               !cs || !direct || stats ||
                                final_ps || camera_ps || grid_pitch!=grid2_w*8u))
             throw std::runtime_error("Incompatible matched guide layout");
         if (stats && !cs) throw std::runtime_error("Missing adaptive compute shader");
@@ -1135,6 +1135,29 @@ struct Dx12Hybrid {
         }
         return false;
     }
+    void copy_compact_to_read(ID3D12GraphicsCommandList* cmd, Slot& s) {
+        if (adaptive_input) {
+            // The mapped UAV is still bound even when the shader
+            // takes the texture-only branch. Explicitly hand it
+            // to the copy in this same command list.
+            D3D12_RESOURCE_BARRIER to_copy{};
+            to_copy.Transition = {s.read.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_COPY_DEST};
+            cmd->ResourceBarrier(1, &to_copy);
+        }
+        auto from = location(s.compact.Get()), to = location(s.read.Get(), compact_w, compact_h, compact_pitch);
+        if ((trim_proxy || resident_guide) && grid1_w > 0 && grid1_w < grid2_w && (!camera || grid1_w >= 160)) {
+            // CPU unpack reads only valid pixels; skip right-edge padding beside grid 1.
+            const D3D12_BOX first{0, 0, 0, grid1_w, grid1_h, 1};
+            const D3D12_BOX second{0, grid1_h, 0, grid2_w, compact_h, 1};
+            cmd->CopyTextureRegion(&to, 0, 0, 0, &from, &first);
+            cmd->CopyTextureRegion(&to, 0, grid1_h, 0, &from, &second);
+            if (trim_proxy && grid1_w == 320 && grid1_h == 192 && grid2_w == 384 && grid2_h == 224)
+                skipped_proxy_bytes += uint64_t(compact_w - grid1_w) * grid1_h * 8;
+        } else {
+            cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+    }
     template <class Settings, class Pose>
     void dispatch_area_proxy(ID3D12GraphicsCommandList* cmd, UINT i, Settings params, Pose pose,
                              D3D12_RESOURCE_STATES final_compact_state) {
@@ -1147,6 +1170,7 @@ struct Dx12Hybrid {
         cmd->SetComputeRoot32BitConstants(0, 8, &params, 0);
         cmd->SetComputeRoot32BitConstants(1, 8, &pose, 0);
         auto gv = grid_view();
+        if (adaptive_input) gv.pad1 = shared_input ? 1 : 0;
         s.slow_prime=prepare_motion && slow_prime;
         s.prime_motion=prepare_motion && (prime_motion || s.slow_prime);
         s.warm_motion=prepare_motion && recover_motion && slip && (s.prime_motion || slip->budget.recovering());
@@ -1179,20 +1203,11 @@ struct Dx12Hybrid {
         cmd->Dispatch((compact_w + 7u) / 8u, (compact_h + 7u) / 8u, 1);
 
         tr(s.mid.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        if (uma_proxy) {
+        if (shared_input) {
             tr(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, final_compact_state);
         } else {
             tr(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            auto from = location(s.compact.Get()), to = location(s.read.Get(), compact_w, compact_h, compact_pitch);
-            if(trim_proxy && grid1_w==320 && grid1_h==192 && grid2_w==384 && grid2_h==224) {
-                // CPU unpack reads only valid pixels. Camera patches occupy
-                // x < 160, including all alpha samples spanning both grids.
-                const D3D12_BOX first{0,0,0,grid1_w,grid1_h,1};
-                const D3D12_BOX second{0,grid1_h,0,grid2_w,compact_h,1};
-                cmd->CopyTextureRegion(&to,0,0,0,&from,&first);
-                cmd->CopyTextureRegion(&to,0,grid1_h,0,&from,&second);
-                skipped_proxy_bytes+=uint64_t(compact_w-grid1_w)*grid1_h*8;
-            } else cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            copy_compact_to_read(cmd, s);
             tr(s.compact.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, final_compact_state);
         }
     }
@@ -1237,17 +1252,7 @@ struct Dx12Hybrid {
                 transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
             } else {
                 transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-                if (adaptive_input) {
-                    // The mapped UAV is still bound even when the shader
-                    // takes the texture-only branch. Explicitly hand it
-                    // to the copy in this same command list.
-                    D3D12_RESOURCE_BARRIER to_copy{};
-                    to_copy.Transition={s.read.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                        D3D12_RESOURCE_STATE_COPY_DEST};
-                    cmd->ResourceBarrier(1,&to_copy);
-                }
-                auto from=location(s.compact.Get()),to=location(s.read.Get(),compact_w,compact_h,compact_pitch);
-                cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                copy_compact_to_read(cmd, s);
                 transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
             }
         }
@@ -1732,7 +1737,7 @@ struct Dx12Hybrid {
             const uint64_t want_proxy = expected_proxy_serial ? expected_proxy_serial : serial;
             if (s.proxy != want_proxy)
                 throw std::runtime_error("DX12 stale proxy");
-            if (explicit_slot >= 0) ++serial;
+            ++serial;
         }
         if (trace) trace->mark(cmd,i,2);
         if (accepted && grid_ring) {

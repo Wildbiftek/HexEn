@@ -49,7 +49,7 @@ class TestVisualQualityFlickerPass(unittest.TestCase):
             "struct WhitePointConfig",
             "struct WhitePointAnchorTracker",
             "int surface_lock = 1;",
-            "int white_point_mode = 0;",
+            "int white_point_mode = 1;",
             "int white_point_pct = 100;",
             '"surface_lock"',
             '"white_point_mode"',

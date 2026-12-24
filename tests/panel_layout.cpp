@@ -802,7 +802,7 @@ int wmain(int argc,wchar_t** argv) {
     hooks.lens_feed=&feed;
     using Profile=overlay_extras::AppProfileEntry;
     auto profile=Profile::from_json(overlay_extras::Json::object());
-    assert(profile.local_motion && profile.surface_lock==1 && profile.white_point_mode==0 && profile.white_point_pct==100);
+    assert(profile.local_motion && profile.surface_lock==1 && profile.white_point_mode==1 && profile.white_point_pct==100);
     assert(!profile.history.family[0].enabled && profile.history.family[0].percent==25);
     profile.surface_lock=2;
     profile.white_point_mode=2;
@@ -812,7 +812,7 @@ int wmain(int argc,wchar_t** argv) {
     auto profile_rt=Profile::from_json(profile.to_json());
     assert(profile_rt.surface_lock==2 && profile_rt.white_point_mode==2 && profile_rt.white_point_pct==118);
     auto restored=profile_rt.history;
-    // WhitePointAnchorTracker stability, adaptation, and scene-cut snap
+    // WhitePointAnchorTracker stability, 1-frame flash suppression, 2-frame scene cut, and slew rate bound
     {
         overlay_extras::WhitePointAnchorTracker wp;
         constexpr int gw=64, gh=36;
@@ -820,7 +820,10 @@ int wmain(int argc,wchar_t** argv) {
         assert(std::fabs(wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{0,100},0.0) - 1.0f) < 1e-5f);
         assert(std::fabs(wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{2,120},16.0) - 1.20f) < 1e-5f);
         wp.reset();
-        // High-key bright frame -> snaps > 1.05 on first frame
+        // Neutral mid-key scene -> exact 1.000f
+        assert(std::fabs(wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},50.0) - 1.0f) < 1e-5f);
+        wp.reset();
+        // High-key bright frame -> snaps > 1.05 on first primed frame
         std::fill(px.begin(), px.end(), 0.96f);
         const float w_hi = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},100.0);
         assert(w_hi > 1.05f && w_hi <= 1.32f);
@@ -828,10 +831,33 @@ int wmain(int argc,wchar_t** argv) {
         std::fill(px.begin(), px.end(), 0.95f);
         const float w_hi2 = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},116.7);
         assert(w_hi2 == w_hi);
-        // Hard cut to dark scene (|dp50| > 0.22) -> instant snap < 0.95
+        // Single-frame flash/dark spike -> suppressed (0 delta!)
         std::fill(px.begin(), px.end(), 0.18f);
-        const float w_dark = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},133.3);
+        const float w_flash = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},133.3);
+        assert(w_flash == w_hi);
+        // Back to previous scene on next frame -> zero disturbance
+        std::fill(px.begin(), px.end(), 0.95f);
+        const float w_recover = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},150.0);
+        assert(w_recover == w_hi);
+        // 2-frame sustained dark scene cut -> ramps smoothly toward dark anchor (< 0.95 without 1-frame snap)
+        std::fill(px.begin(), px.end(), 0.18f);
+        float w_dark = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},166.7);
+        assert(w_dark == w_hi); // 1st cut frame held
+        for (int k = 2; k <= 25; ++k) {
+            const float prev_d = w_dark;
+            w_dark = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},166.7 + (k - 1) * 16.67);
+            assert(w_dark <= prev_d + 1e-6f);
+        }
         assert(w_dark < 0.95f && w_dark >= 0.78f);
+        // Slew rate during normal steady drift is bounded <= 0.08/s (+ float tol)
+        wp.reset();
+        std::fill(px.begin(), px.end(), 0.45f);
+        const float w0 = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},200.0);
+        std::fill(px.begin(), px.end(), 0.65f);
+        // Not a >0.22 p50 jump, shift p985 via bright pixels for moderate drift below scene-cut threshold
+        for (size_t i = 0; i < px.size(); i += 15) { px[i] = 0.99f; px[i+1] = 0.99f; px[i+2] = 0.99f; }
+        const float w1 = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},216.67);
+        assert(std::fabs(w1 - w0) <= 0.08f * (16.67f / 1000.0f) + 1e-5f);
     }
     // ElasticSyncController fit-streak & 90-frame miss cooldown
     {

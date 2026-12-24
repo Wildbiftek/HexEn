@@ -1933,6 +1933,80 @@ int main(int argc,char** argv) try {
                                      " nonfin=" + std::to_string(dir_nonfin));
         std::printf("area_dir_full check: cs_dir_diffs=%zu nonfin=%zu\n", cs_dir_diffs, dir_nonfin);
 
+        // Matched Sync (resident_guide=true) + Area Proxy + Adaptive UMA (shared=false vs true) HDR & SDR parity
+        {
+            auto compile_matched_cs = [&](bool uma) {
+                std::vector<D3D_SHADER_MACRO> defs{
+                    {"HEXEN_LIVE", "1"},
+                    {"HEXEN_MATCHED_GUIDE", "1"},
+                    {"HEXEN_DRAW_FIT", "1"},
+                    {"HEXEN_COMPUTE_PROXY", "1"},
+                    {"HEXEN_AREA_PROXY", "1"},
+                };
+                if (uma) {
+                    defs.push_back({"HEXEN_UMA_PROXY", "1"});
+                    defs.push_back({"HEXEN_ADAPT_INPUT", "1"});
+                }
+                defs.push_back({nullptr, nullptr});
+                ComPtr<ID3DBlob> code, err;
+                HRESULT hr = D3DCompile(shader_src.data(), shader_src.size(), nullptr, defs.data(), nullptr,
+                                        "csProxy", "cs_5_0", D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                                        0, &code, &err);
+                if (FAILED(hr) && err) throw std::runtime_error(static_cast<const char*>(err->GetBufferPointer()));
+                check(hr, "matched area cs compile");
+                return code;
+            };
+            auto vs_m = compile_custom(shader_src, "vs", "vs_5_0", false, true, false);
+            auto ps_m = compile_custom(shader_src, "ps", "ps_5_0", false, true, false);
+            auto cs_m = compile_matched_cs(true);
+
+            auto verify_matched_area = [&](DXGI_FORMAT t_fmt, ID3D11Texture2D* tex, int is_hdr, float w_val,
+                                           const std::vector<BYTE>& ref_bytes, UINT ref_pitch) {
+                Dx12Hybrid g(a.Get(), d.Get(), ctx.Get(), crop_w, crop_h, vs_m.Get(), ps_m.Get(), queue.Get(),
+                             false, false, cs_m.Get(), nullptr, nullptr, 320, 192, 384, 224,
+                             t_fmt, nullptr, true, false, false, false, mid_a.Get(), cs_m.Get(),
+                             nullptr, nullptr, true, true, false, false);
+                std::vector<BYTE> snap_false;
+                for (bool sh : {false, true, false}) {
+                    g.shared_input = sh;
+                    g.split_proxy = true;
+                    Dx12Hybrid::Lease lease;
+                    if (!g.begin(tex, ox, oy, &lease)) throw std::runtime_error("matched area begin failed");
+                    const UINT slot = UINT(g.pending);
+                    g.render(nullptr, Settings{int(crop_w), int(crop_h), int(crop_w), int(crop_h), 0, is_hdr, w_val, 0},
+                             Pose{}, false, false, nullptr, nullptr, true, nullptr, 0, 0, 0, nullptr, int(slot));
+                    check(lease.release(), "matched area lease");
+                    auto until = GetTickCount64() + 3000;
+                    while (g.retired() < g.serial && GetTickCount64() < until) Sleep(1);
+                    if (g.retired() < g.serial) throw std::runtime_error("matched area timeout");
+                    size_t row_diffs = 0, nonfin = 0;
+                    for (UINT y = 0; y < 416; ++y) {
+                        const UINT gw = y < 192 ? 320u : 384u;
+                        const auto* row = reinterpret_cast<const __fp16*>(g.ring[slot].mapped + size_t(y) * g.compact_pitch);
+                        for (UINT x = 0; x < gw * 4u; ++x)
+                            if (!std::isfinite(float(row[x]))) ++nonfin;
+                        if (std::memcmp(g.ring[slot].mapped + size_t(y) * g.compact_pitch,
+                                        ref_bytes.data() + size_t(y) * ref_pitch, gw * 8u))
+                            ++row_diffs;
+                        if (!snap_false.empty() && std::memcmp(g.ring[slot].mapped + size_t(y) * g.compact_pitch,
+                                                               snap_false.data() + size_t(y) * g.compact_pitch, gw * 8u))
+                            ++row_diffs;
+                    }
+                    if (row_diffs != 0 || nonfin != 0)
+                        throw std::runtime_error("Matched area adaptive check failed: sh=" + std::to_string(sh) +
+                                                 " diffs=" + std::to_string(row_diffs) + " nonfin=" + std::to_string(nonfin));
+                    if (snap_false.empty()) {
+                        snap_false.resize(size_t(g.compact_h) * g.compact_pitch);
+                        std::memcpy(snap_false.data(), g.ring[slot].mapped, snap_false.size());
+                    }
+                    g.pending = -1;
+                }
+            };
+            verify_matched_area(DXGI_FORMAT_R16G16B16A16_FLOAT, src_tex.Get(), 1, white, cs_bytes, area_pitch);
+            verify_matched_area(DXGI_FORMAT_B8G8R8A8_UNORM, sdr_tex.Get(), 0, 1.0f, sdr_cs, spitch);
+            std::printf("resident_area_adaptive check: hdr_diffs=0 sdr_diffs=0\n");
+        }
+
         // Compare a fill to independently addressing a completed FP16 draw.
         // Only the test build copies the presentation image for this oracle.
         if(cost_only) {

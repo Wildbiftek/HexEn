@@ -522,7 +522,7 @@ struct AppProfileEntry {
     bool hud_guard = false;
     bool local_motion = true;
     int surface_lock = 1;      // 0=Off, 1=Balanced, 2=Strict
-    int white_point_mode = 0;  // 0=Off, 1=Auto, 2=Manual
+    int white_point_mode = 1;  // 0=Off, 1=Auto, 2=Manual
     int white_point_pct = 100; // 70..150
     int hdr_mode = 0;          // 0=Auto (tracks Windows HDR), 1=ON (16-bit scRGB), 2=OFF (8-bit SDR)
     bool auto_preset = false;
@@ -586,7 +586,7 @@ struct AppProfileEntry {
         e.hud_guard = j.value("hud_guard", false);
         e.local_motion = j.value("local_motion", true);
         e.surface_lock = std::clamp(j.value("surface_lock", 1), 0, 2);
-        e.white_point_mode = std::clamp(j.value("white_point_mode", 0), 0, 2);
+        e.white_point_mode = std::clamp(j.value("white_point_mode", 1), 0, 2);
         e.white_point_pct = std::clamp(j.value("white_point_pct", 100), 70, 150);
         e.hdr_mode = parse_hdr_mode_json(j);
         e.history = HistoryPreferences::read(j);
@@ -956,7 +956,7 @@ enum class WhitePointMode : int {
 };
 
 struct WhitePointConfig {
-    int mode = 0;         // 0=Off (1.00x SDR standard), 1=Auto Damped Anchor, 2=Manual
+    int mode = 1;         // 0=Off (1.00x SDR standard), 1=Auto Damped Anchor, 2=Manual
     int manual_pct = 100; // 70..150% (100% = 1.00x)
     bool operator==(WhitePointConfig o) const { return mode == o.mode && manual_pct == o.manual_pct; }
 };
@@ -965,13 +965,19 @@ struct WhitePointAnchorTracker {
     float smoothed_wp = 1.0f;
     float prev_p50 = -1.0f;
     double last_eval_ms = -1.0;
+    double cut_settle_ms = 0.0;
     bool primed = false;
+    bool tracking_active = false;
+    int cut_streak = 0;
 
     void reset() {
         smoothed_wp = 1.0f;
         prev_p50 = -1.0f;
         last_eval_ms = -1.0;
+        cut_settle_ms = 0.0;
         primed = false;
+        tracking_active = false;
+        cut_streak = 0;
     }
 
     float evaluate(const float* proxy_rgb, int gw, int gh,
@@ -983,13 +989,16 @@ struct WhitePointAnchorTracker {
         }
         if (cfg.mode == int(WhitePointMode::Manual)) {
             smoothed_wp = std::clamp(float(cfg.manual_pct) * 0.01f, 0.70f, 1.50f);
+            cut_settle_ms = 0.0;
             primed = false;
+            tracking_active = false;
+            cut_streak = 0;
             return smoothed_wp;
         }
         if (!proxy_rgb || gw <= 0 || gh <= 0 || fit_w <= 0 || fit_h <= 0) {
             return smoothed_wp;
         }
-        // Sample interior active rectangle (ignoring outer 8% HUD/letterbox margins) at 2x2 stride.
+        // Sample every interior pixel (ignoring outer 8% HUD/letterbox margins) into 256 bins.
         const int mx = std::max(0, fit_w / 12);
         const int my = std::max(0, fit_h / 12);
         const int x0 = std::clamp(off_x + mx, 0, gw - 1);
@@ -997,15 +1006,15 @@ struct WhitePointAnchorTracker {
         const int y0 = std::clamp(off_y + my, 0, gh - 1);
         const int y1 = std::clamp(off_y + fit_h - my, y0 + 1, gh);
 
-        uint32_t hist[64]{};
+        uint32_t hist[256]{};
         uint32_t total = 0;
         uint32_t bright_cnt = 0;
-        for (int y = y0; y < y1; y += 2) {
+        for (int y = y0; y < y1; ++y) {
             const float* row = proxy_rgb + size_t(y) * size_t(gw) * 3;
-            for (int x = x0; x < x1; x += 2) {
+            for (int x = x0; x < x1; ++x) {
                 const float* p = row + size_t(x) * 3;
                 const float peak = std::max({p[0], p[1], p[2]});
-                const int bin = std::clamp(int(peak * 63.0f + 0.5f), 0, 63);
+                const int bin = std::clamp(int(peak * 255.0f + 0.5f), 0, 255);
                 ++hist[bin];
                 if (peak >= 0.88f) ++bright_cnt;
                 ++total;
@@ -1014,11 +1023,16 @@ struct WhitePointAnchorTracker {
         if (total == 0) return smoothed_wp;
 
         auto pct_bin = [&](double q) -> float {
-            const uint32_t target = std::max<uint32_t>(1u, uint32_t(std::ceil(q * double(total))));
+            const double target = q * double(total);
             uint32_t acc = 0;
-            for (int b = 0; b < 64; ++b) {
+            for (int b = 0; b < 256; ++b) {
+                const uint32_t prev_acc = acc;
                 acc += hist[b];
-                if (acc >= target) return float(b) / 63.0f;
+                if (double(acc) >= target) {
+                    const double frac = (hist[b] > 0) ? (target - double(prev_acc)) / double(hist[b]) : 0.0;
+                    const double interp = std::clamp(double(b) - 0.5 + frac, 0.0, 255.0);
+                    return float(interp / 255.0);
+                }
             }
             return 1.0f;
         };
@@ -1037,16 +1051,50 @@ struct WhitePointAnchorTracker {
             w_target = 1.0f + dark_blend * (dark_wp - 1.0f);
         }
 
-        const bool scene_cut = !primed || (prev_p50 >= 0.0f && std::fabs(p50 - prev_p50) > 0.22f);
-        if (scene_cut) {
+        if (!primed) {
             smoothed_wp = w_target;
+            prev_p50 = p50;
+            cut_settle_ms = 0.0;
             primed = true;
-        } else if (std::fabs(w_target - smoothed_wp) >= 0.022f) {
+            cut_streak = 0;
+            tracking_active = false;
+        } else {
             const double dt = (last_eval_ms > 0.0) ? std::clamp(now_ms_val - last_eval_ms, 1.0, 250.0) : 16.67;
-            const float alpha = 1.0f - std::exp(-float(dt) / 1200.0f);
-            smoothed_wp += alpha * (w_target - smoothed_wp);
+            const bool large_jump = (prev_p50 >= 0.0f && std::fabs(p50 - prev_p50) > 0.22f);
+            if (large_jump) {
+                ++cut_streak;
+                if (cut_streak >= 2) {
+                    cut_settle_ms = 500.0;
+                    prev_p50 = p50;
+                    tracking_active = false;
+                    cut_streak = 0;
+                }
+            } else {
+                cut_streak = 0;
+                prev_p50 = p50;
+            }
+            if (cut_streak == 1) {
+                // 1-frame flash/spike suppression: hold smoothed_wp and prev_p50 unchanged.
+            } else if (cut_settle_ms > 0.0) {
+                cut_settle_ms = std::max(0.0, cut_settle_ms - dt);
+                const float alpha = 1.0f - std::exp(-float(dt) / 180.0f);
+                const float raw_step = alpha * (w_target - smoothed_wp);
+                const float max_step = 1.20f * float(dt) * 0.001f;
+                smoothed_wp += std::clamp(raw_step, -max_step, max_step);
+                if (std::fabs(w_target - smoothed_wp) < 0.005f) cut_settle_ms = 0.0;
+            } else {
+                const float err = w_target - smoothed_wp;
+                const float abs_err = std::fabs(err);
+                if (!tracking_active && abs_err >= 0.012f) tracking_active = true;
+                else if (tracking_active && abs_err < 0.005f) tracking_active = false;
+                if (tracking_active) {
+                    const float alpha = 1.0f - std::exp(-float(dt) / 1600.0f);
+                    const float raw_step = alpha * err;
+                    const float max_step = 0.08f * float(dt) * 0.001f;
+                    smoothed_wp += std::clamp(raw_step, -max_step, max_step);
+                }
+            }
         }
-        prev_p50 = p50;
         last_eval_ms = now_ms_val;
         smoothed_wp = std::clamp(smoothed_wp, 0.75f, 1.35f);
         return smoothed_wp;
