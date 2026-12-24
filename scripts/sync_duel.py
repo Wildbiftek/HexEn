@@ -628,6 +628,8 @@ def run(args,target,env,power,path,mode):
         result["sync_cadence"]=session["sync_cadence"]
     if session.get("sync_overlap"):
         result["sync_overlap"]=session["sync_overlap"]
+    if session.get("sync_thermal"):
+        result["sync_thermal"]=session["sync_thermal"]
     if (mode=="matched" and result["matched"]!=result["frames"]) or (mode=="cpu" and result["matched"]):
         raise ValueError("Unexpected renderer or mismatched source")
     return result

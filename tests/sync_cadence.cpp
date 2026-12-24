@@ -110,5 +110,30 @@ int main() {
         assert(!lock.is_locked());
         assert(lock.stats().unlocks == 1);
     }
+
+    // 4. Step 4a Thermal Hot min_m=2 composition:
+    // (2,1) lock upgrades smoothly to (4,2) with zero unlock, and stays locked at (4,2).
+    {
+        CadenceLock lock;
+        double ts = 9000.0;
+        for (int i = 0; i < 9; ++i) {
+            ts += 16.6667;
+            auto d = lock.decide({ts}, 0, k120HzMs, 1);
+            lock.observe_work(11.0);
+        }
+        assert(lock.is_locked() && lock.locked_k() == 2 && lock.locked_m() == 1);
+        const uint64_t unlocks_before = lock.stats().unlocks;
+
+        ts += 16.6667;
+        auto du = lock.decide({ts}, 0, k120HzMs, 2);
+        assert(du.locked && du.k == 4 && du.m == 2 && du.sync_interval == 4 && du.action == CadenceLock::Action::Take);
+        assert(lock.stats().unlocks == unlocks_before);
+        ts += 16.6667;
+        auto ds = lock.decide({ts}, 0, k120HzMs, 2);
+        assert(ds.locked && ds.k == 4 && ds.m == 2 && ds.action == CadenceLock::Action::Skip);
+        ts += 16.6667;
+        auto dt = lock.decide({ts}, 0, k120HzMs, 2);
+        assert(dt.locked && dt.k == 4 && dt.m == 2 && dt.action == CadenceLock::Action::Take);
+    }
     return 0;
 }

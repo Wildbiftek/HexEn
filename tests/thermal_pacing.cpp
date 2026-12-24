@@ -74,5 +74,66 @@ int main() {
     assert(ag.evaluate(ladder, 1, true, 9.0, proc_ms, 5000.0, true) == -1);
     // Passing wall time with wait (33.3 ms > 16.5 ms) would falsely downshift to index 0:
     assert(ag.evaluate(ladder, 1, true, 9.0, 33.3, 10000.0, true) == 0);
+
+    // Step 4a AutoPresetGovernor: Hot in Sync steps down even when proc time <= 16.5 ms,
+    // refuses to step up when proc time is very low, and detects lighter presets.
+    assert(!AutoPresetGovernor::has_lighter_preset(ladder, 0));
+    assert(AutoPresetGovernor::has_lighter_preset(ladder, 1));
+    assert(AutoPresetGovernor::has_lighter_preset(ladder, 2));
+    ag.reset();
+    assert(ag.evaluate(ladder, 1, true, 8.0, 12.0, 2000.0, false, true) == 0); // Hot steps down
+    ag.reset();
+    assert(ag.evaluate(ladder, 0, true, 4.0, 8.0, 2000.0, true, true) == -1);  // Hot blocks step-up at lightest
+
+    // Step 4a SyncThermalPacer: Cool/Warm are inert; Hot prefers interrupt poll, Auto step-down,
+    // or integer 1/2 WGC stride on >= 40 FPS sources with hysteresis release >= 29 ms.
+    SyncThermalPacer pacer;
+    assert(!pacer.evaluate_capture(true, ThermalState::Cool, false, false).stride_active);
+    assert(!pacer.evaluate_capture(true, ThermalState::Warm, false, false).stride_active);
+
+    // Feed 60 FPS source timestamps (16.67 ms): 5 timestamps -> 4 intervals
+    for (int i = 0; i < 5; ++i) pacer.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
+    // Hot with Auto step-down available -> override_poll_us = 0, no frame stride
+    auto sd = pacer.evaluate_capture(true, ThermalState::Hot, true, false, 0);
+    assert(sd.override_poll_us == 0 && !sd.stride_active && !sd.skip_frame && sd.min_cadence_m == 1);
+
+    // Hot at 60 FPS without Auto step-down -> engages stride_active, first frame Take, then Skip/Take/Skip
+    sd = pacer.evaluate_capture(true, ThermalState::Hot, false, false, 0);
+    assert(sd.override_poll_us == 0 && sd.stride_active && !sd.skip_frame); // Take #1 on transition
+    sd = pacer.evaluate_capture(true, ThermalState::Hot, false, false, 0);
+    assert(sd.override_poll_us == 0 && sd.stride_active && sd.skip_frame);  // Skip
+    sd = pacer.evaluate_capture(true, ThermalState::Hot, false, false, 0);
+    assert(sd.override_poll_us == 0 && sd.stride_active && !sd.skip_frame); // Take
+    // Dropped WGC frame on Skip turns immediately into Take
+    sd = pacer.evaluate_capture(true, ThermalState::Hot, false, false, 1);
+    assert(sd.stride_active && !sd.skip_frame);
+    // With --sync-cadence active -> defers to CadenceLock via min_cadence_m=2
+    sd = pacer.evaluate_capture(true, ThermalState::Hot, false, true, 0);
+    assert(sd.override_poll_us == 0 && sd.stride_active && !sd.skip_frame && sd.min_cadence_m == 2);
+
+    // Hysteresis holds between 25 ms and 29 ms (~27 ms median)
+    SyncThermalPacer pacer_hyst;
+    for (int i = 0; i < 6; ++i) pacer_hyst.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
+    assert(pacer_hyst.evaluate_capture(true, ThermalState::Hot, false, false).stride_active);
+    double ts_h = 1100.0;
+    for (int i = 0; i < 16; ++i) {
+        ts_h += 27.0;
+        pacer_hyst.observe_source_stamps({ts_h}, ts_h);
+    }
+    assert(pacer_hyst.would_stride(false)); // stays engaged below 29 ms
+    for (int i = 0; i < 16; ++i) {
+        ts_h += 31.0;
+        pacer_hyst.observe_source_stamps({ts_h}, ts_h);
+    }
+    assert(!pacer_hyst.would_stride(false)); // releases once >= 29 ms
+
+    // Heavy 24-30 FPS game (33.33 ms): Hot uses interrupt poll (0 us) only, never 1/2 stride
+    SyncThermalPacer pacer_slow;
+    for (int i = 0; i < 6; ++i) pacer_slow.observe_source_stamps({2000.0 + i * 33.3333}, 2000.0 + i * 33.3333);
+    sd = pacer_slow.evaluate_capture(true, ThermalState::Hot, false, false);
+    assert(sd.override_poll_us == 0 && !sd.stride_active && !sd.skip_frame && sd.min_cadence_m == 1);
+
+    // action_enabled=false remains inert
+    assert(pacer.evaluate_capture(false, ThermalState::Hot, false, false).override_poll_us == -1);
     return 0;
 }

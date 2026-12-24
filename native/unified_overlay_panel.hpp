@@ -82,6 +82,8 @@ struct PanelTelemetry {
     bool current_app_pinned = false;
     std::string arch_badge;
     int thermal_state = 0; // 0=Cool, 1=Warm, 2=Hot
+    bool thermal_sync_mode = false;
+    bool thermal_stride_active = false;
     bool effective_share_cpu = false;
     int effective_white_point_pct = 100;
     bool hdr_active = false;
@@ -1424,7 +1426,7 @@ private:
             signature+="|"+std::to_string(int(tel.fresh_hz+.5))+"|"+std::to_string(int(tel.suppressed_pct*10+.5))+
                 "|"+std::to_string(tel.width)+"x"+std::to_string(tel.height)+
                 "|"+std::to_string(int(tel.sustained_tops*100+.5))+
-                "|"+tel.arch_badge+"|t"+std::to_string(tel.thermal_state)+"|es"+std::to_string(int(tel.effective_share_cpu));
+                "|"+tel.arch_badge+"|t"+std::to_string(tel.thermal_state)+"|ts"+std::to_string(int(tel.thermal_sync_mode))+"|tsd"+std::to_string(int(tel.thermal_stride_active))+"|es"+std::to_string(int(tel.effective_share_cpu));
         if (page_==BtnKind::Capture && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (page_==BtnKind::Capture && hooks_.get_stall && hooks_.get_stall()) signature+="|stall";
         if(hooks_.can_auto_output && !hooks_.can_auto_output()) signature+="|limited";
@@ -1724,7 +1726,7 @@ private:
                 std::string supply=tel.ac<0?"Power":tel.ac?"AC":"Battery";
                 if(tel.battery>=0) supply+=" "+std::to_string(tel.battery)+"%";
                 if(tel.thermal_state==1) supply+="  Warm";
-                else if(tel.thermal_state>=2) supply+="  Hot 45Hz";
+                else if(tel.thermal_state>=2) supply += tel.thermal_stride_active ? "  Hot 1/2" : (tel.thermal_sync_mode ? "  Hot Int" : "  Hot 45Hz");
                 reading(1,3,L"Power",supply,tel.thermal_state>=2?RGB(255,190,118):green);
                 reading(0,4,L"Source",std::to_string(tel.width)+" x "+std::to_string(tel.height),white);
                 std::string route=tel.is_dxgi?"DXGI":"WGC";

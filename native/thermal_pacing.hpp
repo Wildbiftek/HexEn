@@ -225,43 +225,62 @@ public:
         down_streak_ = 0;
     }
 
-    // Returns new preset index if a step should happen, or -1 if staying on cur_idx.
-    // For Sync mode, rolling_proc_ms must be processing time only (excluding queue/Present waits).
     template <class Preset>
-    int evaluate(const std::vector<Preset>& presets,
-                 int cur_idx, bool is_sync,
-                 double rolling_npu_ms, double rolling_proc_ms,
-                 double now_ms_val, bool ignore_time_gate = false) {
-        if (presets.size() < 2 || cur_idx < 0 || cur_idx >= int(presets.size())) return -1;
-        if (presets[size_t(cur_idx)].is_tile_ref) return -1;
-        if (rolling_npu_ms <= 0.1) return -1;
-        if (!ignore_time_gate) {
-            if (last_eval_ms_ > 0.0 && (now_ms_val - last_eval_ms_) < 1500.0) return -1;
-            last_eval_ms_ = now_ms_val;
-            if (last_step_ms_ > 0.0 && (now_ms_val - last_step_ms_) < 3000.0) return -1;
-        }
-
-        const bool want_2x = presets[size_t(cur_idx)].is_2x;
+    static std::vector<int> build_ladder(const std::vector<Preset>& presets, int cur_idx) {
         std::vector<int> ladder;
+        if (presets.size() < 2 || cur_idx < 0 || cur_idx >= int(presets.size())) return ladder;
+        if (presets[size_t(cur_idx)].is_tile_ref) return ladder;
+        const bool want_2x = presets[size_t(cur_idx)].is_2x;
         ladder.reserve(presets.size());
         for (int i = 0; i < int(presets.size()); ++i) {
             if (presets[size_t(i)].is_2x == want_2x && !presets[size_t(i)].is_tile_ref) ladder.push_back(i);
         }
-        if (ladder.size() < 2) return -1;
+        if (ladder.size() < 2) {
+            ladder.clear();
+            return ladder;
+        }
         std::stable_sort(ladder.begin(), ladder.end(), [&](int a, int b) {
             const double ga = presets[size_t(a)].gop;
             const double gb = presets[size_t(b)].gop;
             if (ga > 0.0 && gb > 0.0 && std::fabs(ga - gb) > 1e-3) return ga < gb;
             return a < b;
         });
+        return ladder;
+    }
 
-        int pos = -1;
+    static int find_ladder_pos(const std::vector<int>& ladder, int cur_idx) {
         for (int k = 0; k < int(ladder.size()); ++k) {
-            if (ladder[size_t(k)] == cur_idx) { pos = k; break; }
+            if (ladder[size_t(k)] == cur_idx) return k;
         }
-        if (pos < 0) return -1;
+        return -1;
+    }
 
-        const bool overloaded = is_sync ? (rolling_proc_ms > 16.5) : (rolling_npu_ms > 18.2);
+    template <class Preset>
+    static bool has_lighter_preset(const std::vector<Preset>& presets, int cur_idx) {
+        const auto ladder = build_ladder(presets, cur_idx);
+        return find_ladder_pos(ladder, cur_idx) > 0;
+    }
+
+    // Returns new preset index if a step should happen, or -1 if staying on cur_idx.
+    // For Sync mode, rolling_proc_ms must be processing time only (excluding queue/Present waits).
+    template <class Preset>
+    int evaluate(const std::vector<Preset>& presets,
+                 int cur_idx, bool is_sync,
+                 double rolling_npu_ms, double rolling_proc_ms,
+                 double now_ms_val, bool ignore_time_gate = false,
+                 bool thermal_hot = false) {
+        if (rolling_npu_ms <= 0.1) return -1;
+        const auto ladder = build_ladder(presets, cur_idx);
+        const int pos = find_ladder_pos(ladder, cur_idx);
+        if (pos < 0) return -1;
+        if (!ignore_time_gate) {
+            if (last_eval_ms_ > 0.0 && (now_ms_val - last_eval_ms_) < 1500.0) return -1;
+            last_eval_ms_ = now_ms_val;
+            if (last_step_ms_ > 0.0 && (now_ms_val - last_step_ms_) < 3000.0) return -1;
+        }
+
+        const bool overloaded = (is_sync && thermal_hot) ||
+            (is_sync ? (rolling_proc_ms > 16.5) : (rolling_npu_ms > 18.2));
         if (overloaded) {
             up_streak_ = 0;
             if (pos > 0 && (++down_streak_ >= 1)) {
@@ -273,7 +292,7 @@ public:
         }
         down_streak_ = 0;
 
-        if (pos + 1 < int(ladder.size())) {
+        if (!(is_sync && thermal_hot) && pos + 1 < int(ladder.size())) {
             const int nxt_idx = ladder[size_t(pos + 1)];
             const double g_cur = presets[size_t(cur_idx)].gop;
             const double g_nxt = presets[size_t(nxt_idx)].gop;
@@ -301,5 +320,108 @@ private:
     double last_eval_ms_ = 0.0;
     int up_streak_ = 0;
     int down_streak_ = 0;
+};
+
+// Sync-mode ThermalState::Hot action controller: avoids Async's 45 Hz timer cap
+// (which causes 16.7/33.3 ms beat judder at 60/120 Hz) and instead switches HTP
+// completion to interrupt-only polling (0 us), prefers Auto-preset step-down on
+// CPU Sync when lighter tiers remain, or applies an integer 1/2 WGC capture
+// stride when sustained source period <= 25 ms (>= 40 FPS, hysteresis release >= 29 ms).
+struct SyncThermalPacer {
+    static constexpr double kEngagePeriodMs = 25.0;
+    static constexpr double kReleasePeriodMs = 29.0;
+    static constexpr size_t kMinIntervalSamples = 4;
+    static constexpr size_t kRingCap = 16;
+
+    struct Decision {
+        bool skip_frame = false;
+        int min_cadence_m = 1;
+        bool stride_active = false;
+        int override_poll_us = -1;
+    };
+
+    void reset() {
+        intervals_.clear();
+        last_ts_ms_ = 0.0;
+        stride_active_ = false;
+        frames_since_take_ = 0;
+    }
+
+    void observe_source_stamps(const std::vector<double>& stamps_ms, double fallback_now_ms) {
+        auto ingest = [&](double s) {
+            if (!std::isfinite(s) || s <= 0.0) return;
+            if (last_ts_ms_ > 0.0 && s > last_ts_ms_) {
+                const double dt = s - last_ts_ms_;
+                if (dt >= 3.0 && dt <= 250.0) {
+                    if (intervals_.size() == kRingCap) intervals_.erase(intervals_.begin());
+                    intervals_.push_back(dt);
+                }
+            }
+            if (s > last_ts_ms_) last_ts_ms_ = s;
+        };
+        bool any_positive = false;
+        for (double s : stamps_ms) {
+            if (std::isfinite(s) && s > 0.0) {
+                any_positive = true;
+                ingest(s);
+            }
+        }
+        if (!any_positive) ingest(fallback_now_ms);
+    }
+
+    double median_source_ms() const {
+        if (intervals_.empty()) return 0.0;
+        std::vector<double> sorted = intervals_;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t n = sorted.size();
+        return (n & 1u) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+    }
+
+    bool would_stride(bool auto_can_step_down) const {
+        if (auto_can_step_down || intervals_.size() < kMinIntervalSamples) return false;
+        const double med = median_source_ms();
+        if (med <= 0.0) return false;
+        return stride_active_ ? (med < kReleasePeriodMs) : (med <= kEngagePeriodMs);
+    }
+
+    Decision evaluate_capture(bool action_enabled, ThermalState state, bool auto_can_step_down,
+                              bool using_cadence_lock, size_t dropped_count = 0) {
+        if (!action_enabled || state != ThermalState::Hot) {
+            stride_active_ = false;
+            frames_since_take_ = 0;
+            return {};
+        }
+        if (auto_can_step_down) {
+            stride_active_ = false;
+            frames_since_take_ = 0;
+            return {false, 1, false, 0};
+        }
+        const bool next_stride = would_stride(false);
+        const bool engaged_now = !stride_active_ && next_stride;
+        stride_active_ = next_stride;
+        if (!stride_active_) {
+            frames_since_take_ = 0;
+            return {false, 1, false, 0};
+        }
+        if (engaged_now) {
+            frames_since_take_ = 2;
+        }
+        if (using_cadence_lock) {
+            frames_since_take_ = 0;
+            return {false, 2, true, 0};
+        }
+        frames_since_take_ += 1ull + uint64_t(dropped_count);
+        if (frames_since_take_ < 2) {
+            return {true, 1, true, 0};
+        }
+        frames_since_take_ = 0;
+        return {false, 1, true, 0};
+    }
+
+private:
+    std::vector<double> intervals_;
+    double last_ts_ms_ = 0.0;
+    bool stride_active_ = false;
+    uint64_t frames_since_take_ = 0;
 };
 } // namespace overlay_extras

@@ -3069,6 +3069,7 @@ struct OverlayState {
     std::atomic<bool> thermal_cadence{false};
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
+    std::atomic<bool> sync_thermal_stride_active{false};
     std::atomic<double> thermal_cap_hz{0.0};
     std::atomic<int> thermal_poll_us{-1};
     overlay_extras::ThermalCadenceGate thermal_cadence_gate;
@@ -3342,6 +3343,7 @@ struct OverlayState {
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, sync_selfcheck=false, sync_sdr=false;
+    bool sync_thermal_action=true;
     hexen::sync::SyncSelfCheckCache selfcheck_cache;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
     uint64_t merged_waits=0, precision_waits=0;
@@ -6757,6 +6759,7 @@ struct SessionTelemetry {
     uint64_t sync_cancelled=0;
     hexen::sync::CadenceLock::Stats sync_cadence_stats{};
     uint64_t sync_overlap_frames=0, sync_overlap_replaced=0, sync_overlap_busy=0;
+    uint64_t sync_thermal_hot_frames=0, sync_thermal_stride_skips=0, sync_thermal_poll0_frames=0, sync_thermal_preset_steps=0;
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -7426,6 +7429,11 @@ struct SessionTelemetry {
                 {"overlapped_frames",sync_overlap_frames},
                 {"replaced_pending",sync_overlap_replaced},
                 {"busy_skips",sync_overlap_busy}}},
+            {"sync_thermal",{{"action_enabled",st.sync_thermal_action},
+                {"hot_frames",sync_thermal_hot_frames},
+                {"stride_skips",sync_thermal_stride_skips},
+                {"poll0_frames",sync_thermal_poll0_frames},
+                {"preset_steps",sync_thermal_preset_steps}}},
             {"sync_sdr", st.sync_sdr},
             {"sync_selfcheck", st.sync_selfcheck},
             {"present_sync_interval", (ran_player_sync && st.sync_flip) ? 0 : ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
@@ -8116,6 +8124,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         update_fallback_gop(model->hex, model->engine);
         overlay_extras::AutoPresetGovernor auto_gov;
         overlay_extras::ThermalPacingGovernor thermal_gov;
+        overlay_extras::SyncThermalPacer sync_thermal_pacer;
         overlay_extras::ElasticSyncController elastic_ctrl;
         bool last_aligned_accept = true;
         float last_aligned_weight = 1.0f;
@@ -8675,10 +8684,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     log_frames=0;
                     sum_pack=sum_qnn=sum_dec=sum_comp=sum_pres=sum_proc=sum_tot=0.;
                     cadence_lock.reset();
+                    sync_thermal_pacer.reset();
+                    st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
                 };
                 auto evaluate_thermal_guard = [&](double tp1, double avg_qnn, double latest_qnn,
                                                   uint64_t frames_in_window, int preset_cur,
-                                                  HexagonSession* hex_ptr, bool is_sync, bool force_immediate) {
+                                                  HexagonSession* hex_ptr, bool is_sync, bool force_immediate,
+                                                  bool auto_can_step_down = false) {
                     if (!st.thermal_guard.load(std::memory_order_relaxed)) return;
                     if (!st.thermal_fresh && avg_qnn > 0.0) thermal_gov.observe_qnn(preset_cur, avg_qnn);
                     if (!force_immediate && last_thermal_sample_ms > 0.0 && (tp1 - last_thermal_sample_ms) < 2000.0) return;
@@ -8712,9 +8724,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (td.state != overlay_extras::ThermalState::Cool) {
                             const bool cad = st.thermal_cadence.load(std::memory_order_relaxed);
                             if (is_sync) {
-                                st.set_toast(td.state == overlay_extras::ThermalState::Hot
-                                    ? "Thermal guard: Hot (Sync observe)"
-                                    : "Thermal guard: Warm (Sync observe)");
+                                if (td.state == overlay_extras::ThermalState::Hot) {
+                                    if (!st.sync_thermal_action) {
+                                        st.set_toast("Thermal guard: Hot (Sync observe)");
+                                    } else {
+                                        const bool stride_now =
+                                            st.sync_thermal_stride_active.load(std::memory_order_relaxed) ||
+                                            sync_thermal_pacer.would_stride(auto_can_step_down);
+                                        st.set_toast(stride_now
+                                            ? "Thermal guard: Hot (Sync 1/2 + Int)"
+                                            : "Thermal guard: Hot (Sync Int poll)");
+                                    }
+                                } else {
+                                    st.set_toast("Thermal guard: Warm (Sync)");
+                                }
                             } else {
                                 st.set_toast(td.state == overlay_extras::ThermalState::Hot
                                     ? (cad ? "Thermal guard: Hot (1/2 frames + Duty)" : "Thermal guard: Hot (45 Hz NPU + Duty)")
@@ -9744,7 +9767,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !active_is_dxgi && !st.monitor_mode && !wgc_monitor_fallback &&
                                 st.sync_mode.load(std::memory_order_relaxed) && st.enabled.load(std::memory_order_relaxed) &&
                                 st.should_capture.load(std::memory_order_relaxed) && !st.sync_frame_gen.load(std::memory_order_relaxed) &&
-                                !st.sync_cadence && st.native_mode.load(std::memory_order_relaxed) &&
+                                !st.sync_cadence &&
+                                !(st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
+                                  st.sync_thermal_stride_active.load(std::memory_order_relaxed)) &&
+                                st.native_mode.load(std::memory_order_relaxed) &&
                                 st.split_mode.load(std::memory_order_relaxed) == 0 && !st.image.load().active() &&
                                 pending_next.gen == st.target_generation.load() &&
                                 pending_next.family_idx == loaded_family_idx &&
@@ -10193,8 +10219,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ready_callback=wgc.signal->latest.load();
                                 drain_begin=now_ms();
                             }
-                            frame = wgc.drain_latest(dropped, (sess_enabled || st.sync_cadence) ? &rel_ts : nullptr,
-                                                     (sess_enabled || (st.framewarp_supported && st.framewarp_enabled) || st.sync_cadence) ? &captured_source_ms : nullptr);
+                            frame = wgc.drain_latest(dropped,
+                                (sess_enabled || st.sync_cadence ||
+                                 (st.sync_mode.load(std::memory_order_relaxed) &&
+                                  st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action))
+                                ? &rel_ts : nullptr,
+                                (sess_enabled || (st.framewarp_supported && st.framewarp_enabled) || st.sync_cadence)
+                                ? &captured_source_ms : nullptr);
                             if (st.capture_clock) {
                                 drain_end=now_ms();
                                 const double after=wgc.signal->latest.load();
@@ -10246,10 +10277,46 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             const bool want_cadence = st.sync_cadence && st.sync_mode.load(std::memory_order_relaxed) &&
                                 st.enabled.load(std::memory_order_relaxed) && !st.sync_frame_gen.load(std::memory_order_relaxed) &&
                                 !active_is_dxgi && !capture_is_monitor_space && !overlap_promoted;
+                            int thermal_cadence_min_m = 1;
+                            if (st.sync_mode.load(std::memory_order_relaxed) && !active_is_dxgi) {
+                                sync_thermal_pacer.observe_source_stamps(rel_ts, now_ms());
+#ifdef HEXEN_SCANOUT_LAB
+                                const bool sync_surface_lab = st.sync_surface;
+#else
+                                constexpr bool sync_surface_lab = false;
+#endif
+                                const bool sync_thermal_eligible = st.enabled.load(std::memory_order_relaxed) &&
+                                    st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
+                                    !st.sync_verify && !st.record_samples.load(std::memory_order_relaxed) &&
+                                    !st.sync_ahead && !sync_surface_lab &&
+                                    st.calibrated_idx.load(std::memory_order_relaxed) < 0 &&
+                                    !capture_is_monitor_space && !overlap_promoted;
+                                const bool auto_can_step_down = !matched_route &&
+                                    st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
+                                    overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, requested_preset(false));
+                                const auto st_dec = sync_thermal_pacer.evaluate_capture(
+                                    sync_thermal_eligible, thermal_gov.state, auto_can_step_down, want_cadence, dropped);
+                                st.sync_thermal_stride_active.store(st_dec.stride_active, std::memory_order_relaxed);
+                                thermal_cadence_min_m = st_dec.min_cadence_m;
+                                if (st_dec.stride_active && pending_next.valid) {
+                                    pending_next.clear();
+                                    overlap_tracker.clear_pending();
+                                }
+                                if (st_dec.skip_frame) {
+                                    if (sess_enabled) ++sess_tel.sync_thermal_stride_skips;
+                                    midpoint_history.reset();
+                                    last_frame_ms = now_ms();
+                                    close_winrt(frame);
+                                    continue;
+                                }
+                            } else {
+                                sync_thermal_pacer.reset();
+                                st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
+                            }
                             if (want_cadence) {
                                 double vb_p = 0.0, vb_r = 0.0;
                                 query_dcomp_vblank(vb_p, vb_r);
-                                const auto cad_dec = cadence_lock.decide(rel_ts, dropped, vb_p);
+                                const auto cad_dec = cadence_lock.decide(rel_ts, dropped, vb_p, thermal_cadence_min_m);
                                 if (sess_enabled) sess_tel.sync_cadence_stats = cadence_lock.stats();
                                 if (cad_dec.action == hexen::sync::CadenceLock::Action::Skip) {
                                     last_frame_ms = now_ms();
@@ -10262,6 +10329,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 cadence_lock.reset();
                             }
                         }
+                        }
+                        if (overlap_promoted && st.sync_mode.load(std::memory_order_relaxed) && !active_is_dxgi &&
+                            captured_source_ms > 0.0) {
+                            sync_thermal_pacer.observe_source_stamps({captured_source_ms}, now_ms());
                         }
                     }
 
@@ -11559,6 +11630,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             prev_thermal_mode_kind = cur_thermal_mode;
                             last_thermal_sample_ms = 0.0;
                             if (cur_thermal_mode == 1) hex.set_async_duty_mode(false, 0);
+                            else {
+                                sync_thermal_pacer.reset();
+                                st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
+                            }
                         }
                         const double last = st.power_sample_ms.load(std::memory_order_relaxed);
                         if ((mode_switched || last <= 0 || t_frame0 - last >= 2000.0) &&
@@ -11566,8 +11641,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             !PostMessageW(st.overlay_hwnd, WM_OVERLAY_SAMPLE_POWER, 0, 0))
                             st.power_pending.store(false, std::memory_order_release);
                         if (mode_switched && last > 0.0 && (t_frame0 - last) < 3000.0) {
+                            const bool sync_step_down_avail = (cur_thermal_mode == 1) && !matched_route &&
+                                st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
+                                overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, active_preset_cur);
                             evaluate_thermal_guard(t_frame0, thermal_gov.ema_qnn_ms, 0.0, 0,
-                                                   active_preset_cur, &hex, cur_thermal_mode == 1, true);
+                                                   active_preset_cur, &hex, cur_thermal_mode == 1, true,
+                                                   sync_step_down_avail);
                         }
                     }
 
@@ -13291,6 +13370,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if(player_route && gpu_frame && dx12 && dx12->adaptive_input &&
                                dx12->shared_input && votes.defaults)
                                 votes.override_poll_us=250;
+                            if (st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
+                                thermal_gov.state == overlay_extras::ThermalState::Hot &&
+                                !st.sync_verify && !recording && !using_test_synth) {
+                                if (sess_enabled) ++sess_tel.sync_thermal_hot_frames;
+                                const int therm_poll = st.thermal_poll_us.load(std::memory_order_relaxed);
+                                if (votes.defaults && therm_poll >= 0) {
+                                    votes.override_poll_us = (votes.override_poll_us >= 0)
+                                        ? std::min(votes.override_poll_us, therm_poll) : therm_poll;
+                                }
+                                if (sess_enabled && votes.override_poll_us == 0) ++sess_tel.sync_thermal_poll0_frames;
+                            }
                             if (is_4k_tile) {
                                 st.set_toast("Computing " + hex.unified_presets[size_t(pidx)].short_label +
                                              " on Hexagon V" + std::to_string(hex.detected_htp_arch) + "...");
@@ -13309,7 +13399,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             try {
                                 const bool use_sync_overlap = st.sync_overlap && matched_route && gpu_frame && dx12 &&
                                     dx12->resident_guide && !is_4k_tile && !reuse_sync_edit && !sync_npu_passthrough &&
-                                    !st.sync_ahead && !st.sync_cadence && !active_is_dxgi && wgc.signal;
+                                    !st.sync_ahead && !st.sync_cadence &&
+                                    !st.sync_thermal_stride_active.load(std::memory_order_relaxed) &&
+                                    !active_is_dxgi && wgc.signal;
                                 if (use_sync_overlap) {
                                     overlap_tracker.begin_active(cur_ticket.slot, sync_id);
                                     struct SyncJoinGuard {
@@ -13870,20 +13962,28 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             st.live_total_ms.store(avg_tot, std::memory_order_relaxed);
                         }
                         st.live_is_dxgi.store(active_is_dxgi, std::memory_order_relaxed);
+                        const bool sync_step_down_avail = !matched_route &&
+                            st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
+                            overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, active_preset_cur);
                         evaluate_thermal_guard(tp1, sync_work.mean_ms() > 0.0 ? sync_work.mean_ms() : avg_qnn,
-                                               qnn_ms, log_frames, active_preset_cur, &hex, true, false);
+                                               qnn_ms, log_frames, active_preset_cur, &hex, true, false,
+                                               sync_step_down_avail);
                         const bool auto_now = st.auto_preset.load(std::memory_order_relaxed);
                         if (auto_now != prev_auto_preset_state) {
                             prev_auto_preset_state = auto_now;
                             auto_gov.reset();
                         }
                         if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording) {
+                            const bool sync_hot_step = st.thermal_guard.load(std::memory_order_relaxed) &&
+                                st.sync_thermal_action && thermal_gov.state == overlay_extras::ThermalState::Hot;
                             const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, true,
-                                                                avg_qnn, avg_proc, tp1);
+                                                                avg_qnn, avg_proc, tp1, false, sync_hot_step);
                             if (nxt_p >= 0 && nxt_p != active_preset_cur) {
                                 st.active_preset_idx.store(nxt_p, std::memory_order_release);
-                                st.set_toast("Auto -> " + hex.unified_presets[size_t(nxt_p)].short_label);
-                                log_status(st, "Auto-Cadence Governor stepped preset");
+                                if (sync_hot_step && sess_enabled) ++sess_tel.sync_thermal_preset_steps;
+                                st.set_toast((sync_hot_step ? "Thermal Hot -> " : "Auto -> ") +
+                                             hex.unified_presets[size_t(nxt_p)].short_label);
+                                log_status(st, sync_hot_step ? "Thermal Hot stepped preset down" : "Auto-Cadence Governor stepped preset");
                             }
                         }
                     }
@@ -21005,6 +21105,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
     bool sync_selfcheck=false, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false;
+    bool sync_thermal_action=true;
     fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
@@ -21347,6 +21448,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--sync-overlap") sync_overlap=true;
             else if (arg == L"--sync-selfcheck") sync_selfcheck=true;
             else if (arg == L"--sync-sdr") sync_sdr=true;
+            else if (arg == L"--sync-thermal-action") sync_thermal_action=true;
+            else if (arg == L"--no-sync-thermal-action") sync_thermal_action=false;
             else if (arg == L"--verify-sync-overlap") {
                 verify_sync_overlap = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_sync_overlap_out = fs::path(argv[++i]);
@@ -22498,6 +22601,7 @@ int wmain(int argc, wchar_t** argv) {
         st.sync_overlap=sync_overlap;
         st.sync_selfcheck=sync_selfcheck;
         st.sync_sdr=sync_sdr;
+        st.sync_thermal_action=sync_thermal_action;
         st.sync_upload=sync_upload;
         if(sync_verify && (!sync_matched || temporal!=0.f || npu_inject_active || eff_overlap_recovery))
             throw std::runtime_error("Sync verification needs matched mode with --temporal 0");
@@ -23238,6 +23342,10 @@ int wmain(int argc, wchar_t** argv) {
                 t.current_app_pinned = st.current_app_pinned;
                 t.arch_badge = overlay_extras::target_arch_label(static_cast<overlay_extras::TargetArch>(st.target_arch.load(std::memory_order_relaxed)));
                 t.thermal_state = st.thermal_state.load(std::memory_order_relaxed);
+                t.thermal_sync_mode = st.sync_mode.load(std::memory_order_relaxed);
+                t.thermal_stride_active = t.thermal_sync_mode
+                    ? st.sync_thermal_stride_active.load(std::memory_order_relaxed)
+                    : (st.thermal_cadence.load(std::memory_order_relaxed) && st.thermal_stride.load(std::memory_order_relaxed) > 1);
                 t.effective_share_cpu = st.compute_effective_share_cpu();
                 t.effective_white_point_pct = st.live_wp_pct.load(std::memory_order_relaxed);
                 t.hdr_active = st.live_hdr_active.load(std::memory_order_relaxed);

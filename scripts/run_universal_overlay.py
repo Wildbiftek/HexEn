@@ -751,6 +751,8 @@ def main() -> int:
                     help="Highlight / bright white HUD text protection roll-off (Ctrl+Alt+H live; default: on)")
     ap.add_argument("--thermal-guard", action=argparse.BooleanOptionalAction, default=None,
                     help="Thermally aware SoC & Hexagon V81 Duty-Cycle/cadence guard (default: on)")
+    ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
+                    help="Step 4a Sync ThermalState::Hot action: interrupt polling, Auto step-down, and 1/2 stride on >=40 FPS sources (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
                     help="Auto-Cadence preset governor stepping within the active 1x/2x ladder (Ctrl+Alt+A live; default: off)")
     ap.add_argument("--xray", choices=["off", "delta", "heatmap"], default=None,
@@ -1198,6 +1200,8 @@ def main() -> int:
         cmd.append("--hud-guard" if args.hud_guard else "--no-hud-guard")
     if args.thermal_guard is not None:
         cmd.append("--thermal-guard" if args.thermal_guard else "--no-thermal-guard")
+    if args.sync_thermal_action is not None:
+        cmd.append("--sync-thermal-action" if args.sync_thermal_action else "--no-sync-thermal-action")
     if args.all_models:
         cmd.append("--all-models")
     if args.all_presets:

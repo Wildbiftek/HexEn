@@ -93,10 +93,10 @@ public:
         }
     }
 
-    // Solve integer (k, m) with k in 1..4, m in 1..4 maximizing kept frame rate (smallest m).
-    static bool solve_pair(double game_ms, double refresh_ms, double work_p95_ms, int& out_k, int& out_m) {
+    // Solve integer (k, m) with k in 1..4, m in min_m..4 maximizing kept frame rate (smallest m).
+    static bool solve_pair(double game_ms, double refresh_ms, double work_p95_ms, int& out_k, int& out_m, int min_m = 1) {
         if (!(game_ms >= 3.0 && game_ms <= 250.0 && refresh_ms >= 3.0 && refresh_ms <= 25.0)) return false;
-        for (int m = 1; m <= 4; ++m) {
+        for (int m = std::clamp(min_m, 1, 4); m <= 4; ++m) {
             const double target_ms = double(m) * game_ms;
             for (int k = 1; k <= 4; ++k) {
                 const double held_ms = double(k) * refresh_ms;
@@ -113,7 +113,8 @@ public:
 
     // Ingest all WGC timestamps observed during drain_latest (including dropped ones)
     // and return Take/Skip plus the Present1 SyncInterval for this frame.
-    Decision decide(const std::vector<double>& wgc_stamps_ms, size_t dropped_count, double refresh_ms) {
+    Decision decide(const std::vector<double>& wgc_stamps_ms, size_t dropped_count, double refresh_ms, int min_m = 1) {
+        min_m = std::clamp(min_m, 1, 4);
         if (refresh_ms >= 3.0 && refresh_ms <= 25.0) {
             refresh_ms_ = refresh_ms;
             stats_.last_refresh_ms = refresh_ms;
@@ -130,8 +131,21 @@ public:
         stats_.last_work_p95_ms = wp95;
 
         bool just_locked = false;
+        if (locked_ && m_ < min_m) {
+            int cand_k = 1, cand_m = 1;
+            if (solve_pair(target_game_ms_, refresh_ms_, wp95, cand_k, cand_m, min_m)) {
+                k_ = cand_k;
+                m_ = cand_m;
+                miss_window_.clear();
+                source_frames_since_present_ = 0;
+                ++stats_.locks;
+                just_locked = true;
+            } else {
+                unlock_internal();
+            }
+        }
         if (!locked_) {
-            just_locked = try_lock(g_ms, wp95);
+            just_locked = try_lock(g_ms, wp95, min_m);
         }
 
         if (!locked_) {
@@ -213,10 +227,10 @@ private:
         }
     }
 
-    bool try_lock(double game_ms, double wp95) {
+    bool try_lock(double game_ms, double wp95, int min_m = 1) {
         if (steady_count_ < kMinSteadyIntervals || work_samples_.size() < kMinWorkSamples) return false;
         int cand_k = 1, cand_m = 1;
-        if (!solve_pair(game_ms, refresh_ms_, wp95, cand_k, cand_m)) return false;
+        if (!solve_pair(game_ms, refresh_ms_, wp95, cand_k, cand_m, min_m)) return false;
         locked_ = true;
         k_ = cand_k;
         m_ = cand_m;
