@@ -42,6 +42,7 @@
 #include "overlap_recovery.hpp"
 #include "npu_recovery.hpp"
 #include "partition_abort.hpp"
+#include "sync_cadence.hpp"
 #include "coop_link.hpp"
 #include "submission_window.hpp"
 #include <tlhelp32.h>
@@ -3338,7 +3339,7 @@ struct OverlayState {
     bool sync_linear=false,sync_priority=false;
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
-    bool sync_fg_hold4=false;
+    bool sync_fg_hold4=false, sync_cadence=false;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
     uint64_t merged_waits=0, precision_waits=0;
     bool fence_pack=false, draw_fit=false;
@@ -6737,6 +6738,7 @@ struct SessionTelemetry {
     Json sync_checks=Json::array();
     std::vector<std::array<double,26>> sync_frames;
     uint64_t sync_cancelled=0;
+    hexen::sync::CadenceLock::Stats sync_cadence_stats{};
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -7391,6 +7393,17 @@ struct SessionTelemetry {
             {"calibrated_objective",[&](){std::lock_guard<std::mutex> g(st.lock); return st.calibrated_objective;}()},
             {"calibrated_fallback_reason",[&](){std::lock_guard<std::mutex> g(st.lock); return st.calibrated_fallback_reason;}()},
             {"sync_offset",st.sync_offset},{"sync_phase",st.sync_phase},{"sync_ahead",st.sync_ahead},{"sync_late",st.sync_late},{"sync_clock",st.sync_clock},
+            {"sync_cadence",{{"enabled",st.sync_cadence},
+                {"locked_frames",sync_cadence_stats.locked_frames},
+                {"unlocked_frames",sync_cadence_stats.unlocked_frames},
+                {"skipped_frames",sync_cadence_stats.skipped_frames},
+                {"locks",sync_cadence_stats.locks},
+                {"unlocks",sync_cadence_stats.unlocks},
+                {"last_k",sync_cadence_stats.last_k},
+                {"last_m",sync_cadence_stats.last_m},
+                {"last_game_ms",sync_cadence_stats.last_game_ms},
+                {"last_refresh_ms",sync_cadence_stats.last_refresh_ms},
+                {"last_work_p95_ms",sync_cadence_stats.last_work_p95_ms}}},
             {"present_sync_interval", (ran_player_sync && st.sync_flip) ? 0 : ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
                                        (!st.sync_mode.load(std::memory_order_relaxed) || st.sync_matched)) ? 0 : 1},
             {"config", {
@@ -7744,6 +7757,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         double last_thermal_sample_ms = 0.0;
         int prev_thermal_mode_kind = -1;
         bool prev_auto_preset_state = st.auto_preset.load(std::memory_order_relaxed);
+        hexen::sync::CadenceLock cadence_lock;
         auto launch_snapshot_trio = [&](const uint8_t* raw_p, int raw_pitch,
                                         const uint8_t* enh_p, int enh_pitch,
                                         int w, int h, const std::string& ptag,
@@ -8267,6 +8281,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     last_pub_effects=pipe.published_effects_atomic.load(std::memory_order_relaxed);
                     log_frames=0;
                     sum_pack=sum_qnn=sum_dec=sum_comp=sum_pres=sum_proc=sum_tot=0.;
+                    cadence_lock.reset();
                 };
                 auto evaluate_thermal_guard = [&](double tp1, double avg_qnn, double latest_qnn,
                                                   uint64_t frames_in_window, int preset_cur,
@@ -9226,6 +9241,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     double captured_source_ms = 0.0;
                     SessionTelemetry::Stages stage;
                     double wait_begin=0, wait_end=0, copy_at=0, mapped_at=0, present_at=0;
+                    UINT cadence_sync_interval = 1u;
+                    bool cadence_took_frame = false;
                     auto check_static_view_dirty = [&]() -> bool {
                         if (!has_valid_staging || !staging || cur_w < 16 || cur_h < 16 || !first_present_committed) return false;
                         const bool lens_only=!st.enabled.load();
@@ -9732,8 +9749,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ready_callback=wgc.signal->latest.load();
                                 drain_begin=now_ms();
                             }
-                            frame = wgc.drain_latest(dropped, sess_enabled ? &rel_ts : nullptr,
-                                                     (sess_enabled || (st.framewarp_supported && st.framewarp_enabled)) ? &captured_source_ms : nullptr);
+                            frame = wgc.drain_latest(dropped, (sess_enabled || st.sync_cadence) ? &rel_ts : nullptr,
+                                                     (sess_enabled || (st.framewarp_supported && st.framewarp_enabled) || st.sync_cadence) ? &captured_source_ms : nullptr);
                             if (st.capture_clock) {
                                 drain_end=now_ms();
                                 const double after=wgc.signal->latest.load();
@@ -9782,6 +9799,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             content_w = int(content_sz.Width);
                             content_h = int(content_sz.Height);
                             capture_is_monitor_space = st.monitor_mode.load(std::memory_order_acquire) || wgc_monitor_fallback;
+                            const bool want_cadence = st.sync_cadence && st.sync_mode.load(std::memory_order_relaxed) &&
+                                st.enabled.load(std::memory_order_relaxed) && !st.sync_frame_gen.load(std::memory_order_relaxed) &&
+                                !active_is_dxgi && !capture_is_monitor_space;
+                            if (want_cadence) {
+                                double vb_p = 0.0, vb_r = 0.0;
+                                query_dcomp_vblank(vb_p, vb_r);
+                                const auto cad_dec = cadence_lock.decide(rel_ts, dropped, vb_p);
+                                if (sess_enabled) sess_tel.sync_cadence_stats = cadence_lock.stats();
+                                if (cad_dec.action == hexen::sync::CadenceLock::Action::Skip) {
+                                    last_frame_ms = now_ms();
+                                    close_winrt(frame);
+                                    continue;
+                                }
+                                cadence_sync_interval = std::clamp<UINT>(cad_dec.sync_interval, 1u, 4u);
+                                cadence_took_frame = true;
+                            } else {
+                                cadence_lock.reset();
+                            }
                         }
                     }
 
@@ -12937,7 +12972,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     } else midpoint_history.reset();
                     const double sync_admit=st.sync_trace ? now_ms() : 0;
+                    const double cad_admit_begin = cadence_took_frame ? now_ms() : 0.0;
                     if (!lens_only && !using_test_synth) admission.acquire(sess_enabled,sess_tel.start_ms,true);
+                    const double cad_admit_wait = cadence_took_frame ? std::max(0.0, now_ms() - cad_admit_begin) : 0.0;
                     if (opaque_chain && (gen!=st.target_generation.load() ||
                         !st.should_capture || !st.enabled || (!matched_route && !wants_midpoints()))) continue;
                     double eligible_cpu=0,phase_shift=0,phase_period=0,phase_left=0;
@@ -13032,8 +13069,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         scanout_view.Reset();
                     } else
 #endif
+                    const double cad_before_present = cadence_took_frame ? now_ms() : 0.0;
                     if (!lens_only && !using_test_synth)
-                        phr=swapchain->Present1((recording || flip_now) ? 0u : 1u, 0, &present_params);
+                        phr=swapchain->Present1((recording || flip_now) ? 0u : cadence_sync_interval, 0, &present_params);
                     // Record inside this source's Present bracket. No extra command list or CPU wait.
                     if (gpu_frame && dx12 && dx12->trace) dx12->trace->present();
                     if (!lens_only && !using_test_synth) admission.presented();
@@ -13091,6 +13129,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const double pres_ms = tp1 - tp0;
                     if (phr==S_OK && !view_only_recompose && st.calibrated_idx.load()>=0)
                         model->governor.observe(tp1,total_ms,false);
+                    if (cadence_took_frame && !view_only_recompose && !reuse_sync_edit &&
+                        phr == S_OK && !sync_npu_passthrough && cad_before_present > t_frame0) {
+                        const double cad_work_ms = std::max(0.0, (cad_before_present - t_frame0) - cad_admit_wait);
+                        cadence_lock.observe_work(cad_work_ms);
+                        if (sess_enabled) sess_tel.sync_cadence_stats = cadence_lock.stats();
+                    }
                     if (rates.observe(tp1,false,phr==S_OK,false,0,!reuse_sync_edit && qnn_ms>0)) publish_rates();
                     if (frame_deadline && !reuse_sync_edit && !engine.reused_sync_first_only && qnn_ms > 0 && phr == S_OK)
                         st.deadline_state.store(hex.observe_deadline(frame_deadline, tp0 - t_frame0, qnn_ms),
@@ -20245,7 +20289,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_linear=false,sync_priority=false;
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
-    bool sync_fg_hold4=false;
+    bool sync_fg_hold4=false, sync_cadence=false;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
@@ -20583,6 +20627,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--sync-frame-gen") sync_frame_gen=true;
             else if (arg == L"--sync-fg-hold4") sync_fg_hold4=true;
+            else if (arg == L"--sync-cadence") sync_cadence=true;
             else if (arg == L"--no-sync-frame-gen") sync_frame_gen=false;
             else if (arg == L"--effect-prediction") predict_effect=true;
             else if (arg == L"--no-effect-prediction") predict_effect=false;
@@ -21691,6 +21736,7 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("Matched shader and shared input require a resident guide");
         st.sync_resident=sync_resident;
         st.sync_fg_hold4=sync_fg_hold4;
+        st.sync_cadence=sync_cadence;
         st.sync_upload=sync_upload;
         if(sync_verify && (!sync_matched || temporal!=0.f || npu_inject_active || eff_overlap_recovery))
             throw std::runtime_error("Sync verification needs matched mode with --temporal 0");

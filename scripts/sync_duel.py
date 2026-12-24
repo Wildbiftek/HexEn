@@ -478,6 +478,8 @@ def run(args,target,env,power,path,mode):
                         "pump-fast":"--sync-surface-split"}.get(args.surface,"--sync-surface"))
         if args.sync_ahead:
             cmd.append("--sync-ahead")
+        if args.cadence:
+            cmd.append("--sync-cadence")
         if args.poll_us is not None:
             cmd.extend(["--rpc-polling-us",str(args.poll_us)])
         if args.fallback:
@@ -620,6 +622,8 @@ def run(args,target,env,power,path,mode):
             j_per_timed_display=result["watts"]["SOC"]/result["timed_hz"] if result["timed_hz"] else None)
     result["sync_draw"]=session.get("sync_draw",False)
     result["sync_shared"]=session.get("sync_shared",False)
+    if session.get("sync_cadence"):
+        result["sync_cadence"]=session["sync_cadence"]
     if (mode=="matched" and result["matched"]!=result["frames"]) or (mode=="cpu" and result["matched"]):
         raise ValueError("Unexpected renderer or mismatched source")
     return result
@@ -668,6 +672,9 @@ def main():
     ap.add_argument("--sync-cycle",action="store_true",help="Alternate both input routes on each pixel replay frame")
     ap.add_argument("--sync-shared",action="store_true",help="Write compact input directly into mapped UMA")
     ap.add_argument("--resident",action="store_true",help="Reuse same-frame guide from the matched compute proxy")
+    ap.add_argument("--cadence",action="store_true",help="Enable opt-in --sync-cadence integer refresh lock")
+    ap.add_argument("--cadence-compare",action="store_true",help="ABBA comparison of stock vs --sync-cadence in Matched Sync")
+    ap.add_argument("--cadence-first",action="store_true",help="Start --cadence-compare with cadence first")
     ap.add_argument("--preset",choices=PRESETS,default="2x_320_384")
     ap.add_argument("--resident-first",action="store_true",help="Reverse the guide comparison order")
     ap.add_argument("--audit-ladder",action="store_true",help="Generated six-frame pixel checks for every A and B preset")
@@ -730,6 +737,8 @@ def main():
             ap.error("Shared comparison needs the two fixed resident lab routes")
         args.compute=args.resident=args.matched=True
         args.buffers=3
+    if args.cadence_compare:
+        args.matched=args.player=args.production=True
     if args.resident_first and not args.guide_compare:
         ap.error("--resident-first requires --guide-compare")
     if args.guide_compare:
@@ -823,6 +832,8 @@ def main():
                     print(name,max(c["end_to_end"]["rms"] for c in r["checks"]),flush=True)
             return
         modes=["cpu","matched","matched","cpu"] if args.compare else ["matched" if args.matched else "cpu"]
+        if args.cadence_compare:
+            modes=["matched"]*4
         if args.guide_compare or args.shared_compare:
             modes=["matched"]*4
         if args.submit_order:
@@ -844,6 +855,9 @@ def main():
             if args.guide_compare:
                 args.resident=(i in (1,2)) != args.resident_first
                 name=f"{i}-"+("resident" if args.resident else "uploaded")
+            if args.cadence_compare:
+                args.cadence=(i in (1,2)) != args.cadence_first
+                name=f"{i}-"+("cadence" if args.cadence else "stock")
             r=run(args,target,env,power,out/(name+".json"),mode)
             results[name]=r
             (out/"summary.json").write_text(json.dumps(results,indent=2))

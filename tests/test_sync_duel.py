@@ -1,3 +1,6 @@
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +141,23 @@ class SyncComparisonTests(unittest.TestCase):
         for ticks in ([], [950], [800, 900, 950], [100, 200], [100, 800, 950], [100, 100, 150]):
             with self.subTest(ticks=ticks), self.assertRaises(ValueError):
                 game_cadence(ticks, 100, 1000, 100, 1000, 1000)
+
+    def test_cadence_lock_header(self):
+        compiler = shutil.which("g++" if os.name == "nt" else "c++")
+        if not compiler and os.name == "nt":
+            from scripts.run_universal_overlay import COMPILER
+            compiler = COMPILER if COMPILER.is_file() else None
+        if not compiler:
+            self.skipTest("C++17 compiler unavailable")
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "sync_cadence.exe"
+            flags = ["-static"] if os.name == "nt" else []
+            subprocess.run(
+                [compiler, "-std=c++17", "-O1", *flags, "-Inative", "tests/sync_cadence.cpp", "-o", str(exe)],
+                cwd=root, check=True, timeout=120,
+            )
+            subprocess.run([str(exe)], cwd=folder, check=True, timeout=20)
 
     def test_present_clock_requires_lossless_single_chain(self):
         header = "start,10000000,50,0\ntick\n"
