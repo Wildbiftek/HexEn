@@ -482,6 +482,8 @@ def run(args,target,env,power,path,mode):
             cmd.append("--sync-cadence")
         if args.overlap:
             cmd.append("--sync-overlap")
+        if args.no_sync_thermal_action:
+            cmd.append("--no-sync-thermal-action")
         if args.poll_us is not None:
             cmd.extend(["--rpc-polling-us",str(args.poll_us)])
         if args.fallback:
@@ -615,7 +617,7 @@ def run(args,target,env,power,path,mode):
         return None  # Score only after the independent session has drained.
     result=score(path,samples,args.preset,mode,mode=="matched" and (args.direct or args.compute),
                  mode=="matched" and args.compute,args.pid,args.game_warmup*1000,
-                 allow_partial_game=args.shared_compare or bool(args.submit_order))
+                 allow_partial_game=args.shared_compare or bool(args.submit_order) or args.cadence_compare or args.overlap_compare)
     if args.surface_order:
         # Keep j_per_display strict. This additionally counts the energy
         # spent on every untimed frame against the ones we can confirm.
@@ -684,6 +686,7 @@ def main():
     ap.add_argument("--overlap",action="store_true",help="Enable opt-in --sync-overlap multi-slot GPU proxy pipelining")
     ap.add_argument("--overlap-compare",action="store_true",help="ABBA comparison of stock vs --sync-overlap in Matched Sync")
     ap.add_argument("--overlap-first",action="store_true",help="Start --overlap-compare with overlap first")
+    ap.add_argument("--no-sync-thermal-action",action="store_true",help="Disable Sync ThermalState::Hot action during ABBA scheduling trials")
     ap.add_argument("--preset",choices=PRESETS,default="2x_320_384")
     ap.add_argument("--resident-first",action="store_true",help="Reverse the guide comparison order")
     ap.add_argument("--audit-ladder",action="store_true",help="Generated six-frame pixel checks for every A and B preset")
@@ -734,6 +737,12 @@ def main():
         args.submit_order=args.submit_order.split(",")
         if any(v not in SCHEDULES for v in args.submit_order):
             ap.error("Unknown presentation schedule")
+    if args.cadence_compare and args.overlap_compare:
+        ap.error("Choose either --cadence-compare or --overlap-compare")
+    if args.cadence_compare:
+        args.matched=args.player=args.production=True
+    if args.overlap_compare:
+        args.matched=args.player=args.production=True
     if (args.sync_clock or args.submit_order) and (not args.player or not args.matched or args.recovery):
         ap.error("Presentation experiments require --player --matched timing runs")
     if args.game_warmup is None:
@@ -746,10 +755,6 @@ def main():
             ap.error("Shared comparison needs the two fixed resident lab routes")
         args.compute=args.resident=args.matched=True
         args.buffers=3
-    if args.cadence_compare:
-        args.matched=args.player=args.production=True
-    if args.overlap_compare:
-        args.matched=args.player=args.production=True
     if args.resident_first and not args.guide_compare:
         ap.error("--resident-first requires --guide-compare")
     if args.guide_compare:
