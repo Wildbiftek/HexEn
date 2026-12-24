@@ -25,6 +25,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -66,6 +67,8 @@ public:
         std::memcpy(prev_proxy_.data(),proxy.data(),proxy.size());
         std::memcpy(prev_edit_.data(),edit.data(),edit.size());
         prev_published_.reset();
+        edit_hist_in_slot_ = false;
+        proxy_hist_in_slot_ = false;
         has_prev_=true;
     }
 #endif
@@ -294,12 +297,40 @@ public:
 
     void reset_temporal() {
         has_prev_ = false;
+        edit_hist_in_slot_ = false;
+        proxy_hist_in_slot_ = false;
         prev_published_.reset();
+    }
+
+    void promote_slot_edit_to_history(Slot& S) {
+        if (edit_hist_in_slot_ && slots_.size() == 1 && &S == &slots_[0] &&
+            S.edit_grid.size() == prev_edit_.size()) {
+            prev_edit_.swap(S.edit_grid);
+            edit_hist_in_slot_ = false;
+        }
+    }
+
+    void promote_slot_proxy_to_history(Slot& S) {
+        if (proxy_hist_in_slot_ && slots_.size() == 1 && &S == &slots_[0] &&
+            S.proxy.size() == prev_proxy_.size()) {
+            prev_proxy_.swap(S.proxy);
+            proxy_hist_in_slot_ = false;
+        }
+    }
+
+    void materialize_slot_proxy_history(const Slot& S) {
+        if (proxy_hist_in_slot_ && slots_.size() == 1 && &S == &slots_[0] &&
+            S.proxy.size() == prev_proxy_.size()) {
+            std::memcpy(prev_proxy_.data(), S.proxy.data(), S.proxy.size() * sizeof(float));
+            proxy_hist_in_slot_ = false;
+        }
     }
 
     void commit_published_history(std::shared_ptr<const PublishedEffect> eff, float temporal_strength) {
         if (temporal_strength > 0.001f || !has_prev_) {
             prev_published_ = std::move(eff);
+            edit_hist_in_slot_ = false;
+            proxy_hist_in_slot_ = false;
             has_prev_ = true;
         }
     }
@@ -331,6 +362,8 @@ public:
         src_w_ = src_w;
         src_h_ = src_h;
         has_prev_ = false;
+        edit_hist_in_slot_ = false;
+        proxy_hist_in_slot_ = false;
         prev_published_.reset();
 
         const double sx = double(src_w) * double(grid_h_) / double(src_h);
@@ -624,6 +657,7 @@ public:
     void run_front_from_proxy(Slot& S, const std::vector<float>& in_proxy,
                               uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
         ensure_scratches(pool.size());
+        if (&in_proxy != &S.proxy) promote_slot_proxy_to_history(S);
         S.proxy = in_proxy;
         run_front_core_ptr(S, S.proxy.data(), dst_npu_u16, pool);
     }
@@ -636,8 +670,78 @@ public:
             run_front_core_ptr(S, in_proxy.data(), dst_npu_u16, pool);
             return;
         }
+        if (&in_proxy != &S.proxy) promote_slot_proxy_to_history(S);
         S.proxy = in_proxy;
         run_front_core_ptr(S, S.proxy.data(), dst_npu_u16, pool);
+    }
+
+    static inline void lift_pure_4px_neon(
+        const __fp16* __restrict__ wl,
+        const __fp16* __restrict__ noise_px4,
+        float16x4_t vcr, float16x4_t vcg, float16x4_t vcb,
+        float16x4_t hr, float16x4_t hg, float16x4_t hb,
+        uint16_t* __restrict__ qdst_4px,
+        float32x4_t visc, float32x4_t vzp,
+        bool custom_cond, float16x8_t v_style_h, float16x8_t v_tone_h, float16x8_t v_struct_h) {
+        const float16x4x3_t nrgb = vld3_f16(noise_px4);
+        const float16x4_t vn0 = nrgb.val[0], vn1 = nrgb.val[1], vn2 = nrgb.val[2];
+        const float16x8_t vzero_h = vdupq_n_f16((__fp16)0.0f);
+        uint16_t* q0 = qdst_4px + 0 * 32;
+        uint16_t* q1 = qdst_4px + 1 * 32;
+        uint16_t* q2 = qdst_4px + 2 * 32;
+        uint16_t* q3 = qdst_4px + 3 * 32;
+        for (int K = 0; K < 4; ++K) {
+            const __fp16* wk = wl + K * 8;
+            float16x8_t b = vld1q_f16(wk + 0 * 32);
+            float16x8_t c0 = vfmaq_lane_f16(vzero_h, b, vn0, 0);
+            float16x8_t c1 = vfmaq_lane_f16(vzero_h, b, vn0, 1);
+            float16x8_t c2 = vfmaq_lane_f16(vzero_h, b, vn0, 2);
+            float16x8_t c3 = vfmaq_lane_f16(vzero_h, b, vn0, 3);
+            #define LIFT4_FMA(ROW, VEC) do { \
+                b = vld1q_f16(wk + (ROW) * 32); \
+                c0 = vfmaq_lane_f16(c0, b, (VEC), 0); \
+                c1 = vfmaq_lane_f16(c1, b, (VEC), 1); \
+                c2 = vfmaq_lane_f16(c2, b, (VEC), 2); \
+                c3 = vfmaq_lane_f16(c3, b, (VEC), 3); \
+            } while (0)
+            #define LIFT4_ADD(ROW) do { \
+                b = vld1q_f16(wk + (ROW) * 32); \
+                c0 = vaddq_f16(c0, b); c1 = vaddq_f16(c1, b); \
+                c2 = vaddq_f16(c2, b); c3 = vaddq_f16(c3, b); \
+            } while (0)
+            #define LIFT4_SUB(ROW) do { \
+                b = vld1q_f16(wk + (ROW) * 32); \
+                c0 = vsubq_f16(c0, b); c1 = vsubq_f16(c1, b); \
+                c2 = vsubq_f16(c2, b); c3 = vsubq_f16(c3, b); \
+            } while (0)
+            #define LIFT4_SCALED(ROW, SV) do { \
+                b = vld1q_f16(wk + (ROW) * 32); \
+                c0 = vfmaq_f16(c0, b, (SV)); c1 = vfmaq_f16(c1, b, (SV)); \
+                c2 = vfmaq_f16(c2, b, (SV)); c3 = vfmaq_f16(c3, b, (SV)); \
+            } while (0)
+            LIFT4_FMA(1, vn1); LIFT4_FMA(2, vn2);
+            LIFT4_ADD(3);
+            LIFT4_FMA(4, vcr); LIFT4_FMA(5, vcg); LIFT4_FMA(6, vcb);
+            LIFT4_FMA(7, hr); LIFT4_FMA(8, hg); LIFT4_FMA(9, hb);
+            if (custom_cond) {
+                LIFT4_SCALED(10, v_style_h);
+                LIFT4_SCALED(11, v_tone_h);
+                LIFT4_SCALED(12, v_struct_h);
+            } else {
+                // k=10 is exact 0.0f
+                LIFT4_ADD(11); LIFT4_ADD(12);
+            }
+            LIFT4_SUB(13); LIFT4_SUB(14);
+            // k=15 is exact 0.0f
+            #undef LIFT4_FMA
+            #undef LIFT4_ADD
+            #undef LIFT4_SUB
+            #undef LIFT4_SCALED
+            vst1q_u16(q0 + K * 8, hexen::quantize_lift(c0, visc, vzp));
+            vst1q_u16(q1 + K * 8, hexen::quantize_lift(c1, visc, vzp));
+            vst1q_u16(q2 + K * 8, hexen::quantize_lift(c2, visc, vzp));
+            vst1q_u16(q3 + K * 8, hexen::quantize_lift(c3, visc, vzp));
+        }
     }
 
     // 3. Async NPU thread copies completed edit_grid & its matching source proxy into buffer slot
@@ -650,25 +754,64 @@ public:
     // 3a. Decode Pass-1 pure-Hexagon U16 head -> signed Pass-1 delta_grid at (grid_w_, grid_h_)
     template<bool apply_to_proxy = false>
     void decode_raw_delta_grid_ptr(const float* proxy_ptr, const uint16_t* src_npu_u16,
-                                   std::vector<float>& out_delta, returnal_fast::ThreadPool& pool) const {
+                                   std::vector<float>& out_delta, returnal_fast::ThreadPool& pool,
+                                   uint16_t* dst_npu_u16 = nullptr) const {
+        if (!has_custom_white_point()) {
+            decode_raw_delta_grid_impl<apply_to_proxy, false, false>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+        } else if (white_point_scale_ > 1.001f) {
+            decode_raw_delta_grid_impl<apply_to_proxy, true, true>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+        } else {
+            decode_raw_delta_grid_impl<apply_to_proxy, true, false>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+        }
+    }
+
+    template<bool apply_to_proxy, bool CustomWp, bool HiWp>
+    void decode_raw_delta_grid_impl(const float* proxy_ptr, const uint16_t* src_npu_u16,
+                                    std::vector<float>& out_delta, returnal_fast::ThreadPool& pool,
+                                    uint16_t* dst_npu_u16 = nullptr) const {
         if (out_delta.size() != size_t(grid_h_) * grid_w_ * 3) {
             out_delta.resize(size_t(grid_h_) * grid_w_ * 3);
         }
         const float sc025 = 0.25f * W_.out_scale;
         const float zp = float(W_.out_zp);
-        const bool custom_wp = has_custom_white_point();
         const float wp = white_point_scale_;
         const float inv_wp = 1.0f / wp;
+        const bool fuse_lift = apply_to_proxy && (dst_npu_u16 != nullptr) &&
+                               is_pure_ && fast_npu_lift_ &&
+                               field_w_ == grid_w_ && field_h_ >= grid_h_ && field_h_ < 2 * grid_h_ &&
+                               (field_w_ % 8 == 0);
+        const float inv_in_sc = fuse_lift ? (1.0f / W_.in_scale) : 0.0f;
+        const float in_zp = fuse_lift ? float(W_.in_zp) : 0.0f;
+        const bool custom_cond = fuse_lift && has_custom_conditioning();
+        const __fp16 k_style = (__fp16)nr_style_;
+        const __fp16 k_tone = (__fp16)nr_tone_;
+        const __fp16 k_struct = (__fp16)nr_structure_;
+        const __fp16* __restrict__ wl = W_.lift;
         pool.parallel_for([&](int band, int bands) {
             const int r0 = (grid_h_ * band) / bands;
             const int r1 = (grid_h_ * (band + 1)) / bands;
             const float32x4_t v_zp = vdupq_n_f32(zp), v_sc025 = vdupq_n_f32(sc025);
             const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
             const float32x4_t v_wp = vdupq_n_f32(wp), v_inv_wp = vdupq_n_f32(inv_wp);
+            const float32x4_t visc = vdupq_n_f32(inv_in_sc), vzp_in = vdupq_n_f32(in_zp);
+            const float16x8_t v_style_h = vdupq_n_f16(k_style);
+            const float16x8_t v_tone_h = vdupq_n_f16(k_tone);
+            const float16x8_t v_struct_h = vdupq_n_f16(k_struct);
+            auto norm_center = [&](float32x4_t v) {
+                if constexpr (CustomWp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
+                return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
+            };
             for (int r = r0; r < r1; ++r) {
                 const uint16_t* qrow = src_npu_u16 + (size_t(r) * field_w_) * 4;
                 const float* prx = proxy_ptr + (size_t(r) * grid_w_) * 3;
                 float* dst = out_delta.data() + (size_t(r) * grid_w_) * 3;
+                const int mirror_y = 2 * grid_h_ - 2 - r;
+                const bool has_mirror = fuse_lift && (mirror_y >= grid_h_ && mirror_y < field_h_);
+                const __fp16* nrow = fuse_lift ? (noise_.data() + size_t(r) * field_w_ * 3) : nullptr;
+                uint16_t* qdst_row = fuse_lift ? (dst_npu_u16 + size_t(r) * field_w_ * 32) : nullptr;
+                const __fp16* nrow_m = has_mirror ? (noise_.data() + size_t(mirror_y) * field_w_ * 3) : nullptr;
+                uint16_t* qdst_row_m = has_mirror ? (dst_npu_u16 + size_t(mirror_y) * field_w_ * 32) : nullptr;
                 int c = 0;
                 for (; c + 8 <= grid_w_; c += 8) {
                     uint16x8x4_t q4 = vld4q_u16(qrow + c * 4);
@@ -678,10 +821,9 @@ public:
                     auto half4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2) {
                         float32x4x3_t p = vld3q_f32(prx + (c + off) * 3);
                         float32x4x3_t d;
-                        if (custom_wp) {
-                            d.val[0] = white_point_edit_f32(p.val[0], p.val[0], deq4(q0), v_wp, v_inv_wp);
-                            d.val[1] = white_point_edit_f32(p.val[1], p.val[1], deq4(q1), v_wp, v_inv_wp);
-                            d.val[2] = white_point_edit_f32(p.val[2], p.val[2], deq4(q2), v_wp, v_inv_wp);
+                        if constexpr (CustomWp) {
+                            white_point_edit_rgb3_f32<HiWp>(p, p, deq4(q0), deq4(q1), deq4(q2), v_wp, v_inv_wp,
+                                                            d.val[0], d.val[1], d.val[2]);
                         } else {
                             d.val[0] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[0], deq4(q0)), v_zero), v_one), p.val[0]);
                             d.val[1] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[1], deq4(q1)), v_zero), v_one), p.val[1]);
@@ -694,6 +836,22 @@ public:
                                 d.val[k] = vminq_f32(vmaxq_f32(vaddq_f32(p.val[k], d.val[k]), v_zero), v_one);
                         }
                         vst3q_f32(dst + (c + off) * 3, d);
+                        if constexpr (apply_to_proxy) {
+                            if (fuse_lift) {
+                                const float16x4_t vcr = norm_center(d.val[0]);
+                                const float16x4_t vcg = norm_center(d.val[1]);
+                                const float16x4_t vcb = norm_center(d.val[2]);
+                                const int col = c + off;
+                                lift_pure_4px_neon(wl, nrow + col * 3, vcr, vcg, vcb, vcr, vcg, vcb,
+                                                   qdst_row + col * 32, visc, vzp_in, custom_cond,
+                                                   v_style_h, v_tone_h, v_struct_h);
+                                if (has_mirror) {
+                                    lift_pure_4px_neon(wl, nrow_m + col * 3, vcr, vcg, vcb, vcr, vcg, vcb,
+                                                       qdst_row_m + col * 32, visc, vzp_in, custom_cond,
+                                                       v_style_h, v_tone_h, v_struct_h);
+                                }
+                            }
+                        }
                     };
                     half4(0, vget_low_u16(q4.val[0]), vget_low_u16(q4.val[1]), vget_low_u16(q4.val[2]));
                     half4(4, vget_high_u16(q4.val[0]), vget_high_u16(q4.val[1]), vget_high_u16(q4.val[2]));
@@ -703,7 +861,7 @@ public:
                     const float h1 = (float(qrow[c * 4 + 1]) - zp) * sc025;
                     const float h2 = (float(qrow[c * 4 + 2]) - zp) * sc025;
                     const float pr = prx[c * 3 + 0], pg = prx[c * 3 + 1], pb = prx[c * 3 + 2];
-                    if (custom_wp) {
+                    if constexpr (CustomWp) {
                         dst[c * 3 + 0] = white_point_edit_scalar(pr, pr, h0, wp, inv_wp);
                         dst[c * 3 + 1] = white_point_edit_scalar(pg, pg, h1, wp, inv_wp);
                         dst[c * 3 + 2] = white_point_edit_scalar(pb, pb, h2, wp, inv_wp);
@@ -731,9 +889,19 @@ public:
                               const uint16_t* out1, uint16_t* in2, returnal_fast::ThreadPool& pool,
                               double* decode_ms = nullptr, double* lift_ms = nullptr, neural::Pass* pass = nullptr) {
         ensure_scratches(pool.size());
+        promote_slot_proxy_to_history(S);
         using Clock = std::chrono::steady_clock;
-        const auto start = decode_ms ? Clock::now() : Clock::time_point{};
-        decode_raw_delta_grid_ptr<true>(baseline.data(), out1, S.proxy, pool);
+        const bool want_t = (decode_ms != nullptr) || (lift_ms != nullptr);
+        const auto start = want_t ? Clock::now() : Clock::time_point{};
+        const bool fuse = !pass && is_pure_ && fast_npu_lift_ &&
+                          field_w_ == grid_w_ && field_h_ >= grid_h_ && field_h_ < 2 * grid_h_ &&
+                          (field_w_ % 8 == 0);
+        decode_raw_delta_grid_ptr<true>(baseline.data(), out1, S.proxy, pool, fuse ? in2 : nullptr);
+        if (fuse) {
+            if (decode_ms) *decode_ms = 0.0;
+            if (lift_ms) *lift_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            return;
+        }
         const auto mid = (decode_ms || lift_ms) ? Clock::now() : Clock::time_point{};
         if(pass) conditioned_front(S,baseline,S.proxy,in2,pool,*pass);
         else run_front_core(S, in2, pool);
@@ -768,16 +936,86 @@ public:
                                     bool legacy_unaligned = false,
                                     const foveated::Plan* plan = nullptr, neural::Pass* pass = nullptr) {
         ensure_scratches(pool.size());
+        promote_slot_proxy_to_history(S);
         const bool want_t = (out_interp_ms != nullptr) || (out_lift2_ms != nullptr);
         const auto t_beg = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const size_t need = size_t(grid_h_) * grid_w_ * 3;
         if (S.proxy.size() != need) S.proxy.resize(need);
+        const bool fuse_lift = is_pure_ && fast_npu_lift_ && !pass &&
+                               field_w_ == grid_w_ && field_h_ >= grid_h_ && field_h_ < 2 * grid_h_ &&
+                               (field_w_ % 4 == 0);
+        const float inv_in_sc = fuse_lift ? (1.0f / W_.in_scale) : 0.0f;
+        const float in_zp = fuse_lift ? float(W_.in_zp) : 0.0f;
+        const bool custom_wp = fuse_lift && has_custom_white_point();
+        const float inv_wp = 1.0f / white_point_scale_;
+        const bool custom_cond = fuse_lift && has_custom_conditioning();
+        const __fp16 k_style = (__fp16)nr_style_;
+        const __fp16 k_tone = (__fp16)nr_tone_;
+        const __fp16 k_struct = (__fp16)nr_structure_;
+        const __fp16* __restrict__ wl = W_.lift;
         if ((!plan || plan->shared()) && w1 == grid_w_ && h1 == grid_h_ &&
             off1_x == off_x_ && off1_y == off_y_ &&
             fit1_w == fit_w_ && fit1_h == fit_h_) {
             const float* __restrict__ p0 = proxy0_hi.data();
             const float* __restrict__ d1 = delta1.data();
             float* __restrict__ dst = S.proxy.data();
+            if (fuse_lift) {
+                pool.parallel_for([&](int band, int bands) {
+                    const int r0 = (grid_h_ * band) / bands;
+                    const int r1 = (grid_h_ * (band + 1)) / bands;
+                    const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
+                    const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
+                    const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
+                    const float32x4_t visc = vdupq_n_f32(inv_in_sc), vzp = vdupq_n_f32(in_zp);
+                    const float16x8_t v_style_h = vdupq_n_f16(k_style);
+                    const float16x8_t v_tone_h = vdupq_n_f16(k_tone);
+                    const float16x8_t v_struct_h = vdupq_n_f16(k_struct);
+                    auto run_rows = [&](auto wp_tag) {
+                        constexpr bool CWp = decltype(wp_tag)::value;
+                        auto norm_center = [&](float32x4_t v) {
+                            if constexpr (CWp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
+                            return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
+                        };
+                        for (int r = r0; r < r1; ++r) {
+                            const float* __restrict__ pr = p0 + size_t(r) * grid_w_ * 3;
+                            const float* __restrict__ dr = d1 + size_t(r) * grid_w_ * 3;
+                            float* __restrict__ dstr = dst + size_t(r) * grid_w_ * 3;
+                            const int mirror_y = 2 * grid_h_ - 2 - r;
+                            const bool has_mirror = (mirror_y >= grid_h_ && mirror_y < field_h_);
+                            const __fp16* nrow = noise_.data() + size_t(r) * field_w_ * 3;
+                            uint16_t* qrow = dst_npu_u16 + size_t(r) * field_w_ * 32;
+                            const __fp16* nrow_m = has_mirror ? (noise_.data() + size_t(mirror_y) * field_w_ * 3) : nullptr;
+                            uint16_t* qrow_m = has_mirror ? (dst_npu_u16 + size_t(mirror_y) * field_w_ * 32) : nullptr;
+                            for (int c = 0; c < grid_w_; c += 4) {
+                                const float32x4x3_t vp = vld3q_f32(pr + c * 3);
+                                const float32x4x3_t vd = vld3q_f32(dr + c * 3);
+                                float32x4x3_t vout;
+                                vout.val[0] = vminq_f32(vmaxq_f32(vaddq_f32(vp.val[0], vd.val[0]), v_zero), v_one);
+                                vout.val[1] = vminq_f32(vmaxq_f32(vaddq_f32(vp.val[1], vd.val[1]), v_zero), v_one);
+                                vout.val[2] = vminq_f32(vmaxq_f32(vaddq_f32(vp.val[2], vd.val[2]), v_zero), v_one);
+                                vst3q_f32(dstr + c * 3, vout);
+                                const float16x4_t vcr = norm_center(vout.val[0]);
+                                const float16x4_t vcg = norm_center(vout.val[1]);
+                                const float16x4_t vcb = norm_center(vout.val[2]);
+                                lift_pure_4px_neon(wl, nrow + c * 3, vcr, vcg, vcb, vcr, vcg, vcb,
+                                                   qrow + c * 32, visc, vzp, custom_cond, v_style_h, v_tone_h, v_struct_h);
+                                if (has_mirror) {
+                                    lift_pure_4px_neon(wl, nrow_m + c * 3, vcr, vcg, vcb, vcr, vcg, vcb,
+                                                       qrow_m + c * 32, visc, vzp, custom_cond, v_style_h, v_tone_h, v_struct_h);
+                                }
+                            }
+                        }
+                    };
+                    if (custom_wp) run_rows(std::true_type{});
+                    else run_rows(std::false_type{});
+                });
+                if (want_t) {
+                    const double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_beg).count();
+                    if (out_interp_ms) *out_interp_ms = 0.0;
+                    if (out_lift2_ms) *out_lift2_ms = tot;
+                }
+                return;
+            }
             pool.parallel_for([&](int band, int bands) {
                 const size_t i0 = (need * size_t(band)) / size_t(bands);
                 const size_t i1 = (need * size_t(band + 1)) / size_t(bands);
@@ -868,59 +1106,99 @@ public:
             pool.parallel_for([&](int band, int bands) {
                 const int r0 = (grid_h_ * band) / bands;
                 const int r1 = (grid_h_ * (band + 1)) / bands;
+                auto run_rows = [&](auto wp_tag) {
+                    [[maybe_unused]] constexpr bool CWp = decltype(wp_tag)::value;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                const float32x4_t v_zero = vdupq_n_f32(0.0f);
-                const float32x4_t v_one  = vdupq_n_f32(1.0f);
+                    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+                    const float32x4_t v_one  = vdupq_n_f32(1.0f);
+                    const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
+                    const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
+                    const float32x4_t visc = vdupq_n_f32(inv_in_sc), vzp = vdupq_n_f32(in_zp);
+                    const float16x8_t v_style_h = vdupq_n_f16(k_style);
+                    const float16x8_t v_tone_h = vdupq_n_f16(k_tone);
+                    const float16x8_t v_struct_h = vdupq_n_f16(k_struct);
+                    auto norm_center = [&](float32x4_t v) {
+                        if constexpr (CWp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
+                        return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
+                    };
 #endif
-                for (int r = r0; r < r1; ++r) {
-                    const float wy = wy_arr[r];
-                    const float wy0 = wy0_arr[r];
-                    const float* __restrict__ d_r0 = delta1.data() + size_t(y0_arr[r]) * w1 * 3;
-                    const float* __restrict__ d_r1 = delta1.data() + size_t(y1_arr[r]) * w1 * 3;
-                    const float* __restrict__ p0 = proxy0_hi.data() + size_t(r) * grid_w_ * 3;
-                    float* __restrict__ dst = S.proxy.data() + size_t(r) * grid_w_ * 3;
-                    int c = 0;
+                    for (int r = r0; r < r1; ++r) {
+                        const float wy = wy_arr[r];
+                        const float wy0 = wy0_arr[r];
+                        const float* __restrict__ d_r0 = delta1.data() + size_t(y0_arr[r]) * w1 * 3;
+                        const float* __restrict__ d_r1 = delta1.data() + size_t(y1_arr[r]) * w1 * 3;
+                        const float* __restrict__ p0 = proxy0_hi.data() + size_t(r) * grid_w_ * 3;
+                        float* __restrict__ dst = S.proxy.data() + size_t(r) * grid_w_ * 3;
+                        const int mirror_y = 2 * grid_h_ - 2 - r;
+                        const bool has_mirror = fuse_lift && (mirror_y >= grid_h_ && mirror_y < field_h_);
+                        const __fp16* nrow = fuse_lift ? (noise_.data() + size_t(r) * field_w_ * 3) : nullptr;
+                        uint16_t* qrow = fuse_lift ? (dst_npu_u16 + size_t(r) * field_w_ * 32) : nullptr;
+                        const __fp16* nrow_m = has_mirror ? (noise_.data() + size_t(mirror_y) * field_w_ * 3) : nullptr;
+                        uint16_t* qrow_m = has_mirror ? (dst_npu_u16 + size_t(mirror_y) * field_w_ * 32) : nullptr;
+                        int c = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                    const float32x4_t v_wy0 = vdupq_n_f32(wy0);
-                    const float32x4_t v_wy  = vdupq_n_f32(wy);
-                    for (; c + 4 <= grid_w_; c += 4) {
-                        const float32x4_t v_wx0 = vld1q_f32(wx0_arr + c);
-                        const float32x4_t v_wx  = vld1q_f32(wx_arr + c);
-                        const float32x4_t vw00 = vmulq_f32(v_wy0, v_wx0);
-                        const float32x4_t vw01 = vmulq_f32(v_wy0, v_wx);
-                        const float32x4_t vw10 = vmulq_f32(v_wy,  v_wx0);
-                        const float32x4_t vw11 = vmulq_f32(v_wy,  v_wx);
+                        const float32x4_t v_wy0 = vdupq_n_f32(wy0);
+                        const float32x4_t v_wy  = vdupq_n_f32(wy);
+                        for (; c + 4 <= grid_w_; c += 4) {
+                            const float32x4_t v_wx0 = vld1q_f32(wx0_arr + c);
+                            const float32x4_t v_wx  = vld1q_f32(wx_arr + c);
+                            const float32x4_t vw00 = vmulq_f32(v_wy0, v_wx0);
+                            const float32x4_t vw01 = vmulq_f32(v_wy0, v_wx);
+                            const float32x4_t vw10 = vmulq_f32(v_wy,  v_wx0);
+                            const float32x4_t vw11 = vmulq_f32(v_wy,  v_wx);
 
-                        const int o00 = x0_3_arr[c + 0], o01 = x0_3_arr[c + 1], o02 = x0_3_arr[c + 2], o03 = x0_3_arr[c + 3];
-                        const int o10 = x1_3_arr[c + 0], o11 = x1_3_arr[c + 1], o12 = x1_3_arr[c + 2], o13 = x1_3_arr[c + 3];
+                            const int o00 = x0_3_arr[c + 0], o01 = x0_3_arr[c + 1], o02 = x0_3_arr[c + 2], o03 = x0_3_arr[c + 3];
+                            const int o10 = x1_3_arr[c + 0], o11 = x1_3_arr[c + 1], o12 = x1_3_arr[c + 2], o13 = x1_3_arr[c + 3];
 
-                        const float32x4x3_t vp0 = vld3q_f32(p0 + c * 3);
-                        float32x4x3_t vout;
-                        for (int ch = 0; ch < 3; ++ch) {
-                            const float a00[4] = {d_r0[o00 + ch], d_r0[o01 + ch], d_r0[o02 + ch], d_r0[o03 + ch]};
-                            const float a01[4] = {d_r0[o10 + ch], d_r0[o11 + ch], d_r0[o12 + ch], d_r0[o13 + ch]};
-                            const float a10[4] = {d_r1[o00 + ch], d_r1[o01 + ch], d_r1[o02 + ch], d_r1[o03 + ch]};
-                            const float a11[4] = {d_r1[o10 + ch], d_r1[o11 + ch], d_r1[o12 + ch], d_r1[o13 + ch]};
-                            float32x4_t acc = vaddq_f32(vmulq_f32(vld1q_f32(a00), vw00), vmulq_f32(vld1q_f32(a01), vw01));
-                            acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(a10), vw10));
-                            acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(a11), vw11));
-                            vout.val[ch] = vminq_f32(vmaxq_f32(vaddq_f32(vp0.val[ch], acc), v_zero), v_one);
+                            const float32x4x3_t vp0 = vld3q_f32(p0 + c * 3);
+                            float32x4x3_t vout;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float a00[4] = {d_r0[o00 + ch], d_r0[o01 + ch], d_r0[o02 + ch], d_r0[o03 + ch]};
+                                const float a01[4] = {d_r0[o10 + ch], d_r0[o11 + ch], d_r0[o12 + ch], d_r0[o13 + ch]};
+                                const float a10[4] = {d_r1[o00 + ch], d_r1[o01 + ch], d_r1[o02 + ch], d_r1[o03 + ch]};
+                                const float a11[4] = {d_r1[o10 + ch], d_r1[o11 + ch], d_r1[o12 + ch], d_r1[o13 + ch]};
+                                float32x4_t acc = vaddq_f32(vmulq_f32(vld1q_f32(a00), vw00), vmulq_f32(vld1q_f32(a01), vw01));
+                                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(a10), vw10));
+                                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(a11), vw11));
+                                vout.val[ch] = vminq_f32(vmaxq_f32(vaddq_f32(vp0.val[ch], acc), v_zero), v_one);
+                            }
+                            vst3q_f32(dst + c * 3, vout);
+                            if (fuse_lift) {
+                                const float16x4_t vcr = norm_center(vout.val[0]);
+                                const float16x4_t vcg = norm_center(vout.val[1]);
+                                const float16x4_t vcb = norm_center(vout.val[2]);
+                                lift_pure_4px_neon(wl, nrow + c * 3, vcr, vcg, vcb, vcr, vcg, vcb,
+                                                   qrow + c * 32, visc, vzp, custom_cond, v_style_h, v_tone_h, v_struct_h);
+                                if (has_mirror) {
+                                    lift_pure_4px_neon(wl, nrow_m + c * 3, vcr, vcg, vcb, vcr, vcg, vcb,
+                                                       qrow_m + c * 32, visc, vzp, custom_cond, v_style_h, v_tone_h, v_struct_h);
+                                }
+                            }
                         }
-                        vst3q_f32(dst + c * 3, vout);
-                    }
 #endif
-                    for (; c < grid_w_; ++c) {
-                        const int o0 = x0_3_arr[c], o1 = x1_3_arr[c];
-                        const float wx0 = wx0_arr[c], wx = wx_arr[c];
-                        const float w00 = wy0 * wx0, w01 = wy0 * wx, w10 = wy * wx0, w11 = wy * wx;
-                        for (int ch = 0; ch < 3; ++ch) {
-                            const float d = d_r0[o0 + ch] * w00 + d_r0[o1 + ch] * w01 +
-                                            d_r1[o0 + ch] * w10 + d_r1[o1 + ch] * w11;
-                            dst[c * 3 + ch] = std::clamp(p0[c * 3 + ch] + d, 0.0f, 1.0f);
+                        for (; c < grid_w_; ++c) {
+                            const int o0 = x0_3_arr[c], o1 = x1_3_arr[c];
+                            const float wx0 = wx0_arr[c], wx = wx_arr[c];
+                            const float w00 = wy0 * wx0, w01 = wy0 * wx, w10 = wy * wx0, w11 = wy * wx;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float d = d_r0[o0 + ch] * w00 + d_r0[o1 + ch] * w01 +
+                                                d_r1[o0 + ch] * w10 + d_r1[o1 + ch] * w11;
+                                dst[c * 3 + ch] = std::clamp(p0[c * 3 + ch] + d, 0.0f, 1.0f);
+                            }
                         }
                     }
-                }
+                };
+                if (custom_wp) run_rows(std::true_type{});
+                else run_rows(std::false_type{});
             });
+        }
+        if (fuse_lift) {
+            if (want_t) {
+                const double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_beg).count();
+                if (out_interp_ms) *out_interp_ms = 0.0;
+                if (out_lift2_ms) *out_lift2_ms = tot;
+            }
+            return;
         }
         const auto t_mid = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if(pass) conditioned_front(S,proxy0_hi,S.proxy,dst_npu_u16,pool,*pass);
@@ -938,24 +1216,32 @@ public:
                                       std::vector<float>& dst_edit,
                                       returnal_fast::ThreadPool& pool,
                                       bool defer_history_to_published = false,
-                                      size_t* out_history_copied_bytes = nullptr) {
+                                      size_t* out_history_copied_bytes = nullptr,
+                                      __fp16* dst_fp16_rgba = nullptr,
+                                      bool* out_fp16_written = nullptr) {
         decode_total_edit_into(S.proxy.data(), proxy0_hi, src_npu_u16, temporal_strength,
-                               dst_edit, pool, defer_history_to_published, out_history_copied_bytes);
+                               dst_edit, pool, defer_history_to_published, out_history_copied_bytes,
+                               dst_fp16_rgba, out_fp16_written);
     }
 
     // For 1x, add_proxy and the baseline are the same immutable input.
     void decode_total_edit_into(const float* add_proxy, const std::vector<float>& proxy0_hi,
                                 const uint16_t* src_npu_u16, float temporal_strength,
                                 std::vector<float>& dst_edit, returnal_fast::ThreadPool& pool,
-                                bool defer_history_to_published, size_t* out_history_copied_bytes) {
+                                bool defer_history_to_published, size_t* out_history_copied_bytes,
+                                __fp16* dst_fp16_rgba = nullptr,
+                                bool* out_fp16_written = nullptr) {
+        if (out_fp16_written) *out_fp16_written = false;
         ensure_scratches(pool.size());
+        if (slots_.size() == 1 && &dst_edit == &slots_[0].edit_grid) promote_slot_edit_to_history(slots_[0]);
         const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
         if (dst_edit.size() != need) dst_edit.resize(need);
         const bool use_temp = has_prev_ && (temporal_strength > 0.001f);
         const float max_alpha = std::clamp(temporal_strength, 0.0f, 0.85f);
         decode_pure_u16_neon(src_npu_u16, add_proxy, proxy0_hi.data(),
                              active_prev_proxy(), active_prev_edit(), dst_edit.data(),
-                             use_temp, max_alpha, pool);
+                             use_temp, max_alpha, pool, dst_fp16_rgba);
+        if (out_fp16_written && dst_fp16_rgba) *out_fp16_written = true;
         size_t copied_bytes = 0;
         if (!defer_history_to_published && (temporal_strength > 0.001f || !has_prev_)) {
             save_history(dst_edit,proxy0_hi,pool);
@@ -966,10 +1252,23 @@ public:
 
     void decode_pass2_total_edit(Slot& S, std::vector<float>& proxy0_hi,
                                  const uint16_t* src_npu_u16, float temporal_strength,
-                                 returnal_fast::ThreadPool& pool) {
-        decode_pass2_total_edit_into(S, proxy0_hi, src_npu_u16, temporal_strength, S.edit_grid, pool);
+                                 returnal_fast::ThreadPool& pool,
+                                 __fp16* dst_fp16_rgba = nullptr,
+                                 bool* out_fp16_written = nullptr) {
+        promote_slot_edit_to_history(S);
+        const bool can_swap_hist = (slots_.size() == 1 && &S == &slots_[0] &&
+                                    S.edit_grid.size() == prev_edit_.size() &&
+                                    proxy0_hi.size() == prev_proxy_.size());
+        decode_pass2_total_edit_into(S, proxy0_hi, src_npu_u16, temporal_strength, S.edit_grid, pool,
+                                     can_swap_hist, nullptr, dst_fp16_rgba, out_fp16_written);
         // Restore S.proxy = proxy0_hi so sync compose_slot / legacy copy_edit_proxy matches ORIGINAL input frame!
         S.proxy.swap(proxy0_hi);
+        if (can_swap_hist && (temporal_strength > 0.001f || !has_prev_)) {
+            prev_published_.reset();
+            edit_hist_in_slot_ = true;
+            proxy_hist_in_slot_ = true;
+            has_prev_ = true;
+        }
     }
 
     // Fast (~0.06 ms) global camera-pan estimator via 1D row/col luma-gradient projection correlation.
@@ -1273,6 +1572,7 @@ public:
                         uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
         configure(w, h);
         ensure_scratches(pool.size());
+        promote_slot_proxy_to_history(S);
         downsample_proxy(src_bgra, pitch, S.proxy, pool);
         run_front_core(S, dst_npu_u16, pool);
     }
@@ -1316,118 +1616,63 @@ public:
                     const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
                     const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
                     const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
-                    const float16x8_t vzero_h = vdupq_n_f16((__fp16)0.0f);
                     const float16x8_t v_style_h = vdupq_n_f16(k_style);
                     const float16x8_t v_tone_h = vdupq_n_f16(k_tone);
                     const float16x8_t v_struct_h = vdupq_n_f16(k_struct);
-
-                    auto norm_center = [&](float32x4_t v) {
-                        if (custom_wp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
-                        return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
-                    };
-                    auto quant_store8 = [&](uint16_t* dst, float16x8_t h8) {
-                        vst1q_u16(dst, hexen::quantize_lift(h8, visc, vzp));
-                    };
-                    for (int y = y0; y < y1; ++y) {
-                        const int ry = (y < grid_h_) ? y : reflect_index(y, grid_h_);
-                        const float* prow = proxy_ptr + size_t(ry) * grid_w_ * 3;
-                        const __fp16* nrow = noise_.data() + size_t(y) * field_w_ * 3;
-                        uint16_t* qrow = dst_npu_u16 + size_t(y) * field_w_ * 32;
-                        for (int x = 0; x < field_w_; x += 4) {
-                            const float16x4x3_t nrgb = vld3_f16(nrow + x * 3);
-                            const float16x4_t vn0 = nrgb.val[0], vn1 = nrgb.val[1], vn2 = nrgb.val[2];
-                            float16x4_t vcr, vcg, vcb;
-                            if (x + 4 <= grid_w_) {
-                                const float32x4x3_t prgb = vld3q_f32(prow + x * 3);
-                                vcr = norm_center(prgb.val[0]);
-                                vcg = norm_center(prgb.val[1]);
-                                vcb = norm_center(prgb.val[2]);
-                            } else {
-                                __fp16 cr4[4], cg4[4], cb4[4];
-                                for (int i = 0; i < 4; ++i) {
-                                    const int rx = reflect_index(x + i, grid_w_);
-                                    const float* rp = prow + rx * 3;
-                                    const float r0 = custom_wp ? std::clamp(rp[0] * inv_wp, 0.0f, 1.0f) : rp[0];
-                                    const float g0 = custom_wp ? std::clamp(rp[1] * inv_wp, 0.0f, 1.0f) : rp[1];
-                                    const float b0 = custom_wp ? std::clamp(rp[2] * inv_wp, 0.0f, 1.0f) : rp[2];
-                                    cr4[i] = (__fp16)((r0 - 0.5f) * 0.125f);
-                                    cg4[i] = (__fp16)((g0 - 0.5f) * 0.125f);
-                                    cb4[i] = (__fp16)((b0 - 0.5f) * 0.125f);
-                                }
-                                vcr = vld1_f16(cr4);
-                                vcg = vld1_f16(cg4);
-                                vcb = vld1_f16(cb4);
-                            }
-                            float16x4_t hr=vcr,hg=vcg,hb=vcb;
-                            if constexpr(Conditioned) {
-                                const auto* hp=history+size_t(ry)*grid_w_*3;
-                                float reflected[12];
-                                if(x+4>grid_w_) {
-                                    for(int i=0;i<4;++i)
-                                        std::memcpy(reflected+i*3,hp+reflect_index(x+i,grid_w_)*3,12);
-                                    hp=reflected;
-                                } else hp+=x*3;
-                                const auto rgb=vld3q_f32(hp);
-                                hr=norm_center(rgb.val[0]); hg=norm_center(rgb.val[1]); hb=norm_center(rgb.val[2]);
-                            }
-                            uint16_t* q0 = qrow + (x + 0) * 32;
-                            uint16_t* q1 = qrow + (x + 1) * 32;
-                            uint16_t* q2 = qrow + (x + 2) * 32;
-                            uint16_t* q3 = qrow + (x + 3) * 32;
-                            for (int K = 0; K < 4; ++K) {
-                                const __fp16* wk = wl + K * 8;
-                                float16x8_t b = vld1q_f16(wk + 0 * 32);
-                                float16x8_t c0 = vfmaq_lane_f16(vzero_h, b, vn0, 0);
-                                float16x8_t c1 = vfmaq_lane_f16(vzero_h, b, vn0, 1);
-                                float16x8_t c2 = vfmaq_lane_f16(vzero_h, b, vn0, 2);
-                                float16x8_t c3 = vfmaq_lane_f16(vzero_h, b, vn0, 3);
-                                #define LIFT4_FMA(ROW, VEC) do { \
-                                    b = vld1q_f16(wk + (ROW) * 32); \
-                                    c0 = vfmaq_lane_f16(c0, b, (VEC), 0); \
-                                    c1 = vfmaq_lane_f16(c1, b, (VEC), 1); \
-                                    c2 = vfmaq_lane_f16(c2, b, (VEC), 2); \
-                                    c3 = vfmaq_lane_f16(c3, b, (VEC), 3); \
-                                } while (0)
-                                #define LIFT4_ADD(ROW) do { \
-                                    b = vld1q_f16(wk + (ROW) * 32); \
-                                    c0 = vaddq_f16(c0, b); c1 = vaddq_f16(c1, b); \
-                                    c2 = vaddq_f16(c2, b); c3 = vaddq_f16(c3, b); \
-                                } while (0)
-                                #define LIFT4_SUB(ROW) do { \
-                                    b = vld1q_f16(wk + (ROW) * 32); \
-                                    c0 = vsubq_f16(c0, b); c1 = vsubq_f16(c1, b); \
-                                    c2 = vsubq_f16(c2, b); c3 = vsubq_f16(c3, b); \
-                                } while (0)
-                                #define LIFT4_SCALED(ROW, SV) do { \
-                                    b = vld1q_f16(wk + (ROW) * 32); \
-                                    c0 = vfmaq_f16(c0, b, (SV)); c1 = vfmaq_f16(c1, b, (SV)); \
-                                    c2 = vfmaq_f16(c2, b, (SV)); c3 = vfmaq_f16(c3, b, (SV)); \
-                                } while (0)
-                                LIFT4_FMA(1, vn1); LIFT4_FMA(2, vn2);
-                                LIFT4_ADD(3);
-                                LIFT4_FMA(4, vcr); LIFT4_FMA(5, vcg); LIFT4_FMA(6, vcb);
-                                LIFT4_FMA(7, hr); LIFT4_FMA(8, hg); LIFT4_FMA(9, hb);
-                                if (custom_cond) {
-                                    LIFT4_SCALED(10, v_style_h);
-                                    LIFT4_SCALED(11, v_tone_h);
-                                    LIFT4_SCALED(12, v_struct_h);
+                    auto run_rows = [&](auto wp_tag) {
+                        constexpr bool CWp = decltype(wp_tag)::value;
+                        auto norm_center = [&](float32x4_t v) {
+                            if constexpr (CWp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
+                            return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
+                        };
+                        for (int y = y0; y < y1; ++y) {
+                            const int ry = (y < grid_h_) ? y : reflect_index(y, grid_h_);
+                            const float* prow = proxy_ptr + size_t(ry) * grid_w_ * 3;
+                            const __fp16* nrow = noise_.data() + size_t(y) * field_w_ * 3;
+                            uint16_t* qrow = dst_npu_u16 + size_t(y) * field_w_ * 32;
+                            for (int x = 0; x < field_w_; x += 4) {
+                                float16x4_t vcr, vcg, vcb;
+                                if (x + 4 <= grid_w_) {
+                                    const float32x4x3_t prgb = vld3q_f32(prow + x * 3);
+                                    vcr = norm_center(prgb.val[0]);
+                                    vcg = norm_center(prgb.val[1]);
+                                    vcb = norm_center(prgb.val[2]);
                                 } else {
-                                    // k=10 is exact 0.0f
-                                    LIFT4_ADD(11); LIFT4_ADD(12);
+                                    __fp16 cr4[4], cg4[4], cb4[4];
+                                    for (int i = 0; i < 4; ++i) {
+                                        const int rx = reflect_index(x + i, grid_w_);
+                                        const float* rp = prow + rx * 3;
+                                        const float r0 = CWp ? std::clamp(rp[0] * inv_wp, 0.0f, 1.0f) : rp[0];
+                                        const float g0 = CWp ? std::clamp(rp[1] * inv_wp, 0.0f, 1.0f) : rp[1];
+                                        const float b0 = CWp ? std::clamp(rp[2] * inv_wp, 0.0f, 1.0f) : rp[2];
+                                        cr4[i] = (__fp16)((r0 - 0.5f) * 0.125f);
+                                        cg4[i] = (__fp16)((g0 - 0.5f) * 0.125f);
+                                        cb4[i] = (__fp16)((b0 - 0.5f) * 0.125f);
+                                    }
+                                    vcr = vld1_f16(cr4);
+                                    vcg = vld1_f16(cg4);
+                                    vcb = vld1_f16(cb4);
                                 }
-                                LIFT4_SUB(13); LIFT4_SUB(14);
-                                // k=15 is exact 0.0f
-                                #undef LIFT4_FMA
-                                #undef LIFT4_ADD
-                                #undef LIFT4_SUB
-                                #undef LIFT4_SCALED
-                                quant_store8(q0 + K * 8, c0);
-                                quant_store8(q1 + K * 8, c1);
-                                quant_store8(q2 + K * 8, c2);
-                                quant_store8(q3 + K * 8, c3);
+                                float16x4_t hr=vcr,hg=vcg,hb=vcb;
+                                if constexpr(Conditioned) {
+                                    const auto* hp=history+size_t(ry)*grid_w_*3;
+                                    float reflected[12];
+                                    if(x+4>grid_w_) {
+                                        for(int i=0;i<4;++i)
+                                            std::memcpy(reflected+i*3,hp+reflect_index(x+i,grid_w_)*3,12);
+                                        hp=reflected;
+                                    } else hp+=x*3;
+                                    const auto rgb=vld3q_f32(hp);
+                                    hr=norm_center(rgb.val[0]); hg=norm_center(rgb.val[1]); hb=norm_center(rgb.val[2]);
+                                }
+                                lift_pure_4px_neon(wl, nrow + x * 3, vcr, vcg, vcb, hr, hg, hb,
+                                                   qrow + x * 32, visc, vzp, custom_cond,
+                                                   v_style_h, v_tone_h, v_struct_h);
                             }
                         }
-                    }
+                    };
+                    if (custom_wp) run_rows(std::true_type{});
+                    else run_rows(std::false_type{});
                 });
                 return;
             }
@@ -1544,21 +1789,37 @@ public:
     }
 
     void run_back_from(Slot& S, const uint16_t* src_npu_u16, float temporal_strength,
-                       returnal_fast::ThreadPool& pool) {
+                       returnal_fast::ThreadPool& pool,
+                       __fp16* dst_fp16_rgba = nullptr,
+                       bool* out_fp16_written = nullptr) {
+        if (out_fp16_written) *out_fp16_written = false;
         ensure_scratches(pool.size());
         const bool use_temp = has_prev_ && (temporal_strength > 0.001f);
         const float max_alpha = std::clamp(temporal_strength, 0.0f, 0.85f);
 
         if (is_pure_) {
+            promote_slot_edit_to_history(S);
             // Pure-Hexagon back end: 8-wide NEON dequant head_c -> signed edit_grid + strict static-pixel gate (~0.06 ms @ 384x224!)
             decode_pure_u16_neon(src_npu_u16, S.proxy.data(), S.proxy.data(),
                                  active_prev_proxy(), active_prev_edit(), S.edit_grid.data(),
-                                 use_temp, max_alpha, pool);
+                                 use_temp, max_alpha, pool, dst_fp16_rgba);
+            if (out_fp16_written && dst_fp16_rgba) *out_fp16_written = true;
             if (temporal_strength > 0.001f || !has_prev_) {
-                save_history(S.edit_grid,S.proxy,pool);
+                if (slots_.size() == 1 && &S == &slots_[0] &&
+                    S.edit_grid.size() == prev_edit_.size() &&
+                    S.proxy.size() == prev_proxy_.size()) {
+                    prev_published_.reset();
+                    edit_hist_in_slot_ = true;
+                    proxy_hist_in_slot_ = true;
+                    has_prev_ = true;
+                } else {
+                    save_history(S.edit_grid,S.proxy,pool);
+                }
             }
             return;
         }
+        promote_slot_edit_to_history(S);
+        materialize_slot_proxy_history(S);
 
         // Hybrid back end: dequant -> up28 + merge -> b28 -> b29 -> merge30 -> b30 -> head
         const int half_h = field_h_ / 2;
@@ -3013,39 +3274,79 @@ private:
     // - High-key scenes (wp > 1): preserves full wp scaling on negative contact-AO/structure edits,
     //   rolls positive lift down to 0 by baseline pb >= 0.75 so bright highlights never blow out
     //   even under 1.35x-1.75x boost, and soft-knees above 0.75 toward 0.96 ceiling.
-    static inline float32x4_t white_point_edit_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
-                                                   float32x4_t v_wp, float32x4_t v_inv_wp) {
+    template<bool HiWp>
+    static inline float32x4_t wp_cand_ch_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
+                                               float32x4_t v_wp, float32x4_t v_inv_wp,
+                                               float32x4_t& d_scene_out) {
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t pn = vminq_f32(vmaxq_f32(vmulq_f32(pa, v_inv_wp), v_zero), v_one);
+        const float32x4_t xn = vminq_f32(vmaxq_f32(vaddq_f32(pn, h025), v_zero), v_one);
+        const float32x4_t d_scaled = vmulq_f32(vsubq_f32(xn, pn), v_wp);
+        if constexpr (HiWp) {
+            const float32x4_t hi_t = vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(pb, vdupq_n_f32(0.25f)), 2.0f), v_zero), v_one);
+            const float32x4_t d_scene = vfmsq_f32(d_scaled, vmaxq_f32(v_zero, d_scaled), hi_t);
+            float32x4_t cand = vaddq_f32(pa, d_scene);
+            cand = vfmsq_f32(cand, vmaxq_f32(v_zero, vsubq_f32(cand, pb)), hi_t);
+            d_scene_out = d_scene;
+            return cand;
+        } else {
+            d_scene_out = d_scaled;
+            return vaddq_f32(pa, d_scaled);
+        }
+    }
+
+    template<bool HiWp>
+    static inline float32x4_t wp_shoulder_ch_f32(float32x4_t pa, float32x4_t pb,
+                                                   float32x4_t cand, float32x4_t d_scene) {
         const float32x4_t v_zero = vdupq_n_f32(0.0f);
         const float32x4_t v_one = vdupq_n_f32(1.0f);
         const float32x4_t v_eps = vdupq_n_f32(1e-6f);
-        const float wp_s = vgetq_lane_f32(v_wp, 0);
-        const bool hi_wp = (wp_s > 1.001f);
-        const float32x4_t v_knee = vdupq_n_f32(hi_wp ? 0.75f : 0.85f);
-        const float32x4_t v_ceil = vdupq_n_f32(hi_wp ? 0.96f : 1.0f);
-        const float32x4_t pn = vminq_f32(vmaxq_f32(vmulq_f32(pa, v_inv_wp), v_zero), v_one);
-        const float32x4_t xn = vminq_f32(vmaxq_f32(vaddq_f32(pn, h025), v_zero), v_one);
-        const float32x4_t d_raw = vsubq_f32(xn, pn);
-        float32x4_t eff_gain = v_wp;
-        float32x4_t hi_t = v_zero;
-        if (hi_wp) {
-            hi_t = vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(pb, vdupq_n_f32(0.25f)), 2.0f), v_zero), v_one);
-            const float32x4_t pos_gain = vmulq_f32(v_wp, vsubq_f32(v_one, hi_t));
-            eff_gain = vbslq_f32(vcgtq_f32(d_raw, v_zero), pos_gain, v_wp);
-        }
-        const float32x4_t d_scene = vmulq_f32(d_raw, eff_gain);
-        float32x4_t cand = vaddq_f32(pa, d_scene);
-        if (hi_wp) {
-            const float32x4_t pos_net = vmaxq_f32(v_zero, vsubq_f32(cand, pb));
-            cand = vbslq_f32(vcgtq_f32(cand, pb), vfmaq_f32(pb, pos_net, vsubq_f32(v_one, hi_t)), cand);
-        }
-        const float32x4_t base_k = vmaxq_f32(hi_wp ? pb : pa, v_knee);
+        const float32x4_t v_knee = vdupq_n_f32(HiWp ? 0.75f : 0.85f);
+        const float32x4_t v_ceil = vdupq_n_f32(HiWp ? 0.96f : 1.0f);
+        const float32x4_t base_k = vmaxq_f32(HiWp ? pb : pa, v_knee);
         const float32x4_t hr = vmaxq_f32(v_zero, vsubq_f32(v_ceil, base_k));
         const float32x4_t ex = vmaxq_f32(v_zero, vsubq_f32(cand, base_k));
         const float32x4_t soft = vaddq_f32(base_k, vmulq_f32(vmulq_f32(hr, ex), fast_rcp_f32(vaddq_f32(vaddq_f32(hr, ex), v_eps))));
-        const uint32x4_t pos_cond = hi_wp ? vcgtq_f32(cand, pb) : vcgtq_f32(d_scene, v_zero);
+        const uint32x4_t pos_cond = HiWp ? vcgtq_f32(cand, pb) : vcgtq_f32(d_scene, v_zero);
         const uint32x4_t use_soft = vandq_u32(pos_cond, vcgtq_f32(cand, v_knee));
         const float32x4_t clamped = vminq_f32(vmaxq_f32(cand, v_zero), v_one);
         return vsubq_f32(vbslq_f32(use_soft, soft, clamped), pb);
+    }
+
+public:
+    template<bool HiWp>
+    static inline void white_point_edit_rgb3_f32(float32x4x3_t pa, float32x4x3_t pb,
+                                                 float32x4_t h0, float32x4_t h1, float32x4_t h2,
+                                                 float32x4_t v_wp, float32x4_t v_inv_wp,
+                                                 float32x4_t& er, float32x4_t& eg, float32x4_t& eb) {
+        float32x4_t ds0, ds1, ds2;
+        const float32x4_t c0 = wp_cand_ch_f32<HiWp>(pa.val[0], pb.val[0], h0, v_wp, v_inv_wp, ds0);
+        const float32x4_t c1 = wp_cand_ch_f32<HiWp>(pa.val[1], pb.val[1], h1, v_wp, v_inv_wp, ds1);
+        const float32x4_t c2 = wp_cand_ch_f32<HiWp>(pa.val[2], pb.val[2], h2, v_wp, v_inv_wp, ds2);
+        const float32x4_t vmax_c = vmaxq_f32(vmaxq_f32(c0, c1), c2);
+        if (vmaxvq_f32(vmax_c) <= (HiWp ? 0.75f : 0.85f)) {
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            er = vsubq_f32(vminq_f32(vmaxq_f32(c0, v_zero), v_one), pb.val[0]);
+            eg = vsubq_f32(vminq_f32(vmaxq_f32(c1, v_zero), v_one), pb.val[1]);
+            eb = vsubq_f32(vminq_f32(vmaxq_f32(c2, v_zero), v_one), pb.val[2]);
+            return;
+        }
+        er = wp_shoulder_ch_f32<HiWp>(pa.val[0], pb.val[0], c0, ds0);
+        eg = wp_shoulder_ch_f32<HiWp>(pa.val[1], pb.val[1], c1, ds1);
+        eb = wp_shoulder_ch_f32<HiWp>(pa.val[2], pb.val[2], c2, ds2);
+    }
+
+    static inline float32x4_t white_point_edit_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
+                                                   float32x4_t v_wp, float32x4_t v_inv_wp) {
+        float32x4_t ds;
+        if (vgetq_lane_f32(v_wp, 0) > 1.001f) {
+            const float32x4_t cand = wp_cand_ch_f32<true>(pa, pb, h025, v_wp, v_inv_wp, ds);
+            return wp_shoulder_ch_f32<true>(pa, pb, cand, ds);
+        }
+        const float32x4_t cand = wp_cand_ch_f32<false>(pa, pb, h025, v_wp, v_inv_wp, ds);
+        return wp_shoulder_ch_f32<false>(pa, pb, cand, ds);
     }
 
     static inline float white_point_edit_scalar(float pa, float pb, float h025, float wp, float inv_wp) {
@@ -3078,6 +3379,7 @@ private:
         return out - pb;
     }
 
+private:
     static inline float32x4_t fast_sigmoid_f32(float32x4_t x) {
         x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-16.0f)), vdupq_n_f32(16.0f));
         float32x4_t z = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(-1.44269504089f)));
@@ -3102,7 +3404,8 @@ private:
                               float* dst_edit_ptr,
                               bool use_temp,
                               float max_alpha,
-                              returnal_fast::ThreadPool& pool) const {
+                              returnal_fast::ThreadPool& pool,
+                              __fp16* dst_fp16_rgba = nullptr) const {
         int dx = 0, dy = 0;
         // A uniform pan is position-dependent in compressed coordinates.
         // Retain the normal static-pixel history gate, without a global shift.
@@ -3110,10 +3413,10 @@ private:
             use_temp = estimate_shift_data(prev_proxy_ptr, base_proxy_ptr, dx, dy, true);
         if (dx || dy)
             decode_history<true>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
-                                 prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool);
+                                 prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
         else
             decode_history<false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
-                                  prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, 0, 0, pool);
+                                  prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, 0, 0, pool, dst_fp16_rgba);
     }
 
     template<bool Warp>
@@ -3125,17 +3428,40 @@ private:
                         float* dst_edit_ptr,
                         bool use_temp,
                         float max_alpha, int dx, int dy,
-                        returnal_fast::ThreadPool& pool) const {
-        const float sc = W_.out_scale;
-        const float sc025 = 0.25f * sc;
-        const float zp = float(W_.out_zp);
-        const bool custom_wp = has_custom_white_point();
-        const float wp = white_point_scale_;
-        const float inv_wp = 1.0f / wp;
+                        returnal_fast::ThreadPool& pool,
+                        __fp16* dst_fp16_rgba = nullptr) const {
 #ifdef HEXEN_FIDELITY
         trace_alpha.assign(size_t(grid_h_)*grid_w_,0.f);
         trace_history=use_temp;
 #endif
+        if (!has_custom_white_point()) {
+            decode_history_impl<Warp, false, false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                                    prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+        } else if (white_point_scale_ > 1.001f) {
+            decode_history_impl<Warp, true, true>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                                  prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+        } else {
+            decode_history_impl<Warp, true, false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                                   prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+        }
+    }
+
+    template<bool Warp, bool CustomWp, bool HiWp>
+    void decode_history_impl(const uint16_t* src_npu_u16,
+                             const float* add_proxy_ptr,
+                             const float* base_proxy_ptr,
+                             const float* prev_proxy_ptr,
+                             const float* prev_edit_ptr,
+                             float* dst_edit_ptr,
+                             bool use_temp,
+                             float max_alpha, int dx, int dy,
+                             returnal_fast::ThreadPool& pool,
+                             __fp16* dst_fp16_rgba = nullptr) const {
+        const float sc = W_.out_scale;
+        const float sc025 = 0.25f * sc;
+        const float zp = float(W_.out_zp);
+        const float wp = white_point_scale_;
+        const float inv_wp = 1.0f / wp;
         const bool do_sig_skip = temporal_sigmoid_skip_;
         pool.parallel_for([&](int band, int bands) {
             const int r0 = (grid_h_ * band) / bands;
@@ -3146,6 +3472,7 @@ private:
             const float32x4_t v_wp = vdupq_n_f32(wp);
             const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
             const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float16x4_t v_zero_h = vdup_n_f16((__fp16)0.0f);
             const float32x4_t v_one = vdupq_n_f32(1.0f);
             const float32x4_t v_35 = vdupq_n_f32(35.0f);
             const float32x4_t v_90 = vdupq_n_f32(90.0f);
@@ -3165,6 +3492,7 @@ private:
                 const float* pprx = prev_proxy_ptr + prev_offset;
                 const float* ped = prev_edit_ptr + prev_offset;
                 float* ed = dst_edit_ptr + (size_t(r) * grid_w_) * 3;
+                __fp16* fp16_row = dst_fp16_rgba ? (dst_fp16_rgba + (size_t(r) * size_t(grid_w_)) * 4) : nullptr;
                 int c = 0;
                 for (; c + 8 <= grid_w_; c += 8) {
                     uint16x8x4_t q4 = vld4q_u16(qrow + c * 4);
@@ -3175,10 +3503,9 @@ private:
                         float32x4x3_t pa = vld3q_f32(padd + (c + off) * 3);
                         float32x4x3_t pb = (add_proxy_ptr == base_proxy_ptr) ? pa : vld3q_f32(pbas + (c + off) * 3);
                         float32x4_t er, eg, eb;
-                        if (custom_wp) {
-                            er = white_point_edit_f32(pa.val[0], pb.val[0], deq4(q0, v_sc025), v_wp, v_inv_wp);
-                            eg = white_point_edit_f32(pa.val[1], pb.val[1], deq4(q1, v_sc025), v_wp, v_inv_wp);
-                            eb = white_point_edit_f32(pa.val[2], pb.val[2], deq4(q2, v_sc025), v_wp, v_inv_wp);
+                        if constexpr (CustomWp) {
+                            white_point_edit_rgb3_f32<HiWp>(pa, pb, deq4(q0, v_sc025), deq4(q1, v_sc025), deq4(q2, v_sc025),
+                                                            v_wp, v_inv_wp, er, eg, eb);
                         } else {
                             er = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0, v_sc025)), v_zero), v_one), pb.val[0]);
                             eg = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1, v_sc025)), v_zero), v_one), pb.val[1]);
@@ -3234,6 +3561,14 @@ private:
                         }
                         float32x4x3_t out_v = {{er, eg, eb}};
                         vst3q_f32(ed + (c + off) * 3, out_v);
+                        if (fp16_row) {
+                            float16x4x4_t fout;
+                            fout.val[0] = vcvt_f16_f32(er);
+                            fout.val[1] = vcvt_f16_f32(eg);
+                            fout.val[2] = vcvt_f16_f32(eb);
+                            fout.val[3] = v_zero_h;
+                            vst4_f16(fp16_row + (c + off) * 4, fout);
+                        }
                     };
                     proc4(0, vget_low_u16(q4.val[0]), vget_low_u16(q4.val[1]), vget_low_u16(q4.val[2]), vget_low_u16(q4.val[3]));
                     proc4(4, vget_high_u16(q4.val[0]), vget_high_u16(q4.val[1]), vget_high_u16(q4.val[2]), vget_high_u16(q4.val[3]));
@@ -3245,7 +3580,7 @@ private:
                     const float h3 = (float(qrow[c * 4 + 3]) - zp) * sc;
                     const float p0r = pbas[c * 3 + 0], p0g = pbas[c * 3 + 1], p0b = pbas[c * 3 + 2];
                     float er, eg, eb;
-                    if (custom_wp) {
+                    if constexpr (CustomWp) {
                         er = white_point_edit_scalar(padd[c * 3 + 0], p0r, h0, wp, inv_wp);
                         eg = white_point_edit_scalar(padd[c * 3 + 1], p0g, h1, wp, inv_wp);
                         eb = white_point_edit_scalar(padd[c * 3 + 2], p0b, h2, wp, inv_wp);
@@ -3267,6 +3602,13 @@ private:
                         eb = eb * (1.0f - a) + ped[sx * 3 + 2] * a;
                     }
                     ed[c * 3 + 0] = er; ed[c * 3 + 1] = eg; ed[c * 3 + 2] = eb;
+                    if (fp16_row) {
+                        __fp16* fdst = fp16_row + c * 4;
+                        fdst[0] = (__fp16)er;
+                        fdst[1] = (__fp16)eg;
+                        fdst[2] = (__fp16)eb;
+                        fdst[3] = (__fp16)0.0f;
+                    }
                 }
             }
             if (band_tot > 0) {
@@ -3896,22 +4238,30 @@ private:
         if(fast_host_pipeline_ && count>=3*384*224 && pool.size()>1) pool.parallel_for(copy);
         else copy(0,1);
         prev_published_.reset();
+        edit_hist_in_slot_ = false;
+        proxy_hist_in_slot_ = false;
         has_prev_=true;
     }
     const float* active_prev_edit() const {
-        return (prev_published_ && prev_published_->edit.size() == prev_edit_.size())
-            ? prev_published_->edit.data()
-            : prev_edit_.data();
+        if (prev_published_ && prev_published_->edit.size() == prev_edit_.size())
+            return prev_published_->edit.data();
+        if (edit_hist_in_slot_ && !slots_.empty() && slots_[0].edit_grid.size() == prev_edit_.size())
+            return slots_[0].edit_grid.data();
+        return prev_edit_.data();
     }
     const float* active_prev_proxy() const {
-        return (prev_published_ && prev_published_->proxy.size() == prev_proxy_.size())
-            ? prev_published_->proxy.data()
-            : prev_proxy_.data();
+        if (prev_published_ && prev_published_->proxy.size() == prev_proxy_.size())
+            return prev_published_->proxy.data();
+        if (proxy_hist_in_slot_ && !slots_.empty() && slots_[0].proxy.size() == prev_proxy_.size())
+            return slots_[0].proxy.data();
+        return prev_proxy_.data();
     }
 
     std::vector<float> prev_edit_;
     std::vector<float> prev_proxy_;
     std::shared_ptr<const PublishedEffect> prev_published_;
+    bool edit_hist_in_slot_ = false;
+    bool proxy_hist_in_slot_ = false;
     bool has_prev_ = false;
     bool temporal_reprojection_ = false;
     bool foveated_grid_ = false;

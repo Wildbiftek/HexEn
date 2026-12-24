@@ -2402,7 +2402,10 @@ struct AnyStudentEngine {
                                bool legacy_bridge = false, bool allow_reuse = false,
                                const FramePower* power = nullptr,
                                const hexen_hdr::HdrSurfaceParams* hdr = nullptr,
-                               bool matched = false) {
+                               bool matched = false,
+                               __fp16* matched_fp16_dst = nullptr,
+                               bool* out_fp16_written = nullptr) {
+        if (out_fp16_written) *out_fp16_written = false;
         const int pidx = std::clamp(preset_idx, 0, int(hex.unified_presets.size()) - 1);
         const auto& pr = working(pidx);
         if (matched && pr.is_tile_ref) throw std::runtime_error("Matched Sync does not support tiles");
@@ -2467,6 +2470,7 @@ struct AnyStudentEngine {
         if (recent.swapped) {
             // The preceding compose needed the returning scene's base.
             // Restore the key for the unmodified resident output.
+            e2.materialize_slot_proxy_history(S2);
             S2.proxy.swap(recent.base);
             recent.swapped=false;
         }
@@ -2478,6 +2482,8 @@ struct AnyStudentEngine {
             const bool returning = !primary && recent.matches(last_sync_input, pidx, hex.execution_serial,
                                                                u_delta1, mixed ? u_next_hi : u_delta1, mixed, cur_wp_milli);
             if (primary || returning) {
+                e2.materialize_slot_proxy_history(S2);
+                if (!pair) e1.materialize_slot_proxy_history(S1);
                 const double decode_start = now_ms();
                 if (returning) {
                     S2.proxy.swap(recent.base);
@@ -2486,16 +2492,18 @@ struct AnyStudentEngine {
                     hex.returned_corrections.fetch_add(1,std::memory_order_relaxed);
                     if (pair)
                         e2.decode_total_edit_into(recent.bridge.data(),S2.proxy,recent.raw.data(),
-                                                  temporal,S2.edit_grid,pool,false,nullptr);
+                                                  temporal,S2.edit_grid,pool,false,nullptr,
+                                                  matched_fp16_dst,out_fp16_written);
                     else
-                        e1.run_back_from(S1,recent.raw.data(),temporal,pool);
+                        e1.run_back_from(S1,recent.raw.data(),temporal,pool,matched_fp16_dst,out_fp16_written);
                 } else if (pair) {
                     // decode_pass2_total_edit returns the baseline to the slot
                     // and the pass-2 input to u_proxy_hi, ready for another hit.
                     S2.proxy.swap(u_proxy_hi);
-                    e2.decode_pass2_total_edit(S2, u_proxy_hi, hex.unified_out_ptr(out_idx, S2), temporal, pool);
+                    e2.decode_pass2_total_edit(S2, u_proxy_hi, hex.unified_out_ptr(out_idx, S2), temporal, pool,
+                                               matched_fp16_dst, out_fp16_written);
                 } else {
-                    e1.run_back_from(S1, out1, temporal, pool);
+                    e1.run_back_from(S1, out1, temporal, pool, matched_fp16_dst, out_fp16_written);
                 }
                 recent.repeated=primary && same_context;
                 hex.reused_graph_calls.fetch_add(pair ? 2 : 1, std::memory_order_relaxed);
@@ -2516,11 +2524,13 @@ struct AnyStudentEngine {
             // A changed fine grid still requires the bridge, pass two and temporal decode.
             reused_sync_first_only = mixed && first_hit;
             if (!reused_sync_first_only) {
+                e1.promote_slot_proxy_to_history(S1);
                 S1.proxy.swap(u_delta1);
                 e1.run_front_from_proxy_nocopy(S1, S1.proxy, in1, pool);
             }
         } else {
             if (power) power->activate(hex, pr);
+            e1.promote_slot_proxy_to_history(S1);
             if (hdr) e1.downsample_proxy_rgba16f(src_bgra, pitch, S1.proxy, hdr->inv_white_scale, pool);
             else e1.downsample_proxy(src_bgra, pitch, S1.proxy, pool);
             const float wp_s = sync_wp_tracker.evaluate(
@@ -2544,7 +2554,7 @@ struct AnyStudentEngine {
             npu_calls.fetch_add(1, std::memory_order_relaxed);
             const double t2 = now_ms();
             if(conditioned) nt.pass[0].publish(e1,S1.proxy,S1.proxy,out1,pool);
-            e1.run_back_from(S1, out1, temporal, pool);
+            e1.run_back_from(S1, out1, temporal, pool, matched_fp16_dst, out_fp16_written);
             const double t3 = now_ms();
             pack_ms = t1 - t0; qnn_ms = t2 - t1; dec_ms = t3 - t2;
             if (out_pack1_ms) *out_pack1_ms = pack_ms;
@@ -2574,11 +2584,13 @@ struct AnyStudentEngine {
         double interp_ms = 0.0, lift2_ms = 0.0;
         const bool want_sub = (out_bridge_interp_ms != nullptr) || (out_bridge_lift2_ms != nullptr);
         if (same_pair && can_reuse) {
+            e2.promote_slot_proxy_to_history(S2);
             u_proxy_hi.swap(S1.proxy);
             e2.lift_same_grid_pass2(S2, u_proxy_hi, out1, in2, pool,
                                     want_sub ? &interp_ms : nullptr, want_sub ? &lift2_ms : nullptr);
         } else {
             e1.decode_raw_delta_grid(S1, out1, u_delta1, pool);
+            e2.promote_slot_proxy_to_history(S2);
             if (same_pair) u_proxy_hi.swap(S1.proxy);
             else if (can_reuse) u_proxy_hi.swap(u_next_hi);
             else if (hdr) e2.downsample_proxy_rgba16f(src_bgra, pitch, u_proxy_hi, hdr->inv_white_scale, pool);
@@ -2598,7 +2610,7 @@ struct AnyStudentEngine {
         const double t4 = now_ms();
 
         if(conditioned) nt.pass[1].publish(e2,u_proxy_hi,S2.proxy,out2,pool);
-        e2.decode_pass2_total_edit(S2, u_proxy_hi, out2, temporal, pool);
+        e2.decode_pass2_total_edit(S2, u_proxy_hi, out2, temporal, pool, matched_fp16_dst, out_fp16_written);
         if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli};
         const double t5 = now_ms();
 
@@ -7834,18 +7846,21 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
                 throw std::runtime_error("Selfcheck capture slot failed");
         }
         tracker.begin_active(cur_tk.slot, uint64_t(f + 1));
-        gpu.await_matched_slot(cur_tk, cur_lease, model.engine.u_delta1, model.engine.u_next_hi);
+        gpu.await_matched_slot(cur_tk, cur_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
 
         double pm = 0, qm = 0, dm = 0, cm = 0;
         std::atomic<uint64_t> calls{0};
         int out_gidx = -1;
         Dx12Hybrid::Lease next_lease;
         LiveHybrid::MatchedTicket next_tk;
+        __fp16* matched_fp16 = gpu.matched_slot_fp16_write_ptr(cur_tk, true);
+        bool fp16_written = false;
         if (use_overlap) {
             npu_thr.start([&]() {
                 out_gidx = model.engine.run_unified_infer_sync(
                     pidx, nullptr, W, H, int(pitch), 0.0f, pool, pm, qm, dm, calls,
-                    nullptr, nullptr, nullptr, nullptr, false, true, nullptr, hp, true);
+                    nullptr, nullptr, nullptr, nullptr, false, true, nullptr, hp, true,
+                    matched_fp16, &fp16_written);
             });
             if (f + 1 < kFrames) {
                 if (f == 0 && f + 2 < kFrames) {
@@ -7868,7 +7883,8 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
         } else {
             out_gidx = model.engine.run_unified_infer_sync(
                 pidx, nullptr, W, H, int(pitch), 0.0f, pool, pm, qm, dm, calls,
-                nullptr, nullptr, nullptr, nullptr, false, true, nullptr, hp, true);
+                nullptr, nullptr, nullptr, nullptr, false, true, nullptr, hp, true,
+                matched_fp16, &fp16_written);
         }
 
         auto& eng_slot = model.engine.unified_engines.at(size_t(out_gidx))->slot(0);
@@ -7878,7 +7894,8 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
             gpu_proxy = eng_slot.proxy;
             gpu_edit = eng_slot.edit_grid;
         }
-        gpu.pack_matched_slot(cur_tk, eng_slot.edit_grid, eng_slot.proxy, true);
+        if (fp16_written) gpu.commit_matched_slot_packed(cur_tk);
+        else gpu.pack_matched_slot(cur_tk, eng_slot.edit_grid, eng_slot.proxy, true);
         gpu.draw_matched_slot(nullptr, cur_tk, 1.35f, true, true, offscreen_rt.Get());
         dx12->readback_texture(offscreen_rt.Get(), gpu_out.data(), pitch);
         hr_check(cur_lease.release(), "Release selfcheck lease");
@@ -11210,7 +11227,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         src_tex.Reset();
                                         close_winrt(frame);
                                     }
-                                    gpu->await_matched_slot(cur_ticket, borrowed, engine.u_delta1, engine.u_next_hi);
+                                    gpu->await_matched_slot(cur_ticket, borrowed, engine.u_delta1, engine.u_next_hi, &pool);
 #ifdef HEXEN_ASYNC_VK
                                     if(audit_sync) {
                                         if(gpu->has_first()) gpu->first=engine.u_delta1;
@@ -11221,7 +11238,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 staged_source=gpu->last;
                                 mapped_at=last_frame_ms=matched_route ? now_ms() : submitted_at;
                                 stage.copy=copy_at?submitted_at-copy_at:0;
-                                if(dx12 && dx12->adaptive_input && !overlap_promoted) sync_input.observe(t_frame0,mapped_at);
+                                if (dx12 && dx12->adaptive_input && !overlap_promoted) sync_input.observe(t_frame0, mapped_at);
                                 stage.map=mapped_at-submitted_at;
                                 if (sess_enabled && sess_tel.requested_at.size()<90000)
                                     sess_tel.requested_at.emplace(t_frame0,t_frame0);
@@ -13375,6 +13392,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const int pidx = dispatched_preset;
                         const bool is_4k_tile = hex.unified_presets[size_t(pidx)].is_tile_ref;
                         int out_gidx = last_sync_out_gidx;
+                        bool fp16_written = false;
                         sync_npu_passthrough = npu_hold_off();
                         if (!reuse_sync_edit && !sync_npu_passthrough) {
                             auto votes = frame_power(st, false);
@@ -13410,6 +13428,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                    hud_guard_cur,edit_gate);
                             }
                             try {
+                                __fp16* matched_fp16 = (gpu_frame && !edit_gate.slot)
+                                    ? gpu->matched_slot_fp16_write_ptr(cur_ticket, st.sync_upload || player_route)
+                                    : nullptr;
                                 const bool use_sync_overlap = st.sync_overlap && matched_route && gpu_frame && dx12 &&
                                     dx12->resident_guide && !is_4k_tile && !reuse_sync_edit && !sync_npu_passthrough &&
                                     !st.sync_ahead && !st.sync_cadence &&
@@ -13432,7 +13453,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             pack_ms, qnn_ms, dec_ms, st.npu_calls,
                                             nullptr, nullptr, nullptr, nullptr,
                                             st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
-                                            frame_is_hdr ? &hdr_params : nullptr, gpu_frame);
+                                            frame_is_hdr ? &hdr_params : nullptr, gpu_frame,
+                                            matched_fp16, &fp16_written);
                                     });
                                     SyncJoinGuard join_guard{sync_npu_thread};
                                     try {
@@ -13538,7 +13560,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pack_ms, qnn_ms, dec_ms, st.npu_calls,
                                     nullptr, nullptr, nullptr, nullptr,
                                     st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
-                                    frame_is_hdr ? &hdr_params : nullptr,gpu_frame);
+                                    frame_is_hdr ? &hdr_params : nullptr, gpu_frame,
+                                    matched_fp16, &fp16_written);
                                 }
                                 st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
                                 if (qnn_ms > 0) {
@@ -13580,6 +13603,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             auto& slot=engine.unified_engines.at(size_t(out_gidx))->slot(0);
                             if (edit_gate.slot) {
                                 gpu->pack_matched(slot.edit_grid,slot.proxy,st.sync_upload || player_route,edit_gate);
+                            } else if (fp16_written) {
+                                gpu->commit_matched_slot_packed(cur_ticket);
                             } else {
                                 gpu->pack_matched_slot(cur_ticket, slot.edit_grid, slot.proxy, st.sync_upload || player_route);
                             }

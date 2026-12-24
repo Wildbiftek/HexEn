@@ -25,6 +25,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "json.hpp"
 #include "overlay_idle.hpp"
@@ -1009,6 +1012,43 @@ struct WhitePointAnchorTracker {
         uint32_t hist[256]{};
         uint32_t total = 0;
         uint32_t bright_cnt = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint32_t h0[256]{}, h1[256]{}, h2[256]{}, h3[256]{};
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_half = vdupq_n_f32(0.5f);
+        const float32x4_t v_255 = vdupq_n_f32(255.0f);
+        const float32x4_t v_088 = vdupq_n_f32(0.88f);
+        uint32x4_t v_bright = vdupq_n_u32(0);
+        for (int y = y0; y < y1; ++y) {
+            const float* row = proxy_rgb + size_t(y) * size_t(gw) * 3;
+            int x = x0;
+            for (; x + 4 <= x1; x += 4) {
+                const float32x4x3_t rgb = vld3q_f32(row + size_t(x) * 3);
+                const float32x4_t peak = vmaxnmq_f32(vmaxnmq_f32(rgb.val[0], rgb.val[1]), rgb.val[2]);
+                v_bright = vsubq_u32(v_bright, vcgeq_f32(peak, v_088));
+                const float32x4_t scaled = vminnmq_f32(vmaxnmq_f32(vaddq_f32(vmulq_f32(peak, v_255), v_half), v_zero), v_255);
+                const uint32x4_t bins = vcvtq_u32_f32(scaled);
+                uint32_t b[4];
+                vst1q_u32(b, bins);
+                ++h0[b[0]];
+                ++h1[b[1]];
+                ++h2[b[2]];
+                ++h3[b[3]];
+            }
+            for (; x < x1; ++x) {
+                const float* p = row + size_t(x) * 3;
+                const float peak = std::max({p[0], p[1], p[2]});
+                const int bin = std::clamp(int(peak * 255.0f + 0.5f), 0, 255);
+                ++h0[bin];
+                if (peak >= 0.88f) ++bright_cnt;
+            }
+            total += uint32_t(x1 - x0);
+        }
+        bright_cnt += vaddvq_u32(v_bright);
+        for (int i = 0; i < 256; ++i) {
+            hist[i] = h0[i] + h1[i] + h2[i] + h3[i];
+        }
+#else
         for (int y = y0; y < y1; ++y) {
             const float* row = proxy_rgb + size_t(y) * size_t(gw) * 3;
             for (int x = x0; x < x1; ++x) {
@@ -1020,6 +1060,7 @@ struct WhitePointAnchorTracker {
                 ++total;
             }
         }
+#endif
         if (total == 0) return smoothed_wp;
 
         auto pct_bin = [&](double q) -> float {

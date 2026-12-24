@@ -792,6 +792,84 @@ static void surface_lock_and_white_point_checks() {
                       "white-point > 1.0 positive lift roll-off failed on highlights");
             }
         }
+        // Verify white_point_edit_rgb3_f32<HiWp> matches white_point_edit_scalar within 1e-5 across
+        // dark, mid, bright, above-knee (>0.75 / >0.85), >1.0 HDR, and negative scRGB inputs.
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        {
+            const float samples_pa[12] = {-0.25f, 0.02f, 0.18f, 0.45f, 0.72f, 0.79f, 0.88f, 0.95f, 1.15f, 0.30f, 0.76f, -0.05f};
+            const float samples_pb[12] = {-0.20f, 0.05f, 0.22f, 0.42f, 0.74f, 0.77f, 0.86f, 0.93f, 1.10f, 0.28f, 0.75f,  0.00f};
+            const float samples_h[12]  = { 0.12f, -0.08f, 0.15f, -0.18f, 0.08f, 0.12f, 0.20f, -0.25f, 0.15f, -0.35f, 0.30f, 0.10f};
+            for (float test_wp : {1.25f, 0.80f}) {
+                const bool hi = test_wp > 1.001f;
+                const float inv_w = 1.0f / test_wp;
+                const float32x4_t v_w = vdupq_n_f32(test_wp), v_iw = vdupq_n_f32(inv_w);
+                for (int base = 0; base < 12; base += 4) {
+                    float32x4x3_t pa, pb;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        float a4[4], b4[4];
+                        for (int k = 0; k < 4; ++k) {
+                            a4[k] = samples_pa[(base + k + ch * 3) % 12];
+                            b4[k] = samples_pb[(base + k + ch * 3) % 12];
+                        }
+                        pa.val[ch] = vld1q_f32(a4);
+                        pb.val[ch] = vld1q_f32(b4);
+                    }
+                    float h_arr[3][4];
+                    for (int ch = 0; ch < 3; ++ch)
+                        for (int k = 0; k < 4; ++k)
+                            h_arr[ch][k] = samples_h[(base + k + ch * 5) % 12];
+                    const float32x4_t vh0 = vld1q_f32(h_arr[0]);
+                    const float32x4_t vh1 = vld1q_f32(h_arr[1]);
+                    const float32x4_t vh2 = vld1q_f32(h_arr[2]);
+                    float32x4_t er, eg, eb;
+                    if (hi) Engine::white_point_edit_rgb3_f32<true>(pa, pb, vh0, vh1, vh2, v_w, v_iw, er, eg, eb);
+                    else Engine::white_point_edit_rgb3_f32<false>(pa, pb, vh0, vh1, vh2, v_w, v_iw, er, eg, eb);
+                    float out[3][4];
+                    vst1q_f32(out[0], er); vst1q_f32(out[1], eg); vst1q_f32(out[2], eb);
+                    for (int ch = 0; ch < 3; ++ch) {
+                        for (int k = 0; k < 4; ++k) {
+                            const int idx = (base + k + ch * 3) % 12;
+                            const float ref = Engine::white_point_edit_scalar(
+                                samples_pa[idx], samples_pb[idx], h_arr[ch][k], test_wp, inv_w);
+                            check(std::fabs(out[ch][k] - ref) < 1e-5f,
+                                  "white_point_edit_rgb3_f32 diverged from white_point_edit_scalar");
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        // Also verify decode_raw_delta_grid_ptr & decode_total_edit_into NEON vs scalar tail on w=15 (0..6 == 8..14)
+        {
+            constexpr int pw = 15, ph = 1;
+            Engine pe(Engine::CompositorCanvasTag{}, pw, ph);
+            std::vector<uint16_t> praw(pw * 4);
+            std::vector<float> pxy(pw * 3), pdelta(pw * 3), pedit(pw * 3);
+            for (int c = 0; c < pw; ++c) {
+                const int m = (c >= 8) ? (c - 8) : c;
+                const float v = (m == 6) ? 0.94f : float(m) * 0.14f;
+                pxy[c * 3 + 0] = v;
+                pxy[c * 3 + 1] = std::min(1.0f, v * 0.85f);
+                pxy[c * 3 + 2] = std::min(1.0f, v * 0.70f);
+                praw[c * 4 + 0] = uint16_t(pe.out_zp() + (m % 4) + 1);
+                praw[c * 4 + 1] = uint16_t(pe.out_zp() + ((m + 1) % 4) + 1);
+                praw[c * 4 + 2] = uint16_t(pe.out_zp() + ((m + 2) % 4) + 1);
+                praw[c * 4 + 3] = uint16_t(pe.out_zp());
+            }
+            for (float wp_v : {0.80f, 1.00f, 1.25f}) {
+                pe.set_white_point_scale(wp_v);
+                pe.decode_raw_delta_grid_ptr(pxy.data(), praw.data(), pdelta, pool);
+                pe.decode_total_edit_into(pxy.data(), pxy, praw.data(), 0.0f, pedit, pool, true, nullptr);
+                for (int c = 0; c < 7; ++c) {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        check(std::fabs(pdelta[c * 3 + ch] - pdelta[(c + 8) * 3 + ch]) < 1e-5f,
+                              "decode_raw_delta_grid_ptr NEON vs scalar tail mismatch");
+                        check(std::fabs(pedit[c * 3 + ch] - pedit[(c + 8) * 3 + ch]) < 1e-5f,
+                              "decode_total_edit_into NEON vs scalar tail mismatch");
+                    }
+                }
+            }
+        }
     }
 
     // 4. Single-pass global sub-cell alignment (sub_dx, sub_dy) + compose_edit fast/legacy parity

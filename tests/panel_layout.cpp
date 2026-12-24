@@ -858,6 +858,101 @@ int wmain(int argc,wchar_t** argv) {
         for (size_t i = 0; i < px.size(); i += 15) { px[i] = 0.99f; px[i+1] = 0.99f; px[i+2] = 0.99f; }
         const float w1 = wp.evaluate(px.data(),gw,gh,0,0,gw,gh,{1,100},216.67);
         assert(std::fabs(w1 - w0) <= 0.08f * (16.67f / 1000.0f) + 1e-5f);
+
+        // Parity vs independent scalar histogram reference across non-multiple-of-4 size,
+        // cropped sub-rect, gradients, >1.0 HDR peaks, and negative scRGB values.
+        constexpr int ogw = 67, ogh = 39;
+        const int off_x = 3, off_y = 2, fit_w = 59, fit_h = 33;
+        std::vector<float> hdr_px(size_t(ogw) * ogh * 3);
+        auto scalar_ref_eval = [&](overlay_extras::WhitePointAnchorTracker& ref_st, double ts) {
+            const int mx = std::max(0, fit_w / 12), my = std::max(0, fit_h / 12);
+            const int x0 = std::clamp(off_x + mx, 0, ogw - 1);
+            const int x1 = std::clamp(off_x + fit_w - mx, x0 + 1, ogw);
+            const int y0 = std::clamp(off_y + my, 0, ogh - 1);
+            const int y1 = std::clamp(off_y + fit_h - my, y0 + 1, ogh);
+            uint32_t hist[256]{};
+            uint32_t total = 0, bright = 0;
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    const float* p = hdr_px.data() + (size_t(y) * ogw + x) * 3;
+                    const float peak = std::max({p[0], p[1], p[2]});
+                    ++hist[std::clamp(int(peak * 255.0f + 0.5f), 0, 255)];
+                    if (peak >= 0.88f) ++bright;
+                    ++total;
+                }
+            }
+            auto qbin = [&](double q) {
+                const double tgt = q * double(total);
+                uint32_t acc = 0;
+                for (int b = 0; b < 256; ++b) {
+                    const uint32_t prev = acc;
+                    acc += hist[b];
+                    if (double(acc) >= tgt) {
+                        const double frac = (hist[b] > 0) ? (tgt - double(prev)) / double(hist[b]) : 0.0;
+                        return float(std::clamp(double(b) - 0.5 + frac, 0.0, 255.0) / 255.0);
+                    }
+                }
+                return 1.0f;
+            };
+            const float p50 = qbin(0.50), p985 = qbin(0.985), bf = float(bright) / float(total);
+            float wt = 1.0f;
+            if (p985 > 0.86f || bf > 0.04f)
+                wt = std::clamp(1.0f + 0.75f * std::max(0.0f, p985 - 0.86f) + 0.55f * std::max(0.0f, bf - 0.04f), 1.00f, 1.32f);
+            else if (p985 < 0.74f && p50 < 0.28f) {
+                const float db = std::clamp((0.74f - p985) * 10.0f, 0.0f, 1.0f) * std::clamp((0.28f - p50) * 12.5f, 0.0f, 1.0f);
+                wt = 1.0f + db * (std::clamp(p985 / 0.76f, 0.78f, 1.00f) - 1.0f);
+            }
+            if (!ref_st.primed) {
+                ref_st.smoothed_wp = wt; ref_st.prev_p50 = p50; ref_st.primed = true;
+            } else {
+                const double dt = (ref_st.last_eval_ms > 0.0) ? std::clamp(ts - ref_st.last_eval_ms, 1.0, 250.0) : 16.67;
+                if (ref_st.prev_p50 >= 0.0f && std::fabs(p50 - ref_st.prev_p50) > 0.22f) {
+                    if (++ref_st.cut_streak >= 2) { ref_st.cut_settle_ms = 500.0; ref_st.prev_p50 = p50; ref_st.cut_streak = 0; }
+                } else { ref_st.cut_streak = 0; ref_st.prev_p50 = p50; }
+                if (ref_st.cut_streak != 1) {
+                    float alpha, max_step;
+                    if (ref_st.cut_settle_ms > 0.0) {
+                        ref_st.cut_settle_ms = std::max(0.0, ref_st.cut_settle_ms - dt);
+                        alpha = 1.0f - std::exp(-float(dt) / 180.0f);
+                        max_step = 1.20f * float(dt * 0.001);
+                    } else {
+                        const float diff = std::fabs(wt - ref_st.smoothed_wp);
+                        if (!ref_st.tracking_active && diff > 0.012f) ref_st.tracking_active = true;
+                        else if (ref_st.tracking_active && diff < 0.005f) ref_st.tracking_active = false;
+                        alpha = ref_st.tracking_active ? (1.0f - std::exp(-float(dt) / 1600.0f)) : 0.0f;
+                        max_step = 0.08f * float(dt * 0.001);
+                    }
+                    const float step = std::clamp((wt - ref_st.smoothed_wp) * alpha, -max_step, max_step);
+                    ref_st.smoothed_wp = std::clamp(ref_st.smoothed_wp + step, 0.78f, 1.32f);
+                }
+            }
+            ref_st.last_eval_ms = ts;
+            return ref_st.smoothed_wp;
+        };
+        overlay_extras::WhitePointAnchorTracker wp_actual, wp_ref;
+        for (int frame = 0; frame < 6; ++frame) {
+            for (int y = 0; y < ogh; ++y) {
+                for (int x = 0; x < ogw; ++x) {
+                    const size_t idx = (size_t(y) * ogw + x) * 3;
+                    const float u = float(x) / float(ogw - 1);
+                    const float v = float(y) / float(ogh - 1);
+                    if (frame % 2 == 0) {
+                        // Mix negative scRGB, dark shadow, midtones, and >1.0 HDR highlights
+                        hdr_px[idx + 0] = -0.35f + 2.45f * u;
+                        hdr_px[idx + 1] = -0.20f + 1.65f * v;
+                        hdr_px[idx + 2] = 0.15f + 1.10f * u * v;
+                    } else {
+                        hdr_px[idx + 0] = -0.40f + 0.65f * u;
+                        hdr_px[idx + 1] = -0.15f + 0.45f * v;
+                        hdr_px[idx + 2] = 0.05f + 0.25f * (1.0f - u);
+                    }
+                }
+            }
+            const double ts = 100.0 + frame * 16.67;
+            const float a_val = wp_actual.evaluate(hdr_px.data(), ogw, ogh, off_x, off_y, fit_w, fit_h, {1, 100}, ts);
+            const float r_val = scalar_ref_eval(wp_ref, ts);
+            assert(std::fabs(a_val - r_val) < 1e-6f);
+        }
     }
     // ElasticSyncController fit-streak & 90-frame miss cooldown
     {

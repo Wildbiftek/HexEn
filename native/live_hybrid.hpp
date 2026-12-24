@@ -899,8 +899,7 @@ struct LiveHybrid {
         return true;
     }
 
-    void await_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease,
-                            std::vector<float>& low_out, std::vector<float>& high_out) {
+    const Dx12Hybrid::Slot& prepare_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease) {
         if (!dx || !dx->split_proxy || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
             (dx->interop && (lease.owner != dx || lease.slot != &dx->ring[tk.slot])))
             throw std::runtime_error("No matched input");
@@ -914,19 +913,102 @@ struct LiveHybrid {
                 WaitForSingleObject(wake, 500) != WAIT_OBJECT_0 || !dx->motion_ready(slot))
                 throw std::runtime_error("Matched proxy fence timed out");
         }
-        bool same = false;
-        if (has_first()) {
-            low_out.resize(size_t(grid1_w) * grid1_h * 3);
-            unpack(slot.mapped, dx->compact_pitch, grid1_w, grid1_h, low_out.data(), same);
-        }
-        auto& output = has_first() ? high_out : low_out;
-        output.resize(size_t(grid2_w) * grid2_h * 3);
-        unpack(static_cast<const BYTE*>(slot.mapped) + size_t(grid1_h) * dx->compact_pitch,
-               dx->compact_pitch, grid2_w, grid2_h, output.data(), same);
+        return slot;
+    }
+
+    void finish_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Slot& slot) {
         matched_fence = slot.proxy;
         matched_source = tk.source_id;
         last = tk.stamp;
         ++stats.mapped;
+    }
+
+    static void unpack_matched_rows(const void* data, size_t pitch, int w, int y0, int y1, float* dest) {
+        for (int y = y0; y < y1; ++y) {
+            const auto* p = reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(data) + size_t(y) * pitch);
+            float* q = dest + size_t(y) * size_t(w) * 3;
+            int x = 0;
+            for (; x + 8 <= w; x += 8) {
+                const auto v = vld4q_f16(p + 4 * x);
+                for (int half = 0; half < 2; ++half) {
+                    float32x4x3_t rgb;
+                    for (int k = 0; k < 3; ++k)
+                        rgb.val[k] = vcvt_f32_f16(half ? vget_high_f16(v.val[k]) : vget_low_f16(v.val[k]));
+                    vst3q_f32(q + 3 * x + half * 12, rgb);
+                }
+            }
+            for (; x < w; ++x) {
+                const __fp16* sp = p + 4 * x;
+                q[3 * x + 0] = float(sp[0]);
+                q[3 * x + 1] = float(sp[1]);
+                q[3 * x + 2] = float(sp[2]);
+            }
+        }
+    }
+
+    void await_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease,
+                            std::vector<float>& low_out, std::vector<float>& high_out) {
+        const auto& slot = prepare_matched_slot(tk, lease);
+        if (has_first()) {
+            low_out.resize(size_t(grid1_w) * grid1_h * 3);
+            unpack_matched_rows(slot.mapped, dx->compact_pitch, grid1_w, 0, grid1_h, low_out.data());
+        }
+        auto& output = has_first() ? high_out : low_out;
+        output.resize(size_t(grid2_w) * grid2_h * 3);
+        unpack_matched_rows(static_cast<const BYTE*>(slot.mapped) + size_t(grid1_h) * dx->compact_pitch,
+                            dx->compact_pitch, grid2_w, 0, grid2_h, output.data());
+        finish_matched_slot(tk, slot);
+    }
+
+    template <class Pool>
+    void await_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease,
+                            std::vector<float>& low_out, std::vector<float>& high_out, Pool* pool) {
+        const size_t total_pixels = (has_first() ? size_t(grid1_w) * size_t(grid1_h) : 0) +
+                                    size_t(grid2_w) * size_t(grid2_h);
+        if (!pool || pool->size() <= 1 || total_pixels < 220000) {
+            await_matched_slot(tk, lease, low_out, high_out);
+            return;
+        }
+        const auto& slot = prepare_matched_slot(tk, lease);
+        const bool first_grid = has_first();
+        if (first_grid) low_out.resize(size_t(grid1_w) * grid1_h * 3);
+        auto& output = first_grid ? high_out : low_out;
+        output.resize(size_t(grid2_w) * grid2_h * 3);
+        const BYTE* base2 = static_cast<const BYTE*>(slot.mapped) + size_t(grid1_h) * dx->compact_pitch;
+        const int total_h = (first_grid ? grid1_h : 0) + grid2_h;
+        pool->parallel_for([&](int band, int bands) {
+            const int gy0 = (total_h * band) / bands;
+            const int gy1 = (total_h * (band + 1)) / bands;
+            if (first_grid) {
+                const int lo0 = gy0;
+                const int lo1 = std::min(gy1, grid1_h);
+                if (lo0 < lo1) unpack_matched_rows(slot.mapped, dx->compact_pitch, grid1_w, lo0, lo1, low_out.data());
+                const int hi0 = std::max(0, gy0 - grid1_h);
+                const int hi1 = gy1 - grid1_h;
+                if (hi0 < hi1) unpack_matched_rows(base2, dx->compact_pitch, grid2_w, hi0, hi1, high_out.data());
+            } else {
+                unpack_matched_rows(base2, dx->compact_pitch, grid2_w, gy0, gy1, output.data());
+            }
+        });
+        finish_matched_slot(tk, slot);
+    }
+
+    __fp16* matched_slot_fp16_write_ptr(const MatchedTicket& tk, bool upload) const {
+        if (!upload || !dx || !dx->resident_guide || dx->grid_ring ||
+            dx->grid_pitch != UINT(grid2_w) * 8u ||
+            tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
+            dx->ring[tk.slot].proxy != tk.proxy_fence || !dx->ring[tk.slot].write)
+            return nullptr;
+        return reinterpret_cast<__fp16*>(dx->ring[tk.slot].write);
+    }
+
+    void commit_matched_slot_packed(MatchedTicket& tk) {
+        if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
+            dx->ring[tk.slot].proxy != tk.proxy_fence || !dx->ring[tk.slot].write)
+            throw std::runtime_error("Missing matched upload slot");
+        tk.packed = true;
+        packed_upload = true;
+        packed_source = tk.source_id;
     }
 
     void pack_matched_slot(MatchedTicket& tk, const std::vector<float>& rgb, const std::vector<float>& proxy_rgb,
