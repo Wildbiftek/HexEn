@@ -24,15 +24,18 @@ def is_elevated() -> bool:
         return False
 
 
-def build(fixtures=None, *, async_player=False, lpac_pair=False):
+def build(fixtures=None, *, async_player=False, lpac_pair=False, dxgi_clock=False):
     from scripts.run_universal_overlay import COMPILER
-    if sum(bool(x) for x in (fixtures, async_player, lpac_pair)) > 1:
+    if sum(bool(x) for x in (fixtures, async_player, lpac_pair, dxgi_clock)) > 1:
         raise ValueError("Choose a single collector")
     HOME.mkdir(parents=True, exist_ok=True)
     target = HOME / ("hexen_fixture_gpu.exe" if fixtures else "hexen_scheduler.exe")
     flags = []
     libs = ["-ladvapi32"]
-    if async_player:
+    if dxgi_clock:
+        target = HOME / "hexen_present_clock.exe"
+        flags.append("-DHEXEN_DXGI_CLOCK")
+    elif async_player:
         target = HOME / "hexen_async_gpu.exe"
         flags.append("-DHEXEN_ASYNC_PLAYER")
     elif lpac_pair:

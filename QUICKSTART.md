@@ -4,7 +4,7 @@
 
 # HexEn player manual
 
-**Upgrading to [r26 Slipstream](docs/R26_RELEASE.md) from [r25 Split Times](docs/R25_RELEASE.md)?** Extract it into a new
+**Upgrading to [r27 Launch Control](docs/R27_RELEASE.md) from [r26 Slipstream](docs/R26_RELEASE.md)?** Extract it into a new
 folder and copy your existing model bundles into `models`. Eligible DX12 Overlap
 windows continue to use area averaging for neural input. No Vulkan SDK is needed to
 play. [Framewarp Auto](#framewarp-auto) is now part of DX12 Overlap on the tested 30 FPS profile. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
@@ -193,6 +193,8 @@ especially with two passes. See [measurements and lab controls](docs/NEURAL_HIST
 **Insert → Motion → Framewarp** switches between Auto and Off. In Compact, use the **Framewarp** button beside **Local motion**. Auto looks for an unused refresh between two regularly spaced game frames. It predicts a small camera move and redraws the latest enhanced image once. The game and Hexagon still run at their original rates. Off is saved across launches. Use `--no-framewarp` or `--framewarp-auto` to override the saved choice for one launch.
 
 The initial Auto profile targets the Adreno X2-90 with driver 32.0.187.1 and Hexagon V81 on AC power. Use **Window** capture, Windows HDR, 2880 × 1800, 120 Hz, B 320 → 384, Async Full, Local motion and DX12 Overlap. Only steady 30 FPS motion qualifies. A prediction can bring visible updates close to 60 per second. The player skips fills on missing power or timing data, at 45 W or higher, or when a new source or a busy GPU takes priority. Monitor capture, Sync and the standalone player retain their own behavior.
+
+In r27, Auto changes how it schedules the extra image when whole-chip power reaches 30 W. It gives the real frame two refreshes, starts the prediction while waiting for Windows to confirm that frame, and skips the prediction if the GPU misses its deadline. Ordinary timing resumes below 26 W. The switch is automatic. Windows can still display a submitted prediction late.
 
 **Paused at 45 W SoC limit** means the power reading covers the whole chip, including the game. **Paused by thermal guard** can persist while the chip cools. Both messages apply only to the extra Framewarp image. Real frames and the selected neural effect continue. If power stays high, try the game's own frame cap and a less demanding scene before testing again.
 
@@ -434,12 +436,50 @@ capture. The model runs on Hexagon. Unsupported grids, Fast mode and CPU image
 tools use Oryon for composition. CPU composition can use the same opaque
 output. Stall-aware refresh applies to eligible CPU captures.
 
+### Matched DX12 Sync
+
+In [r27 Launch Control](docs/R27_RELEASE.md), choose **Window** capture, **Native**, **Sync**
+and **Output Auto** or **DX12**. Turn off automatic preset selection.
+On the tested Adreno X2-90 driver 32.0.187.1 with Hexagon V81 and an
+HDR window, **System** shows
+**DX12 Matched Sync** when active. The player keeps the original frame
+until Hexagon finishes that frame's correction. It never fills a gap
+with a predicted frame in this mode.
+
+Both **Preset A** and **Preset B** support these fixed grids.
+
+| Neural passes | Grids |
+|---|---|
+| Single | 320, 384, 448, 512, 640 |
+| Double, same grid | 320, 384, 512 |
+| Double, mixed grids | 320 → 384, 384 → 512, 384 → 640, 512 → 640 |
+
+Start with **B 320 → 384** for the configuration tested in Clair Obscur.
+Larger presets can take longer than the game frame interval. The Studio
+4K tiled reference modes keep their existing path.
+
+On **B 320 → 384**, Adreno can write the small neural inputs directly
+to shared memory when inputs repeatedly arrive late at 40 or more
+pickups per second. It keeps the original HDR frame and the final color
+guide for the blend. The CPU prepares the network inputs, connects the
+two passes, stabilizes the result and packs the small correction. Hexagon
+still runs the neural network. Other matched presets use a compact GPU
+copy for input delivery.
+
+For the tested path, use Native with default image controls,
+History off, Frame gen off and no split, foveation or inspection tools.
+Other configurations can fall back to CPU Sync. Select **Compatible** to
+force CPU composition. A graphics fault can return to CPU temporarily.
+A Hexagon fault can show the original game while the model recovers.
+[Measurements and recovery tests](docs/R27_GROUND_EFFECT.md#matched-sync-in-the-player)
+cover the r27 build. Async remains the startup mode.
+
 ### Opaque DXGI
 
 **Output Auto** asks for an exact-size opaque swap chain in eligible
-game windows for Async or Sync frame generation. On r15 use HDR for Hybrid. Windows chooses the actual display plane. HexEn
+game windows for Async, matched DX12 Sync or Sync frame generation. On r15 use HDR for Hybrid. Windows chooses the actual display plane. HexEn
 checks capture exclusion and hides on focus loss. Whole-display capture,
-SDR, ordinary Sync and unsupported configurations retain the padded path.
+CPU Sync without frame generation and unsupported configurations retain the padded path.
 Choose **Output Compatible** for the previous padded CPU route.
 
 Quit the previous player with **Ctrl+Alt+F12** before a command-line test.

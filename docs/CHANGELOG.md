@@ -1,5 +1,12 @@
 # HexEn change log
 
+## [r27 Launch Control](R27_RELEASE.md) · 2026-12-24
+
+- Add [Matched DX12 Sync](../QUICKSTART.md#matched-dx12-sync) for supported fixed A and B presets on the tested X2 HDR profile. Keep Async as the startup mode.
+- Keep the original HDR image and color guide on Adreno. On B 320 → 384, return a 672 KiB correction and switch to shared input memory when repeated late pickups justify it.
+- Give real frames priority as power rises, protect HUD history in Framewarp Auto and share loupe conversion work across CPU workers.
+- Add opt-in recovery tests and display audits. Keep early draw submission, two-layer motion tracking and alternative power policies in the [timing lab](R27_GROUND_EFFECT.md).
+
 ## [r26 Slipstream](R26_RELEASE.md) · 2026-12-23
 
 - Enable [Framewarp Auto](R26_SLIPSTREAM.md) in DX12 Overlap for steady 30 FPS camera pans on the tested 120 Hz HDR Adreno X2-90 profile. Save Auto or Off in Motion, or override it for one launch.

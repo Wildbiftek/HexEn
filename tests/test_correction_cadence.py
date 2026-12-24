@@ -245,6 +245,20 @@ int main() {
     assert(rates.fresh_hz==4);
     assert(!rates.observe(2601,false,true,false,0,true));
     assert(rates.fps==0 && rates.fresh_hz==0);
+    hexen::FencePackWindow window;
+    for(int i=0;i<4;i++) {
+        assert(window.open());
+        window.observe(false);
+    }
+    for(int i=0;i<512;i++) {
+        assert(!window.open());
+        window.observe(false);
+    }
+    window.observe(true);
+    assert(window.open());
+    window.observe(false);
+    window.observe(true);
+    assert(window.misses==0);
     hexen::SlowCapture slow;
     assert(slow.remaining(0)==0);
     for(int i=1;i<=25;++i) {

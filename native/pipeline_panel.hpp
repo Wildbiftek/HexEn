@@ -233,7 +233,11 @@ void paint_dashboard(HDC screen) {
         classic_ = true;
         reflow();
     };
-    box(0, 0, W, H, panel, wire, 20);
+    // The layered HWND is rectangular, like the ticker. Initialize every
+    // pixel on each pass, including the corners of a reused back buffer.
+    const RECT background{0, 0, W, H};
+    SetDCBrushColor(dc, panel);
+    FillRect(dc, &background, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     int hx = mini_mode_ ? 10 : compact_ ? 15 : 24, hy = mini_mode_ ? 22 : compact_ ? 26 : 31;
     line(hx, hy - 8, hx + 10, hy - 13, lime, 2);
     line(hx + 10, hy - 13, hx + 22, hy - 8, lime, 2);
@@ -959,6 +963,12 @@ void paint_dashboard(HDC screen) {
         }
     }
     RestoreDC(dc, state);
+    // Use physical pixels after DPI mapping, just as PanelStrip does. Draw
+    // last so separators and the pipeline grid cannot break either rail.
+    const RECT frame{0, 0, panel_w_, panel_h_};
+    const COLORREF old_rail = SetDCBrushColor(dc, wire);
+    FrameRect(dc, &frame, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, old_rail);
     BitBlt(screen, 0, 0, panel_w_, panel_h_, dc, 0, 0, SRCCOPY);
     last_paint_sig_ = build_paint_signature();
 }

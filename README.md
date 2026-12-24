@@ -23,28 +23,40 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r26 · SLIPSTREAM](docs/R26_RELEASE.md)**
+**[GRAND PRIX r27 · LAUNCH CONTROL](docs/R27_RELEASE.md)**
+
+*Five red lights. One tiny love letter [under the heatsink](docs/R27_RELEASE.md#a-love-letter-slipped-under-the-heatsink).*
 
 ```text
-      ░▒▓█  H E X E N    /    S T A G E  2 6  █▓▒░
-               __                         ▄▀▄▀▄▀▄
-    __  ___ __/  \____     __/  \____     ▀▄▀▄▀▄▀
-   ~~  /___ SLIPSTREAM\   /___  26 __\       ┃
-        (O)--------(O)     (O)----(O)        ┃
-   ═══╤═════════╤═════════╤═════════╤═════════╪═══
-     REAL       ·      PREDICTED    ·       REAL
+  ░▒▓█  H E X E N   /   STAGE 27   /   LAUNCH CONTROL  █▓▒░
+
+           ●   ●   ●   ●   ●                GRID   01
+           ○   ○   ○   ○   ○                LIGHTS OUT!
+                       __
+          ╔═╗       __/27\____                  ▐▞▞▞▞▞▞▞▞
+    ≋≋≋≋  ╚═╩══╤═══╧═══════╧═══╤══▷            ▐▚▚▚▚▚▚▚▚
+              (●)             (●)               ▐
+  ══════════════════════════════════════════════╪═════════
+          ORYON  ×  HEXAGON  ×  ADRENO          ▐  LAP 1
 ```
 
-**“Chief, the game’s doing thirty.”**
+**“Chief, we’re sending a whole HDR frame across the paddock for a lighting adjustment.”**
 
-**“Excellent. The screen’s doing a hundred and twenty. Put a car in the gap.”**
+**“Leave the car where it is. Send the paint code.”**
 
-Four refreshes per game frame. Oryon reads the bend, Hexagon lights the
-track and Adreno slips a predicted view into the middle. The pit crew
-checks that the real frame made it to the screen first. Yellow flag on
-the GPU? Stay in line.
+In [DX12 Matched Sync](QUICKSTART.md#matched-dx12-sync), Adreno keeps the
+original shot on the GPU. Oryon prepares the neural inputs, Hexagon works the
+lights, and Adreno paints the result onto the **very same frame**. At
+B 320 → 384, the return trip carries just **672 KiB** of correction data.
+A full 2880 × 1800 HDR frame weighs in at **39.6 MiB**. Your memory bus
+would like to buy the pit crew a drink.
 
-**[DOWNLOAD r26 · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r26)** · [Previous release · r25 Split Times](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r25)
+**Bonus round · Beat the lights.** In the [timing lab](docs/R27_GROUND_EFFECT.md#launch-control),
+we line up the draw while Hexagon is still working. The GPU gets the
+green light when the correction lands. The stopwatch runs until Windows
+actually shows the frame.
+
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r26 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r26)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible 30 FPS pans on the
 tested X2-90, 120 Hz HDR setup. [Our generated test](docs/R26_SLIPSTREAM.md#final-player-measurements)

@@ -69,6 +69,27 @@ def _synth_records(
 
 
 class TaperTransitionTests(unittest.TestCase):
+    def test_mixed_misses_do_not_claim_recovery(self):
+        # Empty, uneven, empty, centered, uneven, empty.
+        events = [(0, False), (4, False), (5, True), (8, False),
+                  (12, False), (14, True), (16, False), (19, True),
+                  (20, False), (24, False)]
+        merged = [(0, 0, fill) for _, fill in events]
+        observed = {i: t * TICK for i, (t, _) in enumerate(events)}
+        tp = transition_pacing(merged, observed, 1000, 1, 7 / 30)
+        self.assertEqual(tp["missed_placement"], {"late": 1, "early": 1, "uneven_successor": 0})
+        self.assertAlmostEqual(tp["late_fill_after_return_ms"]["p50"], 19*TICK, places=3)
+        shifted = dict(observed)
+        shifted[6] += TICK
+        changed = transition_pacing(merged, shifted, 1000, 1, 7 / 30)
+        self.assertEqual(changed["missed_placement"]["uneven_successor"], 2)
+        self.assertIsNone(changed["late_fill_after_return_ms"])
+        self.assertEqual(sum(changed["missed_placement"].values()), changed["off_center_fills"])
+        self.assertEqual(tp["consecutive_missed_midpoints"]["max_streak"], 3)
+        self.assertEqual(tp["recovery_intervals"]["runs"], 2)
+        self.assertEqual(tp["recovery_intervals"]["median_intervals"], 3)
+        self.assertEqual(tp["recovery_intervals"]["unrecovered"], 1)
+
     def test_real_vs_combined_gaps_and_30_vs_60_thresholds(self):
         # 30 FPS on 120 Hz (30->60): real frames every 33.333 ms, plus 1 off-center fill
         # in the first half that makes combined p95 look fast while real_p95 matches 33.333+16.667.

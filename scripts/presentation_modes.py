@@ -235,6 +235,7 @@ for _variant in ("split","compute","adaptive","backoff","predict","overlap"):
         *RENDERER_TRIALS["dx12-direct-clock"], "--proxy-split" if _variant=="split" else "--dx12-"+_variant]
 
 for _variant,_extra in (("phase",["--refresh-lock"]),("adaptive-final",["--dx12-adaptive-final"]),
+                        ("qos",["--display-qos"]),("thermal",["--thermal-cadence"]),
                         ("final",["--dx12-final-shader"]),("pack",["--dx12-pack"]),("resolve",["--dx12-resolve"]),("fixed",["--dx12-fixed"]),
                         ("area",["--dx12-area-proxy"]),("4tap",["--no-dx12-area-proxy"]),("wide8",["--dx12-wide-refine"]),("area-wide8",["--dx12-area-proxy","--dx12-wide-refine"]),
                         ("one",["--readback-stall","--present-queue","1"]),
@@ -296,6 +297,11 @@ def verify_renderer(info, arm):
     if info.get("gpu_above",False) != arm.endswith("-above"):
         raise ValueError("Unexpected WDDM scheduling class")
     overlap=arm.endswith("-overlap")
+    if arm in ("dx12-direct-clock-overlap", "dx12-direct-clock-qos-overlap",
+               "dx12-direct-clock-thermal-overlap"):
+        for tag, field in (("qos", "display_qos"), ("thermal", "thermal_cadence")):
+            if bool(info.get(field, False)) != arm.endswith(f"-{tag}-overlap"):
+                raise ValueError(f"Unexpected Overlap {field} setting")
     if arm.endswith("-phase-overlap") and not info.get("refresh_lock"):
         raise ValueError("Requested Phase Lock was not enabled")
     if info.get("all_slot_waits",False)!=overlap:

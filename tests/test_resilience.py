@@ -20,6 +20,25 @@ from scripts.analyze_resilience_and_thermal import (
 
 
 class ResilienceAuditTests(unittest.TestCase):
+    def test_notifications_alone_do_not_confirm_recovery(self):
+        from scripts.recovery_window import check_session
+        ov = dict(overlap_ever_succeeded=True, overlap_suspended=False,
+                  session_dx12_disabled=False, unlock_events=2, unlock_resume_resets=2)
+        tail = dict(window_end_s=30, duration_s=10, overlay_presents_ok=50, fresh_corrections=0)
+        session = dict(overlap_recovery=ov, npu_recovery=dict(degraded_passthrough=False,
+                       status_message="", rebuilds_succeeded=0), renderer_counts=dict(dx12=120),
+                       config=dict(hdr_active=True), capture=dict(actual="Window WGC"),
+                       dx12_failed=False, final_window=dict(overlay_presents_ok=300, fresh_corrections=80), buckets=[tail])
+        with self.assertRaises(ValueError):
+            check_session(session, "none")
+        tail["fresh_corrections"] = 30
+        self.assertEqual(check_session(session, "none")["final_fresh"], 30)
+        with self.assertRaises(ValueError):
+            check_session(session, "npu")
+        ov["overlap_suspended"] = True
+        with self.assertRaises(ValueError):
+            check_session(session, "none")
+
     def test_timeout_streaks_detect_ge3(self) -> None:
         events = [
             [1.0, 9.0, True, False, False, False],

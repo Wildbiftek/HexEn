@@ -717,6 +717,14 @@ struct PanelProbe {
         auto previous=SelectObject(dc,bmp);
         p.paint(dc);
         GdiFlush();
+        if(p.dashboard()) {
+            const auto* data=static_cast<const uint32_t*>(pixels);
+            auto rail=[&](int x,int y) { assert((data[y*w+x]&0xffffff)==0x47535d); };
+            for(int x=0;x<w;++x) {rail(x,0);rail(x,h-1);}
+            for(int y=0;y<h;++y) {rail(0,y);rail(w-1,y);}
+            for(int x:{1,w-2}) for(int y:{1,h-2})
+                assert((data[y*w+x]&0xffffff)==0x15171a);
+        }
         if(!file.empty()) assert(overlay_extras::write_bgra_png_wic(file,
             static_cast<const uint8_t*>(pixels),w,h,w*4));
         SelectObject(dc,previous);

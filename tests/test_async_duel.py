@@ -5,16 +5,128 @@ from unittest.mock import patch
 from scripts import async_duel
 from scripts.async_schedules import pacing_stats, WGC_TRIALS, ZERO_MODES, BATCH_MODES, PACK_MODES
 
-from scripts.async_duel_report import (mirrored_results, elapsed_stages, mailbox_qualified, fence_stages, timed_budget, comparison_html, display_events, display_gaps, display_coverage, burst_counts, gpu_stages, workload, pickup_stats,
+from scripts.async_duel_report import (helper_stats, mirrored_results, elapsed_stages, mailbox_qualified, fence_stages, timed_budget, comparison_html, display_events, display_gaps, display_coverage, burst_counts, gpu_stages, workload, pickup_stats,
                                        draw_rate, selection_stats, selection_window)
 
 
 class AsyncDuels(unittest.TestCase):
+    def test_game_clock_gap_requires_distinct_live_callbacks(self):
+        from scripts.async_duel_report import game_clock_gap
+        self.assertIsNone(game_clock_gap([1,2],[[1010]]*12))
+        self.assertIsNone(game_clock_gap([1,1.1],[[1010+i] for i in range(8)]))
+        self.assertEqual(game_clock_gap([1,2],[[1010+i] for i in range(8)]),
+                         dict(gap_ms=1000,callbacks=8))
+
+    def test_camera_acceptance_accounting(self):
+        slip=dict(samples=3,comparable=2,phase_matches=5,fused_guides=2,
+                  base_votes=[2]+[0]*14+[1],votes=[1]+[0]*9+[1]+[0]*4+[1])
+        def check(mode="dx12-framewarp-camera",**updates):
+            async_duel.check_camera_votes(mode,dict(warp_phase=True,warp_fuse=True,
+                                                    hybrid=dict(slip=dict(slip,**updates))))
+        check()
+        async_duel.check_camera_votes("dx12-framewarp",dict(warp_phase=False,warp_fuse=True,
+            hybrid=dict(slip=dict(slip,phase_matches=0,votes=slip["base_votes"]))))
+        for bad in (dict(comparable=1),dict(fused_guides=4),dict(phase_matches=46),
+                    dict(votes=[1]+[0]*9+[2]+[0]*5),dict(mode="dx12-framewarp-phase")):
+            with self.assertRaises(ValueError):
+                check(**bad)
+
+    def test_region_losses_conserve_comparable_history(self):
+        s=dict(samples=3,comparable=1,phase_matches=0,fused_guides=2,stable=7,
+               base_votes=[3]+[0]*15,votes=[3]+[0]*15,intervals=[1,0,1,0,1],
+               region_loss=[8]+[0]*10+[7])
+        def check(**updates):
+            async_duel.check_camera_votes("dx12-framewarp-ring",dict(warp_ring=True,
+                warp_fuse=True,warp_phase=False,hybrid=dict(slip=dict(s,**updates))))
+        check()
+        for bad in (dict(stable=8),dict(intervals=[1,0,0,0,2]),dict(protected_slots=1),
+                    dict(region_loss=[7]+[0]*10+[7])):
+            with self.assertRaises(ValueError):
+                check(**bad)
+
+    def test_shadow_clock_cannot_claim_unverified_recoveries(self):
+        s=dict(samples=4,comparable=4,stable=40,base_votes=[2]+[0]*9+[2]+[0]*5,
+               intervals=[0,0,0,0,4],region_loss=[20]+[0]*10+[40],
+               clock_probe=[4,2,2,1,10,7,1,1,2,1])
+        clock=async_duel.camera_stats(s,shadow=True)["clock"]
+        self.assertEqual((clock["both"],clock["timed_only"],clock["equal_only"],clock["neither"]),(1,1,1,1))
+        for i,v in ((1,3),(3,3),(4,21),(7,2),(9,0)):
+            counts=s["clock_probe"].copy()
+            counts[i]=v
+            with self.assertRaises(ValueError):
+                async_duel.camera_stats(dict(s,clock_probe=counts),shadow=True)
+
+    def test_tracks_require_current_reverse_support(self):
+        s=dict(samples=5,comparable=3,stable=27,stable_fields=1,phase_matches=0,
+               fused_guides=5,intervals=[1,0,1,0,3],region_loss=[18]+[0]*10+[27],
+               base_votes=[5]+[0]*15,votes=[3]+[0]*9+[2]+[0]*5,layer_fields=2,
+               tracks=[4,30,3,2,22,20,2])
+        def check(slip):
+            for suffix in ("","-eco","-irq"):
+                async_duel.check_camera_votes("dx12-framewarp-tracks"+suffix,dict(warp_tracks=True,
+                    warp_fuse=True,warp_phase=False,hybrid=dict(slip=slip)))
+        check(s)
+        for i,v in ((0,76),(1,29),(2,4),(3,1),(4,31),(5,19),(6,3)):
+            counts=s["tracks"].copy()
+            counts[i]=v
+            with self.assertRaises(ValueError):
+                check(dict(s,tracks=counts))
+
+    def test_layer_recovery_needs_stable_evidence(self):
+        s=dict(samples=3,comparable=2,phase_matches=0,fused_guides=3,
+               base_votes=[1]+[0]*7+[1]+[0]*6+[1],votes=[1]+[0]*9+[1]+[0]*4+[1],
+               stable_fields=2,layer_fields=1)
+        def check(**updates):
+            async_duel.check_camera_votes("dx12-framewarp-layers",dict(warp_layers=True,
+                warp_fuse=True,warp_phase=False,hybrid=dict(slip=dict(s,**updates))))
+        check()
+        for bad in (dict(stable_fields=1),dict(layer_fields=2),dict(phase_matches=1)):
+            with self.assertRaises(ValueError):
+                check(**bad)
+
+    def test_reverse_recovery_needs_a_verified_neighborhood(self):
+        s=dict(samples=1,comparable=1,phase_matches=0,fused_guides=1,
+               base_votes=[0]*8+[1]+[0]*7,votes=[0]*10+[1]+[0]*5,
+               stable_fields=1,layer_fields=1,reverse_fields=1,inverse_checks=4,inverse_valid=3)
+        def check(**updates):
+            async_duel.check_camera_votes("dx12-framewarp-parallax",dict(warp_layers=True,
+                warp_parallax=True,warp_fuse=True,warp_phase=False,hybrid=dict(slip=dict(s,**updates))))
+        check()
+        for bad in (dict(inverse_valid=2),dict(inverse_checks=2),dict(reverse_fields=2)):
+            with self.assertRaises(ValueError):
+                check(**bad)
+
+    def test_worker_and_timer_counters(self):
+        s=dict(quiet_worker=True, quiet_present=True, proxy_batches=500, inline_batches=200,
+               worker_wakes=280, merged_waits=25, precision_waits=30)
+        self.assertEqual(helper_stats(s)["dispatched"],300)
+        for invalid in (dict(quiet_worker=False),dict(quiet_present=False),dict(worker_wakes=-1),
+                        dict(inline_batches=501)):
+            with self.assertRaises(ValueError):
+                helper_stats(dict(s,**invalid))
+
     def setUp(self):
         self.calls=[(100*i,100*i+10) for i in range(40)]
         self.rows=[dict(pid="1",qpc_frequency="1000",present_start_qpc=str(t+4),
                         swap_chain_index="1",dropped="0",present_mode="8",
                         until_displayed_ms="12.5") for t,_ in self.calls]
+
+    def test_fence_preparation_counts_wait_and_reuse_separately(self):
+        from scripts.async_duel_report import fence_pack_stats
+        counts=dict(queries=12,pending=6,resumed=4,retired=10,prepared=8,hits=7,ms=.32)
+        out=fence_pack_stats(counts)
+        self.assertEqual(out["unused"],1)
+        self.assertAlmostEqual(out["mean_us"],40)
+        self.assertIsNone(fence_pack_stats(dict(counts,prepared=0,hits=0,ms=0))["mean_us"])
+        observed=dict(counts,room_4ms=5,recovered_4ms=2,wakes=[[10,11,12]])
+        self.assertEqual(fence_pack_stats(observed)["publication_to_wake_ms"]["p50"],2)
+        for invalid in (dict(recovered_4ms=6),dict(wakes=[[10,12,11]])):
+            with self.assertRaises(ValueError):
+                fence_pack_stats(dict(observed,**invalid))
+        for invalid in (dict(hits=9),dict(resumed=7),dict(retired=11),
+                        dict(prepared=11),dict(ms=float("nan"))):
+            with self.assertRaises(ValueError):
+                fence_pack_stats(dict(counts,**invalid))
 
     def test_motion_admission_does_not_credit_unscored_skips(self):
         from scripts.async_duel_report import motion_admission
@@ -366,6 +478,16 @@ class AsyncDuels(unittest.TestCase):
                          ("dx12-slack","--slack-eco"),("dx12-slipstream","--pass1-slipstream")):
             self.assertIn(key,DX12_MODES)
             self.assertEqual(DX12_TRIALS[key],(flag,))
+        for name in ("framewarp", "framewarp-fit", "framewarp-fence-fit",
+                     "framewarp-eco", "framewarp-fit-eco", "fence", "fit", "fence-fit"):
+            route="dx12-"+name
+            self.assertIn(route, DX12_MODES)
+            flags=DX12_TRIALS[route]
+            self.assertEqual("--framewarp-auto" in flags, name.startswith("framewarp"))
+            self.assertEqual("--dx12-fence-pack" in flags, "fence" in name)
+            self.assertEqual("--dx12-draw-fit" in flags, "fit" in name)
+            if "fit" in name or "fence" in name:
+                self.assertIn("--dx12-grid-ring",flags)
         self.assertEqual(DX12_TRIALS["dx12-p1-combo"],
                          ("--dx12-uma-proxy","--dx12-host-grid","--identity-align-skip","--slack-eco"))
         self.assertEqual(WGC_TRIALS["zero-compute-host-skipsem"],("ring","tiled","host","skip-ready-sem"))
@@ -452,7 +574,10 @@ class AsyncDuels(unittest.TestCase):
     def test_on_time_only(self):
         self.rows[8]["dropped"]="1"
         self.rows[10]["present_start_qpc"]="1012"
-        times,result=self.events(self.rows)
+        records={}
+        times,result=display_events(self.calls,self.rows,1000,0,4000,timed_records=records)
+        self.assertEqual(records.keys(),times.keys())
+        self.assertIs(records[7],self.rows[7])
         self.assertEqual(times[7],716.5)
         self.assertNotIn(8,times)
         self.assertNotIn(10,times)
@@ -515,6 +640,18 @@ class AsyncDuels(unittest.TestCase):
         self.assertEqual(pooled()["timed_hz"],8)
         self.assertEqual(pooled()["enhanced_pct"],80)
         self.assertEqual(pooled()["long"],2)
+        def pacing(cadence,centered):
+            return dict(qualified=True,transition_pacing=dict(cadence_band=cadence,real_frames=40,
+                        intervals=39,fill_frames=10,paced_fills=centered))
+        with patch.dict(runs["0-zero-compute"],slip_display=pacing("30->60",0)), \
+                patch.dict(last,slip_display=pacing("30->60",8)):
+            self.assertEqual(pooled()["framewarp"]["useful_displays_per_joule"],88/80)
+            self.assertEqual(pooled()["framewarp"]["useful_hz"],88/5)
+            last["slip_display"]=pacing("60->120",8)
+            self.assertNotIn("framewarp",pooled())
+        for valid in (True, False):
+            with patch.dict(last,mode="dx12-slip-camera-steady-eco",slip_display=dict(qualified=valid)):
+                self.assertEqual(pooled()["qualified"],valid)
         for mode in ("zero-compute-queue-fill","zero-compute-precheck-fill","zero-compute-precheck-fill-eco"):
             with patch.dict(last,mode=mode,warp_display=dict(qualified=False)):
                 self.assertFalse(pooled()["qualified"])

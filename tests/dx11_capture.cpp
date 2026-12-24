@@ -42,7 +42,9 @@ struct GameLoad {
 using Microsoft::WRL::ComPtr;
 
 int wmain(int argc, wchar_t** argv) {
-    const bool timed = argc == 9 && !std::wcscmp(argv[1], L"timed-probe");
+    const bool timed_args = argc == 9 || argc == 10;
+    const bool interactive = timed_args && !std::wcscmp(argv[1], L"focus-probe");
+    const bool timed = interactive || (timed_args && !std::wcscmp(argv[1], L"timed-probe"));
     const bool probe = timed || (argc == 9 && !std::wcscmp(argv[1], L"probe"));
     if (argc != 2 && !probe) return 2;
     const bool linear = probe && _wtoi(argv[7]) != 0;
@@ -59,9 +61,12 @@ int wmain(int argc, wchar_t** argv) {
     const bool bandwidth = flush || capped || (shallow && !timed) || waves ||
                            (timed && stress==4) || stress==2 || std::wcscmp(argv[1], L"bandwidth")==0;
     const bool fractional = std::wcscmp(argv[1], L"fractional")==0;
-    const bool focus = fractional || std::wcscmp(argv[1], L"focus")==0;
+    const bool focus = interactive || fractional || std::wcscmp(argv[1], L"focus")==0;
     const bool away = std::wcscmp(argv[1], L"away")==0;
     const bool busy = focus || mixed || half || bandwidth || std::wcscmp(argv[1], L"busy")==0;
+    // Long recovery sessions need their source to outlive the player's final bucket.
+    const int lifetime = timed && argc == 10 ? _wtoi(argv[9]) : (busy || probe || away ? 120 : 30);
+    if (lifetime < 1 || lifetime > 360) return 2;
     const bool scroll = busy || probe || std::wcscmp(argv[1], L"scroll") == 0;
     const bool flip = scroll || pacing || std::wcscmp(argv[1], L"flip") == 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -125,7 +130,16 @@ int wmain(int argc, wchar_t** argv) {
         tex.MipLevels=tex.ArraySize=tex.SampleDesc.Count=1;
         std::vector<unsigned> pixels(size_t(tex.Width)*h);
         for (int y=0;y<h;++y) for (int x=0;x<int(tex.Width);++x) {
-            if(timed && stress>=10 && stress<=20) {
+            if(timed && stress==21) {
+                // A 14 px pan is 3.5 samples at the middle level. Several
+                // nonparallel waves wrap at 1024 px without a visible seam.
+                const double t=(x&1023)*(6.283185307179586/1024);
+                unsigned l=unsigned(113+41*std::sin(36*t+.078*y)+26*std::cos(7*t-.208*y)+
+                                     18*std::sin(17*t-.068*y)+19*std::cos(15*t+.178*y));
+                pixels[size_t(y)*tex.Width+x]=0xff000000u | (l<<16) | (l<<8) | l;
+                continue;
+            }
+            if(timed && ((stress>=10 && stress<=20) || stress==22)) {
                 // Seamless textured card shared by the motion tests.
                 unsigned key=unsigned((x&1023)+1024*y);
                 key=(key^(key>>16))*0x7feb352du;
@@ -182,7 +196,7 @@ int wmain(int argc, wchar_t** argv) {
     LONGLONG next=0;
     unsigned frame = 0, travel = 0;
     MSG msg{};
-    while (IsWindow(target) && GetTickCount64()-start < (busy || probe || away ? 120000 : 30000)) {
+    while (IsWindow(target) && GetTickCount64()-start < 1000ULL*lifetime) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!IsWindow(target)) break;
         if (timed) { QueryPerformanceCounter(&stamp); admit.push_back(stamp.QuadPart); }
@@ -223,7 +237,7 @@ int wmain(int argc, wchar_t** argv) {
         if (scroll) {
             // Load 15 stops the patch for 60 frames, then moves it for 60.
             const UINT steps=(frame/120)*60+(frame%120>60?frame%120-60:0);
-            const UINT x=timed && stress==18?(1024-(frame*64)%1024)%1024:timed && stress==17?(frame*40)%1024:
+            const UINT x=timed && stress==21?(frame*14)%1024:timed && stress==18?(1024-(frame*64)%1024)%1024:timed && stress==17?(frame*40)%1024:
                 timed && stress==16?(frame*12)%1024:timed && stress==11?0:timed && stress==12?(frame*5)%1024:
                 timed && stress==15?(steps*4)%1024:timed && stress==20?(travel*2)%1024:timed && stress==13?travel:
                 timed && (stress==10 || stress==14)?(frame*4)%1024:((mixed ? frame-frame/4 : frame)*(fractional?5:6))%1024;
@@ -248,6 +262,17 @@ int wmain(int argc, wchar_t** argv) {
                     } else if (flush && (i+1)%34==0) ctx->Flush();
                 }
                 ctx->CopyResource(buffer.Get(),scratch[0].Get());
+            } else if(timed && stress==22) {
+                // Both depth edges bend at the middle column. Each visible
+                // layer has a pair of tips without two straight neighbors.
+                const UINT a=((frame-1)*5)%1024,b=((frame-1)*12)%1024;
+                const UINT left=UINT(w)*2/5,top=UINT(h)*2/3;
+                const D3D11_BOX base{a,0,0,a+UINT(w),UINT(h),1};
+                const D3D11_BOX upper{b,0,0,b+left,top,1};
+                const D3D11_BOX lower{b+left,top,0,b+UINT(w),UINT(h),1};
+                ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&base);
+                ctx->CopySubresourceRegion(buffer.Get(),0,0,0,0,card.Get(),0,&upper);
+                ctx->CopySubresourceRegion(buffer.Get(),0,left,top,0,card.Get(),0,&lower);
             } else if(timed && stress==19) {
                 // Two depth layers and a stationary HUD. The lower-right
                 // foreground slides over detail moving at a different speed.

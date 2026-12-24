@@ -16,6 +16,10 @@ def percentiles(series):
             for label, q in (("median", .5), ("p95", .95), ("p99", .99))}
 
 
+class IncompleteGameClock(ValueError):
+    """PresentMon producer events cannot establish a continuous cadence."""
+
+
 def renderer_stats(path, pid, session):
     lo, hi = session["qpc_window"]
     freq = session["qpc_frequency"]
@@ -43,7 +47,7 @@ def renderer_stats(path, pid, session):
                 interval = 1000 * (tick - previous) / freq
                 reported = float(row["between_presents_ms"])
                 if interval <= 0 or not math.isfinite(reported) or abs(interval - reported) > .1:
-                    raise ValueError("Incomplete or unordered game frame stream")
+                    raise IncompleteGameClock("Incomplete or unordered game frame stream")
                 intervals.append(interval)
             previous = tick
             if row["dropped"] == "1":
@@ -55,10 +59,10 @@ def renderer_stats(path, pid, session):
                 display.append(delay)
                 displayed_at.append((tick-lo) / freq + delay * .001)
     if len(intervals) < 2:
-        raise ValueError("Insufficient game frames")
+        raise IncompleteGameClock("Insufficient game frames")
     span = previous - first
     if span < .80 * (hi - lo):
-        raise ValueError("Game presents cover under 80% of the session")
+        raise IncompleteGameClock("Game presents cover under 80% of the session")
     # Submitted frames can exceed refresh. Do not present a partial series
     # of display timestamps as the game's displayed frame rate.
     shown_fps = None

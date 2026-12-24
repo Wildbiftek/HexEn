@@ -3,6 +3,45 @@ import math
 
 from scripts.motion_shadow import SHADOW_MODES
 
+def camera_stats(slip,shadow=False):
+    """Classify only comparable pairs. Legacy trials may predate the audit."""
+    if not any(k in slip for k in ("region_loss","intervals","clock_probe")):
+        return {}
+    bins=slip.get("region_loss",[])
+    pairs=slip.get("intervals",[])
+    if (len(bins)!=12 or len(pairs)!=5 or any(type(x)!=int or x<0 for x in bins+pairs)
+            or sum(pairs)!=slip["samples"] or pairs[-1]!=slip["comparable"]
+            or sum(bins)!=15*pairs[-1] or bins[-1]!=slip["stable"]):
+        raise ValueError("Inconsistent motion survival counts")
+    out=dict(history=dict(zip(("reset","gap","priming","irregular","comparable"),pairs)),
+             regions=dict(zip(("stationary","flat","residual","weak","ambiguous","tiny","edge",
+                               "no_prior","reversal","scale_switch","velocity_mismatch","stable"),bins)))
+    if "tracks" in slip:
+        tracks=slip["tracks"]
+        if len(tracks)!=7 or any(type(x)!=int or x<0 for x in tracks):
+            raise ValueError("Invalid track counts")
+        dual,regions,mature,clusters,checks,passed,recovered=tracks
+        if not (dual<=15*slip["samples"] and 10*mature<=regions<=15*pairs[-1]
+                and recovered<=clusters<=mature<=pairs[-1] and 10*clusters<=checks<=15*clusters
+                and 10*recovered<=passed<=checks and recovered<=slip["layer_fields"]):
+            raise ValueError("Inconsistent track support")
+        out["tracks"]=dict(dual=dual,regions=regions,mature=mature,clusters=clusters,
+                           checks=checks,passed=passed,recovered=recovered)
+    if "clock_probe" in slip and shadow:
+        c=slip["clock_probe"]
+        if len(c)!=10 or any(type(x)!=int or x<0 for x in c):
+            raise ValueError("Invalid clock counters")
+        n,t,e,b,gain,loss,cluster,verified,skew,skew_gain=c
+        if (n!=pairs[-1] or t!=sum(slip["base_votes"][10:]) or not b<=min(t,e)
+                or t+e-b>n or gain>15*n-bins[-1] or loss>bins[-1] or skew>n
+                or not verified<=cluster<=skew_gain<=min(e-b,skew)):
+            raise ValueError("Inconsistent paired clock comparison")
+        out["clock"]=dict(timed_only=t-b,equal_only=e-b,both=b,neither=n-t-e+b,
+                          recovered_regions=gain,lost_regions=loss,clusters=cluster,verified=verified,
+                          uneven=skew,uneven_gains=skew_gain)
+    return out
+
+
 CADENCE_MODES={"half-base":"half","half-select":"half","half-shadow":"half",
                "adaptive-base":"adaptive-half","adaptive-select":"adaptive-half","adaptive-shadow":"adaptive-half"}
 
@@ -12,6 +51,35 @@ PACING_MODES={"smooth":(True,False),"admit":(False,True),"paced":(True,True),
 TRIM_MODES=("trim","merge","merge-eco")
 DX12_TRIALS={
     "dx12-framewarp":("--framewarp-auto",),
+    "dx12-framewarp-nominal":("--framewarp-auto","--dx12-warp-nominal"),
+    "dx12-framewarp-compact":("--framewarp-auto",),
+    "dx12-framewarp-tracks":("--framewarp-auto","--dx12-warp-tracks"),
+    "dx12-framewarp-tracks-eco":("--framewarp-auto","--dx12-warp-tracks"),
+    "dx12-framewarp-tracks-irq":("--framewarp-auto","--dx12-warp-tracks","--rpc-polling-us","0","--rpc-polling-pass2-us","0"),
+    "dx12-framewarp-tracks-compact":("--framewarp-auto","--dx12-warp-tracks"),
+    "dx12-framewarp-tracks-fixed":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-fixed"),
+    "dx12-framewarp-tracks-cap":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-cap"),
+    "dx12-framewarp-tracks-nominal":("--framewarp-auto","--dx12-warp-tracks","--dx12-warp-nominal"),
+    "dx12-slip-camera-tracks-shadow":("--dx12-grid-ring","--dx12-warp-shadow","--dx12-warp-camera","--dx12-warp-tracks"),
+    "dx12-framewarp-ring":("--framewarp-auto","--dx12-warp-ring"),
+    "dx12-framewarp-transfer":("--framewarp-auto","--dx12-warp-transfer"),
+    "dx12-framewarp-transfer-check":("--framewarp-auto","--dx12-warp-transfer-check"),
+    "dx12-framewarp-combined":("--framewarp-auto","--dx12-warp-parallax","--dx12-warp-transfer"),
+    "dx12-framewarp-parallax":("--framewarp-auto","--dx12-warp-parallax"),
+    "dx12-framewarp-layers":("--framewarp-auto","--dx12-warp-layers"),
+    "dx12-framewarp-separate":("--framewarp-auto","--dx12-warp-separate"),
+    "dx12-framewarp-phase":("--framewarp-auto","--dx12-warp-phase","--dx12-warp-separate"),
+    "dx12-framewarp-seed":("--framewarp-auto","--dx12-warp-phase","--dx12-warp-seed"),
+    "dx12-framewarp-camera":("--framewarp-auto","--dx12-warp-phase"),
+    "dx12-framewarp-trim":("--framewarp-auto","--dx12-trim-proxy"),
+    "dx12-framewarp-uma":("--framewarp-auto","--dx12-uma-proxy"),
+    "dx12-framewarp-owner":("--framewarp-auto","--dx12-quiet-worker"),
+    "dx12-framewarp-timer":("--framewarp-auto","--dx12-quiet-present"),
+    "dx12-framewarp-quiet":("--framewarp-auto","--dx12-quiet-worker","--dx12-quiet-present"),
+    "dx12-framewarp-eco":("--framewarp-auto",),
+    "dx12-framewarp-fit-eco":("--framewarp-auto","--dx12-grid-ring","--dx12-draw-fit"),
+    "dx12-framewarp-fit":("--framewarp-auto","--dx12-grid-ring","--dx12-draw-fit"),
+    "dx12-framewarp-fence-fit":("--framewarp-auto","--dx12-grid-ring","--dx12-fence-pack","--dx12-draw-fit"),
     "dx12-slip-camera-forecast-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--dx12-warp-early","--dx12-warp-adaptive","--dx12-warp-forecast","--soc-governor"),
     "dx12-slip-camera-adaptive-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--dx12-warp-early","--dx12-warp-adaptive","--soc-governor"),
     "dx12-slip-camera-early-auto":("--dx12-grid-ring","--dx12-warp-fill","--dx12-warp-camera","--dx12-warp-early","--soc-governor"),
@@ -23,6 +91,9 @@ DX12_TRIALS={
     "dx12-slip-auto":("--dx12-grid-ring","--dx12-warp-fill","--soc-governor"),
     "dx12-uma":("--dx12-uma-proxy",),
     "dx12-ring":("--dx12-grid-ring",),
+    "dx12-fence":("--dx12-grid-ring","--dx12-fence-pack"),
+    "dx12-fit":("--dx12-grid-ring","--dx12-draw-fit"),
+    "dx12-fence-fit":("--dx12-grid-ring","--dx12-fence-pack","--dx12-draw-fit"),
     "dx12-host-grid":("--dx12-host-grid",),
     "dx12-discard":("--dx12-discard",),
     "dx12-host-grid-discard":("--dx12-host-grid","--dx12-discard"),
@@ -43,6 +114,15 @@ DX12_TRIALS["dx12-slip-camera-clock-auto"]=(*DX12_TRIALS["dx12-slip-camera-groun
 DX12_TRIALS["dx12-slip-camera-clock-eco"]=DX12_TRIALS["dx12-slip-camera-clock-auto"]
 DX12_TRIALS["dx12-slip-camera-fresh-eco"]=(*DX12_TRIALS["dx12-slip-camera-clock-eco"],"--ground-fresh")
 DX12_TRIALS["dx12-slip-camera-recover-eco"]=(*DX12_TRIALS["dx12-slip-camera-fresh-eco"],"--ground-recover")
+DX12_TRIALS["dx12-slip-camera-lab-eco"]=DX12_TRIALS["dx12-slip-camera-recover-eco"]
+FILL_PHASES=("lead","edge","hold","fence")
+DX12_TRIALS["dx12-framewarp-lab-base"]=DX12_TRIALS["dx12-framewarp"]
+for _phase in FILL_PHASES[3:]:
+    DX12_TRIALS[f"dx12-framewarp-lab-{_phase}"]=("--framewarp-auto",f"--lab-phase-{_phase}")
+for _phase in FILL_PHASES[:3]:
+    DX12_TRIALS[f"dx12-slip-camera-lab-{_phase}-eco"]=(*DX12_TRIALS["dx12-slip-camera-lab-eco"],f"--lab-phase-{_phase}")
+DX12_TRIALS["dx12-slip-camera-lab-join-eco"]=(*DX12_TRIALS["dx12-slip-camera-lab-eco"],"--lab-draw-join")
+DX12_TRIALS["dx12-slip-camera-lab-high-eco"]=(*DX12_TRIALS["dx12-slip-camera-lab-eco"],"--lab-proxy-high")
 DX12_TRIALS["dx12-slip-camera-recover-irq"]=(*DX12_TRIALS["dx12-slip-camera-recover-eco"],
     "--rpc-polling-us","0","--rpc-polling-pass2-us","0")
 for _pickup in ("eco","irq"):
@@ -51,6 +131,8 @@ DX12_TRIALS["dx12-slip-camera-room-uma-eco"]=(*DX12_TRIALS["dx12-slip-camera-roo
 DX12_TRIALS["dx12-slip-camera-advance-eco"]=(*DX12_TRIALS["dx12-slip-camera-room-uma-eco"],"--ground-advance")
 DX12_TRIALS["dx12-slip-camera-guard-eco"]=(*DX12_TRIALS["dx12-slip-camera-room-uma-eco"],"--ground-guard")
 DX12_TRIALS["dx12-slip-camera-taper-eco"]=(*DX12_TRIALS["dx12-slip-camera-recover-eco"],"--ground-taper")
+DX12_TRIALS["dx12-slip-camera-steady-eco"]=(*DX12_TRIALS["dx12-slip-camera-taper-eco"],"--ground-steady")
+DX12_TRIALS["dx12-slip-camera-steady-uma-eco"]=(*DX12_TRIALS["dx12-slip-camera-steady-eco"],"--dx12-uma-proxy")
 DX12_TRIALS["dx12-slip-camera-coast-eco"]=(*DX12_TRIALS["dx12-slip-camera-recover-eco"],"--ground-coast")
 DX12_MODES=("dx12","dx12-three",*DX12_TRIALS)
 ZERO_TIMED=("zero-gfx-time","zero-second-time","zero-compute-time","zero-compute-on12-time")

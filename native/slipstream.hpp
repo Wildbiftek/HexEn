@@ -130,7 +130,7 @@ struct Flow {
         return valid && b.valid && std::abs(x-ratio*b.x)<=limit && std::abs(y-ratio*b.y)<=limit;
     }
 };
-inline void camera_costs(const Patch& a,const Patch& b,unsigned (&cost)[289]) {
+inline void camera_costs(const Patch& a,const Patch& b,uint16_t (&cost)[289]) {
 #ifdef __aarch64__
     // Eight neighboring offsets share one current row. Pairwise sums stay
     // within 128 * 255 even for a black-to-white cut. Keep raster tie order.
@@ -146,7 +146,8 @@ inline void camera_costs(const Patch& a,const Patch& b,unsigned (&cost)[289]) {
             for(int j=0;j<8;j+=4) {
                 const auto ab=vpaddq_u16(sums[j],sums[j+1]);
                 const auto cd=vpaddq_u16(sums[j+2],sums[j+3]);
-                vst1q_u32(cost+17*y+x+j,vpaddlq_u16(vpaddq_u16(ab,cd)));
+                auto pairs=vpaddq_u16(ab,cd);
+                vst1_u16(cost+17*y+x+j,vpadd_u16(vget_low_u16(pairs),vget_high_u16(pairs)));
             }
         }
         cost[17*y+16]=sad(a,b,8,y-8);
@@ -155,17 +156,47 @@ inline void camera_costs(const Patch& a,const Patch& b,unsigned (&cost)[289]) {
     for(int i=0;i<289;++i) cost[i]=sad(a,b,i%17-8,i/17-8);
 #endif
 }
-inline Flow locate(const Patch& a,const Patch& b,int scale) {
-    const unsigned still=sad(a,b,0,0);
-    if(still<128) return {};
-    unsigned cost[17*17],first=~0u;
+using CameraCosts=uint16_t[17*17];
+static_assert(128*255<=UINT16_MAX);
+// One terminal outcome per comparable region. Count the last failed
+// search scale only, so a retry can never inflate the rejection total.
+struct MotionAudit {
+    enum Bin { Stationary, Flat, Residual, Weak, Ambiguous, Tiny, Edge,
+               NoPrior, Reversal, ScaleSwitch, Acceleration, Stable, Count };
+    std::array<uint64_t,Count> regions{};
+    enum Pair { Reset, Gap, Priming, Irregular, Comparable, Pairs };
+    std::array<uint64_t,Pairs> intervals{};
+    // Shadow-only paired scores, aggregated without retaining any motion.
+    enum Clock { Tested, Timed, Equal, Both, RejectedToStable, StableToRejected,
+                 Cluster, Verified, Skew, SkewGain, ClockCount };
+    std::array<uint64_t,ClockCount> clock{};
+    enum TrackBin { Dual, Regions, Mature, Clusters, Checks, Passed, Recovered, TrackCount };
+    std::array<uint64_t,TrackCount> tracks{};
+};
+inline Flow locate_known(const Patch& a,const Patch& b,int scale,CameraCosts& cost,
+                         unsigned still,MotionAudit::Bin& reason) {
+    if(still<128) { cost[144]=still; reason=MotionAudit::Flat; return {}; }
     camera_costs(a,b,cost);
-    for(unsigned d:cost) first=std::min(first,d);
-    if(first>128*9 || first*4+64>=still*3) return {};
+    uint16_t minimum=UINT16_MAX;
+    for(uint16_t d:cost) minimum=std::min(minimum,d);
+    const unsigned first=minimum;
+    if(first>128*9) { reason=MotionAudit::Residual; return {}; }
+    if(first*4+64>=still*3) { reason=MotionAudit::Weak; return {}; }
     const int k=int(std::find(cost,cost+289,first)-cost);
-    for(int i=0;i<289;i++)
-        if(cost[i]*4<=first*5+96 && (std::abs(i%17-k%17)>1 || std::abs(i/17-k/17)>1))
-            return {};
+    // Only candidates outside the winning 3x3 neighborhood compete.
+    // Reject entire rows of clearly worse costs with one vector minimum.
+    const unsigned limit=(first*5+96)/4;
+    for(int row=0;row<17;++row) {
+        const auto* q=cost+row*17;
+#ifdef __aarch64__
+        if(vminvq_u16(vminq_u16(vld1q_u16(q),vld1q_u16(q+8)))>limit && q[16]>limit) continue;
+#endif
+        for(int x=0;x<17;++x)
+            if(q[x]<=limit && (std::abs(x-k%17)>1 || std::abs(row-k/17)>1)) {
+                reason=MotionAudit::Ambiguous;
+                return {};
+            }
+    }
     auto refine=[&](int pos,int stride) {
         if(!first || !pos || pos==16) return 0.f;
         float left=float(cost[k-stride]-first), right=float(cost[k+stride]-first);
@@ -173,12 +204,103 @@ inline Flow locate(const Patch& a,const Patch& b,int scale) {
     };
     const bool wide=scale>1;
     Flow v{scale*(k%17-8+refine(k%17,1)),scale*(k/17-8+refine(k/17,17)),true,wide};
-    if(v.speed()<(wide?.5f*scale:.7f) || (first>64 && (k%17==0 || k%17==16 || k/17==0 || k/17==16)))
+    if(v.speed()<(wide?.5f*scale:.7f)) { reason=MotionAudit::Tiny; return {}; }
+    if(first>64 && (k%17==0 || k%17==16 || k/17==0 || k/17==16)) {
+        reason=MotionAudit::Edge;
         return {};
+    }
     return v;
+}
+inline Flow locate(const Patch& a,const Patch& b,int scale,CameraCosts& cost) {
+    MotionAudit::Bin ignored;
+    return locate_known(a,b,scale,cost,sad(a,b,0,0),ignored);
+}
+
+// Test the half-sample positions around the best integer displacement.
+// A 4x/8x guide otherwise quantizes the *residual test* to 4/8 pixels,
+// even though a successful vote is subsequently refined to subpixel phase.
+inline unsigned phase_sad(const Patch& a,const Patch& b,int x2,int y2) {
+    const int x=x2/2, y=y2/2, hx=x2%2, hy=(y2%2)*32;
+    unsigned sum=0;
+    for(int row=8;row<24;row+=2) {
+        const auto* p=a.data()+32*row+8;
+        const auto* q=b.data()+32*(row-y)+8-x;
+#ifdef __aarch64__
+        auto v=vld1q_u8(q);
+        if(hx) v=vrhaddq_u8(v,vld1q_u8(q-hx));
+        if(hy) {
+            auto u=vld1q_u8(q-hy);
+            if(hx) u=vrhaddq_u8(u,vld1q_u8(q-hy-hx));
+            v=vrhaddq_u8(v,u);
+        }
+        sum+=vaddlvq_u8(vabdq_u8(vld1q_u8(p),v));
+#else
+        for(int i=0;i<16;++i) {
+            auto sample=[&](int k) { return (q[k]+q[k-hx]+1)/2; };
+            sum+=std::abs(p[i]-(sample(i)+sample(i-hy)+1)/2);
+        }
+#endif
+    }
+    return sum;
+}
+
+inline Flow phase_vote(const Patch& a,const Patch& b,int scale,const CameraCosts& cost,bool reverse=false) {
+    // locate records the still cost even if it exits before the search.
+    const auto still=cost[144];
+    if(still<128) return {};
+    // Compare competing basins at the same precision. An integer-only
+    // runner-up can beat the true half-step position on fine textures.
+    int peaks[3]{},u=0,v=0;
+    unsigned best=~0u,other=~0u,integer=0;
+    for(int n=0;n<3;++n) {
+        int k=-1;
+        for(int i=0;i<289;i++) {
+            if(k>=0 && cost[i]>=cost[k]) continue;
+            bool same=false;
+            for(int j=0;j<n;++j)
+                same|=std::abs(i%17-peaks[j]%17)<=1 && std::abs(i/17-peaks[j]/17)<=1;
+            if(!same) k=i;
+        }
+        if(k<0 || cost[k]>128*18) break;
+        peaks[n]=k;
+        int x=(k%17-8)*2,y=(k/17-8)*2;
+        unsigned d=cost[k];
+        int px=x,py=y;
+        for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i) {
+            if((!i && !j) || std::abs(x+i)>16 || std::abs(y+j)>16) continue;
+            unsigned trial=phase_sad(a,b,x+i,y+j);
+            if(trial<d) { d=trial; px=x+i; py=y+j; }
+        }
+        if(d<best) {
+            other=best; best=d; u=px; v=py; integer=cost[k];
+        } else other=std::min(other,d);
+    }
+    if(best==~0u) return {};
+    for(int i=0;i<289;++i) {
+        if(std::abs(2*(i%17-8)-u)>2 || std::abs(2*(i/17-8)-v)>2)
+            other=std::min(other,unsigned(cost[i]));
+    }
+    if(std::abs(u)>=16 || std::abs(v)>=16 ||
+       best*8+64>=integer*7 || best>128*9 || best*4+64>=still*3 ||
+       best*5+96>=other*4) return {};
+    Flow out{.5f*scale*u,.5f*scale*v,true,scale>1};
+    if(out.speed()<(scale>1?.5f*scale:.7f)) return {};
+    if(!reverse) {
+        CameraCosts opposite;
+        camera_costs(b,a,opposite);
+        const auto back=phase_vote(b,a,scale,opposite,true);
+        if(!out.agrees(back,-1,0)) return {};
+    }
+    return out;
 }
 
 struct Camera {
+    bool refine=false,depth=false,parallax=false;
+    bool used_layers=false,used_reverse=false;
+    unsigned inverse_checks=0,inverse_valid=0;
+    std::array<Flow,15> refined_prior{};
+    unsigned base_support=0,recovered=0,stationary=0;
+    bool comparable=false;
     Field mid[2]{},coarse[2]{};
     std::array<Flow,15> prior{};
     std::array<uint32_t,16> shifts{};
@@ -202,39 +324,330 @@ struct Camera {
         }
         return true;
     }
-    Prediction advance(Predictor& m,double ms) {
+    // No game depth buffer. Infer local layers from the direction and
+    // speed of original-image motion on two successive intervals. A tip
+    // may be supported by a bend, but never across a gap or by a chain
+    // of successively different speeds. All three pairs must agree.
+    static bool same_layer(Flow a,Flow b) {
+        if(!a.valid || !b.valid || a.x*b.x+a.y*b.y<=0) return false;
+        const float speed=std::min(a.speed(),b.speed());
+        const float dx=a.x-b.x,dy=a.y-b.y;
+        const float margin=(a.wide||b.wide?2.f:1.f)+.32f*speed;
+        return dx*dx+dy*dy<=margin*margin;
+    }
+    // Parallax changes speed with distance. Use only the common heading
+    // for this test, after checking each displacement in reverse.
+    static bool heading(Flow a,Flow b) {
+        const float dot=a.x*b.x+a.y*b.y,cross=a.x*b.y-a.y*b.x;
+        return a.valid && b.valid && dot>0 && std::abs(cross)<=.25f*dot &&
+               std::max(a.speed(),b.speed())<=4*std::min(a.speed(),b.speed());
+    }
+    static uint32_t layer_mask(const std::array<Flow,15>& votes,
+                               const std::array<Flow,15>& previous,bool directions=false) {
+        const auto agrees=directions ? heading : same_layer;
+        uint32_t compatible[15]{},adjacent[15]{};
+        for(int i=0;i<15;++i) if(votes[i].valid) {
+            for(int j=i+1;j<15;++j) {
+                const int distance=std::max(std::abs(i%5-j%5),j/5-i/5);
+                if(distance>2 || !agrees(votes[i],votes[j]) ||
+                   !agrees(previous[i],previous[j])) continue;
+                compatible[i]|=1u<<j;
+                compatible[j]|=1u<<i;
+                if(distance==1) {
+                    adjacent[i]|=1u<<j;
+                    adjacent[j]|=1u<<i;
+                }
+            }
+        }
+        uint32_t mask=0;
+        for(int i=0;i<15;++i) {
+            const auto near_mask=adjacent[i];
+            if(!(near_mask&(near_mask-1))) continue;
+            for(int j=0;j<15;++j) if(near_mask&(1u<<j)) {
+                auto third=near_mask&compatible[j];
+                if(third) mask|=(1u<<i)|(1u<<j)|third;
+            }
+        }
+        return mask;
+    }
+    static unsigned population(uint32_t mask) {
+        unsigned count=0;
+        for(;mask;mask&=mask-1) ++count;
+        return count;
+    }
+    Prediction layers(const std::array<Flow,15>& votes,const std::array<Flow,15>& previous,
+                      const Predictor& m,int j,unsigned coarse_mask) {
+        auto mask=layer_mask(votes,previous);
+        if(parallax && population(mask)<10) {
+            auto possible=layer_mask(votes,previous,true);
+            if(population(possible|mask)<10) return {};
+            std::array<Flow,15> checked{};
+            CameraCosts costs;
+            for(int i=0;i<15;++i) if(possible&(1u<<i)) {
+                auto v=votes[i];
+                if(!heading(v,previous[i])) continue;
+                int scale=!v.wide?1:(coarse_mask&(1u<<i))?8:4;
+                const Field* guide=scale==1?m.frames:scale==4?mid:coarse;
+                auto back=locate(guide[1-j][i],guide[j][i],scale,costs);
+                ++inverse_checks;
+                if(!v.agrees(back,-1,.45f*scale)) continue;
+                ++inverse_valid;
+                checked[i]=v;
+            }
+            mask|=layer_mask(checked,previous,true);
+            used_reverse=population(mask)>=10;
+        }
+        const auto count=population(mask);
+        if(count<10) return {};
+        // Use the existing separate-layer projection. Never blend different
+        // vectors or cross untrusted patches, even if the speeds are close.
+        shifts={};
+        for(int i=0;i<15;++i) if(mask&(1u<<i))
+            shifts[i]=encode(.5f*votes[i].x,.5f*votes[i].y);
+        return {0,0,mask|0x8000u|0x20000u,count};
+    }
+    // Two independent velocity tracks per region. These are motion layers,
+    // not a game depth buffer. Only matched vectors enter the history.
+    struct Track {
+        Flow center{};
+        unsigned hits=0;
+        void age() {
+            hits=(hits<<1)&63u;
+            if(!hits) center={};
+        }
+        float distance(Flow v) const {
+            if(!center.valid || !heading(v,center)) return 1000;
+            float dx=v.x-center.x,dy=v.y-center.y;
+            float margin=(v.wide||center.wide?1.75f:.7f)+.16f*std::min(v.speed(),center.speed());
+            return (dx*dx+dy*dy)/(margin*margin);
+        }
+        void add(Flow v) {
+            if(!hits) center=v;
+            else {
+                center.x+=.25f*(v.x-center.x);
+                center.y+=.25f*(v.y-center.y);
+                center.wide=v.wide;
+            }
+            hits|=1;
+        }
+    };
+    struct Region {
+        Track slow,fast;
+        Flow update(Flow v,bool fixed) {
+            if(fixed) { *this={}; return {}; }
+            slow.age(); fast.age();
+            if(!v.valid) return {};
+            // Direction reversals invalidate old velocities. Keep a dormant
+            // layer across a short occlusion but never render its stale vote.
+            for(auto* t:{&slow,&fast})
+                if(t->hits && t->center.x*v.x+t->center.y*v.y<=0) *t={};
+            const float a=slow.distance(v),b=fast.distance(v);
+            Track* t=a<=b?&slow:&fast;
+            if(std::min(a,b)>1) {
+                t=slow.hits<=fast.hits?&slow:&fast;
+                *t={};
+            }
+            const Flow estimate=t->center;
+            t->add(v);
+            // The latest two matches must be consecutive. A newly revealed
+            // surface cannot immediately borrow confidence from an old track.
+            const bool confident=population(t->hits)>=3 && (t->hits&2u);
+            if(fast.hits && (!slow.hits || slow.center.speed()>fast.center.speed()))
+                std::swap(slow,fast);
+            return confident?estimate:Flow{};
+        }
+    };
+    bool tracking=false;
+    std::array<Region,15> history{};
+    Prediction tracked(const Predictor& m,int j,unsigned coarse_mask,unsigned fixed,
+                       MotionAudit* audit) {
+        using A=MotionAudit;
+        // prior already contains the current vectors. Mask eligibility in the
+        // velocity estimates so reverse rejection never mutates prior.
+        std::array<Flow,15> estimate{};
+        unsigned supported=0;
+        for(int i=0;i<15;++i) {
+            auto& h=history[i];
+            estimate[i]=h.update(prior[i],(fixed&(1u<<i))!=0);
+            if(audit && h.slow.hits && h.fast.hits) ++audit->tracks[A::Dual];
+            supported+=estimate[i].valid;
+        }
+        if(audit) {
+            audit->tracks[A::Regions]+=supported;
+            audit->tracks[A::Mature]+=supported>=10;
+        }
+        if(base_support>=10 || supported<10) return {};
+        auto mask=layer_mask(estimate,prior);
+        if(population(mask)<10) return {};
+        if(audit) ++audit->tracks[A::Clusters];
+        CameraCosts costs;
+        bool rejected=false;
+        for(int i=0;i<15;++i) {
+            if(!(mask&(1u<<i))) continue;
+            const int scale=!prior[i].wide?1:(coarse_mask&(1u<<i))?8:4;
+            const Field* guide=scale==1?m.frames:scale==4?mid:coarse;
+            const auto back=locate(guide[1-j][i],guide[j][i],scale,costs);
+            if(audit) ++audit->tracks[A::Checks];
+            if(!prior[i].agrees(back,-1,.45f*scale)) {
+                estimate[i]={};
+                rejected=true;
+            } else if(audit) ++audit->tracks[A::Passed];
+        }
+        // Removing vertices cannot create a new supporting triple.
+        if(rejected) mask=layer_mask(estimate,prior);
+        const unsigned n=population(mask);
+        if(n<10) return {};
+        if(audit) ++audit->tracks[A::Recovered];
+        shifts={};
+        for(int i=0;i<15;++i) if(mask&(1u<<i))
+            shifts[i]=encode(.5f*prior[i].x,.5f*prior[i].y);
+        return {0,0,mask|0x8000u|0x20000u,n};
+    }
+    // A capped renderer can make equal steps even if capture intervals
+    // alternate by one display tick. Score that hypothesis on the exact
+    // same vectors. Never substitute its result on the displayed path.
+    void clock_probe(const Predictor& m,int j,unsigned coarse_mask,double dt,double prev,
+                     const std::array<Flow,15>& votes,const std::array<Flow,15>& before,
+                     MotionAudit& audit) {
+        using A=MotionAudit;
+        auto& c=audit.clock;
+        std::array<Flow,15> equal{};
+        for(int i=0;i<15;++i) {
+            auto v=prior[i],p=before[i];
+            const float tol=(v.wide||p.wide?2.f:.65f)+.19f*v.speed();
+            if(v.agrees(p,1,tol) && v.x*p.x+v.y*p.y>0) equal[i]=v;
+            c[A::RejectedToStable]+=equal[i].valid && !votes[i].valid;
+            c[A::StableToRejected]+=!equal[i].valid && votes[i].valid;
+        }
+        const auto saved=shifts;
+        auto fixed=consensus(equal);
+        shifts=saved;
+        const bool timed=base_support>=10,accepted=fixed.support>=10;
+        ++c[A::Tested];
+        c[A::Timed]+=timed;
+        c[A::Equal]+=accepted;
+        c[A::Both]+=accepted && timed;
+        const bool skew=std::abs(dt-prev)>4;
+        c[A::Skew]+=skew;
+        c[A::SkewGain]+=skew && !timed && accepted;
+        if(timed || !accepted || !skew || std::min(dt,prev)<23 || std::max(dt,prev)>44 ||
+           std::abs(dt+prev-200./3)>10) return;
+        for(int i=0;i<15;++i)
+            if(!(fixed.mask&(1u<<i)) || !heading(equal[i],before[i])) equal[i]={};
+        const auto mask=layer_mask(equal,before);
+        if(population(mask)<10) return;
+        ++c[A::Cluster];
+        CameraCosts costs;
+        for(int i=0;i<15;++i) {
+            if(!(mask&(1u<<i))) { equal[i]={}; continue; }
+            const int scale=!equal[i].wide?1:(coarse_mask&(1u<<i))?8:4;
+            const Field* guide=scale==1?m.frames:scale==4?mid:coarse;
+            const auto back=locate(guide[1-j][i],guide[j][i],scale,costs);
+            if(!equal[i].agrees(back,-1,.45f*scale)) equal[i]={};
+        }
+        c[A::Verified]+=population(layer_mask(equal,before))>=10;
+    }
+    Prediction advance(Predictor& m,double ms,MotionAudit* audit=nullptr,bool probe=false) {
         const double dt=ms-m.stamp;
         const bool fresh=m.stamp>0 && dt>=12 && dt<=60;
         const float ratio=fresh && m.interval>0 ? float(dt/m.interval) : 0;
         const int j=m.index;
         std::array<Flow,15> votes{};
-        shifts={};
-        valid=wide=stable=0;
+        std::array<Flow,15> extra{};
+        bool new_vote=false;
+        used_layers=used_reverse=false;
+        inverse_checks=inverse_valid=0;
+        unsigned coarse_mask=0, fixed=0;
+        comparable=ratio>=.6f && ratio<=1.65f;
+        using A=MotionAudit;
+        if(audit) ++audit->intervals[!m.stamp?A::Reset:!fresh?A::Gap:!m.interval?A::Priming:
+                                      comparable?A::Comparable:A::Irregular];
+        valid=wide=stable=recovered=stationary=0;
         for(int i=0;i<15;i++) {
             Flow v{};
+            auto reason=A::Stationary;
             if(fresh) {
                 const auto& a=m.frames[j][i];
                 const auto& b=m.frames[1-j][i];
                 // A stationary foreground patch (including a HUD) vetoes
                 // background motion even if the larger window sees a pan.
-                if(sad(a,b,0,0)>=128) {
-                    v=locate(a,b,1);
-                    if(!v.valid) v=locate(mid[j][i],mid[1-j][i],4);
-                    if(!v.valid) v=locate(coarse[j][i],coarse[1-j][i],8);
-                }
+                const unsigned still=sad(a,b,0,0);
+                if(still>=128) {
+                    // Keep the three small search tables local to this tile.
+                    // A retry only needs new samples for fractional positions.
+                    CameraCosts fine,medium,coarse_costs;
+                    v=locate_known(a,b,1,fine,still,reason);
+                    if(!v.valid) v=locate(mid[j][i],mid[1-j][i],4,medium);
+                    if(!v.valid) {
+                        v=locate_known(coarse[j][i],coarse[1-j][i],8,coarse_costs,
+                                       sad(coarse[j][i],coarse[1-j][i],0,0),reason);
+                        coarse_mask|=1u<<i;
+                    }
+                    if(refine && !v.valid) {
+                        auto& r=extra[i];
+                        r=phase_vote(a,b,1,fine);
+                        if(!r.valid) r=phase_vote(mid[j][i],mid[1-j][i],4,medium);
+                        if(!r.valid) r=phase_vote(coarse[j][i],coarse[1-j][i],8,coarse_costs);
+                        recovered+=r.valid;
+                    }
+                } else { ++stationary; fixed|=1u<<i; }
             }
             valid+=v.valid;
             wide+=v.wide;
             float tol=(v.wide||prior[i].wide?2.f:.65f)+.19f*v.speed();
-            if(ratio>=.6f && ratio<=1.65f && v.agrees(prior[i],ratio,tol)) {
+            if(comparable && v.agrees(prior[i],ratio,tol)) {
                 votes[i]=v;
                 ++stable;
             }
+            if(audit && comparable) {
+                const Flow& p=prior[i];
+                if(v.valid) reason=votes[i].valid?A::Stable:!p.valid?A::NoPrior:
+                    v.x*p.x+v.y*p.y<=0?A::Reversal:v.wide!=p.wide?A::ScaleSwitch:A::Acceleration;
+                ++audit->regions[reason];
+            }
+            if(refine) {
+                const Flow now=v.valid ? v : extra[i];
+                const Flow prev=prior[i].valid ? prior[i] : refined_prior[i];
+                const float limit=(now.wide||prev.wide?2.f:.65f)+.19f*now.speed();
+                refined_prior[i]=extra[i];
+                extra[i]=comparable && now.agrees(prev,ratio,limit) ? now : Flow{};
+                new_vote|=extra[i].valid && !votes[i].valid;
+            }
+            // Keep the previous displacement available for layer checks.
+            // The rejected patch may not lend support on either interval.
+            if(depth || probe) extra[i]=prior[i];
             prior[i]=v;
         }
+        const double previous_interval=m.interval;
         m.index=1-j;
         m.stamp=ms;
         m.interval=fresh?dt:0;
+        auto out=consensus(votes);
+        base_support=out.support;
+        if(probe && comparable && audit) clock_probe(m,j,coarse_mask,dt,previous_interval,votes,extra,*audit);
+        if(tracking) {
+            if(!comparable) history={};
+            if(fresh) {
+                const auto candidate=tracked(m,j,coarse_mask,fixed,audit);
+                if(candidate.mask) { used_layers=true; return candidate; }
+            }
+        }
+        // Never change the vectors or mask of an existing Auto prediction.
+        if(depth && base_support<10 && stable>=10) {
+            auto candidate=layers(votes,extra,m,j,coarse_mask);
+            if(candidate.mask) { used_layers=true; return candidate; }
+        }
+        if(!depth && new_vote && base_support<10) {
+            auto candidate=consensus(extra);
+            if(candidate.support>=10) return candidate;
+            // Restore even a below-threshold field for non-Auto callers.
+            if(out.mask) consensus(votes);
+            else shifts={};
+        }
+        return out;
+    }
+    Prediction consensus(const std::array<Flow,15>& votes) {
+        shifts={};
         Prediction out;
         // Different depths may move at different rates in the same pan.
         // At a layer edge a straight line of three can support its endpoints
@@ -289,7 +702,17 @@ struct DisplayWindow {
     bool pending=false;
     double real_delay_ms=0, real_delay_ema=0;
     int clean_delay_streak=0, slip_delay_streak=0;
-    bool delay_known=false;
+    bool delay_known=false, new_real_delay=false;
+    // SyncQPCTime refers to SyncRefreshCount. Only extrapolate across
+    // nearby refreshes of the 120 Hz lab timeline, including wrap.
+    static double present_time(double sync,double ms,uint32_t sampled,uint32_t presented,double now) {
+        if(!(sync>0 && sync<=now && ms>=8.2 && ms<=8.5)) return 0;
+        const auto lag=uint32_t(sampled-presented);
+        const auto lead=uint32_t(presented-sampled);
+        if(lag>4 && lead>4) return 0;
+        const double at=sync+(lag<=4 ? -double(lag) : double(lead))*ms;
+        return at>0 && at<=now ? at : 0;
+    }
     enum class Reason { Ready, Cadence, Pressure, Feedback, Warmup };
     void submitted(uint32_t id,double at,bool is_fill=false) { history[id%history.size()]={id,at,is_fill}; }
     void reset() { *this={}; }
@@ -304,12 +727,21 @@ struct DisplayWindow {
         }
     }
     bool prepare() const { return !rest && steady>=(rejoining?2:3) && good>=2 && penalty<=1 && !pending; }
+    // Only reuse guides the real draw already requested. Protected flips
+    // evaluate steady BEFORE observe increments it, so a guide at four
+    // intervals is still history-only. Ordinary flips can already use it.
+    bool prime_camera(double dt) const {
+        return prepare() && ticks==4 && period>=8.2 && period<=8.5 &&
+               !penalty && !rejoining && (steady==3 || (pressure_band && steady==4)) &&
+               std::abs(dt-4*period)<.26*period;
+    }
     bool prime(double dt) const {
         return rejoining && steady<2 && !pending && !rest && !penalty &&
                std::abs(dt-2*period)<.26*period;
     }
     Reason observe(double now,double dt,double ms,bool valid,uint32_t id,uint32_t vblank,
                    bool trial_two_ticks=false,bool recover=false,bool low_rate=false,double sync_ms=0) {
+        new_real_delay=false;
         if(!(ms>=2 && ms<=50 && now>0 && dt>0 && dt<1000)) { reset(); return Reason::Warmup; }
         const int n=int(std::round(dt/ms));
         double gap=now-previous;
@@ -375,6 +807,7 @@ struct DisplayWindow {
             if(!item.fill && sync_ms>0) {
                 const double d=sync_ms-item.at;
                 if(d>=0 && d<200) {
+                    new_real_delay=true;
                     real_delay_ms=d;
                     real_delay_ema=delay_known ? (.7*real_delay_ema+.3*d) : d;
                     delay_known=true;
@@ -421,6 +854,49 @@ struct DisplayWindow {
             prev.id==shown && current.id==real && prev.at>0 && prev.at<current.at &&
             current.at-prev.at<=2.5*period && now>=current.at+period &&
             now<=current.at+1.43*period;
+    }
+    // Use existing whole-chip telemetry as a coarse load band, never as
+    // evidence that a slot is free. Reset on capture or power recovery.
+    bool pressure_band=false;
+    bool fence_schedule(double watts) {
+        pressure_band=watts>0 && watts>=(pressure_band ? 26. : 30.);
+        return pressure_band;
+    }
+    // A protected flip cannot be replaced for two refreshes. While its
+    // display ID is pending, admit only the immediately preceding frame
+    // (or its fill) on a healthy timeline. Never infer a free DXGI slot.
+    bool reserve_protected(uint32_t real,uint32_t shown,double now,double dt) const {
+        const auto prev=history[shown%history.size()];
+        const auto current=history[real%history.size()];
+        const uint32_t distance=real-shown;
+        return protect_real(dt) && distance>=1 && distance<=2 &&
+            real-seen>=distance && real-seen<=3 && prev.id==shown &&
+            current.id==real && !current.fill && prev.at>0 && prev.at<current.at &&
+            current.at-prev.at<=4.5*period && now>=current.at && now<=current.at+2*period;
+    }
+    // Project the first post-fence vblank from a recent DXGI sample.
+    // A timer wake is only a hint. The caller verifies the real ID again.
+    double next_confirmation(double present,double ready,double sync) const {
+        if(!(sync>0 && sync<=present && present-sync<=5*period &&
+             ready>=present && period>=8.2 && period<=8.5 && ticks==4)) return 0;
+        const double edge=sync+std::ceil((ready-sync)/period)*period;
+        return edge+.75;
+    }
+    bool protect_real(double dt) const {
+        return ticks==4 && steady>=5 && good>=3 && !pending && !penalty && !rest &&
+            period>=8.2 && period<=8.5 && std::abs(dt-4*period)<.26*period;
+    }
+    // Lab only. Phase the existing interruptible wake from the DXGI clock,
+    // never from a guess at when the preceding real frame was shown.
+    double phase_target(double source,double present,double due,double sync,double lead) const {
+        if (ticks!=4 || !(period>=8.2 && period<=8.5) || pending || penalty ||
+            !(sync>0 && sync<=present && present-sync<=5*period)) return due;
+        const double edge=sync+std::ceil((due-sync)/period)*period;
+        const double wake=edge-lead;
+        // Only spend slack, leaving room for the slowest non-cubic fill.
+        if (!(wake>due && wake-due<=.75*period &&
+              wake+7.6<source+4*period && wake<=source+26.)) return due;
+        return wake;
     }
     // The target is an integer number of refreshes after the real image.
     // Preserve the original upper bound and reserve time for a fresh input.
@@ -494,6 +970,7 @@ struct PowerGate {
     double armed_at = 0.0;
     int cool_samples = 0;
     bool has_rearmed = false;
+    bool strict_ceiling = false;
 
     static Hold classify_static(int ac, double watts, double stamp, double now, bool hot) {
         if (ac != 1) return Supply;
@@ -520,7 +997,7 @@ struct PowerGate {
             }
             if (watts >= kOffWatts) {
                 // Keep ON for a minimum on-time after a cool rearm to suppress rapid oscillation.
-                if (has_rearmed && now >= armed_at && (now - armed_at) < kMinOnMs)
+                if (!strict_ceiling && has_rearmed && now >= armed_at && (now - armed_at) < kMinOnMs)
                     return Ready;
                 limited = true;
                 cool_samples = 0;
@@ -621,7 +1098,7 @@ struct Governor {
         TrRecovered,
         TrCount
     };
-    enum class DegradePolicy { Off, Taper, DirectCoast };
+    enum class DegradePolicy { Off, Taper, DirectCoast, Steady };
     struct Decision {
         State state;
         bool guides, fuse, economy;
@@ -693,7 +1170,7 @@ struct Governor {
         else if(g==PlacementGuard::Uneven) placement_misses=std::min(8,placement_misses+1);
     }
     bool note_real_delay(const DisplayWindow& w) {
-        if(!w.delay_known) return false;
+        if(!w.new_real_delay) return false;
         const double hard_lim=(w.ticks==2) ? 16.5 : 17.75;
         if(w.real_delay_ms>hard_lim) {
             ++missed_real_deadlines;
@@ -746,6 +1223,8 @@ struct Governor {
                           DegradePolicy policy,bool low_rate=false) {
         if(policy==DegradePolicy::Off) return plan(budget,w,ac,watts,stamp,now,hot,dt,work,low_rate);
         Decision res{Power,false,false,false,Coast,false,false,false};
+        const bool steady=policy==DegradePolicy::Steady;
+        power_gate.strict_ceiling=steady;
         const Hold gate=power_gate.evaluate(ac,watts,stamp,now,hot);
         limited=power_gate.limited;
         if(gate!=Ready) {
@@ -772,9 +1251,16 @@ struct Governor {
         }
         const double soft_lim=(w.ticks==2) ? 15.0 : 15.5;
         const double hard_lim=(w.ticks==2) ? 16.5 : 17.75;
-        const bool backlog=w.pending || w.penalty>1 || budget.quiet>0;
-        const bool hard_slip=w.delay_known && w.real_delay_ms>hard_lim;
         const bool soft_slip=w.delay_known && w.real_delay_ms>soft_lim;
+        // The short half of a confirmed 3+1 pair starts a three-frame
+        // cadence hold in Budget::observe. Prime only during its countdown.
+        // Keep all actual draw, age, power and retirement vetoes in place.
+        const bool paired=steady && w.rejoining && w.ticks==2 && w.steady<=2 &&
+            w.good>=w.steady && !w.pending && !w.rest && !w.penalty &&
+            !placement_tripped && !placement_misses && !soft_slip &&
+            (budget.quiet==0 || budget.quiet+w.steady==3);
+        const bool backlog=w.pending || w.penalty>1 || (budget.quiet>0 && !paired);
+        const bool hard_slip=w.delay_known && w.real_delay_ms>hard_lim;
         const bool place_hard=placement_misses>=2;
         const bool place_soft=placement_misses==1;
         if(place_hard) placement_tripped=true;
@@ -793,6 +1279,24 @@ struct Governor {
             ++mode_frames[Coast];
             res.state=Recovery;
             return res;
+        }
+        // An isolated late/short pair already passed the two-clock test.
+        // Rebuild guides during the mandatory observation window rather
+        // than starting another full cooldown. Never fill either odd gap.
+        if(paired) {
+            if(w.steady<2 || w.good<2) {
+                recover_frames=0;
+                ++recover_span;
+                set_mode(Recover,TrHeadroom,&res);
+                ++mode_frames[Recover];
+                return {Recovery,true,false,false,Recover,false,false,false,res.changed_reason,res.recovered_frames};
+            }
+            if(mode==Recover && recover_span>=2 && w.prepare()) {
+                // The current display still has to pass observe(), the
+                // real-draw fence, slot and the latest-source checks.
+                set_mode(Full,TrRecovered,&res);
+                recover_frames=0;
+            }
         }
         if(mode==Coast) {
             ++coast_frames;
@@ -826,7 +1330,7 @@ struct Governor {
             if(recover_frames>=2 && w.prepare() && (!w.delay_known || w.clean_delay_streak>=5)) {
                 placement_misses=0;
                 coast_frames=0;
-                set_mode((policy==DegradePolicy::Taper && place_soft) ? Economy : Full,TrRecovered,&res);
+                set_mode((policy!=DegradePolicy::DirectCoast && place_soft) ? Economy : Full,TrRecovered,&res);
             } else {
                 ++mode_frames[Recover];
                 res={Recovery,true,false,false,Recover,false,false,false,res.changed_reason,res.recovered_frames};

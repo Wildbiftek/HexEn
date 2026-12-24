@@ -7,6 +7,16 @@
 #include <cstdio>
 using namespace hexen::pipeline;
 using namespace hexen;
+static_assert(shared_sync_input(1,320,192,384,224));
+static_assert(!shared_sync_input(0,320,192,384,224));
+static_assert(!shared_sync_input(1,0,0,384,224));
+static_assert(!shared_sync_input(1,320,192,384,256));
+static_assert(matched_layout("1x_448",false,0,0,448,256));
+static_assert(matched_layout("2x_512",true,0,0,512,288));
+static_assert(matched_layout("2x_384_512",true,384,224,512,288));
+static_assert(!matched_layout("2x_384_512",true,384,224,512,320));
+static_assert(!matched_layout("2x_512",false,0,0,512,288));
+static_assert(!matched_layout("1x_4k_ref",false,0,0,640,360));
 static void check_submission_window() {
     FinalDrawPolicy policy;
     FinalDrawPolicy::Stats counts;
@@ -118,7 +128,33 @@ static void check_submission_window() {
     assert(!w.pressure);
 }
 
+static void check_sync_input() {
+    SyncInputPolicy gate;
+    double t=0;
+    auto window=[&](double gap,int slow) {
+        for(int i=0;i<32;++i) {
+            t+=gap;
+            gate.observe(t,t+(i<slow ? 5 : 1));
+        }
+        return gate.shared;
+    };
+    assert(!window(33,32));
+    assert(!window(20,7));
+    assert(window(20,8));
+    assert(window(26,0));
+    assert(!window(30,0));
+    assert(window(22,16));
+    for(int i=0;i<15;i++) assert(window(19,0));
+    assert(!window(19,0)); // periodic control to detect cleared contention
+    assert(window(21,16));
+    gate.observe(t+200,t+201);
+    assert(!gate.shared && !gate.samples);
+    gate.observe(t,t-1);
+    assert(!gate.shared && !gate.samples);
+}
+
 int main() {
+    check_sync_input();
     check_submission_window();
     camera::ResidualWindow input;
     camera::RealBase real{1, 30000, true};

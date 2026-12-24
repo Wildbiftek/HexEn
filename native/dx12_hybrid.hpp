@@ -21,16 +21,26 @@ struct Dx12Hybrid {
         ~Slip() { if(midpoint_timer) CloseHandle(midpoint_timer); }
         slipstream::DisplayWindow display;
         UINT constants[3][8]{};
+        unsigned seed_left=0;
+        uint64_t unpacked_proxy=0;
+        bool fuse_alpha=false;
+        uint8_t* guide_row(int y,int tile) {
+            auto& field_at=y<96 ? motion.current() : (y<192 ? field.mid[motion.index] : field.coarse[motion.index]);
+            return field_at[((y%96)/32)*5+tile].data()+(y%32)*32;
+        }
         int slot=-1;
         int last_real_slot=-1, prev_real_slot=-1;
     };
     std::unique_ptr<Slip> slip;
+    bool trim_proxy=false;
+    uint64_t skipped_proxy_bytes=0;
     bool camera=false, camera_shadow=false, recover_motion=false, prime_motion=false;
+    bool legacy_slots=false;
     bool slow_prime=false, pack_graphics=false, prepare_motion=true, player_warp=false, bypass_warp=false;
     bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false, discard_targets=false, area_proxy=false;
     hexen::FinalDrawPolicy final_policy;
     hexen::FinalDrawPolicy::Stats* final_stats=nullptr;
-    bool adaptive_final=false, use_final=false;
+    bool adaptive_final=false, use_final=false, draw_fit=false;
     using Resource = ComPtr<ID3D12Resource>;
     static constexpr auto kGridFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
     static constexpr UINT slots = 3;
@@ -39,6 +49,8 @@ struct Dx12Hybrid {
     };
     static_assert(sizeof(GridView) == 32);
     DXGI_FORMAT fmt = kGridFmt;
+    bool resident_guide=false, adaptive_input=false, linear_edit=false;
+    bool shared_input=false;
     UINT grid1_w = 320, grid1_h = 192, grid2_w = 384, grid2_h = 224;
     UINT compact_w = 384, compact_h = 416, flow_w = 24, flow_h = 14;
     UINT compact_pitch = 384 * 8, grid_pitch = 384 * 8, grid_bytes = 384 * 8 * 224;
@@ -53,6 +65,9 @@ struct Dx12Hybrid {
         ComPtr<ID3D12GraphicsCommandList> compute_list;
         BYTE *write = nullptr, *mapped = nullptr;
         uint64_t done = 0, input = 0, proxy = 0, grid_version = 0;
+#ifdef HEXEN_SCANOUT_LAB
+        bool deferred_join=false;
+#endif
         bool slow_prime=false, async_proxy=false, warm_motion=false, prime_motion=false;
         unsigned generation=0;
         double submitted=0, delta=0;
@@ -77,6 +92,38 @@ struct Dx12Hybrid {
     UINT mid_srv_base = 0, hold_srv_base = 0;
     // Compute writes scratch. Direct reads it before the next fenced reuse.
     Resource scratch;
+#ifdef HEXEN_SCANOUT_LAB
+    Resource surface_output;
+    ComPtr<ID3D12CommandQueue> surface_lane;
+    void split_surface() {
+        if(!resident_guide || !resolve_pso || !compute) throw std::runtime_error("No surface compute lane");
+        D3D12_COMMAND_QUEUE_DESC d{};
+        d.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        check(dev->CreateCommandQueue(&d,IID_PPV_ARGS(&surface_lane)),"create surface queue");
+    }
+    uint64_t surface_dispatches=0;
+    // Only the bounded DXGI experiment opts in. A cancelled lease still
+    // needs retirement even when no final draw ever reaches the queue.
+    bool join_at_draw=false;
+    uint64_t phase_wakes=0, deferred_draws=0, deferred_waits=0, deferred_cancels=0;
+    HRESULT join_input(Slot& s, bool cancelled) noexcept {
+        if (!s.deferred_join) return S_OK;
+        const auto ready=proxy_done->GetCompletedValue();
+        if (ready==UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (ready<s.proxy) {
+            const auto hr=queue->Wait(proxy_done.Get(),s.proxy);
+            if (FAILED(hr)) return hr;
+            ++deferred_waits;
+        }
+        if (cancelled) {
+            ++deferred_cancels;
+            const auto hr=queue->Signal(completed.Get(),s.proxy);
+            if (FAILED(hr)) return hr;
+        } else ++deferred_draws;
+        s.deferred_join=false;
+        return S_OK;
+    }
+#endif
     UINT64 scratch_read=0;
     hexen::ProxyRouter router;
     hexen::ProxyRouter::Stats* selection=nullptr;
@@ -155,8 +202,10 @@ struct Dx12Hybrid {
         }
     };
     std::unique_ptr<Schedule> schedule;
-    static void create_queue(ID3D12Device* device, ComPtr<ID3D12CommandQueue>& target,bool high) {
+    static void create_queue(ID3D12Device* device, ComPtr<ID3D12CommandQueue>& target,bool high,
+                             D3D12_COMMAND_LIST_TYPE type=D3D12_COMMAND_LIST_TYPE_DIRECT) {
         D3D12_COMMAND_QUEUE_DESC desc{};
+        desc.Type=type;
         if (high) {
             D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY query{desc.Type,D3D12_COMMAND_QUEUE_PRIORITY_HIGH,FALSE};
             check(device->CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY,&query,sizeof query),"priority probe");
@@ -164,7 +213,7 @@ struct Dx12Hybrid {
                 throw std::runtime_error("DX12 high priority unsupported");
             desc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
         }
-        check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&target)), "direct queue");
+        check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&target)), "create DX12 queue");
         if (target->GetDesc().Priority!=desc.Priority)
             throw std::runtime_error("DX12 priority mismatch");
     }
@@ -177,6 +226,30 @@ struct Dx12Hybrid {
         check(D3D11On12CreateDevice(d.Get(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,queues,1,0,
                                     &device,&context,nullptr), "capture interop");
     }
+    // Single producer. An independent CPU timeline releases the edit buffer,
+    // never the retirement fence used by WGC and allocator reuse.
+    ComPtr<ID3D12Fence> edits_ready;
+    struct EditGate {
+        ID3D12Fence* fence=nullptr;
+        Slot* slot=nullptr;
+        uint64_t ticket=0, source=0;
+        UINT bytes=0;
+        double published=0;
+        EditGate()=default;
+        EditGate(const EditGate&)=delete;
+        EditGate& operator=(const EditGate&)=delete;
+        HRESULT release(bool cancel) noexcept {
+            if (!fence) return S_FALSE;
+            // Never let a cancelled draw read a prior frame's edit. This
+            // back buffer is left unpresented and overwritten on retry.
+            if (cancel) std::memset(slot->write,0,bytes);
+            MemoryBarrier();
+            HRESULT hr=fence->Signal(ticket);
+            if (SUCCEEDED(hr)) fence=nullptr;
+            return hr;
+        }
+        ~EditGate() { release(true); }
+    };
     // One local lease per checked-out WGC frame. The renderer and the frame
     // both outlive it. A cancelled split must still return the proxy fence.
     struct Lease {
@@ -189,26 +262,43 @@ struct Dx12Hybrid {
         Lease& operator=(const Lease&)=delete;
         HRESULT release() noexcept {
             if (!owner) return S_OK;
-            auto fence=owner->completed.Get();
+#ifdef HEXEN_SCANOUT_LAB
+            const auto joined=owner->join_input(*slot,true);
+#else
+            constexpr HRESULT joined=S_OK;
+#endif
+            // Return the producer fence itself if the device lost the join.
+            auto fence=FAILED(joined) ? owner->proxy_done.Get() : owner->completed.Get();
             UINT64 value=slot->done;
             HRESULT hr=owner->interop->ReturnUnderlyingResource(src.Get(),value?1:0,&value,&fence);
             image.Reset();
             src.Reset();
             owner=nullptr;
-            return hr;
+            return FAILED(joined) ? joined : hr;
         }
         ~Lease() { release(); }
     };
     ComPtr<ID3D12DescriptorHeap> srv, rtv;
     Slot ring[slots];
 #ifdef HEXEN_DX12_REPLAY
+    bool time_real=false;
     Resource snapshot,fill_times;
     ComPtr<ID3D12QueryHeap> fill_clock;
     BYTE *pixels = nullptr;
     UINT stride = 0;
 #endif
     UINT si = 0, ri = 0, width = 0, height = 0;
+#ifdef HEXEN_ASYNC_VK
+    // Optional same-frame RGB audit in the lab player. Never enabled for timings.
+    struct Audit {
+        Resource readback;
+        BYTE* data=nullptr;
+        UINT pitch=0;
+        ID3D12Resource* input=nullptr;
+    } audit;
+#endif
     int pending = -1;
+    bool used_spare = false;
     bool split_proxy = false;
     uint64_t serial = 0;
     static void check(HRESULT hr, const char *name) {
@@ -335,12 +425,10 @@ struct Dx12Hybrid {
             check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&final_pso)),"final draw PSO");
         }
     }
-    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve,bool create_queue,ID3DBlob *area_mid=nullptr) {
-        if (create_queue) {
+    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve,bool async_queue,ID3DBlob *area_mid,bool high_proxy) {
+        if (async_queue) {
             if (!interop) throw std::runtime_error("Compute proxy requires direct WGC");
-            D3D12_COMMAND_QUEUE_DESC desc{};
-            desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
-            check(dev->CreateCommandQueue(&desc,IID_PPV_ARGS(&compute)), "compute queue");
+            create_queue(dev.Get(),compute,high_proxy,D3D12_COMMAND_LIST_TYPE_COMPUTE);
             check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&proxy_done)), "compute fence");
         }
         D3D12_DESCRIPTOR_RANGE ranges[4]{
@@ -423,7 +511,7 @@ struct Dx12Hybrid {
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
                DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr,
                bool enable_uma_proxy=false, bool enable_grid_ring=false, bool enable_host_grid=false,
-               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr)
+               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false)
         : uma_proxy(enable_uma_proxy), grid_ring(enable_grid_ring || enable_host_grid), host_grid(enable_host_grid),
           discard_targets(enable_discard), area_proxy(area_mid_cs != nullptr),
           fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
@@ -433,6 +521,22 @@ struct Dx12Hybrid {
           grid_pitch((g2_w * 8u + 255u) & ~255u),
           grid_bytes(grid_pitch * g2_h),
           selection(stats), width(w), height(h) {
+        resident_guide=matched_guide;
+        linear_edit=linear;
+        if(linear_edit && !resident_guide) throw std::runtime_error("Linear edit requires matched Sync");
+        adaptive_input=adaptive;
+        shared_input=uma_proxy && !adaptive;
+        if(adaptive && (!resident_guide || !uma_proxy))
+            throw std::runtime_error("Adaptive input requires the shared matched renderer");
+        if (resident_guide && (grid_ring ||
+#ifdef HEXEN_SCANOUT_LAB
+                               (resolve && uma_proxy) ||
+#else
+                               resolve ||
+#endif
+                               area_proxy || !cs || !direct || stats ||
+                               final_ps || camera_ps || grid_pitch!=grid2_w*8u))
+            throw std::runtime_error("Incompatible matched guide layout");
         if (stats && !cs) throw std::runtime_error("Missing adaptive compute shader");
         if (!grid2_w || !grid2_h) throw std::runtime_error("Invalid DX12 grid");
         if (uma_proxy && !cs && !area_out_cs) throw std::runtime_error("DX12 UMA proxy requires compute proxy");
@@ -463,7 +567,7 @@ struct Dx12Hybrid {
                 host_grid = false;
                 host_grid_fallback = true;
             }
-            if (uma_proxy) compact_g2_only = (selection == nullptr);
+            if (uma_proxy) compact_g2_only = !adaptive && (selection == nullptr);
         }
         check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)), "completion");
         camera=camera_ps!=nullptr;
@@ -471,7 +575,8 @@ struct Dx12Hybrid {
             throw std::runtime_error("Unsupported camera field");
         pipeline(vs, ps, final_ps, camera_ps);
         if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
-        if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs);
+        if (high_proxy && !cs) throw std::runtime_error("Proxy priority requires a compute queue");
+        if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs,high_proxy);
         if (camera && hold_cs) hold_pipeline(hold_cs);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const UINT base_slots = slots * (resolve ? 18u : proxy_cs ? 17u : 15u) + UINT(resolve ? 5u : 0u);
@@ -492,7 +597,7 @@ struct Dx12Hybrid {
             hsrv.Texture2D.MipLevels = 1;
             dev->CreateShaderResourceView(hold_mask.Get(), &hsrv, cpu(srv.Get(), hold_srv_base + slots + 1, si));
         }
-        if (resolve) {
+        if (resolve && !resident_guide) {
             scratch=texture(w,h,false,false,true,false,fmt);
             dev->CreateUnorderedAccessView(scratch.Get(),nullptr,nullptr,cpu(srv.Get(),18*slots,si));
         }
@@ -558,9 +663,9 @@ struct Dx12Hybrid {
                 s.mid = texture(mw, mh, false, false, true, true, kGridFmt);
             }
             if (!grid_ring) {
-                s.edit = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
-                s.guide = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
-                s.upload = buffer(2 * grid_bytes, true, &s.write);
+                if (!linear_edit) s.edit = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
+                if (!resident_guide) s.guide = texture(grid2_w, grid2_h,false,false,false,resolve!=nullptr);
+                s.upload = buffer(resident_guide ? grid_bytes : 2 * grid_bytes, true, &s.write);
             }
             if (uma_proxy) {
                 D3D12_HEAP_PROPERTIES rhp{};
@@ -574,7 +679,7 @@ struct Dx12Hybrid {
                 rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
                 rbd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                 check(dev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rbd,
-                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   adaptive ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                    nullptr, IID_PPV_ARGS(&s.read)), "uma proxy readback");
                 check(s.read->Map(0, nullptr, reinterpret_cast<void**>(&s.mapped)), "uma proxy map");
             } else {
@@ -629,6 +734,18 @@ struct Dx12Hybrid {
                                             pass ? init_guide : nullptr, pass ? s.compact.Get() : nullptr,
                                             pass == 2 ? s.flow.Get() : nullptr};
                 for (UINT k = 0; k < 5; ++k) {
+                    // A matched upload slot is immutable until its direct fence retires.
+                    // Typed FP16 reads preserve the texture tap values without a copy.
+                    if (linear_edit && k==1 && pass) {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                        view.Format=kGridFmt;
+                        view.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+                        view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        view.Buffer.NumElements=grid2_w*grid2_h;
+                        dev->CreateShaderResourceView(s.upload.Get(), &view,
+                                                      cpu(srv.Get(), 15 * i + 5 * pass + k, si));
+                        continue;
+                    }
                     desc.Format = (k == 0) ? fmt : kGridFmt;
                     dev->CreateShaderResourceView(inputs[k], &desc,
                                                   cpu(srv.Get(), 15 * i + 5 * pass + k, si));
@@ -643,11 +760,18 @@ struct Dx12Hybrid {
         }
     }
     Dx12Hybrid(const Dx12Hybrid &) = delete;
+    ID3D12CommandQueue* final_queue() const {
+#ifdef HEXEN_SCANOUT_LAB
+        if(surface_lane) return surface_lane.Get();
+        if(resident_guide && resolve_pso) return compute.Get();
+#endif
+        return queue.Get();
+    }
     ~Dx12Hybrid() {
         if (!serial)
             return;
         // Queue a terminal fence after the last Present before retiring buffers.
-        if (FAILED(queue->Signal(completed.Get(), ++serial)))
+        if (FAILED(final_queue()->Signal(completed.Get(), ++serial)))
             return;
         HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (event) {
@@ -665,7 +789,23 @@ struct Dx12Hybrid {
         active_pair = -1;
         if (slip) { slip->last_real_slot = -1; slip->prev_real_slot = -1; }
     }
-    BYTE* pack_target(uint64_t version) {
+    // One outstanding registration per renderer. A stale signal is only
+    // a hint. The capture thread checks the actual value again before use.
+    struct DrawWake {
+        HANDLE event=nullptr;
+        uint64_t armed=0;
+        ~DrawWake() { if(event) CloseHandle(event); }
+    } draw_wake;
+    HANDLE notify_draw(uint64_t target) {
+        auto& w=draw_wake;
+        if (!target || (w.armed && retired()<w.armed)) return nullptr;
+        if (!w.event) w.event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if (!w.event || !ResetEvent(w.event) ||
+            FAILED(completed->SetEventOnCompletion(target,w.event))) return nullptr;
+        w.armed=target;
+        return w.event;
+    }
+    BYTE* pack_target(uint64_t version, bool spare_only=false) {
         if (!grid_ring) return nullptr;
         const auto done = retired();
         bool busy[slots]{};
@@ -673,7 +813,7 @@ struct Dx12Hybrid {
             if (ring[k].pair >= 0 && ring[k].done > done)
                 busy[ring[k].pair] = true;
         }
-        for (int pass = 0; pass < 2; ++pass) {
+        for (int pass = 0; pass < (spare_only ? 1 : 2); ++pass) {
             for (UINT p = 0; p < slots; ++p) {
                 if ((pass == 0 && int(p) == active_pair) || busy[p] || pairs[p].retired > done) continue;
                 active_pair = int(p);
@@ -767,7 +907,16 @@ struct Dx12Hybrid {
         return l;
     }
     GridView grid_view(int split_x = 0, int split_mode = 0) const {
-        return {int(grid1_w), int(grid1_h), int(grid2_w), int(grid2_h), split_x, split_mode, compact_g2_only ? 1 : 0, 0};
+        int packed=compact_g2_only ? 1 : 0;
+        if (draw_fit) {
+            // Same integer rounding as reconstruct(). Bit zero selects the
+            // proxy plane. Keep the second word free for Framewarp motion.
+            const UINT x=std::min(grid2_w,(UINT(width)*grid2_h+height/2)/height);
+            const UINT y=std::min(grid2_h,(UINT(height)*grid2_w+width/2)/width);
+            if (x>32767 || y>32767) throw std::runtime_error("DX12 grid fit out of range");
+            packed|=int((x<<1)|(y<<16));
+        }
+        return {int(grid1_w), int(grid1_h), int(grid2_w), int(grid2_h), split_x, split_mode, packed, 0};
     }
     void write_upload_grid(BYTE* dst, const void* src) const {
         const UINT src_pitch = grid2_w * 8u;
@@ -779,15 +928,33 @@ struct Dx12Hybrid {
         for (UINT y = 0; y < grid2_h; ++y)
             std::memcpy(dst + size_t(y) * grid_pitch, sp + size_t(y) * src_pitch, src_pitch);
     }
-    bool begin(ID3D11Texture2D *src, UINT x, UINT y, Lease* lease=nullptr) {
+    // The caller already found a retired slot. Prefer a spare only when
+    // split proxy + draw + fill wrapped the fence back onto live history.
+    static UINT prefer_spare(UINT first, UINT keep, UINT consumed, const Slot* candidates,
+                             uint64_t done, uint64_t acquired_value) {
+        if (keep & (1u<<first)) {
+            for (UINT k=1; k<slots; ++k) {
+                UINT other=(first+k)%slots;
+                if ((consumed & ~keep & (1u<<other)) &&
+                    candidates[other].done<=done && candidates[other].input<=acquired_value)
+                    return other;
+            }
+        }
+        return first; // No extra wait, no eviction of an unread proxy.
+    }
+    bool begin(ID3D11Texture2D *src, UINT x, UINT y, Lease* lease=nullptr,
+               UINT keep=0, UINT consumed=0) {
         pending = -1;
         auto done = retired();
         auto acquired_value = acquired ? acquired->GetCompletedValue() : 0;
         for (UINT n = 0; n < slots; ++n) {
             UINT i = (serial + n) % slots;
-            auto &s = ring[i];
-            if (s.done > done || s.input > acquired_value)
+            if (ring[i].done > done || ring[i].input > acquired_value)
                 continue;
+            const UINT selected=prefer_spare(i,keep,consumed,ring,done,acquired_value);
+            used_spare=selected!=i;
+            i=selected;
+            auto &s = ring[i];
             if (trace) trace->begin(*this,i);
             if (interop) {
                 D3D11_TEXTURE2D_DESC td{};
@@ -900,7 +1067,15 @@ struct Dx12Hybrid {
         } else {
             tr(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             auto from = location(s.compact.Get()), to = location(s.read.Get(), compact_w, compact_h, compact_pitch);
-            cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            if(trim_proxy && grid1_w==320 && grid1_h==192 && grid2_w==384 && grid2_h==224) {
+                // CPU unpack reads only valid pixels. Camera patches occupy
+                // x < 160, including all alpha samples spanning both grids.
+                const D3D12_BOX first{0,0,0,grid1_w,grid1_h,1};
+                const D3D12_BOX second{0,grid1_h,0,grid2_w,compact_h,1};
+                cmd->CopyTextureRegion(&to,0,0,0,&from,&first);
+                cmd->CopyTextureRegion(&to,0,grid1_h,0,&from,&second);
+                skipped_proxy_bytes+=uint64_t(compact_w-grid1_w)*grid1_h*8;
+            } else cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
             tr(s.compact.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, final_compact_state);
         }
     }
@@ -922,6 +1097,10 @@ struct Dx12Hybrid {
             cmd->SetComputeRoot32BitConstants(0,8,&params,0);
             cmd->SetComputeRoot32BitConstants(1,8,&pose,0);
             auto gv=grid_view();
+            // The adaptive buffer promotes from COMMON for the dispatch
+            // and decays after ExecuteCommandLists. The CPU always waits
+            // for the same proxy fence.
+            if(adaptive_input) gv.pad1=shared_input ? 1 : 0;
             cmd->SetComputeRoot32BitConstants(2,8,&gv,0);
             auto table=srv->GetGPUDescriptorHandleForHeapStart();
             table.ptr+=si*15*i;
@@ -937,10 +1116,19 @@ struct Dx12Hybrid {
             transition(D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (discard_targets) cmd->DiscardResource(s.compact.Get(),nullptr);
             cmd->Dispatch((compact_w+7)/8,(compact_h+7)/8,1);
-            if (uma_proxy) {
+            if (shared_input) {
                 transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
             } else {
                 transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                if (adaptive_input) {
+                    // The mapped UAV is still bound even when the shader
+                    // takes the texture-only branch. Explicitly hand it
+                    // to the copy in this same command list.
+                    D3D12_RESOURCE_BARRIER to_copy{};
+                    to_copy.Transition={s.read.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_COPY_DEST};
+                    cmd->ResourceBarrier(1,&to_copy);
+                }
                 auto from=location(s.compact.Get()),to=location(s.read.Get(),compact_w,compact_h,compact_pitch);
                 cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
                 transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
@@ -955,10 +1143,38 @@ struct Dx12Hybrid {
         s.proxy=serial;
         // The presenter samples both textures only after compute. Retire even
         // a cancelled frame on the ordinary fence used by the WGC lease.
-        check(queue->Wait(proxy_done.Get(),serial),"join proxy");
-        check(queue->Signal(completed.Get(),serial),"retire joined proxy");
+#ifdef HEXEN_SCANOUT_LAB
+        if (join_at_draw && interop && !resolve_pso) {
+            s.done=serial;
+            s.deferred_join=true;
+            return;
+        }
+#endif
+        auto* consumer=final_queue();
+        if(consumer!=compute.Get())
+            check(consumer->Wait(proxy_done.Get(),serial),"join proxy");
+        check(consumer->Signal(completed.Get(),serial),"retire joined proxy");
         s.done=serial;
     }
+#ifdef HEXEN_ASYNC_VK
+    void audit_surface(ID3D12GraphicsCommandList* cmd, const Slot& s, ID3D12Resource* back) {
+        auto& a=audit;
+        a.pitch=(width*8+255u)&~255u;
+        const UINT size=a.pitch*height;
+        if(fmt!=kGridFmt || size%512 || size>UINT_MAX/2)
+            throw std::runtime_error("Unsupported Sync audit footprint");
+        if(!a.readback) a.readback=buffer(2*size,false,&a.data);
+        const UINT x=UINT(s.origin_x), y=UINT(s.origin_y);
+        const D3D12_BOX crop{x,y,0,x+width,y+height,1};
+        auto src=location(a.input),dst=location(a.readback.Get(),width,height,a.pitch);
+        // Read-only promotion to SRV and COPY_SOURCE decays at Execute.
+        cmd->CopyTextureRegion(&dst,0,0,0,&src,&crop);
+        src=location(back);
+        dst.PlacedFootprint.Offset=size;
+        cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        a.input=nullptr;
+    }
+#endif
     // Lab only. DXGI rejects swapchain UAVs on this adapter. Resolve
     // into one FP16 UAV. Only the owning direct queue touches the back buffer.
     template <class Settings, class Pose>
@@ -990,16 +1206,18 @@ struct Dx12Hybrid {
             used_pair=prepare_pair(cmd,i,common,edits,guides,grid_version);
         } else if (accepted && (!grid_version || s.grid_version!=grid_version)) {
             auto upload=[&](ID3D12Resource* t,const void* data,UINT offset) {
-                write_upload_grid(s.write+offset,data);
+                if(data!=s.write+offset) write_upload_grid(s.write+offset,data);
                 transition(t,common,dest);
                 auto a=location(s.upload.Get(),grid2_w,grid2_h,grid_pitch,offset),b=location(t);
                 cmd->CopyTextureRegion(&b,0,0,0,&a,nullptr);
                 transition(t,dest,common);
             };
-            upload(s.edit.Get(),edits,0);
-            upload(s.guide.Get(),guides,grid_bytes);
+            if (!linear_edit) {
+                upload(s.edit.Get(),edits,0);
+                ++grid_uploads;
+            } else if(edits!=s.write) throw std::runtime_error("Invalid surface edit");
+            if (!resident_guide) upload(s.guide.Get(),guides,grid_bytes);
             s.grid_version=grid_version;
-            ++grid_uploads;
         } else if (accepted) {
             ++grid_reuses;
         }
@@ -1026,6 +1244,35 @@ struct Dx12Hybrid {
             transition(s.flow.Get(),uav,common);
             pose.regional|=4;
         }
+#ifdef HEXEN_SCANOUT_LAB
+        // The presentation manager owns three imported surfaces. Write into the
+        // available one directly. The retirement fence also protects WGC reuse.
+        if (resident_guide) {
+            if (refine || !surface_output || back!=surface_output.Get() || trace)
+                throw std::runtime_error("Invalid matched compute target");
+            // One surface job at a time. The manager handoff joins the
+            // prior writer before replacing this five-entry UAV table.
+            const UINT out=18*slots;
+            dev->CreateUnorderedAccessView(back,nullptr,nullptr,cpu(srv.Get(),out,si));
+            transition(back,common,uav);
+            dispatch(accepted?7:0,width,height,2,out);
+#ifdef HEXEN_ASYNC_VK
+            if(audit.input) {
+                transition(back,uav,src);
+                audit_surface(cmd,s,back);
+                transition(back,src,common);
+            } else
+#endif
+            transition(back,uav,common);
+            check(cmd->Close(),"close surface compute");
+            ID3D12CommandList* work[]={cmd};
+            final_queue()->ExecuteCommandLists(1,work);
+            check(final_queue()->Signal(completed.Get(),serial),"retire surface compute");
+            s.done=serial;
+            ++surface_dispatches;
+            return;
+        }
+#endif
         transition(scratch.Get(),common,uav);
         dispatch(accepted?7:0,width,height,2,18*slots);
         transition(scratch.Get(),uav,src);
@@ -1078,14 +1325,17 @@ struct Dx12Hybrid {
         if(value==UINT64_MAX) throw std::runtime_error("DX12 motion device removed");
         return value>=s.proxy;
     }
-    slipstream::Prediction read_motion(Slot& s,double stamp) {
+    slipstream::Prediction read_motion(Slot& s,double stamp,slipstream::MotionAudit* audit=nullptr) {
         if(!motion_ready(s)) throw std::runtime_error("DX12 motion read before proxy retirement");
         auto& m=slip->motion;
-        for(int y=0;y<(camera?288:96);++y) {
-            auto& field=y<96 ? m.current() : (y<192 ? slip->field.mid[m.index] : slip->field.coarse[m.index]);
+        // The RGB pickup can materialize the exact same alpha bytes. Consume
+        // the tag once, only after verifying this slot's own proxy fence.
+        const bool have=camera && slip->unpacked_proxy==s.proxy;
+        slip->unpacked_proxy=0;
+        if(!have) for(int y=0;y<(camera?288:96);++y) {
             auto src=reinterpret_cast<const __fp16*>(s.mapped+size_t(y)*compact_pitch);
             for(int tile=0;tile<5;++tile) {
-                auto dst=field[((y%96)/32)*5+tile].data()+(y%32)*32;
+                auto dst=slip->guide_row(y,tile);
                 auto patch=src+tile*32*4;
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
                 // Alpha is already rounded to a byte in the proxy pass.
@@ -1096,7 +1346,12 @@ struct Dx12Hybrid {
 #endif
             }
         }
-        return camera ? slip->field.advance(m,stamp) : m.advance(stamp);
+        return camera ? slip->field.advance(m,stamp,audit,camera_shadow) : m.advance(stamp);
+    }
+    bool can_hold() const {
+        return camera && slip && hold_pso && hold_mask &&
+            slip->prev_real_slot>=0 && slip->prev_real_slot!=int(slip->slot) &&
+            ring[slip->prev_real_slot].proxy>0;
     }
     void fill(IDXGISwapChain1* chain,Slot& s,uint32_t motion,bool enable_hold=true) {
         const UINT i=UINT(slip->slot);
@@ -1117,9 +1372,7 @@ struct Dx12Hybrid {
         // lookups, four neighbor blends and four depth tests per pixel.
         if(camera && slip->field.uniform(motion)) motion|=0x10000u;
         else if(camera && motion<=0xffffu && slip->field.separate(motion)) motion|=0x20000u;
-        const bool use_hold=enable_hold && camera && hold_pso && hold_mask &&
-            slip->prev_real_slot>=0 && slip->prev_real_slot!=int(i) &&
-            ring[slip->prev_real_slot].proxy>0;
+        const bool use_hold=enable_hold && can_hold();
         if(use_hold) motion|=0x80000u;
         slip->constants[2][7]=motion;
         auto& prev_s=ring[use_hold ? UINT(slip->prev_real_slot) : 0u];
@@ -1187,6 +1440,9 @@ struct Dx12Hybrid {
         queue->ExecuteCommandLists(1,lists);
         check(queue->Signal(completed.Get(),++serial),"retire fill");
         s.done=serial;
+        // The hold pass reads both compact textures. The next independent
+        // compute submission must not overwrite either before this fence.
+        if (use_hold) prev_s.done=serial;
         if (s.pair>=0) pairs[s.pair].retired=serial;
         slip->slot=-1;
     }
@@ -1194,7 +1450,7 @@ struct Dx12Hybrid {
     void render(IDXGISwapChain1 *chain, Settings params, Pose pose, bool accepted, bool refine,
                 const void *edits, const void *guides, bool proxy_only = false,
                 ID3D12Resource* borrowed=nullptr, uint64_t grid_version=0,
-                int split_x=0, int split_mode=0) {
+                int split_x=0, int split_mode=0, EditGate* gate=nullptr) {
         if (pending < 0)
             throw std::runtime_error("DX12 missing source");
         const bool blit=work==Work::Blit;
@@ -1212,8 +1468,14 @@ struct Dx12Hybrid {
         ComPtr<IDXGISwapChain3> swap;
         Resource back;
         if (!proxy_only) {
-            check(chain->QueryInterface(IID_PPV_ARGS(&swap)), "flip chain");
-            check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "back buffer");
+#ifdef HEXEN_SCANOUT_LAB
+            if(surface_output) back=surface_output;
+            else
+#endif
+            {
+                check(chain->QueryInterface(IID_PPV_ARGS(&swap)), "flip chain");
+                check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "back buffer");
+            }
             if (resolve_pso) {
                 resolve_compute(i,params,pose,accepted,refine,edits,guides,back.Get(),grid_version,split_x,split_mode);
                 pending=-1;
@@ -1288,6 +1550,17 @@ struct Dx12Hybrid {
             }
             check(cmd->Close(), "close");
             ID3D12CommandList *lists[] = {cmd};
+            if (gate) {
+                if (gate->slot!=&s || !gate->fence || !gate->ticket || gate->ticket+1!=serial ||
+                    !resident_guide || !accepted || proxy_only || edits!=s.write)
+                    throw std::runtime_error("Invalid matched draw reservation");
+                check(queue->Wait(gate->fence,gate->ticket),"wait for matched edit");
+            }
+#ifdef HEXEN_SCANOUT_LAB
+            // No other submission may use this lease between the split
+            // passes. The draw's own fence retires both lists.
+            if(s.deferred_join) check(join_input(s,false),"join input at draw");
+#endif
             if (trace) trace->submitting(i,split_proxy && !proxy_only,proxy_only);
             queue->ExecuteCommandLists(1, lists);
             check(queue->Signal(completed.Get(), serial), "retire");
@@ -1342,16 +1615,18 @@ struct Dx12Hybrid {
             used_pair=prepare_pair(cmd,i,read,edits,guides,grid_version);
         } else if (accepted && (!grid_version || s.grid_version != grid_version)) {
             auto upload = [&](ID3D12Resource *t, const void *data, UINT off) {
-                write_upload_grid(s.write + off, data);
+                if(data!=s.write+off) write_upload_grid(s.write + off, data);
                 barrier(s, t, read, D3D12_RESOURCE_STATE_COPY_DEST);
                 auto a = location(s.upload.Get(), grid2_w, grid2_h, grid_pitch, off), b = location(t);
                 cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
                 barrier(s, t, D3D12_RESOURCE_STATE_COPY_DEST, read);
             };
-            upload(s.edit.Get(), edits, 0);
-            upload(s.guide.Get(), guides, grid_bytes);
+            if (linear_edit) {
+                if (edits!=s.write) throw std::runtime_error("Unexpected matched edit address");
+            } else upload(s.edit.Get(), edits, 0);
+            if(!resident_guide) upload(s.guide.Get(), guides, grid_bytes);
             s.grid_version = grid_version;
-            ++grid_uploads;
+            if (!linear_edit) ++grid_uploads;
         } else if (accepted) {
             ++grid_reuses;
         }
@@ -1387,7 +1662,16 @@ struct Dx12Hybrid {
                 } else if (final_stats) ++final_stats->standard;
             }
             if (discard_targets) cmd->DiscardResource(back.Get(), nullptr);
+#ifdef HEXEN_DX12_REPLAY
+            if(time_real) cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+#endif
             draw(2, width, height, outputAction, pose);
+#ifdef HEXEN_DX12_REPLAY
+            if(time_real) {
+                cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+                cmd->ResolveQueryData(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,fill_times.Get(),0);
+            }
+#endif
         }
 #ifdef HEXEN_DX12_REPLAY
         if (!snapshot) {
@@ -1400,6 +1684,13 @@ struct Dx12Hybrid {
         cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
         barrier(s, back.Get(), copy, present);
 #else
+#ifdef HEXEN_ASYNC_VK
+        if(audit.input) {
+            barrier(s,back.Get(),outputState,copy);
+            audit_surface(cmd,s,back.Get());
+            barrier(s,back.Get(),copy,present);
+        } else
+#endif
         barrier(s, back.Get(), outputState, present);
 #endif
         if (trace) {

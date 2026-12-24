@@ -12,7 +12,7 @@ from scripts.pace_dx11 import fixture, graphics_producer, graphics_window
 from scripts.pace_game import power_samples, save_energy, foreground, focused_target
 from scripts.qnn_game_trace import GameTrace, build_client
 from scripts.motion_shadow import SHADOW_MODES, shadow_stats
-from scripts.async_schedules import (duel_jobs, randomized_blocks, DX12_MODES, DX12_TRIALS, BRIDGE, WGC_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_GPU, ON12_MODES, THREE_BUFFERS, ZERO_MODES, CAPTURE_AHEAD, CAPTURE_MODES, CADENCE_MODES, LATE_MODES, PACING_MODES, BATCH_MODES, CLOCK_MODES, TRIM_MODES,
+from scripts.async_schedules import (camera_stats, FILL_PHASES, duel_jobs, randomized_blocks, DX12_MODES, DX12_TRIALS, BRIDGE, WGC_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_GPU, ON12_MODES, THREE_BUFFERS, ZERO_MODES, CAPTURE_AHEAD, CAPTURE_MODES, CADENCE_MODES, LATE_MODES, PACING_MODES, BATCH_MODES, CLOCK_MODES, TRIM_MODES,
                                      check_cadence, pacing_stats)
 
 COOP_TRIALS={
@@ -35,7 +35,71 @@ COOP_TRIALS={
 PICKUP_MODES=("pickup","second","compute",*(m for m in LATE_MODES if m not in CADENCE_MODES))
 
 
+def check_proxy_lab(session, high, join):
+    """Reject fallback before scoring either of the two isolated controls."""
+    lab=session.get("proxy_lab") or {}
+    if (high and join) or lab.get("priority",0)!=(100 if high else 0):
+        raise ValueError("Unexpected compute queue priority")
+    draws=lab.get("draws",0)
+    if (draws>0)!=join or not 0<=lab.get("waits",0)<=draws+lab.get("cancels",0):
+        raise ValueError("Unexpected DXGI proxy join")
+
+
+def check_fenced_fills(slip):
+    """A prepared back buffer is not evidence of either a Present or a display."""
+    confirmed=slip["confirmed_fills"]
+    if (len(slip["calls"])>confirmed+slip.get("standard_fills",0) or
+            not 0<=confirmed<=slip["prepared_fills"]<=slip["protected_reals"]):
+        raise ValueError("Unexpected protected Framewarp counts")
+
+
+def check_camera_votes(mode,session):
+    """Compare the candidate and legacy histograms on the same scored inputs."""
+    slip=session["hybrid"]["slip"]
+    args=DX12_TRIALS[mode]
+    phase="--dx12-warp-phase" in args
+    fuse="--dx12-warp-separate" not in args
+    reverse="--dx12-warp-parallax" in args
+    tracks="--dx12-warp-tracks" in args
+    layers="--dx12-warp-layers" in args or reverse
+    if (tracks!=session.get("warp_tracks",False) or
+            ("--dx12-warp-fixed" in args)!=session.get("warp_fixed",False) or
+            bool({"--dx12-warp-cap","--dx12-warp-fixed"}.intersection(args))!=session.get("warp_cap",False) or
+            bool({"--dx12-warp-nominal","--dx12-warp-cap","--dx12-warp-fixed"}.intersection(args))!=session.get("warp_nominal",False)):
+        raise ValueError("Unexpected track or power policy")
+    if (session.get("warp_ring",False)!=("--dx12-warp-ring" in args) or
+            (session.get("warp_ring") and slip.get("protected_slots")) or
+            session.get("warp_parallax",False)!=reverse or
+            session.get("warp_layers",False)!=layers or session.get("warp_phase")!=phase or session.get("warp_fuse")!=fuse or
+            session.get("warp_seed",False)!=("--dx12-warp-seed" in args)):
+        raise ValueError("Unexpected camera configuration")
+    n=slip["samples"]
+    camera_stats(slip)
+    old,new=slip["base_votes"],slip["votes"]
+    if (len(old)!=16 or len(new)!=16 or sum(old)!=n or sum(new)!=n or
+            any(x<0 for x in old+new) or
+            any(new[i]<old[i] for i in range(10,16)) or
+            any(new[i]>old[i] for i in range(10)) or
+            not 0<=sum(new[10:])<=slip["comparable"]<=n or
+            not 0<=slip.get("seeded_accepted",0)<=slip.get("seeded",0)<=slip["comparable"] or
+            not 0<=slip["phase_matches"]<=(15*n if phase else 0) or
+            not 0<=slip["fused_guides"]<=(n if fuse else 0) or
+            not 0<=slip.get("inverse_valid",0)<=slip.get("inverse_checks",0)<=(15*n if reverse else 0) or
+            not 0<=slip.get("reverse_fields",0)<=(slip.get("layer_fields",0) if reverse else 0) or
+            3*slip.get("reverse_fields",0)>slip.get("inverse_valid",0) or
+            (layers and not sum(new[10:])<=slip["stable_fields"]<=slip["comparable"]) or
+            slip.get("layer_fields",0)!=(sum(new[10:])-sum(old[10:]) if layers or tracks else 0) or
+            (not phase and not layers and not tracks and old!=new)):
+        raise ValueError("Inconsistent Framewarp motion counts")
+
+
+def proxy_lab(mode):
+    return mode.startswith(("dx12-slip-camera-lab-", "dx12-framewarp-lab-"))
+
+
 def executable(mode):
+    if proxy_lab(mode):
+        return ROOT/"results"/"sync-surface"/"surface.exe"
     if mode in PICKUP_MODES or mode in CADENCE_MODES:
         mode="prime"
     if mode in ("fragment","ahead","prime"):
@@ -47,7 +111,10 @@ def executable(mode):
 def generated_source(target, path, args):
     addon=getattr(args,"addon",None)
     cmd=([target,str(args.calls),str(args.loops),str(args.seconds+20)] if addon else
-         [target,"timed-probe","2880","1800","0","0",str(args.source_interval),"1",str(args.load)])
+         [target,"focus-probe" if getattr(args,"focus_probe",False) else "timed-probe",
+          "2880","1800","0","0",str(args.source_interval),"1",str(args.load)])
+    if not addon and getattr(args, "source_lifetime", None):
+        cmd.append(str(args.source_lifetime))
     if addon and args.plain:
         cmd.append("plain")
     with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,cwd=target.parent if addon else None) as card:
@@ -150,15 +217,17 @@ def check_camera_fixture(history,load,names=("original_camera","camera")):
                 raise ValueError("False wide camera motion on "+name)
 
 
-def run(target, env, path, args, mode, power):
-    source=game_source(path,args) if args.pid else generated_source(target,path,args)
+def run(target, env, path, args, mode, power, shared=None):
+    source=nullcontext(shared) if shared else (game_source(path,args) if args.pid else generated_source(target,path,args))
     with source as (hwnd, card):
         exe=executable(mode)
         cmd = [exe,"--config",fc.bundle("b"),"--hwnd",str(hwnd),"--always-visible","--no-prefs",
-               "--hide-menu","--no-auto-preset","--threads","8","--async","--native","--local-motion",
+               "--hide-menu","--no-auto-preset","--threads","4" if mode in ("dx12-framewarp-compact","dx12-framewarp-tracks-compact") else "8","--async","--native","--local-motion",
                "--capture","wgc","--preset",args.preset,"--session-seconds",str(args.seconds),
                "--session-log",path,"--share-cpu","--presentation","dx12" if mode in DX12_MODES else "vulkan","--hdr","on"]
         cmd.append("--async-events")
+        if getattr(args,"display_audit",False):
+            cmd.append("--async-display-audit")
         if getattr(args,"addon",None):
             cmd.extend(["--cooperative-rendering",args.addon.split("-")[0]])
             if args.addon.endswith("-eco"):
@@ -265,6 +334,11 @@ def run(target, env, path, args, mode, power):
                 trace.stop()
     session=json.loads(path.read_bytes())
     save_energy(path,session,power)
+    if proxy_lab(mode):
+        check_proxy_lab(session,"--lab-proxy-high" in cmd,"--lab-draw-join" in cmd)
+        phase=next((i for i,name in enumerate(FILL_PHASES,1) if f"--lab-phase-{name}" in cmd),0)
+        if (session.get("proxy_lab") or {}).get("phase",0)!=phase:
+            raise ValueError("Unexpected Framewarp phase")
     h=session["hybrid"]
     o=session["overall"]
     count=session["overlap_frames"] if mode in DX12_MODES else h["vulkan_frames"]
@@ -276,12 +350,32 @@ def run(target, env, path, args, mode, power):
             or (mode.endswith("-eco") and (session["config"]["rpc_polling_us"]!=250
                 or session["config"]["use_preset_polling"]))):
         raise ValueError("Unqualified path in "+path.stem)
-    if mode=="dx12-framewarp" and not (session.get("framewarp_player") and h["slip"]["sizes"] and
+    if mode.startswith("dx12-framewarp") and not (session.get("framewarp_player") and h["slip"]["sizes"] and
             (sum(h["slip"]["window"]) or h["slip"].get("bypassed")) and session.get("dx12_grid_ring")):
         raise ValueError("Player Framewarp did not run")
+    if mode in ("dx12-framewarp-transfer","dx12-framewarp-combined","dx12-framewarp-transfer-check"):
+        audit=mode.endswith("-check")
+        if (session.get("warp_transfer")!=(2 if audit else 1) or not h.get("low_swaps") or
+                not 0<=h["low_restores"]<=h["low_swaps"]<=h["offers"] or
+                bool(h["low_checks"])!=audit):
+            raise ValueError("Invalid low-grid handoff")
+        check_camera_votes(mode,session)
+    if mode.startswith("dx12-framewarp-tracks") or mode in (
+            "dx12-framewarp-compact","dx12-framewarp-nominal","dx12-framewarp","dx12-framewarp-ring",
+            "dx12-framewarp-layers","dx12-framewarp-parallax","dx12-framewarp-camera","dx12-framewarp-phase",
+            "dx12-framewarp-separate","dx12-framewarp-seed"):
+        check_camera_votes(mode,session)
+    if mode=="dx12-framewarp-trim" and not h.get("skipped_proxy_bytes"):
+        raise ValueError("No padding saved in trimmed readback")
+    if mode=="dx12-framewarp-uma" and not session.get("dx12_uma_proxy"):
+        raise ValueError("Expected shared Framewarp input")
+    if mode=="dx12-framewarp-lab-fence" or (mode.startswith("dx12-framewarp") and not proxy_lab(mode)):
+        check_fenced_fills(h["slip"])
     if mode.startswith("dx12-slip-"):
         slip=h["slip"]
-        if mode=="dx12-slip-camera-shadow" and slip["samples"]!=h["mapped"]:
+        if mode in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow"):
+            camera_stats(slip,shadow=True)
+        if mode in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow") and slip["samples"]!=h["mapped"]:
             raise ValueError(f"Incomplete camera observation in {path.stem}")
         opportunities=sum(slip.get("window",[])) if "--dx12-warp-forecast" in DX12_TRIALS[mode] else 0
         if session.get("ground") and slip.get("governor"):
@@ -324,7 +418,7 @@ def run(target, env, path, args, mode, power):
     stats=shadow_stats(session,mode)
     if stats:
         print("shadow",stats,flush=True)
-    if args.resize and mode=="dx12-framewarp":
+    if args.resize and mode.startswith("dx12-framewarp"):
         layouts=h["slip"]["layouts"]
         if (len(layouts)<3 or layouts[0]!=[2880,1800,1] or layouts[-1]!=layouts[0]
                 or [1920,1200,0] not in layouts[1:-1]):
@@ -377,8 +471,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modes",nargs="+",choices=["vulkan","fragment","ahead","prime",*PICKUP_MODES,*CADENCE_MODES,"vulkan-eco",*DX12_MODES,"typed","typed-eco","staged","staged-late","shared-late"],default=["dx12","vulkan"])
     parser.add_argument("--seconds",type=int,default=15,choices=range(4,101))
-    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19,20),
-                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax. 20 inserts a 3+1 refresh delay once per second")
+    parser.add_argument("--load",type=int,default=3,choices=(1,2,3,5,7,9,10,11,12,13,14,15,16,17,18,19,20,21,22),
+                        help="10–19 select pan, static, odd-pixel pan, varying intervals, local patch, stop-start patch, 12-, 40- reverse 64-pixel pans and layered 5/12-pixel parallax. 20 inserts a 3+1 refresh delay once per second. 21 moves 3.5 middle-guide samples per frame. 22 tests stepped 5/12 px motion layers")
     parser.add_argument("--source-interval",type=int,default=1,choices=(1,2,3,4),
                         help="Generated DX11 producer refresh intervals per Present")
     parser.add_argument("--graphics",type=int,choices=(1,4,16),help="Add independent DX12 draws to the generated window test")
@@ -391,12 +485,20 @@ def main():
     parser.add_argument("--pid",type=int,help="Optional foreground game process instead of the generated window")
     parser.add_argument("--scheduler",action="store_true",
                         help="Request one Windows GPU-only ETW session for this player and foreground PID (150 s)")
+    parser.add_argument("--display-audit",action="store_true",help="Cross-check real and fill presents with DXGI display IDs")
+    parser.add_argument("--focus-probe",action="store_true",help="Use a focusable generated window for a continuous comparison")
+    parser.add_argument("--continuous",action=argparse.BooleanOptionalAction,default=None,
+                        help="Keep one generated window visible between runs (default for bounded Framewarp comparisons)")
     parser.add_argument("--once",action="store_true")
     parser.add_argument("--randomize",action="store_true",
                         help="Two randomized, position-balanced blocks of three schedules")
     parser.add_argument("--verify",action="store_true")
+    parser.add_argument("--warmup-seconds",type=int,choices=(4,),default=None,
+                        help="Predeclare four seconds for display-mode stabilization. Keep full traces.")
     parser.add_argument("--resize",action="store_true")
     args=parser.parse_args()
+    if args.warmup_seconds and args.seconds<13:
+        parser.error("Four-second display warmup needs at least 13 seconds per trial")
     if args.load==20 and (args.source_interval!=2 or args.groups or args.pid):
         parser.error("Load 20 requires a generated --source-interval 2 window")
     if args.scheduler:
@@ -420,19 +522,36 @@ def main():
         parser.error("Graphics pressure requires 10 to 50 seconds")
     if args.resize and args.seconds<13:
         parser.error("Use at least 13 seconds for resize tests")
-    if any(m in DX12_MODES and (args.verify or (args.resize and m!="dx12-framewarp" and not m.startswith("dx12-slip-")))
+    if any(m in DX12_MODES and (args.verify or (args.resize and not m.startswith("dx12-framewarp") and not m.startswith("dx12-slip-")))
            for m in args.modes):
         parser.error("Vulkan proxy verification requires Vulkan-only runs")
     if len({CADENCE_MODES.get(m,"full") for m in args.modes})>1:
         parser.error("Compare a single effect cadence per run")
     if len(set(args.modes))!=len(args.modes):
         parser.error("Duplicate modes")
+    if any(proxy_lab(m) for m in args.modes) and (args.pid or args.seconds>90):
+        parser.error("Proxy lab trials require bounded generated inputs")
     if args.randomize:
         if args.once or args.groups or args.scheduler or len(args.modes)!=3:
             parser.error("Randomization requires three modes, two passes and no groups or scheduler trace")
         import secrets
         args.order_seed=secrets.randbits(48)
         args.block_order=randomized_blocks(args.modes,args.order_seed)
+    if args.display_audit and (args.seconds>90 or not set(args.modes).issubset(DX12_MODES)):
+        parser.error("Display audit requires short DX12 sessions")
+    count=len(list(duel_jobs(vars(args))))*(1 if args.once else 2)
+    lifetime=20+count*(args.seconds+9)
+    if args.continuous is None:
+        args.continuous=(not (args.pid or args.verify or args.resize or args.scheduler or getattr(args,"addon",None))
+                         and count>1 and lifetime<=360 and any(m.startswith("dx12-framewarp") for m in args.modes))
+    if args.focus_probe and not args.continuous:
+        parser.error("A focused source requires --continuous")
+    if args.continuous:
+        if args.pid or args.verify or args.resize or args.scheduler or getattr(args,"addon",None):
+            parser.error("Continuous source requires standalone generated timing runs")
+        args.source_lifetime=lifetime
+        if args.source_lifetime>360:
+            parser.error("Shorten the comparison to fit the generated window lifetime")
     out=OUT/str(time.time_ns())
     out.mkdir(parents=True)
     builds = {name: hashlib.sha256(executable(name).read_bytes()).hexdigest() for name in args.modes}
@@ -450,7 +569,8 @@ def main():
     jobs=list(duel_jobs(vars(args)))
     if args.groups:
         graphics_producer()
-    with fc.device(),scheduler,power_samples(out,True) as power:
+    fixture_context=generated_source(target,out/"continuous",args) if args.continuous else nullcontext()
+    with fc.device(),scheduler,power_samples(out,True) as power,fixture_context as shared:
         for i in range(1 if args.once else 2):
             block=jobs[::-1 if i else 1]
             if args.randomize:
@@ -461,7 +581,7 @@ def main():
                     args.graphics=group
                 if hashlib.sha256(executable(mode).read_bytes()).hexdigest()!=builds[mode]:
                     raise ValueError("Player changed during comparison")
-                run(target,env,out/f"{i}-{label}.json",args,mode,power)
+                run(target,env,out/f"{i}-{label}.json",args,mode,power,shared)
 
 
 if __name__=="__main__":

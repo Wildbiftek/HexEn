@@ -2,7 +2,7 @@
 
 The r26 portable player adds a narrow Auto profile to DX12 Overlap. The portable r25 release is unchanged. See the [manual](../QUICKSTART.md#framewarp-auto) for setup. No game plug-in, Vulkan optical flow session or additional neural weights are involved. The source lab executable supports both backends.
 
-See [r27 Ground Effect](R27_GROUND_EFFECT.md) for the two-refresh lab trials and their current limits.
+See [r27 Launch Control](R27_GROUND_EFFECT.md) for the two-refresh lab trials and their current limits.
 
 ## From capture to a possible extra refresh
 

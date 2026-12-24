@@ -1,5 +1,5 @@
 import unittest
-from scripts.presentation_audit import audit
+from scripts.presentation_audit import audit, framewarp_audit
 
 
 def call(t, frame, shown, refresh, epoch=1):
@@ -36,6 +36,39 @@ class PresentationAuditTests(unittest.TestCase):
         self.assertEqual(result["adjacent_gaps_refreshes"], {})
         self.assertEqual(result["ambiguous"], 1)
         self.assertEqual(result["dropped_but_confirmed"], 0)
+
+    def test_framewarp_secondary_evidence_requires_complete_ids(self):
+        session = dict(self.session, overlay_hides=0,
+                       hybrid=dict(api_calls=[[10,15],[30,35]], slip=dict(calls=[[20,25]])))
+        session["display_samples"] = [[1,32,0,2,102,0]]
+        session["presentation_samples"][-1][8] = 104
+        rows = [event(11,False),dict(event(21),present_mode="3"),event(31,False)]
+        def score():
+            return framewarp_audit(session,rows,(10,40))
+        report = score()
+        self.assertEqual(report["fill"]["flagged_confirmed"],1)
+        self.assertNotIn("layer_fill",report)
+        session["hybrid"]["slip"]["layer_calls"]=[20]
+        self.assertEqual(score()["layer_fill"],dict(calls=1,confirmed=1))
+        for invalid in ([10],[20,20],[24]):
+            session["hybrid"]["slip"]["layer_calls"]=invalid
+            with self.assertRaises(ValueError):
+                score()
+        session["hybrid"]["slip"]["layer_calls"]=[]
+        self.assertEqual(report["pm_dropped"],1)
+        self.assertEqual(report["confirmed_by_flag_mode"],{"3":1})
+        self.assertEqual(report["spacing"]["pairs"],{"2+2":1})
+        session["overlay_hides"]=1
+        self.assertIsNone(score()["spacing"])
+        session["overlay_hides"]=0
+        rows.pop()
+        self.assertIsNone(score()["spacing"])
+        rows.append(event(31))
+        session["display_samples"].clear()
+        self.assertIsNone(score()["spacing"])
+        session["hybrid"]["slip"]["calls"].clear()
+        with self.assertRaises(ValueError):
+            score()
 
     def test_restart_and_clock_validation(self):
         self.session["presentation_samples"].append(call(60, 1, 0, 0, epoch=2))

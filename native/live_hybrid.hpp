@@ -16,6 +16,7 @@ struct HybridStats {
     std::vector<std::array<double,4>> capture_clock;
     std::vector<std::array<long long,2>> api_calls;
     std::vector<std::array<long long,2>> slip_calls;
+    std::vector<long long> layer_calls;
     std::vector<std::array<int,2>> slip_sizes;
     std::vector<std::array<int,3>> player_layouts;
     uint64_t slip_fused=0, slip_samples=0, slip_supported=0, slip_busy=0, slip_source=0, slip_quiet=0, slip_eco=0;
@@ -23,6 +24,7 @@ struct HybridStats {
     uint64_t slip_power=0, slip_age=0, slip_period=0, slip_warm=0;
     double slip_warm_ms=0;
     std::array<uint64_t,5> slip_window{};
+    uint64_t protected_reals=0, late_fences=0, late_slots=0, prepared_fills=0, confirmed_fills=0, standard_fills=0;
     uint64_t slip_pending=0, slip_quality=0, slip_unconfirmed=0, slip_bypass=0;
     std::array<uint64_t,slipstream::Governor::Count> governor_bins{};
     uint64_t reserved=0, predictive_reject=0, cost_veto=0;
@@ -38,19 +40,44 @@ struct HybridStats {
         placement_bad+=g==slipstream::PlacementGuard::Uneven;
         placement_unknown+=g==slipstream::PlacementGuard::Unknown;
     }
+    slipstream::MotionAudit motion_audit{};
+    bool cap_backoff=false;
+    uint64_t nominal_samples=0;
+    uint64_t protected_slots=0,missing_hold=0;
+    uint64_t low_swaps=0,low_restores=0,low_compares=0,low_checks=0;
+    uint64_t inverse_checks=0,inverse_valid=0,reverse_fields=0;
+    uint64_t slip_stable_fields=0,slip_layer_fields=0;
+    uint64_t slip_seeded=0,slip_seeded_accepted=0;
+    uint64_t slip_comparable=0,slip_stationary=0,slip_restored=0,slip_fused_guides=0;
+    std::array<uint64_t,16> slip_base_votes{};
     double slip_cpu_ms=0;
     std::array<uint64_t,16> slip_votes{};
     uint64_t slip_valid=0, slip_changed=0, slip_wide=0, slip_stable=0;
     slipstream::Prediction measure_motion(Dx12Hybrid& dx,Dx12Hybrid::Slot& slot,double stamp) {
         const double before=Dx12QueueTrace::clock_ms();
-        auto p=dx.read_motion(slot,stamp);
+        auto p=dx.read_motion(slot,stamp,&motion_audit);
         auto& s=*dx.slip;
         ++slip_samples;
         ++slip_votes[p.support];
         if(dx.camera) {
+            // A reset or an unmatched interval breaks both dependencies.
+            if(s.field.comparable && s.seed_left) {
+                ++slip_seeded;
+                slip_seeded_accepted+=p.support>=10;
+            }
+            if(s.seed_left) --s.seed_left;
+            ++slip_base_votes[s.field.base_support];
+            slip_comparable+=s.field.comparable;
+            slip_stationary+=s.field.stationary;
+            slip_restored+=s.field.recovered;
             slip_valid+=s.field.valid;
             slip_wide+=s.field.wide;
             slip_stable+=s.field.stable;
+            slip_stable_fields+=s.field.stable>=10;
+            slip_layer_fields+=s.field.used_layers;
+            inverse_checks+=s.field.inverse_checks;
+            inverse_valid+=s.field.inverse_valid;
+            reverse_fields+=s.field.used_reverse;
         } else for(auto v:s.motion.prior) slip_valid+=v.valid;
         for(int k=0;k<15;++k)
             slip_changed+=s.motion.frames[0][k]!=s.motion.frames[1][k];
@@ -88,7 +115,7 @@ struct HybridStats {
     AsyncVk::Clocks vk_clocks;
     AsyncVk::Pacing vk_pacing{};
     AsyncVk::ShadowStats shadow{};
-    uint64_t direct_bytes=0;
+    uint64_t direct_bytes=0, resident_draws=0;
     uint64_t vk_checks=0,vk_channels=0,vk_differences=0;
     float vk_worst=0;
     uint64_t vk_frames=0,vk_busy=0,vk_failed=0,vk_rebuilds=0;
@@ -101,6 +128,11 @@ struct HybridStats {
     uint64_t camera_attempts=0,camera_fits=0;
     uint64_t faded=0, refined=0, phase_fits=0;
     uint64_t early_offers=0, early_wakes=0;
+    uint64_t pack_queries=0, pack_deferred=0, pack_pending=0, pack_resumed=0, pack_retired=0, pack_prepared=0, pack_hits=0;
+    double pack_ms=0;
+    uint64_t pack_room=0, pack_recovered=0;
+    std::vector<std::array<double,3>> pack_wakes;
+    uint64_t skipped_proxy_bytes=0;
     uint64_t dx12_grid_uploads=0, dx12_grid_reuses=0, dx12_host_grid_writes=0, identity_align_skips=0;
     std::string reason;
     AsyncVk::DirectStats vk_direct{};
@@ -160,7 +192,8 @@ struct HybridStats {
                 {"isolated_queue",isolated},{"capture_queue_priority",capture_priority},
                 {"blits",blits},{"plain_draws",plain_draws},{"proxy_only",proxy_only},
                 {"phase_targets",phase_targets},{"phase_delayed",phase_delayed},{"phase_wait_ms",phase_wait_ms},
-                {"slip",{{"layouts",player_layouts},{"sizes",slip_sizes},{"fused",slip_fused},{"calls",slip_calls},{"samples",slip_samples},{"supported",slip_supported},
+                {"slip",{{"protected_reals",protected_reals},{"late_fences",late_fences},{"late_slots",late_slots},
+                         {"cap_backoff",cap_backoff},{"nominal_samples",nominal_samples},{"tracks",motion_audit.tracks},{"clock_probe",motion_audit.clock},{"region_loss",motion_audit.regions},{"intervals",motion_audit.intervals},{"protected_slots",protected_slots},{"missing_hold",missing_hold},{"prepared_fills",prepared_fills},{"confirmed_fills",confirmed_fills},{"standard_fills",standard_fills},{"layouts",player_layouts},{"sizes",slip_sizes},{"fused",slip_fused},{"calls",slip_calls},{"layer_calls",layer_calls},{"samples",slip_samples},{"supported",slip_supported},
                          {"window",slip_window},{"pending",slip_pending},{"unconfirmed",slip_unconfirmed},{"reserved",reserved},{"reservation_veto",predictive_reject},{"governor",governor_bins},{"draw_cost_veto",cost_veto},{"bypassed",slip_bypass},{"quality_veto",slip_quality},
                          {"before_draw_end",slip_early},{"early_supported",slip_early_valid},{"avoided_wait",slip_saved_wait},
                          {"rejoined",rejoined},{"primed",primed},{"slow_samples",slow_samples},{"power_holds",power_holds},
@@ -172,6 +205,9 @@ struct HybridStats {
                          {"placement_skips",placement_skips},{"placement_good",placement_good},{"placement_bad",placement_bad},{"placement_unknown",placement_unknown},{"warm_samples",slip_warm},{"warm_ms",slip_warm_ms},{"power_veto",slip_power},{"age_veto",slip_age},{"period_veto",slip_period},
                          {"busy",slip_busy},{"preempted",slip_source},{"backoff",slip_quiet},
                          {"eco",slip_eco},{"match_ms",slip_cpu_ms},{"votes",slip_votes},
+                         {"seeded",slip_seeded},{"seeded_accepted",slip_seeded_accepted},{"inverse_checks",inverse_checks},{"inverse_valid",inverse_valid},{"reverse_fields",reverse_fields},
+                         {"stable_fields",slip_stable_fields},{"layer_fields",slip_layer_fields},{"base_votes",slip_base_votes},{"comparable",slip_comparable},{"stationary",slip_stationary},
+                         {"phase_matches",slip_restored},{"fused_guides",slip_fused_guides},
                          {"valid",slip_valid},{"moving",slip_changed},{"wide",slip_wide},{"stable",slip_stable}}},
                 {"api_calls",api_calls},{"capture_clock_ms",capture_clock},{"effect_clock_ms",effect_clock},{"early_selection_ms",early_selection_ms},{"governor_clock",governor_clock},{"slot_checks",slot_checks},{"slot_wakes",slot_wakes},
                 {"staged_pairs",staged_pairs},{"staged_used",staged_used},
@@ -183,7 +219,7 @@ struct HybridStats {
                 {"shadow",shadow},{"direct_bytes",direct_bytes},{"vk_checks",vk_checks},{"vk_channels",vk_channels},{"vk_differences",vk_differences},{"vk_max_abs",vk_worst},
                 {"vulkan_frames",vk_frames},{"vulkan_busy",vk_busy},{"vulkan_failed",vk_failed},{"vulkan_rebuilds",vk_rebuilds},
                 {"dx12_frames",dx12_frames},{"dx12_input_bytes",dx12_bytes},{"direct_inputs",direct_inputs},{"dx12_busy",dx12_pressure},{"frames", frames},
-                {"dx12_grid_uploads",dx12_grid_uploads},{"dx12_grid_reuses",dx12_grid_reuses},
+                {"skipped_proxy_bytes",skipped_proxy_bytes},{"dx12_grid_uploads",dx12_grid_uploads},{"dx12_grid_reuses",dx12_grid_reuses},
                 {"dx12_host_grid_writes",dx12_host_grid_writes},{"identity_align_skips",identity_align_skips},
                 {"submitted", submitted},
                 {"mapped", mapped},
@@ -191,11 +227,15 @@ struct HybridStats {
                 {"stale", stale},
                 {"faded", faded},
                 {"unedited", unedited},
-                {"offers", offers},
+                {"offers", offers},{"low_swaps",low_swaps},{"low_restores",low_restores},
+                {"low_compares",low_compares},{"low_checks",low_checks},
                 {"deferred",deferred},{"predicted",predicted},{"reused",reused},
                 {"settled",settled},{"gpu_refinements",refinements},
                 {"early_offers", early_offers},
                 {"early_wakes", early_wakes},
+                {"fence_pack",{{"queries",pack_queries},{"deferred",pack_deferred},{"pending",pack_pending},{"resumed",pack_resumed},{"retired",pack_retired},
+                               {"prepared",pack_prepared},{"hits",pack_hits},{"ms",pack_ms},
+                               {"room_4ms",pack_room},{"recovered_4ms",pack_recovered},{"wakes",pack_wakes}}},
                 {"duplicate", duplicate},
                 {"regional_recoveries", regional},
                 {"pan_refinements", refined},
@@ -297,7 +337,19 @@ struct LiveHybrid {
             return true;
         }
         if(!dx) { sample(input,stamp,capture_lead); return true; }
-        if(!dx->begin(input,cx,cy,lease)) {++stats.dx12_pressure;return false;}
+        UINT keep=0, consumed=0;
+        if(dx->player_warp && dx->slip && !dx->legacy_slots) {
+            if(dx->slip->last_real_slot>=0) keep|=1u<<dx->slip->last_real_slot;
+            if(reference_slot>=0) keep|=1u<<reference_slot;
+            for(UINT i=0;i<dx->slots;++i) if(!ring[i].stamp) consumed|=1u<<i;
+        }
+        if(!dx->begin(input,cx,cy,lease,keep,consumed)) {++stats.dx12_pressure;return false;}
+        if(dx->used_spare) ++stats.protected_slots;
+        // begin() selects the slot but does not write its compact readback.
+        // Recover the reference only if this slot will be overwritten before
+        // the next pickup. Never keep a lease or block a slot for history.
+        if(dx->pending==reference_slot) restore_first();
+        if(dx->pending==latest_slot) latest_slot=-1;
         // Discard unread history only for the retired slot we just acquired.
         ring[dx->pending].stamp=0;
         // WGC timestamps can lead the CPU clock. Preserve their relative
@@ -335,6 +387,10 @@ struct LiveHybrid {
     const std::vector<float>* generated=nullptr;
     bool awaiting_settle=false;
     std::vector<float> first, second, check1, check2, tune_scratch;
+    bool transfer_low=false,check_low=false;
+    int latest_slot=-1,reference_slot=-1;
+    uint64_t reference_proxy=0;
+    std::vector<float> low_oracle;
     hexen::ProxyStage staged;
     int width = 0, height = 0, cx = 0, cy = 0, preset = -1, family = -1;
     uint64_t generation = 0, grid_version = 0;
@@ -344,6 +400,49 @@ struct LiveHybrid {
     double last = 0, lead = -1, stable_since = 0;
     double uploaded = 0;
     bool was_local = false;
+    // Reserve only an idle, non-current upload pair. Keep it unversioned
+    // until the ordinary draw independently selects this exact publication.
+    static inline void pack_four(const float* edit_rgb, const float* guide_rgb, float16x4_t alpha,
+                                 __fp16* packed_edit, __fp16* packed_guide) {
+        auto ed=vld3q_f32(edit_rgb);
+        auto gd=vld3q_f32(guide_rgb);
+        float16x4x4_t a{}, b{};
+        for(int k=0;k<3;++k) {
+            a.val[k]=vcvt_f16_f32(ed.val[k]);
+            b.val[k]=vcvt_f16_f32(gd.val[k]);
+        }
+        b.val[3]=alpha;
+        vst4_f16(packed_edit,a);
+        vst4_f16(packed_guide,b);
+    }
+    hexen::FencePackWindow pack_window;
+    int staged_pair=-1;
+    uint64_t staged_seq=0;
+    double staged_capture=0;
+    std::weak_ptr<const universal_teacher::PublishedEffect> staged_effect;
+    void stage_pair(const std::shared_ptr<const universal_teacher::PublishedEffect>& effect) {
+        const size_t cells=size_t(grid2_w)*grid2_h;
+        if(!dx || !dx->grid_ring || dx->host_grid || dx->grid_pitch!=UINT(grid2_w*8) ||
+           cells%4 || effect->edit.size()!=3*cells || effect->proxy.size()!=3*cells) return;
+        const int previous=dx->active_pair;
+        BYTE* dst=dx->pack_target(0,true);
+        if(!dst) return;
+        staged_pair=dx->active_pair;
+        dx->active_pair=previous;
+        // The publication pool can recycle an object without destroying it.
+        staged_seq=effect->source_seq;
+        staged_capture=effect->capture_ms;
+        staged_effect=effect;
+        const double start=now_ms();
+        auto* e=reinterpret_cast<__fp16*>(dst);
+        auto* g=reinterpret_cast<__fp16*>(dst+dx->grid_bytes);
+        for(size_t pos=0;pos<cells;pos+=4) {
+            pack_four(effect->edit.data()+pos*3,effect->proxy.data()+pos*3,
+                      vdup_n_f16(1.f),e+pos*4,g+pos*4);
+        }
+        ++stats.pack_prepared;
+        stats.pack_ms+=now_ms()-start;
+    }
     double last_mask_stamp = 0;
 
     Tex texture(int w, int h, UINT binding = 0, DXGI_FORMAT fmt = format) {
@@ -370,7 +469,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr,bool draw_fit=false,bool resident_guide=false,bool sync_draw=false,bool linear_edit=false) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -383,8 +482,15 @@ struct LiveHybrid {
             const bool is_cs = profile[0]=='c';
             std::vector<D3D_SHADER_MACRO> defines;
             defines.push_back({"HEXEN_LIVE", "1"});
+            const bool reconstruction=profile[0]=='p' || (resident_guide && !std::strcmp(entry,"csResolve"));
+            if (resident_guide && reconstruction) defines.push_back({"HEXEN_MATCHED_GUIDE", "1"});
+            if (linear_edit && reconstruction) defines.push_back({"HEXEN_SYNC_LINEAR", "1"});
+            if (sync_draw && reconstruction) defines.push_back({"HEXEN_SYNC_DRAW", "1"});
+            if (draw_fit && !projected && reconstruction) defines.push_back({"HEXEN_DRAW_FIT", "1"});
             if (is_cs && !is_hold) defines.push_back({"HEXEN_COMPUTE_PROXY", "1"});
             if (is_cs && !is_hold && uma_proxy) defines.push_back({"HEXEN_UMA_PROXY", "1"});
+            if (is_cs && resident_guide && uma_proxy && !compact_g2_only)
+                defines.push_back({"HEXEN_ADAPT_INPUT", "1"});
             if (is_cs && !is_hold && compact_g2_only) defines.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
             if (area_proxy && !is_hold) defines.push_back({"HEXEN_AREA_PROXY", "1"});
             // Keep projection branches and the larger register footprint off
@@ -440,6 +546,9 @@ struct LiveHybrid {
         flow_h = (grid2_h + 15) / 16;
         if (grid2_w <= 0 || grid2_h <= 0 || (grid2_w % 8) || (has_first() && (grid1_w <= 0 || grid1_h <= 0 || (grid1_w % 8))))
             throw std::runtime_error("Hybrid grid dimensions must be 8-aligned");
+        // Matched inputs go straight to engine scratch. Pixel audits
+        // populate first/second explicitly, only on the audited frames.
+        if (dx && dx->resident_guide) return;
         if (dx || (vk && !verify && (!vk->captureProxy || vk->trial.dxCompute))) {
             if (has_first()) first.resize(size_t(grid1_w) * grid1_h * 3);
             second.resize(size_t(grid2_w) * grid2_h * 3);
@@ -495,6 +604,8 @@ struct LiveHybrid {
         last = uploaded = last_mask_stamp = 0;
         uploaded_image = {};
         worker_owned = offered = ready = awaiting_settle = false;
+        latest_slot=reference_slot=-1;
+        low_oracle.clear();
         if (dx) dx->invalidate_grids();
         if(vk && verify) {
             reference=texture(w,h,D3D11_BIND_RENDER_TARGET);
@@ -623,12 +734,130 @@ struct LiveHybrid {
         }
     }
 #endif
-    static void unpack(const void* data, size_t pitch, int w, int h, float* dest, bool& same) {
+    // The private capture or lease belongs to this slot until the second command
+    // list retires. Never poll a different slot or reuse a previous edit.
+    uint64_t matched_source=0, matched_fence=0, packed_source=0;
+    bool packed_upload=false;
+    void await_matched(uint64_t id,const Dx12Hybrid::Lease& lease,
+                       std::vector<float>& low,std::vector<float>& high) {
+        if(!dx || dx->pending<0 || !id || !dx->split_proxy ||
+            (dx->interop && (lease.owner!=dx || lease.slot!=&dx->ring[dx->pending])))
+            throw std::runtime_error("No matched input");
+        auto& slot=dx->ring[dx->pending];
+        if(!slot.proxy || slot.proxy!=dx->serial)
+            throw std::runtime_error("Wrong matched proxy slot");
+        if(!dx->motion_ready(slot)) {
+            if(!wake) wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if(!wake || !ResetEvent(wake) ||
+               FAILED(dx->proxy_fence(dx->pending)->SetEventOnCompletion(slot.proxy,wake)) ||
+               WaitForSingleObject(wake,500)!=WAIT_OBJECT_0 || !dx->motion_ready(slot))
+                throw std::runtime_error("Matched proxy fence timed out");
+        }
+        bool same=false;
+        if(has_first()) {
+            low.resize(size_t(grid1_w)*grid1_h*3);
+            unpack(slot.mapped,dx->compact_pitch,grid1_w,grid1_h,low.data(),same);
+        }
+        auto& output=has_first()?high:low;
+        output.resize(size_t(grid2_w)*grid2_h*3);
+        unpack(static_cast<const BYTE*>(slot.mapped)+size_t(grid1_h)*dx->compact_pitch,
+               dx->compact_pitch,grid2_w,grid2_h,output.data(),same);
+        matched_fence=slot.proxy;
+        matched_source=id;
+        last=sampled_at;
+        ++stats.mapped;
+    }
+    void queue_matched(IDXGISwapChain1* chain,uint64_t id,double stamp,float scale,bool hud,
+                       Dx12Hybrid::EditGate& gate) {
+        if(!dx || !dx->resident_guide || dx->pending<0 || !id || id!=matched_source ||
+           stamp!=sampled_at || dx->serial!=matched_fence || gate.slot)
+            throw std::runtime_error("No matched draw to queue");
+        auto& s=dx->ring[dx->pending];
+        if(!s.write || s.proxy!=matched_fence || !dx->motion_ready(s))
+            throw std::runtime_error("Matched proxy is not ready");
+        if(!dx->edits_ready)
+            Dx12Hybrid::check(dx->dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&dx->edits_ready)),
+                              "matched CPU fence");
+        gate.slot=&s;
+        gate.source=id;
+        gate.ticket=matched_fence;
+        gate.bytes=dx->grid_bytes;
+        gate.fence=dx->edits_ready.Get();
+        dx->render(chain,Settings{width,height,width,height,0,1,white,1},
+                   Alignment{0,0,scale,1,0,0,0,hud?2:0},true,false,
+                   s.write,nullptr,false,nullptr,++grid_version,0,0,&gate);
+    }
+    void pack_matched(const std::vector<float>& rgb,const std::vector<float>& proxy,bool upload,
+                      const Dx12Hybrid::EditGate& gate) {
+        const size_t cells=size_t(grid2_w)*grid2_h;
+        if(rgb.size()!=cells*3 || proxy.size()!=cells*3 ||
+           ((!dx || !dx->resident_guide) && (edit.data.size()!=4*cells || guide.data.size()!=4*cells)))
+            throw std::runtime_error("Wrong matched correction size");
+        if(!dx || !matched_source || (gate.slot ?
+           (!gate.fence || gate.source!=matched_source || gate.ticket!=matched_fence ||
+            dx->serial!=matched_fence+1 || gate.slot->done!=dx->serial || dx->pending>=0) :
+           (dx->pending<0 || dx->serial!=matched_fence)))
+            throw std::runtime_error("Missing matched upload slot");
+        // begin() already retired its last draw. This frame's proxy never
+        // reads these upload bytes. Preserve padding on narrower grids.
+        BYTE* dst=gate.slot ? gate.slot->write : dx->ring[dx->pending].write;
+        packed_upload=upload && dst && !dx->grid_ring && dx->grid_pitch==UINT(grid2_w)*8u;
+        auto* e=packed_upload?reinterpret_cast<__fp16*>(dst):edit.data.data();
+        if(dx->resident_guide) {
+            if(!packed_upload) throw std::runtime_error("Missing matched edit upload");
+            for(size_t i=0;i<cells;i+=4) {
+                const auto v=vld3q_f32(rgb.data()+3*i);
+                float16x4x4_t out{};
+                for(int c=0;c<3;c++) out.val[c]=vcvt_f16_f32(v.val[c]);
+                vst4_f16(e+4*i,out);
+            }
+        } else {
+            auto* g=packed_upload?reinterpret_cast<__fp16*>(dst+dx->grid_bytes):guide.data.data();
+            for(size_t i=0;i<cells;i+=4)
+                pack_four(rgb.data()+3*i,proxy.data()+3*i,vdup_n_f16(1.f),e+4*i,g+4*i);
+        }
+        packed_source=matched_source;
+    }
+    void finish_matched(uint64_t id,double stamp,const Dx12Hybrid::EditGate& gate) {
+        if(!dx || !gate.slot || gate.fence || !gate.published || id!=gate.source ||
+           id!=packed_source || stamp!=sampled_at || !packed_upload ||
+           gate.slot->done!=dx->serial || dx->serial!=matched_fence+1)
+            throw std::runtime_error("Unpublished matched draw");
+        count_matched(true,true);
+    }
+    void draw_matched(IDXGISwapChain1* chain,uint64_t id,double stamp,float scale,bool hud,bool corrected) {
+        if(!dx || dx->pending<0 || !matched_source || id!=matched_source || stamp!=sampled_at ||
+           dx->serial!=matched_fence || dx->ring[dx->pending].proxy!=matched_fence ||
+           (corrected && packed_source!=id))
+            throw std::runtime_error("Stale matched correction");
+        const BYTE* slot=corrected && packed_upload ? dx->ring[dx->pending].write : nullptr;
+        const void* e=slot ? slot : static_cast<const void*>(edit.data.data());
+        const void* g=slot && !dx->resident_guide ? slot+dx->grid_bytes : static_cast<const void*>(guide.data.data());
+        dx->render(chain,Settings{width,height,width,height,0,1,white,1},
+                   Alignment{0,0,scale,1,0,0,0,hud?2:0},corrected,false,
+                   corrected?e:nullptr,corrected && !dx->resident_guide?g:nullptr,
+                   false,nullptr,corrected?++grid_version:0);
+        count_matched(corrected,slot!=nullptr);
+    }
+    void count_matched(bool corrected,bool slot) {
+        if(!corrected) ++stats.unedited;
+        if(slot && dx->resident_guide) ++stats.resident_draws;
+        if(slot) stats.direct_bytes+=(dx->resident_guide?1ull:2ull)*dx->grid_bytes;
+        matched_source=packed_source=0;
+        ++stats.submitted;
+        ++stats.frames;
+        ++stats.dx12_frames;
+    }
+
+    template<bool Guide=false>
+    static void unpack(const void* data, size_t pitch, int w, int h, float* dest, bool& same,
+                       Dx12Hybrid::Slip* slip=nullptr,int offset=0) {
         for(int y=0;y<h;++y) {
             auto p=reinterpret_cast<const __fp16*>(static_cast<const BYTE*>(data)+y*pitch);
             auto q=dest+size_t(y)*w*3;
-            for (int x = 0; x < w; x += 8) {
-                auto v = vld4q_f16(p + 4 * x);
+            auto block=[&](int x,uint8_t* alpha) {
+                auto v=vld4q_f16(p+4*x);
+                if(alpha) vst1_u8(alpha,vqmovn_u16(vcvtq_u16_f16(v.val[3])));
                 for (int half = 0; half < 2; ++half) {
                     float32x4x3_t rgb;
                     for (int k = 0; k < 3; ++k)
@@ -643,8 +872,62 @@ struct LiveHybrid {
                     }
                     vst3q_f32(dst, rgb);
                 }
+            };
+            int start=0;
+            if constexpr(Guide) {
+                if(y+offset<288) {
+                    for(int tile=0;tile<5;++tile) {
+                        auto* row=slip->guide_row(y+offset,tile);
+                        for(int x=0;x<32;x+=8) block(tile*32+x,row+x);
+                    }
+                    start=160;
+                }
             }
+            for(int x=start;x<w;x+=8) block(x,nullptr);
         }
+    }
+    const BYTE* prior_low() const {
+        const auto& s=dx->ring[reference_slot];
+        if(!reference_proxy || s.proxy!=reference_proxy || !s.mapped)
+            throw std::runtime_error("Expired low-grid reference");
+        return s.mapped;
+    }
+    bool exact_low(const std::vector<float>& data) const {
+        return data.size()==low_oracle.size() &&
+            std::memcmp(data.data(),low_oracle.data(),data.size()*sizeof(float))==0;
+    }
+    void restore_first() {
+        bool compare=false;
+        unpack(prior_low(),dx->compact_pitch,grid1_w,grid1_h,first.data(),compare);
+        reference_slot=-1;
+        if(check_low && !exact_low(first)) throw std::runtime_error("Restored low-grid mismatch");
+        ++stats.low_restores;
+    }
+    // Capture thread only, under the worker mailbox mutex. The worker
+    // receives an owned float vector, never a pointer to mapped GPU data.
+    void offer_first(std::vector<float>& pending) {
+        if(reference_slot>=0) restore_first();
+        if(transfer_low && latest_slot>=0 && first.size()==pending.size() &&
+           dx && dx->player_warp && dx->ring[latest_slot].proxy) {
+            reference_slot=latest_slot;
+            reference_proxy=dx->ring[latest_slot].proxy;
+            first.swap(pending);
+            ++stats.low_swaps;
+        } else pending=first;
+        if(check_low && !exact_low(pending)) throw std::runtime_error("Low-grid offer mismatch");
+    }
+    // Compare the same widened RGB lanes as unpack(), ignoring motion alpha
+    // and the unused edge of the stacked input. Called only if grid 2 matched.
+    static bool matches_low(const BYTE* src,size_t pitch,int w,int h,const float* rgb) {
+        for(int y=0;y<h;++y) for(int x=0;x<w;x+=4) {
+            auto v=vld4_f16(reinterpret_cast<const __fp16*>(src+y*pitch)+4*x);
+            auto old=vld3q_f32(rgb+3*(y*w+x));
+            auto eq=vceqq_f32(old.val[0],vcvt_f32_f16(v.val[0]));
+            for(int k=1;k<3;++k)
+                eq=vandq_u32(eq,vceqq_f32(old.val[k],vcvt_f32_f16(v.val[k])));
+            if(!vminvq_u32(eq)) return false;
+        }
+        return true;
     }
     // One read of the mapped proxy. Preserve the exact packed comparison,
     // including the alpha lane, signed zero and first-pass row padding.
@@ -680,8 +963,10 @@ struct LiveHybrid {
         return poll(&a, b, pool, rate, work);
     }
     bool poll(universal_teacher::UniversalTeacherEngine* a, universal_teacher::UniversalTeacherEngine& b,
-              returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0) {
+              returnal_fast::ThreadPool& pool, hexen::Rate rate=hexen::Rate::Full,double work=0,
+              Dx12Hybrid::Slot* scoring=nullptr) {
         Slot* found = nullptr;
+        bool seed=false,observe=false;
         D3D11_MAPPED_SUBRESOURCE m{};
         if(vk) {
             for(int i=0;i<3;++i) {
@@ -713,21 +998,27 @@ struct LiveHybrid {
             }
             // Shadow scores a retired proxy even when the real draw missed
             // its midpoint. No waits, extra slot ownership or presentation.
-            if(dx->camera_shadow && found->motion_stamp>0)
-                stats.slip_supported+=stats.measure_motion(*dx,dx->ring[found-ring],
-                    found->motion_stamp).packed()!=0;
+            observe=dx->camera_shadow && found->motion_stamp>0;
+            if(observe) scoring=&dx->ring[found-ring];
             // Only use a proxy already picked up for neural inference. No
             // wake, extra readback, draw or wait during optional cooldown.
             auto& slot=dx->ring[found-ring];
             const bool prime=slot.prime_motion && dx->slip && (dx->slip->display.rejoining || slot.slow_prime);
             if(slot.warm_motion && dx->slip && (prime || dx->slip->budget.recovering()) &&
                found->motion_stamp>dx->slip->motion.stamp) {
-                const double start=Dx12QueueTrace::clock_ms();
-                dx->read_motion(slot,found->motion_stamp);
-                stats.slip_warm_ms+=Dx12QueueTrace::clock_ms()-start;
-                ++stats.slip_warm;
-                stats.primed+=prime && !slot.slow_prime;
-                stats.slow_samples+=slot.slow_prime;
+                if(dx->player_warp && slot.slow_prime && dx->slip->fuse_alpha) {
+                    // Defer until RGB unpack can provide the guide without a second read.
+                    seed=!dx->bypass_warp && !dx->slip->budget.quiet &&
+                         found->motion_stamp>=dx->slip->budget.previous_source;
+                    if(seed) scoring=&slot;
+                } else {
+                    const double start=Dx12QueueTrace::clock_ms();
+                    dx->read_motion(slot,found->motion_stamp);
+                    stats.slip_warm_ms+=Dx12QueueTrace::clock_ms()-start;
+                    ++stats.slip_warm;
+                    stats.primed+=prime && !slot.slow_prime;
+                    stats.slow_samples+=slot.slow_prime;
+                }
             }
             m.pData=slot.mapped;
             m.RowPitch=dx->compact_pitch;
@@ -766,10 +1057,53 @@ struct LiveHybrid {
             change/=std::max(1,n);
         }
         const bool worker=vk && found->worker;
-        if(has_first() && (!worker || verify))
-            unpack(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same);
-        unpack(static_cast<const BYTE*>(m.pData)+size_t(grid1_h)*m.RowPitch,
-               m.RowPitch,grid2_w,grid2_h,second.data(),same);
+        bool ignore_low=false;
+        bool& same_low=reference_slot>=0 ? ignore_low : same;
+        auto high=static_cast<const BYTE*>(m.pData)+size_t(grid1_h)*m.RowPitch;
+        if(scoring && dx && dx->slip && dx->slip->fuse_alpha && dx->camera &&
+           scoring==&dx->ring[found-ring] && scoring->proxy && grid1_w>=160 && grid2_w>=160 &&
+           grid1_h>0 && grid1_h+grid2_h>=288) {
+            unpack<true>(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same_low,dx->slip.get());
+            unpack<true>(high,m.RowPitch,grid2_w,grid2_h,second.data(),same,dx->slip.get(),grid1_h);
+            dx->slip->unpacked_proxy=scoring->proxy;
+            if(seed) {
+                const double start=Dx12QueueTrace::clock_ms();
+                dx->read_motion(*scoring,found->motion_stamp);
+                dx->slip->seed_left=2;
+                stats.slip_warm_ms+=Dx12QueueTrace::clock_ms()-start;
+                ++stats.slip_warm;
+                ++stats.slow_samples;
+            } else ++stats.slip_fused_guides;
+        } else {
+            if(has_first() && (!worker || verify))
+                unpack(m.pData,m.RowPitch,grid1_w,grid1_h,first.data(),same_low);
+            unpack(high,m.RowPitch,grid2_w,grid2_h,second.data(),same);
+        }
+        if(observe)
+            stats.slip_supported+=stats.measure_motion(*dx,*scoring,found->motion_stamp).packed()!=0;
+        if(reference_slot>=0) {
+            if(check_low && !matches_low(prior_low(),dx->compact_pitch,grid1_w,grid1_h,low_oracle.data()))
+                throw std::runtime_error("Low-grid reference mismatch");
+            if(same) {
+                same=matches_low(prior_low(),dx->compact_pitch,grid1_w,grid1_h,first.data());
+                if(check_low && same!=(low_oracle==first))
+                    throw std::runtime_error("Low-grid duplicate decision mismatch");
+                ++stats.low_compares;
+            }
+            reference_slot=-1;
+        }
+        if(transfer_low && dx) {
+            latest_slot=int(found-ring);
+            if(check_low) {
+                if(ready && !low_oracle.empty()) {
+                    bool equal=low_oracle==first;
+                    // The full duplicate decision also depends on grid 2.
+                    if(same && !equal) throw std::runtime_error("Missed low-grid change");
+                    ++stats.low_checks;
+                }
+                low_oracle=first;
+            }
+        }
         // An ownership switch needs a complete input even on a static scene.
         if(worker_owned!=worker) same=false;
         worker_owned=worker;
@@ -919,6 +1253,8 @@ struct LiveHybrid {
         } else
             match.accept = false;
         bool direct_dx12_pack = false;
+        const int candidate=staged_pair;
+        staged_pair=-1;
         if (match.accept) {
             const int gw = grid2_w, gh = grid2_h;
             auto row = [&](int y, bool colors) {
@@ -941,7 +1277,18 @@ struct LiveHybrid {
                 if (!++grid_version) ++grid_version;
                 auto* packed_edit=edit.data.data();
                 auto* packed_guide=guide.data.data();
-                if(vk && direct_pack) {
+                const bool staged=candidate>=0 && dx && !generated && !match.motion && !tuned &&
+                    (!regions || match.identity_match || !guard.cleared) &&
+                    staged_seq==effect->source_seq && staged_capture==effect->capture_ms &&
+                    staged_effect.lock().get()==effect && dx->pairs[candidate].direct_packed &&
+                    dx->pairs[candidate].version==0;
+                if(staged) {
+                    dx->active_pair=candidate;
+                    dx->pairs[candidate].version=grid_version;
+                    direct_dx12_pack=true;
+                    stats.direct_bytes+=uint64_t(gw)*gh*16;
+                    ++stats.pack_hits;
+                } else if(vk && direct_pack) {
                     auto dst=vk->pack_target(grid_version,{packed_guide,packed_edit});
                     packed_edit=static_cast<__fp16*>(dst.edit);
                     packed_guide=static_cast<__fp16*>(dst.guide);
@@ -956,7 +1303,7 @@ struct LiveHybrid {
                 }
                 const float* base_edit = generated ? generated->data() : effect->edit.data();
                 const bool unit_alpha = !regions || match.identity_match;
-                for (int y = 0; y < gh; ++y) {
+                if(!staged) for (int y = 0; y < gh; ++y) {
                     const float* g = row(y, true);
                     const float* e = nullptr;
                     if (tuned) {
@@ -968,16 +1315,8 @@ struct LiveHybrid {
                     }
                     for (int x = 0; x < gw; x += 4) {
                         int pos = y * gw + x;
-                        auto ed = vld3q_f32(e + 3 * x);
-                        auto gd = vld3q_f32(g + 3 * x);
-                        float16x4x4_t a{}, b{};
-                        for (int k = 0; k < 3; ++k) {
-                            a.val[k] = vcvt_f16_f32(ed.val[k]);
-                            b.val[k] = vcvt_f16_f32(gd.val[k]);
-                        }
-                        b.val[3] = unit_alpha ? vdup_n_f16(1.f) : guard.alpha(pos);
-                        vst4_f16(packed_edit + 4 * pos, a);
-                        vst4_f16(packed_guide + 4 * pos, b);
+                        pack_four(e+3*x,g+3*x,unit_alpha ? vdup_n_f16(1.f) : guard.alpha(pos),
+                                  packed_edit+4*pos,packed_guide+4*pos);
                     }
                 }
                 if(!dx && (!vk || verify)) ctx->UpdateSubresource(edit.texture.Get(), 0, nullptr, packed_edit, gw * 8, 0);
@@ -1024,6 +1363,7 @@ struct LiveHybrid {
                        direct_dx12_pack?nullptr:edit.data.data(),
                        direct_dx12_pack?nullptr:guide.data.data(),
                        false,nullptr,grid_version,split_x,split_mode);
+            stats.skipped_proxy_bytes = dx->skipped_proxy_bytes;
             stats.dx12_grid_uploads = dx->grid_uploads;
             stats.dx12_grid_reuses = dx->grid_reuses;
             stats.dx12_host_grid_writes = dx->host_grid_writes;

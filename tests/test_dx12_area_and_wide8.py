@@ -147,6 +147,20 @@ class Dx12AreaAndWide8Tests(unittest.TestCase):
         self.assertEqual(COOP_TRIALS["wide8"], ("--dx12-wide-refine",))
         self.assertEqual(COOP_TRIALS["area-wide8"], ("--dx12-area-proxy", "--dx12-wide-refine"))
 
+    def test_overlap_power_trials_are_independent(self) -> None:
+        for suffix, field in (("qos", "display_qos"), ("thermal", "thermal_cadence")):
+            arm = f"dx12-direct-clock-{suffix}-overlap"
+            self.assertEqual(RENDERER_TRIALS[arm],
+                             [*RENDERER_TRIALS["dx12-direct-clock-overlap"], "--" + field.replace("_", "-")])
+            info = _make_overlap_info(area_proxy=True, wide_refine=False)
+            with self.assertRaises(ValueError):
+                verify_renderer(info, arm)
+            info[field] = True
+            verify_renderer(info, arm)
+            info["thermal_cadence"] = info["display_qos"] = True
+            with self.assertRaises(ValueError):
+                verify_renderer(info, arm)
+
     def test_verify_renderer_enforces_area_and_wide8_flags(self) -> None:
         cases = (
             ("dx12-direct-clock-overlap", True, False),

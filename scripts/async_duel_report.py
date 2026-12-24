@@ -12,10 +12,45 @@ from statistics import median
 from scripts.benchmark_sustained_session import window_power
 from scripts.renderer_duel_report import dist
 from scripts.motion_shadow import shadow_stats
-from scripts.async_schedules import duel_jobs, DX12_MODES, DX12_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_MODES, CADENCE_MODES, CLOCK_MODES, LATE_MODES, check_cadence, pacing_stats
+from scripts.async_schedules import camera_stats, duel_jobs, DX12_MODES, DX12_TRIALS, PRESENT_MODES, PACK_MODES, INPUT_LANES, ZERO_MODES, CADENCE_MODES, CLOCK_MODES, LATE_MODES, check_cadence, pacing_stats
 
 
-def display_events(calls, events, hz, lo, hi):
+def helper_stats(session):
+    """Session counters include warmup. Count a CV return separately from a dispatch."""
+    keys=("proxy_batches","inline_batches","worker_wakes","merged_waits","precision_waits")
+    counts={k:session[k] for k in keys}
+    if (any(type(v) is not int or v<0 for v in counts.values())
+            or counts["inline_batches"]>counts["proxy_batches"]
+            or (counts["inline_batches"] and not session.get("quiet_worker"))
+            or ((counts["merged_waits"] or counts["precision_waits"]) and not session.get("quiet_present"))):
+        raise ValueError("Invalid worker/wait counters")
+    return dict(counts, dispatched=counts["proxy_batches"]-counts["inline_batches"])
+
+
+def fence_pack_stats(counts):
+    """CPU preparation is not an extra draw. Keep it separate from display credit."""
+    queries, pending, retired, prepared, hits = (
+        counts[name] for name in ("queries", "pending", "retired", "prepared", "hits"))
+    resumed = counts.get("resumed")
+    if not (0 <= hits <= prepared <= retired <= queries and 0 <= pending <= queries
+            and (resumed is None or (0 <= resumed <= min(pending, retired)
+                                     and pending + retired - resumed <= queries))
+            and math.isfinite(counts["ms"]) and counts["ms"] >= 0):
+        raise ValueError("Invalid DX12 fence counters")
+    out=dict(counts, unused=prepared-hits,
+             mean_us=1000*counts["ms"]/prepared if prepared else None)
+    if "wakes" in out:
+        rows=out.pop("wakes")
+        if (resumed is None or len(rows)>resumed or
+                not 0 <= counts["recovered_4ms"] <= counts["room_4ms"] <= prepared or
+                any(not (0 < pub <= arm <= wake and math.isfinite(wake)) for pub,arm,wake in rows)):
+            raise ValueError("Invalid DX12 fence observations")
+        out["wake_samples"]=len(rows)
+        out["publication_to_wake_ms"]=dist([wake-pub for pub,_,wake in rows]) if rows else {}
+    return out
+
+
+def display_events(calls, events, hz, lo, hi, *, timed_records=None):
     """Restrict event attribution to a single well-covered PID swapchain inside API calls."""
     starts = [a for a, _ in calls]
     if any(b < a for a,b in calls) or any(b >= a for (_,b),(a,_) in zip(calls,calls[1:])):
@@ -52,6 +87,8 @@ def display_events(calls, events, hz, lo, hi):
         if not 0<=delay<1000:
             raise ValueError("Invalid display time")
         times[i] = int(e["present_start_qpc"])*1000/hz+delay
+        if timed_records is not None:
+            timed_records[i] = e
     return times, dict(status="timed subset", expected=len(eligible), timed=len(times),
                        flagged=flags, modes=dict(modes))
 
@@ -518,6 +555,10 @@ def transition_pacing(merged, observed, hz, joules, seconds):
     fill_delay_ok = bool(fill_delays) and min(fill_delays) >= 0
     tick = 1000.0 / 120.0
     interval_kinds = []
+    # Split the first gap from the second. A prediction at the correct
+    # refresh can still be followed by a delayed or early real display.
+    offsets = dict(early=0, late=0, uneven_successor=0)
+    late_after_return = []
     for a, b in zip(real_idx, real_idx[1:]):
         if b == a + 1:
             interval_kinds.append("empty")
@@ -529,6 +570,12 @@ def transition_pacing(merged, observed, hz, joules, seconds):
                 interval_kinds.append("paced" if on_refresh(observed[a], observed[a + 1], observed[b]) else "off_center")
             else:
                 interval_kinds.append("other_fill")
+            if interval_kinds[-1]=="off_center":
+                ideal = (2 if cadence_band=="30->60" else 1)*tick
+                delta = observed[a+1]-observed[a]-ideal
+                offsets["early" if delta<-.5*tick else "late" if delta>.5*tick else "uneven_successor"]+=1
+                if delta>.5*tick and fill_delay_ok:
+                    late_after_return.append(observed[a+1] - merged[a+1][1]*1000/hz)
         else:
             raise ValueError("Ambiguous transition interval")
     paced_fills = off_center_fills = empty_intervals = soc_mj_per_paced = None
@@ -537,7 +584,10 @@ def transition_pacing(merged, observed, hz, joules, seconds):
         paced_fills = interval_kinds.count("paced")
         off_center_fills = interval_kinds.count("off_center")
         empty_intervals = interval_kinds.count("empty")
-        runs = [(k != "paced", len(list(grp))) for k, grp in groupby(interval_kinds)]
+        # An off-center fill followed by an empty interval is one continuous
+        # interruption. Only a centered fill ends a missed-midpoint streak.
+        runs = [(missed, sum(1 for _ in grp))
+                for missed, grp in groupby(k != "paced" for k in interval_kinds)]
         streaks = [n for missed, n in runs if missed]
         ends_unrecovered = bool(runs and runs[-1][0])
         recovered_runs = streaks[:-1] if ends_unrecovered else streaks
@@ -568,6 +618,8 @@ def transition_pacing(merged, observed, hz, joules, seconds):
         intervals=len(interval_kinds),
         paced_fills=paced_fills,
         off_center_fills=off_center_fills,
+        missed_placement=offsets if off_center_fills is not None else None,
+        late_fill_after_return_ms=dist(late_after_return) if late_after_return else None,
         empty_intervals=empty_intervals,
         useful_displays_per_joule=round(useful_per_j, 4) if useful_per_j is not None else None,
         soc_mj_per_paced_image=soc_mj_per_paced,
@@ -1040,7 +1092,21 @@ def timed_budget(edits,calls,events,shown,hz):
     return {k:ms/len(shown) for k,ms in totals.items()}
 
 
-def summary(path, power, game_pid=None, graphics=None, cooperative=False, window=0, rate=0, producer_ticks=None):
+def game_clock_gap(stamps, capture_ms):
+    """Flag long holes contradicted by continuing capture. Never replace game FPS with capture FPS."""
+    if len(stamps)<2:
+        return None
+    callbacks=sorted({r[0]/1000 for r in capture_ms if r and r[0]>0})
+    for left,right in sorted(zip(stamps,stamps[1:]),key=lambda ab:ab[1]-ab[0],reverse=True):
+        if right-left<.25:
+            break
+        count=bisect_right(callbacks,right)-bisect_right(callbacks,left)
+        if count>=5:
+            return dict(gap_ms=round((right-left)*1000,3),callbacks=count)
+    return None
+
+
+def summary(path, power, game_pid=None, graphics=None, cooperative=False, window=0, rate=0, producer_ticks=None, *, warmup_seconds=None):
     session = json.loads(path.read_bytes())
     h = session["hybrid"]
     route = path.stem.split("-",1)[1]
@@ -1063,10 +1129,13 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
         raise ValueError("Short run or clock shift")
     # Restrict wall-clock energy and correction counts to the same measured span.
     margin=4 if duration>=30 else 2
-    points=[s["ts"] for s in power if epoch+margin*1000<=s["ts"]<=wall_end-margin*1000
+    if warmup_seconds is not None and (warmup_seconds != 4 or duration < 12):
+        raise ValueError("Invalid predeclared display warmup")
+    warmup=warmup_seconds or margin
+    points=[s["ts"] for s in power if epoch+warmup*1000<=s["ts"]<=wall_end-margin*1000
             and {"SOC","NPU","GPU"}<=s["power_mw"].keys()]
     if (len(points)<4 or max(b-a for a,b in zip(points,points[1:]))>1600
-            or points[-1]-points[0]<(duration-2*margin-2.5)*1000):
+            or points[-1]-points[0]<(duration-warmup-margin-2.5)*1000):
         raise ValueError("Power sampling gap")
     first,last=points[0],points[-1]
     rails=window_power(power,(first,last))
@@ -1092,10 +1161,10 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
             continue
         taps.append(a*1000/hz)
         if i in events and len(h.get("capture_clock_ms",()))==len(calls):
-            callback,begin,end,_=h["capture_clock_ms"][i]
-            if 0<begin<=end<=a*1000/hz<=events[i]:
-                stages["dequeue_to_display"].append(events[i]-end)
-                if 0<callback<=begin<=end:
+            callback,begin,dequeued,_=h["capture_clock_ms"][i]
+            if 0<begin<=dequeued<=a*1000/hz<=events[i]:
+                stages["dequeue_to_display"].append(events[i]-dequeued)
+                if 0<callback<=begin<=dequeued:
                     stages["callback_to_display"].append(events[i]-callback)
         if not accepted or not seq or seq<=prev:
             continue
@@ -1135,6 +1204,10 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
         game = renderer_stats(source_path,game_pid,session)
         with source_path.open(encoding="utf-8-sig",newline="") as file:
             stamps=[int(row["present_start_qpc"])/hz for row in csv.DictReader(file)]
+        gap=game_clock_gap([s for s in stamps if start<=s*hz<=end],h.get("capture_clock_ms",()))
+        if gap:
+            game["capture_during_gap"]=gap
+            game["status"]="conflicting clocks"
     elif producer_ticks is not None:
         stamps=[tick/hz for tick in producer_ticks]
     else:
@@ -1143,7 +1216,7 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
     if len(source)<10 or any(b<=a for a,b in zip(source,source[1:])):
         raise ValueError("Missing source")
     stages["source_gap"]=[(b-a)*1000 for a,b in zip(source,source[1:])]
-    result=dict(mode=route,samples=len(partial),seconds=seconds,source_hz=len(source)/seconds,
+    result=dict(mode=route,samples=len(partial),seconds=seconds,warmup_s=warmup,source_hz=len(source)/seconds,
                 presented_hz=len(taps)/seconds,fresh_hz=len(partial)/seconds,
                 watts={k:v["mean_w"] for k,v in rails.items()},
                 soc_mj=1000*rails["SOC"]["energy_j"]/len(partial),
@@ -1155,12 +1228,20 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
         result["bursts"]=burst_counts(visible)
     if dx and "slip" in h:
         slip=h["slip"]
-        if route=="dx12-slip-camera-shadow" and (slip["samples"]!=h["mapped"] or slip["calls"]):
+        shadow_camera=route in ("dx12-slip-camera-shadow","dx12-slip-camera-tracks-shadow")
+        if shadow_camera or route.startswith("dx12-framewarp"):
+            result["camera_stats"]=camera_stats(slip,shadow=shadow_camera)
+        if shadow_camera and (slip["samples"]!=h["mapped"] or slip["calls"]):
             raise ValueError("Incomplete camera observation or unexpected shadow present")
         with path.with_suffix(".csv").open(encoding="utf-8-sig",newline="") as stream:
             result["slip_display"]=slip_display(calls,slip["calls"],csv.DictReader(stream),
                                                 hz,lo,hi,rails["SOC"]["energy_j"],seconds,h.get("capture_clock_ms",()))
-        result["slip"]={k:v for k,v in slip.items() if k!="calls"}
+        if session.get("presentation_samples"):
+            from scripts.presentation_audit import framewarp_audit
+            with path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
+                result["dxgi_audit"]=framewarp_audit(session,csv.DictReader(stream),(lo,hi))
+        result["slip"]={k:v for k,v in slip.items() if k not in ("calls","layer_calls")}
+        result["low_grid"]={k:h.get(k,0) for k in ("low_swaps","low_restores","low_compares","low_checks")}
         result["slip"]["submitted"]=len(slip["calls"])
         if "degrade_transitions" in slip and duration>0:
             result["slip"]["state_switches_per_min"]=round(slip["degrade_transitions"]*60/duration,4)
@@ -1261,7 +1342,24 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
     direct = route in PACK_MODES
     # DX12 also packs into the mapped ring. Keep Vulkan route checks separate.
     ring = dx and session.get("dx12_grid_ring",False) and not session.get("dx12_host_grid",False)
-    if route=="dx12-framewarp" and not (ring and session.get("framewarp_player") and
+    if route in DX12_TRIALS:
+        for field, flag in (("warp_tracks", "--dx12-warp-tracks"), ("warp_fixed","--dx12-warp-fixed"),
+                            ("fence_pack", "--dx12-fence-pack"), ("draw_fit", "--dx12-draw-fit"),
+                            ("quiet_worker", "--dx12-quiet-worker"), ("quiet_present", "--dx12-quiet-present")):
+            if session.get(field, False) != (flag in DX12_TRIALS[route]):
+                raise ValueError("Wrong DX12 scheduling trial")
+        if session.get("warp_cap",False)!=bool({"--dx12-warp-cap","--dx12-warp-fixed"}.intersection(DX12_TRIALS[route])):
+            raise ValueError("Wrong core cap trial")
+        if session.get("warp_nominal",False)!=bool({"--dx12-warp-nominal","--dx12-warp-cap","--dx12-warp-fixed"}.intersection(DX12_TRIALS[route])):
+            raise ValueError("Wrong duty power trial")
+        if "worker_wakes" in session and route.startswith("dx12-framewarp"):
+            result["worker_session"]=helper_stats(session)
+        if session.get("fence_pack") or session.get("draw_fit"):
+            if not ring or not h.get("direct_bytes"):
+                raise ValueError("DX12 scheduling trial did not use the grid ring")
+            if session.get("fence_pack"):
+                result["fence_pack"]=fence_pack_stats(h["fence_pack"])
+    if route.startswith("dx12-framewarp") and not (ring and session.get("framewarp_player") and
             session.get("warp_forecast") and h.get("direct_bytes") and (sum(h["slip"]["window"]) or h["slip"].get("bypassed"))):
         raise ValueError("Player Framewarp did not run")
     if route.startswith("dx12-slip-") and (not ring or not h.get("direct_bytes") or
@@ -1272,6 +1370,7 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
             or session.get("ground_fresh",False) != ("--ground-fresh" in DX12_TRIALS[route])
             or session.get("ground_guard",False) != ("--ground-guard" in DX12_TRIALS[route])
             or session.get("ground_taper",False) != ("--ground-taper" in DX12_TRIALS[route])
+            or session.get("ground_steady",False) != ("--ground-steady" in DX12_TRIALS[route])
             or session.get("ground_coast",False) != ("--ground-coast" in DX12_TRIALS[route])
             or session.get("ground_advance",False) != ("--ground-advance" in DX12_TRIALS[route])
             or session.get("ground_room",False) != ("--ground-room" in DX12_TRIALS[route])
@@ -1326,6 +1425,9 @@ def summary(path, power, game_pid=None, graphics=None, cooperative=False, window
     if game_pid:
         # Renderer counters cover the full session, unlike the trimmed rail window.
         result["game_full_session"] = game
+        if game.get("capture_during_gap"):
+            result["raw_source_hz"]=result["source_hz"]
+            result["source_hz"]=None
     if len(shown) == len(partial):
         stamps = [events[i] for i in shown]
         if all(b > a for a, b in zip(stamps, stamps[1:])):
@@ -1354,6 +1456,12 @@ def mirrored_results(runs):
         mode=key[2:]
         pair=(first,runs["1-"+mode])
         def complete(row):
+            if row.get("game_full_session",{}).get("capture_during_gap"):
+                return False
+            # A complete real-only stream can hide a dropped or missing
+            # optional Present. Require its combined display trace too.
+            if "slip_display" in row and not (row["slip_display"] or {}).get("qualified"):
+                return False
             if row.get("mode","").removesuffix("-eco").endswith("-fill") and not row.get("warp_display",{}).get("qualified"):
                 return False
             q=row["events"]
@@ -1377,6 +1485,16 @@ def mirrored_results(runs):
                           timed_hz=fresh/seconds,timed_mj=1000*seconds*watts["SOC"]/fresh,
                           watts=watts,enhanced_pct=100*sum(r["coverage"]["enhanced_ms"] for r in pair)/observed,
                           **{k:sum(r["bursts"][k] for r in pair) for k in ("intervals","long","paired")})
+        # Reuse the same display IDs and power windows. A 60->120 segment
+        # cannot contribute evidence to a 30->60 result (or vice versa).
+        pacing=[r.get("slip_display",{}).get("transition_pacing") for r in pair]
+        if (all(p and p.get("paced_fills") is not None for p in pacing)
+                and pacing[0]["cadence_band"]==pacing[1]["cadence_band"] and watts["SOC"]>0):
+            totals={k:sum(p[k] for p in pacing)
+                    for k in ("real_frames","fill_frames","intervals","paced_fills")}
+            useful=totals["real_frames"]+totals["paced_fills"]
+            result[mode]["framewarp"]=dict(cadence_band=pacing[0]["cadence_band"],**totals,
+                useful_hz=useful/seconds,useful_displays_per_joule=useful/(seconds*watts["SOC"]))
     return result
 
 
@@ -1436,13 +1554,34 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
            ("mJ/timed",lambda r:r.get("timed_mj"))])
     if runs and all(r.get("game_full_session") for r in runs.values()):
         page.append("<h2>Game pacing</h2><p>Game submissions across the entire session, including warm-up. "
-                    "The overlay and its optional fills are measured separately.</p>")
-        table([("Game FPS",lambda r:r["game_full_session"]["fps"]),
+                    "The overlay and its optional fills are measured separately. FPS is suppressed when "
+                    "capture continues across a long game event gap. Raw counts are retained.</p>")
+        table([("Clock",lambda r:r["game_full_session"].get("status")),
+               ("Capture callbacks in gap",lambda r:r["game_full_session"].get("capture_during_gap",{}).get("callbacks")),
+               ("Game FPS",lambda r:None if r["game_full_session"].get("capture_during_gap") else r["game_full_session"]["fps"]),
                ("Median ms",lambda r:r["game_full_session"]["between_presents_ms"]["median"]),
                ("p95 ms",lambda r:r["game_full_session"]["between_presents_ms"]["p95"]),
                ("p99 ms",lambda r:r["game_full_session"]["between_presents_ms"]["p99"]),
                ("Over 50 ms",lambda r:r["game_full_session"]["over_50_ms"]),
                ("Dropped",lambda r:r["game_full_session"]["dropped"])])
+    if any("dxgi_audit" in r for r in runs.values()):
+        page.append("<h2>DXGI display ID audit</h2><p>Confirmed IDs and refresh counts are independent "
+                    "of PresentMon timestamps. Flagged events remain excluded from the primary score. "
+                    "A 2+2 pair at 120 Hz has two refreshes on each side of the fill. Hides cover the whole session.</p>")
+        table([(label,lambda r,k=k:r.get("dxgi_audit",{}).get(k)) for k,label in
+               (("submitted","Submitted"),("confirmed","DXGI seen"),("pm_dropped","Flagged"),
+                ("dropped_but_confirmed","Flagged but seen"),("unresolved","Unresolved"),
+                ("overlay_hides_session","Hides"))] +
+              [("2+2 pairs",lambda r:r["dxgi_audit"]["spacing"]["pairs"].get("2+2",0)
+                                if r.get("dxgi_audit",{}).get("spacing") else None)])
+    if any("fence_pack" in r for r in runs.values()):
+        page.append("<h2>DX12 correction preparation</h2><p>Full session including warm-up. "
+                    "Hits count reused uploads. Only the display trace can confirm presentation.</p>")
+        table([(label,lambda r,k=k:r.get("fence_pack",{}).get(k))
+               for k,label in (("queries","Checks"),("deferred","Skipped checks"),("pending","Draw busy"),("resumed","Fence wakes"),
+                               ("retired","Retired"),("prepared","Prepared"),("hits","Reused"),
+                               ("unused","Unused"),("mean_us","Mean pack us"),
+                               ("room_4ms","4 ms opportunities"),("recovered_4ms","Busy at publication"))])
     if any(r.get("mode","").startswith(("dx12-slip-","dx12-framewarp")) for r in runs.values()):
         page.append("<h2>DX12 Slipstream</h2><p>Display rates include fills only on complete ordered "
                     "Mode 8 traces. Match counts and CPU time cover the whole session including warm-up. "
@@ -1479,6 +1618,34 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                ("Backoff",lambda r:r.get("slip",{}).get("backoff")),
                ("Power bypass",lambda r:r.get("slip",{}).get("bypassed")),
                ("Real draw pending",lambda r:r.get("slip",{}).get("pending")),
+               ("Comparable histories",lambda r:r.get("slip",{}).get("comparable")),
+               ("Stable ≥10 regions",lambda r:r.get("slip",{}).get("stable_fields")),
+               ("Capture clock only / equal steps only / both / verified extras",
+                   lambda r:[r["camera_stats"]["clock"][k] for k in ("timed_only","equal_only","both","verified")]
+                   if r.get("camera_stats",{}).get("clock") else None),
+               ("Nominal duty samples",lambda r:r.get("slip",{}).get("nominal_samples")),
+               ("Core cap backed off",lambda r:r.get("slip",{}).get("cap_backoff")),
+               ("Dual regions / mature regions / mature fields / clusters / reverse checks / passed / recovered",
+                    lambda r:r.get("slip",{}).get("tracks")),
+               ("Retired spare slots used",lambda r:r.get("slip",{}).get("protected_slots")),
+               ("Predictions missing HUD history",lambda r:r.get("slip",{}).get("missing_hold")),
+               ("History resets / gaps / priming / irregular / comparable",lambda r:r.get("slip",{}).get("intervals")),
+               ("Stationary / flat / residual / weak / ambiguous / tiny / edge",lambda r:r["slip"]["region_loss"][:7]
+                    if r.get("slip",{}).get("region_loss") else None),
+               ("No prior / reversed / scale change / velocity mismatch / stable",lambda r:r["slip"]["region_loss"][7:]
+                    if r.get("slip",{}).get("region_loss") else None),
+               ("Recovered by layers",lambda r:r.get("slip",{}).get("layer_fields")),
+               ("Reverse matches",lambda r:r.get("slip",{}).get("inverse_valid")),
+               ("Recovered by reverse check",lambda r:r.get("slip",{}).get("reverse_fields")),
+               ("Recovered displays in window",lambda r:r.get("dxgi_audit",{}).get("layer_fill",{}).get("confirmed")),
+               ("Legacy ≥10 regions",lambda r:sum(r["slip"]["base_votes"][10:])
+                    if r.get("slip",{}).get("base_votes") else None),
+               ("Selected ≥10 regions",lambda r:sum(r["slip"]["votes"][10:])
+                    if r.get("slip",{}).get("base_votes") else None),
+               ("Bidirectional patch matches",lambda r:r.get("slip",{}).get("phase_matches")),
+               ("Fused guide reads",lambda r:r.get("slip",{}).get("fused_guides")),
+               ("Using warm history",lambda r:r.get("slip",{}).get("seeded")),
+               ("Qualified with warm history",lambda r:r.get("slip",{}).get("seeded_accepted")),
                ("Weak motion",lambda r:r.get("slip",{}).get("quality_veto")),
                ("Real unconfirmed",lambda r:r.get("slip",{}).get("unconfirmed")),
                ("Reservations",lambda r:r.get("slip",{}).get("reserved")),
@@ -1492,6 +1659,10 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                     if r.get("slip",{}).get("samples") else None),
                ("Full trace",lambda r:"Yes" if r.get("slip_display",{}).get("qualified") else "Excluded"),
                ("Fills seen",lambda r:r.get("slip_display",{}).get("fills")),
+               *[(label,lambda r,k=k:((r.get("slip_display",{}).get("transition_pacing") or {})
+                                       .get("missed_placement") or {}).get(k))
+                 for k,label in (("early","Early fills"),("late","Late fills"),
+                                 ("uneven_successor","On time, uneven next real"))],
                *[(label,lambda r,k=k:(r.get("slip_display",{}).get("refresh_pairs") or {}).get(k))
                  for label,k in (("120 Hz coverage %","coverage_pct"),("Off-center","off_center"),
                                  ("Empty intervals","empty"),("mJ/paced image","soc_mj_per_paced_image"))],
@@ -1500,6 +1671,8 @@ Cached publications are excluded from both counts. GPU and NPU readings can over
                                  ("uniform_room","5.4 ms to spare"),("general_room","7.6 ms to spare"))],
                ("30 Hz paced fills",lambda r:(r.get("slip_display",{}).get("slow_pairs") or {}).get("on_time")),
                ("30 Hz off-center",lambda r:(r.get("slip_display",{}).get("slow_pairs") or {}).get("off_center")),
+               ("Late fill after Present p50 ms",lambda r:((r.get("slip_display",{}).get("transition_pacing") or {})
+                                                        .get("late_fill_after_return_ms") or {}).get("p50")),
                ("30 Hz mJ/paced",lambda r:(r.get("slip_display",{}).get("slow_pairs") or {}).get("soc_mj_per_paced_image")),
                ("Paired fills",lambda r:(r.get("slip_display",{}).get("placement") or {}).get("samples")),
                ("Midpoint error p95 ms",lambda r:((r.get("slip_display",{}).get("placement") or {})
@@ -1975,6 +2148,7 @@ def report(folder):
     data={}
     reference=None
     prior_end=None
+    source=(folder/"continuous.source.txt").read_text().splitlines() if plan.get("continuous") else None
     for key in order:
         path=folder/(key+".json")
         mode,group,window=expected[key]
@@ -1992,9 +2166,12 @@ def report(folder):
         if (reference is not None and config!=reference) or config["preset"]!=plan["preset"]:
             raise ValueError("Workload changed across runs")
         reference=config
-        r=summary(path,power,plan.get("pid"),group or plan.get("graphics"),bool(group),window,plan.get("rate",0))
+        r=summary(path,power,plan.get("pid"),group or plan.get("graphics"),bool(group),window,plan.get("rate",0),
+                  producer_ticks=([float(line.split()[2])*measured["qpc_frequency"] for line in source]
+                                  if source is not None else None),
+                  warmup_seconds=plan.get("warmup_seconds"))
         data[key]=r
-        print(key, *(round(n,2) for n in (r["source_hz"],r["presented_hz"],r["fresh_hz"],
+        print(key, *(round(n,2) if n is not None else "clock gap" for n in (r["source_hz"],r["presented_hz"],r["fresh_hz"],
               r["ms"]["fresh_age"]["p95"],r["ms"]["gap"]["p95"],r["watts"]["SOC"],r["soc_mj"])),
               r["events"]["status"],"timed/s",round(r["timed_fresh"]/r["seconds"],2) if r["timed_fresh"] else None,
               "mJ/timed",round(r["timed_mj"],2) if r["timed_mj"] is not None else None,

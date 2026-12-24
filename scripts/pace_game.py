@@ -1,8 +1,11 @@
 """Compare local player builds or presentation modes with PresentMon. No images saved."""
 import argparse
+from bisect import bisect_right
 from contextlib import contextmanager
+import csv
 import ctypes as ct
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -210,6 +213,82 @@ def hybrid_grid(preset):
     return bool(re.fullmatch(r"(?:1x_\d+|2x_\d+(?:_\d+)?)", preset))
 
 
+def verify_player_framewarp(session):
+    """A power hold is a valid observation. A renderer fallback is not."""
+    slip = session["hybrid"]["slip"]
+    require(session.get("framewarp_player") and session.get("dx12_grid_ring")
+            and session["config"]["hdr_active"] and session["capture"]["actual"] == "Window WGC"
+            and session.get("overlap_frames", 0) > 0 and not session["dx12_failed"]
+            and slip["sizes"] and (sum(slip["window"]) or slip.get("bypassed")),
+            "Framewarp Auto did not engage on the normal DX12 route")
+
+
+def redraw_opportunities(session, present_rows=()):
+    """Split early publication from usable redraws, without submitting work."""
+    shadow = session.get("hybrid", {}).get("overlap_redraw_shadow")
+    if not shadow or not shadow["frames"]:
+        return None
+    count = shadow["frames"]
+    early, ready = shadow["earlier_refresh"], shadow["earlier_refresh_ready"]
+    require(0 <= ready <= early <= shadow["own_published"] <= count
+            and ready <= shadow["draw_retired"] <= shadow["own_published"]
+            and ready <= shadow["slot_free"] <= count, "Invalid redraw counts")
+    result = dict(frames=count, earlier=early, ready=ready, earlier_pct=100*early/count,
+                  ready_pct=100*ready/count, draw_retired=shadow["draw_retired"],
+                  slot_free=shadow["slot_free"])
+    # The player caps event history. Never divide a partial replay by the
+    # full run length. The counters above remain valid on long sessions.
+    if len(shadow.get("events", ())) != count:
+        return result
+    # Match the end of Present to the immediate post-Present CPU stamp.
+    # Render completion is a proxy for fence retirement, never display proof.
+    renders = []
+    for row in present_rows:
+        if (row["present_mode"] != "8" or row["dropped"] != "0"
+                or not row["in_present_ms"] or not row["render_present_ms"]
+                or int(row["qpc_frequency"]) != session["qpc_frequency"]):
+            continue
+        start = int(row["present_start_qpc"]) * 1000 / session["qpc_frequency"]
+        latency = float(row["render_present_ms"])
+        if 0 <= latency < 1000:
+            renders.append((start + float(row["in_present_ms"]), start + latency))
+    renders.sort()
+    ends = [end for end, _ in renders]
+    used = set()
+    agreement = 0
+    free, pending = [], []
+    for at, _, published, slot, first, period, arrival, retired, available in shadow["events"]:
+        if not (0 < published < arrival and available and 0 < slot and first > 0 and period > 0):
+            continue
+        # Last refresh strictly before the one that could use the new capture.
+        ticks = math.ceil((arrival-first)/period)
+        if ticks <= 0:
+            continue
+        deadline = first + (ticks-1)*period
+        slack = deadline - max(slot, published)
+        if slack >= 0:
+            free.append((slack, retired))
+            lo, hi = bisect_right(ends, at-1), bisect_right(ends, at+.002)
+            if hi-lo != 1 or lo in used or retired not in (0, 1):
+                continue
+            used.add(lo)
+            completion = renders[lo][1]
+            agreement += (completion <= published) == bool(retired)
+            if not retired:
+                pending.append(deadline - max(slot, published, completion))
+    # A sensitivity analysis, not a measured GPU cost or retirement time.
+    result["room_ms"] = {
+        str(cost): dict(ready=sum(r == 1 and s >= cost for s,r in free),
+                        pending=sum(r == 0 and s >= cost for s,r in free))
+        for cost in (0, 2, 4, 6, 8)
+    }
+    if used:
+        result["completion_estimate"] = dict(
+            matched=len(used), agreement=agreement, pending=len(pending),
+            pending_room_ms={str(cost): sum(s >= cost for s in pending) for cost in (0, 2, 4, 6, 8)})
+    return result
+
+
 def verify_quality(session, compatible):
     """Check the player actually used the selected route throughout the comparison."""
     frames = session["overall"]["overlay_presents_ok"]
@@ -264,7 +343,10 @@ def run(args, root, key, arm, hwnd, env):
             cmd.append("--presentation-probe")
         # Keep named historical controls comparable after the automatic
         # presenter became the default. The baseline can be an older player.
-        if arm in RENDERER_TRIALS:
+        if arm == "current-framewarp":
+            # Timed sessions need an explicit override for the normal player route.
+            cmd.append("--framewarp-auto")
+        elif arm in RENDERER_TRIALS:
             cmd.extend(RENDERER_TRIALS[arm])
             if getattr(args,"dx12_queue_trace",False):
                 cmd.append("--dx12-dispatch-probe" if args.dx12_dispatch_probe else "--dx12-queue-trace")
@@ -339,6 +421,8 @@ def run(args, root, key, arm, hwnd, env):
                 and not session["config"]["sync_mode"] and session["config"]["local_motion"]
                 and (session["counters"]["npu_calls"] == 0 if passthrough_control(arm)
                      else session["counters"]["npu_calls"] > 4), "Invalid overlay run")
+        if arm == "current-framewarp":
+            verify_player_framewarp(session)
         if arm in MODES:
             try:
                 verify(session, *MODES[arm], arm, args.readback_profile)
@@ -433,8 +517,14 @@ def run(args, root, key, arm, hwnd, env):
     stats = session.get("overall",{})
     power_rails = ((energy or {}).get("rails") or (energy or {}).get("window_power") or {})
     soc_w = (power_rails.get("SOC") or {}).get("mean_w")
+    if (session.get("hybrid", {}).get("overlap_redraw_shadow", {}).get("frames")
+            and plane and not plane.reason and plane.path.is_file()):
+        with plane.path.open(encoding="utf-8-sig", newline="") as trace_file:
+            redraw = redraw_opportunities(session, csv.DictReader(trace_file))
+    else:
+        redraw = redraw_opportunities(session)
     return dict(key=key, arm=arm, renderer=game, matched_game=matched, composition=composition,
-                soc_w=soc_w,
+                soc_w=soc_w, redraw=redraw,
                 presentation=session.get("presentation"), effect_rate=session.get("effect_rate"),
                 opaque_frames=session.get("opaque_frames"), gpu_frames=session.get("hybrid",{}).get("frames"),
                 admission_failure=admission_failure, resolution=session.get("resolution"),
@@ -474,12 +564,14 @@ def main():
     ap.add_argument("--audit-pan",action="store_true",help="Count coherent horizontal shifts per second on live captures")
     ap.add_argument("--display-events",action="store_true",help="Record independent PresentMon histories for the game and overlay")
     ap.add_argument("--presentation-probe",action="store_true",help="Log DXGI presentation IDs and media statistics for each Async Present1")
-    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","quality",*RENDERER_TRIALS,*OPAQUE_TRIALS,"compatible","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
+    ap.add_argument("--arms",nargs="+",choices=("off","baseline","current","current-framewarp","quality",*RENDERER_TRIALS,*OPAQUE_TRIALS,"compatible","adaptive","dxgi","hybrid","hybrid-mailbox","hybrid-raw","hybrid-one","hybrid-early",*sorted(SCANOUT_TESTS),*MODES),
                     default=["off","baseline","current"])
     from scripts.presentation_modes import check_retired_renderers
     ap.add_argument("--include-retired", action="store_true", help="Allow historical renderer controls")
     args = ap.parse_args()
     check_retired_renderers(ap, args.arms, args.include_retired)
+    if "current-framewarp" in args.arms and (args.presentation_probe or not args.display_events):
+        ap.error("current-framewarp requires --display-events without --presentation-probe")
     args.dx12_queue_trace |= args.dx12_dispatch_probe
     if args.dx12_dispatch_probe and any(a.endswith(("-compute","-adaptive","-backoff","-predict","-overlap"))
                                          for a in args.arms):

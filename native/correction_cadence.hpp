@@ -324,6 +324,18 @@ struct CorrectionCadence {
     }
 };
 
+// A source which repeatedly outruns inference has no useful pre-pack
+// window. Observe publication even while disarmed, without a polling timer.
+// One timely publication rearms the next frame. This never gates inference.
+struct FencePackWindow {
+    unsigned misses=0;
+    bool open() const { return misses<4; }
+    void observe(bool published_before_capture) {
+        if(published_before_capture) misses=0;
+        else if(open()) ++misses;
+    }
+};
+
 // Display thread only. Estimate the period from real captures. A diagnostic
 // redraw or an additional presentation is never a new input sample.
 struct SlowCapture {

@@ -2,6 +2,7 @@
 #include "presentation_policy.hpp"
 #include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace hexen::pipeline {
 // Renderer selection and stage topology are pure functions, also used by
@@ -135,6 +136,52 @@ inline Route resolve(const Plan &p, bool expand = false) {
     r.add(S::Present);
     return r;
 }
+// A same-grid second pass reuses the first input. Only mixed pairs
+// have a second rectangle stacked in the compact capture texture.
+inline constexpr bool matched_layout(std::string_view id,bool pair,int low_w,int low_h,int w,int h) {
+    struct Layout { std::string_view name; int low_w,low_h,w,h; };
+    constexpr Layout tested[]={
+        {"1x_320",0,0,320,192},{"1x_384",0,0,384,224},{"1x_448",0,0,448,256},
+        {"1x_512",0,0,512,288},{"1x_640",0,0,640,360},
+        {"2x_320",0,0,320,192},{"2x_384",0,0,384,224},{"2x_512",0,0,512,288},
+        {"2x_320_384",320,192,384,224},{"2x_384_512",384,224,512,288},
+        {"2x_384_640",384,224,640,360},{"2x_512_640",512,288,640,360}
+    };
+    for(const auto& t:tested)
+        if(id==t.name) return pair==(t.name.front()=='2') && low_w==t.low_w &&
+            low_h==t.low_h && w==t.w && h==t.h;
+    return false;
+}
+
+// Additional qualification after matched_layout and the device/driver gate.
+inline constexpr bool shared_sync_input(int family,int low_w,int low_h,int w,int h) {
+    return family==1 && low_w==320 && low_h==192 && w==384 && h==224;
+}
+
+// The copy is cheap when the producer is slow. Require sustained input
+// pressure before switching. Keep measuring actual pickup rate on the
+// shared path, where the latency being avoided is no longer observable.
+struct SyncInputPolicy {
+    bool shared=false;
+    unsigned samples=0, delayed=0, windows=0;
+    double start=0, last=0;
+    void observe(double pickup,double ready) {
+        if (!(pickup>0 && ready>=pickup) || (last && (pickup<=last || pickup-last>150))) {
+            *this={};
+            return;
+        }
+        if (!samples) start=pickup;
+        last=pickup;
+        delayed+=ready-pickup>=4;
+        if (++samples<32) return;
+        const double elapsed=pickup-start;
+        if (!shared) shared=elapsed<=31*25. && delayed>=8;
+        else if (elapsed>=31*28. || ++windows>=16) shared=false;
+        if (!shared) windows=0;
+        samples=delayed=0;
+    }
+};
+
 struct Renderer {
     Output request;
     bool qualified, hybrid, exact, failed;

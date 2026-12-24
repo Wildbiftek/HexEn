@@ -50,7 +50,7 @@ struct SharedBudget {
 // All worker threads stay resident across frames and park cleanly when idle.
 class ThreadPool {
 public:
-    explicit ThreadPool(int threads) : count_(threads > 1 ? threads : 1) {
+    explicit ThreadPool(int threads, bool track=false) : count_(threads > 1 ? threads : 1), count_batches_(track) {
         if (count_ > 1) {
             try {
                 workers_.reserve(size_t(count_ - 1));
@@ -69,6 +69,20 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     int size() const { return count_; }
+    // Producer-only experiment. Retain the logical band layout and summation
+    // order. No helper notification is necessary for these synchronous jobs.
+    uint64_t inline_batches() const { return inline_batches_; }
+    uint64_t worker_wakes() const { return worker_wakes_.load(std::memory_order_relaxed); }
+    template<typename Fn> void small_job(bool inline_job, Fn&& fn) {
+        struct Restore {
+            bool& flag;
+            bool saved;
+            ~Restore() { flag=saved; }
+        } restore{inline_jobs_,inline_jobs_};
+        inline_jobs_=inline_job;
+        fn();
+    }
+    size_t batches() const { return batches_; }
 
     // Owner thread only, between jobs. Limit simultaneous helpers, not the
     // logical band count. A late helper is never required to start a band.
@@ -111,6 +125,12 @@ public:
     void parallel_for(Fn&& fn) {
         if (count_ == 1) {
             fn(0, 1);
+            return;
+        }
+        if(count_batches_) ++batches_;
+        if(inline_jobs_) {
+            ++inline_batches_;
+            for(int band=0;band<count_;++band) fn(band,count_);
             return;
         }
         auto task = [&](int band) { fn(band, count_); };
@@ -252,8 +272,12 @@ private:
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(mutex_);
+                // Count completed condition waits, excluding jobs already queued
+                // when the worker reached the lock and shutdown notifications.
+                const bool parked=count_batches_ && generation_==seen;
                 cv_.wait(lock, [this, seen] { return stopping_ || generation_ != seen; });
                 if (stopping_) return;
+                if(parked) worker_wakes_.fetch_add(1,std::memory_order_relaxed);
                 seen = generation_;
                 if (shared_task_) {
                     if (helpers_ > 0) {
@@ -284,6 +308,11 @@ private:
     std::condition_variable done_cv_;
     size_t generation_ = 0;
     size_t shared_finished_ = 0;
+    size_t batches_=0;
+    uint64_t inline_batches_=0;
+    const bool count_batches_;
+    std::atomic<uint64_t> worker_wakes_{0};
+    bool inline_jobs_=false;
     bool share_cpu_ = false;
     SharedBudget budget_;
     bool balance_compose_ = false;

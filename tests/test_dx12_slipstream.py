@@ -149,6 +149,10 @@ class Slipstream(unittest.TestCase):
                          (*DX12_TRIALS["dx12-slip-camera-room-uma-eco"],"--ground-guard"))
         self.assertEqual(DX12_TRIALS["dx12-slip-camera-taper-eco"],
                          (*DX12_TRIALS["dx12-slip-camera-recover-eco"],"--ground-taper"))
+        self.assertEqual(DX12_TRIALS["dx12-slip-camera-steady-eco"],
+                         (*DX12_TRIALS["dx12-slip-camera-taper-eco"],"--ground-steady"))
+        self.assertEqual(DX12_TRIALS["dx12-slip-camera-steady-uma-eco"],
+                         (*DX12_TRIALS["dx12-slip-camera-steady-eco"],"--dx12-uma-proxy"))
         self.assertEqual(DX12_TRIALS["dx12-slip-camera-coast-eco"],
                          (*DX12_TRIALS["dx12-slip-camera-recover-eco"],"--ground-coast"))
 

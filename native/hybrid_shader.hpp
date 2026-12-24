@@ -247,6 +247,14 @@ void csProxy(uint3 id:SV_DispatchThreadID) {
     float4 v=proxy(int2(id.xy));
 #endif
 #ifdef HEXEN_UMA_PROXY
+#ifdef HEXEN_ADAPT_INPUT
+    if(viewPad.y==0) {
+        compactOutput[id.xy]=v;
+        return;
+    }
+    // No consumer visits padding beside the narrower first grid.
+    if(id.y<uint(grid1.y) && id.x>=uint(grid1.x)) return;
+#endif
     if(id.y>=uint(grid1.y) && id.x<uint(grid2.x))
 #ifdef HEXEN_COMPACT_G2_ONLY
         compactOutput[uint2(id.x,id.y-uint(grid1.y))]=v;
@@ -261,7 +269,11 @@ void csProxy(uint3 id:SV_DispatchThreadID) {
 }
 #endif
 #ifndef HEXEN_ASYNC_VK
+#ifdef HEXEN_SYNC_LINEAR
+Buffer<float4> edits:register(t1);
+#else
 Texture2D<float4> edits:register(t1);
+#endif
 Texture2D<float4> guides:register(t2);
 #ifdef HEXEN_LIVE
 Texture2D<float4> residualFlow:register(t4);
@@ -535,7 +547,7 @@ float4 reconstruct(int2 p) {
 #else
     float3 base=image.Load(int3(p+origin,0)).rgb;
 #endif
-#ifdef HEXEN_LIVE
+#if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
     if(splitMode>=1 && splitMode<=4 && splitX>0 && splitX<outputSize.x) {
         if(p.x==splitX-1)
             return hdrMode ? float4(float3(.007,.009,.015)*white,1)
@@ -548,7 +560,9 @@ float4 reconstruct(int2 p) {
 #endif
     float3 nativeP=hdrMode ? percept(base) : base;
     int2 grid=grid2;
-#ifdef HEXEN_VK_TYPED
+#ifdef HEXEN_DRAW_FIT
+    int2 fit=int2((viewPad.x>>1)&32767,viewPad.x>>16);
+#elif defined(HEXEN_VK_TYPED)
     int2 fit=int2(viewPad.y&65535,viewPad.y>>16);
 #else
     int2 fit=min(grid,(sourceSize*grid.yx+sourceSize.yx/2)/sourceSize.yx);
@@ -558,7 +572,7 @@ float4 reconstruct(int2 p) {
 #else
     float2 coord=(grid-fit)/2+(p+.5)*(float2(fit)/sourceSize)-.5;
 #endif
-#ifdef HEXEN_LIVE
+#if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
     int2 cell=clamp(int2(floor(coord+.5)),0,grid-1);
     coord-=displacement;
 #ifdef HEXEN_ASYNC_VK
@@ -573,7 +587,7 @@ float4 reconstruct(int2 p) {
     float2 fracXY=coord-start;
     float total=0,best=0;
     float3 sum=0;
-#ifdef HEXEN_LIVE
+#if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
 #ifdef HEXEN_ASYNC_VK
     float3 now=currentAt(cell);
 #else
@@ -591,12 +605,17 @@ float4 reconstruct(int2 p) {
         int address=8*(uv.x+uv.y*grid.x);
         float4 saved=float4(unpackRGB(linearGuide.Load2(address)),1);
 #else
+#ifdef HEXEN_MATCHED_GUIDE
+        // The Sync lease pins both proxy grids until this draw retires.
+        float4 saved=currentProxy.Load(uv+int3(0,(viewPad.x&1)?0:grid1.y,0));
+#else
         float4 saved=guides.Load(uv);
+#endif
 #endif
         float3 diff=(nativeP-saved.rgb)*7.416198487;
         float range=1/(1+dot(diff,diff));
         float2 spatial=lerp(1-fracXY,fracXY,float2(q));
-#ifdef HEXEN_LIVE
+#if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
         // Rejected taps must have no influence on range, hue or normalization.
         if((regional & 1) && saved.a<.5) continue;
         mismatch=min(mismatch,dot(abs(now-saved.rgb),float3(1,1,1)));
@@ -612,12 +631,22 @@ float4 reconstruct(int2 p) {
 #elif defined(HEXEN_LAB_BUFFER)
         sum+=unpackRGB(linearEdit.Load2(address))*wt;
 #else
+#ifdef HEXEN_SYNC_LINEAR
+        sum+=edits[uv.x+uv.y*grid.x].rgb*wt;
+#else
         sum+=edits.Load(uv).rgb*wt;
+#endif
 #endif
         best=max(best,range);
         total+=wt;
     }
-#ifdef HEXEN_LIVE
+#ifdef HEXEN_SYNC_DRAW
+    // Same capture, no alignment or age attenuation. Live HUD protection
+    // still runs below. Keep identical weighting and normalization.
+    if(total<=0) return float4(base,1);
+    float conf=saturate(3.5*total);
+    float3 delta=sum*editGain/(total+1e-6);
+#elif defined(HEXEN_LIVE)
     if(total<=0) return float4(base,1);
     float conf=saturate(3.5*total)*(lockMode==2?best*best:lockMode?best:1);
     if(regional & 1) {
@@ -631,7 +660,9 @@ float4 reconstruct(int2 p) {
     float3 delta=sum*(reserved?1:1.35)/(total+1e-6);
 #endif
     float lum=dot(delta,float3(.25,.5,.25));
-#ifdef HEXEN_LIVE
+#ifdef HEXEN_SYNC_DRAW
+    delta*=conf;
+#elif defined(HEXEN_LIVE)
     delta=lerp(lum.xxx,delta,lockMode?conf:1)*conf;
 #else
     delta=lerp(lum.xxx,delta,conf)*conf;
@@ -772,8 +803,10 @@ float4 ps(float4 pos:SV_Position):SV_Target {
     }
 #endif
     if(p.y>=outputSize.y) return 0;
+#ifndef HEXEN_SYNC_DRAW
     if(action==1) return proxy(p);
     if(action==2) return refineMotion(p);
+#endif
 #ifndef HEXEN_SLIP_CAMERA
     if(action==0) return float4(image.Load(int3(p+origin,0)).rgb,1);
 #endif

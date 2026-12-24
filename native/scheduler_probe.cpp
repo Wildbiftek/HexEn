@@ -21,6 +21,9 @@
 #include <unordered_map>
 
 namespace {
+#ifdef HEXEN_DXGI_CLOCK
+const GUID dxgi{0xca11c036,0x0102,0x4a2d,{0xa6,0xad,0xf0,0x3c,0xfe,0xd5,0xd3,0xc9}};
+#endif
 const GUID dxg{0x802ec45a,0x1e99,0x4b83,{0x99,0x20,0x87,0xc9,0x82,0x77,0xba,0x9d}};
 const GUID thread_provider{0x3d6fa8d1,0xfe05,0x11d0,{0x9d,0xda,0,0xc0,0x4f,0xd7,0xba,0x7c}};
 const GUID cpu_id{0x5facb801,0x37b6,0x4512,{0xa4,0x5f,0xaf,0xe4,0x71,0xd2,0xca,0x19}};
@@ -109,6 +112,18 @@ void WINAPI record(EVENT_RECORD* ev) {
         if (rows.size()>=2000000) { overflow=true; return; }
         rows.push_back({head.TimeStamp.QuadPart,pid,tid,kind,ctx,seq,detail});
     };
+#ifdef HEXEN_DXGI_CLOCK
+    if (head.ProviderId!=dxgi || head.ProcessId!=target_pid || desc.Id!=42) return;
+    const int offset=(head.Flags&EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
+    if(ev->UserDataLength<offset+8) { overflow=true; return; }
+    if(u32(offset)&1u) return; // DXGI_PRESENT_TEST
+    ULONGLONG address=0;
+    std::memcpy(&address,bytes,offset);
+    static std::map<ULONGLONG,DWORD> aliases;
+    auto id=aliases.emplace(address,DWORD(aliases.size()+1)).first->second;
+    emit(target_pid,0,42,id);
+    return;
+#endif
     if (head.ProviderId==thread_provider) {
         if ((desc.Opcode!=36 && desc.Opcode!=50) || ev->UserDataLength<8) return;
         std::lock_guard<std::mutex> guard(lock);
@@ -218,6 +233,16 @@ struct Session {
         if (reader==INVALID_PROCESSTRACE_HANDLE) return GetLastError();
         pump=std::thread([this]{ status=ProcessTrace(&reader,1,nullptr,nullptr); });
         if (!cpu) {
+#ifdef HEXEN_DXGI_CLOCK
+            // EVENT_FILTER_TYPE_PID (missing in some MinGW SDK headers).
+            EVENT_FILTER_DESCRIPTOR filter{reinterpret_cast<ULONGLONG>(&target_pid),sizeof(target_pid),0x80000004u};
+            ENABLE_TRACE_PARAMETERS options{};
+            options.Version=ENABLE_TRACE_PARAMETERS_VERSION_2;
+            options.EnableFilterDesc=&filter;
+            options.FilterDescCount=1;
+            return EnableTraceEx2(handle,&dxgi,EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                  TRACE_LEVEL_VERBOSE,2,0,2000,&options);
+#endif
 #ifdef HEXEN_LPAC_PAIR
             const ULONGLONG mask = 0x8841ULL;
 #else
@@ -246,7 +271,7 @@ struct Session {
 // pipe. No privileged file writes. The caller cannot issue commands.
 int wmain(int argc,wchar_t** argv) {
     if (argc<2 || argc>4 || wcslen(argv[1])!=32 || wcsspn(argv[1],L"0123456789abcdef")!=32) return 1;
-#ifdef HEXEN_ASYNC_PLAYER
+#if defined(HEXEN_ASYNC_PLAYER) || defined(HEXEN_DXGI_CLOCK)
     if (argc!=3) return 1; // GPU only, one target PID, no compositor or CPU trace.
 #endif
 #ifdef HEXEN_LPAC_PAIR
@@ -288,6 +313,16 @@ int wmain(int argc,wchar_t** argv) {
 #endif
     bool ok=send("start,"+std::to_string(freq.QuadPart)+","+std::to_string(c)+","+std::to_string(g)+"\n");
     auto started=GetTickCount64(),last=started;
+#ifdef HEXEN_DXGI_CLOCK
+    const auto target=OpenProcess(SYNCHRONIZE,FALSE,target_pid);
+    if(target) {
+        while(ok && !g && GetTickCount64()-started<89000 &&
+              WaitForSingleObject(target,200)==WAIT_TIMEOUT) {
+            if(!send("tick\n")) break;
+        }
+        CloseHandle(target);
+    } else overflow=true;
+#else
     bool seen=false;
     while (ok && (!c || !g) && GetTickCount64()-started<150000) {
         if (discover()) { seen=true; last=GetTickCount64(); }
@@ -298,6 +333,7 @@ int wmain(int argc,wchar_t** argv) {
 #endif
         Sleep(300);
     }
+#endif
     cpu.stop();
     gpu.stop();
     char line[192];

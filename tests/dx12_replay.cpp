@@ -31,7 +31,7 @@ struct Pose {
     float x, y, gain, age;
     int cx, cy, lock, regional;
 };
-int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false,bool discard=false) {
+int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false,bool discard=false,bool fit=false) {
     auto check = Dx12Hybrid::check;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -47,9 +47,10 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     ComPtr<IDXGIFactory2> factory;
     check(a->GetParent(IID_PPV_ARGS(&factory)), "factory");
     const bool compact_g2_only = uma_proxy && !alternate;
-    auto compile = [uma_proxy, compact_g2_only](const char *entry, const char *profile) {
+    auto compile = [uma_proxy, compact_g2_only, fit](const char *entry, const char *profile) {
         std::vector<D3D_SHADER_MACRO> defs;
         defs.push_back({"HEXEN_LIVE", "1"});
+        if(fit && profile[0]=='p') defs.push_back({"HEXEN_DRAW_FIT","1"});
         defs.push_back({"HEXEN_REPLAY_WARP", "1"});
         if (profile[0] == 'c') defs.push_back({"HEXEN_COMPUTE_PROXY", "1"});
         if (profile[0] == 'c' && uma_proxy) defs.push_back({"HEXEN_UMA_PROXY", "1"});
@@ -73,6 +74,19 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     Dx12Hybrid gpu(a.Get(), d.Get(), ctx.Get(), w, h, vs.Get(), ps.Get(),queue.Get(),false,isolate,cs.Get(),
                    alternate?&balance:nullptr,finish.Get(),320,192,384,224,Dx12Hybrid::kGridFmt,final_ps.Get(),
                    uma_proxy,grid_ring,host_grid,discard);
+    gpu.draw_fit=fit;
+    if(fit) {
+        // Neither the displayed pair nor unretired pairs may be recycled by
+        // optional early packing, even when there are no other free slots.
+        if(!gpu.pack_target(1)) return 31;
+        const int active=gpu.active_pair;
+        for(int k=0;k<int(gpu.slots);k++) if(k!=active) gpu.pairs[k].retired=gpu.retired()+1;
+        if(gpu.pack_target(0,true) || gpu.active_pair!=active || gpu.pairs[active].version!=1) return 32;
+        for(auto& pair:gpu.pairs) pair.retired=0;
+        if(!gpu.pack_target(0,true) || gpu.active_pair==active) return 33;
+        gpu.invalidate_grids();
+        for(auto& pair:gpu.pairs) if(pair.direct_packed || pair.version) return 34;
+    }
     if (grid_ring && !gpu.grid_ring) return 30;
     if (host_grid) std::printf("  host_grid_fallback=%d\n", int(gpu.host_grid_fallback));
     gpu.pack_graphics=pack;
@@ -254,7 +268,12 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     if (final_shader && (!final_draw.specialized || bool(final_draw.standard)!=switch_draw)) return 19;
     if (rows.size()<size_t(count-3) || (!resolve && scheduling.checks!=uint64_t(count-1)) || scheduling.pending) return 11;
     for (auto& r:rows) if (r.size()!=(resolve?13u:compute?10u:12u) || (resolve && (r[12]<r[7] || r[11]+.25<r[12] || r[8]<r[11])) || (!compute && (r[11]<r[10]-.25 || r[11]>r[4])) ||
-                           r[4]<=0 || r[5]<r[4] || r[7]+.25<r[5] || r[8]<r[7]) return 12;
+                           r[4]<=0 || r[5]<r[4] || r[7]+.25<r[5] || r[8]<r[7]) {
+        std::fprintf(stderr,"DX12 replay timestamp order failed (compute=%d resolve=%d):",int(compute),int(resolve));
+        for(double value:r) std::fprintf(stderr," %.6f",value);
+        std::fprintf(stderr,"\n");
+        return 12;
+    }
     return 0;
 }
 int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool use_compute, int split_mode, bool resolve=false) {
@@ -359,6 +378,19 @@ int check_variant(UINT g1w, UINT g1h, UINT g2w, UINT g2h, DXGI_FORMAT fmt, bool 
         }
     }
 
+    {
+        Dx12Hybrid::Slot slots[3]{};
+        auto choose=[&](UINT keep,UINT consumed) {
+            return Dx12Hybrid::prefer_spare(2,keep,consumed,slots,5,7);
+        };
+        if(choose(0,7)!=2 || choose(4,7)!=0 || choose(4,2)!=1 || choose(4,0)!=2 ||
+           choose(5,7)!=1 || choose(7,7)!=2) return 78;
+        slots[0].done=6;
+        slots[1].input=8;
+        if(choose(4,7)!=2) return 79;
+        slots[1].input=7;
+        if(choose(4,7)!=1) return 80;
+    }
     const int split_x = (split_mode == 1) ? int(w / 2) : 277;
     for (int f = 0; f < 5; ++f) {
         gpu.split_proxy = use_compute;
@@ -435,11 +467,44 @@ static void check_slipstream() {
             seed=1664525u*seed+1013904223u;
             pixel=uint8_t(seed>>24);
         }
-        unsigned costs[289];
+        slipstream::CameraCosts costs;
         slipstream::camera_costs(a,b,costs);
         for(int i=0;i<289;++i)
             if(costs[i]!=slipstream::sad(a,b,i%17-8,i/17-8))
                 throw std::runtime_error("Camera cost mismatch");
+    }
+    // Fused RGB unpack and standalone scoring must agree across the split
+    // between the two stacked grids and both alternating camera buffers.
+    {
+        Dx12Hybrid::Slip slip;
+        for(int n=0;n<2;n++) {
+            slip.motion.index=n;
+            for(int y=0;y<288;++y) for(int x=0;x<160;++x) {
+                auto& layer=y<96 ? slip.motion.frames[n] : y<192 ? slip.field.mid[n] : slip.field.coarse[n];
+                auto* expected=&layer[(y/32%3)*5+x/32][(y%32)*32+x%32];
+                if(slip.guide_row(y,x/32)+x%32!=expected)
+                    throw std::runtime_error("Fused camera guide offset");
+            }
+        }
+    }
+    // Cover negative fractions and both axes against a scalar reference.
+    {
+        slipstream::Patch a{},b{};
+        for(auto* patch:{&a,&b}) for(auto& pixel:*patch) {
+            seed=1664525u*seed+1013904223u;
+            pixel=uint8_t(seed>>24);
+        }
+        for(int dy=-16;dy<=16;++dy) for(int dx=-16;dx<=16;++dx) {
+            unsigned ref=0;
+            for(int y=8;y<24;y+=2) for(int x=8;x<24;++x) {
+                int u=2*x-dx,v=2*y-dy;
+                auto row=[&](int j){ return (b[32*j+u/2]+b[32*j+(u+1)/2]+1)/2; };
+                int sample=(row(v/2)+row((v+1)/2)+1)/2;
+                ref+=std::abs(int(a[32*y+x])-sample);
+            }
+            if(slipstream::phase_sad(a,b,dx,dy)!=ref)
+                throw std::runtime_error("Camera fractional cost mismatch");
+        }
     }
     slipstream::Predictor m;
     auto step=[&](double t,int dx,int dy,int moving,bool repeat=false) {
@@ -467,6 +532,28 @@ static void check_slipstream() {
     for(int i=0;i<5;++i)
         if(step(33*i+1,4*i,0,15,true).packed()) throw std::runtime_error("Ambiguous repeat");
     slipstream::Camera camera;
+    // Equal source steps on uneven capture ticks. The observer may find
+    // additional support, but must leave the original display mask alone.
+    {
+        slipstream::Camera clock;
+        slipstream::Predictor history;
+        using A=slipstream::MotionAudit;
+        A audit{};
+        auto observe=[&](double t,int offset) {
+            for(int i=0;i<15;++i) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                unsigned h=unsigned(x+256-offset+257*y+65537*i)*0x7feb352du;
+                history.current()[i][y*32+x]=i<5 ? 80 : uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+            }
+            return clock.advance(history,t,&audit,true);
+        };
+        observe(1,0);
+        observe(26,6);
+        if(observe(66,12).packed() || audit.clock[A::Verified]!=1 ||
+           audit.regions[A::Stationary]!=5 || audit.regions[A::Acceleration]!=10)
+            throw std::runtime_error("Uneven capture timing evidence");
+        if(observe(91,6).packed() || observe(131,6).packed() || audit.clock[A::Verified]!=1)
+            throw std::runtime_error("Clock probe accepted a reversal or stop");
+    }
     // Smooth nonperiodic detail moving at a gradient across the view.
     auto pan=[&](double t,double frame,bool wide,bool foreground) {
         for(int k=0;k<15;++k) {
@@ -522,11 +609,181 @@ static void check_slipstream() {
             if(camera.shifts[i]!=slipstream::Camera::encode(i<12?2.5f:6.f,0))
                 throw std::runtime_error("Camera depth velocity");
     }
+    // Two stepped layers can support their tips. No single-vector
+    // substitution or extrapolation through a missing patch is allowed.
+    {
+        slipstream::Camera depth;
+        depth.depth=true;
+        slipstream::Predictor input;
+        std::array<slipstream::Flow,15> votes{};
+        for(int i=5;i<15;i++) {
+            const bool fast=(i%5<2)!=(i>=10);
+            votes[i]={fast?12.f:5.f,0,true,fast};
+        }
+        if(depth.consensus(votes).support>=10 || depth.layer_mask(votes,votes)!=0x7fe0)
+            throw std::runtime_error("Stepped layer support");
+        auto broken=votes;
+        broken[7]={};
+        if(depth.layer_mask(broken,broken)&(3u<<10))
+            throw std::runtime_error("Layer crossed a missing match");
+        broken=votes;
+        broken[7].x=-5;
+        if(depth.layer_mask(votes,broken)&(3u<<10))
+            throw std::runtime_error("Layer crossed a prior reversal");
+        for(int frame=0;frame<5;++frame) {
+            for(int i=0;i<15;++i) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                auto pixel=[&](int step) {
+                    unsigned h=unsigned(x+256-step*frame+257*y+65537*i)*0x7feb352du;
+                    return uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+                };
+                input.current()[i][32*y+x]=pixel(int(votes[i].x));
+                depth.mid[input.index][i][32*y+x]=pixel(votes[i].wide?3:0);
+            }
+            auto p=depth.advance(input,10+33.*frame);
+            if(frame<2 && p.packed()) throw std::runtime_error("Premature layer prediction");
+            if(frame<2) continue;
+            if(!depth.used_layers || p.packed()!=0x2ffe0u || p.support!=10)
+                throw std::runtime_error("Layer acceptance");
+            for(int i=0;i<15;++i)
+                if(depth.shifts[i]!=depth.encode(.5f*votes[i].x,0))
+                    throw std::runtime_error("Layer velocity changed");
+        }
+        if(depth.advance(input,500).packed()) throw std::runtime_error("Stale layered motion");
+    }
+    // Learned speeds must survive a short occlusion without applying the
+    // hidden layer or inventing motion on the first sample of a crossing.
+    {
+        using Camera=slipstream::Camera;
+        Camera::Region region{};
+        slipstream::Flow slow{4,0,true,false},fast{12,0,true,true};
+        for(int k=0;k<3;++k) {
+            if(region.update(slow,false).valid || region.update(fast,false).valid)
+                throw std::runtime_error("Alternating layers must abstain");
+        }
+        if(!region.slow.hits || !region.fast.hits || region.slow.center.x!=4 || region.fast.center.x!=12)
+            throw std::runtime_error("History mixed foreground and background");
+        if(region.update(slow,false).valid || region.update(slow,false).x!=4)
+            throw std::runtime_error("Wrong layer on reappearance");
+        if(region.update({},false).valid || region.update({},true).valid ||
+           region.slow.hits || region.fast.hits)
+            throw std::runtime_error("Stationary patch must clear tracks");
+        for(int k=0;k<3;++k) region.update(slow,false);
+        if(region.update({-4,0,true,false},false).valid)
+            throw std::runtime_error("Reversal reused track");
+        for(int k=0;k<6;++k) region.update({},false);
+        if(region.slow.hits || region.fast.hits) throw std::runtime_error("Expired track");
+
+        Camera tracks;
+        tracks.tracking=true;
+        slipstream::MotionAudit stats;
+        slipstream::Predictor input;
+        for(int f=0;f<6;++f) {
+            for(int i=0;i<15;++i) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                auto pixel=[&](int step) {
+                    unsigned h=unsigned(x+256-step*f+257*y+65537*i)*0x7feb352du;
+                    return uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+                };
+                const bool fast=(i%5<2)!=(i>=10);
+                input.current()[i][32*y+x]=pixel(i<5?0:fast?12:5);
+                tracks.mid[input.index][i][32*y+x]=pixel(fast?3:0);
+            }
+            const auto p=tracks.advance(input,1+33.*f,&stats);
+            if(f<3 ? (tracks.used_layers || p.support>=10) : p.packed()!=0x2ffe0u)
+                throw std::runtime_error("Incorrect track motion at "+std::to_string(f)+" mask "+
+                    std::to_string(p.packed())+" base "+std::to_string(tracks.base_support)+
+                    " mature "+std::to_string(stats.tracks[slipstream::MotionAudit::Regions])+
+                    " reverse "+std::to_string(stats.tracks[slipstream::MotionAudit::Passed]));
+            if(f>=3) for(int i=5;i<15;++i)
+                if(tracks.shifts[i]!=Camera::encode((i%5<2)!=(i>=10)?6.f:2.5f,0))
+                    throw std::runtime_error("Cross-layer shift");
+        }
+        // Drop one reverse match from an otherwise supported ten-region
+        // field. The eligibility mask must change without erasing prior.
+        const auto saved=tracks.prior[7];
+        input.current()[7].fill(0);
+        if(!saved.valid || tracks.tracked(input,1-input.index,0,31,nullptr).packed() ||
+           !tracks.prior[7].agrees(saved,1,0))
+            throw std::runtime_error("Invalid tracked reverse support or damaged prior");
+        if(stats.tracks[slipstream::MotionAudit::Recovered]!=3 ||
+           tracks.advance(input,600,&stats).packed() || tracks.history[7].slow.hits)
+            throw std::runtime_error("Stale track");
+    }
+    // Same camera heading, varying parallax. Local velocity is never
+    // replaced by a layer mean. Reverse evidence at a disocclusion fails.
+    {
+        slipstream::Camera depth;
+        depth.depth=depth.parallax=true;
+        slipstream::Predictor input;
+        const int speed[]={0,0,0,0,0,2,5,8,3,7,6,3,5,8,2};
+        for(int frame=0;frame<=2;++frame) {
+            for(int i=0;i<15;++i) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                unsigned h=unsigned(x+256-speed[i]*frame+257*y+65537*i)*0x7feb352du;
+                input.current()[i][32*y+x]=uint8_t(((h^(h>>16))*0x846ca68bu)>>24);
+            }
+            auto p=depth.advance(input,10+frame*33.);
+            if(frame<2 && p.packed()) throw std::runtime_error("Parallax warmup");
+            if(frame==2 && (!depth.used_reverse || p.packed()!=0x2ffe0u || depth.inverse_valid!=10))
+                throw std::runtime_error("Parallax camera");
+        }
+        for(int i=0;i<15;++i) if(depth.shifts[i]!=depth.encode(.5f*speed[i],0))
+            throw std::runtime_error("Parallax projection");
+        auto prev=depth.prior;
+        input.frames[1][5].fill(0);
+        if(depth.layers(prev,prev,input,0,0).packed()) throw std::runtime_error("Invalid reverse support");
+        if(depth.heading(prev[5],{-3,0,true}) || depth.heading(prev[5],{2,1,true}))
+            throw std::runtime_error("Parallax unrelated motion");
+    }
+    // Half-steps rejected by the integer residual test. The top row
+    // is a stationary HUD. Both original and refined votes use one input.
+    camera={};
+    camera.refine=true;
+    for(int scale:{1,4,8}) for(int sign:{-1,1}) {
+        m.reset();
+        auto fractional_pan=[&](int frame,int phase,bool stripes=false) {
+            for(int k=0;k<15;++k) for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                const double u=x-(k<5 ? 0. : sign*3.5*phase);
+                const uint8_t v=uint8_t(std::lround(stripes ? 120+55*std::cos(u*1.57079632679) :
+                     120+43*std::sin(.89*u+.31*y)+26*std::cos(.16*u-.83*y)
+                         +19*std::sin(.41*u-.27*y+.15*k)+20*std::cos(.71*y+.37*u)));
+                int pos=32*y+x;
+                m.current()[k][pos]=scale==1 ? v : uint8_t(k<5 ? 40 : 50+phase*9);
+                camera.mid[m.index][k][pos]=scale==4 ? v : 0;
+                camera.coarse[m.index][k][pos]=scale==8 ? v : 0;
+            }
+            return camera.advance(m,1+33.*frame);
+        };
+        if(fractional_pan(0,0).packed() || fractional_pan(1,1).packed())
+            throw std::runtime_error("Fractional history");
+        auto p=fractional_pan(2,2);
+        if(p.mask!=0xffe0 || camera.base_support>=10)
+            throw std::runtime_error("Fractional motion or HUD "+std::to_string(scale)+" "+std::to_string(p.support)+" "+std::to_string(camera.base_support));
+        for(int k=5;k<15;++k)
+            if(camera.shifts[k]!=slipstream::Camera::encode(sign*1.75f*scale,0))
+                throw std::runtime_error("Fractional velocity");
+        if(fractional_pan(3,1).packed() || fractional_pan(4,1).packed() ||
+           fractional_pan(5,2,true).packed() || fractional_pan(6,3,true).packed() ||
+           fractional_pan(7,4,true).packed()) throw std::runtime_error("Fractional reversal, stop, cut or repeat");
+    }
     const double due=slipstream::deadline(0,.5,33.33,8.333);
     if(due<17 || due>19 || slipstream::deadline(0,10,16.67,8.333)>13)
         throw std::runtime_error("Slipstream scheduling");
     using Window=slipstream::DisplayWindow;
     using Reason=Window::Reason;
+    {
+        Window w;
+        w.period=1000./120; w.ticks=4; w.good=2;
+        for(bool fenced:{false,true}) for(int i=0;i<6;i++) {
+            w.fence_schedule(fenced ? 38 : 18);
+            w.steady=i;
+            if(w.prime_camera(33.33)!=(i==3 || (i==4 && fenced)) || w.prepare()!=(i>=3) || w.prime_camera(16.67))
+                throw std::runtime_error("History acquisition changed presentation");
+        }
+        w.steady=3;
+        w.pending=true;
+        if(w.prime_camera(33.33)) throw std::runtime_error("Prime under pressure");
+        w.pending=false; w.rest=1;
+        if(w.prime_camera(33.33)) throw std::runtime_error("Prime during rest");
+    }
     {
         using P=slipstream::PlacementGuard;
         P p;
@@ -704,6 +961,46 @@ static void check_slipstream() {
         if(std::abs(w.target(0,1,33.333,true,true)-1-1.42*w.period)>.001 ||
            w.target(0,1,33.333,true,true)>=w.target(0,1,33.333,true) ||
            w.reserve(3,2,21)) throw std::runtime_error("Loaded target needs real confirmation");
+        // The 120 Hz clock can delay a fill to a better phase, but only
+        // within one interval's slack and only on a fresh four-tick timeline.
+        {
+            slipstream::DisplayWindow p;
+            p.ticks=4;
+            p.period=1000./120;
+            auto wake=[&](double sync, double lead=1.25) {
+                return p.phase_target(99,100,117.75,sync,lead);
+            };
+            if(std::abs(wake(97)-120.75)>.001 || std::abs(wake(97,-.25)-122.25)>.001 ||
+               wake(0)!=117.75 || wake(20)!=117.75 || wake(101)!=117.75 ||
+               p.phase_target(95,100,117.75,97,1.25)!=117.75)
+                throw std::runtime_error("Unsafe Framewarp phase target");
+            p.steady=5;
+            p.good=3;
+            if(p.fence_schedule(18) || p.fence_schedule(29) || !p.fence_schedule(30) ||
+               !p.fence_schedule(26) || p.fence_schedule(25.9) || p.fence_schedule(29.9) ||
+               !p.fence_schedule(34) || p.fence_schedule(0) || p.fence_schedule(27))
+                throw std::runtime_error("Unexpected Framewarp pressure band");
+            if(std::abs(p.next_confirmation(100,103,97)-(97+p.period+.75))>.001 ||
+               p.next_confirmation(100,103,110) || p.next_confirmation(100,103,10))
+                throw std::runtime_error("Invalid DXGI confirmation phase");
+            p.seen=UINT32_MAX;
+            p.submitted(UINT32_MAX,66.67);
+            p.submitted(0,100.);
+            if(!p.reserve_protected(0,UINT32_MAX,109,33.33) ||
+               p.reserve_protected(0,UINT32_MAX-1,109,33.33) ||
+               p.reserve_protected(0,UINT32_MAX,118,33.33) ||
+               p.reserve_protected(0,UINT32_MAX,109,16.67) ||
+               p.reserve_protected(0,0,109,33.33))
+                throw std::runtime_error("Invalid protected reservation");
+            if(!p.protect_real(33.34) || p.protect_real(16.66) || p.protect_real(41.67))
+                throw std::runtime_error("Wrong real protection cadence");
+            p.pending=true;
+            if(p.protect_real(33.34)) throw std::runtime_error("Pending protection");
+            if(wake(97)!=117.75) throw std::runtime_error("Pending phase");
+            p.pending=false;
+            p.ticks=2;
+            if(wake(97)!=117.75) throw std::runtime_error("Changed two-tick phase");
+        }
         w.pending=true;
         if(plan(4000,26,33.333).state!=G::Recovery) throw std::runtime_error("Real draw pressure");
         w.pending=false;
@@ -789,7 +1086,41 @@ static void check_slipstream() {
         using P=slipstream::PlacementGuard;
         using Policy=G::DegradePolicy;
         constexpr double tick=1000./120;
-        for(Policy pol:{Policy::Taper,Policy::DirectCoast}) {
+        {
+            // A QPC sample can describe a later vblank. Handle counter wrap
+            // and fail closed on stale or future refresh estimates.
+            if(std::abs(Window::present_time(100,tick,0,0xffffffffu,105)-(100-tick))>1e-6 ||
+               Window::present_time(100,tick,1,2,104)!=0 ||
+               Window::present_time(100,tick,8,1,110)!=0)
+                throw std::runtime_error("Incorrect sampling refresh alignment");
+            Window w;
+            G g;
+            w.submitted(1,100);
+            w.observe(133,4*tick,tick,true,1,4,true,true,false,121);
+            if(!g.note_real_delay(w)) throw std::runtime_error("Lost late sample");
+            w.observe(166,4*tick,tick,true,1,4,true,true,false,121);
+            if(g.note_real_delay(w)) throw std::runtime_error("Double-counted stale feedback");
+            slipstream::Budget b;
+            w.reset();
+            w.rejoining=true; w.ticks=2; w.period=tick;
+            auto frame=[&](int i,double watts) {
+                w.good=w.steady=i;
+                return g.plan_degrade(b,w,1,watts,1000+i*10.,1001+i*10.,false,2*tick,15,Policy::Steady);
+            };
+            // Match the live ordering. The short half sets quiet=3 before
+            // the next plan, then each real draw consumes one interval.
+            b.observe(tick,15,tick,1,false,23);
+            for(int i=0;i<3;++i) {
+                auto step=frame(i,23);
+                if(!step.guides || step.allow_fill!=(i==2) || b.quiet!=3-i)
+                    throw std::runtime_error("Incorrect paired rejoin preparation");
+                b.observe(2*tick,15,tick,1,false,23);
+            }
+            if(frame(3,45).guides || frame(4,41).guides || frame(5,41).state==G::Power ||
+               frame(6,45).state!=G::Power)
+                throw std::runtime_error("Steady violated strict rearm ceiling");
+        }
+        for(Policy pol:{Policy::Taper,Policy::DirectCoast,Policy::Steady}) {
             G g;
             slipstream::Budget b;
             Window w;
@@ -961,13 +1292,16 @@ static void check_slipstream() {
     }
 }
 int main(int argc,char** argv) try {
-    const bool cost_only=argc==2 && std::string(argv[1])=="--ground-cost";
+    const bool real_cost=argc==2 && std::string(argv[1])=="--draw-cost";
+    const bool cost_only=real_cost || (argc==2 && std::string(argv[1])=="--ground-cost");
     check_slipstream();
     std::vector<BYTE> expected;
     if(!cost_only) {
     if (int rc=replay(false,expected)) return rc;
     puts("11on12 direct");
     if (int rc=replay(true,expected)) return rc;
+    puts("11on12 precomputed grid fit with direct ring");
+    if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,false,false,true)) return rc;
     puts("11on12 isolated render queue");
     if (int rc=replay(true,expected,true)) return rc;
     puts("11on12 compute proxy");
@@ -1416,13 +1750,19 @@ int main(int argc,char** argv) try {
             const auto camera=std::string("#define HEXEN_SLIP 1\n#define HEXEN_SLIP_CAMERA 1\n")+shader_src;
             auto cs=compile_custom(camera,"csProxy","cs_5_0",false,true,false);
             auto hold_cs=compile_custom("#define HEXEN_HOLD_MASK_CS 1\n#define HEXEN_SLIP_CAMERA 1\n"+shader_src,"csHoldMask","cs_5_0",false,false,false);
-            for(bool cubic:{false,true,true,false}) {
+            std::vector<BYTE> real_reference[2];
+            for(bool variant:{false,true,true,false}) {
+                const bool cubic=!real_cost && variant;
+                auto real_ps=real_cost ? compile_custom("#define HEXEN_DRAW_FIT 1\n"+shader_src,"ps","ps_5_0",false,true,false) : ComPtr<ID3DBlob>{};
                 auto ps=compile_custom((cubic?"#define HEXEN_GROUND_CUBIC 1\n":"")+camera,"ps","ps_5_0",false,true,false);
                 hexen::ProxyRouter::Stats stats;
                 Dx12Hybrid g(a.Get(),d.Get(),ctx.Get(),W,H,vs_a.Get(),ps_a.Get(),queue.Get(),
-                    false,false,cs.Get(),&stats,nullptr,320,192,384,224,big.Format,nullptr,
+                    false,false,cs.Get(),&stats,nullptr,320,192,384,224,big.Format,real_ps.Get(),
                     false,true,false,false,mid_a.Get(),cs.Get(),ps.Get(),hold_cs.Get());
                 g.slip=std::make_unique<Dx12Hybrid::Slip>();
+                g.time_real=real_cost;
+                auto trial=std::move(g.final_pso);
+                const auto standard=g.output_pso;
                 g.split_proxy=true;
                 ComPtr<IDXGISwapChain1> chain;
                 check(factory_dir->CreateSwapChainForComposition(g.queue.Get(),&big,nullptr,&chain),"ground swapchain");
@@ -1438,17 +1778,43 @@ int main(int argc,char** argv) try {
                     if(g.retired()<g.serial) throw std::runtime_error("Ground cost timeout");
                 };
                 std::vector<__fp16> edit(zero_grid.size(),__fp16(.04f)),guide(zero_grid.size(),__fp16(.35f));
+                if(real_cost) for(size_t i=0;i<guide.size()/4;i++) {
+                    guide[4*i+3]=__fp16((i/16)%23!=0 ? 1.f : 0.f);
+                    edit[4*i]=__fp16(float(int(i%73)-36)*.003f);
+                }
                 std::vector<double> times[8];
                 std::vector<BYTE> reference[2];
-                for(int n=0;n<288;n++) {
+                for(int n=0;n<(real_cost?576:288);n++) {
+                    // Alternate whole eight-frame sequences ABBA to balance DVFS
+                    // and ensure both pipelines see identical input transitions.
                     const int sample=n%8;
+                    const bool alternate=real_cost && ((n/8)%4==1 || (n/8)%4==2);
+                    if(real_cost) {
+                        g.output_pso=alternate ? trial : standard;
+                        g.draw_fit=alternate;
+                    }
                     ID3D11Texture2D* src_tex=(sample==6)?full_b.Get():full.Get();
                     Dx12Hybrid::Lease lease;
                     if(!g.begin(src_tex,0,0,&lease)) throw std::runtime_error("Ground cost checkout");
                     Settings params{W,H,W,H,0,1,white,0};
                     g.render(nullptr,params,Pose{},false,false,nullptr,nullptr,true);
-                    g.render(chain.Get(),params,Pose{0,0,1,1,0,0,1,0},true,true,edit.data(),guide.data(),false,nullptr,1);
+                    g.render(chain.Get(),params,Pose{0,0,1,1,0,0,1,real_cost?7:0},true,true,edit.data(),guide.data(),false,nullptr,1);
                     wait();
+                    if(real_cost) {
+                        // Query timestamps bracket only the real draw, before snapshot/readback.
+                        check(lease.release(),"Real cost lease");
+                        if(n<16 && (sample==5 || sample==6)) {
+                            auto& ref=real_reference[sample-5];
+                            if(ref.empty()) ref.assign(g.pixels,g.pixels+size_t(H)*g.stride);
+                            else for(UINT y=0;y<H;++y)
+                                if(std::memcmp(ref.data()+size_t(y)*g.stride,g.pixels+size_t(y)*g.stride,W*8))
+                                    throw std::runtime_error("Real draw changed HDR pixels");
+                        }
+                        UINT64 t[2]; std::memcpy(t,mapped,sizeof(t));
+                        if(!hz || t[1]<=t[0]) throw std::runtime_error("Invalid real clock");
+                        if(n>=64) times[alternate].push_back(1000.*(t[1]-t[0])/hz);
+                        continue;
+                    }
                     g.slip->field.shifts.fill(slipstream::Camera::encode(sample==0?2.f:2.5f,sample==2?.625f:0.f));
                     if(sample==3 || sample==5) for(int k=0;k<15;++k) if(k%5>=3)
                         g.slip->field.shifts[k]=slipstream::Camera::encode(6,0);
@@ -1472,6 +1838,15 @@ int main(int argc,char** argv) try {
                     UINT64 t[2]; std::memcpy(t,mapped,sizeof(t));
                     if(!hz || t[1]<=t[0]) throw std::runtime_error("Invalid draw clock");
                     if(n>=32) times[sample].push_back(1000.*(t[1]-t[0])/hz);
+                }
+                if(real_cost) {
+                    for(int arm=0;arm<2;arm++) {
+                        auto& v=times[arm];
+                        std::sort(v.begin(),v.end());
+                        std::printf("Real draw fit=%d n=%zu p50=%.4f p95=%.4f ms\n",
+                                    arm,v.size(),v[v.size()/2],v[(v.size()*95)/100]);
+                    }
+                    break;
                 }
                 for(int i=0;i<8;i++) {
                     auto& v=times[i];
@@ -1509,7 +1884,9 @@ int main(int argc,char** argv) try {
             };
             std::vector<__fp16> edit(zero_grid.size(),__fp16(.04f)),guide(zero_grid.size(),__fp16(.35f));
             for(size_t j=3;j<guide.size();j+=4) guide[j]=__fp16(1);
+            std::vector<BYTE> full_rows;
             for(int frame=0;frame<4;++frame) {
+                g.trim_proxy=!uma && frame>=2;
                 g.router.state=frame%2?hexen::ProxyRouter::State::Compute:hexen::ProxyRouter::State::Graphics;
                 Dx12Hybrid::Lease lease;
                 if(!g.begin(src_tex.Get(),ox,oy,&lease)) throw std::runtime_error("Slipstream checkout");
@@ -1522,6 +1899,16 @@ int main(int argc,char** argv) try {
                 for(UINT y=0;y<416;++y) for(UINT x=0;x<(y<192?320:384);++x)
                     if(std::memcmp(slot.mapped+y*g.compact_pitch+x*8,cs_bytes.data()+y*area_pitch+x*8,6))
                         throw std::runtime_error("Motion samples changed proxy RGB");
+                if(!uma) {
+                    if(frame==0) full_rows.assign(slot.mapped,slot.mapped+size_t(g.compact_pitch)*416);
+                    if(g.trim_proxy) for(UINT y=0;y<416;++y) {
+                        const size_t off=size_t(y)*g.compact_pitch;
+                        if(std::memcmp(full_rows.data()+off,slot.mapped+off,(y<192?320:384)*8))
+                            throw std::runtime_error("Trim changed active FP16 proxy or motion samples");
+                    }
+                }
+                if(g.trim_proxy && g.skipped_proxy_bytes!=uint64_t(frame-1)*96*1024)
+                    throw std::runtime_error("Wrong proxy padding count");
                 if(g.read_motion(slot,10+33*frame).packed()) throw std::runtime_error("Static fill");
                 std::vector<BYTE> original(g.pixels,g.pixels+size_t(g.stride)*crop_h);
                 const slipstream::Prediction pred{frame%2?-2:2,1,frame<2?0x7fffu:0x7fe0u,0};
@@ -1766,7 +2153,10 @@ int main(int argc,char** argv) try {
                 }
                 if (!final_mask || (final_mask & (1u << 10)))
                     throw std::runtime_error("HUD minimap patch did not veto tile 10 at pan=" + std::to_string(pan));
+                if(enable_hold && !g.can_hold()) throw std::runtime_error("Missing HUD reference");
                 g.fill(chain.Get(), *final_slot, final_mask | 0x8000u, enable_hold);
+                if(enable_hold && g.ring[g.slip->prev_real_slot].done!=g.serial)
+                    throw std::runtime_error("HUD reference retired before fill");
                 check(hold_lease.release(), "hud final lease");
                 retire();
 
