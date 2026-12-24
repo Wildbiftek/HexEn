@@ -99,8 +99,9 @@ class TestHighResAnd4KRef(unittest.TestCase):
         self.assertIn('"ref4k"', onboard_src)
         self.assertIn("dlss5_presetb_4k_ref", onboard_src)
         self.assertIn("dlss5_preseta_4k_ref", onboard_src)
-        # Preset A must default to "unified" (5-res parity) rather than "fast"
-        self.assertIn('args.profile or "unified"', onboard_src)
+        # V81 Preset A/B must default to "unified" (5-res parity) while V73 defaults to "fast"
+        self.assertIn('default_profile = "fast" if target_is_v73 else "unified"', onboard_src)
+        self.assertIn("args.profile or default_profile", onboard_src)
 
         res = subprocess.run(
             [sys.executable, "-m", "scripts.convert_dlss5_weights", "--help"],

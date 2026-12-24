@@ -45,6 +45,21 @@ int main() {
     d = gov.evaluate(15500.0, 41.0, 1, 15.0);
     assert(d.state == ThermalState::Warm && d.cap_frame_stride == 1);
 
+    // Snapdragon X (Hexagon V73) power bands: Warm >= 24 W, Hot >= 32 W on AC (15-32 W TDP envelope).
+    ThermalPacingGovernor gov_v73;
+    gov_v73.set_htp_arch(73u);
+    gov_v73.reset(0);
+    d = gov_v73.evaluate(1000.0, 19.0, 1, 22.0);
+    assert(d.state == ThermalState::Cool && d.want_duty_cycle);
+    d = gov_v73.evaluate(4500.0, 26.0, 1, 22.0);
+    assert(d.state == ThermalState::Warm && d.recommended_poll_us == 250);
+    gov_v73.evaluate(6000.0, 33.0, 1, 23.0);
+    d = gov_v73.evaluate(8000.0, 33.0, 1, 23.0);
+    assert(d.state == ThermalState::Hot && d.cap_frame_stride == 2);
+    gov_v73.evaluate(11500.0, 26.0, 1, 22.0);
+    d = gov_v73.evaluate(13500.0, 26.0, 1, 22.0);
+    assert(d.state == ThermalState::Warm);
+
     // Integer cadence gate: off by default, strict 1/2 parity when enabled,
     // idempotent across duplicate prepare->select checks on the same frame timestamp.
     ThermalCadenceGate gate;

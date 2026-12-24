@@ -40,8 +40,9 @@ struct LastNpuInput {
 // Select a fixed timeout once per preset. Explicit command line values
 // (including zero) and mixed-grid chains keep their original policy.
 inline uint32_t preset_poll_us(uint32_t base, bool use_defaults, bool short_320, bool same_grid_pair,
-                               bool staged_single_640 = false) {
+                               bool staged_single_640 = false, bool is_v73 = false) {
     if (!use_defaults) return base;
+    if (is_v73) return std::min(base, 250u);
     if (staged_single_640) return 250u;
     return short_320 && same_grid_pair ? 800u : base;
 }

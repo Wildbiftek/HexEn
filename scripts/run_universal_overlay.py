@@ -983,7 +983,7 @@ def main() -> int:
     else:
         default_thr = DEFAULT_THREADS.get(args.model, 8)
         n_cpus = os.cpu_count() or 8
-        threads = max(2, min(default_thr, n_cpus - 4)) if n_cpus <= 12 else default_thr
+        threads = max(2, min(default_thr, n_cpus // 2)) if n_cpus <= 12 else default_thr
 
     if not (cfg_dir / "context" / "context.bin").exists():
         arch_lbl = detect_host_htp_arch().upper()

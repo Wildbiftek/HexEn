@@ -11,7 +11,7 @@ show its current state. Hover over Output or Sync frame gen for the reason.
 |---|---|---|
 | CPU path | ARM64 NEON and FP16. No SVE or SME requirement. | Same player path. SVE2 and SME were exposed on the test machine. |
 | Example Adreno | [X Elite X1-85, DirectX 12](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Product-Brief-Snapdragon-X-Elite.pdf#page=2) | [X2-90, DirectX 12.2 Ultimate, Vulkan 1.4 and OpenCL 3.0](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3) |
-| Preset B startup | V73 bundle, 384 single pass, 1.75× Boost | V81 bundle, 640 single pass, 1.35× Boost |
+| Preset B startup | V73 bundle (`fast` 3-grid onboarding), 384 single pass, 1.75× Boost, 4–6 CPU threads, 250 µs FastRPC poll, 24/32 W AC thermal bands | V81 bundle, 640 single pass, 1.35× Boost, 8 CPU threads, 37/48 W AC thermal bands |
 | Preset A startup | 320 single pass, 1.75× Boost | 384 single pass, 1.35× Boost |
 | Manual Async, Local motion, Half+ | Native CPU warp, preview | Native warp. Optional V81 tile refinement with a matching local bundle and driver. |
 | Output | Compatible only in this profile | Auto, DX12, DX11 or Compatible if the Adreno checks pass. Otherwise Compatible only. |

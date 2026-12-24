@@ -352,6 +352,8 @@ static void npu_reuse_checks() {
     check(preset_poll_us(1000, true, false, false, true) == 250, "staged single pass");
     check(preset_poll_us(1000, false, false, false, true) == 1000, "staged explicit override");
     check(preset_poll_us(0, false, false, false, true) == 0, "staged interrupt override");
+    check(preset_poll_us(1000, true, false, false, false, true) == 250, "v73 default 250us poll");
+    check(preset_poll_us(1000, false, false, false, false, true) == 1000, "v73 explicit override");
 
     overlay_extras::LastNpuInput key{2, 42};
     std::vector<float> p(320 * 192 * 3, .25f), q(p);

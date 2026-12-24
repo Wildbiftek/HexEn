@@ -1378,7 +1378,7 @@ public:
         const bool staged_single = !pr.is_2x && !pr.is_tile_ref && pr.pass1_idx >= 0 &&
             unified_graphs.at(size_t(pr.pass1_idx)).short_poll_640;
         set_rpc_polling_us_fast(overlay_extras::preset_poll_us(cfg_poll_us, use_defaults, short_320, pair,
-                                                               staged_single));
+                                                               staged_single, detected_htp_arch == 73u));
     }
 
     bool set_rpc_polling_us_fast(uint32_t poll_us, double* out_call_us = nullptr, Qnn_ErrorHandle_t* out_rc = nullptr) {
@@ -8266,6 +8266,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         update_fallback_gop(model->hex, model->engine);
         overlay_extras::AutoPresetGovernor auto_gov;
         overlay_extras::ThermalPacingGovernor thermal_gov;
+        thermal_gov.set_htp_arch(model->hex.detected_htp_arch);
         overlay_extras::SyncThermalPacer sync_thermal_pacer;
         overlay_extras::ElasticSyncController elastic_ctrl;
         bool last_aligned_accept = true;
@@ -10903,9 +10904,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     has_valid_staging=false;
                                 }
 #ifdef HEXEN_ASYNC_VK
+#ifdef HEXEN_VK_APEX
+                                const bool vk_fmt_ok =
+                                    (want_hdr && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                                    (!want_hdr && td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+#else
+                                const bool vk_fmt_ok = want_hdr && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+#endif
                                 const bool eligible=st.vk_requested && !vk_failed && !use12 && !dx12 &&
-                                    policy==hexen::Output::Dx11 && exact && excluded && gpu_output &&
-                                    want_hdr && td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
+                                    policy==hexen::Output::Dx11 && exact && excluded && gpu_output && vk_fmt_ok;
                                 if(vk && (!eligible || !gpu || cw!=cur_w || ch!=cur_h ||
                                      !gpu->matches_layout(g1_w,g1_h,g2_w,g2_h,td.Format))) {
                                     gpu.reset();
@@ -10936,9 +10943,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_w=cw; cur_h=ch; staging_fmt=td.Format;
                                         model->engine.configure(cw,ch);
                                         st.vk_active=true;
+                                        auto vk_trial_cfg = st.vk_trial;
+#ifdef HEXEN_VK_APEX
+                                        vk_trial_cfg.fieldLazy = !want_hdr;
+#endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
-                                            st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,st.vk_trial);
+                                            st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
                                         vk->predictPresent=st.vk_predict_present;
                                         if(st.vk_refresh || st.vk_trial.warp) vk->refreshClock=[&](double& interval,double& remaining) {
                                             // DWM timing is desktop-wide. Do not extrapolate that

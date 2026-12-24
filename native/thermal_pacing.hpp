@@ -70,7 +70,27 @@ struct ThermalCadenceGate {
     }
 };
 
+struct ThermalPowerProfile {
+    double ac_warm_w = 37.0;
+    double ac_cool_w = 33.0;
+    double ac_hot_w = 48.0;
+    double ac_leave_hot_w = 43.0;
+    double bat_hot_w = 28.0;
+    double bat_leave_hot_w = 24.0;
+    double duty_qnn_max_ms = 17.5;
+
+    static constexpr ThermalPowerProfile for_htp_arch(uint32_t arch) {
+        if (arch == 73u) {
+            // Snapdragon X (1st-gen X1 Elite / X1 Plus / X1-26-100, Hexagon V73, 15-32 W TDP envelope).
+            return ThermalPowerProfile{24.0, 20.0, 32.0, 28.0, 18.0, 15.0, 28.0};
+        }
+        // Snapdragon X2 (Hexagon V81, 45-60 W TDP envelope).
+        return ThermalPowerProfile{37.0, 33.0, 48.0, 43.0, 28.0, 24.0, 17.5};
+    }
+};
+
 struct ThermalPacingGovernor {
+    ThermalPowerProfile power_profile = ThermalPowerProfile::for_htp_arch(81u);
     ThermalState state = ThermalState::Cool;
     double last_transition_ms = -1e9;
     int tracked_preset = -1;
@@ -80,6 +100,10 @@ struct ThermalPacingGovernor {
     int hot_streak = 0;
     int cool_streak = 0;
     bool duty_regressed = false;
+
+    void set_htp_arch(uint32_t arch) {
+        power_profile = ThermalPowerProfile::for_htp_arch(arch);
+    }
 
     void reset(int preset_idx = -1) {
         tracked_preset = preset_idx;
@@ -135,19 +159,19 @@ struct ThermalPacingGovernor {
         }
 
         const bool want_hot =
-            (has_watts && (on_battery ? (soc_watts >= 28.0) : (soc_watts >= 48.0))) ||
+            (has_watts && (on_battery ? (soc_watts >= power_profile.bat_hot_w) : (soc_watts >= power_profile.ac_hot_w))) ||
             (creep >= 1.18);
         const bool want_warm =
             want_hot || on_battery ||
-            (has_watts && soc_watts >= 37.0) ||
+            (has_watts && soc_watts >= power_profile.ac_warm_w) ||
             (creep >= 1.10);
 
         const bool can_leave_hot =
-            (!has_watts || soc_watts < (on_battery ? 24.0 : 43.0)) &&
+            (!has_watts || soc_watts < (on_battery ? power_profile.bat_leave_hot_w : power_profile.ac_leave_hot_w)) &&
             (creep < 1.10);
         const bool can_leave_warm =
             !on_battery &&
-            (!has_watts || soc_watts < 33.0) &&
+            (!has_watts || soc_watts < power_profile.ac_cool_w) &&
             (creep < 1.06);
 
         if (want_hot) {
@@ -200,7 +224,7 @@ struct ThermalPacingGovernor {
             d.recommended_poll_us = 250;
         } else {
             d.want_share_cpu = false;
-            d.want_duty_cycle = !duty_regressed && (last_qnn_ms > 0.1 && last_qnn_ms <= 17.5);
+            d.want_duty_cycle = !duty_regressed && (last_qnn_ms > 0.1 && last_qnn_ms <= power_profile.duty_qnn_max_ms);
             d.cap_npu_hz = 0.0;
             d.cap_frame_stride = 1;
             d.recommended_poll_us = -1;

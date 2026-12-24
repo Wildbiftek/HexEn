@@ -257,6 +257,8 @@ def main(argv: list[str] | None = None) -> int:
         avail=missing
         print("Importing new real-time models only. Existing model folders will be kept.",flush=True)
 
+    target_is_v73 = (args.htp_arch == "v73") or (args.htp_arch == "auto" and host_arch == "v73")
+    default_profile = "fast" if target_is_v73 else "unified"
     preset_choice = args.preset
     build_jobs: list[tuple[str, str]] = []
     if preset_choice == "auto":
@@ -269,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("  [4] Both real-time presets and Studio 4K still-image models")
             sel = input("Choose a number or press Enter for B: ").strip()
             if sel == "4" and not args.tray_import:
-                build_jobs = [("preset-b", args.profile or "unified"), ("preset-a", args.profile or "unified"),
+                build_jobs = [("preset-b", args.profile or default_profile), ("preset-a", args.profile or default_profile),
                               ("preset-b", "ref4k"), ("preset-a", "ref4k")]
             else:
                 preset_choice = {"2": "preset-a", "3": "both"}.get(sel, "preset-b")
@@ -282,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         if not presets_to_build:
             print(f"[HexEn] Requested preset '{preset_choice}' is not present in '{weights_path.name}' (found: {avail}).", file=sys.stderr)
             return 2
-        build_jobs = [(p, args.profile or "unified") for p in presets_to_build]
+        build_jobs = [(p, args.profile or default_profile) for p in presets_to_build]
     else:
         build_jobs = [(p, prof) for p, prof in build_jobs if p in avail]
 
@@ -344,8 +346,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Ready bundle: {d}", flush=True)
     primary = built_dirs[0]
     selection = f" --attention {args.attention}" if args.attention != "stock" else ""
-    print(f'\nLaunch with .\\HexEn.ps1 --config "{primary.relative_to(ROOT)}"{selection} --sync --threads 8',
-          flush=True)
+    if target_is_v73:
+        print(f'\nLaunch with .\\HexEn.ps1 --config "{primary.relative_to(ROOT)}"{selection} --threads 4',
+              flush=True)
+    else:
+        print(f'\nLaunch with .\\HexEn.ps1 --config "{primary.relative_to(ROOT)}"{selection} --sync --threads 8',
+              flush=True)
 
     if args.tray_import:
         return 0

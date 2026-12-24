@@ -80,6 +80,20 @@ class TrayOnboarding(unittest.TestCase):
             convert.assert_called_once()
             self.assertEqual((self.model/"context/context.bin").read_bytes(),b"original")
 
+    def test_v73_host_defaults_to_fast_profile(self):
+        captured = {}
+        def build(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            dest = Path(cmd[cmd.index("--output") + 1])
+            (dest / "context").mkdir(parents=True)
+            for name in ("session.json", "unified_manifest.json", "context/context.bin"):
+                (dest / name).write_bytes(b"v73")
+            return subprocess.CompletedProcess(cmd, 0)
+        with patch.object(onboard, "detect_host_htp_arch", return_value="v73"), \
+             patch.object(onboard.subprocess, "run", side_effect=build):
+            self.assertEqual(onboard.main(self.args), 0)
+        self.assertEqual(captured["cmd"][captured["cmd"].index("--profile") + 1], "fast")
+
     def test_icon_has_shell_sizes(self):
         raw=(overlay.NATIVE_DIR/"hexen.ico").read_bytes()
         zero,kind,count=struct.unpack_from("<HHH",raw)
