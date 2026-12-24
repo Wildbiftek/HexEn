@@ -58,7 +58,7 @@ int main(int argc,char** argv) {
         FeatureProfile x{73,true,false,true}, x2{81,true,true,true}, unknown{0,false,false,false};
         assert(x.initial_boost_index()==2 && x.initial_preset("preset-b")=="1x_384");
         assert(x.initial_preset("preset-a")=="1x_320");
-        assert(x2.initial_boost_index()==1 && x2.initial_preset("preset-b")=="2x_320_384");
+        assert(x2.initial_boost_index()==1 && x2.initial_preset("preset-b")=="1x_640");
         assert(x2.initial_preset("preset-a")=="1x_384" && x2.initial_preset("custom").empty());
         assert(unknown.initial_preset("preset-b")=="1x_384");
         assert(!x.sparse_motion() && !x.auto_output() && x.matches("v73") && !x.matches("v81"));
@@ -221,6 +221,23 @@ int main(int argc,char** argv) {
         assert(&predictor.apply(ref,old,w,h,75,74,next.data(),0,0)==&old);
         dx=21;
         assert(!hexen::RegionGuard::refine(ref.data(),current.data(),w,h,dx,dy));
+
+        // Continuous-scene detection and extended Async age curve (never blank on continuous pan spikes)
+        assert(hexen::is_continuous_scene(ref.data(), ref.data(), w, h));
+        // Translated same-scene frame stays continuous
+        std::vector<float> panned(ref.size(), 0.25f);
+        for (int y = 0; y < h; ++y)
+            for (int x = 18; x < w; ++x)
+                std::copy_n(ref.data() + 3 * (y * w + (x - 18)), 3, panned.data() + 3 * (y * w + x));
+        assert(hexen::is_continuous_scene(ref.data(), panned.data(), w, h));
+        // True scene cut (dark scene vs bright white menu) is rejected
+        std::vector<float> dark(ref.size(), 0.08f), bright(ref.size(), 0.88f);
+        assert(!hexen::is_continuous_scene(dark.data(), bright.data(), w, h));
+        assert(hexen::continuous_async_age_weight(110, 12, 8, 52, false, true, true) == 1.0f);
+        assert(hexen::continuous_async_age_weight(220, 40, 16, 20, false, true, true) == 0.72f);
+        assert(hexen::continuous_async_age_weight(220, 40, 16, 20, false, true, false) == 0.0f);
+        assert(hexen::continuous_async_age_weight(395, 40, 16, 20, false, true, true) > 0.30f);
+        assert(hexen::continuous_async_age_weight(460, 40, 16, 20, false, true, true) == 0.0f);
     }
     {
         using B=hexen::RefreshBudget;

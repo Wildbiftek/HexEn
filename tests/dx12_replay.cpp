@@ -2662,6 +2662,192 @@ int main(int argc,char** argv) try {
                                      " pix_diffs=" + std::to_string(pix_diffs));
         std::printf("wide8 check: nz_flow=%d mae_ship=%.6f mae_wide=%.6f flow_diffs=%zu pix_diffs=%zu\n",
                     nz_wide, mae_ship, mae_wide, flow_diffs, pix_diffs);
+
+        // Continuous Two-Band Async check (regional | 8 and regional | 16):
+        // Verify pan border pixels (left 16 cols with dx=+16) and detached mismatch tiles retain
+        // smooth broad ambient lighting instead of returning raw un-enhanced base pixels.
+        auto run_cont = [&](int reg_bits, float dx_shift, const std::vector<__fp16>& ed, const std::vector<__fp16>& gd) {
+            Dx12Hybrid g(a.Get(), d.Get(), ctx.Get(), w, h, vs_s.Get(), ps_s.Get(), queue.Get(),
+                         false, false, nullptr, nullptr, nullptr, 320, 192, 384, 224);
+            DXGI_SWAP_CHAIN_DESC1 sdsc{w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, FALSE, {1, 0},
+                                       DXGI_USAGE_RENDER_TARGET_OUTPUT, 3, DXGI_SCALING_STRETCH,
+                                       DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0};
+            ComPtr<IDXGISwapChain1> ch;
+            check(factory->CreateSwapChainForComposition(g.queue.Get(), &sdsc, nullptr, &ch), "cont chain");
+            Dx12Hybrid::Lease l;
+            if (!g.begin(tex1.Get(), 0, 0, &l)) throw std::runtime_error("cont begin");
+            g.render(ch.Get(), Settings{int(w), int(h), int(w), int(h), 0, 1, 2.0f, 0},
+                     Pose{dx_shift, 0, 1.35f, 1.0f, 0, 0, 1, reg_bits}, true, false,
+                     ed.data(), gd.data(), false, l.image.Get(), 1u);
+            check(l.release(), "cont lease");
+            auto until = GetTickCount64() + 3000;
+            while (g.retired() < g.serial && GetTickCount64() < until) Sleep(1);
+            if (g.retired() < g.serial) throw std::runtime_error("cont timeout");
+            std::vector<__fp16> pix(size_t(w) * h * 4);
+            for (UINT y = 0; y < h; ++y)
+                std::memcpy(pix.data() + size_t(y) * w * 4, g.pixels + size_t(y) * g.stride, w * 8);
+            return pix;
+        };
+        std::vector<__fp16> uniform_ed(size_t(384) * 224 * 4, __fp16(0.0f));
+        std::vector<__fp16> mismatch_gd(size_t(384) * 224 * 4, __fp16(0.0f));
+        for (size_t i = 0; i < size_t(384) * 224; ++i) {
+            uniform_ed[i * 4 + 0] = __fp16(0.12f);
+            uniform_ed[i * 4 + 1] = __fp16(0.10f);
+            uniform_ed[i * 4 + 2] = __fp16(0.08f);
+            mismatch_gd[i * 4 + 0] = __fp16(0.95f); // strong surface mismatch against dark tex1
+            mismatch_gd[i * 4 + 3] = __fp16(1.0f);
+        }
+        auto base_pix = run_cont(0, 0.0f, std::vector<__fp16>(uniform_ed.size(), __fp16(0.0f)), g1);
+        auto old_border = run_cont(1, 28.0f, uniform_ed, g1);
+        auto new_border = run_cont(1 | 8, 28.0f, uniform_ed, g1);
+        auto old_mismatch = run_cont(1, 0.0f, uniform_ed, mismatch_gd);
+        auto new_mismatch = run_cont(1 | 8, 0.0f, uniform_ed, mismatch_gd);
+        auto new_amb_only = run_cont(1 | 8 | 16, 0.0f, uniform_ed, g1);
+        // On left pan border (x=8, coord.x~20.2 - 28.0 = -7.8 < -0.5), legacy returns exact base (diff=0),
+        // while continuous (regional | 8) retains smooth broad ambient lighting.
+        const size_t bp = (size_t(h / 2) * w + 8) * 4;
+        const size_t mp = (size_t(h / 2) * w + w / 2) * 4;
+        const float old_b_diff = std::fabs(float(old_border[bp]) - float(base_pix[bp]));
+        const float new_b_diff = std::fabs(float(new_border[bp]) - float(base_pix[bp]));
+        const float old_m_diff = std::fabs(float(old_mismatch[mp]) - float(base_pix[mp]));
+        const float new_m_diff = std::fabs(float(new_mismatch[mp]) - float(base_pix[mp]));
+        const float new_a_diff = std::fabs(float(new_amb_only[mp]) - float(base_pix[mp]));
+        if (old_b_diff > 1e-4f || new_b_diff < 0.05f || old_m_diff > 1e-4f || new_m_diff < 0.05f || new_a_diff < 0.05f)
+            throw std::runtime_error("Continuous two-band Async check failed: old_b=" + std::to_string(old_b_diff) +
+                                     " new_b=" + std::to_string(new_b_diff) +
+                                     " old_m=" + std::to_string(old_m_diff) +
+                                     " new_m=" + std::to_string(new_m_diff) +
+                                     " new_a=" + std::to_string(new_a_diff));
+        std::printf("continuous two-band check: old_border=%.5f new_border=%.5f old_mismatch=%.5f new_mismatch=%.5f amb_only=%.5f\n",
+                    old_b_diff, new_b_diff, old_m_diff, new_m_diff, new_a_diff);
+
+        // 3. SDR (BGRA8_UNORM) Framewarp + HUD hold + Standalone action=0 GPU Frame Gen check
+        {
+            constexpr UINT sw = 960, sh = 540;
+            const std::string cam_src = "#define HEXEN_SLIP 1\n#define HEXEN_SLIP_CAMERA 1\n" + shader_src;
+            auto vs_fg = compile_custom(shader_src, "vs", "vs_5_0", false, true, false);
+            auto ps_fg = compile_custom(shader_src, "ps", "ps_5_0", false, true, false);
+            auto mid_fg = compile_custom(shader_src, "csAreaMid", "cs_5_0", false, true, false);
+            auto cs_fg = compile_custom(cam_src, "csProxy", "cs_5_0", false, true, false);
+            auto cam_ps_fg = compile_custom(cam_src, "ps", "ps_5_0", false, true, false);
+            auto hold_fg = compile_custom("#define HEXEN_HOLD_MASK_CS 1\n#define HEXEN_SLIP_CAMERA 1\n" + shader_src,
+                                          "csHoldMask", "cs_5_0", false, false, false);
+
+            Dx12Hybrid fg(a.Get(), d.Get(), ctx.Get(), sw, sh, vs_fg.Get(), ps_fg.Get(), queue.Get(),
+                          false, false, nullptr, nullptr, nullptr, 320, 192, 384, 224,
+                          DXGI_FORMAT_B8G8R8A8_UNORM, nullptr, false, false, false, false,
+                          mid_fg.Get(), cs_fg.Get(), cam_ps_fg.Get(), hold_fg.Get());
+            fg.slip = std::make_unique<Dx12Hybrid::Slip>();
+            fg.patches_only_readback = true;
+            fg.slip->field.tracking = true;
+            fg.slip->field.acceleration = true;
+            DXGI_SWAP_CHAIN_DESC1 sdsc{sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0},
+                                       DXGI_USAGE_RENDER_TARGET_OUTPUT, 3, DXGI_SCALING_STRETCH,
+                                       DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE, 0};
+            ComPtr<IDXGISwapChain1> ch;
+            check(factory->CreateSwapChainForComposition(fg.queue.Get(), &sdsc, nullptr, &ch), "sdr fg chain");
+
+            auto make_sdr = [&](float ox, float oy) {
+                std::vector<uint8_t> img(size_t(sw) * sh * 4);
+                for (UINT y = 0; y < sh; ++y) {
+                    for (UINT x = 0; x < sw; ++x) {
+                        const size_t k = (size_t(y) * sw + x) * 4;
+                        // Fixed HUD box (40..220, 30..70) that must NOT shift during camera pan
+                        const bool hud = (x >= 40 && x < 220 && y >= 30 && y < 70);
+                        if (hud) {
+                            const bool stripe = ((x + y) & 8) != 0;
+                            img[k + 0] = stripe ? 30 : 210;
+                            img[k + 1] = stripe ? 220 : 60;
+                            img[k + 2] = stripe ? 240 : 40;
+                            img[k + 3] = 255;
+                            continue;
+                        }
+                        const float sx = float(x) - ox, sy = float(y) - oy;
+                        const float v1 = 0.5f + 0.5f * std::sin(sx * 0.09f) * std::cos(sy * 0.08f);
+                        const float v2 = 0.5f + 0.5f * std::sin(sx * 0.21f + sy * 0.17f);
+                        const float v3 = 0.5f + 0.5f * std::cos(sx * 0.05f - sy * 0.13f);
+                        img[k + 0] = uint8_t(std::clamp(int(std::lround((0.12f + 0.72f * v1) * 255.0f)), 0, 255));
+                        img[k + 1] = uint8_t(std::clamp(int(std::lround((0.10f + 0.76f * v2) * 255.0f)), 0, 255));
+                        img[k + 2] = uint8_t(std::clamp(int(std::lround((0.14f + 0.70f * v3) * 255.0f)), 0, 255));
+                        img[k + 3] = 255;
+                    }
+                }
+                return img;
+            };
+            D3D11_TEXTURE2D_DESC td{sw, sh, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+                                    D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+            auto upload_sdr = [&](const std::vector<uint8_t>& buf) {
+                D3D11_SUBRESOURCE_DATA init{buf.data(), sw * 4u, 0};
+                ComPtr<ID3D11Texture2D> t;
+                check(d->CreateTexture2D(&td, &init, &t), "sdr fg tex");
+                return t;
+            };
+            // 3 real panning frames (+12, +4) px/frame + ground-truth half-step target (+30, +10)
+            const auto f0_b = make_sdr(0.f, 0.f);
+            const auto f1_b = make_sdr(12.f, 4.f);
+            const auto f2_b = make_sdr(24.f, 8.f);
+            const auto target_b = make_sdr(30.f, 10.f);
+            ComPtr<ID3D11Texture2D> t0 = upload_sdr(f0_b), t1 = upload_sdr(f1_b), t2 = upload_sdr(f2_b);
+
+            slipstream::Prediction pred{};
+            Dx12Hybrid::Lease lease2;
+            int slot2 = -1;
+            ID3D11Texture2D* seq[3] = {t0.Get(), t1.Get(), t2.Get()};
+            for (int f = 0; f < 3; ++f) {
+                Dx12Hybrid::Lease local_lease;
+                auto& use_lease = (f == 2) ? lease2 : local_lease;
+                if (!fg.begin(seq[f], 0, 0, &use_lease)) throw std::runtime_error("sdr fg begin");
+                const int si = fg.pending;
+                if (f == 2) slot2 = si;
+                fg.render(ch.Get(), Settings{int(sw), int(sh), int(sw), int(sh), 0, 0, 1.0f, 1},
+                          Pose{}, false, false, nullptr, nullptr, false);
+                auto until = GetTickCount64() + 3000;
+                while (fg.retired() < fg.ring[si].done && GetTickCount64() < until) Sleep(1);
+                if (fg.retired() < fg.ring[si].done) throw std::runtime_error("sdr fg real timeout");
+                pred = fg.read_motion(fg.ring[si], 100.0 + f * 33.333);
+                if (f < 2) check(use_lease.release(), "sdr fg release");
+            }
+            if (!pred.packed() || pred.support < 10)
+                throw std::runtime_error("SDR Framewarp failed to track pan: support=" + std::to_string(pred.support));
+
+            fg.fill(ch.Get(), fg.ring[slot2], pred.packed(), true);
+            auto until = GetTickCount64() + 3000;
+            while (fg.retired() < fg.ring[slot2].done && GetTickCount64() < until) Sleep(1);
+            if (fg.retired() < fg.ring[slot2].done) throw std::runtime_error("sdr fg fill timeout");
+            check(lease2.release(), "sdr fg release2");
+
+            double hold_err = 0.0, warp_err = 0.0;
+            size_t bg_cnt = 0, hud_moved = 0, hud_total = 0;
+            for (UINT y = 40; y < sh - 40; ++y) {
+                const uint8_t* row = fg.pixels + size_t(y) * fg.stride;
+                for (UINT x = 40; x < sw - 40; ++x) {
+                    const size_t k = (size_t(y) * sw + x) * 4;
+                    const bool hud = (x >= 48 && x < 212 && y >= 38 && y < 62);
+                    if (hud) {
+                        ++hud_total;
+                        int maxd = 0;
+                        for (int c = 0; c < 3; ++c)
+                            maxd = std::max(maxd, std::abs(int(row[x * 4 + c]) - int(f2_b[k + c])));
+                        if (maxd > 1) ++hud_moved;
+                    } else if (x >= 260) {
+                        for (int c = 0; c < 3; ++c) {
+                            hold_err += std::abs(int(f2_b[k + c]) - int(target_b[k + c]));
+                            warp_err += std::abs(int(row[x * 4 + c]) - int(target_b[k + c]));
+                        }
+                        ++bg_cnt;
+                    }
+                }
+            }
+            hold_err /= double(bg_cnt * 3);
+            warp_err /= double(bg_cnt * 3);
+            const double hud_pct = 100.0 * double(hud_moved) / double(std::max<size_t>(1, hud_total));
+            if (!(warp_err < hold_err * 0.45) || hud_pct > 0.0)
+                throw std::runtime_error("SDR Framewarp action=0 check failed: hold_err=" + std::to_string(hold_err) +
+                                         " warp_err=" + std::to_string(warp_err) +
+                                         " hud_moved_pct=" + std::to_string(hud_pct));
+            std::printf("sdr framewarp action=0 check: support=%u hold_mae=%.2f warp_mae=%.2f hud_moved=%.3f%%\n",
+                        pred.support, hold_err, warp_err, hud_pct);
+        }
     }
     return 0;
 } catch (const std::exception &ex) {

@@ -26,6 +26,62 @@ inline float hybrid_age_weight(double age, double guide_age, double period, doub
     return float(std::min(1., (limit-age)/std::min(16.,limit-base)));
 }
 
+// Distinguish a continuous camera pan/turn in the same scene from a true scene
+// cut (menu open, dialogue cut, teleport, fade to black) using interior mean RGB
+// and a coarse 16-bin luminance histogram (~20 us on 384x224).
+inline bool is_continuous_scene(const float* ref, const float* cur, int w, int h) {
+    if (!ref || !cur || w < 32 || h < 24) return false;
+    const int mx = std::max(1, w / 10);
+    const int my = std::max(1, h / 10);
+    const int sx = std::max(1, (w - 2 * mx) / 48);
+    const int sy = std::max(1, (h - 2 * my) / 28);
+    float sum_a[3]{}, sum_b[3]{};
+    uint32_t ha[16]{}, hb[16]{};
+    uint32_t count = 0;
+    for (int y = my; y < h - my; y += sy) {
+        const float* ra = ref + size_t(y) * size_t(w) * 3;
+        const float* rb = cur + size_t(y) * size_t(w) * 3;
+        for (int x = mx; x < w - mx; x += sx) {
+            const float* a = ra + size_t(x) * 3;
+            const float* b = rb + size_t(x) * 3;
+            const float la = 0.25f * a[0] + 0.50f * a[1] + 0.25f * a[2];
+            const float lb = 0.25f * b[0] + 0.50f * b[1] + 0.25f * b[2];
+            if (!std::isfinite(la) || !std::isfinite(lb)) return false;
+            sum_a[0] += a[0]; sum_a[1] += a[1]; sum_a[2] += a[2];
+            sum_b[0] += b[0]; sum_b[1] += b[1]; sum_b[2] += b[2];
+            ++ha[std::clamp(int(la * 15.999f), 0, 15)];
+            ++hb[std::clamp(int(lb * 15.999f), 0, 15)];
+            ++count;
+        }
+    }
+    if (count < 64) return false;
+    const float inv = 1.0f / float(count);
+    const float mean_l1 = std::fabs(sum_a[0] - sum_b[0]) * inv +
+                          std::fabs(sum_a[1] - sum_b[1]) * inv +
+                          std::fabs(sum_a[2] - sum_b[2]) * inv;
+    if (mean_l1 > 0.22f) return false;
+    float hist_l1 = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        hist_l1 += std::fabs(float(ha[i]) - float(hb[i])) * inv;
+    }
+    return hist_l1 < 0.48f;
+}
+
+// Continuous-scene Async age curve: preserves the exact hybrid_age_weight curve
+// within normal latency, and holds a smooth ambient floor through transient GPU
+// contention spikes (up to 450 ms) as long as the scene remains continuous.
+inline float continuous_async_age_weight(double age, double guide_age, double period, double work,
+                                         bool same_input, bool protected_motion, bool continuous_scene) {
+    const float base_w = hybrid_age_weight(age, guide_age, period, work, same_input, protected_motion);
+    if (base_w > 0.0f || !continuous_scene || !std::isfinite(age) || age < 0.0 ||
+        !std::isfinite(guide_age) || guide_age < 0.0 || guide_age > 240.0) {
+        return base_w;
+    }
+    if (age <= 340.0) return 0.72f;
+    if (age >= 450.0) return 0.0f;
+    return float(0.72 * (450.0 - age) / 110.0);
+}
+
 // Display-only scratch in guide coordinates. The estimator and the mask
 // never write to a published effect or advance neural history.
 class RegionGuard {

@@ -3,8 +3,9 @@
 Stages a clean, relocatable `dist/HexEn-Portable/` folder (and optional `.zip`) that any
 Snapdragon X2 Elite / X2 Elite Extreme Windows 11 ARM64 user or AI agent can copy into any
 working directory and run immediately:
-  - Prebuilt MIT native ARM64 executables in `bin/` (`universal_hexagon_overlay.exe` &
-    `teacher_v35_unified_bench.exe`) so end users do NOT need `llvm-mingw` or Windows SDK headers
+  - Prebuilt MIT native ARM64 executables (`HexEn.exe` windowed tray app at root plus
+    `bin/universal_hexagon_overlay.exe` & `bin/teacher_v35_unified_bench.exe`) so end users
+    do NOT need `llvm-mingw` or Windows SDK headers
   - Double-clickable `.cmd` + auto-bootstrapping `HexEn.ps1` launchers
   - `QUICKSTART.md` player manual + `AGENTS.md` technical runbook for AI coding agents
   - Strict post-stage audit guaranteeing ZERO proprietary NVIDIA weights/DLLs/bins and ZERO
@@ -75,6 +76,7 @@ README_ONLY_SHA256 = {
 }
 
 ALLOWED_EXES: frozenset[str] = frozenset({
+    "HexEn.exe",
     "bin/universal_hexagon_overlay.exe",
     "bin/teacher_v35_unified_bench.exe",
 })
@@ -306,8 +308,10 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
         probe_code = (
             "from pathlib import Path; "
             "from scripts import run_universal_overlay as ro, convert_dlss5_weights as cw; "
+            "p0 = ro.build_tray_exe(force=False); "
             "p1 = ro.build_overlay(force=False); "
             "p2 = cw.ensure_unified_compiler(Path('.'), force=False); "
+            "assert p0.resolve() == (Path.cwd() / 'HexEn.exe').resolve(), p0; "
             "assert p1.resolve() == (Path.cwd() / 'bin' / 'universal_hexagon_overlay.exe').resolve(), p1; "
             "assert p2.resolve() == (Path.cwd() / 'bin' / 'teacher_v35_unified_bench.exe').resolve(), p2; "
             "print('PREBUILT_OK')"
@@ -326,17 +330,21 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
                 f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
             )
         summary["prebuilt_bin_resolution"] = "ok"
-        # Exercise the native tray entry point from an unrelated directory with
+        # Exercise both native overlay entry points from an unrelated directory with
         # no external model or runtime path. A clean archive has no weights.
         with tempfile.TemporaryDirectory() as other:
             tray_env = {k: v for k, v in env.items() if k.upper() != "ADSP_LIBRARY_PATH"}
-            probe = subprocess.run(
-                [str(out_dir.resolve() / "bin/universal_hexagon_overlay.exe"), "--check-tray"],
-                cwd=other, env=tray_env, capture_output=True, timeout=30,
-            )
-            if probe.returncode != 1 or b"Import weights from the tray" not in probe.stderr:
-                raise RuntimeError("Clean native tray preflight did not request local weights")
-            summary["tray_first_run"] = "ok"
+            for key, rel_exe in (
+                ("tray_first_run", "bin/universal_hexagon_overlay.exe"),
+                ("tray_gui_first_run", "HexEn.exe"),
+            ):
+                probe = subprocess.run(
+                    [str(out_dir.resolve() / rel_exe), "--check-tray"],
+                    cwd=other, env=tray_env, capture_output=True, timeout=30,
+                )
+                if probe.returncode != 1 or b"Import weights from the tray" not in probe.stderr:
+                    raise RuntimeError(f"Clean native tray preflight ({rel_exe}) did not request local weights")
+                summary[key] = "ok"
 
     return summary
 
@@ -457,7 +465,7 @@ def stage_portable_dist(
             if p.is_file():
                 _copy_file(p, out_dir / "licenses" / p.relative_to(lic_root))
 
-    # 8. Prebuilt MIT native ARM64 binaries in bin/
+    # 8. Prebuilt MIT native ARM64 binaries (root HexEn.exe + bin/*.exe)
     build_info: dict | None = None
     if include_native_binaries:
         from nrprobe.dependency_check import _discover_clang_info, _discover_qairt_sdk_info
@@ -465,19 +473,23 @@ def stage_portable_dist(
         from scripts import run_universal_overlay as ro
 
         sdk_lib_dir = cw.discover_qnn_sdk(qnn_sdk)
+        tray_exe = ro.build_tray_exe(force=rebuild_native)
         overlay_exe = ro.build_overlay(force=rebuild_native)
         bench_exe = cw.ensure_unified_compiler(sdk_lib_dir, force=rebuild_native)
 
         bin_dir = out_dir / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
+        dst_tray = out_dir / "HexEn.exe"
         dst_overlay = bin_dir / "universal_hexagon_overlay.exe"
         dst_bench = bin_dir / "teacher_v35_unified_bench.exe"
+        _copy_file(tray_exe, dst_tray)
         _copy_file(overlay_exe, dst_overlay)
         _copy_file(bench_exe, dst_bench)
 
-        # Ensure bin/*.exe timestamps are >= copied native/* sources so portable launches never try to recompile
-        stamp = max(max_native_mtime, dst_overlay.stat().st_mtime, dst_bench.stat().st_mtime,
+        # Ensure prebuilt *.exe timestamps are >= copied native/* sources so portable launches never try to recompile
+        stamp = max(max_native_mtime, dst_tray.stat().st_mtime, dst_overlay.stat().st_mtime, dst_bench.stat().st_mtime,
                     (out_dir / "docs" / "images" / "hexen_logo_wordmark.png").stat().st_mtime) + 2.0
+        os.utime(dst_tray, (stamp, stamp))
         os.utime(dst_overlay, (stamp, stamp))
         os.utime(dst_bench, (stamp, stamp))
 
@@ -493,6 +505,10 @@ def stage_portable_dist(
             "zero_proprietary_assets": True,
             "source_sha256": _build_input_hashes(out_dir),
             "binaries": {
+                "HexEn.exe": {
+                    "bytes": dst_tray.stat().st_size,
+                    "sha256": _sha256_file(dst_tray),
+                },
                 "bin/universal_hexagon_overlay.exe": {
                     "bytes": dst_overlay.stat().st_size,
                     "sha256": _sha256_file(dst_overlay),

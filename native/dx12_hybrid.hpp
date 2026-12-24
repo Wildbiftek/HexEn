@@ -35,6 +35,7 @@ struct Dx12Hybrid {
     // Timed diagnostic only. Independent compact history never feeds a draw.
     std::unique_ptr<Slip> witness;
     bool trim_proxy=false;
+    bool patches_only_readback=false;
     uint64_t skipped_proxy_bytes=0;
     bool camera=false, camera_shadow=false, recover_motion=false, prime_motion=false;
     bool legacy_slots=false;
@@ -1146,7 +1147,11 @@ struct Dx12Hybrid {
             cmd->ResourceBarrier(1, &to_copy);
         }
         auto from = location(s.compact.Get()), to = location(s.read.Get(), compact_w, compact_h, compact_pitch);
-        if ((trim_proxy || resident_guide) && grid1_w > 0 && grid1_w < grid2_w && (!camera || grid1_w >= 160)) {
+        if (patches_only_readback && camera && compact_w >= 160 && compact_h >= 288) {
+            // Standalone Framewarp reads only the 160x288 multi-scale alpha patches (-71% readback bandwidth).
+            const D3D12_BOX patch_box{0, 0, 0, 160u, 288u, 1};
+            cmd->CopyTextureRegion(&to, 0, 0, 0, &from, &patch_box);
+        } else if ((trim_proxy || resident_guide) && grid1_w > 0 && grid1_w < grid2_w && (!camera || grid1_w >= 160)) {
             // CPU unpack reads only valid pixels; skip right-edge padding beside grid 1.
             const D3D12_BOX first{0, 0, 0, grid1_w, grid1_h, 1};
             const D3D12_BOX second{0, grid1_h, 0, grid2_w, compact_h, 1};

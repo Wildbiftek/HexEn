@@ -105,6 +105,7 @@ THIRD_PARTY_HEADERS = NATIVE_DIR / "third_party"
 OUT_DIR = ROOT / "results" / "universal_hexagon_overlay"
 EXE_PATH = OUT_DIR / "universal_hexagon_overlay.exe"
 PORTABLE_BIN_EXE = ROOT / "bin" / "universal_hexagon_overlay.exe"
+TRAY_EXE_PATH = ROOT / "HexEn.exe"
 
 MODEL_CONFIGS = {
     "unified": ROOT / "results" / "teacher_hexagon_v35" / "v35_unified_ladder",
@@ -406,6 +407,33 @@ def build_overlay(force: bool = False) -> Path:
     return target_exe
 
 
+def build_tray_exe(force: bool = False) -> Path:
+    """Build or reuse the root windowed HexEn.exe tray/desktop executable."""
+    target = TRAY_EXE_PATH
+    if target.is_symlink():
+        raise ValueError("Refusing to replace a linked executable.")
+    all_srcs_present = all(src.exists() for src in SOURCES)
+    if not force and target.is_file():
+        exe_mtime = target.stat().st_mtime
+        if (not all_srcs_present or all(src.stat().st_mtime <= exe_mtime for src in SOURCES)
+                or matches_portable_build(target, SOURCES)):
+            return target
+
+    compiler = _discover_compiler()
+    if not compiler.exists():
+        raise FileNotFoundError(
+            f"ARM64 clang++ not found (checked {compiler} and PATH). "
+            "Install llvm-mingw (ucrt-aarch64) or set HEXEN_CXX."
+        )
+    print(f"[build] Compiling {target.relative_to(ROOT)}...", flush=True)
+    with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+        image = Path(scratch) / "HexEn.exe"
+        compile_overlay_image(compiler, image, windowed=True)
+        publish_executable(image, target)
+    print("[build] Done.", flush=True)
+    return target
+
+
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [
         ("cbSize", wintypes.DWORD),
@@ -674,6 +702,10 @@ def main() -> int:
     ap.add_argument("--htp-motion",type=Path,help="Use a local V81 residual-motion bundle (experimental)")
     ap.add_argument("--frame-gen-only",action="store_true",
                     help="Standalone WGC frame generation. No model or QAIRT required.")
+    ap.add_argument("--frame-gen-mode",choices=("interpolate","warp"),default=None,
+                    help="Standalone frame-gen backend: interpolate (default CPU midpoint) or warp (zero-added-latency GPU DX12 Framewarp, HDR+SDR).")
+    ap.add_argument("--frame-gen-warp",action="store_true",
+                    help="Shorthand for --frame-gen-only --frame-gen-mode warp.")
     ap.add_argument("--sync-frame-gen",action=argparse.BooleanOptionalAction,default=None,
                     help="Experimental interpolation of finished Sync frames. Adds latency.")
     ap.add_argument("--sync-cadence", action="store_true",
@@ -857,13 +889,10 @@ def main() -> int:
         args.sync = True
 
     if args.build_tray:
-        target = ROOT / "HexEn.exe"
-        if target.is_symlink():
-            ap.error("Refusing to replace a linked executable.")
-        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
-            image = Path(scratch) / "HexEn.exe"
-            compile_overlay_image(COMPILER,image,windowed=True)
-            publish_executable(image, target)
+        try:
+            target = build_tray_exe(force=True)
+        except ValueError as exc:
+            ap.error(str(exc))
         print(f"[HexEn] Double-click {target} for tray mode.")
         return 0
 
@@ -878,12 +907,20 @@ def main() -> int:
         print_windows(wins)
         return 0
 
+    if args.frame_gen_warp:
+        args.frame_gen_only = True
+        args.frame_gen_mode = "warp"
+    if args.frame_gen_mode and not args.frame_gen_only:
+        ap.error("--frame-gen-mode requires --frame-gen-only")
+
     if args.frame_gen_only:
         if sum((args.active,args.monitor is not None,args.hwnd is not None,args.title is not None))>1:
             ap.error("Choose one frame-generation target")
         if (args.pid is not None or args.config or args.pick or args.sync_frame_gen or args.capture=="dxgi" or args.measure_energy
                 or args.self_test or args.effect_rate or args.effect_prediction or args.tray):
             ap.error("Standalone mode uses WGC. Select a title, window, active window or monitor.")
+        if args.frame_gen_mode == "warp" and args.htp_motion:
+            ap.error("--frame-gen-mode warp does not use --htp-motion")
         if args.session_seconds<0 or (args.session_log and args.session_seconds<=0):
             ap.error("Use --session-seconds with --session-log")
         if args.monitor is not None and args.monitor<0:
@@ -891,6 +928,8 @@ def main() -> int:
         if args.title is not None and not args.title.strip():
             ap.error("Provide a non-empty target title")
         cmd=[str(build_overlay(force=args.rebuild)),"--frame-gen-only"]
+        if args.frame_gen_mode == "warp":
+            cmd.extend(["--frame-gen-mode","warp"])
         if args.htp_motion:
             cmd.extend(["--htp-motion",str(args.htp_motion.resolve())])
         if args.start_off:

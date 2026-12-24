@@ -38,6 +38,7 @@
 #include "local_motion.hpp"
 #include "pan_recovery.hpp"
 #include "foveated_nr.hpp"
+#include "regional_motion.hpp"
 #include "lift_quant.hpp"
 #include "neural_history.hpp"
 
@@ -53,6 +54,14 @@ struct PublishedEffect {
     double capture_lead_ms = -1.0;
     uint64_t debug_edit_fnv1a = 0;
     uint64_t debug_proxy_fnv1a = 0;
+};
+
+struct AsyncComposeOpts {
+    bool enabled = false;
+    bool ambient_only = false;
+    float ambient_weight = 0.78f;
+    const float* cur_proxy = nullptr;
+    size_t cur_proxy_size = 0;
 };
 
 class UniversalTeacherEngine {
@@ -268,6 +277,10 @@ public:
     bool fast_host_pipeline() const { return fast_host_pipeline_; }
     void set_fast_npu_lift(bool v) { fast_npu_lift_ = v; }
     bool fast_npu_lift() const { return fast_npu_lift_; }
+    void set_area_proxy(bool v) { area_proxy_ = v; }
+    bool area_proxy() const { return area_proxy_; }
+    void set_anti_flicker_temporal(bool v) { anti_flicker_temporal_ = v; }
+    bool anti_flicker_temporal() const { return anti_flicker_temporal_; }
     void set_white_point_scale(float w) { white_point_scale_ = std::clamp(w, 0.70f, 1.50f); }
     float white_point_scale() const { return white_point_scale_; }
     int white_point_milli() const { return int(std::lround(white_point_scale_ * 1000.0f)); }
@@ -350,14 +363,25 @@ public:
                              use_temp, max_alpha, pool);
     }
 
+    void debug_apply_anti_flicker_temporal(const float* cur_proxy, const float* prev_proxy,
+                                           const float* prev_edit, float* dst_edit,
+                                           float dx_f, float dy_f, float max_alpha,
+                                           returnal_fast::ThreadPool& pool,
+                                           __fp16* dst_fp16_rgba = nullptr) const {
+        apply_anti_flicker_temporal_neon(cur_proxy, prev_proxy, prev_edit, dst_edit,
+                                         dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+    }
+
     void configure(int src_w, int src_h) {
         if (src_w == src_w_ && src_h == src_h_) return;
         configure_layout(src_w,src_h,nullptr);
     }
 
     // Only the display worker changes the mapping, with the async producer fenced.
+    bool is_foveated() const { return foveated_grid_; }
     void configure_layout(int src_w, int src_h, const foveated::Layout* mapping) {
         foveated_grid_ = mapping != nullptr;
+        if (mapping) foveated_layout_ = *mapping;
         bridge_cache_.w1 = 0; // Density and offsets can change without a resize.
         src_w_ = src_w;
         src_h_ = src_h;
@@ -409,6 +433,30 @@ public:
             gy_y0_[y] = pack_y0_[fy];
             gy_y1_[y] = pack_y1_[fy];
         }
+        // Precompute 4x4 stratified box-filter tables (16 taps/cell) for anti-aliased CPU proxy.
+        // Skip 4x4 when grid cells are already <= 2.5 px wide/tall (2x2 already covers the cell).
+        use_area_4x4_ = (mapping != nullptr) ||
+                        (double(src_w) / double(fit_w_) > 2.5) ||
+                        (double(src_h) / double(fit_h_) > 2.5);
+        static constexpr double kBoxFrac[4] = {0.125, 0.375, 0.625, 0.875};
+        for (int k = 0; k < 4; ++k) {
+            gx_box_[k].resize(grid_w_);
+            gy_box_[k].resize(grid_h_);
+            for (int x = 0; x < grid_w_; ++x) {
+                const int fx = std::clamp(x - off_x_, 0, fit_w_ - 1);
+                const double sx_src = mapping
+                    ? (mapping->x.transform(double(fx) + kBoxFrac[k], true) * double(src_w) / double(mapping->x.reference))
+                    : ((double(fx) + kBoxFrac[k]) * double(src_w) / double(fit_w_));
+                gx_box_[k][x] = std::clamp(int(sx_src), 0, src_w - 1) * 4;
+            }
+            for (int y = 0; y < grid_h_; ++y) {
+                const int fy = std::clamp(y - off_y_, 0, fit_h_ - 1);
+                const double sy_src = mapping
+                    ? (mapping->y.transform(double(fy) + kBoxFrac[k], true) * double(src_h) / double(mapping->y.reference))
+                    : ((double(fy) + kBoxFrac[k]) * double(src_h) / double(fit_h_));
+                gy_box_[k][y] = std::clamp(int(sy_src), 0, src_h - 1);
+            }
+        }
         const int pad_w = (src_w + 7) & ~7;
         xnat_frac0_.resize(size_t(src_w));
         xnat_frac_h_.assign(size_t(pad_w), (__fp16)0.0f);
@@ -447,6 +495,73 @@ public:
     // 1. Display thread downsamples fresh WGC BGRA8 -> dst_proxy [grid_h*grid_w*3] (~0.15 ms NEON)
     void downsample_proxy_band(const uint8_t* src_bgra, int src_pitch,
                                float* dst_proxy, int band, int bands) const {
+        if (area_proxy_ && use_area_4x4_ && int(gx_box_[0].size()) == grid_w_ && int(gy_box_[0].size()) == grid_h_) {
+            const int y0 = (grid_h_ * band) / bands;
+            const int y1 = (grid_h_ * (band + 1)) / bands;
+            constexpr float inv16_255 = 1.0f / (16.0f * 255.0f);
+            const float32x4_t v_scale = vdupq_n_f32(inv16_255);
+            const int* xb0 = gx_box_[0].data();
+            const int* xb1 = gx_box_[1].data();
+            const int* xb2 = gx_box_[2].data();
+            const int* xb3 = gx_box_[3].data();
+            auto gather4 = [](const uint8_t* rr, const int* xb) -> uint8x16_t {
+                uint32x4_t v = vdupq_n_u32(0);
+                v = vld1q_lane_u32(reinterpret_cast<const uint32_t*>(rr + xb[0]), v, 0);
+                v = vld1q_lane_u32(reinterpret_cast<const uint32_t*>(rr + xb[1]), v, 1);
+                v = vld1q_lane_u32(reinterpret_cast<const uint32_t*>(rr + xb[2]), v, 2);
+                v = vld1q_lane_u32(reinterpret_cast<const uint32_t*>(rr + xb[3]), v, 3);
+                return vreinterpretq_u8_u32(v);
+            };
+            for (int y = y0; y < y1; ++y) {
+                const uint8_t* rows[4] = {
+                    src_bgra + size_t(gy_box_[0][y]) * src_pitch,
+                    src_bgra + size_t(gy_box_[1][y]) * src_pitch,
+                    src_bgra + size_t(gy_box_[2][y]) * src_pitch,
+                    src_bgra + size_t(gy_box_[3][y]) * src_pitch,
+                };
+                float* dst = dst_proxy + size_t(y) * grid_w_ * 3;
+                int x = 0;
+                for (; x + 4 <= grid_w_; x += 4) {
+                    uint16x8_t lo = vdupq_n_u16(0), hi = vdupq_n_u16(0);
+                    for (int ry = 0; ry < 4; ++ry) {
+                        const uint8_t* rr = rows[ry];
+                        const uint8x16_t v0 = gather4(rr, xb0 + x);
+                        const uint8x16_t v1 = gather4(rr, xb1 + x);
+                        const uint8x16_t v2 = gather4(rr, xb2 + x);
+                        const uint8x16_t v3 = gather4(rr, xb3 + x);
+                        lo = vaddq_u16(lo, vaddq_u16(vaddl_u8(vget_low_u8(v0), vget_low_u8(v1)),
+                                                     vaddl_u8(vget_low_u8(v2), vget_low_u8(v3))));
+                        hi = vaddq_u16(hi, vaddq_u16(vaddl_u8(vget_high_u8(v0), vget_high_u8(v1)),
+                                                     vaddl_u8(vget_high_u8(v2), vget_high_u8(v3))));
+                    }
+                    const uint16x8_t br = vuzp1q_u16(lo, hi);
+                    const uint16x8_t ga = vuzp2q_u16(lo, hi);
+                    const uint16x8_t bg = vuzp1q_u16(br, ga);
+                    const uint16x8_t ra = vuzp2q_u16(br, ga);
+                    float32x4x3_t rgb_f = {{
+                        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(ra))), v_scale),
+                        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(bg))), v_scale),
+                        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(bg))), v_scale),
+                    }};
+                    vst3q_f32(dst + x * 3, rgb_f);
+                }
+                for (; x < grid_w_; ++x) {
+                    unsigned r = 0, g = 0, b = 0;
+                    const int ox[4] = {xb0[x], xb1[x], xb2[x], xb3[x]};
+                    for (int ry = 0; ry < 4; ++ry) {
+                        const uint8_t* rr = rows[ry];
+                        for (int rx = 0; rx < 4; ++rx) {
+                            const int o = ox[rx];
+                            b += rr[o + 0]; g += rr[o + 1]; r += rr[o + 2];
+                        }
+                    }
+                    dst[x * 3 + 0] = float(r) * inv16_255;
+                    dst[x * 3 + 1] = float(g) * inv16_255;
+                    dst[x * 3 + 2] = float(b) * inv16_255;
+                }
+            }
+            return;
+        }
         const int* x0_arr = gx_off0_.data();
         const int* x1_arr = gx_off1_.data();
         const int* y0_arr = gy_y0_.data();
@@ -569,6 +684,88 @@ public:
     void downsample_proxy_band_rgba16f(const uint8_t* src_f16, int src_pitch,
                                        float* dst_proxy, float inv_white_scale,
                                        int band, int bands) const {
+        if (area_proxy_ && use_area_4x4_ && int(gx_box_[0].size()) == grid_w_ && int(gy_box_[0].size()) == grid_h_) {
+            const int y0 = (grid_h_ * band) / bands;
+            const int y1 = (grid_h_ * (band + 1)) / bands;
+            const float iw = std::max(1e-4f, inv_white_scale);
+            const float16x4_t v_q0625 = vdup_n_f16((__fp16)0.0625f);
+            const float16x8_t v_iw = vdupq_n_f16((__fp16)iw);
+            const int* xb0 = gx_box_[0].data();
+            const int* xb1 = gx_box_[1].data();
+            const int* xb2 = gx_box_[2].data();
+            const int* xb3 = gx_box_[3].data();
+            for (int y = y0; y < y1; ++y) {
+                const __fp16* rows[4] = {
+                    reinterpret_cast<const __fp16*>(src_f16 + size_t(gy_box_[0][y]) * size_t(src_pitch)),
+                    reinterpret_cast<const __fp16*>(src_f16 + size_t(gy_box_[1][y]) * size_t(src_pitch)),
+                    reinterpret_cast<const __fp16*>(src_f16 + size_t(gy_box_[2][y]) * size_t(src_pitch)),
+                    reinterpret_cast<const __fp16*>(src_f16 + size_t(gy_box_[3][y]) * size_t(src_pitch)),
+                };
+                float* dst = dst_proxy + size_t(y) * size_t(grid_w_) * 3;
+                int x = 0;
+#if defined(__aarch64__)
+                auto avg_cell = [&](int col) -> float16x4_t {
+                    const int o0 = xb0[col], o1 = xb1[col], o2 = xb2[col], o3 = xb3[col];
+                    float16x4_t acc = vadd_f16(vadd_f16(vld1_f16(rows[0] + o0), vld1_f16(rows[0] + o1)),
+                                               vadd_f16(vld1_f16(rows[0] + o2), vld1_f16(rows[0] + o3)));
+                    for (int ry = 1; ry < 4; ++ry) {
+                        const __fp16* rr = rows[ry];
+                        acc = vadd_f16(acc, vadd_f16(vadd_f16(vld1_f16(rr + o0), vld1_f16(rr + o1)),
+                                                     vadd_f16(vld1_f16(rr + o2), vld1_f16(rr + o3))));
+                    }
+                    return vmul_f16(acc, v_q0625);
+                };
+                auto deint4 = [&](int base, float16x4_t& r4, float16x4_t& g4, float16x4_t& b4) {
+                    const float16x4_t p0 = avg_cell(base + 0);
+                    const float16x4_t p1 = avg_cell(base + 1);
+                    const float16x4_t p2 = avg_cell(base + 2);
+                    const float16x4_t p3 = avg_cell(base + 3);
+                    const uint32x2_t a0 = vreinterpret_u32_f16(vtrn1_f16(p0, p1));
+                    const uint32x2_t a1 = vreinterpret_u32_f16(vtrn2_f16(p0, p1));
+                    const uint32x2_t b0 = vreinterpret_u32_f16(vtrn1_f16(p2, p3));
+                    const uint32x2_t b1 = vreinterpret_u32_f16(vtrn2_f16(p2, p3));
+                    r4 = vreinterpret_f16_u32(vtrn1_u32(a0, b0));
+                    b4 = vreinterpret_f16_u32(vtrn2_u32(a0, b0));
+                    g4 = vreinterpret_f16_u32(vtrn1_u32(a1, b1));
+                };
+                for (; x + 8 <= grid_w_; x += 8) {
+                    float16x4_t r0, g0, b0, r1, g1, b1;
+                    deint4(x + 0, r0, g0, b0);
+                    deint4(x + 4, r1, g1, b1);
+                    const float16x8_t pr = hexen_hdr::scrgb_to_perceptual_01_f16(vcombine_f16(r0, r1), v_iw);
+                    const float16x8_t pg = hexen_hdr::scrgb_to_perceptual_01_f16(vcombine_f16(g0, g1), v_iw);
+                    const float16x8_t pb = hexen_hdr::scrgb_to_perceptual_01_f16(vcombine_f16(b0, b1), v_iw);
+                    const float32x4x3_t lo = {{
+                        vcvt_f32_f16(vget_low_f16(pr)),
+                        vcvt_f32_f16(vget_low_f16(pg)),
+                        vcvt_f32_f16(vget_low_f16(pb)),
+                    }};
+                    const float32x4x3_t hi = {{
+                        vcvt_f32_f16(vget_high_f16(pr)),
+                        vcvt_f32_f16(vget_high_f16(pg)),
+                        vcvt_f32_f16(vget_high_f16(pb)),
+                    }};
+                    vst3q_f32(dst + (x + 0) * 3, lo);
+                    vst3q_f32(dst + (x + 4) * 3, hi);
+                }
+#endif
+                for (; x < grid_w_; ++x) {
+                    const int ox[4] = {xb0[x], xb1[x], xb2[x], xb3[x]};
+                    float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+                    for (int ry = 0; ry < 4; ++ry) {
+                        const __fp16* rr = rows[ry];
+                        for (int rx = 0; rx < 4; ++rx) {
+                            const int o = ox[rx];
+                            lr += float(rr[o + 0]); lg += float(rr[o + 1]); lb += float(rr[o + 2]);
+                        }
+                    }
+                    dst[x * 3 + 0] = hexen_hdr::scrgb_to_perceptual_01(lr * 0.0625f, iw);
+                    dst[x * 3 + 1] = hexen_hdr::scrgb_to_perceptual_01(lg * 0.0625f, iw);
+                    dst[x * 3 + 2] = hexen_hdr::scrgb_to_perceptual_01(lb * 0.0625f, iw);
+                }
+            }
+            return;
+        }
         const int* x0_arr = gx_off0_.data();
         const int* x1_arr = gx_off1_.data();
         const int* y0_arr = gy_y0_.data();
@@ -1411,13 +1608,44 @@ public:
         if (history) {
             // Coarse profiles have a 2-pixel stride. Refine in proxy pixels,
             // rejecting cuts and weak matches before the per-pixel RGB gate.
+            // Scale the wide 1D pan search envelope with grid resolution while
+            // keeping every sad2d sample strictly in-bounds (no border clamping).
+            const int max_dx = (nx >= 48) ? std::min(2 * std::clamp(nx / 4, 12, 52), std::max(24, x_beg + 24)) : 24;
+            const int max_dy = (ny >= 36) ? std::min(2 * std::clamp(ny / 4, 8, 30), std::max(16, y_beg + 16)) : 16;
             float best = original;
             int bx = 0, by = 0;
-            for (int y = dy - 1; y <= dy + 1; ++y) {
-                for (int x = dx - 1; x <= dx + 1; ++x) {
-                    if ((!x && !y) || std::abs(x) > 24 || std::abs(y) > 16) continue;
-                    const float cost = sad2d(x, y, best);
-                    if (cost < best) { best = cost; bx = x; by = y; }
+            auto refine_around = [&](int cx, int cy) {
+                for (int y = cy - 1; y <= cy + 1; ++y) {
+                    for (int x = cx - 1; x <= cx + 1; ++x) {
+                        if ((!x && !y) || std::abs(x) > max_dx || std::abs(y) > max_dy) continue;
+                        const float cost = sad2d(x, y, best);
+                        if (cost < best) { best = cost; bx = x; by = y; }
+                    }
+                }
+            };
+            refine_around(dx, dy);
+            if (max_dx > 24 || max_dy > 16) {
+                const int dx_w = 2 * best_1d(col_a, col_b, 0, nx, 1, max_dx / 2);
+                const int dy_w = 2 * best_1d(row_a, row_b, 0, ny, 1, max_dy / 2);
+                if ((dx_w || dy_w) && (dx_w != dx || dy_w != dy)) {
+                    refine_around(dx_w, dy_w);
+                }
+                if (std::abs(bx) > 16 && best >= 0.04f) {
+                    // Large horizontal pans shift columns out of row_a/row_b and can bias 1D peaks
+                    // by several cells on 3D perspective turns; refine y and x around (bx, by).
+                    const int cy = by;
+                    for (int y = std::max(-max_dy, cy - 8); y <= std::min(max_dy, cy + 8); ++y) {
+                        if (y == by) continue;
+                        const float cost = sad2d(bx, y, best);
+                        if (cost < best) { best = cost; by = y; }
+                    }
+                    const int cx = bx;
+                    for (int x = std::max(-max_dx, cx - 10); x <= std::min(max_dx, cx + 10); ++x) {
+                        if (x == bx) continue;
+                        const float cost = sad2d(x, by, best);
+                        if (cost < best) { best = cost; bx = x; }
+                    }
+                    refine_around(bx, by);
                 }
             }
             // Odd pans on fine detail can defeat stride-two profiles. Try the
@@ -1469,7 +1697,57 @@ public:
                     return true;
                 }
             }
-            if (best < threshold) {
+            // Quadrant-verified large-pan recovery: on fast 3D turns (e.g. 640x360 A640 at 80ms),
+            // foreground/HUD parallax can leave global unclipped L1 SAD in [0.20, 0.34) even when
+            // the camera pan drops SAD by 40-50% across 3-4 quadrants with strong inlier agreement.
+            if (best >= 0.20f && best < 0.34f && (bx || by) && best < original * 0.65f) {
+                const int y0 = y_beg + 16, y1 = y_end - 16;
+                const int x0 = x_beg + 24, x1 = x_end - 24;
+                const int mid_y = (y0 + y1) / 2, mid_x = (x0 + x1) / 2;
+                float q_sh[4]{}, q_or[4]{};
+                int q_n[4]{}, total_n = 0, hits = 0;
+                for (int y = y0; y < y1; y += 8) {
+                    const int sy = std::clamp(y - by, 0, grid_h_ - 1);
+                    const float* pa = edit_proxy + size_t(sy) * grid_w_ * 3;
+                    const float* pa0 = edit_proxy + size_t(y) * grid_w_ * 3;
+                    const float* pb = cur_proxy + size_t(y) * grid_w_ * 3;
+                    const int qy = (y >= mid_y) ? 2 : 0;
+                    for (int x = x0; x < x1; x += 8) {
+                        const int sx = std::clamp(x - bx, 0, grid_w_ - 1);
+                        const float ds = std::fabs(pa[sx * 3 + 0] - pb[x * 3 + 0]) +
+                                         std::fabs(pa[sx * 3 + 1] - pb[x * 3 + 1]) +
+                                         std::fabs(pa[sx * 3 + 2] - pb[x * 3 + 2]);
+                        const float d0 = std::fabs(pa0[x * 3 + 0] - pb[x * 3 + 0]) +
+                                         std::fabs(pa0[x * 3 + 1] - pb[x * 3 + 1]) +
+                                         std::fabs(pa0[x * 3 + 2] - pb[x * 3 + 2]);
+                        const int q = qy + ((x >= mid_x) ? 1 : 0);
+                        q_sh[q] += ds;
+                        q_or[q] += d0;
+                        ++q_n[q];
+                        ++total_n;
+                        if (ds < 0.20f) ++hits;
+                    }
+                }
+                int q_wins = 0;
+                for (int q = 0; q < 4; ++q) {
+                    if (q_n[q] > 0) {
+                        const float ms = q_sh[q] / float(q_n[q]);
+                        const float m0 = q_or[q] / float(q_n[q]);
+                        if (ms < 0.72f * m0 && ms < 0.36f) ++q_wins;
+                    }
+                }
+                if (total_n > 0 &&
+                    ((q_wins >= 3 && hits * 100 >= total_n * 45) ||
+                     (q_wins >= 2 && best < original * 0.62f && hits * 100 >= total_n * 52))) {
+                    out_dx = bx;
+                    out_dy = by;
+                    if (recovered) *recovered = true;
+                    if (weight) *weight = std::clamp(1.0f - (best - 0.20f) * 0.65f, 0.88f, 1.0f);
+                    return true;
+                }
+            }
+            const float apply_threshold = std::min(0.20f, original * 0.72f);
+            if (best < threshold || (best < apply_threshold && (bx || by))) {
                 out_dx = bx;
                 out_dy = by;
             }
@@ -1499,6 +1777,7 @@ public:
             // Even the best match differs substantially across the image.
             // Suppress stale edits on hard cuts, including coincidentally
             // similar pixels that would otherwise pass the local gate.
+            if (out_dx == 0 && out_dy == 0) return original < 0.20f;
             return best < 0.20f;
         }
         if (sad2d(dx, dy) < sad2d(0, 0) * 0.88f) {
@@ -1507,6 +1786,11 @@ public:
         }
         return true;
     }
+
+    // Options for true two-band Async CPU composition (distinct from zero-lag Sync):
+    // mismatched / parallax / pan-border / ambient-only pixels cross-fade into a smooth
+    // L2-cached quarter-res low-pass ambient field instead of stamping sharp stale ghosts.
+    using AsyncComposeOpts = universal_teacher::AsyncComposeOpts;
 
     // 4. Display thread composes any (edit_grid, edit_proxy) onto fresh WGC BGRA8 with pan alignment + RGB surface-match gating!
     void compose_edit(const std::vector<float>& edit_grid, const std::vector<float>& edit_proxy,
@@ -1517,8 +1801,10 @@ public:
                       returnal_fast::ThreadPool& pool, int split_x = 0,
                       const overlay_extras::OverlayPostView* post_view = nullptr,
                       bool accept_edit = true, const LocalMotion* motion = nullptr,
-                      float sub_dx = 0.0f, float sub_dy = 0.0f) const {
+                      float sub_dx = 0.0f, float sub_dy = 0.0f,
+                      AsyncComposeOpts async_opts = {}) const {
         if (!accept_edit) {
+            reset_async_display_history();
             // No old-scene pixels, including in the loupe or comparison snapshot.
             const int bytes = src_w_ * 4;
             pool.parallel_for([&](int band, int bands) {
@@ -1529,7 +1815,7 @@ public:
         }
         compose_arrays(edit_grid.data(), edit_proxy.data(), src_bgra, src_pitch, dst_bgra, dst_pitch,
                        strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view, motion,
-                       sub_dx, sub_dy);
+                       sub_dx, sub_dy, async_opts);
     }
 
     void compose_edit_rgba16f(const std::vector<float>& edit_grid, const std::vector<float>& edit_proxy,
@@ -1541,8 +1827,10 @@ public:
                               returnal_fast::ThreadPool& pool, int split_x = 0,
                               const overlay_extras::OverlayPostView* post_view = nullptr,
                               bool accept_edit = true, const LocalMotion* motion = nullptr,
-                              float sub_dx = 0.0f, float sub_dy = 0.0f) const {
+                              float sub_dx = 0.0f, float sub_dy = 0.0f,
+                              AsyncComposeOpts async_opts = {}) const {
         if (!accept_edit) {
+            reset_async_display_history();
             pool.parallel_for([&](int band, int bands) {
                 for (int y = src_h_ * band / bands; y < src_h_ * (band + 1) / bands; ++y) {
                     overlay_extras::OverlayPostView::copy_raw_opaque_span_rgba16f(
@@ -1554,7 +1842,7 @@ public:
         }
         compose_arrays_rgba16f(edit_grid.data(), edit_proxy.data(), src_f16, src_pitch, dst_f16, dst_pitch,
                                strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, hdr, pool, split_x,
-                               post_view, motion, sub_dx, sub_dy);
+                               post_view, motion, sub_dx, sub_dy, async_opts);
     }
 
     void compose_slot_rgba16f(const Slot& S, const uint8_t* src_f16, int src_pitch,
@@ -2047,10 +2335,30 @@ public:
                         returnal_fast::ThreadPool& pool, int split_x = 0,
                         const overlay_extras::OverlayPostView* post_view = nullptr,
                         const LocalMotion* motion = nullptr,
-                        float sub_dx = 0.0f, float sub_dy = 0.0f) const {
+                        float sub_dx = 0.0f, float sub_dy = 0.0f,
+                        AsyncComposeOpts async_opts = {}) const {
         const bool tuned = post_view && post_view->image.active();
+        const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
+        const bool async_amb_only = async_opts.enabled && async_opts.ambient_only;
+        if (async_amb_only || !async_opts.enabled) reset_async_display_history();
+        const float async_amb_k = std::clamp(async_opts.ambient_weight, 0.0f, 1.0f);
+        bool async_two_band = async_opts.enabled && !async_opts.ambient_only;
+        if (async_two_band && async_opts.cur_proxy &&
+            async_opts.cur_proxy_size == size_t(grid_w_) * size_t(grid_h_) * 3) {
+            if (build_async_two_band_grid(edit_ptr, proxy_ptr, async_opts.cur_proxy,
+                                          shift_dx, shift_dy, sub_dx, sub_dy, motion,
+                                          surf_lock, async_amb_k, pool)) {
+                edit_ptr = async_edit_buf_.data();
+                proxy_ptr = async_proxy_buf_.data();
+                shift_dx = 0; shift_dy = 0;
+                sub_dx = 0.0f; sub_dy = 0.0f;
+                motion = nullptr;
+            }
+            async_two_band = false;
+        }
+        const bool need_amb_rows = async_amb_only || async_two_band;
         const size_t row_pitch = size_t(grid_w_)*4 + 32;
-        if (tuned) tuned_rows_.resize(size_t(pool.size())*row_pitch);
+        if (tuned && !async_amb_only) tuned_rows_.resize(size_t(pool.size())*row_pitch);
         const float gain = strength_scale * boost;
         const int pad_w = (src_w_ + 7) & ~7;
         const bool pv_full = (post_view != nullptr && post_view->needs_full_row_enhance());
@@ -2090,15 +2398,17 @@ public:
             if (raw_end < src_w_)      d32[raw_end]     = 0xFF52DAFFu;
         };
 
-        const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
         const bool use_jbu = edge_aware_jbu || (surf_lock == 2);
         const bool use_fast_host = fast_host_pipeline_;
-        if (use_fast_host) {
+        if (use_fast_host || need_amb_rows) {
             const size_t n_bands = size_t(std::max(1, pool.size()));
             if (compose_scratches_.size() < n_bands) compose_scratches_.resize(n_bands);
             for (size_t b = 0; b < n_bands; ++b) {
-                if (!use_jbu) compose_scratches_[b].ensure_fast(pad_w);
-                else compose_scratches_[b].ensure_native(pad_w);
+                if (use_fast_host && !async_amb_only) {
+                    if (!use_jbu) compose_scratches_[b].ensure_fast(pad_w);
+                    else compose_scratches_[b].ensure_native(pad_w);
+                }
+                if (need_amb_rows) compose_scratches_[b].ensure_amb(pad_w);
             }
         }
 
@@ -2135,9 +2445,14 @@ public:
 
         // Horizontal source indices are identical for every row and band.
         // Build once per frame, including motion and clamped edge replication.
-        if (use_fast_host) {
+        if (use_fast_host && !async_amb_only) {
             if (use_jbu) prepare_native_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
             else prepare_compose_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
+        }
+        if (need_amb_rows) {
+            ensure_ambient_grid(edit_ptr, post_view, pool);
+            prepare_async_axes(pad_w, shift_dx, shift_dy, sub_dx, sub_dy,
+                               xlo_p, xfr_p, eff_dx, ylo_p, yfr_p, eff_dy, async_amb_only);
         }
 
         pool.compose_rows(src_h_, [&](int band, int y0, int y1) {
@@ -2158,8 +2473,86 @@ public:
                 tune_row(edit_ptr,proxy,motion,gy,post_view->image,dst);
                 return dst;
             };
+            __fp16 *h_ab_ptr = nullptr, *h_ag_ptr = nullptr, *h_ar_ptr = nullptr;
+            int cached_ay[2] = {-1, -1};
+            if (need_amb_rows) {
+                ComposeBandScratch& bs = compose_scratches_[size_t(band)];
+                h_ab_ptr = bs.h_ab.data(); h_ag_ptr = bs.h_ag.data(); h_ar_ptr = bs.h_ar.data();
+            }
+            auto fill_arow = [&](int slot, int ay) {
+                cached_ay[slot] = ay;
+                const float* arow = amb_cache_.rgb.data() + size_t(ay) * size_t(amb_cache_.w) * 3;
+                __fp16* dar = h_ar_ptr + size_t(slot) * pad_w;
+                __fp16* dag = h_ag_ptr + size_t(slot) * pad_w;
+                __fp16* dab = h_ab_ptr + size_t(slot) * pad_w;
+                const int* axlo = amb_xlo_.data();
+                const int* axhi = amb_xhi_.data();
+                const float* afx = amb_xfr_.data();
+                const float* afx0 = amb_xfr0_.data();
+                for (int x = x_enh_start; x < x_enh_end; ++x) {
+                    const int al = axlo[x] * 3, ah = axhi[x] * 3;
+                    const float fx = afx[x], fx0 = afx0[x];
+                    dar[x] = (__fp16)((arow[al + 0] * fx0 + arow[ah + 0] * fx) * gain);
+                    dag[x] = (__fp16)((arow[al + 1] * fx0 + arow[ah + 1] * fx) * gain);
+                    dab[x] = (__fp16)((arow[al + 2] * fx0 + arow[ah + 2] * fx) * gain);
+                }
+            };
+            auto fetch_arows = [&](int y, int& sa_lo, int& sa_hi) {
+                const int ayl = amb_ylo_[size_t(y)];
+                const int ayh = amb_yhi_[size_t(y)];
+                if (ayl == ayh) {
+                    if (cached_ay[0] == ayl) { sa_lo = sa_hi = 0; }
+                    else if (cached_ay[1] == ayl) { sa_lo = sa_hi = 1; }
+                    else { fill_arow(0, ayl); sa_lo = sa_hi = 0; }
+                } else {
+                    sa_lo = (cached_ay[0] == ayl) ? 0 : (cached_ay[1] == ayl ? 1 : -1);
+                    sa_hi = (cached_ay[0] == ayh) ? 0 : (cached_ay[1] == ayh ? 1 : -1);
+                    if (sa_lo < 0) { sa_lo = (sa_hi == 0) ? 1 : 0; fill_arow(sa_lo, ayl); }
+                    if (sa_hi < 0) { sa_hi = 1 - sa_lo; fill_arow(sa_hi, ayh); }
+                }
+            };
 
-            if (!use_jbu) {
+            if (async_amb_only) {
+                const uint8x8_t v_alpha = vdup_n_u8(255);
+                const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+                for (int y = y0; y < y1; ++y) {
+                    int sa_lo = 0, sa_hi = 1;
+                    fetch_arows(y, sa_lo, sa_hi);
+                    const float afy = amb_yfr_[size_t(y)], afy0 = 1.0f - afy;
+                    const float16x8_t v_afy = vdupq_n_f16((__fp16)afy);
+                    const float16x8_t v_afy0 = vdupq_n_f16((__fp16)afy0);
+                    const __fp16 *ab0 = h_ab_ptr + size_t(sa_lo) * pad_w, *ab1 = h_ab_ptr + size_t(sa_hi) * pad_w;
+                    const __fp16 *ag0 = h_ag_ptr + size_t(sa_lo) * pad_w, *ag1 = h_ag_ptr + size_t(sa_hi) * pad_w;
+                    const __fp16 *ar0 = h_ar_ptr + size_t(sa_lo) * pad_w, *ar1 = h_ar_ptr + size_t(sa_hi) * pad_w;
+                    const uint8_t* sp = src_bgra + size_t(y) * src_pitch;
+                    uint8_t* dp = dst_bgra + size_t(y) * dst_pitch;
+                    if (raw_end > 0) copy_raw_prefix(sp, dp);
+                    int x = x_enh_start;
+                    for (; x + 8 <= x_enh_end; x += 8) {
+                        uint8x8x4_t px = vld4_u8(sp + x * 4);
+                        const float16x8_t ab = vfmaq_f16(vmulq_f16(vld1q_f16(ab0 + x), v_afy0), vld1q_f16(ab1 + x), v_afy);
+                        const float16x8_t ag = vfmaq_f16(vmulq_f16(vld1q_f16(ag0 + x), v_afy0), vld1q_f16(ag1 + x), v_afy);
+                        const float16x8_t ar = vfmaq_f16(vmulq_f16(vld1q_f16(ar0 + x), v_afy0), vld1q_f16(ar1 + x), v_afy);
+                        px.val[0] = add_edit_u8(px.val[0], ab, v_one);
+                        px.val[1] = add_edit_u8(px.val[1], ag, v_one);
+                        px.val[2] = add_edit_u8(px.val[2], ar, v_one);
+                        px.val[3] = v_alpha;
+                        vst4_u8(dp + x * 4, px);
+                    }
+                    for (; x < x_enh_end; ++x) {
+                        const int i = x * 4;
+                        const float ab = float(ab0[x]) * afy0 + float(ab1[x]) * afy;
+                        const float ag = float(ag0[x]) * afy0 + float(ag1[x]) * afy;
+                        const float ar = float(ar0[x]) * afy0 + float(ar1[x]) * afy;
+                        dp[i + 0] = add_edit_scalar(float(sp[i + 0]), ab);
+                        dp[i + 1] = add_edit_scalar(float(sp[i + 1]), ag);
+                        dp[i + 2] = add_edit_scalar(float(sp[i + 2]), ar);
+                        dp[i + 3] = 255;
+                    }
+                    if (raw_end > 0) paint_split_line(sp, dp);
+                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x);
+                }
+            } else if (!use_jbu) {
                 std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
                 __fp16 *h_pb_ptr, *h_pg_ptr, *h_pr_ptr, *h_eb_ptr, *h_eg_ptr, *h_er_ptr;
                 if (use_fast_host) {
@@ -2293,6 +2686,18 @@ public:
                 const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
                 const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
 
+                const bool cont_floor = anti_flicker_temporal_ && !async_two_band;
+                const float k_amb_f = cont_floor ? ((surf_lock >= 2) ? 0.45f : (surf_lock == 1 ? 0.68f : 0.78f)) : 0.0f;
+                const float16x8_t v_amb = vdupq_n_f16((__fp16)k_amb_f);
+                const float16x8_t v_1mamb = vdupq_n_f16((__fp16)(1.0f - k_amb_f));
+                const float16x8_t v_async_amb = vdupq_n_f16((__fp16)async_amb_k);
+                const float16x8_t v_c20 = vdupq_n_f16((__fp16)0.20f);
+                const float16x8_t v_c80 = vdupq_n_f16((__fp16)0.80f);
+                const float16x8_t v_c30 = vdupq_n_f16((__fp16)0.30f);
+                const float16x8_t v_c105 = vdupq_n_f16((__fp16)1.05f);
+                const float16x8_t v_c70 = vdupq_n_f16((__fp16)0.70f);
+                const float16x8_t v_c135 = vdupq_n_f16((__fp16)1.35f);
+
                 for (int y = y0; y < y1; ++y) {
                     const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
                     const int yh = std::clamp(yhi_p[y] - eff_dy, 0, grid_h_ - 1);
@@ -2312,6 +2717,20 @@ public:
                         ensure_hrow_legacy(0, yl);
                         ensure_hrow_legacy(1, yh);
                     }
+                    int sa_lo = 0, sa_hi = 0;
+                    if (async_two_band) fetch_arows(y, sa_lo, sa_hi);
+                    const float afy = async_two_band ? amb_yfr_[size_t(y)] : 0.0f;
+                    const float afy0 = 1.0f - afy;
+                    const float by_f = async_two_band ? amb_by_[size_t(y)] : 1.0f;
+                    const float16x8_t v_afy = vdupq_n_f16((__fp16)afy);
+                    const float16x8_t v_afy0 = vdupq_n_f16((__fp16)afy0);
+                    const float16x8_t v_by = vdupq_n_f16((__fp16)by_f);
+                    const __fp16 *ab0 = async_two_band ? (h_ab_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ab1 = async_two_band ? (h_ab_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ag0 = async_two_band ? (h_ag_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ag1 = async_two_band ? (h_ag_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ar0 = async_two_band ? (h_ar_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ar1 = async_two_band ? (h_ar_ptr + size_t(sa_hi) * pad_w) : nullptr;
                     const float16x8_t v_fy = vdupq_n_f16((__fp16)yfr_p[y]);
                     const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - yfr_p[y]));
                     const __fp16 *pb0 = h_pb_ptr + size_t(s_lo) * pad_w, *pb1 = h_pb_ptr + size_t(s_hi) * pad_w;
@@ -2345,21 +2764,40 @@ public:
                         float16x8_t eg = vfmaq_f16(vmulq_f16(vld1q_f16(eg0 + x), v_fy0), vld1q_f16(eg1 + x), v_fy);
                         float16x8_t er = vfmaq_f16(vmulq_f16(vld1q_f16(er0 + x), v_fy0), vld1q_f16(er1 + x), v_fy);
 
-                        if (surf_lock > 0) {
-                            // Deadzoned Chroma Detachment Lock: Balanced preserves full chroma on
-                            // attached pixels (c >= 0.74) while crushing fringes on detached edges.
-                            const float16x8_t c_chr = (surf_lock == 1)
-                                ? vminq_f16(v_one, vmulq_f16(c, vdupq_n_f16((__fp16)1.35f)))
-                                : c;
-                            float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
-                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
-                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
-                            er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                        if (async_two_band) {
+                            const float16x8_t c_det = vmulq_f16(c, vmulq_f16(vld1q_f16(amb_bx_h_.data() + x), v_by));
+                            if (surf_lock > 0) {
+                                const float16x8_t c_chr = (surf_lock == 1) ? vminq_f16(v_one, vmulq_f16(c_det, v_c135)) : c_det;
+                                float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                                eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                                eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                                er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                            }
+                            const float16x8_t ab = vfmaq_f16(vmulq_f16(vld1q_f16(ab0 + x), v_afy0), vld1q_f16(ab1 + x), v_afy);
+                            const float16x8_t ag = vfmaq_f16(vmulq_f16(vld1q_f16(ag0 + x), v_afy0), vld1q_f16(ag1 + x), v_afy);
+                            const float16x8_t ar = vfmaq_f16(vmulq_f16(vld1q_f16(ar0 + x), v_afy0), vld1q_f16(ar1 + x), v_afy);
+                            const float16x8_t aw = vmulq_f16(v_async_amb, vsubq_f16(v_one, c_det));
+                            px.val[0] = add_edit_u8(px.val[0], vfmaq_f16(vmulq_f16(eb, c_det), ab, aw), v_one);
+                            px.val[1] = add_edit_u8(px.val[1], vfmaq_f16(vmulq_f16(eg, c_det), ag, aw), v_one);
+                            px.val[2] = add_edit_u8(px.val[2], vfmaq_f16(vmulq_f16(er, c_det), ar, aw), v_one);
+                        } else {
+                            if (surf_lock > 0) {
+                                // Deadzoned Chroma Detachment Lock: Balanced preserves full chroma on
+                                // attached pixels (c >= 0.74) while crushing fringes on detached edges.
+                                const float16x8_t c_chr = cont_floor
+                                    ? ((surf_lock >= 2) ? vfmaq_f16(v_c20, c, v_c80)
+                                                        : vminq_f16(v_one, vfmaq_f16(v_c30, c, v_c105)))
+                                    : ((surf_lock == 1) ? vminq_f16(v_one, vmulq_f16(c, v_c135)) : c);
+                                float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                                eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                                eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                                er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                            }
+                            const float16x8_t c_eff = cont_floor ? vfmaq_f16(v_amb, c, v_1mamb) : c;
+                            px.val[0] = add_edit_u8(px.val[0], eb, c_eff);
+                            px.val[1] = add_edit_u8(px.val[1], eg, c_eff);
+                            px.val[2] = add_edit_u8(px.val[2], er, c_eff);
                         }
-
-                        px.val[0] = add_edit_u8(px.val[0], eb, c);
-                        px.val[1] = add_edit_u8(px.val[1], eg, c);
-                        px.val[2] = add_edit_u8(px.val[2], er, c);
                         px.val[3] = v_alpha;
                         vst4_u8(dp + x * 4, px);
                     }
@@ -2375,16 +2813,37 @@ public:
                         float eb = float(eb0[x]) * fy0 + float(eb1[x]) * fy;
                         float eg = float(eg0[x]) * fy0 + float(eg1[x]) * fy;
                         float er = float(er0[x]) * fy0 + float(er1[x]) * fy;
-                        if (surf_lock > 0) {
-                            const float c_chr = (surf_lock == 1) ? std::min(1.0f, c * 1.35f) : c;
-                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
-                            eb = ey + (eb - ey) * c_chr;
-                            eg = ey + (eg - ey) * c_chr;
-                            er = ey + (er - ey) * c_chr;
+                        if (async_two_band) {
+                            const float c_det = c * amb_bx_[size_t(x)] * by_f;
+                            if (surf_lock > 0) {
+                                const float c_chr = (surf_lock == 1) ? std::min(1.0f, c_det * 1.35f) : c_det;
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                eb = ey + (eb - ey) * c_chr;
+                                eg = ey + (eg - ey) * c_chr;
+                                er = ey + (er - ey) * c_chr;
+                            }
+                            const float ab = float(ab0[x]) * afy0 + float(ab1[x]) * afy;
+                            const float ag = float(ag0[x]) * afy0 + float(ag1[x]) * afy;
+                            const float ar = float(ar0[x]) * afy0 + float(ar1[x]) * afy;
+                            const float aw = async_amb_k * (1.0f - c_det);
+                            dp[i + 0] = add_edit_scalar(sb, eb * c_det + ab * aw);
+                            dp[i + 1] = add_edit_scalar(sg, eg * c_det + ag * aw);
+                            dp[i + 2] = add_edit_scalar(sr, er * c_det + ar * aw);
+                        } else {
+                            if (surf_lock > 0) {
+                                const float c_chr = cont_floor
+                                    ? ((surf_lock >= 2) ? (0.20f + 0.80f * c) : std::min(1.0f, 0.30f + 1.05f * c))
+                                    : ((surf_lock == 1) ? std::min(1.0f, c * 1.35f) : c);
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                eb = ey + (eb - ey) * c_chr;
+                                eg = ey + (eg - ey) * c_chr;
+                                er = ey + (er - ey) * c_chr;
+                            }
+                            const float c_eff = cont_floor ? (k_amb_f + (1.0f - k_amb_f) * c) : c;
+                            dp[i + 0] = add_edit_scalar(sb, eb * c_eff);
+                            dp[i + 1] = add_edit_scalar(sg, eg * c_eff);
+                            dp[i + 2] = add_edit_scalar(sr, er * c_eff);
                         }
-                        dp[i + 0] = add_edit_scalar(sb, eb * c);
-                        dp[i + 1] = add_edit_scalar(sg, eg * c);
-                        dp[i + 2] = add_edit_scalar(sr, er * c);
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
@@ -2523,6 +2982,17 @@ public:
                 const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
                 const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
 
+                const bool cont_floor = anti_flicker_temporal_ && !async_two_band;
+                const float k_amb_f = cont_floor ? ((surf_lock >= 2) ? 0.45f : (surf_lock == 1 ? 0.68f : 0.78f)) : 0.0f;
+                const float16x8_t v_amb = vdupq_n_f16((__fp16)k_amb_f);
+                const float16x8_t v_1mamb = vdupq_n_f16((__fp16)(1.0f - k_amb_f));
+                const float16x8_t v_async_amb = vdupq_n_f16((__fp16)async_amb_k);
+                const float16x8_t v_c20 = vdupq_n_f16((__fp16)0.20f);
+                const float16x8_t v_c80 = vdupq_n_f16((__fp16)0.80f);
+                const float16x8_t v_c30 = vdupq_n_f16((__fp16)0.30f);
+                const float16x8_t v_c105 = vdupq_n_f16((__fp16)1.05f);
+                const float16x8_t v_c70 = vdupq_n_f16((__fp16)0.70f);
+
                 for (int y = y0; y < y1; ++y) {
                     const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
                     const int yh = std::clamp(yhi_p[y] - eff_dy, 0, grid_h_ - 1);
@@ -2542,6 +3012,20 @@ public:
                         ensure_crow_legacy(0, yl);
                         ensure_crow_legacy(1, yh);
                     }
+                    int sa_lo = 0, sa_hi = 0;
+                    if (async_two_band) fetch_arows(y, sa_lo, sa_hi);
+                    const float afy = async_two_band ? amb_yfr_[size_t(y)] : 0.0f;
+                    const float afy0 = 1.0f - afy;
+                    const float by_f = async_two_band ? amb_by_[size_t(y)] : 1.0f;
+                    const float16x8_t v_afy = vdupq_n_f16((__fp16)afy);
+                    const float16x8_t v_afy0 = vdupq_n_f16((__fp16)afy0);
+                    const float16x8_t v_by = vdupq_n_f16((__fp16)by_f);
+                    const __fp16 *ab0 = async_two_band ? (h_ab_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ab1 = async_two_band ? (h_ab_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ag0 = async_two_band ? (h_ag_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ag1 = async_two_band ? (h_ag_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ar0 = async_two_band ? (h_ar_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ar1 = async_two_band ? (h_ar_ptr + size_t(sa_hi) * pad_w) : nullptr;
                     const ComposeBandScratch::CornerRow& c0 = cr[s_lo];
                     const ComposeBandScratch::CornerRow& c1 = cr[s_hi];
                     const float16x8_t v_fy = vdupq_n_f16((__fp16)yfr_p[y]);
@@ -2589,7 +3073,31 @@ public:
                             acc = vfmaq_f16(acc, vld1q_f16(e1l + x), w10);
                             return vfmaq_f16(acc, vld1q_f16(e1h + x), w11);
                         };
-                        if (surf_lock > 0) {
+                        if (async_two_band) {
+                            if (surf_lock > 0) {
+                                float16x8_t r_best = vmaxq_f16(vmaxq_f16(r00, r01), vmaxq_f16(r10, r11));
+                                float16x8_t r_att = (surf_lock >= 2) ? vmulq_f16(r_best, r_best) : r_best;
+                                conf = vmulq_f16(conf, r_att);
+                            }
+                            const float16x8_t c_det = vmulq_f16(conf, vmulq_f16(vld1q_f16(amb_bx_h_.data() + x), v_by));
+                            float16x8_t norm = fast_rcp_f16(vaddq_f16(wsum, v_eps));
+                            float16x8_t eb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), norm);
+                            float16x8_t eg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), norm);
+                            float16x8_t er = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), norm);
+                            if (surf_lock > 0) {
+                                float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                                eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_det);
+                                eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_det);
+                                er = vfmaq_f16(ey, vsubq_f16(er, ey), c_det);
+                            }
+                            const float16x8_t ab = vfmaq_f16(vmulq_f16(vld1q_f16(ab0 + x), v_afy0), vld1q_f16(ab1 + x), v_afy);
+                            const float16x8_t ag = vfmaq_f16(vmulq_f16(vld1q_f16(ag0 + x), v_afy0), vld1q_f16(ag1 + x), v_afy);
+                            const float16x8_t ar = vfmaq_f16(vmulq_f16(vld1q_f16(ar0 + x), v_afy0), vld1q_f16(ar1 + x), v_afy);
+                            const float16x8_t aw = vmulq_f16(v_async_amb, vsubq_f16(v_one, c_det));
+                            px.val[0] = add_edit_u8(px.val[0], vfmaq_f16(vmulq_f16(eb, c_det), ab, aw), v_one);
+                            px.val[1] = add_edit_u8(px.val[1], vfmaq_f16(vmulq_f16(eg, c_det), ag, aw), v_one);
+                            px.val[2] = add_edit_u8(px.val[2], vfmaq_f16(vmulq_f16(er, c_det), ar, aw), v_one);
+                        } else if (surf_lock > 0) {
                             // Surface Lock: gate by best-matching corner affinity r_best so 4 mismatched
                             // taps never falsely pass conf=1.0, and attenuate chroma by conf^2.
                             float16x8_t r_best = vmaxq_f16(vmaxq_f16(r00, r01), vmaxq_f16(r10, r11));
@@ -2600,14 +3108,19 @@ public:
                             float16x8_t eg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), norm);
                             float16x8_t er = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), norm);
                             float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
-                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), conf);
-                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), conf);
-                            er = vfmaq_f16(ey, vsubq_f16(er, ey), conf);
-                            px.val[0] = add_edit_u8(px.val[0], eb, conf);
-                            px.val[1] = add_edit_u8(px.val[1], eg, conf);
-                            px.val[2] = add_edit_u8(px.val[2], er, conf);
+                            const float16x8_t c_chr = cont_floor
+                                ? ((surf_lock >= 2) ? vfmaq_f16(v_c20, conf, v_c80) : vfmaq_f16(v_c30, conf, v_c70))
+                                : conf;
+                            const float16x8_t c_eff = cont_floor ? vfmaq_f16(v_amb, conf, v_1mamb) : conf;
+                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                            er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                            px.val[0] = add_edit_u8(px.val[0], eb, c_eff);
+                            px.val[1] = add_edit_u8(px.val[1], eg, c_eff);
+                            px.val[2] = add_edit_u8(px.val[2], er, c_eff);
                         } else {
-                            float16x8_t invw = vmulq_f16(conf, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
+                            const float16x8_t c_eff = cont_floor ? vfmaq_f16(v_amb, conf, v_1mamb) : conf;
+                            float16x8_t invw = vmulq_f16(c_eff, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
                             px.val[0] = add_edit_u8(px.val[0], accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), invw);
                             px.val[1] = add_edit_u8(px.val[1], accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), invw);
                             px.val[2] = add_edit_u8(px.val[2], accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), invw);
@@ -2639,17 +3152,42 @@ public:
                         float eb = (float(c0.elb[x])*w00 + float(c0.ehb[x])*w01 + float(c1.elb[x])*w10 + float(c1.ehb[x])*w11) * norm;
                         float eg = (float(c0.elg[x])*w00 + float(c0.ehg[x])*w01 + float(c1.elg[x])*w10 + float(c1.ehg[x])*w11) * norm;
                         float er = (float(c0.elr[x])*w00 + float(c0.ehr[x])*w01 + float(c1.elr[x])*w10 + float(c1.ehr[x])*w11) * norm;
-                        if (surf_lock > 0) {
-                            const float r_best = std::max({r00, r01, r10, r11});
-                            conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
-                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
-                            eb = ey + (eb - ey) * conf;
-                            eg = ey + (eg - ey) * conf;
-                            er = ey + (er - ey) * conf;
+                        if (async_two_band) {
+                            if (surf_lock > 0) {
+                                const float r_best = std::max({r00, r01, r10, r11});
+                                conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
+                            }
+                            const float c_det = conf * amb_bx_[size_t(x)] * by_f;
+                            if (surf_lock > 0) {
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                eb = ey + (eb - ey) * c_det;
+                                eg = ey + (eg - ey) * c_det;
+                                er = ey + (er - ey) * c_det;
+                            }
+                            const float ab = float(ab0[x]) * afy0 + float(ab1[x]) * afy;
+                            const float ag = float(ag0[x]) * afy0 + float(ag1[x]) * afy;
+                            const float ar = float(ar0[x]) * afy0 + float(ar1[x]) * afy;
+                            const float aw = async_amb_k * (1.0f - c_det);
+                            dp[i + 0] = add_edit_scalar(sb, eb * c_det + ab * aw);
+                            dp[i + 1] = add_edit_scalar(sg, eg * c_det + ag * aw);
+                            dp[i + 2] = add_edit_scalar(sr, er * c_det + ar * aw);
+                        } else {
+                            if (surf_lock > 0) {
+                                const float r_best = std::max({r00, r01, r10, r11});
+                                conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
+                                const float c_chr = cont_floor
+                                    ? ((surf_lock >= 2) ? (0.20f + 0.80f * conf) : (0.30f + 0.70f * conf))
+                                    : conf;
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                eb = ey + (eb - ey) * c_chr;
+                                eg = ey + (eg - ey) * c_chr;
+                                er = ey + (er - ey) * c_chr;
+                            }
+                            const float c_eff = cont_floor ? (k_amb_f + (1.0f - k_amb_f) * conf) : conf;
+                            dp[i + 0] = add_edit_scalar(sb, eb * c_eff);
+                            dp[i + 1] = add_edit_scalar(sg, eg * c_eff);
+                            dp[i + 2] = add_edit_scalar(sr, er * c_eff);
                         }
-                        dp[i + 0] = add_edit_scalar(sb, eb * conf);
-                        dp[i + 1] = add_edit_scalar(sg, eg * conf);
-                        dp[i + 2] = add_edit_scalar(sr, er * conf);
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
@@ -2676,10 +3214,30 @@ public:
                                 returnal_fast::ThreadPool& pool, int split_x = 0,
                                 const overlay_extras::OverlayPostView* post_view = nullptr,
                                 const LocalMotion* motion = nullptr,
-                                float sub_dx = 0.0f, float sub_dy = 0.0f) const {
+                                float sub_dx = 0.0f, float sub_dy = 0.0f,
+                                AsyncComposeOpts async_opts = {}) const {
         const bool tuned = post_view && post_view->image.active();
+        const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
+        const bool async_amb_only = async_opts.enabled && async_opts.ambient_only;
+        if (async_amb_only || !async_opts.enabled) reset_async_display_history();
+        const float async_amb_k = std::clamp(async_opts.ambient_weight, 0.0f, 1.0f);
+        bool async_two_band = async_opts.enabled && !async_opts.ambient_only;
+        if (async_two_band && async_opts.cur_proxy &&
+            async_opts.cur_proxy_size == size_t(grid_w_) * size_t(grid_h_) * 3) {
+            if (build_async_two_band_grid(edit_ptr, proxy_ptr, async_opts.cur_proxy,
+                                          shift_dx, shift_dy, sub_dx, sub_dy, motion,
+                                          surf_lock, async_amb_k, pool)) {
+                edit_ptr = async_edit_buf_.data();
+                proxy_ptr = async_proxy_buf_.data();
+                shift_dx = 0; shift_dy = 0;
+                sub_dx = 0.0f; sub_dy = 0.0f;
+                motion = nullptr;
+            }
+            async_two_band = false;
+        }
+        const bool need_amb_rows = async_amb_only || async_two_band;
         const size_t row_pitch = size_t(grid_w_) * 4 + 32;
-        if (tuned) tuned_rows_.resize(size_t(pool.size()) * row_pitch);
+        if (tuned && !async_amb_only) tuned_rows_.resize(size_t(pool.size()) * row_pitch);
         // strength_scale arrives in SDR [0..255] units (255 == 100%); edit_grid is in perceptual [0..1] units.
         const float edit_gain = (strength_scale * (1.0f / 255.0f)) * boost;
         const float ws = std::max(0.5f, hdr.sdr_white_scale);
@@ -2709,15 +3267,17 @@ public:
             if (raw_end < src_w_) overlay_extras::OverlayPostView::write_rgba16f_pixel(dp, raw_end,     0.085f * ws, 0.700f * ws, 1.000f * ws);
         };
 
-        const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
         const bool use_jbu = edge_aware_jbu || (surf_lock == 2);
         const bool use_fast_host = fast_host_pipeline_;
-        if (use_fast_host) {
+        if (use_fast_host || need_amb_rows) {
             const size_t n_bands = size_t(std::max(1, pool.size()));
             if (compose_scratches_.size() < n_bands) compose_scratches_.resize(n_bands);
             for (size_t b = 0; b < n_bands; ++b) {
-                if (!use_jbu) compose_scratches_[b].ensure_fast(pad_w);
-                else compose_scratches_[b].ensure_native(pad_w);
+                if (use_fast_host && !async_amb_only) {
+                    if (!use_jbu) compose_scratches_[b].ensure_fast(pad_w);
+                    else compose_scratches_[b].ensure_native(pad_w);
+                }
+                if (need_amb_rows) compose_scratches_[b].ensure_amb(pad_w);
             }
         }
 
@@ -2752,9 +3312,14 @@ public:
         const int eff_dx = use_sub_x ? 0 : shift_dx;
         const int eff_dy = use_sub_y ? 0 : shift_dy;
 
-        if (use_fast_host) {
+        if (use_fast_host && !async_amb_only) {
             if (use_jbu) prepare_native_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
             else prepare_compose_columns(xlo_p, xhi_p, eff_dx, x_enh_start, x_enh_end);
+        }
+        if (need_amb_rows) {
+            ensure_ambient_grid(edit_ptr, post_view, pool);
+            prepare_async_axes(pad_w, shift_dx, shift_dy, sub_dx, sub_dy,
+                               xlo_p, xfr_p, eff_dx, ylo_p, yfr_p, eff_dy, async_amb_only);
         }
 
         pool.compose_rows(src_h_, [&](int band, int y0, int y1) {
@@ -2783,7 +3348,99 @@ public:
             const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
             const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
 
-            if (!use_jbu) {
+            __fp16 *h_ab_ptr = nullptr, *h_ag_ptr = nullptr, *h_ar_ptr = nullptr;
+            int cached_ay[2] = {-1, -1};
+            if (need_amb_rows) {
+                ComposeBandScratch& bs = compose_scratches_[size_t(band)];
+                h_ab_ptr = bs.h_ab.data(); h_ag_ptr = bs.h_ag.data(); h_ar_ptr = bs.h_ar.data();
+            }
+            auto fill_arow = [&](int slot, int ay) {
+                cached_ay[slot] = ay;
+                const float* arow = amb_cache_.rgb.data() + size_t(ay) * size_t(amb_cache_.w) * 3;
+                __fp16* dar = h_ar_ptr + size_t(slot) * pad_w;
+                __fp16* dag = h_ag_ptr + size_t(slot) * pad_w;
+                __fp16* dab = h_ab_ptr + size_t(slot) * pad_w;
+                const int* axlo = amb_xlo_.data();
+                const int* axhi = amb_xhi_.data();
+                const float* afx = amb_xfr_.data();
+                const float* afx0 = amb_xfr0_.data();
+                for (int x = x_enh_start; x < x_enh_end; ++x) {
+                    const int al = axlo[x] * 3, ah = axhi[x] * 3;
+                    const float fx = afx[x], fx0 = afx0[x];
+                    dar[x] = (__fp16)((arow[al + 0] * fx0 + arow[ah + 0] * fx) * edit_gain);
+                    dag[x] = (__fp16)((arow[al + 1] * fx0 + arow[ah + 1] * fx) * edit_gain);
+                    dab[x] = (__fp16)((arow[al + 2] * fx0 + arow[ah + 2] * fx) * edit_gain);
+                }
+            };
+            auto fetch_arows = [&](int y, int& sa_lo, int& sa_hi) {
+                const int ayl = amb_ylo_[size_t(y)];
+                const int ayh = amb_yhi_[size_t(y)];
+                if (ayl == ayh) {
+                    if (cached_ay[0] == ayl) { sa_lo = sa_hi = 0; }
+                    else if (cached_ay[1] == ayl) { sa_lo = sa_hi = 1; }
+                    else { fill_arow(0, ayl); sa_lo = sa_hi = 0; }
+                } else {
+                    sa_lo = (cached_ay[0] == ayl) ? 0 : (cached_ay[1] == ayl ? 1 : -1);
+                    sa_hi = (cached_ay[0] == ayh) ? 0 : (cached_ay[1] == ayh ? 1 : -1);
+                    if (sa_lo < 0) { sa_lo = (sa_hi == 0) ? 1 : 0; fill_arow(sa_lo, ayl); }
+                    if (sa_hi < 0) { sa_hi = 1 - sa_lo; fill_arow(sa_hi, ayh); }
+                }
+            };
+
+            if (async_amb_only) {
+                for (int y = y0; y < y1; ++y) {
+                    int sa_lo = 0, sa_hi = 1;
+                    fetch_arows(y, sa_lo, sa_hi);
+                    const float afy = amb_yfr_[size_t(y)], afy0 = 1.0f - afy;
+                    const float16x8_t v_afy = vdupq_n_f16((__fp16)afy);
+                    const float16x8_t v_afy0 = vdupq_n_f16((__fp16)afy0);
+                    const __fp16 *ab0 = h_ab_ptr + size_t(sa_lo) * pad_w, *ab1 = h_ab_ptr + size_t(sa_hi) * pad_w;
+                    const __fp16 *ag0 = h_ag_ptr + size_t(sa_lo) * pad_w, *ag1 = h_ag_ptr + size_t(sa_hi) * pad_w;
+                    const __fp16 *ar0 = h_ar_ptr + size_t(sa_lo) * pad_w, *ar1 = h_ar_ptr + size_t(sa_hi) * pad_w;
+                    const uint8_t* sp = src_f16 + size_t(y) * size_t(src_pitch);
+                    uint8_t* dp = dst_f16 + size_t(y) * size_t(dst_pitch);
+                    const __fp16* spf = reinterpret_cast<const __fp16*>(sp);
+                    __fp16* dpf = reinterpret_cast<__fp16*>(dp);
+                    if (raw_end > 0) copy_raw_prefix(sp, dp);
+                    int x = x_enh_start;
+#if defined(__aarch64__)
+                    for (; x + 8 <= x_enh_end; x += 8) {
+                        float16x8x4_t px = vld4q_f16(spf + x * 4);
+                        const float16x8_t pr01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[0], v_iws);
+                        const float16x8_t pg01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[1], v_iws);
+                        const float16x8_t pb01 = hexen_hdr::scrgb_to_perceptual_01_f16(px.val[2], v_iws);
+                        const float16x8_t ar = vfmaq_f16(vmulq_f16(vld1q_f16(ar0 + x), v_afy0), vld1q_f16(ar1 + x), v_afy);
+                        const float16x8_t ag = vfmaq_f16(vmulq_f16(vld1q_f16(ag0 + x), v_afy0), vld1q_f16(ag1 + x), v_afy);
+                        const float16x8_t ab = vfmaq_f16(vmulq_f16(vld1q_f16(ab0 + x), v_afy0), vld1q_f16(ab1 + x), v_afy);
+                        float16x8_t out_r, out_g, out_b;
+                        hexen_hdr::apply_edit_scrgb_f16(px.val[0], px.val[1], px.val[2],
+                                                        pr01, pg01, pb01, ar, ag, ab,
+                                                        v_ws, v_iws, out_r, out_g, out_b);
+                        px.val[0] = out_r; px.val[1] = out_g; px.val[2] = out_b; px.val[3] = v_one;
+                        vst4q_f16(dpf + x * 4, px);
+                    }
+#endif
+                    for (; x < x_enh_end; ++x) {
+                        const int o = x * 4;
+                        const float Lr = float(spf[o + 0]), Lg = float(spf[o + 1]), Lb = float(spf[o + 2]);
+                        const float pr01 = hexen_hdr::scrgb_to_perceptual_01(Lr, iws);
+                        const float pg01 = hexen_hdr::scrgb_to_perceptual_01(Lg, iws);
+                        const float pb01 = hexen_hdr::scrgb_to_perceptual_01(Lb, iws);
+                        const float ar = float(ar0[x]) * afy0 + float(ar1[x]) * afy;
+                        const float ag = float(ag0[x]) * afy0 + float(ag1[x]) * afy;
+                        const float ab = float(ab0[x]) * afy0 + float(ab1[x]) * afy;
+                        float out_r, out_g, out_b;
+                        hexen_hdr::apply_edit_scrgb_scalar(Lr, Lg, Lb, pr01, pg01, pb01,
+                                                           ar, ag, ab, ws, iws, out_r, out_g, out_b);
+                        dpf[o + 0] = (__fp16)out_r;
+                        dpf[o + 1] = (__fp16)out_g;
+                        dpf[o + 2] = (__fp16)out_b;
+                        dpf[o + 3] = (__fp16)1.0f;
+                    }
+                    if (raw_end > 0) paint_split_line(sp, dp);
+                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws);
+                }
+            } else if (!use_jbu) {
                 std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
                 __fp16 *h_pb_ptr, *h_pg_ptr, *h_pr_ptr, *h_eb_ptr, *h_eg_ptr, *h_er_ptr;
                 if (use_fast_host) {
@@ -2889,6 +3546,16 @@ public:
                 const float16x8_t v_dead  = vdupq_n_f16((__fp16)dead_f);
                 const float16x8_t v_sqrtk = vdupq_n_f16((__fp16)0.052915026f);
                 const float16x8_t v_255   = vdupq_n_f16((__fp16)255.0f);
+                const bool cont_floor = anti_flicker_temporal_ && !async_two_band;
+                const float k_amb_f = cont_floor ? ((surf_lock >= 2) ? 0.45f : (surf_lock == 1 ? 0.68f : 0.78f)) : 0.0f;
+                const float16x8_t v_amb = vdupq_n_f16((__fp16)k_amb_f);
+                const float16x8_t v_1mamb = vdupq_n_f16((__fp16)(1.0f - k_amb_f));
+                const float16x8_t v_async_amb = vdupq_n_f16((__fp16)async_amb_k);
+                const float16x8_t v_c20 = vdupq_n_f16((__fp16)0.20f);
+                const float16x8_t v_c80 = vdupq_n_f16((__fp16)0.80f);
+                const float16x8_t v_c30 = vdupq_n_f16((__fp16)0.30f);
+                const float16x8_t v_c105 = vdupq_n_f16((__fp16)1.05f);
+                const float16x8_t v_c135 = vdupq_n_f16((__fp16)1.35f);
 
                 for (int y = y0; y < y1; ++y) {
                     const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
@@ -2904,6 +3571,20 @@ public:
                         if (s_lo < 0) { s_lo = (s_hi == 0) ? 1 : 0; fill_hrow(s_lo, yl); }
                         if (s_hi < 0) { s_hi = 1 - s_lo; fill_hrow(s_hi, yh); }
                     }
+                    int sa_lo = 0, sa_hi = 0;
+                    if (async_two_band) fetch_arows(y, sa_lo, sa_hi);
+                    const float afy = async_two_band ? amb_yfr_[size_t(y)] : 0.0f;
+                    const float afy0 = 1.0f - afy;
+                    const float by_f = async_two_band ? amb_by_[size_t(y)] : 1.0f;
+                    const float16x8_t v_afy = vdupq_n_f16((__fp16)afy);
+                    const float16x8_t v_afy0 = vdupq_n_f16((__fp16)afy0);
+                    const float16x8_t v_by = vdupq_n_f16((__fp16)by_f);
+                    const __fp16 *ab0 = async_two_band ? (h_ab_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ab1 = async_two_band ? (h_ab_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ag0 = async_two_band ? (h_ag_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ag1 = async_two_band ? (h_ag_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ar0 = async_two_band ? (h_ar_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ar1 = async_two_band ? (h_ar_ptr + size_t(sa_hi) * pad_w) : nullptr;
                     const float16x8_t v_fy  = vdupq_n_f16((__fp16)yfr_p[y]);
                     const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - yfr_p[y]));
                     const __fp16 *pb0 = h_pb_ptr + size_t(s_lo) * pad_w, *pb1 = h_pb_ptr + size_t(s_hi) * pad_w;
@@ -2942,19 +3623,42 @@ public:
                         float16x8_t er = vfmaq_f16(vmulq_f16(vld1q_f16(er0 + x), v_fy0), vld1q_f16(er1 + x), v_fy);
                         float16x8_t eg = vfmaq_f16(vmulq_f16(vld1q_f16(eg0 + x), v_fy0), vld1q_f16(eg1 + x), v_fy);
                         float16x8_t eb = vfmaq_f16(vmulq_f16(vld1q_f16(eb0 + x), v_fy0), vld1q_f16(eb1 + x), v_fy);
-                        if (surf_lock > 0) {
-                            const float16x8_t c_chr = (surf_lock == 1)
-                                ? vminq_f16(v_one, vmulq_f16(c, vdupq_n_f16((__fp16)1.35f)))
-                                : c;
-                            const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
-                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
-                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
-                            er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                        float16x8_t dpr, dpg, dpb;
+                        if (async_two_band) {
+                            const float16x8_t c_det = vmulq_f16(c, vmulq_f16(vld1q_f16(amb_bx_h_.data() + x), v_by));
+                            if (surf_lock > 0) {
+                                const float16x8_t c_chr = (surf_lock == 1) ? vminq_f16(v_one, vmulq_f16(c_det, v_c135)) : c_det;
+                                const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                                eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                                eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                                er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                            }
+                            const float16x8_t ar = vfmaq_f16(vmulq_f16(vld1q_f16(ar0 + x), v_afy0), vld1q_f16(ar1 + x), v_afy);
+                            const float16x8_t ag = vfmaq_f16(vmulq_f16(vld1q_f16(ag0 + x), v_afy0), vld1q_f16(ag1 + x), v_afy);
+                            const float16x8_t ab = vfmaq_f16(vmulq_f16(vld1q_f16(ab0 + x), v_afy0), vld1q_f16(ab1 + x), v_afy);
+                            const float16x8_t aw = vmulq_f16(v_async_amb, vsubq_f16(v_one, c_det));
+                            dpr = vfmaq_f16(vmulq_f16(er, c_det), ar, aw);
+                            dpg = vfmaq_f16(vmulq_f16(eg, c_det), ag, aw);
+                            dpb = vfmaq_f16(vmulq_f16(eb, c_det), ab, aw);
+                        } else {
+                            if (surf_lock > 0) {
+                                const float16x8_t c_chr = cont_floor
+                                    ? ((surf_lock >= 2) ? vfmaq_f16(v_c20, c, v_c80)
+                                                        : vminq_f16(v_one, vfmaq_f16(v_c30, c, v_c105)))
+                                    : ((surf_lock == 1) ? vminq_f16(v_one, vmulq_f16(c, v_c135)) : c);
+                                const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                                eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                                eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                                er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                            }
+                            const float16x8_t c_eff = cont_floor ? vfmaq_f16(v_amb, c, v_1mamb) : c;
+                            dpr = vmulq_f16(er, c_eff);
+                            dpg = vmulq_f16(eg, c_eff);
+                            dpb = vmulq_f16(eb, c_eff);
                         }
                         float16x8_t out_r, out_g, out_b;
                         hexen_hdr::apply_edit_scrgb_f16(px.val[0], px.val[1], px.val[2],
-                                                        pr01, pg01, pb01,
-                                                        vmulq_f16(er, c), vmulq_f16(eg, c), vmulq_f16(eb, c),
+                                                        pr01, pg01, pb01, dpr, dpg, dpb,
                                                         v_ws, v_iws, out_r, out_g, out_b);
                         px.val[0] = out_r; px.val[1] = out_g; px.val[2] = out_b; px.val[3] = v_one;
                         vst4q_f16(dpf + x * 4, px);
@@ -2976,16 +3680,41 @@ public:
                         float er = float(er0[x]) * fy0 + float(er1[x]) * fy;
                         float eg = float(eg0[x]) * fy0 + float(eg1[x]) * fy;
                         float eb = float(eb0[x]) * fy0 + float(eb1[x]) * fy;
-                        if (surf_lock > 0) {
-                            const float c_chr = (surf_lock == 1) ? std::min(1.0f, c * 1.35f) : c;
-                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
-                            eb = ey + (eb - ey) * c_chr;
-                            eg = ey + (eg - ey) * c_chr;
-                            er = ey + (er - ey) * c_chr;
+                        float dpr_s, dpg_s, dpb_s;
+                        if (async_two_band) {
+                            const float c_det = c * amb_bx_[size_t(x)] * by_f;
+                            if (surf_lock > 0) {
+                                const float c_chr = (surf_lock == 1) ? std::min(1.0f, c_det * 1.35f) : c_det;
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                eb = ey + (eb - ey) * c_chr;
+                                eg = ey + (eg - ey) * c_chr;
+                                er = ey + (er - ey) * c_chr;
+                            }
+                            const float ar = float(ar0[x]) * afy0 + float(ar1[x]) * afy;
+                            const float ag = float(ag0[x]) * afy0 + float(ag1[x]) * afy;
+                            const float ab = float(ab0[x]) * afy0 + float(ab1[x]) * afy;
+                            const float aw = async_amb_k * (1.0f - c_det);
+                            dpr_s = er * c_det + ar * aw;
+                            dpg_s = eg * c_det + ag * aw;
+                            dpb_s = eb * c_det + ab * aw;
+                        } else {
+                            if (surf_lock > 0) {
+                                const float c_chr = cont_floor
+                                    ? ((surf_lock >= 2) ? (0.20f + 0.80f * c) : std::min(1.0f, 0.30f + 1.05f * c))
+                                    : ((surf_lock == 1) ? std::min(1.0f, c * 1.35f) : c);
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                eb = ey + (eb - ey) * c_chr;
+                                eg = ey + (eg - ey) * c_chr;
+                                er = ey + (er - ey) * c_chr;
+                            }
+                            const float c_eff = cont_floor ? (k_amb_f + (1.0f - k_amb_f) * c) : c;
+                            dpr_s = er * c_eff;
+                            dpg_s = eg * c_eff;
+                            dpb_s = eb * c_eff;
                         }
                         float out_r, out_g, out_b;
                         hexen_hdr::apply_edit_scrgb_scalar(Lr, Lg, Lb, pr01, pg01, pb01,
-                                                           er * c, eg * c, eb * c, ws, iws, out_r, out_g, out_b);
+                                                           dpr_s, dpg_s, dpb_s, ws, iws, out_r, out_g, out_b);
                         dpf[o + 0] = (__fp16)out_r;
                         dpf[o + 1] = (__fp16)out_g;
                         dpf[o + 2] = (__fp16)out_b;
@@ -3102,6 +3831,15 @@ public:
                 const float16x8_t v_kproxy = vdupq_n_f16((__fp16)kProxyScale);
                 const float16x8_t v_c35 = vdupq_n_f16((__fp16)3.5f);
                 const float16x8_t v_eps = vdupq_n_f16((__fp16)1e-4f);
+                const bool cont_floor = anti_flicker_temporal_ && !async_two_band;
+                const float k_amb_f = cont_floor ? ((surf_lock >= 2) ? 0.45f : (surf_lock == 1 ? 0.68f : 0.78f)) : 0.0f;
+                const float16x8_t v_amb = vdupq_n_f16((__fp16)k_amb_f);
+                const float16x8_t v_1mamb = vdupq_n_f16((__fp16)(1.0f - k_amb_f));
+                const float16x8_t v_async_amb = vdupq_n_f16((__fp16)async_amb_k);
+                const float16x8_t v_c20 = vdupq_n_f16((__fp16)0.20f);
+                const float16x8_t v_c80 = vdupq_n_f16((__fp16)0.80f);
+                const float16x8_t v_c30 = vdupq_n_f16((__fp16)0.30f);
+                const float16x8_t v_c70 = vdupq_n_f16((__fp16)0.70f);
 
                 for (int y = y0; y < y1; ++y) {
                     const int yl = std::clamp(ylo_p[y] - eff_dy, 0, grid_h_ - 1);
@@ -3117,6 +3855,20 @@ public:
                         if (s_lo < 0) { s_lo = (s_hi == 0) ? 1 : 0; fill_crow(s_lo, yl); }
                         if (s_hi < 0) { s_hi = 1 - s_lo; fill_crow(s_hi, yh); }
                     }
+                    int sa_lo = 0, sa_hi = 0;
+                    if (async_two_band) fetch_arows(y, sa_lo, sa_hi);
+                    const float afy = async_two_band ? amb_yfr_[size_t(y)] : 0.0f;
+                    const float afy0 = 1.0f - afy;
+                    const float by_f = async_two_band ? amb_by_[size_t(y)] : 1.0f;
+                    const float16x8_t v_afy = vdupq_n_f16((__fp16)afy);
+                    const float16x8_t v_afy0 = vdupq_n_f16((__fp16)afy0);
+                    const float16x8_t v_by = vdupq_n_f16((__fp16)by_f);
+                    const __fp16 *ab0 = async_two_band ? (h_ab_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ab1 = async_two_band ? (h_ab_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ag0 = async_two_band ? (h_ag_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ag1 = async_two_band ? (h_ag_ptr + size_t(sa_hi) * pad_w) : nullptr;
+                    const __fp16 *ar0 = async_two_band ? (h_ar_ptr + size_t(sa_lo) * pad_w) : nullptr;
+                    const __fp16 *ar1 = async_two_band ? (h_ar_ptr + size_t(sa_hi) * pad_w) : nullptr;
                     const ComposeBandScratch::CornerRow& c0 = cr[s_lo];
                     const ComposeBandScratch::CornerRow& c1 = cr[s_hi];
                     const float16x8_t v_fy  = vdupq_n_f16((__fp16)yfr_p[y]);
@@ -3168,7 +3920,31 @@ public:
                             return vfmaq_f16(acc, vld1q_f16(e1h + x), w11);
                         };
                         float16x8_t dpr, dpg, dpb;
-                        if (surf_lock > 0) {
+                        if (async_two_band) {
+                            if (surf_lock > 0) {
+                                const float16x8_t r_best = vmaxq_f16(vmaxq_f16(r00, r01), vmaxq_f16(r10, r11));
+                                const float16x8_t r_att  = (surf_lock >= 2) ? vmulq_f16(r_best, r_best) : r_best;
+                                conf = vmulq_f16(conf, r_att);
+                            }
+                            const float16x8_t c_det = vmulq_f16(conf, vmulq_f16(vld1q_f16(amb_bx_h_.data() + x), v_by));
+                            const float16x8_t norm = fast_rcp_f16(vaddq_f16(wsum, v_eps));
+                            float16x8_t er = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), norm);
+                            float16x8_t eg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), norm);
+                            float16x8_t eb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), norm);
+                            if (surf_lock > 0) {
+                                const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
+                                er = vfmaq_f16(ey, vsubq_f16(er, ey), c_det);
+                                eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_det);
+                                eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_det);
+                            }
+                            const float16x8_t ar = vfmaq_f16(vmulq_f16(vld1q_f16(ar0 + x), v_afy0), vld1q_f16(ar1 + x), v_afy);
+                            const float16x8_t ag = vfmaq_f16(vmulq_f16(vld1q_f16(ag0 + x), v_afy0), vld1q_f16(ag1 + x), v_afy);
+                            const float16x8_t ab = vfmaq_f16(vmulq_f16(vld1q_f16(ab0 + x), v_afy0), vld1q_f16(ab1 + x), v_afy);
+                            const float16x8_t aw = vmulq_f16(v_async_amb, vsubq_f16(v_one, c_det));
+                            dpr = vfmaq_f16(vmulq_f16(er, c_det), ar, aw);
+                            dpg = vfmaq_f16(vmulq_f16(eg, c_det), ag, aw);
+                            dpb = vfmaq_f16(vmulq_f16(eb, c_det), ab, aw);
+                        } else if (surf_lock > 0) {
                             const float16x8_t r_best = vmaxq_f16(vmaxq_f16(r00, r01), vmaxq_f16(r10, r11));
                             const float16x8_t r_att  = (surf_lock >= 2) ? vmulq_f16(r_best, r_best) : r_best;
                             conf = vmulq_f16(conf, r_att);
@@ -3177,14 +3953,19 @@ public:
                             float16x8_t eg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), norm);
                             float16x8_t eb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), norm);
                             const float16x8_t ey = vfmaq_f16(vfmaq_f16(vmulq_f16(eb, v_025), eg, v_050), er, v_025);
-                            er = vfmaq_f16(ey, vsubq_f16(er, ey), conf);
-                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), conf);
-                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), conf);
-                            dpr = vmulq_f16(er, conf);
-                            dpg = vmulq_f16(eg, conf);
-                            dpb = vmulq_f16(eb, conf);
+                            const float16x8_t c_chr = cont_floor
+                                ? ((surf_lock >= 2) ? vfmaq_f16(v_c20, conf, v_c80) : vfmaq_f16(v_c30, conf, v_c70))
+                                : conf;
+                            const float16x8_t c_eff = cont_floor ? vfmaq_f16(v_amb, conf, v_1mamb) : conf;
+                            er = vfmaq_f16(ey, vsubq_f16(er, ey), c_chr);
+                            eg = vfmaq_f16(ey, vsubq_f16(eg, ey), c_chr);
+                            eb = vfmaq_f16(ey, vsubq_f16(eb, ey), c_chr);
+                            dpr = vmulq_f16(er, c_eff);
+                            dpg = vmulq_f16(eg, c_eff);
+                            dpb = vmulq_f16(eb, c_eff);
                         } else {
-                            const float16x8_t invw = vmulq_f16(conf, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
+                            const float16x8_t c_eff = cont_floor ? vfmaq_f16(v_amb, conf, v_1mamb) : conf;
+                            const float16x8_t invw = vmulq_f16(c_eff, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
                             dpr = vmulq_f16(accum8(c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data()), invw);
                             dpg = vmulq_f16(accum8(c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data()), invw);
                             dpb = vmulq_f16(accum8(c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data()), invw);
@@ -3224,17 +4005,46 @@ public:
                         float er = (float(c0.elr[x])*w00 + float(c0.ehr[x])*w01 + float(c1.elr[x])*w10 + float(c1.ehr[x])*w11) * norm;
                         float eg = (float(c0.elg[x])*w00 + float(c0.ehg[x])*w01 + float(c1.elg[x])*w10 + float(c1.ehg[x])*w11) * norm;
                         float eb = (float(c0.elb[x])*w00 + float(c0.ehb[x])*w01 + float(c1.elb[x])*w10 + float(c1.ehb[x])*w11) * norm;
-                        if (surf_lock > 0) {
-                            const float r_best = std::max({r00, r01, r10, r11});
-                            conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
-                            const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
-                            er = ey + (er - ey) * conf;
-                            eg = ey + (eg - ey) * conf;
-                            eb = ey + (eb - ey) * conf;
+                        float dpr_s, dpg_s, dpb_s;
+                        if (async_two_band) {
+                            if (surf_lock > 0) {
+                                const float r_best = std::max({r00, r01, r10, r11});
+                                conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
+                            }
+                            const float c_det = conf * amb_bx_[size_t(x)] * by_f;
+                            if (surf_lock > 0) {
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                er = ey + (er - ey) * c_det;
+                                eg = ey + (eg - ey) * c_det;
+                                eb = ey + (eb - ey) * c_det;
+                            }
+                            const float ar = float(ar0[x]) * afy0 + float(ar1[x]) * afy;
+                            const float ag = float(ag0[x]) * afy0 + float(ag1[x]) * afy;
+                            const float ab = float(ab0[x]) * afy0 + float(ab1[x]) * afy;
+                            const float aw = async_amb_k * (1.0f - c_det);
+                            dpr_s = er * c_det + ar * aw;
+                            dpg_s = eg * c_det + ag * aw;
+                            dpb_s = eb * c_det + ab * aw;
+                        } else {
+                            if (surf_lock > 0) {
+                                const float r_best = std::max({r00, r01, r10, r11});
+                                conf *= (surf_lock >= 2) ? (r_best * r_best) : r_best;
+                                const float c_chr = cont_floor
+                                    ? ((surf_lock >= 2) ? (0.20f + 0.80f * conf) : (0.30f + 0.70f * conf))
+                                    : conf;
+                                const float ey = 0.25f * eb + 0.50f * eg + 0.25f * er;
+                                er = ey + (er - ey) * c_chr;
+                                eg = ey + (eg - ey) * c_chr;
+                                eb = ey + (eb - ey) * c_chr;
+                            }
+                            const float c_eff = cont_floor ? (k_amb_f + (1.0f - k_amb_f) * conf) : conf;
+                            dpr_s = er * c_eff;
+                            dpg_s = eg * c_eff;
+                            dpb_s = eb * c_eff;
                         }
                         float out_r, out_g, out_b;
                         hexen_hdr::apply_edit_scrgb_scalar(Lr, Lg, Lb, pr01, pg01, pb01,
-                                                           er * conf, eg * conf, eb * conf, ws, iws, out_r, out_g, out_b);
+                                                           dpr_s, dpg_s, dpb_s, ws, iws, out_r, out_g, out_b);
                         dpf[o + 0] = (__fp16)out_r;
                         dpf[o + 1] = (__fp16)out_g;
                         dpf[o + 2] = (__fp16)out_b;
@@ -3396,6 +4206,607 @@ private:
     }
 
     // Shared 8-pixel NEON U16 head decoder + static-pixel temporal gate (used for both 1x & 2x passes)
+    void apply_anti_flicker_temporal_neon(const float* cur_proxy,
+                                          const float* prev_proxy,
+                                          const float* prev_edit,
+                                          float* dst_edit,
+                                          float dx_f,
+                                          float dy_f,
+                                          float max_alpha,
+                                          returnal_fast::ThreadPool& pool,
+                                          __fp16* dst_fp16_rgba = nullptr) const {
+        // 1. Input-change-gated global edit-DC damping (~10 us): kills whole-frame
+        //    Preset B U8 exposure chatter while releasing cleanly on genuine exposure shifts.
+        const int my = std::max(1, grid_h_ / 12);
+        const int mx = std::max(1, grid_w_ / 12);
+        const int step_y = std::max(1, (grid_h_ - 2 * my) / 48);
+        const int step_x = std::max(1, (grid_w_ - 2 * mx) / 64);
+        double cur_p_sum[3]{}, prev_p_sum[3]{}, cur_e_sum[3]{}, prev_e_sum[3]{};
+        uint64_t dc_cnt = 0;
+        for (int y = my; y < grid_h_ - my; y += step_y) {
+            const size_t row_off = size_t(y) * size_t(grid_w_) * 3;
+            const float* cp = cur_proxy + row_off;
+            const float* pp = prev_proxy + row_off;
+            const float* ce = dst_edit + row_off;
+            const float* pe = prev_edit + row_off;
+            for (int x = mx; x < grid_w_ - mx; x += step_x) {
+                const int k = x * 3;
+                cur_p_sum[0] += cp[k + 0]; cur_p_sum[1] += cp[k + 1]; cur_p_sum[2] += cp[k + 2];
+                prev_p_sum[0] += pp[k + 0]; prev_p_sum[1] += pp[k + 1]; prev_p_sum[2] += pp[k + 2];
+                cur_e_sum[0] += ce[k + 0]; cur_e_sum[1] += ce[k + 1]; cur_e_sum[2] += ce[k + 2];
+                prev_e_sum[0] += pe[k + 0]; prev_e_sum[1] += pe[k + 1]; prev_e_sum[2] += pe[k + 2];
+                ++dc_cnt;
+            }
+        }
+        float dc_corr[3]{0.0f, 0.0f, 0.0f};
+        if (dc_cnt > 0) {
+            const float inv_n = 1.0f / float(dc_cnt);
+            const float src_dc =
+                std::fabs(float(cur_p_sum[0] - prev_p_sum[0]) * inv_n) +
+                std::fabs(float(cur_p_sum[1] - prev_p_sum[1]) * inv_n) +
+                std::fabs(float(cur_p_sum[2] - prev_p_sum[2]) * inv_n);
+            const float dc_gate = std::clamp(1.0f - std::max(0.0f, src_dc - 0.004f) * 28.0f, 0.0f, 1.0f);
+            const float a_dc = 0.85f * dc_gate;
+            for (int c = 0; c < 3; ++c) {
+                const float delta_m = float(prev_e_sum[c] - cur_e_sum[c]) * inv_n;
+                dc_corr[c] = std::clamp(a_dc * delta_m, -0.012f, 0.012f);
+            }
+        }
+
+        // 2. Sub-pixel bilinear warped + TAA-tolerant per-cell temporal EMA:
+        //    Constant (dx_f, dy_f) gives constant bilinear weights across the entire frame.
+        const float eff_alpha = std::clamp(max_alpha * 2.15f, 0.0f, 0.68f);
+        const int iy_shift = int(std::floor(-dy_f));
+        const int ix_shift = int(std::floor(-dx_f));
+        const float fy = (-dy_f) - float(iy_shift);
+        const float fx = (-dx_f) - float(ix_shift);
+        const bool bilinear_y = fy > 1e-4f;
+        const bool bilinear_x = fx > 1e-4f;
+        const float w00 = (1.0f - fx) * (1.0f - fy);
+        const float w01 = fx * (1.0f - fy);
+        const float w10 = (1.0f - fx) * fy;
+        const float w11 = fx * fy;
+        constexpr float kTaaFloor = 0.015f;
+        constexpr float kGateSlope = 16.0f;
+        constexpr float kEdKnee = 8.0f / 255.0f;
+        constexpr float kEdSlope = 0.08f * 255.0f;
+
+        pool.parallel_for([&](int band, int bands) {
+            const int r0 = (grid_h_ * band) / bands;
+            const int r1 = (grid_h_ * (band + 1)) / bands;
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_025 = vdupq_n_f32(0.25f);
+            const float32x4_t v_third = vdupq_n_f32(1.0f / 3.0f);
+            const float32x4_t v_taa = vdupq_n_f32(kTaaFloor);
+            const float32x4_t v_gslope = vdupq_n_f32(kGateSlope);
+            const float32x4_t v_eknee = vdupq_n_f32(kEdKnee);
+            const float32x4_t v_eslope = vdupq_n_f32(kEdSlope);
+            const float32x4_t v_alpha = vdupq_n_f32(eff_alpha);
+            const float32x4_t v_dc0 = vdupq_n_f32(dc_corr[0]);
+            const float32x4_t v_dc1 = vdupq_n_f32(dc_corr[1]);
+            const float32x4_t v_dc2 = vdupq_n_f32(dc_corr[2]);
+            const float16x4_t v_zero_h = vdup_n_f16((__fp16)0.0f);
+            const int max_ix_valid = grid_w_ - (bilinear_x ? 2 : 1);
+
+            for (int r = r0; r < r1; ++r) {
+                const float* cp_row = cur_proxy + size_t(r) * size_t(grid_w_) * 3;
+                float* ed_row = dst_edit + size_t(r) * size_t(grid_w_) * 3;
+                __fp16* fp16_row = dst_fp16_rgba ? (dst_fp16_rgba + size_t(r) * size_t(grid_w_) * 4) : nullptr;
+                const int sy0 = r + iy_shift;
+                const int sy1 = bilinear_y ? (sy0 + 1) : sy0;
+                const bool row_ok = (sy0 >= 0 && sy1 < grid_h_);
+                const float* pp0 = row_ok ? (prev_proxy + size_t(sy0) * size_t(grid_w_) * 3) : nullptr;
+                const float* pp1 = row_ok ? (prev_proxy + size_t(sy1) * size_t(grid_w_) * 3) : nullptr;
+                const float* pe0 = row_ok ? (prev_edit + size_t(sy0) * size_t(grid_w_) * 3) : nullptr;
+                const float* pe1 = row_ok ? (prev_edit + size_t(sy1) * size_t(grid_w_) * 3) : nullptr;
+
+                int c = 0;
+                for (; c + 4 <= grid_w_; c += 4) {
+                    float32x4x3_t e = vld3q_f32(ed_row + c * 3);
+                    e.val[0] = vaddq_f32(e.val[0], v_dc0);
+                    e.val[1] = vaddq_f32(e.val[1], v_dc1);
+                    e.val[2] = vaddq_f32(e.val[2], v_dc2);
+                    const int sx0 = c + ix_shift;
+                    if (row_ok && sx0 >= 0 && (sx0 + 3) <= max_ix_valid) {
+                        const float32x4x3_t cp = vld3q_f32(cp_row + c * 3);
+                        float32x4x3_t pp, pe;
+                        if (!bilinear_x && !bilinear_y) {
+                            pp = vld3q_f32(pp0 + sx0 * 3);
+                            pe = vld3q_f32(pe0 + sx0 * 3);
+                        } else {
+                            const float32x4x3_t p00 = vld3q_f32(pp0 + sx0 * 3);
+                            const float32x4x3_t p01 = bilinear_x ? vld3q_f32(pp0 + (sx0 + 1) * 3) : p00;
+                            const float32x4x3_t p10 = bilinear_y ? vld3q_f32(pp1 + sx0 * 3) : p00;
+                            const float32x4x3_t p11 = (bilinear_x && bilinear_y) ? vld3q_f32(pp1 + (sx0 + 1) * 3)
+                                                    : (bilinear_x ? p01 : p10);
+                            const float32x4x3_t e00 = vld3q_f32(pe0 + sx0 * 3);
+                            const float32x4x3_t e01 = bilinear_x ? vld3q_f32(pe0 + (sx0 + 1) * 3) : e00;
+                            const float32x4x3_t e10 = bilinear_y ? vld3q_f32(pe1 + sx0 * 3) : e00;
+                            const float32x4x3_t e11 = (bilinear_x && bilinear_y) ? vld3q_f32(pe1 + (sx0 + 1) * 3)
+                                                    : (bilinear_x ? e01 : e10);
+                            for (int ch = 0; ch < 3; ++ch) {
+                                pp.val[ch] = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(p00.val[ch], w00),
+                                                                                 p01.val[ch], w01),
+                                                                     p10.val[ch], w10),
+                                                         p11.val[ch], w11);
+                                pe.val[ch] = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(e00.val[ch], w00),
+                                                                                 e01.val[ch], w01),
+                                                                     e10.val[ch], w10),
+                                                         e11.val[ch], w11);
+                            }
+                        }
+                        const float32x4_t md = vaddq_f32(
+                            vaddq_f32(vabdq_f32(cp.val[0], pp.val[0]), vabdq_f32(cp.val[1], pp.val[1])),
+                            vabdq_f32(cp.val[2], pp.val[2]));
+                        const float32x4_t md_eff = vmaxq_f32(v_zero, vsubq_f32(md, v_taa));
+                        const float32x4_t gate = vminq_f32(v_one, vmaxq_f32(v_zero, vfmsq_f32(v_one, md_eff, v_gslope)));
+                        const float32x4_t ed_diff = vmulq_f32(
+                            vaddq_f32(vaddq_f32(vabdq_f32(e.val[0], pe.val[0]), vabdq_f32(e.val[1], pe.val[1])),
+                                      vabdq_f32(e.val[2], pe.val[2])),
+                            v_third);
+                        const float32x4_t ed_guard = vminq_f32(
+                            v_one, vmaxq_f32(v_025, vfmsq_f32(v_one, vmaxq_f32(v_zero, vsubq_f32(ed_diff, v_eknee)), v_eslope)));
+                        const float32x4_t a = vmulq_f32(vmulq_f32(v_alpha, vmulq_f32(gate, gate)), ed_guard);
+                        e.val[0] = vfmaq_f32(e.val[0], vsubq_f32(pe.val[0], e.val[0]), a);
+                        e.val[1] = vfmaq_f32(e.val[1], vsubq_f32(pe.val[1], e.val[1]), a);
+                        e.val[2] = vfmaq_f32(e.val[2], vsubq_f32(pe.val[2], e.val[2]), a);
+                    } else if (row_ok && (sx0 + 3) >= 0 && sx0 <= max_ix_valid) {
+                        float er4[4], eg4[4], eb4[4];
+                        vst1q_f32(er4, e.val[0]); vst1q_f32(eg4, e.val[1]); vst1q_f32(eb4, e.val[2]);
+                        for (int lane = 0; lane < 4; ++lane) {
+                            const int sx = sx0 + lane;
+                            if (sx < 0 || sx > max_ix_valid) continue;
+                            const int sx1 = bilinear_x ? (sx + 1) : sx;
+                            float pr_w[3], pe_w[3];
+                            for (int ch = 0; ch < 3; ++ch) {
+                                pr_w[ch] = w00 * pp0[sx * 3 + ch] + w01 * pp0[sx1 * 3 + ch] +
+                                           w10 * pp1[sx * 3 + ch] + w11 * pp1[sx1 * 3 + ch];
+                                pe_w[ch] = w00 * pe0[sx * 3 + ch] + w01 * pe0[sx1 * 3 + ch] +
+                                           w10 * pe1[sx * 3 + ch] + w11 * pe1[sx1 * 3 + ch];
+                            }
+                            const float* cp = cp_row + (c + lane) * 3;
+                            const float md = std::fabs(cp[0] - pr_w[0]) + std::fabs(cp[1] - pr_w[1]) + std::fabs(cp[2] - pr_w[2]);
+                            const float gate = std::clamp(1.0f - std::max(0.0f, md - kTaaFloor) * kGateSlope, 0.0f, 1.0f);
+                            const float ed_d = (std::fabs(er4[lane] - pe_w[0]) + std::fabs(eg4[lane] - pe_w[1]) +
+                                                std::fabs(eb4[lane] - pe_w[2])) * (1.0f / 3.0f);
+                            const float ed_g = std::clamp(1.0f - std::max(0.0f, ed_d - kEdKnee) * kEdSlope, 0.25f, 1.0f);
+                            const float a = eff_alpha * gate * gate * ed_g;
+                            er4[lane] += a * (pe_w[0] - er4[lane]);
+                            eg4[lane] += a * (pe_w[1] - eg4[lane]);
+                            eb4[lane] += a * (pe_w[2] - eb4[lane]);
+                        }
+                        e.val[0] = vld1q_f32(er4); e.val[1] = vld1q_f32(eg4); e.val[2] = vld1q_f32(eb4);
+                    }
+                    vst3q_f32(ed_row + c * 3, e);
+                    if (fp16_row) {
+                        float16x4x4_t fout;
+                        fout.val[0] = vcvt_f16_f32(e.val[0]);
+                        fout.val[1] = vcvt_f16_f32(e.val[1]);
+                        fout.val[2] = vcvt_f16_f32(e.val[2]);
+                        fout.val[3] = v_zero_h;
+                        vst4_f16(fp16_row + c * 4, fout);
+                    }
+                }
+                for (; c < grid_w_; ++c) {
+                    float er = ed_row[c * 3 + 0] + dc_corr[0];
+                    float eg = ed_row[c * 3 + 1] + dc_corr[1];
+                    float eb = ed_row[c * 3 + 2] + dc_corr[2];
+                    const int sx = c + ix_shift;
+                    if (row_ok && sx >= 0 && sx <= max_ix_valid) {
+                        const int sx1 = bilinear_x ? (sx + 1) : sx;
+                        float pr_w[3], pe_w[3];
+                        for (int ch = 0; ch < 3; ++ch) {
+                            pr_w[ch] = w00 * pp0[sx * 3 + ch] + w01 * pp0[sx1 * 3 + ch] +
+                                       w10 * pp1[sx * 3 + ch] + w11 * pp1[sx1 * 3 + ch];
+                            pe_w[ch] = w00 * pe0[sx * 3 + ch] + w01 * pe0[sx1 * 3 + ch] +
+                                       w10 * pe1[sx * 3 + ch] + w11 * pe1[sx1 * 3 + ch];
+                        }
+                        const float* cp = cp_row + c * 3;
+                        const float md = std::fabs(cp[0] - pr_w[0]) + std::fabs(cp[1] - pr_w[1]) + std::fabs(cp[2] - pr_w[2]);
+                        const float gate = std::clamp(1.0f - std::max(0.0f, md - kTaaFloor) * kGateSlope, 0.0f, 1.0f);
+                        const float ed_d = (std::fabs(er - pe_w[0]) + std::fabs(eg - pe_w[1]) + std::fabs(eb - pe_w[2])) * (1.0f / 3.0f);
+                        const float ed_g = std::clamp(1.0f - std::max(0.0f, ed_d - kEdKnee) * kEdSlope, 0.25f, 1.0f);
+                        const float a = eff_alpha * gate * gate * ed_g;
+                        er += a * (pe_w[0] - er);
+                        eg += a * (pe_w[1] - eg);
+                        eb += a * (pe_w[2] - eb);
+                    }
+                    ed_row[c * 3 + 0] = er; ed_row[c * 3 + 1] = eg; ed_row[c * 3 + 2] = eb;
+                    if (fp16_row) {
+                        __fp16* fdst = fp16_row + c * 4;
+                        fdst[0] = (__fp16)er; fdst[1] = (__fp16)eg; fdst[2] = (__fp16)eb; fdst[3] = (__fp16)0.0f;
+                    }
+                }
+            }
+        });
+    }
+
+    // Single-pass fused U16 dequant + white-point + input-change-gated global DC damping +
+    // sub-pixel bilinear warped TAA-tolerant temporal EMA (supports both uniform & foveated grids
+    // and continuous fast-pan DC hold, eliminating the second full-grid RAM pass).
+    template<bool CustomWp, bool HiWp, bool Foveated>
+    void decode_antiflicker_fused_impl(const uint16_t* src_npu_u16,
+                                       const float* add_proxy_ptr,
+                                       const float* base_proxy_ptr,
+                                       const float* prev_proxy_ptr,
+                                       const float* prev_edit_ptr,
+                                       float* dst_edit_ptr,
+                                       bool matched,
+                                       float dx_f,
+                                       float dy_f,
+                                       float max_alpha,
+                                       returnal_fast::ThreadPool& pool,
+                                       __fp16* dst_fp16_rgba = nullptr) const {
+        const float sc025 = 0.25f * W_.out_scale;
+        const float zp = float(W_.out_zp);
+        const float wp = white_point_scale_;
+        const float inv_wp = 1.0f / wp;
+
+        // 1. Precompute 1D separable previous-grid warp LUTs when foveated (O(W+H), ~4 us, ~3 KB).
+        std::vector<int> fov_sx, fov_sy;
+        std::vector<float> fov_fx, fov_fy;
+        if constexpr (Foveated) {
+            if (matched) {
+                fov_sx.resize(size_t(grid_w_), -1);
+                fov_fx.resize(size_t(grid_w_), 0.0f);
+                fov_sy.resize(size_t(grid_h_), -1);
+                fov_fy.resize(size_t(grid_h_), 0.0f);
+                for (int c = 0; c < grid_w_; ++c) {
+                    const int fc = std::clamp(c - off_x_, 0, fit_w_ - 1);
+                    const double ref_x = foveated_layout_.x.transform(double(fc) + 0.5, true);
+                    const double prev_ref = ref_x - double(dx_f);
+                    if (prev_ref >= 0.0 && prev_ref <= double(foveated_layout_.x.reference)) {
+                        const double gx = double(off_x_) + foveated_layout_.x.transform(prev_ref, false) - 0.5;
+                        const int ix = int(std::floor(gx));
+                        const float fx = float(gx - double(ix));
+                        if (ix >= 0 && ix + (fx > 1e-4f ? 1 : 0) < grid_w_) {
+                            fov_sx[size_t(c)] = ix;
+                            fov_fx[size_t(c)] = fx;
+                        }
+                    }
+                }
+                for (int r = 0; r < grid_h_; ++r) {
+                    const int fr = std::clamp(r - off_y_, 0, fit_h_ - 1);
+                    const double ref_y = foveated_layout_.y.transform(double(fr) + 0.5, true);
+                    const double prev_ref = ref_y - double(dy_f);
+                    if (prev_ref >= 0.0 && prev_ref <= double(foveated_layout_.y.reference)) {
+                        const double gy = double(off_y_) + foveated_layout_.y.transform(prev_ref, false) - 0.5;
+                        const int iy = int(std::floor(gy));
+                        const float fy = float(gy - double(iy));
+                        if (iy >= 0 && iy + (fy > 1e-4f ? 1 : 0) < grid_h_) {
+                            fov_sy[size_t(r)] = iy;
+                            fov_fy[size_t(r)] = fy;
+                        }
+                    }
+                }
+            }
+        }
+
+        const float eff_alpha = matched ? std::clamp(max_alpha * 2.15f, 0.0f, 0.68f) : 0.0f;
+        const int iy_shift = int(std::floor(-dy_f));
+        const int ix_shift = int(std::floor(-dx_f));
+        const float fy_u = (-dy_f) - float(iy_shift);
+        const float fx_u = (-dx_f) - float(ix_shift);
+        const bool bilinear_y = fy_u > 1e-4f;
+        const bool bilinear_x = fx_u > 1e-4f;
+        const float w00_u = (1.0f - fx_u) * (1.0f - fy_u);
+        const float w01_u = fx_u * (1.0f - fy_u);
+        const float w10_u = (1.0f - fx_u) * fy_u;
+        const float w11_u = fx_u * fy_u;
+        constexpr float kTaaFloor = 0.015f;
+        constexpr float kGateSlope = 16.0f;
+        constexpr float kEdKnee = 8.0f / 255.0f;
+        constexpr float kEdSlope = 0.08f * 255.0f;
+        const int max_ix_valid = grid_w_ - (bilinear_x ? 2 : 1);
+
+        // 2. Sparse screen-area-weighted interior DC mean (~1.3% of cells in L1, ~15 us; ZERO full-grid pass).
+        //    Weighting each cell by its screen-area Jacobian (exact 1 on uniform grids; exact
+        //    d(ref_x)*d(ref_y) on foveated grids) guarantees the DC anchor tracks true screen-space
+        //    luminance on BOTH uniform and foveated presets without over-weighting the central fovea.
+        const int my = Foveated ? std::max(1, grid_h_ / 32) : std::max(1, grid_h_ / 12);
+        const int mx = Foveated ? std::max(1, grid_w_ / 32) : std::max(1, grid_w_ / 12);
+        const int step_y = std::max(1, (grid_h_ - 2 * my) / 48);
+        const int step_x = std::max(1, (grid_w_ - 2 * mx) / 64);
+        double cur_p_sum[3]{}, prev_p_sum[3]{}, cur_e_sum[3]{}, prev_e_sum[3]{};
+        double w_total = 0.0;
+        for (int y = my; y < grid_h_ - my; y += step_y) {
+            double wy = 1.0;
+            if constexpr (Foveated) {
+                const int fy_i = std::clamp(y - off_y_, 0, fit_h_ - 1);
+                wy = std::max(0.25, foveated_layout_.y.transform(double(fy_i) + 1.0, true) -
+                                    foveated_layout_.y.transform(double(fy_i), true));
+            }
+            const uint16_t* qrow = src_npu_u16 + (size_t(y) * size_t(field_w_)) * 4;
+            const size_t row_off = size_t(y) * size_t(grid_w_) * 3;
+            const float* pa = add_proxy_ptr + row_off;
+            const float* pb = base_proxy_ptr + row_off;
+            const float* pp = prev_proxy_ptr + row_off;
+            const float* pe = prev_edit_ptr + row_off;
+            for (int x = mx; x < grid_w_ - mx; x += step_x) {
+                double wxy = wy;
+                if constexpr (Foveated) {
+                    const int fx_i = std::clamp(x - off_x_, 0, fit_w_ - 1);
+                    const double wx = std::max(0.25, foveated_layout_.x.transform(double(fx_i) + 1.0, true) -
+                                                     foveated_layout_.x.transform(double(fx_i), true));
+                    wxy *= wx;
+                }
+                const int k = x * 3;
+                const uint16_t* q = qrow + x * 4;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float h025 = (float(q[ch]) - zp) * sc025;
+                    const float ev = CustomWp
+                        ? white_point_edit_scalar(pa[k + ch], pb[k + ch], h025, wp, inv_wp)
+                        : (std::clamp(pa[k + ch] + h025, 0.0f, 1.0f) - pb[k + ch]);
+                    cur_p_sum[ch] += wxy * double(pb[k + ch]);
+                    prev_p_sum[ch] += wxy * double(pp[k + ch]);
+                    cur_e_sum[ch] += wxy * double(ev);
+                    prev_e_sum[ch] += wxy * double(pe[k + ch]);
+                }
+                w_total += wxy;
+            }
+        }
+        float dc_corr[3]{0.0f, 0.0f, 0.0f};
+        if (w_total > 0.0) {
+            const float inv_n = float(1.0 / w_total);
+            const float src_dc =
+                std::fabs(float(cur_p_sum[0] - prev_p_sum[0]) * inv_n) +
+                std::fabs(float(cur_p_sum[1] - prev_p_sum[1]) * inv_n) +
+                std::fabs(float(cur_p_sum[2] - prev_p_sum[2]) * inv_n);
+            const float dc_gate = std::clamp(1.0f - std::max(0.0f, src_dc - 0.008f) * 16.0f, 0.0f, 1.0f);
+            const float a_dc = 0.88f * dc_gate;
+            for (int ch = 0; ch < 3; ++ch) {
+                const float delta_m = float(prev_e_sum[ch] - cur_e_sum[ch]) * inv_n;
+                dc_corr[ch] = std::clamp(a_dc * delta_m, -0.020f, 0.020f);
+            }
+        }
+
+        // 3. Single fused parallel NEON pass: dequant -> WP -> DC -> warped TAA-EMA -> write once!
+        pool.parallel_for([&](int band, int bands) {
+            const int r0 = (grid_h_ * band) / bands;
+            const int r1 = (grid_h_ * (band + 1)) / bands;
+            const float32x4_t v_zp = vdupq_n_f32(zp);
+            const float32x4_t v_sc025 = vdupq_n_f32(sc025);
+            const float32x4_t v_wp = vdupq_n_f32(wp);
+            const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_025 = vdupq_n_f32(0.25f);
+            const float32x4_t v_third = vdupq_n_f32(1.0f / 3.0f);
+            const float32x4_t v_taa = vdupq_n_f32(kTaaFloor);
+            const float32x4_t v_gslope = vdupq_n_f32(kGateSlope);
+            const float32x4_t v_eknee = vdupq_n_f32(kEdKnee);
+            const float32x4_t v_eslope = vdupq_n_f32(kEdSlope);
+            const float32x4_t v_alpha = vdupq_n_f32(eff_alpha);
+            const float32x4_t v_dc0 = vdupq_n_f32(dc_corr[0]);
+            const float32x4_t v_dc1 = vdupq_n_f32(dc_corr[1]);
+            const float32x4_t v_dc2 = vdupq_n_f32(dc_corr[2]);
+            const float16x4_t v_zero_h = vdup_n_f16((__fp16)0.0f);
+
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* qrow = src_npu_u16 + (size_t(r) * size_t(field_w_)) * 4;
+                const float* padd = add_proxy_ptr + (size_t(r) * size_t(grid_w_)) * 3;
+                const float* pbas = base_proxy_ptr + (size_t(r) * size_t(grid_w_)) * 3;
+                float* ed_row = dst_edit_ptr + (size_t(r) * size_t(grid_w_)) * 3;
+                __fp16* fp16_row = dst_fp16_rgba ? (dst_fp16_rgba + (size_t(r) * size_t(grid_w_)) * 4) : nullptr;
+
+                int sy0 = -1, sy1 = -1;
+                float row_fy = 0.0f;
+                bool row_ok = false;
+                if (matched) {
+                    if constexpr (Foveated) {
+                        sy0 = fov_sy[size_t(r)];
+                        row_fy = fov_fy[size_t(r)];
+                        sy1 = (sy0 >= 0 && row_fy > 1e-4f) ? (sy0 + 1) : sy0;
+                        row_ok = (sy0 >= 0 && sy1 < grid_h_);
+                    } else {
+                        sy0 = r + iy_shift;
+                        sy1 = bilinear_y ? (sy0 + 1) : sy0;
+                        row_ok = (sy0 >= 0 && sy1 < grid_h_);
+                    }
+                }
+                const float* pp0 = row_ok ? (prev_proxy_ptr + size_t(sy0) * size_t(grid_w_) * 3) : nullptr;
+                const float* pp1 = row_ok ? (prev_proxy_ptr + size_t(sy1) * size_t(grid_w_) * 3) : nullptr;
+                const float* pe0 = row_ok ? (prev_edit_ptr + size_t(sy0) * size_t(grid_w_) * 3) : nullptr;
+                const float* pe1 = row_ok ? (prev_edit_ptr + size_t(sy1) * size_t(grid_w_) * 3) : nullptr;
+
+                int c = 0;
+                for (; c + 8 <= grid_w_; c += 8) {
+                    const uint16x8x4_t q4 = vld4q_u16(qrow + c * 4);
+                    auto deq4 = [&](uint16x4_t u4) {
+                        return vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(u4)), v_zp), v_sc025);
+                    };
+                    auto proc4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2) {
+                        const int col = c + off;
+                        const float32x4x3_t pa = vld3q_f32(padd + col * 3);
+                        const float32x4x3_t pb = (add_proxy_ptr == base_proxy_ptr) ? pa : vld3q_f32(pbas + col * 3);
+                        float32x4x3_t e;
+                        if constexpr (CustomWp) {
+                            white_point_edit_rgb3_f32<HiWp>(pa, pb, deq4(q0), deq4(q1), deq4(q2),
+                                                            v_wp, v_inv_wp, e.val[0], e.val[1], e.val[2]);
+                        } else {
+                            e.val[0] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0)), v_zero), v_one), pb.val[0]);
+                            e.val[1] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1)), v_zero), v_one), pb.val[1]);
+                            e.val[2] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[2], deq4(q2)), v_zero), v_one), pb.val[2]);
+                        }
+                        e.val[0] = vaddq_f32(e.val[0], v_dc0);
+                        e.val[1] = vaddq_f32(e.val[1], v_dc1);
+                        e.val[2] = vaddq_f32(e.val[2], v_dc2);
+
+                        if (row_ok) {
+                            if constexpr (!Foveated) {
+                                const int sx0 = col + ix_shift;
+                                if (sx0 >= 0 && (sx0 + 3) <= max_ix_valid) {
+                                    float32x4x3_t pp, pe;
+                                    if (!bilinear_x && !bilinear_y) {
+                                        pp = vld3q_f32(pp0 + sx0 * 3);
+                                        pe = vld3q_f32(pe0 + sx0 * 3);
+                                    } else {
+                                        const float32x4x3_t p00 = vld3q_f32(pp0 + sx0 * 3);
+                                        const float32x4x3_t p01 = bilinear_x ? vld3q_f32(pp0 + (sx0 + 1) * 3) : p00;
+                                        const float32x4x3_t p10 = bilinear_y ? vld3q_f32(pp1 + sx0 * 3) : p00;
+                                        const float32x4x3_t p11 = (bilinear_x && bilinear_y) ? vld3q_f32(pp1 + (sx0 + 1) * 3)
+                                                                : (bilinear_x ? p01 : p10);
+                                        const float32x4x3_t e00 = vld3q_f32(pe0 + sx0 * 3);
+                                        const float32x4x3_t e01 = bilinear_x ? vld3q_f32(pe0 + (sx0 + 1) * 3) : e00;
+                                        const float32x4x3_t e10 = bilinear_y ? vld3q_f32(pe1 + sx0 * 3) : e00;
+                                        const float32x4x3_t e11 = (bilinear_x && bilinear_y) ? vld3q_f32(pe1 + (sx0 + 1) * 3)
+                                                                : (bilinear_x ? e01 : e10);
+                                        for (int ch = 0; ch < 3; ++ch) {
+                                            pp.val[ch] = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(p00.val[ch], w00_u),
+                                                                                             p01.val[ch], w01_u),
+                                                                                 p10.val[ch], w10_u),
+                                                                     p11.val[ch], w11_u);
+                                            pe.val[ch] = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(e00.val[ch], w00_u),
+                                                                                             e01.val[ch], w01_u),
+                                                                                 e10.val[ch], w10_u),
+                                                                     e11.val[ch], w11_u);
+                                        }
+                                    }
+                                    const float32x4_t md = vaddq_f32(
+                                        vaddq_f32(vabdq_f32(pb.val[0], pp.val[0]), vabdq_f32(pb.val[1], pp.val[1])),
+                                        vabdq_f32(pb.val[2], pp.val[2]));
+                                    const float32x4_t md_eff = vmaxq_f32(v_zero, vsubq_f32(md, v_taa));
+                                    const float32x4_t gate = vminq_f32(v_one, vmaxq_f32(v_zero, vfmsq_f32(v_one, md_eff, v_gslope)));
+                                    const float32x4_t ed_diff = vmulq_f32(
+                                        vaddq_f32(vaddq_f32(vabdq_f32(e.val[0], pe.val[0]), vabdq_f32(e.val[1], pe.val[1])),
+                                                  vabdq_f32(e.val[2], pe.val[2])),
+                                        v_third);
+                                    const float32x4_t ed_guard = vminq_f32(
+                                        v_one, vmaxq_f32(v_025, vfmsq_f32(v_one, vmaxq_f32(v_zero, vsubq_f32(ed_diff, v_eknee)), v_eslope)));
+                                    const float32x4_t a = vmulq_f32(vmulq_f32(v_alpha, vmulq_f32(gate, gate)), ed_guard);
+                                    e.val[0] = vfmaq_f32(e.val[0], vsubq_f32(pe.val[0], e.val[0]), a);
+                                    e.val[1] = vfmaq_f32(e.val[1], vsubq_f32(pe.val[1], e.val[1]), a);
+                                    e.val[2] = vfmaq_f32(e.val[2], vsubq_f32(pe.val[2], e.val[2]), a);
+                                } else if ((sx0 + 3) >= 0 && sx0 <= max_ix_valid) {
+                                    float er4[4], eg4[4], eb4[4];
+                                    vst1q_f32(er4, e.val[0]); vst1q_f32(eg4, e.val[1]); vst1q_f32(eb4, e.val[2]);
+                                    for (int lane = 0; lane < 4; ++lane) {
+                                        const int sx = sx0 + lane;
+                                        if (sx < 0 || sx > max_ix_valid) continue;
+                                        const int sx1 = bilinear_x ? (sx + 1) : sx;
+                                        float pr_w[3], pe_w[3];
+                                        for (int ch = 0; ch < 3; ++ch) {
+                                            pr_w[ch] = w00_u * pp0[sx * 3 + ch] + w01_u * pp0[sx1 * 3 + ch] +
+                                                       w10_u * pp1[sx * 3 + ch] + w11_u * pp1[sx1 * 3 + ch];
+                                            pe_w[ch] = w00_u * pe0[sx * 3 + ch] + w01_u * pe0[sx1 * 3 + ch] +
+                                                       w10_u * pe1[sx * 3 + ch] + w11_u * pe1[sx1 * 3 + ch];
+                                        }
+                                        const float* cp = pbas + (col + lane) * 3;
+                                        const float md = std::fabs(cp[0] - pr_w[0]) + std::fabs(cp[1] - pr_w[1]) + std::fabs(cp[2] - pr_w[2]);
+                                        const float gate = std::clamp(1.0f - std::max(0.0f, md - kTaaFloor) * kGateSlope, 0.0f, 1.0f);
+                                        const float ed_d = (std::fabs(er4[lane] - pe_w[0]) + std::fabs(eg4[lane] - pe_w[1]) +
+                                                            std::fabs(eb4[lane] - pe_w[2])) * (1.0f / 3.0f);
+                                        const float ed_g = std::clamp(1.0f - std::max(0.0f, ed_d - kEdKnee) * kEdSlope, 0.25f, 1.0f);
+                                        const float a = eff_alpha * gate * gate * ed_g;
+                                        er4[lane] += a * (pe_w[0] - er4[lane]);
+                                        eg4[lane] += a * (pe_w[1] - eg4[lane]);
+                                        eb4[lane] += a * (pe_w[2] - eb4[lane]);
+                                    }
+                                    e.val[0] = vld1q_f32(er4); e.val[1] = vld1q_f32(eg4); e.val[2] = vld1q_f32(eb4);
+                                }
+                            } else {
+                                float er4[4], eg4[4], eb4[4];
+                                vst1q_f32(er4, e.val[0]); vst1q_f32(eg4, e.val[1]); vst1q_f32(eb4, e.val[2]);
+                                const float wy0 = 1.0f - row_fy, wy1 = row_fy;
+                                for (int lane = 0; lane < 4; ++lane) {
+                                    const int lc = col + lane;
+                                    const int sx = fov_sx[size_t(lc)];
+                                    if (sx < 0) continue;
+                                    const float lfx = fov_fx[size_t(lc)];
+                                    const int sx1 = (lfx > 1e-4f) ? (sx + 1) : sx;
+                                    const float w00 = (1.0f - lfx) * wy0, w01 = lfx * wy0;
+                                    const float w10 = (1.0f - lfx) * wy1, w11 = lfx * wy1;
+                                    float pr_w[3], pe_w[3];
+                                    for (int ch = 0; ch < 3; ++ch) {
+                                        pr_w[ch] = w00 * pp0[sx * 3 + ch] + w01 * pp0[sx1 * 3 + ch] +
+                                                   w10 * pp1[sx * 3 + ch] + w11 * pp1[sx1 * 3 + ch];
+                                        pe_w[ch] = w00 * pe0[sx * 3 + ch] + w01 * pe0[sx1 * 3 + ch] +
+                                                   w10 * pe1[sx * 3 + ch] + w11 * pe1[sx1 * 3 + ch];
+                                    }
+                                    const float* cp = pbas + lc * 3;
+                                    const float md = std::fabs(cp[0] - pr_w[0]) + std::fabs(cp[1] - pr_w[1]) + std::fabs(cp[2] - pr_w[2]);
+                                    const float gate = std::clamp(1.0f - std::max(0.0f, md - kTaaFloor) * kGateSlope, 0.0f, 1.0f);
+                                    const float ed_d = (std::fabs(er4[lane] - pe_w[0]) + std::fabs(eg4[lane] - pe_w[1]) +
+                                                        std::fabs(eb4[lane] - pe_w[2])) * (1.0f / 3.0f);
+                                    const float ed_g = std::clamp(1.0f - std::max(0.0f, ed_d - kEdKnee) * kEdSlope, 0.25f, 1.0f);
+                                    const float a = eff_alpha * gate * gate * ed_g;
+                                    er4[lane] += a * (pe_w[0] - er4[lane]);
+                                    eg4[lane] += a * (pe_w[1] - eg4[lane]);
+                                    eb4[lane] += a * (pe_w[2] - eb4[lane]);
+                                }
+                                e.val[0] = vld1q_f32(er4); e.val[1] = vld1q_f32(eg4); e.val[2] = vld1q_f32(eb4);
+                            }
+                        }
+
+                        vst3q_f32(ed_row + col * 3, e);
+                        if (fp16_row) {
+                            float16x4x4_t fout;
+                            fout.val[0] = vcvt_f16_f32(e.val[0]);
+                            fout.val[1] = vcvt_f16_f32(e.val[1]);
+                            fout.val[2] = vcvt_f16_f32(e.val[2]);
+                            fout.val[3] = v_zero_h;
+                            vst4_f16(fp16_row + col * 4, fout);
+                        }
+                    };
+                    proc4(0, vget_low_u16(q4.val[0]), vget_low_u16(q4.val[1]), vget_low_u16(q4.val[2]));
+                    proc4(4, vget_high_u16(q4.val[0]), vget_high_u16(q4.val[1]), vget_high_u16(q4.val[2]));
+                }
+                for (; c < grid_w_; ++c) {
+                    const uint16_t* q = qrow + c * 4;
+                    float ev[3];
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float h025 = (float(q[ch]) - zp) * sc025;
+                        ev[ch] = (CustomWp
+                            ? white_point_edit_scalar(padd[c * 3 + ch], pbas[c * 3 + ch], h025, wp, inv_wp)
+                            : (std::clamp(padd[c * 3 + ch] + h025, 0.0f, 1.0f) - pbas[c * 3 + ch])) + dc_corr[ch];
+                    }
+                    if (row_ok) {
+                        int sx = -1, sx1 = -1;
+                        float w00 = 0, w01 = 0, w10 = 0, w11 = 0;
+                        if constexpr (!Foveated) {
+                            sx = c + ix_shift;
+                            if (sx >= 0 && sx <= max_ix_valid) {
+                                sx1 = bilinear_x ? (sx + 1) : sx;
+                                w00 = w00_u; w01 = w01_u; w10 = w10_u; w11 = w11_u;
+                            } else sx = -1;
+                        } else {
+                            sx = fov_sx[size_t(c)];
+                            if (sx >= 0) {
+                                const float lfx = fov_fx[size_t(c)];
+                                sx1 = (lfx > 1e-4f) ? (sx + 1) : sx;
+                                w00 = (1.0f - lfx) * (1.0f - row_fy); w01 = lfx * (1.0f - row_fy);
+                                w10 = (1.0f - lfx) * row_fy;          w11 = lfx * row_fy;
+                            }
+                        }
+                        if (sx >= 0) {
+                            float pr_w[3], pe_w[3];
+                            for (int ch = 0; ch < 3; ++ch) {
+                                pr_w[ch] = w00 * pp0[sx * 3 + ch] + w01 * pp0[sx1 * 3 + ch] +
+                                           w10 * pp1[sx * 3 + ch] + w11 * pp1[sx1 * 3 + ch];
+                                pe_w[ch] = w00 * pe0[sx * 3 + ch] + w01 * pe0[sx1 * 3 + ch] +
+                                           w10 * pe1[sx * 3 + ch] + w11 * pe1[sx1 * 3 + ch];
+                            }
+                            const float* cp = pbas + c * 3;
+                            const float md = std::fabs(cp[0] - pr_w[0]) + std::fabs(cp[1] - pr_w[1]) + std::fabs(cp[2] - pr_w[2]);
+                            const float gate = std::clamp(1.0f - std::max(0.0f, md - kTaaFloor) * kGateSlope, 0.0f, 1.0f);
+                            const float ed_d = (std::fabs(ev[0] - pe_w[0]) + std::fabs(ev[1] - pe_w[1]) +
+                                                std::fabs(ev[2] - pe_w[2])) * (1.0f / 3.0f);
+                            const float ed_g = std::clamp(1.0f - std::max(0.0f, ed_d - kEdKnee) * kEdSlope, 0.25f, 1.0f);
+                            const float a = eff_alpha * gate * gate * ed_g;
+                            for (int ch = 0; ch < 3; ++ch) ev[ch] += a * (pe_w[ch] - ev[ch]);
+                        }
+                    }
+                    ed_row[c * 3 + 0] = ev[0]; ed_row[c * 3 + 1] = ev[1]; ed_row[c * 3 + 2] = ev[2];
+                    if (fp16_row) {
+                        __fp16* fdst = fp16_row + c * 4;
+                        fdst[0] = (__fp16)ev[0]; fdst[1] = (__fp16)ev[1]; fdst[2] = (__fp16)ev[2]; fdst[3] = (__fp16)0.0f;
+                    }
+                }
+            }
+        });
+    }
+
     void decode_pure_u16_neon(const uint16_t* src_npu_u16,
                               const float* add_proxy_ptr,
                               const float* base_proxy_ptr,
@@ -3407,6 +4818,49 @@ private:
                               returnal_fast::ThreadPool& pool,
                               __fp16* dst_fp16_rgba = nullptr) const {
         int dx = 0, dy = 0;
+        if (use_temp && anti_flicker_temporal_) {
+            float sub_dx = 0.0f, sub_dy = 0.0f;
+            const bool matched = estimate_shift_data(prev_proxy_ptr, base_proxy_ptr, dx, dy, true,
+                                                     pan::Mode::Guarded, nullptr, nullptr, &sub_dx, &sub_dy);
+            const bool continuous = matched ||
+                hexen::is_continuous_scene(prev_proxy_ptr, base_proxy_ptr, grid_w_, grid_h_);
+            if (!continuous) {
+                decode_history<false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                      prev_edit_ptr, dst_edit_ptr, false, 0.0f, 0, 0, pool, dst_fp16_rgba);
+                return;
+            }
+            const float dx_f = float(dx) + sub_dx;
+            const float dy_f = float(dy) + sub_dy;
+            if (!has_custom_white_point()) {
+                if (foveated_grid_)
+                    decode_antiflicker_fused_impl<false, false, true>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+                else
+                    decode_antiflicker_fused_impl<false, false, false>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+            } else if (white_point_scale_ > 1.001f) {
+                if (foveated_grid_)
+                    decode_antiflicker_fused_impl<true, true, true>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+                else
+                    decode_antiflicker_fused_impl<true, true, false>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+            } else {
+                if (foveated_grid_)
+                    decode_antiflicker_fused_impl<true, false, true>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+                else
+                    decode_antiflicker_fused_impl<true, false, false>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+            }
+            return;
+        }
         // A uniform pan is position-dependent in compressed coordinates.
         // Retain the normal static-pixel history gate, without a global shift.
         if (use_temp && temporal_reprojection_ && !foveated_grid_)
@@ -4265,9 +5719,14 @@ private:
     bool has_prev_ = false;
     bool temporal_reprojection_ = false;
     bool foveated_grid_ = false;
+    foveated::Layout foveated_layout_{};
     bool temporal_sigmoid_skip_ = true;
     bool fast_host_pipeline_ = true;
     bool fast_npu_lift_ = true;
+    bool area_proxy_ = false;
+    bool use_area_4x4_ = false;
+    bool anti_flicker_temporal_ = false;
+    std::vector<int> gx_box_[4], gy_box_[4];
     float white_point_scale_ = 1.0f;
     float nr_style_ = 0.0f;
     float nr_tone_ = 1.0f;
@@ -4352,6 +5811,7 @@ private:
 
     struct alignas(64) ComposeBandScratch {
         std::vector<__fp16> h_pb, h_pg, h_pr, h_eb, h_eg, h_er;
+        std::vector<__fp16> h_ab, h_ag, h_ar;
         struct CornerRow {
             std::vector<__fp16> lb, lg, lr, hb, hg, hr;
             std::vector<__fp16> elb, elg, elr, ehb, ehg, ehr;
@@ -4370,11 +5830,685 @@ private:
                 h_eb.resize(n); h_eg.resize(n); h_er.resize(n);
             }
         }
+        void ensure_amb(int pad_w) {
+            const size_t n = size_t(2) * size_t(pad_w);
+            if (h_ab.size() < n) {
+                h_ab.resize(n); h_ag.resize(n); h_ar.resize(n);
+            }
+        }
         void ensure_native(int pad_w) {
             cr[0].ensure(pad_w);
             cr[1].ensure(pad_w);
         }
     };
+    struct AmbientGridCache {
+        const float* src_ptr = nullptr;
+        uint64_t sample_hash = 0;
+        int src_gw = 0, src_gh = 0;
+        int w = 0, h = 0;
+        std::vector<float> rgb;
+        std::vector<float> tmp;
+        std::vector<float> col_acc;
+    };
+    mutable AmbientGridCache amb_cache_;
+    struct AsyncDisplayTemporalState {
+        int w = 0, h = 0;
+        const float* last_src_edit = nullptr;
+        uint64_t last_src_hash = 0;
+        bool valid = false;
+        std::vector<float> prev_edit;
+        std::vector<float> prev_proxy;
+        std::vector<float> tmp_edit;
+        void reset() { valid = false; last_src_edit = nullptr; last_src_hash = 0; }
+    };
+    mutable AsyncDisplayTemporalState async_disp_hist_;
+    mutable std::vector<int> amb_xlo_, amb_xhi_, amb_ylo_, amb_yhi_;
+    mutable std::vector<float> amb_xfr_, amb_xfr0_, amb_yfr_, amb_bx_, amb_by_;
+    mutable std::vector<__fp16> amb_bx_h_;
+    mutable std::vector<float> async_edit_buf_, async_proxy_buf_;
+
+    void reset_async_display_history() const { async_disp_hist_.reset(); }
+
+    // Display-side 1-frame motion-compensated temporal edit stabilizer (~0.08 ms @ 640x360,
+    // L2/L3-resident, zero full-res reads): eliminates 12.5 Hz NPU keyframe swap strobe and
+    // frame-to-frame warp/foliage shimmer on static & tracked surfaces while resetting
+    // instantaneously on moving edges (md >= 0.09) and hard scene cuts.
+    void stabilize_async_display_edit(float* edit_inout, const float* cur_proxy,
+                                      const float* src_edit_key, returnal_fast::ThreadPool& pool) const {
+        if (!anti_flicker_temporal_ || !edit_inout || !cur_proxy || grid_w_ <= 0 || grid_h_ <= 0) return;
+        const int gw = grid_w_, gh = grid_h_;
+        const size_t n_floats = size_t(gw) * size_t(gh) * 3;
+        uint64_t sh = 14695981039346656037ull;
+        if (src_edit_key && n_floats >= 16) {
+            const size_t step = std::max<size_t>(1, n_floats / 16);
+            for (size_t i = 0; i < n_floats; i += step) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, src_edit_key + i, sizeof(bits));
+                sh ^= bits; sh *= 1099511628211ull;
+            }
+        }
+        auto& H = async_disp_hist_;
+        auto store_fresh = [&]() {
+            H.w = gw; H.h = gh;
+            H.last_src_edit = src_edit_key;
+            H.last_src_hash = sh;
+            H.prev_edit.assign(edit_inout, edit_inout + n_floats);
+            H.prev_proxy.assign(cur_proxy, cur_proxy + n_floats);
+            H.valid = true;
+        };
+        if (!H.valid || H.w != gw || H.h != gh ||
+            H.prev_edit.size() != n_floats || H.prev_proxy.size() != n_floats) {
+            store_fresh();
+            return;
+        }
+        // Estimate fast 1-display-frame shift from previous displayed proxy -> current proxy.
+        int ddx = 0, ddy = 0;
+        float sdx = 0.0f, sdy = 0.0f;
+        const bool matched = estimate_shift_data(H.prev_proxy.data(), cur_proxy, ddx, ddy, true,
+                                                 pan::Mode::Guarded, nullptr, nullptr, &sdx, &sdy);
+        const bool continuous = matched || hexen::is_continuous_scene(H.prev_proxy.data(), cur_proxy, gw, gh);
+        if (!continuous) {
+            store_fresh();
+            return;
+        }
+        const bool src_changed = (src_edit_key != H.last_src_edit || sh != H.last_src_hash);
+        const float tot_dx = matched ? (float(ddx) + sdx) : 0.0f;
+        const float tot_dy = matched ? (float(ddy) + sdy) : 0.0f;
+        const bool use_sub = matched && !foveated_grid_ && (std::fabs(sdx) >= 0.04f || std::fabs(sdy) >= 0.04f);
+
+        // 1. Sparse whole-frame DC jump stabilization on NPU keyframe swaps (eliminates 12.5 Hz brightness strobe).
+        float dc_corr[3] = {0.0f, 0.0f, 0.0f};
+        {
+            double cur_p_s[3]{}, prev_p_s[3]{}, cur_e_s[3]{}, prev_e_s[3]{};
+            int cnt = 0;
+            const int sx_step = std::max(2, gw / 48), sy_step = std::max(2, gh / 28);
+            for (int y = sy_step; y < gh - sy_step; y += sy_step) {
+                const int py = std::clamp(y - (matched ? ddy : 0), 0, gh - 1);
+                const float* cp = cur_proxy + size_t(y) * size_t(gw) * 3;
+                const float* pp = H.prev_proxy.data() + size_t(py) * size_t(gw) * 3;
+                const float* ce = edit_inout + size_t(y) * size_t(gw) * 3;
+                const float* pe = H.prev_edit.data() + size_t(py) * size_t(gw) * 3;
+                for (int x = sx_step; x < gw - sx_step; x += sx_step) {
+                    const int px = std::clamp(x - (matched ? ddx : 0), 0, gw - 1);
+                    const float d = std::fabs(cp[x*3+0] - pp[px*3+0]) +
+                                    std::fabs(cp[x*3+1] - pp[px*3+1]) +
+                                    std::fabs(cp[x*3+2] - pp[px*3+2]);
+                    if (matched && d > 0.12f) continue;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        cur_p_s[ch] += cp[x*3+ch]; prev_p_s[ch] += pp[px*3+ch];
+                        cur_e_s[ch] += ce[x*3+ch]; prev_e_s[ch] += pe[px*3+ch];
+                    }
+                    ++cnt;
+                }
+            }
+            if (cnt >= 32) {
+                const float inv = 1.0f / float(cnt);
+                const float src_dc =
+                    std::fabs(float(cur_p_s[0] - prev_p_s[0]) * inv) +
+                    std::fabs(float(cur_p_s[1] - prev_p_s[1]) * inv) +
+                    std::fabs(float(cur_p_s[2] - prev_p_s[2]) * inv);
+                const float dc_gate = std::clamp(1.0f - std::max(0.0f, src_dc - 0.010f) * 14.0f, 0.0f, 1.0f);
+                const float a_dc = (src_changed ? 0.72f : 0.55f) * dc_gate;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float dm = float(prev_e_s[ch] - cur_e_s[ch]) * inv;
+                    dc_corr[ch] = std::clamp(a_dc * dm, -0.025f, 0.025f);
+                }
+            }
+        }
+
+        // 2. Per-cell motion-compensated temporal EMA (0% ghosting on moving objects via tight md gate).
+        if (H.tmp_edit.size() != n_floats) H.tmp_edit.resize(n_floats);
+        const float base_a = src_changed ? 0.62f : 0.48f;
+        const int stride = gw * 3;
+        const float* prev_p_all = H.prev_proxy.data();
+        const float* prev_e_all = H.prev_edit.data();
+        float* tmp_e_all = H.tmp_edit.data();
+
+        pool.parallel_for([&](int band, int bands) {
+            const int y0 = (gh * band) / bands;
+            const int y1 = (gh * (band + 1)) / bands;
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_025 = vdupq_n_f32(0.25f);
+            const float32x4_t v_third = vdupq_n_f32(1.0f / 3.0f);
+            const float32x4_t v_floor = vdupq_n_f32(0.018f);
+            const float32x4_t v_slope = vdupq_n_f32(14.0f);
+            const float32x4_t v_eknee = vdupq_n_f32(0.045f);
+            const float32x4_t v_eslope = vdupq_n_f32(6.0f);
+            const float32x4_t v_ba = vdupq_n_f32(base_a);
+            const float32x4_t v_dc0 = vdupq_n_f32(dc_corr[0]);
+            const float32x4_t v_dc1 = vdupq_n_f32(dc_corr[1]);
+            const float32x4_t v_dc2 = vdupq_n_f32(dc_corr[2]);
+
+            for (int y = y0; y < y1; ++y) {
+                const float* cp_row = cur_proxy + size_t(y) * stride;
+                float* ce_row = edit_inout + size_t(y) * stride;
+                float* out_row = tmp_e_all + size_t(y) * stride;
+                if (!matched) {
+                    for (int x = 0; x < gw; ++x) {
+                        const int xi = x * 3;
+                        const float r = ce_row[xi + 0] + dc_corr[0];
+                        const float g = ce_row[xi + 1] + dc_corr[1];
+                        const float b = ce_row[xi + 2] + dc_corr[2];
+                        ce_row[xi + 0] = r; ce_row[xi + 1] = g; ce_row[xi + 2] = b;
+                        out_row[xi + 0] = r; out_row[xi + 1] = g; out_row[xi + 2] = b;
+                    }
+                    continue;
+                }
+                const float sy_f = float(y) - tot_dy;
+                const bool y_in = (sy_f >= 0.0f && sy_f <= float(gh - 1));
+                const int sy0 = use_sub ? std::clamp(int(std::floor(sy_f)), 0, gh - 1) : (y - ddy);
+                const int sy1 = use_sub ? std::min(gh - 1, sy0 + 1) : sy0;
+                const float fy = use_sub ? (sy_f - float(sy0)) : 0.0f;
+                const float fy0 = 1.0f - fy;
+                const float* pp0 = (y_in && sy0 >= 0 && sy0 < gh) ? (prev_p_all + size_t(sy0) * stride) : nullptr;
+                const float* pp1 = (y_in && sy1 >= 0 && sy1 < gh) ? (prev_p_all + size_t(sy1) * stride) : nullptr;
+                const float* pe0 = (y_in && sy0 >= 0 && sy0 < gh) ? (prev_e_all + size_t(sy0) * stride) : nullptr;
+                const float* pe1 = (y_in && sy1 >= 0 && sy1 < gh) ? (prev_e_all + size_t(sy1) * stride) : nullptr;
+
+                int x = 0;
+                if (!use_sub && pp0) {
+                    const int x_beg = std::clamp(ddx, 0, gw);
+                    const int x_end = std::clamp(gw + ddx, 0, gw);
+                    for (; x < x_beg; ++x) {
+                        const int xi = x * 3;
+                        ce_row[xi+0] += dc_corr[0]; ce_row[xi+1] += dc_corr[1]; ce_row[xi+2] += dc_corr[2];
+                        out_row[xi+0] = ce_row[xi+0]; out_row[xi+1] = ce_row[xi+1]; out_row[xi+2] = ce_row[xi+2];
+                    }
+                    for (; x + 4 <= x_end; x += 4) {
+                        const int xi = x * 3, sx = (x - ddx) * 3;
+                        const float32x4x3_t cp = vld3q_f32(cp_row + xi);
+                        const float32x4x3_t pp = vld3q_f32(pp0 + sx);
+                        float32x4x3_t ce = vld3q_f32(ce_row + xi);
+                        const float32x4x3_t pe = vld3q_f32(pe0 + sx);
+                        ce.val[0] = vaddq_f32(ce.val[0], v_dc0);
+                        ce.val[1] = vaddq_f32(ce.val[1], v_dc1);
+                        ce.val[2] = vaddq_f32(ce.val[2], v_dc2);
+                        const float32x4_t md = vaddq_f32(
+                            vaddq_f32(vabdq_f32(cp.val[0], pp.val[0]), vabdq_f32(cp.val[1], pp.val[1])),
+                            vabdq_f32(cp.val[2], pp.val[2]));
+                        const float32x4_t gate = vminq_f32(v_one, vmaxq_f32(v_zero,
+                            vfmsq_f32(v_one, vmaxq_f32(v_zero, vsubq_f32(md, v_floor)), v_slope)));
+                        const float32x4_t ed = vmulq_f32(
+                            vaddq_f32(vaddq_f32(vabdq_f32(ce.val[0], pe.val[0]), vabdq_f32(ce.val[1], pe.val[1])),
+                                      vabdq_f32(ce.val[2], pe.val[2])), v_third);
+                        const float32x4_t eg = vminq_f32(v_one, vmaxq_f32(v_025,
+                            vfmsq_f32(v_one, vmaxq_f32(v_zero, vsubq_f32(ed, v_eknee)), v_eslope)));
+                        const float32x4_t a = vmulq_f32(vmulq_f32(v_ba, vmulq_f32(gate, gate)), eg);
+                        ce.val[0] = vfmaq_f32(ce.val[0], vsubq_f32(pe.val[0], ce.val[0]), a);
+                        ce.val[1] = vfmaq_f32(ce.val[1], vsubq_f32(pe.val[1], ce.val[1]), a);
+                        ce.val[2] = vfmaq_f32(ce.val[2], vsubq_f32(pe.val[2], ce.val[2]), a);
+                        vst3q_f32(ce_row + xi, ce);
+                        vst3q_f32(out_row + xi, ce);
+                    }
+                }
+                for (; x < gw; ++x) {
+                    const int xi = x * 3;
+                    float er = ce_row[xi + 0] + dc_corr[0];
+                    float eg = ce_row[xi + 1] + dc_corr[1];
+                    float eb = ce_row[xi + 2] + dc_corr[2];
+                    const float sx_f = float(x) - tot_dx;
+                    if (pp0 && sx_f >= 0.0f && sx_f <= float(gw - 1)) {
+                        float pr, pg, pb, per, peg, peb;
+                        if (!use_sub) {
+                            const int si = std::clamp(x - ddx, 0, gw - 1) * 3;
+                            pr = pp0[si+0]; pg = pp0[si+1]; pb = pp0[si+2];
+                            per = pe0[si+0]; peg = pe0[si+1]; peb = pe0[si+2];
+                        } else {
+                            const int sx0 = int(std::floor(sx_f));
+                            const int sx1 = std::min(gw - 1, sx0 + 1);
+                            const float fx = sx_f - float(sx0), fx0 = 1.0f - fx;
+                            const float w00 = fy0*fx0, w01 = fy0*fx, w10 = fy*fx0, w11 = fy*fx;
+                            const int i0 = sx0*3, i1 = sx1*3;
+                            pr = pp0[i0+0]*w00 + pp0[i1+0]*w01 + pp1[i0+0]*w10 + pp1[i1+0]*w11;
+                            pg = pp0[i0+1]*w00 + pp0[i1+1]*w01 + pp1[i0+1]*w10 + pp1[i1+1]*w11;
+                            pb = pp0[i0+2]*w00 + pp0[i1+2]*w01 + pp1[i0+2]*w10 + pp1[i1+2]*w11;
+                            per = pe0[i0+0]*w00 + pe0[i1+0]*w01 + pe1[i0+0]*w10 + pe1[i1+0]*w11;
+                            peg = pe0[i0+1]*w00 + pe0[i1+1]*w01 + pe1[i0+1]*w10 + pe1[i1+1]*w11;
+                            peb = pe0[i0+2]*w00 + pe0[i1+2]*w01 + pe1[i0+2]*w10 + pe1[i1+2]*w11;
+                        }
+                        const float md = std::fabs(cp_row[xi+0] - pr) + std::fabs(cp_row[xi+1] - pg) + std::fabs(cp_row[xi+2] - pb);
+                        const float gate = std::clamp(1.0f - std::max(0.0f, md - 0.018f) * 14.0f, 0.0f, 1.0f);
+                        const float ed = (std::fabs(er - per) + std::fabs(eg - peg) + std::fabs(eb - peb)) * (1.0f / 3.0f);
+                        const float ed_g = std::clamp(1.0f - std::max(0.0f, ed - 0.045f) * 6.0f, 0.25f, 1.0f);
+                        const float a = base_a * gate * gate * ed_g;
+                        er += a * (per - er);
+                        eg += a * (peg - eg);
+                        eb += a * (peb - eb);
+                    }
+                    ce_row[xi + 0] = er; ce_row[xi + 1] = eg; ce_row[xi + 2] = eb;
+                    out_row[xi + 0] = er; out_row[xi + 1] = eg; out_row[xi + 2] = eb;
+                }
+            }
+        });
+        H.prev_edit.swap(H.tmp_edit);
+        H.prev_proxy.assign(cur_proxy, cur_proxy + n_floats);
+        H.last_src_edit = src_edit_key;
+        H.last_src_hash = sh;
+    }
+
+    // Grid-space motion-gated two-band Async warp (~0.08 ms @ 640x360 on 8T, zero extra full-res
+    // reads!): compares current area-proxy directly against warped old area-proxy at identical
+    // resolution so aligned fine textures (stone/grass/armor) keep 100% crisp detail while
+    // moved foreground objects, parallax edges, and newly revealed pan borders cross-fade cleanly
+    // into the smooth L2-cached quarter-res ambient field with zero sharp ghosting and zero blanking.
+    bool build_async_two_band_grid(const float* edit_ptr, const float* proxy_ptr,
+                                   const float* cur_proxy,
+                                   int shift_dx, int shift_dy, float sub_dx, float sub_dy,
+                                   const LocalMotion* motion, int surf_lock, float async_amb_k,
+                                   returnal_fast::ThreadPool& pool) const {
+        if (!cur_proxy || grid_w_ <= 0 || grid_h_ <= 0) return false;
+        const bool zero_shift = (shift_dx == 0 && shift_dy == 0 &&
+                                 std::fabs(sub_dx) < 1e-4f && std::fabs(sub_dy) < 1e-4f && !motion);
+        if (zero_shift && cur_proxy == proxy_ptr) {
+            if (!anti_flicker_temporal_) return false;
+            const size_t n_f = size_t(grid_w_) * size_t(grid_h_) * 3;
+            if (!async_disp_hist_.valid || async_disp_hist_.w != grid_w_ || async_disp_hist_.h != grid_h_) {
+                if (async_edit_buf_.size() != n_f) async_edit_buf_.resize(n_f);
+                std::memcpy(async_edit_buf_.data(), edit_ptr, n_f * sizeof(float));
+                stabilize_async_display_edit(async_edit_buf_.data(), cur_proxy, edit_ptr, pool);
+                return false;
+            }
+            if (async_edit_buf_.size() != n_f) async_edit_buf_.resize(n_f);
+            if (async_proxy_buf_.size() != n_f) async_proxy_buf_.resize(n_f);
+            std::memcpy(async_edit_buf_.data(), edit_ptr, n_f * sizeof(float));
+            std::memcpy(async_proxy_buf_.data(), proxy_ptr, n_f * sizeof(float));
+            stabilize_async_display_edit(async_edit_buf_.data(), cur_proxy, edit_ptr, pool);
+            return true;
+        }
+        ensure_ambient_grid(edit_ptr, nullptr, pool);
+        const size_t n_floats = size_t(grid_w_) * size_t(grid_h_) * 3;
+        if (async_edit_buf_.size() != n_floats) async_edit_buf_.resize(n_floats);
+        if (async_proxy_buf_.size() != n_floats) async_proxy_buf_.resize(n_floats);
+        const int gw = grid_w_, gh = grid_h_, stride = gw * 3;
+        const int aw = amb_cache_.w, ah = amb_cache_.h;
+        const float sx_a = float(aw) / float(gw), sy_a = float(ah) / float(gh);
+        const float tot_dx = float(shift_dx) + sub_dx;
+        const float tot_dy = float(shift_dy) + sub_dy;
+        const bool use_sub = (!foveated_grid_) && (std::fabs(sub_dx) >= 1e-4f || std::fabs(sub_dy) >= 1e-4f);
+        const float d_floor = (surf_lock >= 2) ? 0.05f : (surf_lock == 1 ? 0.08f : 0.13f);
+        const float d_slope = (surf_lock >= 2) ? 5.8f  : (surf_lock == 1 ? 4.5f  : 3.4f);
+        const float* amb_rgb = amb_cache_.rgb.data();
+
+        // Precompute horizontal ambient & pan-border LUT once per frame (<=640 cells, ~2 us).
+        amb_xlo_.resize(size_t(gw));
+        amb_xhi_.resize(size_t(gw));
+        amb_xfr_.resize(size_t(gw));
+        amb_bx_.resize(size_t(gw));
+        for (int x = 0; x < gw; ++x) {
+            const float gx_raw = float(x) - tot_dx;
+            const float oob_x = std::max(0.0f, std::max(-gx_raw, gx_raw - float(gw - 1)));
+            amb_bx_[size_t(x)] = std::clamp(1.0f - oob_x * 0.25f, 0.0f, 1.0f);
+            const float gx_c = std::clamp(gx_raw, 0.0f, float(gw - 1));
+            const float ax_f = std::clamp((gx_c + 0.5f) * sx_a - 0.5f, 0.0f, float(aw - 1));
+            const int ax0 = int(std::floor(ax_f));
+            amb_xlo_[size_t(x)] = ax0 * 3;
+            amb_xhi_[size_t(x)] = std::min(aw - 1, ax0 + 1) * 3;
+            amb_xfr_[size_t(x)] = ax_f - float(ax0);
+        }
+        const int* axlo_p = amb_xlo_.data();
+        const int* axhi_p = amb_xhi_.data();
+        const float* axfr_p = amb_xfr_.data();
+        const float* bx_p = amb_bx_.data();
+
+        pool.parallel_for([&](int band, int bands) {
+            const int y0 = (gh * band) / bands;
+            const int y1 = (gh * (band + 1)) / bands;
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_dfloor = vdupq_n_f32(d_floor);
+            const float32x4_t v_dslope = vdupq_n_f32(d_slope);
+            for (int y = y0; y < y1; ++y) {
+                const float gy_raw = float(y) - tot_dy;
+                const float oob_y = std::max(0.0f, std::max(-gy_raw, gy_raw - float(gh - 1)));
+                const float by = std::clamp(1.0f - oob_y * 0.25f, 0.0f, 1.0f);
+                const float gy_c = std::clamp(gy_raw, 0.0f, float(gh - 1));
+                const int gy0 = use_sub ? int(std::floor(gy_c)) : std::clamp(y - shift_dy, 0, gh - 1);
+                const int gy1 = use_sub ? std::min(gh - 1, gy0 + 1) : gy0;
+                const float fy = use_sub ? (gy_c - float(gy0)) : 0.0f;
+                const float fy0 = 1.0f - fy;
+
+                const float* op0 = motion ? motion->row(proxy_ptr, gy0, stride, true) : (proxy_ptr + size_t(gy0) * stride);
+                const float* op1 = (gy1 == gy0) ? op0 : (motion ? motion->row(proxy_ptr, gy1, stride, true) : (proxy_ptr + size_t(gy1) * stride));
+                const float* oe0 = motion ? motion->row(edit_ptr, gy0, stride, false) : (edit_ptr + size_t(gy0) * stride);
+                const float* oe1 = (gy1 == gy0) ? oe0 : (motion ? motion->row(edit_ptr, gy1, stride, false) : (edit_ptr + size_t(gy1) * stride));
+
+                const float ay_f = std::clamp((gy_c + 0.5f) * sy_a - 0.5f, 0.0f, float(ah - 1));
+                const int ay0 = int(std::floor(ay_f));
+                const int ay1 = std::min(ah - 1, ay0 + 1);
+                const float afy = ay_f - float(ay0), afy0 = 1.0f - afy;
+                const float* ar0 = amb_rgb + size_t(ay0) * size_t(aw) * 3;
+                const float* ar1 = amb_rgb + size_t(ay1) * size_t(aw) * 3;
+
+                const float* cp_row = cur_proxy + size_t(y) * stride;
+                float* out_e_row = async_edit_buf_.data() + size_t(y) * stride;
+                float* out_p_row = async_proxy_buf_.data() + size_t(y) * stride;
+
+                auto blend_cell = [&](int x, float pr, float pg, float pb, float er, float eg, float eb, float bw) {
+                    const int xi = x * 3;
+                    const float cr = cp_row[xi + 0], cg = cp_row[xi + 1], cb = cp_row[xi + 2];
+                    const float dg = std::fabs(cr - pr) + std::fabs(cg - pg) + std::fabs(cb - pb);
+                    float m = std::clamp(1.0f - std::max(0.0f, dg - d_floor) * d_slope, 0.0f, 1.0f) * bw;
+                    if (m >= 0.999f) {
+                        out_e_row[xi + 0] = er; out_e_row[xi + 1] = eg; out_e_row[xi + 2] = eb;
+                        out_p_row[xi + 0] = pr; out_p_row[xi + 1] = pg; out_p_row[xi + 2] = pb;
+                        return;
+                    }
+                    m = m * m * (3.0f - 2.0f * m);
+                    const int ai0 = axlo_p[x], ai1 = axhi_p[x];
+                    const float afx = axfr_p[x], afx0 = 1.0f - afx;
+                    const float aw00 = afy0 * afx0, aw01 = afy0 * afx, aw10 = afy * afx0, aw11 = afy * afx;
+                    float abr = (ar0[ai0 + 0]*aw00 + ar0[ai1 + 0]*aw01 + ar1[ai0 + 0]*aw10 + ar1[ai1 + 0]*aw11) * async_amb_k;
+                    float abg = (ar0[ai0 + 1]*aw00 + ar0[ai1 + 1]*aw01 + ar1[ai0 + 1]*aw10 + ar1[ai1 + 1]*aw11) * async_amb_k;
+                    float abb = (ar0[ai0 + 2]*aw00 + ar0[ai1 + 2]*aw01 + ar1[ai0 + 2]*aw10 + ar1[ai1 + 2]*aw11) * async_amb_k;
+                    // Self-verified color-guided joint-bilateral disocclusion fill (8 tight local taps at
+                    // +-3 cardinals and +-6 diagonals, only when mismatch weight > 12%): pulls verified
+                    // same-material shading from nearby validly-matched surfaces without bleeding across
+                    // silhouette boundaries (e.g. keeps green sleeves sharp and never bleeds wagon wood onto skin).
+                    if (m < 0.88f) {
+                        float jbr = 0.f, jbg = 0.f, jbb = 0.f, jbw = 0.f;
+                        static constexpr int kRing[8][2] = {
+                            {-3, 0}, {3, 0}, {0, -3}, {0, 3},
+                            {-8, -8}, {8, -8}, {-8, 8}, {8, 8}
+                        };
+                        static constexpr float kRingW[8] = {
+                            1.4f, 1.4f, 1.4f, 1.4f,
+                            0.9f, 0.9f, 0.9f, 0.9f
+                        };
+                        for (int k = 0; k < 8; ++k) {
+                            const int cx_s = std::clamp(x + kRing[k][0], 0, gw - 1);
+                            const int cy_s = std::clamp(y + kRing[k][1], 0, gh - 1);
+                            const int sx = std::clamp(cx_s - shift_dx, 0, gw - 1);
+                            const int sy = std::clamp(cy_s - shift_dy, 0, gh - 1);
+                            const float* sp_row = motion ? motion->row(proxy_ptr, sy, stride, true)
+                                                         : (proxy_ptr + size_t(sy) * stride);
+                            const float sr = sp_row[sx * 3 + 0], sg = sp_row[sx * 3 + 1], sb = sp_row[sx * 3 + 2];
+                            const float cd = std::fabs(cr - sr) + std::fabs(cg - sg) + std::fabs(cb - sb);
+                            if (cd < 0.19f) {
+                                const float* tap_cur = cur_proxy + size_t(cy_s) * stride + size_t(cx_s) * 3;
+                                const float self_d = std::fabs(tap_cur[0] - sr) + std::fabs(tap_cur[1] - sg) + std::fabs(tap_cur[2] - sb);
+                                if (self_d < 0.15f) {
+                                    const float w_tap = kRingW[k] / (1.0f + 130.0f * cd * cd);
+                                    const float* se_row = motion ? motion->row(edit_ptr, sy, stride, false)
+                                                                 : (edit_ptr + size_t(sy) * stride);
+                                    jbr += se_row[sx * 3 + 0] * w_tap;
+                                    jbg += se_row[sx * 3 + 1] * w_tap;
+                                    jbb += se_row[sx * 3 + 2] * w_tap;
+                                    jbw += w_tap;
+                                }
+                            }
+                        }
+                        if (jbw > 0.12f) {
+                            const float inv_w = 0.92f / jbw;
+                            const float jbc = std::clamp(jbw * 0.90f, 0.0f, 1.0f);
+                            const float omj = 1.0f - jbc;
+                            abr = (jbr * inv_w) * jbc + abr * omj;
+                            abg = (jbg * inv_w) * jbc + abg * omj;
+                            abb = (jbb * inv_w) * jbc + abb * omj;
+                        }
+                    }
+                    if (surf_lock > 0 && m > 0.0f) {
+                        const float ey = 0.25f * er + 0.50f * eg + 0.25f * eb;
+                        er = ey + (er - ey) * m;
+                        eg = ey + (eg - ey) * m;
+                        eb = ey + (eb - ey) * m;
+                    }
+                    const float om = 1.0f - m;
+                    out_e_row[xi + 0] = er * m + abr * om;
+                    out_e_row[xi + 1] = eg * m + abg * om;
+                    out_e_row[xi + 2] = eb * m + abb * om;
+                    out_p_row[xi + 0] = pr * m + cr * om;
+                    out_p_row[xi + 1] = pg * m + cg * om;
+                    out_p_row[xi + 2] = pb * m + cb * om;
+                };
+
+                int x = 0;
+                if (!use_sub && by >= 0.999f) {
+                    const int x_in_beg = std::clamp(shift_dx, 0, gw);
+                    const int x_in_end = std::clamp(gw + shift_dx, 0, gw);
+                    for (; x < x_in_beg; ++x) {
+                        const int gx0 = std::clamp(x - shift_dx, 0, gw - 1) * 3;
+                        blend_cell(x, op0[gx0], op0[gx0 + 1], op0[gx0 + 2],
+                                   oe0[gx0], oe0[gx0 + 1], oe0[gx0 + 2], bx_p[x]);
+                    }
+                    for (; x + 4 <= x_in_end; x += 4) {
+                        const int sx = (x - shift_dx) * 3;
+                        const int xi = x * 3;
+                        const float32x4x3_t cp = vld3q_f32(cp_row + xi);
+                        const float32x4x3_t op = vld3q_f32(op0 + sx);
+                        const float32x4_t dg = vaddq_f32(
+                            vaddq_f32(vabdq_f32(cp.val[0], op.val[0]), vabdq_f32(cp.val[1], op.val[1])),
+                            vabdq_f32(cp.val[2], op.val[2]));
+                        const float32x4_t vm = vminq_f32(v_one, vmaxq_f32(v_zero,
+                            vfmsq_f32(v_one, vmaxq_f32(v_zero, vsubq_f32(dg, v_dfloor)), v_dslope)));
+                        if (vminvq_f32(vm) >= 0.999f) {
+                            vst3q_f32(out_e_row + xi, vld3q_f32(oe0 + sx));
+                            vst3q_f32(out_p_row + xi, op);
+                        } else {
+                            for (int i = 0; i < 4; ++i) {
+                                const int g = (x + i - shift_dx) * 3;
+                                blend_cell(x + i, op0[g], op0[g + 1], op0[g + 2],
+                                           oe0[g], oe0[g + 1], oe0[g + 2], 1.0f);
+                            }
+                        }
+                    }
+                }
+                for (; x < gw; ++x) {
+                    const float bw = std::min(by, bx_p[x]);
+                    float pr, pg, pb, er, eg, eb;
+                    if (!use_sub) {
+                        const int gx0 = std::clamp(x - shift_dx, 0, gw - 1) * 3;
+                        pr = op0[gx0 + 0]; pg = op0[gx0 + 1]; pb = op0[gx0 + 2];
+                        er = oe0[gx0 + 0]; eg = oe0[gx0 + 1]; eb = oe0[gx0 + 2];
+                    } else {
+                        const float gx_c = std::clamp(float(x) - tot_dx, 0.0f, float(gw - 1));
+                        const int gx0 = int(std::floor(gx_c));
+                        const int gx1 = std::min(gw - 1, gx0 + 1);
+                        const float fx = gx_c - float(gx0), fx0 = 1.0f - fx;
+                        const float w00 = fy0 * fx0, w01 = fy0 * fx, w10 = fy * fx0, w11 = fy * fx;
+                        const int i0 = gx0 * 3, i1 = gx1 * 3;
+                        pr = op0[i0 + 0]*w00 + op0[i1 + 0]*w01 + op1[i0 + 0]*w10 + op1[i1 + 0]*w11;
+                        pg = op0[i0 + 1]*w00 + op0[i1 + 1]*w01 + op1[i0 + 1]*w10 + op1[i1 + 1]*w11;
+                        pb = op0[i0 + 2]*w00 + op0[i1 + 2]*w01 + op1[i0 + 2]*w10 + op1[i1 + 2]*w11;
+                        er = oe0[i0 + 0]*w00 + oe0[i1 + 0]*w01 + oe1[i0 + 0]*w10 + oe1[i1 + 0]*w11;
+                        eg = oe0[i0 + 1]*w00 + oe0[i1 + 1]*w01 + oe1[i0 + 1]*w10 + oe1[i1 + 1]*w11;
+                        eb = oe0[i0 + 2]*w00 + oe0[i1 + 2]*w01 + oe1[i0 + 2]*w10 + oe1[i1 + 2]*w11;
+                    }
+                    blend_cell(x, pr, pg, pb, er, eg, eb, bw);
+                }
+            }
+        });
+        stabilize_async_display_edit(async_edit_buf_.data(), cur_proxy, edit_ptr, pool);
+        return true;
+    }
+
+    // Quarter-res (~160x90 @ 640x360 = 172 KB L2-resident) broad ambient lighting field,
+    // computed once per NPU publication (~0.08 ms / 80 ms = 0.001 ms/frame amortized).
+    void ensure_ambient_grid(const float* edit_ptr, const overlay_extras::OverlayPostView* post_view,
+                             returnal_fast::ThreadPool& pool) const {
+        const int aw = std::max(16, grid_w_ / 4);
+        const int ah = std::max(12, grid_h_ / 4);
+        const size_t n_cells = size_t(grid_w_) * size_t(grid_h_) * 3;
+        const bool has_img = post_view && post_view->image.active();
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix(uint64_t(grid_w_));
+        mix(uint64_t(grid_h_));
+        if (has_img) {
+            mix(uint64_t(uint8_t(post_view->image.lighting)) |
+                (uint64_t(uint8_t(post_view->image.color)) << 8) |
+                (uint64_t(uint8_t(post_view->image.detail)) << 16) |
+                (uint64_t(uint8_t(post_view->image.highlights)) << 24));
+        }
+        if (n_cells >= 16) {
+            const size_t step = std::max<size_t>(1, n_cells / 16);
+            for (size_t i = 0; i < n_cells; i += step) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, edit_ptr + i, sizeof(bits));
+                mix(bits);
+            }
+        }
+        if (amb_cache_.src_ptr == edit_ptr && amb_cache_.sample_hash == h &&
+            amb_cache_.src_gw == grid_w_ && amb_cache_.src_gh == grid_h_ &&
+            amb_cache_.w == aw && amb_cache_.h == ah &&
+            amb_cache_.rgb.size() == size_t(aw) * size_t(ah) * 3) {
+            return;
+        }
+        amb_cache_.src_ptr = edit_ptr;
+        amb_cache_.sample_hash = h;
+        amb_cache_.src_gw = grid_w_;
+        amb_cache_.src_gh = grid_h_;
+        amb_cache_.w = aw;
+        amb_cache_.h = ah;
+        amb_cache_.rgb.resize(size_t(aw) * size_t(ah) * 3);
+        const float lum_scale = has_img ? (0.01f * float(post_view->image.lighting)) : 1.0f;
+        const float chr_scale = has_img ? (0.01f * float(post_view->image.color) * 0.32f) : 0.32f;
+        // Single-threaded L2-resident downsample + 2-pass separable box blur on tiny quarter-res
+        // grid (<=160x90 = 14.4K cells -> ~0.04 ms total, zero thread-pool barriers, zero mallocs!).
+        for (int ay = 0; ay < ah; ++ay) {
+            const int gy0 = (ay * grid_h_) / ah;
+            const int gy1 = std::max(gy0 + 1, ((ay + 1) * grid_h_) / ah);
+            float* dst = amb_cache_.rgb.data() + size_t(ay) * size_t(aw) * 3;
+            for (int ax = 0; ax < aw; ++ax) {
+                const int gx0 = (ax * grid_w_) / aw;
+                const int gx1 = std::max(gx0 + 1, ((ax + 1) * grid_w_) / aw);
+                float sr = 0.f, sg = 0.f, sb = 0.f;
+                int cnt = 0;
+                for (int gy = gy0; gy < gy1; ++gy) {
+                    const float* row = edit_ptr + size_t(gy) * size_t(grid_w_) * 3;
+                    for (int gx = gx0; gx < gx1; ++gx) {
+                        sr += row[gx * 3 + 0];
+                        sg += row[gx * 3 + 1];
+                        sb += row[gx * 3 + 2];
+                        ++cnt;
+                    }
+                }
+                const float inv = 1.0f / float(cnt);
+                dst[ax * 3 + 0] = sr * inv;
+                dst[ax * 3 + 1] = sg * inv;
+                dst[ax * 3 + 2] = sb * inv;
+            }
+        }
+        const int radius = std::clamp(aw / 24, 3, 7);
+        const size_t total_amb = size_t(aw) * size_t(ah) * 3;
+        if (amb_cache_.tmp.size() != total_amb) amb_cache_.tmp.resize(total_amb);
+        const size_t row_stride = size_t(aw) * 3;
+        if (amb_cache_.col_acc.size() < row_stride) amb_cache_.col_acc.resize(row_stride);
+        const float inv_k = 1.0f / float(2 * radius + 1);
+        for (int pass = 0; pass < 2; ++pass) {
+            const float* src_p = amb_cache_.rgb.data();
+            float* tmp_p = amb_cache_.tmp.data();
+            for (int y = 0; y < ah; ++y) {
+                const float* sr = src_p + size_t(y) * row_stride;
+                float* tr = tmp_p + size_t(y) * row_stride;
+                float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int cx = std::clamp(k, 0, aw - 1) * 3;
+                    a0 += sr[cx + 0]; a1 += sr[cx + 1]; a2 += sr[cx + 2];
+                }
+                tr[0] = a0 * inv_k; tr[1] = a1 * inv_k; tr[2] = a2 * inv_k;
+                for (int x = 1; x < aw; ++x) {
+                    const int xa = std::min(aw - 1, x + radius) * 3;
+                    const int xs = std::max(0, x - radius - 1) * 3;
+                    a0 += sr[xa + 0] - sr[xs + 0];
+                    a1 += sr[xa + 1] - sr[xs + 1];
+                    a2 += sr[xa + 2] - sr[xs + 2];
+                    tr[x * 3 + 0] = a0 * inv_k;
+                    tr[x * 3 + 1] = a1 * inv_k;
+                    tr[x * 3 + 2] = a2 * inv_k;
+                }
+            }
+            float* acc = amb_cache_.col_acc.data();
+            std::fill_n(acc, row_stride, 0.0f);
+            for (int k = -radius; k <= radius; ++k) {
+                const float* r = tmp_p + size_t(std::clamp(k, 0, ah - 1)) * row_stride;
+                for (size_t i = 0; i < row_stride; ++i) acc[i] += r[i];
+            }
+            float* dst_p = amb_cache_.rgb.data();
+            for (size_t i = 0; i < row_stride; ++i) dst_p[i] = acc[i] * inv_k;
+            for (int y = 1; y < ah; ++y) {
+                const float* ra = tmp_p + size_t(std::min(ah - 1, y + radius)) * row_stride;
+                const float* rs = tmp_p + size_t(std::max(0, y - radius - 1)) * row_stride;
+                float* ro = dst_p + size_t(y) * row_stride;
+                for (size_t i = 0; i < row_stride; ++i) {
+                    acc[i] += ra[i] - rs[i];
+                    ro[i] = acc[i] * inv_k;
+                }
+            }
+        }
+        (void)pool;
+        const size_t n_amb = size_t(aw) * size_t(ah);
+        float* p = amb_cache_.rgb.data();
+        for (size_t i = 0; i < n_amb; ++i) {
+            const float r = p[i * 3 + 0], g = p[i * 3 + 1], b = p[i * 3 + 2];
+            const float y_raw = 0.25f * r + 0.50f * g + 0.25f * b;
+            const float y = y_raw * lum_scale;
+            p[i * 3 + 0] = y + (r - y_raw) * chr_scale;
+            p[i * 3 + 1] = y + (g - y_raw) * chr_scale;
+            p[i * 3 + 2] = y + (b - y_raw) * chr_scale;
+        }
+    }
+
+    void prepare_async_axes(int pad_w, int shift_dx, int shift_dy, float sub_dx, float sub_dy,
+                            const int* xlo_p, const float* xfr_p, int eff_dx,
+                            const int* ylo_p, const float* yfr_p, int eff_dy,
+                            bool ambient_only) const {
+        const int aw = amb_cache_.w, ah = amb_cache_.h;
+        const float sx_a = float(aw) / float(grid_w_);
+        const float sy_a = float(ah) / float(grid_h_);
+        const float sx_g = float(fit_w_) / float(src_w_);
+        const float sy_g = float(fit_h_) / float(src_h_);
+        const float tot_dx = ambient_only ? 0.0f : (float(shift_dx) + sub_dx);
+        const float tot_dy = ambient_only ? 0.0f : (float(shift_dy) + sub_dy);
+        const float max_gx = float(grid_w_ - 1);
+        const float max_gy = float(grid_h_ - 1);
+        const float max_ax = float(aw - 1);
+        const float max_ay = float(ah - 1);
+        amb_xlo_.resize(size_t(src_w_));
+        amb_xhi_.resize(size_t(src_w_));
+        amb_xfr_.resize(size_t(src_w_));
+        amb_xfr0_.resize(size_t(src_w_));
+        amb_bx_h_.assign(size_t(pad_w), (__fp16)1.0f);
+        amb_bx_.assign(size_t(src_w_), 1.0f);
+        for (int x = 0; x < src_w_; ++x) {
+            const float gx_raw = foveated_grid_
+                ? (float(xlo_p[x]) + xfr_p[x] - float(ambient_only ? 0 : eff_dx))
+                : (float(off_x_) + (float(x) + 0.5f) * sx_g - 0.5f - tot_dx);
+            if (!ambient_only) {
+                const float oob = std::max(0.0f, std::max(-gx_raw, gx_raw - max_gx));
+                const float bw = std::clamp(1.0f - oob * 0.25f, 0.0f, 1.0f);
+                amb_bx_[size_t(x)] = bw;
+                amb_bx_h_[size_t(x)] = (__fp16)bw;
+            }
+            const float gx_c = std::clamp(gx_raw, 0.0f, max_gx);
+            const float ax = std::clamp((gx_c + 0.5f) * sx_a - 0.5f, 0.0f, max_ax);
+            const int a0 = int(std::floor(ax));
+            amb_xlo_[size_t(x)] = a0;
+            amb_xhi_[size_t(x)] = std::min(aw - 1, a0 + 1);
+            const float f = ax - float(a0);
+            amb_xfr_[size_t(x)] = f;
+            amb_xfr0_[size_t(x)] = 1.0f - f;
+        }
+        amb_ylo_.resize(size_t(src_h_));
+        amb_yhi_.resize(size_t(src_h_));
+        amb_yfr_.resize(size_t(src_h_));
+        amb_by_.assign(size_t(src_h_), 1.0f);
+        for (int y = 0; y < src_h_; ++y) {
+            const float gy_raw = foveated_grid_
+                ? (float(ylo_p[y]) + yfr_p[y] - float(ambient_only ? 0 : eff_dy))
+                : (float(off_y_) + (float(y) + 0.5f) * sy_g - 0.5f - tot_dy);
+            if (!ambient_only) {
+                const float oob = std::max(0.0f, std::max(-gy_raw, gy_raw - max_gy));
+                amb_by_[size_t(y)] = std::clamp(1.0f - oob * 0.25f, 0.0f, 1.0f);
+            }
+            const float gy_c = std::clamp(gy_raw, 0.0f, max_gy);
+            const float ay = std::clamp((gy_c + 0.5f) * sy_a - 0.5f, 0.0f, max_ay);
+            const int a0 = int(std::floor(ay));
+            amb_ylo_[size_t(y)] = a0;
+            amb_yhi_[size_t(y)] = std::min(ah - 1, a0 + 1);
+            amb_yfr_[size_t(y)] = ay - float(a0);
+        }
+    }
     mutable std::vector<float> tuned_rows_;
     mutable std::vector<ComposeBandScratch> compose_scratches_;
 

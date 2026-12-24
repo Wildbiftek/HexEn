@@ -146,7 +146,7 @@ Every compiled bundle is self-contained and relocatable:
 | `HexEn.cmd` / `HexEn.ps1` | Primary launcher + automatic first-run `.venv` bootstrapper + auto-onboarding trigger |
 | `Onboard-DLSS5.cmd` / `Check-System.cmd` | 1-click Windows launchers for BYO weight onboarding and system/driver readiness |
 | `QUICKSTART.md` | Player manual covering setup, onboarding, [Foveated NR](QUICKSTART.md#foveated-nr-experimental), hotkeys and troubleshooting |
-| `bin/` *(in portable dist)* | Prebuilt `-static` MIT native ARM64 executables (`universal_hexagon_overlay.exe`, `teacher_v35_unified_bench.exe`) + `BUILD_INFO.json` |
+| `HexEn.exe` & `bin/` *(in portable dist)* | Prebuilt `-static` MIT native ARM64 executables (root windowed `HexEn.exe`, `bin/universal_hexagon_overlay.exe`, `bin/teacher_v35_unified_bench.exe`) + `bin/BUILD_INFO.json` |
 | `models/` | User-onboarded Hexagon V81 bundles (`dlss5_presetb_unified/`, `dlss5_preseta_unified/`, etc.; gitignored) |
 | `scripts/build_portable_dist.py` | Builds, audits (zero weights / zero personal paths), and smoke-tests `dist/HexEn-Portable` (+ `.zip`) |
 | `scripts/onboard_dlss5.py` | Interactive Win32 file-picker & headless CLI BYO weight onboarding wizard |

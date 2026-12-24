@@ -11,7 +11,7 @@ show its current state. Hover over Output or Sync frame gen for the reason.
 |---|---|---|
 | CPU path | ARM64 NEON and FP16. No SVE or SME requirement. | Same player path. SVE2 and SME were exposed on the test machine. |
 | Example Adreno | [X Elite X1-85, DirectX 12](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Product-Brief-Snapdragon-X-Elite.pdf#page=2) | [X2-90, DirectX 12.2 Ultimate, Vulkan 1.4 and OpenCL 3.0](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3) |
-| Preset B startup | V73 bundle, 384 single pass, 1.75× Boost | V81 bundle, 320 → 384, 1.35× Boost |
+| Preset B startup | V73 bundle, 384 single pass, 1.75× Boost | V81 bundle, 640 single pass, 1.35× Boost |
 | Preset A startup | 320 single pass, 1.75× Boost | 384 single pass, 1.35× Boost |
 | Manual Async, Local motion, Half+ | Native CPU warp, preview | Native warp. Optional V81 tile refinement with a matching local bundle and driver. |
 | Output | Compatible only in this profile | Auto, DX12, DX11 or Compatible if the Adreno checks pass. Otherwise Compatible only. |
@@ -20,7 +20,7 @@ show its current state. Hover over Output or Sync frame gen for the reason.
 | Sync midpoints | Require a waitable two-slot queue, no mailbox | Same. The default queue can be promoted to two slots on demand. |
 | Dense NeuFlow or SME kernels | Unavailable | Separate benchmark executable only. No regular overlay switch. |
 
-Fresh settings use Async, Quality, Local motion and HUD Guard. The X profile uses extra Boost to increase lighting strength without scheduling another inference. X2 keeps the tested two-pass B ladder. Saved selections and explicit options can override these starting choices. Reference bundles retain their own presets.
+Fresh settings use Async, Quality, Local motion, HUD Guard and (on supported X2 windows) Framewarp Auto. The X profile uses extra Boost to increase lighting strength without scheduling another inference. X2 starts on single-pass 640 (falling back to the bundle default if 640 is absent). Saved selections and explicit options can override these starting choices. Reference bundles retain their own presets.
 
 An explicitly incompatible model architecture is filtered from the model
 list. Older untagged bundles still go through the runtime loader. The

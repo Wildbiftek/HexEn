@@ -232,7 +232,8 @@ void csProxy(uint3 id:SV_DispatchThreadID) {
         float3 rgb;
         if(id.y<192) rgb=areaMidTex.Load(int3(center+(int2(id.xy)&31)-16,0)).rgb;
         else rgb=areaMidTex.SampleLevel(areaSampler,uv,0).rgb;
-        v.a=round(255*sqrt(saturate(dot(rgb,float3(.25,.5,.25))/max(.001,white))));
+        float lum=dot(rgb,float3(.25,.5,.25));
+        v.a=round(255*(hdrMode?sqrt(saturate(lum/max(.001,white))):saturate(lum)));
     }
 #endif
     if(viewPad.y==0 && id.x<160 && id.y<96) {
@@ -240,7 +241,8 @@ void csProxy(uint3 id:SV_DispatchThreadID) {
         int2 center=(2*patchId+1)*sourceSize/int2(10,6);
         int2 p=center+(int2(id.xy)&31)-16;
         float3 rgb=image.Load(int3(p+origin,0)).rgb;
-        v.a=round(255*sqrt(saturate(dot(rgb,float3(.25,.5,.25))/max(.001,white))));
+        float lum=dot(rgb,float3(.25,.5,.25));
+        v.a=round(255*(hdrMode?sqrt(saturate(lum/max(.001,white))):saturate(lum)));
     }
 #endif
 #else
@@ -580,7 +582,14 @@ float4 reconstruct(int2 p) {
 #else
     if(regional & 4) coord-=residualFlow.Load(int3(cell/16,0)).xy;
 #endif
-    if(any(coord<-.5) || any(coord>grid-.5)) return float4(base,1);
+    const bool contAsync = (regional & 8) != 0;
+    float borderKeep = 1.0;
+    if (!contAsync) {
+        if(any(coord<-.5) || any(coord>grid-.5)) return float4(base,1);
+    } else {
+        float2 oob = max(0, max(-coord, coord - float2(grid - 1)));
+        borderKeep = saturate(1.0 - max(oob.x, oob.y) * 0.25);
+    }
 #endif
     coord=clamp(coord,0,grid-1);
     int2 start=int2(coord);
@@ -642,29 +651,108 @@ float4 reconstruct(int2 p) {
     }
 #ifdef HEXEN_SYNC_DRAW
     // Same capture, no alignment or age attenuation. Live HUD protection
-    // still runs below. Keep identical weighting and normalization.
+    // still runs below. Keep identical weighting and normalization when !(regional & 8).
     if(total<=0) return float4(base,1);
     float conf=saturate(3.5*total);
     float3 delta=sum*editGain/(total+1e-6);
-#elif defined(HEXEN_LIVE)
-    if(total<=0) return float4(base,1);
-    float conf=saturate(3.5*total)*(lockMode==2?best*best:lockMode?best:1);
-    if(regional & 1) {
-        // Validate on the actual image even when CPU alignment came from
-        // the preceding proxy. At a fine edge allow either side to match.
-        conf*=smoothstep(.5,1,visible)*(1-smoothstep(.28,.50,mismatch));
+    if (regional & 8) {
+        if (lockMode > 0) conf *= (lockMode >= 2 ? best * best : best);
+        float kAmb = (lockMode >= 2) ? 0.45 : (lockMode == 1 ? 0.68 : 0.78);
+        float cChr = (lockMode >= 2) ? (0.20 + 0.80 * conf) : (lockMode == 1 ? (0.30 + 0.70 * conf) : 1.0);
+        float cEff = kAmb + (1.0 - kAmb) * conf;
+        float lum = dot(delta, float3(.25, .5, .25));
+        delta = lerp(lum.xxx, delta, cChr) * cEff;
+    } else {
+        delta *= conf;
     }
-    float3 delta=sum*editGain*ageWeight/(total+1e-6);
+#elif defined(HEXEN_LIVE)
+    float conf=0;
+    float3 delta=0;
+    if (!contAsync) {
+        if(total<=0) return float4(base,1);
+        conf=saturate(3.5*total)*(lockMode==2?best*best:lockMode?best:1);
+        if(regional & 1) {
+            // Validate on the actual image even when CPU alignment came from
+            // the preceding proxy. At a fine edge allow either side to match.
+            conf*=smoothstep(.5,1,visible)*(1-smoothstep(.28,.50,mismatch));
+        }
+        delta=sum*editGain*ageWeight/(total+1e-6);
+        float lum=dot(delta,float3(.25,.5,.25));
+        delta=lerp(lum.xxx,delta,lockMode?conf:1)*conf;
+    } else {
+        // Two-band continuous Async reconstruction: surface-locked detail + halo-free
+        // broad ambient lighting floor across parallax, disocclusions, and pan borders.
+        if (total > 0) {
+            conf=saturate(3.5*total)*(lockMode==2?best*best:lockMode?best:1)*borderKeep;
+            if (regional & 1) {
+                conf*=smoothstep(.5,1,visible)*(1-smoothstep(.28,.50,mismatch));
+            }
+        }
+        float detailW = (regional & 16) ? 0.0 : conf;
+        float3 detailRaw = (total > 0) ? (sum / (total + 1e-6)) : 0;
+        float detailLum = dot(detailRaw, float3(.25, .5, .25));
+        float3 detailPart = lerp(detailLum.xxx, detailRaw, lockMode ? detailW : 1) * detailW;
+        float3 ambPart = 0;
+        [branch] if (detailW < 0.98) {
+            int2 astep = max(int2(3, 3), grid / 32);
+            int2 awide = max(int2(6, 5), grid / 20);
+            float3 ambSum = 0;
+            float3 jbSum = 0;
+            float jbW = 0;
+            [unroll] for (int ak = 0; ak < 8; ++ak) {
+                int2 aoff = (ak < 4)
+                    ? ((ak == 0) ? int2(-astep.x, 0) : (ak == 1) ? int2(astep.x, 0)
+                                 : (ak == 2) ? int2(0, -astep.y) : int2(0, astep.y))
+                    : int2((ak & 1) ? awide.x : -awide.x, (ak & 2) ? awide.y : -awide.y);
+                int2 auv = clamp(start + aoff, 0, grid - 1);
+#ifdef HEXEN_VK_TILED
+                float3 ae = tiledEdit.Load(int3(auv, 0)).rgb;
+                float4 ag = tiledGuide.Load(int3(auv, 0));
+#elif defined(HEXEN_VK_TYPED)
+                float3 ae = editTexels[auv.x + auv.y * grid.x].rgb;
+                float4 ag = guideTexels[auv.x + auv.y * grid.x];
+#elif defined(HEXEN_ASYNC_VK)
+                float3 ae = unpackPixel(editBytes.Load2(8 * (auv.x + auv.y * grid.x))).rgb;
+                float4 ag = guideAt(auv);
+#elif defined(HEXEN_LAB_BUFFER)
+                float3 ae = unpackRGB(linearEdit.Load2(8 * (auv.x + auv.y * grid.x)));
+                float4 ag = float4(unpackRGB(linearGuide.Load2(8 * (auv.x + auv.y * grid.x))), 1);
+#else
+#ifdef HEXEN_SYNC_LINEAR
+                float3 ae = edits[auv.x + auv.y * grid.x].rgb;
+#else
+                float3 ae = edits.Load(int3(auv, 0)).rgb;
+#endif
+                float4 ag = guides.Load(int3(auv, 0));
+#endif
+                ambSum += ae;
+                if (!(regional & 16) && ag.a > 0.5) {
+                    float cd = dot(abs(nativeP - ag.rgb), float3(1, 1, 1));
+                    if (cd < 0.20) {
+                        float wt = ((ak < 4) ? 1.4 : 0.9) / (1.0 + 130.0 * cd * cd);
+                        jbSum += ae * wt;
+                        jbW += wt;
+                    }
+                }
+            }
+            float3 ambRaw = ambSum * 0.125;
+            float ambLum = dot(ambRaw, float3(.25, .5, .25));
+            float3 fillRaw = lerp(ambLum.xxx, ambRaw, 0.32) * 0.78;
+            if (jbW > 0.12) {
+                float3 jbRaw = (jbSum / jbW) * 0.92;
+                float jbc = saturate(jbW * 0.90);
+                fillRaw = lerp(fillRaw, jbRaw, jbc);
+            }
+            ambPart = fillRaw * (1.0 - detailW);
+        }
+        delta = (detailPart + ambPart) * (editGain * ageWeight);
+    }
 #else
     float conf=saturate(3.5*total)*best;
     float3 delta=sum*(reserved?1:1.35)/(total+1e-6);
 #endif
+#if !defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
     float lum=dot(delta,float3(.25,.5,.25));
-#ifdef HEXEN_SYNC_DRAW
-    delta*=conf;
-#elif defined(HEXEN_LIVE)
-    delta=lerp(lum.xxx,delta,lockMode?conf:1)*conf;
-#else
     delta=lerp(lum.xxx,delta,conf)*conf;
 #endif
     float peak=hdrMode ? clamp(max(max(base.x,base.y),base.z)/white,0,512)

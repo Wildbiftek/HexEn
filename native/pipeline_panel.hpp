@@ -248,26 +248,36 @@ void paint_dashboard(HDC screen) {
     line(hx + 4, hy - 11, hx + 23, hy + 12, RGB(250, 84, 65), 5);
     line(hx + 25, hy - 12, hx + 3, hy + 13, RGB(250, 84, 65), 5);
     if (hooks_.standalone) {
+        const bool can_warp = hooks_.can_framewarp && hooks_.can_framewarp();
+        const bool use_warp = can_warp && hooks_.framewarp && hooks_.framewarp();
         label(61, 10, 133, 42, "HexEn", 5);
         label(190, 11, 66, 39, "Effect", 2);
         toggle(252, 22, p.enabled);
         hit(188, 8, 105, 44, "Effect", K::ToggleEnabled);
         label(302, 7, 43, 43, "×", 3, muted, DT_CENTER);
         hit(302, 7, 43, 43, "Close", K::Close);
-        label(19, 55, 317, 25, "FRAME GENERATION ONLY", 4, lime);
+        label(19, 55, can_warp ? 172 : 317, 25, "FRAME GENERATION ONLY", 4, lime);
+        if (can_warp) {
+            const std::string mode_lbl = use_warp ? "Framewarp · GPU" : "Interpolate";
+            const bool hot = link(195, 53, 142, 24, mode_lbl, hooks_.toggle_framewarp);
+            box(195, 53, 142, 24, use_warp ? green : card, hot || use_warp ? lime : border, 6);
+            label(195, 53, 142, 24, mode_lbl, 4, use_warp ? lime : white, DT_CENTER);
+        }
         const int step = path.count > 4 ? 38 : 48, card_h = path.count > 4 ? 32 : 40;
         for (unsigned i = 0; i < path.count; i++) {
             auto s = path.stages[i];
             std::string name = s == S::Capture    ? tel.capture_status
-                               : s == S::Pair     ? "Source pair"
-                               : s == S::Midpoint ? "Motion and midpoint"
+                               : s == S::Pair     ? (use_warp ? "Live frame" : "Source pair")
+                               : s == S::Midpoint ? (use_warp ? "Motion and warp" : "Motion and midpoint")
                                : s == S::Present  ? "Presentation"
                                                   : "Paused";
             std::string detail = s == S::Capture
                                      ? std::to_string(tel.width) + " × " + std::to_string(tel.height)
-                                 : s == S::Pair     ? "Two real images"
+                                 : s == S::Pair     ? (use_warp ? "Zero added delay" : "Two real images")
                                  : s == S::Midpoint ? tel.header_title
-                                 : s == S::Present  ? (tel.hdr_active ? "DX11 · HDR" : "DX11 · SDR")
+                                 : s == S::Present  ? (use_warp
+                                                           ? (tel.hdr_active ? "DX12 · HDR" : "DX12 · SDR")
+                                                           : (tel.hdr_active ? "DX11 · HDR" : "DX11 · SDR"))
                                                     : "Press Effect to resume";
             int y = 84 + step * i;
             if (i)
@@ -277,8 +287,10 @@ void paint_dashboard(HDC screen) {
             label(193, y, 134, card_h, detail, 0, muted, DT_RIGHT);
         }
         label(19, 281, 316, 23, tel.capture_detail);
-        label(19, 304, 316, 23, number(tel.total_ms) + " ms mean motion   ·   Midpoints add latency", 0,
-              muted);
+        label(19, 304, 316, 23,
+              number(tel.total_ms) + (use_warp ? " ms motion   ·   Zero added base latency"
+                                               : " ms mean motion   ·   Midpoints add latency"),
+              0, muted);
         box(17, 345, 320, 48, green, lime);
         label(17, 345, 320, 48, "Return to enhancement tray", 2, lime, DT_CENTER);
         link(17, 345, 320, 48, "Return to enhancement", hooks_.switch_player);
@@ -301,7 +313,7 @@ void paint_dashboard(HDC screen) {
         }
         if (!compact_) {
             label(159, hy - 11, hooks_.lens_feed ? 70 : 170, 22,
-                  hooks_.lens_feed || tel.arch_badge.empty() ? "R26" : "R26  ·  " + tel.arch_badge, 4, muted);
+                  hooks_.lens_feed || tel.arch_badge.empty() ? "R28" : "R28  ·  " + tel.arch_badge, 4, muted);
             if (lens) {
                 const bool docked = lens_.docked;
                 const bool hot = hit(337, hy - 15, 90, 30, "Dock lens", K::DockLens);

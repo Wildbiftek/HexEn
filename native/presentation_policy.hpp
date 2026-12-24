@@ -11,7 +11,7 @@ struct FeatureProfile {
     // Single-pass V73 gets stronger lighting without paying for a second pass.
     int initial_boost_index() const { return arch==73 ? 2 : 1; }
     std::string initial_preset(const std::string& family) const {
-        if(family=="preset-b") return arch==81 ? "2x_320_384" : "1x_384";
+        if(family=="preset-b") return arch==81 ? "1x_640" : "1x_384";
         if(family=="preset-a") return arch==81 ? "1x_384" : "1x_320";
         return {};
     }

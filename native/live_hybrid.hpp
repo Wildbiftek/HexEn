@@ -787,7 +787,7 @@ struct LiveHybrid {
         ++stats.mapped;
     }
     void queue_matched(IDXGISwapChain1* chain,uint64_t id,double stamp,float scale,bool hud,
-                       Dx12Hybrid::EditGate& gate) {
+                       Dx12Hybrid::EditGate& gate, int lock_mode = 0, bool continuous = false) {
         if(!dx || !dx->resident_guide || dx->pending<0 || !id || id!=matched_source ||
            stamp!=sampled_at || dx->serial!=matched_fence || gate.slot)
             throw std::runtime_error("No matched draw to queue");
@@ -802,8 +802,9 @@ struct LiveHybrid {
         gate.ticket=matched_fence;
         gate.bytes=dx->grid_bytes;
         gate.fence=dx->edits_ready.Get();
+        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0);
         dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
-                   Alignment{0,0,scale,1,0,0,0,hud?2:0},true,false,
+                   Alignment{0,0,scale,1,0,0,lock_mode,reg},true,false,
                    s.write,nullptr,false,nullptr,++grid_version,0,0,&gate);
     }
     void pack_matched(const std::vector<float>& rgb,const std::vector<float>& proxy,bool upload,
@@ -1042,15 +1043,17 @@ struct LiveHybrid {
     }
 
     void draw_matched_slot(IDXGISwapChain1* chain, const MatchedTicket& tk, float scale, bool hud,
-                           bool corrected, ID3D12Resource* offscreen_rt = nullptr) {
+                           bool corrected, ID3D12Resource* offscreen_rt = nullptr,
+                           int lock_mode = 0, bool continuous = false) {
         if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
             dx->ring[tk.slot].proxy != tk.proxy_fence || (corrected && dx->resident_guide && !tk.packed))
             throw std::runtime_error("Stale matched correction");
         const BYTE* slot_ptr = (corrected && tk.packed) ? dx->ring[tk.slot].write : nullptr;
         const void* e = slot_ptr ? slot_ptr : static_cast<const void*>(edit.data.data());
         const void* g = (slot_ptr && !dx->resident_guide) ? (slot_ptr + dx->grid_bytes) : static_cast<const void*>(guide.data.data());
+        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0);
         dx->render(chain, Settings{width, height, width, height, 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1},
-                   Alignment{0, 0, scale, 1, 0, 0, 0, hud ? 2 : 0}, corrected, false,
+                   Alignment{0, 0, scale, 1, 0, 0, lock_mode, reg}, corrected, false,
                    corrected ? e : nullptr, (corrected && !dx->resident_guide) ? g : nullptr,
                    false, nullptr, corrected ? ++grid_version : 0,
                    0, 0, nullptr, tk.slot, tk.proxy_fence, offscreen_rt);
@@ -1481,26 +1484,48 @@ struct LiveHybrid {
                 overlay_extras::ImageTuning image={}, int split_mode=0, int split_x=0) {
         if (!dx && !vk && !target)
             hr_check(device->CreateRenderTargetView(back, nullptr, &target), "Hybrid output");
+        const bool cont_mode = !verify && !compare_output;
+        const bool cont_scene = cont_mode && effect &&
+            second.size() == effect->proxy.size() &&
+            second.size() == size_t(grid2_w) * size_t(grid2_h) * 3 &&
+            hexen::is_continuous_scene(effect->proxy.data(), second.data(), grid2_w, grid2_h);
         float age_weight = 1.f;
-        if (match.accept && effect && effect->capture_ms>=cadence.cut_at) {
-            age_weight=hexen::hybrid_age_weight(now-effect->capture_ms,now-last,period,work,
-                effect->capture_ms>=stable_since,regions && local_motion);
-            if (age_weight<=0) {
+        if (effect && effect->capture_ms >= cadence.cut_at) {
+            age_weight = cont_mode
+                ? hexen::continuous_async_age_weight(now - effect->capture_ms, now - last, period, work,
+                    effect->capture_ms >= stable_since, regions && local_motion, cont_scene)
+                : hexen::hybrid_age_weight(now - effect->capture_ms, now - last, period, work,
+                    effect->capture_ms >= stable_since, regions && local_motion);
+            if (age_weight <= 0) {
                 match.accept = false;
                 ++stats.stale;
-            } else if (age_weight<1) ++stats.faded;
-        } else
+            } else {
+                if (age_weight < 1) ++stats.faded;
+                if (!match.accept && cont_scene) {
+                    // Continuous scene whose pan exceeded global shift search: keep
+                    // smooth ambient lighting from the prior scene instead of blanking.
+                    match.accept = true;
+                    match.ambient_only = true;
+                    match.weight = std::max(match.weight, 0.72f);
+                }
+            }
+        } else {
             match.accept = false;
+        }
         bool direct_dx12_pack = false;
         const int candidate=staged_pair;
         staged_pair=-1;
+        // In continuous Async mode, let GPU refineMotion see all valid prior cells
+        // (unit_alpha=true) and let the two-band shader preserve broad ambient lighting
+        // instead of pre-blanking 8x8 parallax tiles before GPU motion refinement runs.
+        const bool use_pre_mask = regions && !match.identity_match && !cont_mode;
         if (match.accept) {
             const int gw = grid2_w, gh = grid2_h;
             auto row = [&](int y, bool colors) {
                 auto p = colors ? effect->proxy.data() : (generated ? generated->data() : effect->edit.data());
                 return match.motion ? match.motion->row(p, y, gw * 3, colors) : p + size_t(y) * gw * 3;
             };
-            if (regions && !match.identity_match) {
+            if (use_pre_mask) {
                 if (!guard.build([&](int y) { return row(y, true); }, second.data(), gw, gh, match.dx,
                                  match.dy)) {
                     match.accept = false;
@@ -1508,7 +1533,7 @@ struct LiveHybrid {
                 }
                 stats.masked += guard.cleared;
             }
-            if (match.accept && ((regions && last_mask_stamp != stable_since) || match.motion || was_local ||
+            if (match.accept && ((use_pre_mask && last_mask_stamp != stable_since) || match.motion || was_local ||
                                  uploaded_prediction!=predicted_at || uploaded != effect->capture_ms ||
                                  !(uploaded_image == image))) {
                 const bool tuned = image.active();
@@ -1517,7 +1542,7 @@ struct LiveHybrid {
                 auto* packed_edit=edit.data.data();
                 auto* packed_guide=guide.data.data();
                 const bool staged=candidate>=0 && dx && !generated && !match.motion && !tuned &&
-                    (!regions || match.identity_match || !guard.cleared) &&
+                    (!use_pre_mask || !guard.cleared) &&
                     staged_seq==effect->source_seq && staged_capture==effect->capture_ms &&
                     staged_effect.lock().get()==effect && dx->pairs[candidate].direct_packed &&
                     dx->pairs[candidate].version==0;
@@ -1541,7 +1566,7 @@ struct LiveHybrid {
                     }
                 }
                 const float* base_edit = generated ? generated->data() : effect->edit.data();
-                const bool unit_alpha = !regions || match.identity_match;
+                const bool unit_alpha = !use_pre_mask;
                 if(!staged) for (int y = 0; y < gh; ++y) {
                     const float* g = row(y, true);
                     const float* e = nullptr;
@@ -1573,9 +1598,10 @@ struct LiveHybrid {
         } else if (generated) ++stats.predicted;
         else if (effect->capture_ms<stable_since) ++stats.reused;
         bool cropped = source.Get() == owned_view.Get();
+        const int cont_flags = cont_mode ? (8 + (match.ambient_only ? 16 : 0)) : 0;
         Alignment pose{float(match.dx)+match.sub_dx,float(match.dy)+match.sub_dy,strength*match.weight,
-                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)};
-        const bool refine=match.accept && regions && local_motion && sampled_at>last;
+                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)+cont_flags};
+        const bool refine=match.accept && !match.ambient_only && regions && local_motion && sampled_at>last;
         if(refine) ++stats.refinements;
         if(vk) {
             AsyncVk::Frame f{width,height,width,height,match.accept?7:0,1,white,1,

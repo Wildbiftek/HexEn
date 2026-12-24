@@ -53,9 +53,16 @@ GUID_COMPUTE_ACCEL_CLASS = "{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}"
 
 def matches_portable_build(exe: Path, sources) -> bool:
     """Resolve ambiguous extraction timestamps using the original build inputs."""
-    root = exe.parent.parent
+    if (exe.parent / "BUILD_INFO.json").is_file():
+        root = exe.parent.parent
+        info_path = exe.parent / "BUILD_INFO.json"
+    elif (exe.parent / "bin" / "BUILD_INFO.json").is_file():
+        root = exe.parent
+        info_path = exe.parent / "bin" / "BUILD_INFO.json"
+    else:
+        return False
     try:
-        info = json.loads((exe.parent / "BUILD_INFO.json").read_bytes())
+        info = json.loads(info_path.read_bytes())
         expected = info["source_sha256"]
         binary = info["binaries"][exe.relative_to(root).as_posix()]
         return (binary["sha256"] == sha256(exe.read_bytes()).hexdigest()

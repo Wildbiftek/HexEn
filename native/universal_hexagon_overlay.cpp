@@ -2101,6 +2101,30 @@ struct AnyStudentEngine {
         }
     }
 
+    void set_area_proxy(bool v) {
+        if (hex.is_unified) {
+            for (auto& e : unified_engines) e->set_area_proxy(v);
+        } else if (teacher) {
+            teacher->set_area_proxy(v);
+        }
+    }
+    bool area_proxy() const {
+        if (hex.is_unified) return !unified_engines.empty() && unified_engines[0]->area_proxy();
+        return teacher && teacher->area_proxy();
+    }
+
+    void set_anti_flicker_temporal(bool v) {
+        if (hex.is_unified) {
+            for (auto& e : unified_engines) e->set_anti_flicker_temporal(v);
+        } else if (teacher) {
+            teacher->set_anti_flicker_temporal(v);
+        }
+    }
+    bool anti_flicker_temporal() const {
+        if (hex.is_unified) return !unified_engines.empty() && unified_engines[0]->anti_flicker_temporal();
+        return teacher && teacher->anti_flicker_temporal();
+    }
+
     void set_white_point_scale(float w) {
         if (hex.is_unified) {
             for (auto& e : unified_engines) e->set_white_point_scale(w);
@@ -3716,7 +3740,7 @@ void save_overlay_prefs(OverlayState& st) {
         fs::create_directories(st.prefs_path.parent_path());
         Json j = {
             {"renderer",hexen::output_name(st.saved_renderer)},
-            {"prefs_version", 2},
+            {"prefs_version", 3},
             {"family_id", cur_prof.family_id},
             {"preset_id", cur_prof.preset_id},
             {"share_cpu", st.share_cpu.load()},
@@ -4769,6 +4793,7 @@ struct DisplayAlignment {
     hexen::RejectionHistory cuts;
     pan::Mode pan_mode=pan::Mode::Off;
     bool refine_host=false;
+    bool continuous_fallback=false;
     std::atomic<bool> prefer_fresh{false};
     hexen::PartitionAbortGate* abort_gate = nullptr;
     // Skipping alignment during a preset change must never carry scratch
@@ -4776,6 +4801,7 @@ struct DisplayAlignment {
     struct Result {
         bool accept = true;
         bool identity_match = false;
+        bool ambient_only = false;
         int dx = 0, dy = 0;
         float sub_dx = 0.0f, sub_dy = 0.0f;
         const universal_teacher::LocalMotion* motion = nullptr;
@@ -4790,8 +4816,9 @@ struct DisplayAlignment {
     std::vector<double> costs;
     uint64_t frames = 0, applied = 0, path_tiles=0, path_guides=0;
     float smooth_weight = 1.0f;
+    int multilayer_hold = 0;
 
-    void reset_stats() { costs.clear(); frames = applied = path_tiles = path_guides = 0; field.clear_path(); smooth_weight = 1.0f; }
+    void reset_stats() { costs.clear(); frames = applied = path_tiles = path_guides = 0; field.clear_path(); field.clear_temporal_coarse(); smooth_weight = 1.0f; multilayer_hold = 0; }
 
     Result align(const universal_teacher::UniversalTeacherEngine& engine,
                  const std::vector<float>& ref, const std::vector<float>& edit,
@@ -4799,7 +4826,8 @@ struct DisplayAlignment {
                  returnal_fast::ThreadPool& pool, bool measure, HybridStats* regions=nullptr,
                  hexen::EffectPredictor* predictor=nullptr, double key_ms=0, double target_ms=0,
                  hexen::EffectClock* clock=nullptr,int camera_fov=0,int sw=0,int sh=0,
-                 uint64_t evaluated_disp_seq=0,uint64_t first_post_cut_seq=0) {
+                 uint64_t evaluated_disp_seq=0,uint64_t first_post_cut_seq=0,
+                 const universal_teacher::LocalMotion::ExternalSeed* ext_seed=nullptr) {
         Result result;
         bool cut_detected = false;
         result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode,
@@ -4828,14 +4856,50 @@ struct DisplayAlignment {
                                       result.dx,result.dy,result.sub_dx,result.sub_dy)) {
             if (regions) ++regions->phase_fits;
         }
+        bool use_multilayer = false;
         if (!result.accept) {
             const size_t expected=size_t(engine.grid_w())*engine.grid_h()*3;
             result.reason=ref.size()!=expected || cur.size()!=expected
                 ? Result::Reason::Invalid : Result::Reason::Mismatch;
-            if (result.reason == Result::Reason::Mismatch) {
-                cut_detected = true;
+            const bool scene_continuous = continuous_fallback &&
+                result.reason == Result::Reason::Mismatch &&
+                hexen::is_continuous_scene(ref.data(), cur.data(), engine.grid_w(), engine.grid_h());
+            if (scene_continuous) {
+                // Close-up 3D strafe parallax can defeat single-global shift matching even when
+                // every depth layer (e.g. foreground NPC +100c vs distant background +12c) matches
+                // strongly. Check 1/8-res multi-layer coherence before falling back to ambient-only.
+                if (enabled && !engine.is_foveated()) {
+                    const auto coarse = field.estimate_coarse(ref, cur, engine.grid_w(), engine.grid_h(), 0, 0, pool,
+                                                              key_ms, target_ms, ext_seed);
+                    if (coarse.coherent) {
+                        result.accept = true;
+                        result.ambient_only = false;
+                        result.recovered = true;
+                        result.dx = coarse.median_dx;
+                        result.dy = coarse.median_dy;
+                        result.sub_dx = 0.0f;
+                        result.sub_dy = 0.0f;
+                        smooth_weight = std::min(1.0f, std::max(0.90f, smooth_weight + 0.12f));
+                        result.weight = smooth_weight;
+                        use_multilayer = true;
+                    }
+                }
+                if (!use_multilayer) {
+                    // Continuous camera turn exceeded the shift window (not a scene cut):
+                    // hold smooth ambient lighting from the prior scene instead of blanking.
+                    result.accept = true;
+                    result.ambient_only = true;
+                    result.dx = 0; result.dy = 0;
+                    result.sub_dx = 0.0f; result.sub_dy = 0.0f;
+                    smooth_weight = std::max(0.72f, 0.50f * smooth_weight + 0.50f * 0.78f);
+                    result.weight = smooth_weight;
+                }
+            } else {
+                if (result.reason == Result::Reason::Mismatch) {
+                    cut_detected = true;
+                }
+                smooth_weight = 0.0f;
             }
-            smooth_weight = 0.0f;
         } else {
             const float tw = result.recovered ? result.weight : 1.0f;
             if (tw < smooth_weight) {
@@ -4848,10 +4912,12 @@ struct DisplayAlignment {
         if (abort_gate && evaluated_disp_seq > 0) {
             abort_gate->observe_alignment(cut_detected, evaluated_disp_seq, first_post_cut_seq, result.recovered);
         }
-        prefer_fresh.store(cuts.observe(result.accept), std::memory_order_relaxed);
-        if (!result.accept || !enabled) {
+        prefer_fresh.store(cuts.observe(result.accept && !result.ambient_only), std::memory_order_relaxed);
+        if (!result.accept || !enabled || result.ambient_only) {
             if (predictor) predictor->clear();
             field.clear_path();
+            field.clear_temporal_coarse();
+            multilayer_hold = 0;
             return result;
         }
         if (predictor) {
@@ -4871,17 +4937,48 @@ struct DisplayAlignment {
             refine=motion && key_ms>=clock->reset_at && target_ms>key_ms && target_ms-key_ms<=120 &&
                 clock->claim_warp(target_ms) && motion->backoff.allow(hexen::motion::stamp()) ? motion : nullptr;
         }
-        hexen::camera::Estimate rotation;
-        if(camera_fov && regional && !result.recovered &&
-           (std::abs(result.dx)>=2 || std::abs(result.dy)>=2)) {
-            ++regions->camera_attempts;
-            rotation=hexen::camera::estimate(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
-                sw,sh,float(camera_fov),result.dx+result.sub_dx,result.dy+result.sub_dy);
-            if(rotation.accepted) ++regions->camera_fits;
+        if (use_multilayer) {
+            multilayer_hold = 6;
+        } else if (continuous_fallback && !engine.is_foveated() &&
+                   (multilayer_hold > 0 || result.recovered || std::abs(result.dx) >= 10 || std::abs(result.dy) >= 6 ||
+                    universal_teacher::LocalMotion::has_local_mismatch(ref, cur, engine.grid_w(), engine.grid_h(),
+                                                                       result.dx, result.dy))) {
+            const auto coarse = field.estimate_coarse(ref, cur, engine.grid_w(), engine.grid_h(),
+                                                      result.dx, result.dy, pool, key_ms, target_ms, ext_seed);
+            if (coarse.has_parallax || coarse.has_lens_motion) {
+                use_multilayer = true;
+                multilayer_hold = 6;
+            } else if (multilayer_hold > 0 && coarse.coherent) {
+                // Smooth 6-frame hysteresis prevents frame-to-frame thrashing between
+                // build_multilayer and LocalMotion::build on borderline strafes/foliage.
+                --multilayer_hold;
+                use_multilayer = true;
+            } else {
+                multilayer_hold = 0;
+            }
         }
-        if (field.build(ref, result.predicted?*result.predicted:edit, cur, engine.grid_w(), engine.grid_h(),
-                        result.dx, result.dy, pool, predictor?key_ms:0, target_ms,refine,rotation.accepted?&rotation.inverse:nullptr))
-            result.motion = &field;
+        if (use_multilayer) {
+            if (field.build_multilayer(ref, result.predicted ? *result.predicted : edit, cur,
+                                       engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool)) {
+                result.dx = 0;
+                result.dy = 0;
+                result.sub_dx = 0.0f;
+                result.sub_dy = 0.0f;
+                result.motion = &field;
+            }
+        } else {
+            hexen::camera::Estimate rotation;
+            if(camera_fov && regional && !result.recovered &&
+               (std::abs(result.dx)>=2 || std::abs(result.dy)>=2)) {
+                ++regions->camera_attempts;
+                rotation=hexen::camera::estimate(ref.data(),cur.data(),engine.grid_w(),engine.grid_h(),
+                    sw,sh,float(camera_fov),result.dx+result.sub_dx,result.dy+result.sub_dy);
+                if(rotation.accepted) ++regions->camera_fits;
+            }
+            if (field.build(ref, result.predicted?*result.predicted:edit, cur, engine.grid_w(), engine.grid_h(),
+                            result.dx, result.dy, pool, predictor?key_ms:0, target_ms,refine,rotation.accepted?&rotation.inverse:nullptr))
+                result.motion = &field;
+        }
         if (measure) {
             result.local_ms = now_ms() - t;
             ++frames;
@@ -7628,6 +7725,9 @@ struct WorkerModel {
         engine.set_fast_host_pipeline(st.fast_host_pipeline.load(std::memory_order_relaxed));
         engine.set_fast_npu_lift(st.fast_npu_lift.load(std::memory_order_relaxed));
         engine.set_temporal_reprojection(st.temporal_reprojection);
+        const bool live_stabilize = !st.sync_verify && !st.hybrid_check;
+        engine.set_area_proxy(live_stabilize);
+        engine.set_anti_flicker_temporal(live_stabilize);
         engine.set_nr_conditioning(st.nr_style, st.nr_tone, st.nr_structure);
         if (st.npu_inject_active.load(std::memory_order_relaxed)) {
             hex.before_exec_hook = [&st, hptr = &hex](const char* op) {
@@ -7749,6 +7849,20 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
         model.hex.unified_presets[size_t(pidx)].pass1_idx < 0) {
         throw std::runtime_error("Matched Sync self-check requires a non-tiled unified teacher preset");
     }
+    struct SelfCheckStabilizerGuard {
+        AnyStudentEngine& eng;
+        bool prev_area;
+        bool prev_af;
+        SelfCheckStabilizerGuard(AnyStudentEngine& e)
+            : eng(e), prev_area(e.area_proxy()), prev_af(e.anti_flicker_temporal()) {
+            eng.set_area_proxy(false);
+            eng.set_anti_flicker_temporal(false);
+        }
+        ~SelfCheckStabilizerGuard() {
+            eng.set_area_proxy(prev_area);
+            eng.set_anti_flicker_temporal(prev_af);
+        }
+    } stab_guard(model.engine);
     const auto& pair = model.hex.unified_presets[size_t(pidx)];
     const bool mixed = pair.is_2x && pair.pass2_idx >= 0 && pair.pass2_idx != pair.pass1_idx;
     const int out_pidx = (pair.is_2x && pair.pass2_idx >= 0) ? pair.pass2_idx : pair.pass1_idx;
@@ -8304,6 +8418,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         AsyncTeacherRunner pipe;
         if (!st.test_synth_capture_active.load(std::memory_order_relaxed)) {
             pipe.alignment.pan_mode = pan::Mode::Guarded;
+            pipe.alignment.continuous_fallback = !st.hybrid_check;
         }
 
         std::vector<uint8_t> dst_bgra;
@@ -10623,11 +10738,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu_output,exact,st.dx12_failed.load()};
                                 const bool use12=route.dx12() && !st.hybrid_check &&
                                     (overlap || player_route || (policy==hexen::Output::Dx12 && !st.release_overlap));
+                                const bool warp_fmt_ok =
+                                    out_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                                    out_fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
                                 const bool player_warp=st.framewarp_supported && st.framewarp_enabled &&
                                     use12 && overlap && direct_capture && !st.sync_mode && st.local_motion &&
-                                    st.active_rate()==hexen::Rate::Full && hex.unified_preset_tag=="preset-b" &&
-                                    out_fmt==DXGI_FORMAT_R16G16B16A16_FLOAT && cw==2880 && ch==1800 &&
-                                    g1_w==320 && g2_w==384;
+                                    st.active_rate()==hexen::Rate::Full && warp_fmt_ok &&
+                                    cw>=320 && ch>=256 && g2_w>=160 && g2_h>=96 && (g1_h+g2_h)>=288;
                                 st.framewarp_configured=player_warp;
                                 const bool dx12_changed=bool(dx12)!=use12 ||
                                     (dx12 && st.framewarp_player && dx12->player_warp!=player_warp) ||
@@ -10651,7 +10768,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 const bool resident=player_route || st.sync_resident;
                                                 const bool need_cs = compute || area;
                                                 const bool slip=(auto_warp || st.slip_mode) && compute && overlap && direct_capture &&
-                                                    out_fmt==DXGI_FORMAT_R16G16B16A16_FLOAT && cw>=320 && ch>=192 &&
+                                                    warp_fmt_ok && cw>=320 && ch>=192 &&
                                                     g2_w>=160 && g2_h>=96 && (!st.warp_camera || (ch>=256 && g1_h+g2_h>=288));
                                                 auto [v,p]=LiveHybrid::bytecode(need_cs?std::addressof(cs):nullptr,
                                                     st.resolve_compute?std::addressof(resolve):nullptr,
@@ -11767,6 +11884,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         int update_interval=1;
                         bool have_edit = false;
                         bool shift_precomputed = false;
+                        const float* cur_proxy_ptr = nullptr;
+                        size_t cur_proxy_size = 0;
                         DisplayAlignment::Result aligned;
                         double front_ms = 0.0, hex_ms = 0.0, back_ms = 0.0;
                         int disp_gidx = 0;
@@ -11883,13 +12002,37 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu->predicted_at = 0;
                                     ++hs.identity_align_skips;
                                 } else {
+                                    // Borrow live Framewarp 5x3 native-resolution patch velocity (zero extra GPU work)
+                                    // as an extra multi-layer coarse seed when DX12 Overlap has an active Slipstream field.
+                                    universal_teacher::LocalMotion::ExternalSeed fw_seed{};
+                                    const universal_teacher::LocalMotion::ExternalSeed* fw_seed_ptr = nullptr;
+                                    if (gpu->dx && gpu->dx->slip && gpu->dx->slip->motion.interval > 1.0 &&
+                                        cw > 0 && ch > 0 && gpu->last > cur_eff->capture_ms) {
+                                        const double age_dt = gpu->last - cur_eff->capture_ms;
+                                        if (age_dt > 1.0 && age_dt < 250.0) {
+                                            const auto& eng_ref = *engine.unified_engines[size_t(disp_gidx)];
+                                            const float t_ratio = std::clamp(float(age_dt / gpu->dx->slip->motion.interval), 0.25f, 6.0f);
+                                            const float sx_g = float(eng_ref.grid_w()) / float(cw) * t_ratio;
+                                            const float sy_g = float(eng_ref.grid_h()) / float(ch) * t_ratio;
+                                            for (int fi = 0; fi < 15; ++fi) {
+                                                const auto& pf = gpu->dx->slip->field.prior[size_t(fi)];
+                                                if (pf.valid) {
+                                                    fw_seed.dx[fi] = pf.x * sx_g;
+                                                    fw_seed.dy[fi] = pf.y * sy_g;
+                                                    fw_seed.valid_mask |= (1u << fi);
+                                                }
+                                            }
+                                            if (fw_seed.valid_mask) fw_seed_ptr = &fw_seed;
+                                        }
+                                    }
                                     aligned=pipe.alignment.align(*engine.unified_engines[size_t(disp_gidx)],
                                         cur_eff->proxy,cur_eff->edit,gpu->second,local_motion,pool,sess_enabled,
                                         st.regional_motion?&hs:nullptr,
                                         st.predict_effect && gpu->cadence.interval>1 &&
                                             cur_eff->capture_ms>=gpu->cadence.reset_at ? &gpu->predictor : nullptr,
                                         cur_eff->capture_ms,gpu->last,&gpu->cadence,st.camera_degrees.load(),cw,ch,
-                                        pipe.disp_seq, pipe.abort_gate.first_post_cut_seq(gpu->offered, gpu->last));
+                                        pipe.disp_seq, pipe.abort_gate.first_post_cut_seq(gpu->offered, gpu->last),
+                                        fw_seed_ptr);
                                     gpu->generated=aligned.predicted;
                                     gpu->predicted_at=aligned.predicted?gpu->last:0;
                                 }
@@ -12078,15 +12221,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         aligned = {};
                                         pipe.alignment.smooth_weight = std::min(1.0f, pipe.alignment.smooth_weight + 0.34f);
                                         aligned.weight = pipe.alignment.smooth_weight;
+                                        cur_proxy_ptr = cur_eff->proxy.data();
+                                        cur_proxy_size = cur_eff->proxy.size();
                                     } else {
                                         // Rare timeout fallback: re-downsample private proxy safely (pending_proxy was swapped).
                                         auto& comp_eng = *engine.unified_engines[size_t(disp_gidx)];
                                         if (disp_gidx == out_gidx_for_cur) {
                                             if (frame_is_hdr) comp_eng.downsample_proxy_rgba16f(src_ptr, src_pitch, pipe.cur_proxy_copy, hdr_params.inv_white_scale, pool);
                                             else comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                                            cur_proxy_ptr = pipe.cur_proxy_copy.data();
+                                            cur_proxy_size = pipe.cur_proxy_copy.size();
                                             aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
                                                 pipe.cur_proxy_copy, local_motion, pool, sess_enabled,
-                                                nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                                nullptr, nullptr, cur_eff->capture_ms, t_frame0, nullptr, 0, 0, 0,
                                                 pipe.disp_seq, es_seq);
                                         } else if (st.temporal_reprojection || local_motion) {
                                             aligned.accept = false;
@@ -12151,6 +12298,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 have_edit = true;
                                 auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
                                 const universal_teacher::ProxyView cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
+                                cur_proxy_ptr = cur_p_ref.data();
+                                cur_proxy_size = cur_p_ref.size();
                                 uint64_t overlap_submitted_seq = 0;
                                 auto align = [&] {
                                     if (!hex.is_unified || disp_gidx == out_gidx_for_cur) {
@@ -12359,23 +12508,30 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                 }
                                 if (reuse) ++stats.proxy_reuses;
+                                const auto& cp_ref = reuse ? eff_proxy : pipe.cur_proxy_copy;
+                                cur_proxy_ptr = cp_ref.data();
+                                cur_proxy_size = cp_ref.size();
                                 aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
-                                    reuse ? eff_proxy : pipe.cur_proxy_copy, local_motion, pool, sess_enabled,
-                                    nullptr, nullptr, 0, 0, nullptr, 0, 0, 0,
+                                    cp_ref, local_motion, pool, sess_enabled,
+                                    nullptr, nullptr, cur_eff ? cur_eff->capture_ms : 0.0, t_frame0, nullptr, 0, 0, 0,
                                     pipe.disp_seq, non_nocopy_post_seq);
                             } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
+                            const universal_teacher::UniversalTeacherEngine::AsyncComposeOpts async_cmp{
+                                true, aligned.ambient_only, 0.78f, cur_proxy_ptr, cur_proxy_size};
                             if (frame_is_hdr) {
                                 comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
                                                               dst_bgra.data(), dst_pitch,
                                                               aligned.accept ? (strength * aligned.weight) : strength,
                                                               boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, split_x,
-                                                              pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                                              pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy,
+                                                              async_cmp);
                             } else {
                                 comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
                                                       dst_bgra.data(), dst_pitch,
                                                       aligned.accept ? (strength * aligned.weight) : strength,
                                                       boost, use_native, aligned.dx, aligned.dy, pool, split_x,
-                                                      pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                                      pv_ptr, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy,
+                                                      async_cmp);
                             }
                             if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
                                 if (split_mode_cur > 0) {
@@ -12390,12 +12546,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         comp_eng.compose_edit_rgba16f(eff_edit, eff_proxy, src_ptr, src_pitch,
                                                                       snap_enh.data(), dst_pitch,
                                                                       strength, boost, use_native, aligned.dx, aligned.dy, hdr_params, pool, 0,
-                                                                      cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                                                      cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy,
+                                                                      async_cmp);
                                     } else {
                                         comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
                                                               snap_enh.data(), dst_pitch,
                                                               strength, boost, use_native, aligned.dx, aligned.dy, pool, 0,
-                                                              cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy);
+                                                              cpv, aligned.accept, aligned.motion, aligned.sub_dx, aligned.sub_dy,
+                                                              async_cmp);
                                     }
                                     launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag,
                                                          frame_is_hdr, hdr_params.inv_white_scale);
@@ -13425,7 +13583,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     dx12->ring[dx12->pending].base.Get();
 #endif
                                 gpu->queue_matched(swapchain.Get(),sync_id,t_frame0,boost*strength/255.f,
-                                                   hud_guard_cur,edit_gate);
+                                                   hud_guard_cur,edit_gate,
+                                                   st.surface_lock.load(std::memory_order_relaxed),
+                                                   !st.sync_verify);
                             }
                             try {
                                 __fp16* matched_fp16 = (gpu_frame && !edit_gate.slot)
@@ -13816,7 +13976,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
 #endif
                         if(edit_gate.slot) gpu->finish_matched(sync_id,t_frame0,edit_gate);
-                        else gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough);
+                        else gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
+                                                    nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify);
                         if(dx12->shared_input) ++sess_tel.sync_shared_frames;
                         if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
                         if(dx12->linear_edit && !sync_npu_passthrough) ++sess_tel.sync_linear_frames;
@@ -17062,6 +17223,8 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         const bool use_native = job.value("native_mode", false);
         const float temporal = job.value("temporal", 0.0f);
         engine.set_temporal_reprojection(job.value("temporal_reprojection", false));
+        engine.set_area_proxy(job.value("area_proxy", false));
+        engine.set_anti_flicker_temporal(job.value("anti_flicker_temporal", false));
         const bool reset_per_frame = job.value("reset_temporal_per_frame", true);
         // Optional async cadence simulation (source_fps=60, async_cadence_fps=45, npu_latency_ms=17.3)
         DisplayAlignment alignment;
@@ -17149,6 +17312,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         hexen::EffectPredictor prediction;
         const bool predict=job.value("effect_prediction",false);
         if(job.value("guarded_pan",false)) alignment.pan_mode=pan::Mode::Guarded;
+        alignment.continuous_fallback = job.value("continuous_async", false);
         alignment.refine_host=job.value("refine_host",false);
         if(predict && (study || async_cadence_fps<=0))
             throw std::runtime_error("Effect prediction requires a regular async batch");
@@ -17244,10 +17408,14 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                         prediction_ms=aligned.prediction_ms;
                         const auto& edit=generated?*aligned.predicted:chosen->edit;
                         const double t0 = now_ms();
+                        const float eff_strength = aligned.ambient_only ? (strength * aligned.weight) : strength;
+                        const universal_teacher::UniversalTeacherEngine::AsyncComposeOpts batch_async_cmp{
+                            alignment.continuous_fallback, aligned.ambient_only, 0.78f,
+                            cur_proxy.data(), cur_proxy.size()};
                         eo.compose_edit(edit, chosen->proxy, src_buf.data(), pitch,
-                                        dst_buf.data(), pitch, strength, boost, use_native,
+                                        dst_buf.data(), pitch, eff_strength, boost, use_native,
                                         aligned.dx, aligned.dy, pool, 0, tuning, aligned.accept, aligned.motion,
-                                        aligned.sub_dx, aligned.sub_dy);
+                                        aligned.sub_dx, aligned.sub_dy, batch_async_cmp);
                         c_ms = now_ms() - t0;
                     }
                     scheduled.erase(scheduled.begin(), scheduled.begin() + (chosen - scheduled.data()));
@@ -17298,6 +17466,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 {"prediction_ms",prediction_ms},{"predicted",generated && aligned.accept},
                 {"age_frames", used_src_idx < 0 || !aligned.accept ? Json(nullptr) : Json(fidx - used_src_idx)},
                 {"suppressed_edit", !aligned.accept},
+                {"ambient_only", aligned.ambient_only},
                 {"local_blocks", aligned.motion ? aligned.motion->blocks() : 0},
                 {"local_motion_ms", aligned.local_ms},
                 {"npu_calls", npu_c.load()},
@@ -20970,6 +21139,7 @@ int wmain(int argc, wchar_t** argv) {
     fs::path neu_trial;
 #endif
     bool frame_gen_only=false, explicit_hwnd=false, explicit_title=false;
+    standalone_frames::Mode frame_gen_mode = standalone_frames::Mode::Interpolate;
     bool neural_lab=false;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -21257,6 +21427,16 @@ int wmain(int argc, wchar_t** argv) {
                 return std::wstring(argv[++i]);
             };
             if (arg == L"--frame-gen-only") frame_gen_only=true;
+            else if (arg == L"--frame-gen-warp") {
+                frame_gen_only = true;
+                frame_gen_mode = standalone_frames::Mode::Warp;
+            }
+            else if (arg == L"--frame-gen-mode") {
+                const auto v = to_lower_ascii(utf8_from_wide(need()));
+                if (v == "warp" || v == "framewarp") frame_gen_mode = standalone_frames::Mode::Warp;
+                else if (v == "interpolate" || v == "midpoint") frame_gen_mode = standalone_frames::Mode::Interpolate;
+                else throw std::runtime_error("Expected --frame-gen-mode interpolate or warp");
+            }
             else if (arg == L"--camera-fov") {
                 camera_fov=std::stoi(need());
                 if(camera_fov<50||camera_fov>115) throw std::runtime_error("Expected horizontal FOV 50..115");
@@ -21993,7 +22173,8 @@ int wmain(int argc, wchar_t** argv) {
                 target_hwnd=find_window_by_title_substr(to_lower_ascii(title_match),nullptr);
             const bool whole=monitor_mode || (!active_mode && title_match.empty() && !target_hwnd);
             return standalone_frames::run(target_hwnd,whole?get_monitor_by_index(monitor_index):nullptr,
-                                          hdr_mode,session_seconds,session_log_path,start_on,motion_bundle);
+                                          hdr_mode,session_seconds,session_log_path,start_on,motion_bundle,
+                                          frame_gen_mode);
         }
         if (diag_report_only) {
             qnn_dep_check::DiagnosticContext dctx;
@@ -22325,6 +22506,7 @@ int wmain(int argc, wchar_t** argv) {
                     saved_folds = pj.value("folded_strips", 0);
                     st.image.store(overlay_extras::read_image(pj));
                     st.foveation.store(overlay_extras::read_foveation(pj));
+                    const int loaded_prefs_ver = pj.value("prefs_version", 1);
                     st.history = overlay_extras::HistoryPreferences::read(pj);
                     if (!has_hud_arg) hud_guard = pj.value("hud_guard", hud_guard);
                     if (!has_motion_arg) local_motion = pj.value("local_motion", local_motion);
@@ -22332,6 +22514,14 @@ int wmain(int argc, wchar_t** argv) {
                     if (!has_wp_arg) {
                         white_point_mode = std::clamp(pj.value("white_point_mode", white_point_mode), 0, 2);
                         white_point_pct = std::clamp(pj.value("white_point_pct", white_point_pct), 70, 150);
+                    }
+                    // prefs_version 2 -> 3 anti-flicker migration: promote legacy white_point_mode=0
+                    // to Auto (1) and turn off unstable >=75% Preset B U8 recurrent feedback.
+                    if (loaded_prefs_ver < 3) {
+                        if (!has_wp_arg && white_point_mode == 0) white_point_mode = 1;
+                        if (st.history.family[1].enabled && st.history.family[1].percent >= 75) {
+                            st.history.family[1] = {false, 25};
+                        }
                     }
                     if (!has_hdr_arg && pj.contains("hdr_mode")) {
                         hdr_mode = overlay_extras::AppProfileEntry::parse_hdr_mode_json(pj);
@@ -23113,8 +23303,8 @@ int wmain(int argc, wchar_t** argv) {
             hooks.can_framewarp=[&st] { return st.framewarp_supported.load(); };
             hooks.framewarp=[&st] { return st.framewarp_enabled.load(); };
             hooks.framewarp_status=[&st]() -> std::string {
-                if(!st.overlap_active || !st.local_motion) return "Needs HDR window, Overlap and Local motion";
-                if(!st.framewarp_configured) return "Needs B 320 → 384, Full, 2880 × 1800";
+                if(!st.overlap_active || !st.local_motion) return "Needs Overlap and Local motion";
+                if(!st.framewarp_configured) return "Needs Full rate and a 2x or >=512 preset";
                 const double stamp=st.power_sample_ms.load();
                 const double watts=st.live_soc_watts.load();
                 const bool hot=st.thermal_guard && st.thermal_state.load()==int(overlay_extras::ThermalState::Hot);

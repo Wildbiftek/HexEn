@@ -23,45 +23,45 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r27 · LAUNCH CONTROL](docs/R27_RELEASE.md)**
+**[GRAND PRIX r28 · APEX LOCK](docs/R28_RELEASE.md)**
 
-*Five red lights. One tiny love letter [under the heatsink](docs/R27_RELEASE.md#a-love-letter-slipped-under-the-heatsink).*
+*4-level DIS-Census optical flow. −72.1% Async flicker. Native 640 + Framewarp Auto right off the grid.*
 
 ```text
-  ░▒▓█  H E X E N   /   STAGE 27   /   LAUNCH CONTROL  █▓▒░
+  ░▒▓█  H E X E N   /   STAGE 28   /   APEX LOCK  █▓▒░
 
-           ●   ●   ●   ●   ●                GRID   01
-           ○   ○   ○   ○   ○                LIGHTS OUT!
+           ◉   ◉   ◉   ◉   ◉                GRID   640
+           ✦   ✦   ✦   ✦   ✦                LOCKED IN!
                        __
-          ╔═╗       __/27\____                  ▐▞▞▞▞▞▞▞▞
+          ╔═╗       __/28\____                  ▐▞▞▞▞▞▞▞▞
     ≋≋≋≋  ╚═╩══╤═══╧═══════╧═══╤══▷            ▐▚▚▚▚▚▚▚▚
               (●)             (●)               ▐
   ══════════════════════════════════════════════╪═════════
-          ORYON  ×  HEXAGON  ×  ADRENO          ▐  LAP 1
+          ORYON  ×  HEXAGON  ×  ADRENO          ▐  APEX LOCK
 ```
 
-**“Chief, we’re sending a whole HDR frame across the paddock for a lighting adjustment.”**
+**“Race engineer, the sunlight just walked off his green sleeve.”**
 
-**“Leave the car where it is. Send the paint code.”**
+**“Not anymore. We bolted the light to the fabric.”**
 
-In [DX12 Matched Sync](QUICKSTART.md#matched-dx12-sync), Adreno keeps the
-original shot on the GPU. Oryon prepares the neural inputs, Hexagon works the
-lights, and Adreno paints the result onto the **very same frame**. At
-B 320 → 384, the return trip carries just **672 KiB** of correction data.
-A full 2880 × 1800 HDR frame weighs in at **39.6 MiB**. Your memory bus
-would like to buy the pit crew a drink.
+In **r28 Apex Lock**, Async tracking jumps to a unified **4-level DIS-Census
+optical-flow** engine (`0.81 ms` at `384×224`, `1.52 ms` at `640×360` on 8
+Oryon threads) with **Framewarp Lens** geometry, **Forward-Backward occlusion**
+checks, and **DX12 Overlap color-guided disocclusion parity**. A new L2/L3-resident
+**display-side Async temporal stabilizer** cuts 12.5 Hz keyframe strobe and warp
+flicker by **−72.1%** (`3.78 → 1.05 LSB`, `1.87 ms` total 8T compose) with a
+**0-frame hard-cut reset**.
 
-**Bonus round · Beat the lights.** In the [timing lab](docs/R27_GROUND_EFFECT.md#launch-control),
-we line up the draw while Hexagon is still working. The GPU gets the
-green light when the correction lands. The stopwatch runs until Windows
-actually shows the frame.
+**Out of the box on Snapdragon X2:** fresh installs now launch directly in
+**Preset B · 1× 640** (native DLSS 5 grid), **Async**, **Framewarp Auto** (now
+supporting both **HDR and 8-bit SDR**), automatic **NPU & DX12 self-recovery**,
+and a direct double-clickable **`HexEn.exe`** in the portable root.
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r26 Slipstream](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261223-r26)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r27 Launch Control](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261224-r27)
 
-**[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible 30 FPS pans on the
-tested X2-90, 120 Hz HDR setup. [Our generated test](docs/R26_SLIPSTREAM.md#final-player-measurements)
-went from **30.0 to 57.9 displayed images per second**. The game still runs at 30.
-Clair Obscur and Skyrim SE hit the power guard, so Auto skipped the extra draws.
+**[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
+windows on the tested X2-90 setup, and is also available standalone without
+weights via **`HexEn-FrameGen.cmd`** (`--frame-gen-warp` / **`Framewarp · GPU`**).
 Press **Insert → Motion → Framewarp** to switch it off.
 
 Extract into a fresh folder and copy your existing `models` folder across.
@@ -73,7 +73,7 @@ No Vulkan SDK or game add-on needed.
 
 **Shift on the fly.** Open **Insert → Quality** on a supported X2 with the full B ladder. **More detail** runs two passes at 320 → 384. **Faster updates** runs one at 448. Check **Diagnostics** to see what a fresh edit costs in millijoules across the whole SoC.
 
-**Choose your machine.** Actually, the cart does that for you. Snapdragon X2 gets two passes at **320 → 384** with **1.35× Boost**. First-generation X gets one **384** pass with **1.75× Boost** for extra punch on a smaller budget. [See the starting grid](docs/SNAPDRAGON_COMPATIBILITY.md). X is a Community Preview.
+**Choose your machine.** Actually, the cart does that for you. Snapdragon X2 starts on **Preset B 1× 640** with **Async**, **Framewarp Auto**, and **1.35× Boost**. First-generation X gets one **384** pass with **1.75× Boost** for extra punch on a smaller budget. [See the starting grid](docs/SNAPDRAGON_COMPATIBILITY.md). X is a Community Preview.
 
 **Three ways to take the corner**
 

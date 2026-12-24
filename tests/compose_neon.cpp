@@ -1025,6 +1025,663 @@ static void local_motion_check(bool timing) {
     }
 }
 
+static void anti_flicker_and_area_proxy_checks() {
+    // 1. 4x4 stratified area proxy removes fine checkerboard aliasing on BGRA8 and RGBA16F
+    {
+        constexpr int sw = 320, sh = 192, gw = 40, gh = 24;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        e.configure(sw, sh);
+        returnal_fast::ThreadPool pool(4);
+        std::vector<uint8_t> bgra(size_t(sw) * sh * 4, 255);
+        std::vector<__fp16> f16(size_t(sw) * sh * 4, (__fp16)1.0f);
+        // High-frequency 2x2 stripe pattern aligned so 4-pt hits only bright pixels while cell average is 0.5
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const bool bright = ((x & 3) == 1 || (x & 3) == 2) && ((y & 3) == 1 || (y & 3) == 2);
+                const uint8_t v = bright ? 240 : 16;
+                const size_t i = (size_t(y) * sw + x) * 4;
+                bgra[i + 0] = v; bgra[i + 1] = v; bgra[i + 2] = v; bgra[i + 3] = 255;
+                const float lin = bright ? 1.0f : 0.02f;
+                f16[i + 0] = (__fp16)lin; f16[i + 1] = (__fp16)lin; f16[i + 2] = (__fp16)lin; f16[i + 3] = (__fp16)1.0f;
+            }
+        }
+        std::vector<float> p4, p16, hf4, hf16;
+        e.set_area_proxy(false);
+        e.downsample_proxy(bgra.data(), sw * 4, p4, pool);
+        e.downsample_proxy_rgba16f(reinterpret_cast<const uint8_t*>(f16.data()), sw * 8, hf4, 1.0f, pool);
+        e.set_area_proxy(true);
+        e.downsample_proxy(bgra.data(), sw * 4, p16, pool);
+        e.downsample_proxy_rgba16f(reinterpret_cast<const uint8_t*>(f16.data()), sw * 8, hf16, 1.0f, pool);
+        // True cell mean of the 2x2-out-of-4x4 pattern is 0.25*240 + 0.75*16 = 72/255 = 0.282
+        double err4 = 0.0, err16 = 0.0;
+        for (size_t i = 0; i < p4.size(); ++i) {
+            err4 += std::fabs(p4[i] - (72.0f / 255.0f));
+            err16 += std::fabs(p16[i] - (72.0f / 255.0f));
+        }
+        check(err16 < err4 * 0.25, "area_proxy BGRA8 did not suppress checkerboard aliasing");
+        check(hf16.size() == hf4.size() && hf16[0] > 0.1f && hf16[0] < 0.9f, "area_proxy RGBA16F out of range");
+        e.set_area_proxy(false);
+    }
+
+    // 2. Anti-flicker temporal stabilizer: damps global U8 exposure jump + sub-pixel TAA noise, zero lag on cut!
+    {
+        constexpr int w = 64, h = 48;
+        Engine e(Engine::CompositorCanvasTag{}, w, h);
+        returnal_fast::ThreadPool pool(4);
+        std::vector<float> prev_p(size_t(w) * h * 3), cur_p(prev_p.size());
+        std::vector<float> prev_e(prev_p.size(), 0.04f), raw_e(prev_p.size(), 0.04f + 0.010f);
+        std::mt19937 rng(2026);
+        for (size_t i = 0; i < prev_p.size(); ++i) {
+            prev_p[i] = 0.20f + float(rng() % 500) * 0.001f;
+            // Small ~1.5-LSB TAA jitter
+            const float j = (float(int(rng() % 301) - 150) * 0.00004f);
+            cur_p[i] = std::clamp(prev_p[i] + j, 0.0f, 1.0f);
+        }
+        std::vector<float> out_e = raw_e;
+        std::vector<__fp16> out_fp16(size_t(w) * h * 4, (__fp16)0.0f);
+        e.debug_apply_anti_flicker_temporal(cur_p.data(), prev_p.data(), prev_e.data(),
+                                            out_e.data(), 0.0f, 0.0f, 0.30f, pool, out_fp16.data());
+        double mean_out = 0.0;
+        for (float v : out_e) mean_out += v;
+        mean_out /= double(out_e.size());
+        // Input jumped +0.010 across whole frame on near-identical source; DC+EMA should damp > 80% of the jump!
+        check(std::fabs(mean_out - 0.04f) < 0.0020, "anti_flicker_temporal did not damp whole-frame DC jump");
+        check(std::fabs(float(out_fp16[0]) - out_e[0]) < 1e-3f, "anti_flicker_temporal FP16 mirror mismatch");
+
+        // Sub-pixel shift (dx=2.5, dy=-1.5) preserves warped interior edit cleanly
+        std::vector<float> sh_p(prev_p.size(), 0.5f), sh_e(prev_e.size(), 0.0f);
+        for (int y = 4; y < h - 4; ++y)
+            for (int x = 4; x < w - 4; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const float a = 0.5f * (prev_p[((y + 1) * w + (x - 3)) * 3 + c] + prev_p[((y + 1) * w + (x - 2)) * 3 + c]);
+                    const float b = 0.5f * (prev_p[((y + 2) * w + (x - 3)) * 3 + c] + prev_p[((y + 2) * w + (x - 2)) * 3 + c]);
+                    sh_p[(y * w + x) * 3 + c] = 0.5f * (a + b);
+                }
+        e.debug_apply_anti_flicker_temporal(sh_p.data(), prev_p.data(), prev_e.data(),
+                                            sh_e.data(), 2.5f, -1.5f, 0.30f, pool);
+        check(sh_e[(24 * w + 32) * 3] > 0.025f, "anti_flicker_temporal sub-pixel bilinear warp failed");
+    }
+
+    // 3. estimate_shift_data applies real parallax shift even when 0.06 <= best < 0.16
+    {
+        constexpr int w = 240, h = 144;
+        Engine e(Engine::CompositorCanvasTag{}, w, h);
+        std::vector<float> a(size_t(w) * h * 3), b(a.size(), 0.2f);
+        std::mt19937 rng(99);
+        // Non-periodic multi-scale landscape with strong 1D projections (vertical & horizontal structures)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float vx = (((x / 12) * 37 + 11) % 23) / 22.0f;
+                const float vy = (((y / 10) * 29 + 7) % 19) / 18.0f;
+                const float det = float((x * 17 + y * 31) % 13) / 12.0f;
+                a[(y * w + x) * 3 + 0] = std::clamp(0.10f + 0.45f * vx + 0.30f * vy + 0.10f * det, 0.f, 1.f);
+                a[(y * w + x) * 3 + 1] = std::clamp(0.15f + 0.35f * vx + 0.40f * (1.f - vy), 0.f, 1.f);
+                a[(y * w + x) * 3 + 2] = std::clamp(0.20f + 0.50f * (1.f - vx) + 0.20f * det, 0.f, 1.f);
+            }
+        // Shift by (+10, -2) AND add parallax perturbation (~0.10 L1 RGB SAD) so 0.06 < best < 0.16!
+        for (int y = 2; y < h - 2; ++y)
+            for (int x = 10; x < w; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const float pert = (rng() % 100 < 20) ? 0.14f : 0.01f;
+                    b[(y * w + x) * 3 + c] = std::clamp(a[((y + 2) * w + (x - 10)) * 3 + c] + pert, 0.0f, 1.0f);
+                }
+        int dx = 0, dy = 0;
+        const bool ok = e.align_display(a, b, dx, dy, true, pan::Mode::Off);
+        check(ok && std::abs(dx - 10) <= 1 && std::abs(dy - (-2)) <= 1,
+              "estimate_shift_data threw away valid parallax shift in 0.06..0.16 band");
+    }
+
+    // 4. Two-band Sync ambient floor eliminates fine-texture detachment in BOTH Fast & JBU
+    {
+        constexpr int sw = 320, sh = 192, gw = 80, gh = 48;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        e.configure(sw, sh);
+        returnal_fast::ThreadPool pool(4);
+        // High-contrast checkerboard (16 vs 240) whose average proxy is 128 -> |src - proxy| = 336!
+        std::vector<uint8_t> src(size_t(sw) * sh * 4, 255);
+        std::vector<uint8_t> out_old(src.size()), out_new(src.size());
+        for (int y = 0; y < sh; ++y)
+            for (int x = 0; x < sw; ++x) {
+                const uint8_t v = ((x & 1) ^ (y & 1)) ? 240 : 16;
+                const size_t o = (size_t(y) * sw + x) * 4;
+                src[o + 0] = v; src[o + 1] = v; src[o + 2] = v; src[o + 3] = 255;
+            }
+        std::vector<float> proxy(size_t(gw) * gh * 3, 0.50f);
+        std::vector<float> edit(size_t(gw) * gh * 3, 0.08f); // ~+20 LSB uniform lighting edit
+        overlay_extras::OverlayPostView pv{};
+        pv.surface_lock = 1;
+        for (bool native : {false, true}) {
+            e.set_anti_flicker_temporal(false);
+            e.compose_edit(edit, proxy, src.data(), sw * 4, out_old.data(), sw * 4,
+                           255.0f, 1.0f, native, 0, 0, pool, 0, &pv, true, nullptr);
+            e.set_anti_flicker_temporal(true);
+            e.compose_edit(edit, proxy, src.data(), sw * 4, out_new.data(), sw * 4,
+                           255.0f, 1.0f, native, 0, 0, pool, 0, &pv, true, nullptr);
+            double old_lift = 0.0, new_lift = 0.0;
+            for (size_t i = 0; i < size_t(sw) * sh; ++i) {
+                if (src[i * 4] == 16) {
+                    old_lift += double(int(out_old[i * 4]) - 16);
+                    new_lift += double(int(out_new[i * 4]) - 16);
+                }
+            }
+            old_lift /= double(size_t(sw) * sh / 2);
+            new_lift /= double(size_t(sw) * sh / 2);
+            // Legacy dropped fine texture to ~0 LSB; two-band floor retains ~68% (~13-14 LSB)
+            check(old_lift < 2.0 && new_lift > 11.0,
+                  "two-band Sync floor did not eliminate fine-texture detachment");
+        }
+        e.set_anti_flicker_temporal(false);
+    }
+
+    // 5. Single-pass fused decode_pure_u16_neon works on BOTH uniform and foveated grids
+    {
+        constexpr int sw = 2880, sh = 1800, gw = 384, gh = 224;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        foveated::Layout fov{};
+        foveated::Settings fs{};
+        fs.enabled = true; fs.width = 60; fs.height = 60; fs.single = foveated::Single::Grid384;
+        check(fov.build(sw, sh, 512, 288, gw, gh, fs, false, true), "foveated test layout build");
+        e.configure_layout(sw, sh, &fov);
+        e.set_anti_flicker_temporal(true);
+        returnal_fast::ThreadPool pool(4);
+
+        const size_t n = size_t(gw) * gh;
+        std::vector<float> prev_p(n * 3, 0.40f), cur_p(n * 3, 0.40f);
+        std::vector<float> prev_e(n * 3, 0.02f), out_e(n * 3, 0.0f);
+        // Zero raw delta (out_zp=0, out_scale=0 on CompositorCanvasTag -> raw edit = 0.0, while prev_edit = 0.02).
+        // With foveated Jacobian DC + EMA active, out_e must pull smoothly toward 0.02 instead of dropping to 0.0!
+        std::vector<uint16_t> raw_u16(n * 4, 0u);
+        e.debug_decode_pure_u16_neon(raw_u16.data(), cur_p.data(), cur_p.data(),
+                                     prev_p.data(), prev_e.data(), out_e.data(),
+                                     true, 0.30f, pool);
+        double mean_out = 0.0;
+        for (float v : out_e) mean_out += v;
+        mean_out /= double(out_e.size());
+        check(mean_out > 0.015, "foveated fused anti-flicker decode did not damp DC/temporal jump");
+        e.set_anti_flicker_temporal(false);
+    }
+}
+
+static void async_640_pan_and_twoband_checks() {
+    // 1. Resolution-scaled wide pan tracking on 640x360 (beyond the legacy +-24 cell cap)
+    //    plus hard-cut rejection and moderate-parallax apply_threshold regression guard.
+    {
+        constexpr int gw = 640, gh = 360;
+        auto e = std::make_unique<Engine>(Engine::CompositorCanvasTag{}, gw, gh);
+        std::vector<float> ref(size_t(gw) * gh * 3), cur(ref.size());
+        std::mt19937 rng(6401);
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                // Non-periodic multi-scale scene features (buildings, pillars, horizon, texture)
+                // so 1D column/row projections do not cancel out like separable sin(x)*cos(y).
+                const float nx = float(x) / float(gw), ny = float(y) / float(gh);
+                const float col_feat = 0.20f * std::sin(nx * nx * 27.0f + nx * 5.0f) +
+                                       ((x / 37) % 3 == 0 ? 0.14f : -0.06f);
+                const float row_feat = 0.18f * std::cos(ny * ny * 19.0f + ny * 4.0f) +
+                                       (y > gh / 2 ? -0.10f : 0.10f);
+                const float patch = 0.08f * std::sin(float(x) * 0.11f + float(y) * 0.07f);
+                const float noise = (float(rng() % 100) - 50.f) * 0.001f;
+                const float base = 0.48f + col_feat + row_feat + patch;
+                const size_t i = (size_t(y) * gw + x) * 3;
+                ref[i + 0] = std::clamp(base + noise, 0.05f, 0.95f);
+                ref[i + 1] = std::clamp(base * 0.92f + 0.04f - noise, 0.05f, 0.95f);
+                ref[i + 2] = std::clamp(base * 0.85f + 0.08f + noise * 0.5f, 0.05f, 0.95f);
+            }
+        }
+        auto make_shifted = [&](int tdx, int tdy, bool add_parallax) {
+            for (int y = 0; y < gh; ++y) {
+                for (int x = 0; x < gw; ++x) {
+                    const int sx = std::clamp(x - tdx, 0, gw - 1);
+                    const int sy = std::clamp(y - tdy, 0, gh - 1);
+                    const size_t dst = (size_t(y) * gw + x) * 3;
+                    const size_t src = (size_t(sy) * gw + sx) * 3;
+                    cur[dst + 0] = ref[src + 0];
+                    cur[dst + 1] = ref[src + 1];
+                    cur[dst + 2] = ref[src + 2];
+                }
+            }
+            if (add_parallax) {
+                // Corrupt 15% of interior pixels to push L1 SAD into [0.16, 0.28) like a real 3D turn.
+                for (int y = 90; y < 270; ++y) {
+                    for (int x = 140; x < 245; ++x) {
+                        const size_t dst = (size_t(y) * gw + x) * 3;
+                        cur[dst + 0] = 0.05f; cur[dst + 1] = 0.95f; cur[dst + 2] = 0.05f;
+                    }
+                }
+            }
+        };
+        // Wide pan dx=-48, dy=+5 (twice the old +-24 limit) must lock cleanly.
+        make_shifted(-48, 5, false);
+        int dx = 0, dy = 0;
+        bool ok = e->estimate_shift_data(ref.data(), cur.data(), dx, dy, true, pan::Mode::Guarded);
+        check(ok && std::abs(dx - (-48)) <= 1 && std::abs(dy - 5) <= 1,
+              "640x360 wide pan (-48,+5) failed to lock");
+
+        // Wide pan with 3D foreground occluder (SAD in [0.16, 0.28)) must still apply shift, not (0,0).
+        make_shifted(-42, 4, true);
+        dx = dy = 0;
+        ok = e->estimate_shift_data(ref.data(), cur.data(), dx, dy, true, pan::Mode::Guarded);
+        check(ok && std::abs(dx - (-42)) <= 2 && std::abs(dy - 4) <= 2,
+              "640x360 wide pan with occluder failed or zeroed shift");
+
+        // Medium pan (-20, 0) with occluder (exercises the fixed 0.16->0.20 apply_threshold guard).
+        make_shifted(-20, 0, true);
+        dx = dy = 0;
+        ok = e->estimate_shift_data(ref.data(), cur.data(), dx, dy, true, pan::Mode::Guarded);
+        check(ok && std::abs(dx - (-20)) <= 2 && std::abs(dy) <= 1,
+              "640x360 medium pan (-20,0) with occluder fell back to (0,0)");
+
+        // True hard cut on 640x360 must STILL be rejected!
+        for (float& v : cur) v = float(rng() % 1000) * 0.001f;
+        dx = dy = 0;
+        ok = e->estimate_shift_data(ref.data(), cur.data(), dx, dy, true, pan::Mode::Guarded);
+        check(!ok, "640x360 hard cut was falsely accepted by wide pan search");
+    }
+
+    // 2. CPU Async Two-Band Ghost Suppression + Pan-Border Fade + Ambient-Only Continuity
+    //    across Fast & JBU and BGRA8 & RGBA16F.
+    {
+        constexpr int sw = 320, sh = 180, gw = 160, gh = 90;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        e.configure(sw, sh);
+        e.set_anti_flicker_temporal(true);
+        returnal_fast::ThreadPool pool(4);
+        const size_t gn = size_t(gw) * gh * 3;
+        std::vector<float> old_proxy(gn, 0.50f), cur_proxy(gn, 0.50f), edit(gn, 0.10f);
+        // Sharp localized stale edit spike (+0.45) on a 20x20 patch in the middle.
+        for (int y = 35; y < 55; ++y) {
+            for (int x = 70; x < 90; ++x) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                edit[i + 0] = 0.45f; edit[i + 1] = 0.45f; edit[i + 2] = 0.45f;
+                // Foreground moved into this patch on the current frame (bright -> dark mismatch).
+                cur_proxy[i + 0] = 0.12f; cur_proxy[i + 1] = 0.12f; cur_proxy[i + 2] = 0.12f;
+            }
+        }
+        // Full-res BGRA8 and RGBA16F matching cur_proxy.
+        std::vector<uint8_t> src_u8(size_t(sw) * sh * 4, 255), dst_u8(src_u8.size());
+        std::vector<uint16_t> src_f16(size_t(sw) * sh * 4), dst_f16(src_f16.size());
+        hexen_hdr::HdrSurfaceParams hdr{};
+        hdr.sdr_white_scale = 2.0f;
+        hdr.inv_white_scale = 0.5f;
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const int gx = x / 2, gy = y / 2;
+                const float v = cur_proxy[(size_t(gy) * gw + gx) * 3];
+                const uint8_t b = uint8_t(std::lround(v * 255.f));
+                const size_t o = (size_t(y) * sw + x) * 4;
+                src_u8[o + 0] = b; src_u8[o + 1] = b; src_u8[o + 2] = b; src_u8[o + 3] = 255;
+                // Approximate perceptual -> linear scRGB for test surface
+                const float lin = v * v * hdr.sdr_white_scale;
+                const __fp16 lh = (__fp16)lin;
+                uint16_t bits; std::memcpy(&bits, &lh, 2);
+                const __fp16 oneh = (__fp16)1.0f;
+                uint16_t oneb; std::memcpy(&oneb, &oneh, 2);
+                src_f16[o + 0] = bits; src_f16[o + 1] = bits; src_f16[o + 2] = bits; src_f16[o + 3] = oneb;
+            }
+        }
+        overlay_extras::OverlayPostView pv{};
+        pv.surface_lock = 1;
+        for (bool jbu : {false, true}) {
+            // (a) Mismatched foreground object: must NOT stamp sharp +0.45 ghost (+115 LSB) AND must NOT blank to 0!
+            Engine::AsyncComposeOpts opts{true, false, 0.78f, cur_proxy.data(), cur_proxy.size()};
+            e.compose_edit(edit, old_proxy, src_u8.data(), sw * 4, dst_u8.data(), sw * 4,
+                           255.f, 1.0f, jbu, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f, opts);
+            const size_t mid = (size_t(90) * sw + 160) * 4; // inside mismatched patch (gx=80, gy=45)
+            const int mid_delta = int(dst_u8[mid]) - int(src_u8[mid]);
+            // Legacy sharp ghost at 68% would be +78 LSB (+115 at 100%); smooth blurred ambient is ~+35..52 LSB.
+            check(mid_delta >= 12 && mid_delta <= 60,
+                  "Async BGRA8 mismatched object either ghosted or detached");
+
+            // (b) Ambient-only continuous fallback: zero sharp spike, smooth ambient continuity across frame.
+            Engine::AsyncComposeOpts amb_opts{true, true, 0.78f, cur_proxy.data(), cur_proxy.size()};
+            e.compose_edit(edit, old_proxy, src_u8.data(), sw * 4, dst_u8.data(), sw * 4,
+                           255.f * 0.78f, 1.0f, jbu, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f, amb_opts);
+            const int amb_delta = int(dst_u8[mid]) - int(src_u8[mid]);
+            check(amb_delta >= 10 && amb_delta <= 55,
+                  "Async BGRA8 ambient_only either stamped sharp spike or blanked");
+
+            // (c) RGBA16F HDR path: both two-band mismatch and ambient_only stay finite and ghost-free.
+            e.compose_edit_rgba16f(edit, old_proxy, reinterpret_cast<const uint8_t*>(src_f16.data()), sw * 8,
+                                   reinterpret_cast<uint8_t*>(dst_f16.data()), sw * 8,
+                                   255.f, 1.0f, jbu, 0, 0, hdr, pool, 0, &pv, true, nullptr, 0.f, 0.f, opts);
+            __fp16 out_h, in_h;
+            std::memcpy(&out_h, &dst_f16[mid], 2);
+            std::memcpy(&in_h, &src_f16[mid], 2);
+            check(std::isfinite(float(out_h)) && float(out_h) > float(in_h) && float(out_h) < float(in_h) + 0.35f,
+                  "Async RGBA16F mismatched object either ghosted or detached");
+
+            e.compose_edit_rgba16f(edit, old_proxy, reinterpret_cast<const uint8_t*>(src_f16.data()), sw * 8,
+                                   reinterpret_cast<uint8_t*>(dst_f16.data()), sw * 8,
+                                   255.f * 0.78f, 1.0f, jbu, 0, 0, hdr, pool, 0, &pv, true, nullptr, 0.f, 0.f, amb_opts);
+            std::memcpy(&out_h, &dst_f16[mid], 2);
+            check(std::isfinite(float(out_h)) && float(out_h) > float(in_h) && float(out_h) < float(in_h) + 0.35f,
+                  "Async RGBA16F ambient_only either ghosted or blanked");
+        }
+        e.set_anti_flicker_temporal(false);
+    }
+
+    // 3. Multi-layer 3D strafe parallax (foreground +88c vs background +12c) + hard-cut rejection
+    //    + self-verified color-guided disocclusion fill (both Fast and JBU).
+    {
+        constexpr int gw = 640, gh = 360;
+        const size_t n = size_t(gw) * size_t(gh) * 3;
+        std::vector<float> ref(n), cur(n), edit(n);
+        std::mt19937 rng(7742);
+        auto bg_rgb = [](int x, int y, float out[3]) {
+            const float nx = float(x) / float(gw), ny = float(y) / float(gh);
+            const float c0 = 0.45f + 0.20f * std::sin(nx * nx * 25.0f + nx * 4.0f) + ((x / 29) % 3 == 0 ? 0.12f : -0.07f);
+            const float r0 = 0.16f * std::cos(ny * ny * 17.0f + ny * 3.0f) + (y > gh / 2 ? -0.08f : 0.08f);
+            const float p0 = 0.09f * std::sin(float(x) * 0.13f - float(y) * 0.09f);
+            out[0] = std::clamp(c0 + r0 + p0, 0.08f, 0.92f);
+            out[1] = std::clamp(0.88f * (c0 + r0) + 0.06f - p0 * 0.6f, 0.08f, 0.92f);
+            out[2] = std::clamp(0.80f * (c0 - r0 * 0.4f) + 0.12f + p0 * 0.4f, 0.08f, 0.92f);
+        };
+        auto fg_rgb = [](int lx, int ly, float out[3]) {
+            // Textured green sleeve cloth (vertical folds + cross-weave)
+            const float fold = 0.10f * std::sin(float(lx) * 0.27f + float(ly) * 0.05f) +
+                               0.06f * std::cos(float(ly) * 0.19f);
+            out[0] = std::clamp(0.24f + fold * 0.6f, 0.05f, 0.90f);
+            out[1] = std::clamp(0.56f + fold, 0.10f, 0.95f);
+            out[2] = std::clamp(0.18f + fold * 0.5f, 0.05f, 0.90f);
+        };
+        const int fg_x0 = 200, fg_x1 = 340, fg_y0 = 70, fg_y1 = 270;
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                const bool in_fg = (x >= fg_x0 && x < fg_x1 && y >= fg_y0 && y < fg_y1);
+                if (in_fg) {
+                    fg_rgb(x - fg_x0, y - fg_y0, &ref[i]);
+                    edit[i + 0] = -0.04f; edit[i + 1] = -0.22f; edit[i + 2] = -0.02f;
+                } else {
+                    bg_rgb(x, y, &ref[i]);
+                    edit[i + 0] = +0.05f; edit[i + 1] = +0.04f; edit[i + 2] = +0.02f;
+                }
+            }
+        }
+        // Shift background by (+12, -1) and foreground green sleeve by (+88, -3): +76 cells parallax!
+        const int bg_dx = 12, bg_dy = -1, fg_dx = 88, fg_dy = -3;
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                const int fx = x - fg_dx, fy = y - fg_dy;
+                if (fx >= fg_x0 && fx < fg_x1 && fy >= fg_y0 && fy < fg_y1) {
+                    fg_rgb(fx - fg_x0, fy - fg_y0, &cur[i]);
+                } else {
+                    bg_rgb(std::clamp(x - bg_dx, 0, gw - 1), std::clamp(y - bg_dy, 0, gh - 1), &cur[i]);
+                }
+            }
+        }
+        returnal_fast::ThreadPool pool(4);
+        universal_teacher::LocalMotion field;
+        const auto cs = field.estimate_coarse(ref, cur, gw, gh, bg_dx, bg_dy, pool);
+        check(cs.coherent && cs.has_parallax,
+              "estimate_coarse failed to detect +76c foreground/background 3D strafe parallax");
+        check(field.build_multilayer(ref, edit, cur, gw, gh, bg_dx, bg_dy, pool),
+              "build_multilayer failed on 3D strafe parallax scene");
+        // Verify BOTH shifted foreground sleeve center and shifted background retain their true edits!
+        const int test_fg_x = (fg_x0 + fg_x1) / 2 + fg_dx;
+        const int test_fg_y = (fg_y0 + fg_y1) / 2 + fg_dy;
+        const float* fg_e = field.row(edit.data(), test_fg_y, gw * 3, false) + test_fg_x * 3;
+        const float* bg_e = field.row(edit.data(), 180, gw * 3, false) + 80 * 3;
+        check(fg_e[1] < -0.18f, "build_multilayer failed to warp +88c foreground green sleeve edit");
+        check(bg_e[1] > +0.02f, "build_multilayer failed to preserve +12c background edit");
+        // Verify geometric Forward-Backward occlusion detection catches the newly revealed strip
+        // behind the moved foreground box (x in [212..288], y=170) instead of stamping the green sleeve edit!
+        const float* disocc_e = field.row(edit.data(), 170, gw * 3, false) + 250 * 3;
+        check(disocc_e[1] > -0.05f, "FB-consistency failed to suppress sleeve ghost on newly disoccluded background");
+
+        // 3b. Exposure / cloud shadow invariance (-25% global brightness drop + +76c parallax):
+        std::vector<float> cur_dark(n);
+        for (size_t i = 0; i < n; ++i) cur_dark[i] = std::max(0.02f, cur[i] * 0.75f);
+        const auto cs_dark = field.estimate_coarse(ref, cur_dark, gw, gh, bg_dx, bg_dy, pool);
+        check(cs_dark.coherent && cs_dark.has_parallax,
+              "Census+ZeroMean coarse matcher failed under -25% global exposure shift");
+        check(field.build_multilayer(ref, edit, cur_dark, gw, gh, bg_dx, bg_dy, pool),
+              "build_multilayer failed under -25% global exposure shift");
+        const float* dark_fg_e = field.row(edit.data(), test_fg_y, gw * 3, false) + test_fg_x * 3;
+        const float* dark_bg_e = field.row(edit.data(), 180, gw * 3, false) + 80 * 3;
+        check(dark_fg_e[1] < -0.18f && dark_bg_e[1] > +0.02f,
+              "DIS-Census tracker lost foreground/background lock under -25% exposure shift");
+
+        // 3c. Framewarp Lens radial zoom (walking forward, 1.08x expansion, global dx=dy=0):
+        std::vector<float> cur_zoom(n), ref_bg(n), edit_zoom(n);
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                bg_rgb(x, y, &ref_bg[i]);
+                edit_zoom[i + 0] = 0.08f * std::sin(float(x) * 0.05f);
+                edit_zoom[i + 1] = 0.08f * std::cos(float(y) * 0.05f);
+                edit_zoom[i + 2] = 0.04f;
+            }
+        }
+        auto sample_bg_f = [&](float fx, float fy, float out[3]) {
+            const float cx = std::clamp(fx, 0.f, float(gw - 1));
+            const float cy = std::clamp(fy, 0.f, float(gh - 1));
+            const int x0 = int(cx), y0 = int(cy);
+            const int x1 = std::min(gw - 1, x0 + 1), y1 = std::min(gh - 1, y0 + 1);
+            const float wx = cx - x0, wy = cy - y0;
+            for (int c = 0; c < 3; ++c) {
+                const float t0 = ref_bg[(size_t(y0) * gw + x0) * 3 + c] * (1 - wx) + ref_bg[(size_t(y0) * gw + x1) * 3 + c] * wx;
+                const float t1 = ref_bg[(size_t(y1) * gw + x0) * 3 + c] * (1 - wx) + ref_bg[(size_t(y1) * gw + x1) * 3 + c] * wx;
+                out[c] = t0 * (1 - wy) + t1 * wy;
+            }
+        };
+        const float cx0 = 0.5f * gw, cy0 = 0.5f * gh;
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                // Cur expands outward by 1.07x -> source in ref is closer to center: sx = cx + (x-cx)/1.07
+                const float sx = cx0 + (float(x) - cx0) / 1.07f;
+                const float sy = cy0 + (float(y) - cy0) / 1.07f;
+                sample_bg_f(sx, sy, &cur_zoom[(size_t(y) * gw + x) * 3]);
+            }
+        }
+        check(universal_teacher::LocalMotion::has_local_mismatch(ref_bg, cur_zoom, gw, gh, 0, 0),
+              "has_local_mismatch missed radial zoom with global (0,0)");
+        field.clear_temporal_coarse();
+        const auto cs_zoom = field.estimate_coarse(ref_bg, cur_zoom, gw, gh, 0, 0, pool);
+        check(cs_zoom.coherent && cs_zoom.has_lens_motion && cs_zoom.lens_z > 8.0f,
+              "Framewarp Lens fit failed to detect radial zoom expansion");
+        check(field.build_multilayer(ref_bg, edit_zoom, cur_zoom, gw, gh, 0, 0, pool),
+              "build_multilayer failed on radial zoom");
+        double zoom_err_before = 0.0, zoom_err_after = 0.0;
+        int z_cnt = 0;
+        for (int y = 40; y < gh - 40; y += 4) {
+            const float* wp = field.row(ref_bg.data(), y, gw * 3, true);
+            for (int x = 60; x < gw - 60; x += 4) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                zoom_err_before += std::fabs(cur_zoom[i + 1] - ref_bg[i + 1]);
+                zoom_err_after  += std::fabs(cur_zoom[i + 1] - wp[x * 3 + 1]);
+                ++z_cnt;
+            }
+        }
+        check(zoom_err_after < zoom_err_before * 0.25,
+              "DIS + Lens radial zoom warp did not cut outer-edge alignment error by >75%");
+
+        // 3d. Framewarp Lens camera roll (+4.0 deg around center, global dx=dy=0):
+        std::vector<float> cur_roll(n);
+        const float ang = 4.0f * 3.14159265f / 180.0f;
+        const float ca = std::cos(ang), sa = std::sin(ang);
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const float rx = float(x) - cx0, ry = float(y) - cy0;
+                const float sx = cx0 + (ca * rx + sa * ry);
+                const float sy = cy0 + (-sa * rx + ca * ry);
+                sample_bg_f(sx, sy, &cur_roll[(size_t(y) * gw + x) * 3]);
+            }
+        }
+        field.clear_temporal_coarse();
+        const auto cs_roll = field.estimate_coarse(ref_bg, cur_roll, gw, gh, 0, 0, pool);
+        check(cs_roll.coherent && cs_roll.has_lens_motion && std::fabs(cs_roll.lens_r) > 6.0f,
+              "Framewarp Lens fit failed to detect camera roll");
+        check(field.build_multilayer(ref_bg, edit_zoom, cur_roll, gw, gh, 0, 0, pool),
+              "build_multilayer failed on camera roll");
+        double roll_err_before = 0.0, roll_err_after = 0.0;
+        for (int y = 40; y < gh - 40; y += 4) {
+            const float* wp = field.row(ref_bg.data(), y, gw * 3, true);
+            for (int x = 60; x < gw - 60; x += 4) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                roll_err_before += std::fabs(cur_roll[i + 1] - ref_bg[i + 1]);
+                roll_err_after  += std::fabs(cur_roll[i + 1] - wp[x * 3 + 1]);
+            }
+        }
+        check(roll_err_after < roll_err_before * 0.25,
+              "DIS + Lens camera roll warp did not cut alignment error by >75%");
+
+        // 3e. Stationary-camera fast foreground object (+52c while global camera dx=dy=0)
+        //     plus temporal velocity seeding, sudden reversal, and Framewarp ExternalSeed:
+        auto make_fg_frame = [&](int shift_x, std::vector<float>& out_img) {
+            out_img.resize(n);
+            for (int y = 0; y < gh; ++y) {
+                for (int x = 0; x < gw; ++x) {
+                    const size_t i = (size_t(y) * gw + x) * 3;
+                    const int fx = x - shift_x;
+                    if (fx >= fg_x0 && fx < fg_x1 && y >= fg_y0 && y < fg_y1)
+                        fg_rgb(fx - fg_x0, y - fg_y0, &out_img[i]);
+                    else
+                        bg_rgb(x, y, &out_img[i]);
+                }
+            }
+        };
+        std::vector<float> cur_f1, cur_f2, cur_rev;
+        make_fg_frame(52, cur_f1);
+        make_fg_frame(104, cur_f2);
+        make_fg_frame(-48, cur_rev);
+        check(universal_teacher::LocalMotion::has_local_mismatch(ref, cur_f1, gw, gh, 0, 0),
+              "has_local_mismatch missed fast foreground object on stationary camera");
+        field.clear_temporal_coarse();
+        universal_teacher::LocalMotion::ExternalSeed ext{};
+        ext.dx[7] = 52.0f; ext.dy[7] = 0.0f; ext.valid_mask = (1u << 7);
+        const auto cs_f1 = field.estimate_coarse(ref, cur_f1, gw, gh, 0, 0, pool, 100.0, 133.0, &ext);
+        check(cs_f1.coherent && cs_f1.has_parallax, "Stationary-camera +52c foreground object missed");
+        check(field.build_multilayer(ref, edit, cur_f1, gw, gh, 0, 0, pool), "Stationary-camera warp failed");
+        check(field.row(edit.data(), 170, gw * 3, false)[((fg_x0 + fg_x1) / 2 + 52) * 3 + 1] < -0.18f,
+              "Stationary-camera +52c foreground edit detached");
+        // Temporal extrapolation to +104c at t=166ms (2x age)
+        const auto cs_f2 = field.estimate_coarse(ref, cur_f2, gw, gh, 0, 0, pool, 100.0, 166.0);
+        check(cs_f2.coherent && cs_f2.has_parallax, "Temporal-seeded +104c object missed");
+        check(field.build_multilayer(ref, edit, cur_f2, gw, gh, 0, 0, pool), "Temporal-seeded +104c warp failed");
+        check(field.row(edit.data(), 170, gw * 3, false)[((fg_x0 + fg_x1) / 2 + 104) * 3 + 1] < -0.18f,
+              "Temporal-seeded +104c foreground edit detached");
+        // Instant reversal to -48c at t=199ms
+        const auto cs_rev = field.estimate_coarse(ref, cur_rev, gw, gh, 0, 0, pool, 100.0, 199.0);
+        check(cs_rev.coherent && cs_rev.has_parallax, "Instant reversal -48c object missed");
+        check(field.build_multilayer(ref, edit, cur_rev, gw, gh, 0, 0, pool), "Instant reversal warp failed");
+        check(field.row(edit.data(), 170, gw * 3, false)[((fg_x0 + fg_x1) / 2 - 48) * 3 + 1] < -0.18f,
+              "Instant reversal -48c foreground edit detached");
+
+        // Hard-cut control must still return coherent == false.
+        std::vector<float> cut_cur(n);
+        for (float& v : cut_cur) v = float(rng() % 1000) * 0.001f;
+        const auto cs_cut = field.estimate_coarse(ref, cut_cur, gw, gh, 0, 0, pool);
+        check(!cs_cut.coherent, "estimate_coarse falsely accepted random hard cut");
+    }
+
+    {
+        // Color-guided disocclusion fill: newly exposed green-sleeve border borrows olive edit from
+        // adjacent matched green sleeve cells in both Fast and JBU modes.
+        constexpr int sw = 320, sh = 180, gw = 160, gh = 90;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        e.configure(sw, sh);
+        e.set_anti_flicker_temporal(true);
+        returnal_fast::ThreadPool pool(4);
+        const size_t gn = size_t(gw) * gh * 3;
+        std::vector<float> old_p(gn), cur_p(gn), edit(gn);
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                const bool old_g = (x >= 40 && x < 80 && y >= 20 && y < 70);
+                const bool cur_g = (x >= 40 && x < 84 && y >= 20 && y < 70); // 4-cell disoccluded sleeve edge!
+                old_p[i + 0] = old_g ? 0.25f : 0.65f;
+                old_p[i + 1] = old_g ? 0.58f : 0.62f;
+                old_p[i + 2] = old_g ? 0.20f : 0.58f;
+                cur_p[i + 0] = cur_g ? 0.25f : 0.65f;
+                cur_p[i + 1] = cur_g ? 0.58f : 0.62f;
+                cur_p[i + 2] = cur_g ? 0.20f : 0.58f;
+                edit[i + 0]  = old_g ? -0.04f : +0.10f;
+                edit[i + 1]  = old_g ? -0.22f : +0.10f;
+                edit[i + 2]  = old_g ? -0.02f : +0.10f;
+            }
+        }
+        std::vector<uint8_t> src_u8(size_t(sw) * sh * 4, 255), dst_u8(src_u8.size());
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const size_t gi = (size_t(y / 2) * gw + (x / 2)) * 3;
+                const size_t o = (size_t(y) * sw + x) * 4;
+                src_u8[o + 0] = uint8_t(std::lround(cur_p[gi + 2] * 255.f));
+                src_u8[o + 1] = uint8_t(std::lround(cur_p[gi + 1] * 255.f));
+                src_u8[o + 2] = uint8_t(std::lround(cur_p[gi + 0] * 255.f));
+                src_u8[o + 3] = 255;
+            }
+        }
+        overlay_extras::OverlayPostView pv{};
+        pv.surface_lock = 1;
+        Engine::AsyncComposeOpts opts{true, false, 0.78f, cur_p.data(), cur_p.size()};
+        for (bool jbu : {false, true}) {
+            e.compose_edit(edit, old_p, src_u8.data(), sw * 4, dst_u8.data(), sw * 4,
+                           255.f, 1.0f, jbu, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f, opts);
+            // Sample inside the newly disoccluded sleeve edge (gx=82, gy=45 -> x=164, y=90)
+            const size_t o = (size_t(90) * sw + 164) * 4;
+            const int g_delta = int(dst_u8[o + 1]) - int(src_u8[o + 1]);
+            check(g_delta < -25, "color-guided disocclusion fill did not inherit green sleeve shading");
+        }
+        e.set_anti_flicker_temporal(false);
+    }
+
+    // 4. Display-side Async temporal stabilizer: damps 12.5 Hz NPU keyframe strobe & warp shimmer
+    //    on static/tracked regions while staying ghost-free on moving objects and hard cuts.
+    {
+        constexpr int sw = 320, sh = 180, gw = 160, gh = 90;
+        Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+        e.configure(sw, sh);
+        e.set_anti_flicker_temporal(true);
+        returnal_fast::ThreadPool pool(4);
+        const size_t gn = size_t(gw) * gh * 3;
+        std::vector<float> proxy(gn), edit_a(gn, 0.04f), edit_b(gn, 0.10f); // +15 LSB NPU keyframe jump!
+        for (int y = 0; y < gh; ++y)
+            for (int x = 0; x < gw; ++x) {
+                const size_t i = (size_t(y) * gw + x) * 3;
+                const float v = std::clamp(0.45f + 0.15f * std::sin(float(x) * 0.17f) + 0.12f * std::cos(float(y) * 0.13f), 0.1f, 0.9f);
+                proxy[i + 0] = v; proxy[i + 1] = v * 0.92f; proxy[i + 2] = v * 0.85f;
+            }
+        std::vector<uint8_t> src(size_t(sw) * sh * 4, 255), out1(src.size()), out2(src.size()), out_cut(src.size());
+        for (int y = 0; y < sh; ++y)
+            for (int x = 0; x < sw; ++x) {
+                const size_t gi = (size_t(y / 2) * gw + (x / 2)) * 3;
+                const size_t o = (size_t(y) * sw + x) * 4;
+                src[o + 0] = uint8_t(std::lround(proxy[gi + 2] * 255.f));
+                src[o + 1] = uint8_t(std::lround(proxy[gi + 1] * 255.f));
+                src[o + 2] = uint8_t(std::lround(proxy[gi + 0] * 255.f));
+                src[o + 3] = 255;
+            }
+        overlay_extras::OverlayPostView pv{};
+        pv.surface_lock = 1;
+        Engine::AsyncComposeOpts opts{true, false, 0.78f, proxy.data(), proxy.size()};
+        // Frame 1: NPU Edit A (+0.04 -> ~+10 LSB)
+        e.compose_edit(edit_a, proxy, src.data(), sw * 4, out1.data(), sw * 4,
+                       255.f, 1.0f, false, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f, opts);
+        // Frame 2: Fresh NPU Edit B (+0.10 -> +15.3 LSB raw jump on identical scene!)
+        e.compose_edit(edit_b, proxy, src.data(), sw * 4, out2.data(), sw * 4,
+                       255.f, 1.0f, false, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f, opts);
+        double mean_jump = 0.0;
+        for (size_t i = 0; i < size_t(sw) * sh; ++i)
+            mean_jump += std::fabs(double(out2[i * 4 + 1]) - double(out1[i * 4 + 1]));
+        mean_jump /= double(size_t(sw) * sh);
+        // Raw unstabilized jump is ~15.3 LSB; display temporal DC + EMA must damp > 65% of the 1-frame pop!
+        check(mean_jump < 5.5, "Async display temporal stabilizer did not damp 12.5 Hz NPU keyframe jump");
+
+        // Frame 3: Hard scene cut (completely different dark uniform scene) -> must reset immediately (0 lag)!
+        std::vector<float> cut_p(gn, 0.12f);
+        std::vector<uint8_t> src_cut(src.size(), 31);
+        for (size_t i = 0; i < size_t(sw) * sh; ++i) src_cut[i * 4 + 3] = 255;
+        Engine::AsyncComposeOpts cut_opts{true, false, 0.78f, cut_p.data(), cut_p.size()};
+        e.compose_edit(edit_b, cut_p, src_cut.data(), sw * 4, out_cut.data(), sw * 4,
+                       255.f, 1.0f, false, 0, 0, pool, 0, &pv, true, nullptr, 0.f, 0.f, cut_opts);
+        const int cut_lift = int(out_cut[(size_t(90) * sw + 160) * 4 + 1]) - 31;
+        check(cut_lift >= 22, "Async display temporal stabilizer carried stale history across a hard scene cut");
+        e.set_anti_flicker_temporal(false);
+    }
+}
+
 int main(int argc, char **argv) {
 
     try {
@@ -1049,6 +1706,8 @@ int main(int argc, char **argv) {
         check_hex_loupe();
         image_controls();
         surface_lock_and_white_point_checks();
+        anti_flicker_and_area_proxy_checks();
+        async_640_pan_and_twoband_checks();
         if (argc==2 && std::string(argv[1])=="--image") {
             image_benchmark();
             return 0;

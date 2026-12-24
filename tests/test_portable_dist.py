@@ -217,29 +217,34 @@ class TestPortableDistribution(unittest.TestCase):
             )
             bin_dir = out_dir / "bin"
             bin_dir.mkdir(parents=True, exist_ok=True)
+            tray_exe = out_dir / "HexEn.exe"
             ov_exe = bin_dir / "universal_hexagon_overlay.exe"
             bn_exe = bin_dir / "teacher_v35_unified_bench.exe"
+            tray_exe.write_bytes(b"MZ_STUB_TRAY")
             ov_exe.write_bytes(b"MZ_STUB_OVERLAY")
             bn_exe.write_bytes(b"MZ_STUB_BENCH")
             future_ts = max(p.stat().st_mtime for p in (out_dir / "native").rglob("*") if p.is_file()) + 5.0
+            os.utime(tray_exe, (future_ts, future_ts))
             os.utime(ov_exe, (future_ts, future_ts))
             os.utime(bn_exe, (future_ts, future_ts))
 
-            # Verify audit accepts the two whitelisted bin/*.exe binaries
+            # Verify audit accepts the three whitelisted prebuilt binaries (root HexEn.exe + bin/*.exe)
             audit = dist_mod.audit_staged_package(out_dir, expect_prebuilt_exes=True)
             self.assertEqual(
                 audit["exes"],
-                ["bin/teacher_v35_unified_bench.exe", "bin/universal_hexagon_overlay.exe"],
+                ["HexEn.exe", "bin/teacher_v35_unified_bench.exe", "bin/universal_hexagon_overlay.exe"],
             )
 
-            # Verify isolated portable folder resolves bin/*.exe and reports arm64_clang='ok' without clang++
+            # Verify isolated portable folder resolves HexEn.exe + bin/*.exe and reports arm64_clang='ok' without clang++
             probe = (
                 "import json; from pathlib import Path; "
                 "from nrprobe import dependency_check as dc; "
                 "from scripts import run_universal_overlay as ro, convert_dlss5_weights as cw; "
                 "dc._discover_clang_info = lambda: (None, None); "
+                "p_tr = ro.build_tray_exe(force=False); "
                 "p_ov = ro.build_overlay(force=False); "
                 "p_bn = cw.ensure_unified_compiler(Path('.'), force=False); "
+                "assert p_tr.resolve() == (Path.cwd() / 'HexEn.exe').resolve(), p_tr; "
                 "assert p_ov.resolve() == (Path.cwd() / 'bin' / 'universal_hexagon_overlay.exe').resolve(), p_ov; "
                 "assert p_bn.resolve() == (Path.cwd() / 'bin' / 'teacher_v35_unified_bench.exe').resolve(), p_bn; "
                 "res_full = {r.key: r for r in dc.check_all_dependencies(mode='full')}; "
@@ -267,7 +272,7 @@ class TestPortableDistribution(unittest.TestCase):
             info = {
                 "source_sha256": dist_mod._build_input_hashes(out_dir),
                 "binaries": {p.relative_to(out_dir).as_posix(): {"sha256": dist_mod._sha256_file(p)}
-                             for p in (ov_exe, bn_exe)},
+                             for p in (tray_exe, ov_exe, bn_exe)},
             }
             (bin_dir / "BUILD_INFO.json").write_text(json.dumps(info), encoding="utf-8")
             shared_header = native / "qnn_ion_shm.hpp"
@@ -275,9 +280,12 @@ class TestPortableDistribution(unittest.TestCase):
             # This test uses marker bytes for the executables. Simulate only the
             # native preflight while keeping every Python entry point isolated.
             real_run = subprocess.run
+            checked_exes: set[Path] = set()
             def mock_native(cmd, **kwargs):
                 if "--check-tray" in cmd:
-                    self.assertEqual(Path(cmd[0]), ov_exe.resolve())
+                    exe_path = Path(cmd[0]).resolve()
+                    self.assertIn(exe_path, {ov_exe.resolve(), tray_exe.resolve()})
+                    checked_exes.add(exe_path)
                     self.assertEqual(cmd[1:], ["--check-tray"])
                     self.assertNotIn("ADSP_LIBRARY_PATH", kwargs["env"])
                     self.assertNotEqual(Path(kwargs["cwd"]), out_dir)
@@ -285,15 +293,22 @@ class TestPortableDistribution(unittest.TestCase):
                 return real_run(cmd, **kwargs)
             with patch.object(dist_mod.subprocess, "run", side_effect=mock_native):
                 result = dist_mod.smoke_test_staged_package(out_dir, expect_prebuilt_exes=True)
+            self.assertEqual(checked_exes, {ov_exe.resolve(), tray_exe.resolve()})
             self.assertEqual(result["tray_first_run"], "ok")
+            self.assertEqual(result["tray_gui_first_run"], "ok")
             self.assertEqual(result["prebuilt_bin_resolution"], "ok")
 
             from nrprobe.dependency_check import matches_portable_build
+            self.assertTrue(matches_portable_build(tray_exe, [shared_header]))
             self.assertTrue(matches_portable_build(ov_exe, [shared_header]))
             wordmark = out_dir / "docs" / "images" / "hexen_logo_wordmark.png"
+            self.assertTrue(matches_portable_build(tray_exe, [wordmark]))
             self.assertTrue(matches_portable_build(ov_exe, [wordmark]))
             wordmark.write_bytes(b"changed resource in test staging directory")
+            self.assertFalse(matches_portable_build(tray_exe, [wordmark]))
             self.assertFalse(matches_portable_build(ov_exe, [wordmark]))
+            tray_exe.write_bytes(b"changed")
+            self.assertFalse(matches_portable_build(tray_exe, [shared_header]))
             bn_exe.write_bytes(b"changed")
             self.assertFalse(matches_portable_build(bn_exe, [shared_header]))
             shared_header.write_text("// edited header", encoding="utf-8")

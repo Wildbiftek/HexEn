@@ -20,7 +20,8 @@ and update the download links only when the release is published.
 1. Verify the source commit, run the unit suite and the health checks,
    then build in a fresh location with `--rebuild-native --zip`. The
    builder refuses to replace an existing output directory or ZIP.
-2. Extract the ZIP elsewhere. Check both ARM64 executables against
+2. Extract the ZIP elsewhere. Check all three ARM64 executables (`HexEn.exe`,
+   `bin/universal_hexagon_overlay.exe`, and `bin/teacher_v35_unified_bench.exe`) against
    `bin/BUILD_INFO.json`, the source hashes, runtime notices and the
    launcher's `--frame-gen-only` and `--effect-rate adaptive-half` options. Check that `HexEn-FrameGen.cmd` is included. The ZIP has no
    preconfigured models. Leave the three game comparisons on the web.
@@ -166,7 +167,7 @@ Every outdated or missing driver, SDK, compiler, or Python package prints a dire
    ```powershell
    .\.venv\Scripts\python.exe -m scripts.build_portable_dist --zip
    ```
-   Produces a clean, audited **`dist\HexEn-Portable\`** folder (and `dist\HexEn-Portable-win-arm64.zip`) containing prebuilt MIT native ARM64 binaries in `bin\`, double-clickable `.cmd`/`.ps1` launchers, `QUICKSTART.md`, `AGENTS.md`, `docs\`, and zero proprietary NVIDIA weights or personal paths. End users simply copy the folder into any working directory — no installer and no C++ compiler required.
+   Produces a clean, audited **`dist\HexEn-Portable\`** folder (and `dist\HexEn-Portable-win-arm64.zip`) containing the double-clickable `HexEn.exe` GUI/tray binary at root, prebuilt MIT native ARM64 binaries in `bin\`, double-clickable `.cmd`/`.ps1` launchers, `QUICKSTART.md`, `AGENTS.md`, `docs\`, and zero proprietary NVIDIA weights or personal paths. End users simply copy the folder into any working directory — no installer and no C++ compiler required.
 
 ---
 

@@ -4,10 +4,12 @@
 
 # HexEn player manual
 
-**Upgrading to [r27 Launch Control](docs/R27_RELEASE.md) from [r26 Slipstream](docs/R26_RELEASE.md)?** Extract it into a new
-folder and copy your existing model bundles into `models`. Eligible DX12 Overlap
-windows continue to use area averaging for neural input. No Vulkan SDK is needed to
-play. [Framewarp Auto](#framewarp-auto) is now part of DX12 Overlap on the tested 30 FPS profile. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
+**Upgrading to [r28 Apex Lock](docs/R28_RELEASE.md) from [r27 Launch Control](docs/R27_RELEASE.md)?** Extract it into a new
+folder and copy your existing model bundles into `models`. Fresh X2 installs now
+start on **Preset B · 1× 640**, **Async**, and **[Framewarp Auto](#framewarp-auto)**
+(both HDR and 8-bit SDR), with 4-level DIS-Census optical flow, −72.1% Async
+flicker stabilization, automatic NPU/DX12 recovery, and double-clickable **`HexEn.exe`**
+in the portable root. No Vulkan SDK is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 The [r25 Adreno framewarp lab](docs/R25_FRAMEWARP.md) now runs **Shadow** and
 **Fill** in the live Vulkan test player. Its [variable-cadence modes](docs/R25_FRAMEWARP.md#variable-cadence)
 use the last two source intervals and the display clock. Try them on generated HDR motion from a source checkout. The [regional matching comparison](docs/R25_FRAMEWARP.md#predicting-field-demand-and-comparing-identical-frames) tests two matchers on the same frames. These tests require a source checkout and Vulkan toolchain. [Adaptive motion, box filtering and bounded Catmull–Rom](docs/R25_FRAMEWARP.md#adaptive-spatial-matching-and-hdr-reconstruction) are developer trials. The Vulkan trials are separate from DX12 Framewarp Auto.
@@ -45,7 +47,7 @@ Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest 
 Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261221-r20-power-band-win-arm64.zip
 ```
 
-Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes the prebuilt native executables (`HexEn.exe` plus `bin\`) and needs no C++ compiler.
 
 **Prerequisites for neural enhancement**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) on **Snapdragon X2 Elite / X2 Elite Extreme** (Hexagon V81, `30.0.230.10000+` NPU & `32.0.181.0+` Adreno drivers) — or **Snapdragon X (1st-Gen X1 Elite / X1 Plus, Hexagon V73 — Community Preview)** with Qualcomm NPU driver `30.0.140.0+`.
@@ -101,10 +103,10 @@ Set your game to borderless windowed mode, then launch **`HexEn.exe`** or **`Hex
 
 | Fresh setup | Preset B | Preset A if used at startup | Boost | Output |
 |---|---|---|---|---|
-| Snapdragon X2 | 320 → 384, two passes | 384, one pass | 1.35× | Auto when supported |
+| Snapdragon X2 | 640, one pass | 384, one pass | 1.35× | Auto (DX12 Overlap + Framewarp Auto) |
 | Snapdragon X (Preview) | 384, one pass | 320, one pass | 1.75× | Compatible |
 
-Both start at 100% strength with **Async**, **Quality**, **Local motion** and **HUD Guard** on. The stronger single-pass Boost on X changes the lighting mix without a second neural pass. X defaults are a starting point pending hardware validation. Saved settings and explicit choices take precedence. Custom bundles can fall back to their own default. See the [profile checks](docs/SNAPDRAGON_COMPATIBILITY.md).
+Both start at 100% strength with **Async**, **Quality**, **Local motion** and **HUD Guard** on (plus **Framewarp Auto** on supported X2 windows). The stronger single-pass Boost on X changes the lighting mix without a second neural pass. X defaults are a starting point pending hardware validation. Saved settings and explicit choices take precedence. Custom bundles without 640 fall back to their own default. See the [profile checks](docs/SNAPDRAGON_COMPATIBILITY.md).
 
 - **Automatic PRISM `x64`/`x86` detection + Thermal SoC Guard** (automatically engages lock-free cooperative CPU sharing when an emulated game is active and runs Hexagon V81 Duty-Cycle / 60 Hz / 45 Hz thermal pacing under sustained load)
 
@@ -133,7 +135,7 @@ count and a true ready flag. A clean installation prompts for local weights in
 the tray. If you see `QNN=14001`, check the V81 library and its Windows catalog
 in the selected SDK. A custom ADSP_LIBRARY_PATH takes priority when present.
 
-Double-click **HexEn.exe** in a built development folder or **HexEn-Tray.cmd** in the portable folder. The native overlay executable in `bin` also starts in tray mode when opened directly. To build the desktop executable from source with LLVM-MinGW installed, run `.\HexEn.ps1 --build-tray`.
+Double-click **HexEn.exe** directly (included in the portable folder or built locally with `.\HexEn.ps1 --build-tray`) or **HexEn-Tray.cmd** to start quietly in the notification area. The console executable in `bin` also starts in tray mode when opened directly.
 
 - Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. When multiple families are installed, switch with the model name at the top of the panel (**Models** in r8). Use **Image** to tune the picture, **Tools** for motion and comparisons, and **Capture** for recovery.
 - Press **Ctrl+Alt+F8** to toggle the full-screen effect. Click **Compact** for fewer controls. **Ctrl+Alt+N** collapses either layout to the status pill and brings it back. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
