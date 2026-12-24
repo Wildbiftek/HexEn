@@ -3,6 +3,7 @@
 #include <array>
 #include <arm_neon.h>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 #include "returnal_fast_pool.hpp"
