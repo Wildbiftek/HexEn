@@ -228,6 +228,7 @@ SOURCES = [
     NATIVE_DIR / "overlap_recovery.hpp",
     NATIVE_DIR / "sync_cadence.hpp",
     NATIVE_DIR / "sync_overlap.hpp",
+    NATIVE_DIR / "sync_selfcheck.hpp",
     NATIVE_DIR / "sync_audit.hpp",
     THIRD_PARTY_HEADERS / "json.hpp",
 ]
@@ -675,6 +676,12 @@ def main() -> int:
                     help="Standalone WGC frame generation. No model or QAIRT required.")
     ap.add_argument("--sync-frame-gen",action=argparse.BooleanOptionalAction,default=None,
                     help="Experimental interpolation of finished Sync frames. Adds latency.")
+    ap.add_argument("--sync-cadence", action="store_true",
+                    help="Lock Matched Sync display cadence to matching game/refresh intervals without timer waits.")
+    ap.add_argument("--sync-overlap", action="store_true",
+                    help="Overlap next frame DX12 GPU proxy capture across 3 slots while Hexagon V81 computes.")
+    ap.add_argument("--sync-selfcheck", action="store_true",
+                    help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check.")
     ap.add_argument("--effect-rate",choices=("quality","full","half","quarter","adaptive","adaptive-half"),
                     metavar="{quality,adaptive,adaptive-half}",
                     help="Manual Async with Local motion. Half+ (adaptive-half) targets every other capture and refreshes on changes.")
@@ -1104,6 +1111,12 @@ def main() -> int:
         cmd.extend(["--htp-motion",str(args.htp_motion.resolve())])
     if args.sync_frame_gen is not None:
         cmd.append("--sync-frame-gen" if args.sync_frame_gen else "--no-sync-frame-gen")
+    if args.sync_cadence:
+        cmd.append("--sync-cadence")
+    if args.sync_overlap:
+        cmd.append("--sync-overlap")
+    if args.sync_selfcheck:
+        cmd.append("--sync-selfcheck")
     if args.effect_rate:
         cmd.extend(["--effect-rate",args.effect_rate])
     if args.effect_prediction is not None:

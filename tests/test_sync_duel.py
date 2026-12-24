@@ -176,6 +176,23 @@ class SyncComparisonTests(unittest.TestCase):
             )
             subprocess.run([str(exe)], cwd=folder, check=True, timeout=20)
 
+    def test_sync_selfcheck_header(self):
+        compiler = shutil.which("g++" if os.name == "nt" else "c++")
+        if not compiler and os.name == "nt":
+            from scripts.run_universal_overlay import COMPILER
+            compiler = COMPILER if COMPILER.is_file() else None
+        if not compiler:
+            self.skipTest("C++17 compiler unavailable")
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "sync_selfcheck.exe"
+            flags = ["-static"] if os.name == "nt" else []
+            subprocess.run(
+                [compiler, "-std=c++17", "-O1", *flags, "-Inative", "tests/sync_selfcheck.cpp", "-o", str(exe)],
+                cwd=root, check=True, timeout=120,
+            )
+            subprocess.run([str(exe)], cwd=folder, check=True, timeout=20)
+
     def test_present_clock_requires_lossless_single_chain(self):
         header = "start,10000000,50,0\ntick\n"
         events = "120,42,0,42,1,0,0\n460,42,0,42,1,0,0\n"

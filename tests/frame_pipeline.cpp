@@ -176,6 +176,20 @@ static void check_matched_sync_blocker() {
     check_blocked([](MatchedSyncGate& g) { g.enabled = false; }, "Effect is off");
     check_blocked([](MatchedSyncGate& g) { g.sync_player = false; }, "disabled");
     check_blocked([](MatchedSyncGate& g) { g.tested_hardware = false; }, "32.0.187.1");
+    check_blocked([](MatchedSyncGate& g) {
+        g.tested_hardware = false; g.selfcheck_enabled = true; g.selfcheck_checked = true; g.selfcheck_passed = false;
+    }, "self-check failed");
+    check_blocked([](MatchedSyncGate& g) {
+        g.tested_hardware = false; g.selfcheck_enabled = true; g.selfcheck_checked = false; g.selfcheck_passed = false;
+    }, "Adreno X2-90");
+    {
+        MatchedSyncGate g = eligible();
+        g.tested_hardware = false;
+        g.selfcheck_enabled = true;
+        g.selfcheck_checked = true;
+        g.selfcheck_passed = true;
+        assert(matched_sync_blocker(g) == nullptr);
+    }
     check_blocked([](MatchedSyncGate& g) { g.dx12_failed = true; }, "DX12 failed");
     check_blocked([](MatchedSyncGate& g) { g.output = Output::Dx11; }, "Auto or DX12");
     check_blocked([](MatchedSyncGate& g) { g.sync_frame_gen = true; }, "Frame Gen");
