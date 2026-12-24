@@ -228,6 +228,11 @@ struct Dx12Hybrid {
         IUnknown* queues[]={direct.Get()};
         check(D3D11On12CreateDevice(d.Get(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,queues,1,0,
                                     &device,&context,nullptr), "capture interop");
+        ComPtr<ID3D11Multithread> mt;
+        check(context.As(&mt), "capture multithread");
+        mt->SetMultithreadProtected(TRUE);
+        if (!mt->GetMultithreadProtected())
+            throw std::runtime_error("DX12 capture context not multithread protected");
     }
     // Single producer. An independent CPU timeline releases the edit buffer,
     // never the retirement fence used by WGC and allocator reuse.
@@ -295,7 +300,8 @@ struct Dx12Hybrid {
                 values[n] = slot->done;
                 ++n;
             }
-            if (slot->proxy && slot->async_proxy && owner->proxy_done) {
+            if (slot->proxy && slot->async_proxy && owner->proxy_done &&
+                (!slot->done || FAILED(joined) || slot->done < slot->proxy)) {
                 const UINT64 pv = owner->proxy_done->GetCompletedValue();
                 if (pv < slot->proxy) {
                     ID3D12Fence* pf = owner->proxy_done.Get();
@@ -1084,8 +1090,15 @@ struct Dx12Hybrid {
                 // Split compute retains its independent early fence. On
                 // graphics, pack proxy and draw into one ordered submission.
                 if (pack_graphics) split_proxy=s.async_proxy;
-                check(interop->UnwrapUnderlyingResource(src,s.async_proxy ? compute.Get() : queue.Get(),
-                                                         IID_PPV_ARGS(&lease->image)), "borrow WGC");
+                const HRESULT uhr = interop->UnwrapUnderlyingResource(
+                    src, s.async_proxy ? compute.Get() : queue.Get(), IID_PPV_ARGS(&lease->image));
+                if (FAILED(uhr)) {
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "DX12 borrow WGC (0x%08lx) [slot=%u async=%d fmt=%u bind=0x%x misc=0x%x]",
+                                  uhr, i, s.async_proxy ? 1 : 0, UINT(td.Format), td.BindFlags, td.MiscFlags);
+                    throw std::runtime_error(msg);
+                }
                 lease->src=src;
                 lease->owner=this;
                 lease->slot=&s;

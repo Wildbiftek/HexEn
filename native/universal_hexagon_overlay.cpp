@@ -7848,6 +7848,14 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
                     nullptr, nullptr, nullptr, nullptr, false, true, nullptr, hp, true);
             });
             if (f + 1 < kFrames) {
+                if (f == 0 && f + 2 < kFrames) {
+                    if (!gpu.capture_matched_slot(d3d_texs[2].Get(), 999u, 132.0, 0.0,
+                            &next_lease, tracker.next_capture_mask(), next_tk))
+                        throw std::runtime_error("Initial replaced overlap slot capture failed");
+                    tracker.stage_pending(next_tk.slot, 999u);
+                    hr_check(next_lease.release(), "Release replaced overlap lease");
+                    next_tk = {};
+                }
                 if (!gpu.capture_matched_slot(d3d_texs[f + 1].Get(), uint64_t(f + 2), 100.0 + (f + 1) * 16.0, 0.0,
                         &next_lease, tracker.next_capture_mask(), next_tk))
                     throw std::runtime_error("Next overlap slot capture failed");
@@ -8026,6 +8034,9 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
             cur_lease = std::move(next_lease);
             cur_tk = next_tk;
         }
+    }
+    if (use_overlap && tracker.replaced_pending < 1) {
+        throw std::runtime_error("Overlap slot replacement test did not trigger");
     }
     const bool metrics_ok = sdr
         ? (hexen::sync::SyncSelfCheckCache::sdr_metrics_pass(worst_rms, worst_max) &&
@@ -8562,12 +8573,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     bool want_hdr = false;
                     uint64_t gen = 0;
                     int preset_idx = -1, family_idx = -1;
-                    void clear() {
-                        lease.release();
+                    HRESULT release_and_clear() {
+                        const HRESULT hr = lease.release();
                         if (frame) { close_winrt(frame); frame.Reset(); }
                         valid = false;
                         ticket = {};
+                        return hr;
                     }
+                    void clear() { (void)release_and_clear(); }
                     ~PendingSyncFrame() { clear(); }
                 } pending_next;
                 hexen::sync::OverlapSlotTracker overlap_tracker;
@@ -13468,8 +13481,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     stop_polling_next = true;
                                                     continue;
                                                 }
-                                                pending_next.clear();
-                                                overlap_tracker.clear_pending();
+                                                if (pending_next.valid) {
+                                                    hr_check(pending_next.release_and_clear(), "Return replaced WGC input");
+                                                }
                                                 Dx12Hybrid::Lease nlease;
                                                 LiveHybrid::MatchedTicket nticket;
                                                 const double nt0 = now_ms();
@@ -13501,6 +13515,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     pending_next.family_idx = loaded_family_idx;
                                                     overlap_tracker.stage_pending(nticket.slot, next_id);
                                                 } else {
+                                                    overlap_tracker.clear_pending();
                                                     overlap_tracker.note_busy_skip();
                                                     close_winrt(nf);
                                                 }
