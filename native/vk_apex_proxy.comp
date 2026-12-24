@@ -1,0 +1,102 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_samplerless_texture_functions : require
+#ifdef APEX_QCOM_BOX
+#extension GL_QCOM_image_processing : require
+#endif
+
+// Wave-64 aligned (8x8 = 64 lanes = 1 exact Adreno X2-90 wave).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Mirrors AsyncVk::Frame (96 bytes).
+layout(push_constant) uniform FramePC {
+    ivec2 sourceSize;
+    ivec2 outputSize;
+    int action;
+    int hdrMode;
+    float white;
+    int reserved;
+    vec2 displacement;
+    float editGain;
+    float ageWeight;
+    ivec2 origin;
+    int lockMode;
+    int regional;
+    ivec2 grid1;
+    ivec2 grid2;
+    int splitX;
+    int splitMode;
+    ivec2 viewPad;
+} pc;
+
+// Push-descriptor set 0 (VK_KHR_push_descriptor + VK_KHR_unified_image_layouts GENERAL):
+//   0: sourceTex (imported WGC HDR FP16 or SDR BGRA8; combined image sampler with QCOM box sampler when APEX_QCOM_BOX)
+//   1: compactOut (transient RGBA16F in VK_QCOM_tile_memory_heap GMEM -> 0 DDR traffic!)
+//   2: umaOut (host-cached UMA DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED FP16 readback -> 0 staging copy!)
+#ifdef APEX_QCOM_BOX
+layout(set = 0, binding = 0) uniform sampler2D sourceTex;
+#else
+layout(set = 0, binding = 0) uniform texture2D sourceTex;
+#endif
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D compactOut;
+layout(set = 0, binding = 2, std430) writeonly buffer UmaGrid { uvec2 umaPixels[]; };
+
+f16vec3 perceptF16(vec3 v, float invWhite) {
+    vec3 x = max(v * invWhite, vec3(0.0));
+    vec3 t = min(x, vec3(1.0) - vec3(0.0625) / max(x - vec3(0.5), vec3(0.25)));
+    vec3 y = min(12.92 * t, 1.138 * sqrt(t) - 0.138 * t);
+    return f16vec3(y);
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    int stride = max(pc.grid1.x, pc.grid2.x);
+    int totalH = pc.grid1.y + pc.grid2.y;
+    if (id.x >= stride || id.y >= totalH) return;
+
+    int outIdx = id.y * stride + id.x;
+    bool first = (pc.grid1.y > 0) && (id.y < pc.grid1.y);
+    ivec2 grid = first ? pc.grid1 : pc.grid2;
+    ivec2 p = id;
+    if (first && p.x >= pc.grid1.x) {
+        imageStore(compactOut, id, vec4(0.0));
+        umaPixels[outIdx] = uvec2(0u);
+        return;
+    }
+    if (!first) {
+        p.y -= pc.grid1.y;
+        if (p.x >= pc.grid2.x || p.y >= pc.grid2.y) return;
+    }
+
+    ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
+    ivec2 c = clamp(p - (grid - fit) / 2, ivec2(0), fit - 1);
+
+#ifdef APEX_QCOM_BOX
+    // Single-pass hardware fixed-function area box filter on Adreno Texture Processor!
+    // Eliminates DX12's 2-pass csAreaMid intermediate texture and DRAM round-trip.
+    vec2 box = vec2(pc.sourceSize) / vec2(fit);
+    vec2 texDim = vec2(textureSize(sourceTex, 0));
+    vec2 uv = (vec2(pc.origin) + (vec2(c) + 0.5) * box) / texDim;
+    vec3 s = textureBoxFilterQCOM(sourceTex, uv, box).rgb;
+#else
+    // Wave-64 fallback: 4-tap quarter-cell box average (matches legacy proxy).
+    vec2 invFit = 1.0 / vec2(fit);
+    vec2 a = (vec2(c) + 0.25) * invFit * vec2(pc.sourceSize);
+    vec2 b = (vec2(c) + 0.75) * invFit * vec2(pc.sourceSize);
+    ivec2 p0 = clamp(ivec2(a), ivec2(0), pc.sourceSize - 1) + pc.origin;
+    ivec2 p1 = clamp(ivec2(b), ivec2(0), pc.sourceSize - 1) + pc.origin;
+    vec3 s = 0.25 * (
+        texelFetch(sourceTex, ivec2(p0.x, p0.y), 0).rgb +
+        texelFetch(sourceTex, ivec2(p1.x, p0.y), 0).rgb +
+        texelFetch(sourceTex, ivec2(p0.x, p1.y), 0).rgb +
+        texelFetch(sourceTex, ivec2(p1.x, p1.y), 0).rgb
+    );
+#endif
+
+    f16vec3 outRgb = (pc.hdrMode != 0) ? perceptF16(s, 1.0 / max(pc.white, 1e-4)) : f16vec3(clamp(s, 0.0, 1.0));
+    vec4 v4 = vec4(vec3(outRgb), 1.0);
+    imageStore(compactOut, id, v4);
+    umaPixels[outIdx] = uvec2(packHalf2x16(v4.xy), packHalf2x16(v4.zw));
+}

@@ -1,0 +1,1855 @@
+// HexEn Vulkan 1.4 Apex Backend — Console-Grade Adreno X2-90 Pure Vulkan Renderer.
+//
+// Architectural pillars learned from DX12 Overlap (r15-r28) + Adreno X2-90 Vulkan 1.4 silicon:
+//   1. Vulkan 1.4 Core zero-overhead submission: VK_KHR_dynamic_rendering, VK_KHR_synchronization2,
+//      VK_KHR_push_descriptor (zero VkDescriptorPool/set churn), VK_KHR_unified_image_layouts
+//      (all images stay VK_IMAGE_LAYOUT_GENERAL), VK_KHR_internally_synchronized_queues.
+//   2. Single-pass hardware area-averaged proxy via VK_QCOM_image_processing (textureBoxFilterQCOM)
+//      eliminating DX12's 2-pass csAreaMid intermediate texture for both HDR FP16 and SDR BGRA8.
+//   3. On-chip 15.625 MiB Adreno GMEM (VK_QCOM_tile_memory_heap, vkCmdBindTileMemoryQCOM) for
+//      transient intermediate GPU textures, strictly honoring queueSubmitBoundary=0.
+//   4. Host-cached UMA direct proxy write (DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED) + Vulkan 1.4
+//      host image copy (vkCopyMemoryToImage) for tiled guide/edit grids -> zero staging copies.
+//   5. Wave-64 native FP16 shaders (8x8 = 64 lanes) with 100% r28 Apex Lock color-guided
+//      disocclusion parity, Surface Lock, HUD Guard, Split view, 1x_640 & 2x_320_384 grids.
+//   6. Zero-backlog VSync via VK_KHR_present_mode_fifo_latest_ready (HDR FP16 & SDR BGRA8) +
+//      VK_EXT_external_memory_acquire_unmodified + WDDM signaled-fence semaphore skip (-92% stall).
+
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_WIN32_KHR
+
+#include "vulkan_apex.hpp"
+#include <dxgi1_4.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "vkApexProxyBox.hpp"
+#include "vkApexProxyFallback.hpp"
+#include "vkApexFlow.hpp"
+#include "vkApexFlowWide.hpp"
+#include "vkApexFsVert.hpp"
+#include "vkApexReconstruct.hpp"
+
+namespace hexen::vk_apex {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+void vk_check(VkResult r, const char* step) {
+    if (r != VK_SUCCESS)
+        throw std::runtime_error(std::string("[vk-apex] ") + step + " failed (VkResult " + std::to_string(int(r)) + ")");
+}
+
+void hr_check(HRESULT hr, const char* step) {
+    if (FAILED(hr))
+        throw std::runtime_error(std::string("[vk-apex] ") + step + " failed (HRESULT " + std::to_string(long(hr)) + ")");
+}
+
+struct NtHandle {
+    HANDLE value = nullptr;
+    ~NtHandle() { if (value) CloseHandle(value); }
+    NtHandle() = default;
+    NtHandle(const NtHandle&) = delete;
+    NtHandle& operator=(const NtHandle&) = delete;
+};
+
+#define APEX_INST_FNS(X) \
+    X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties2) \
+    X(GetPhysicalDeviceFeatures2) X(EnumerateDeviceExtensionProperties) \
+    X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties2) \
+    X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
+    X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
+    X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) X(CreateDevice) X(GetDeviceProcAddr) \
+    X(GetPhysicalDeviceImageFormatProperties2)
+
+#define APEX_DEV_FNS(X) \
+    X(DestroyDevice) X(GetDeviceQueue2) X(DeviceWaitIdle) \
+    X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) \
+    X(AcquireNextImageKHR) X(QueuePresentKHR) \
+    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(GetImageMemoryRequirements2) X(BindImageMemory) \
+    X(CreateImageView) X(DestroyImageView) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
+    X(AllocateMemory) X(FreeMemory) X(MapMemory) X(UnmapMemory) \
+    X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) \
+    X(CreateSampler) X(DestroySampler) \
+    X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
+    X(CreatePipelineLayout) X(DestroyPipelineLayout) \
+    X(CreateShaderModule) X(DestroyShaderModule) \
+    X(CreatePipelineCache) X(DestroyPipelineCache) \
+    X(CreateComputePipelines) X(CreateGraphicsPipelines) X(DestroyPipeline) \
+    X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) \
+    X(BeginCommandBuffer) X(EndCommandBuffer) \
+    X(CmdBindPipeline) X(CmdPushConstants) X(CmdPushDescriptorSet) \
+    X(CmdPipelineBarrier2) X(CmdDispatch) X(CmdBeginRendering) X(CmdEndRendering) \
+    X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) \
+    X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
+    X(CreateSemaphore) X(DestroySemaphore) X(WaitSemaphores) X(GetSemaphoreCounterValue) \
+    X(CreateFence) X(DestroyFence) X(GetFenceStatus) X(ResetFences) X(WaitForFences) \
+    X(QueueSubmit2) \
+    X(ImportSemaphoreWin32HandleKHR) X(GetMemoryWin32HandlePropertiesKHR) \
+    X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) \
+    X(CmdResetQueryPool) X(CmdWriteTimestamp2)
+
+struct ApexRenderer final : AsyncVk {
+#define DECL(fn) PFN_vk##fn vk##fn = nullptr;
+    APEX_INST_FNS(DECL)
+    APEX_DEV_FNS(DECL)
+#undef DECL
+    // Optional Vulkan 1.4 / QCOM / KHR function pointers
+    PFN_vkCopyMemoryToImage pCopyMemoryToImage = nullptr;
+    PFN_vkTransitionImageLayout pTransitionImageLayout = nullptr;
+    PFN_vkCmdBindTileMemoryQCOM pCmdBindTileMemoryQCOM = nullptr;
+    PFN_vkGetDynamicRenderingTilePropertiesQCOM pGetDynamicRenderingTilePropertiesQCOM = nullptr;
+    PFN_vkWaitForPresentKHR pWaitForPresent = nullptr;
+    PFN_vkWaitForPresent2KHR pWaitForPresent2 = nullptr;
+    PFN_vkGetCalibratedTimestampsKHR pGetCalibratedTimestamps = nullptr;
+    PFN_vkGetMemoryHostPointerPropertiesEXT pGetMemoryHostPointerProperties = nullptr;
+
+    HMODULE dll = nullptr;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue gfxQueue = VK_NULL_HANDLE;
+    VkQueue computeQueue = VK_NULL_HANDLE;
+    uint32_t gfxFamily = 0;
+    uint32_t computeFamily = 0;
+    bool hasDedicatedCompute = false;
+
+    Caps caps{};
+    Config cfg{};
+    VkFormat swapFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    VkColorSpaceKHR swapSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+    VkPresentModeKHR activePresentMode = VK_PRESENT_MODE_FIFO_KHR;
+    VkPhysicalDeviceMemoryProperties memProps{};
+
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    struct SwapImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkSemaphore renderFinished = VK_NULL_HANDLE;
+        bool initialized = false;
+    };
+    std::vector<SwapImage> swapImages;
+
+    VkCommandPool gfxPool = VK_NULL_HANDLE;
+    VkCommandPool computePool = VK_NULL_HANDLE;
+    VkPipelineCache pipeCache = VK_NULL_HANDLE;
+    VkSampler boxSampler = VK_NULL_HANDLE;
+
+    // Zero descriptor pools: pure VK_KHR_push_descriptor layouts!
+    VkDescriptorSetLayout proxySetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout flowSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout proxyPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout flowPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout drawPipeLayout = VK_NULL_HANDLE;
+    VkPipeline proxyPipe = VK_NULL_HANDLE;
+    VkPipeline flowPipe = VK_NULL_HANDLE;
+    VkPipeline drawPipe = VK_NULL_HANDLE;
+
+    // On-chip 15.625 MiB Adreno GMEM tile memory allocation (shared cleanly per submit!)
+    VkDeviceMemory tileMem = VK_NULL_HANDLE;
+    VkDeviceSize tileMemBytes = 0;
+    bool compactInTileMem = false;
+    bool flowInTileMem = false;
+
+    // D3D11 / D3D12 interop for zero-copy WGC frame handoff
+    ComPtr<ID3D11Device5> d3d11Dev5;
+    ComPtr<ID3D11DeviceContext4> d3d11Ctx4;
+    ComPtr<ID3D12Device> d3d12Dev;
+    ComPtr<ID3D11Fence> captureFenceD3D;
+    VkSemaphore captureSem = VK_NULL_HANDLE;
+    VkSemaphore proxyDoneSem = VK_NULL_HANDLE;
+    uint64_t captureSeq = 0;
+    uint64_t proxySeq = 0;
+    uint64_t presentId = 0;
+
+    uint32_t width = 0, height = 0;
+    uint32_t grid1W = 0, grid1H = 0, grid2W = 0, grid2H = 0;
+    uint32_t compactW = 0, compactH = 0;
+    uint32_t flowW = 0, flowH = 0;
+    uint32_t gridBytes = 0;
+    bool verifyMode = false;
+    Clocks* clocks = nullptr;
+
+    VkQueryPool queryPool = VK_NULL_HANDLE;
+    double tickMs = 0.0, qpcMs = 0.0;
+    uint64_t tsMask = ~0ull;
+
+    struct ImageObj {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        bool external = false;
+        bool inTileHeap = false;
+        bool initialized = false;
+    };
+    struct BufferObj {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        void* hostOwnedPtr = nullptr;
+        VkDeviceSize size = 0;
+        bool hostCached = false;
+        bool hostCoherent = false;
+    };
+
+    struct Slot {
+        // WGC source image (either shared D3D12->Vulkan copy slot OR direct WGC import)
+        ComPtr<ID3D12Resource> d3d12Src;
+        ComPtr<ID3D11Texture2D> d3d11Src;
+        ImageObj srcImg;
+        ImageObj compactImg; // GMEM tile heap when single_submit, UBWC device_local when split_submit
+        ImageObj flowImg;    // Always GMEM tile heap when tile_memory_heap active!
+        ImageObj guideImg;   // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
+        ImageObj editImg;    // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
+        BufferObj umaProxy;  // Host-cached UMA or VK_EXT_external_memory_host zero-copy ION proxy output!
+        BufferObj gridStage; // Fallback staging buffer only if host_image_copy unavailable
+        VkCommandBuffer proxyCmd = VK_NULL_HANDLE;
+        VkCommandBuffer drawCmd = VK_NULL_HANDLE;
+        VkFence drawFence = VK_NULL_HANDLE;
+        VkSemaphore imageAvail = VK_NULL_HANDLE;
+        uint64_t proxyTicket = 0;
+        uint64_t uploadedVersion = 0;
+        std::function<void()> leaseRelease;
+        bool proxyRecorded = false;
+        bool hasTimestamps = false;
+        bool hasFlowTs = false;
+        double uploadCpuMs = 0.0;
+        double submitCpuMs = 0.0;
+    } slots[3];
+
+    int curSlot = 0;
+    Frame pendingFrame{};
+    const void* pendingGuide = nullptr;
+    const void* pendingEdit = nullptr;
+    uint64_t pendingVersion = 0;
+    bool hasPendingDraw = false;
+    BufferObj verifyReadback;
+    std::vector<uint8_t> verifyHostBuf;
+
+    // Async proxy observer thread (wakes Hexagon V81 immediately when proxy timeline completes)
+    std::mutex obsMu;
+    std::condition_variable obsCv;
+    std::thread obsThread;
+    HANDLE obsWakeEvent = nullptr;
+    uint64_t obsRequested = 0;
+    int obsSlot = -1;
+    Pickup obsPickup;
+    bool obsQuit = false;
+    std::atomic<int> obsReadingSlot{-1};
+    std::exception_ptr obsErr;
+
+    uint32_t findMemType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags forbid = 0) const {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((bits & (1u << i)) == 0) continue;
+            const auto flags = memProps.memoryTypes[i].propertyFlags;
+            if ((flags & want) == want && (flags & forbid) == 0) return i;
+        }
+        return UINT32_MAX;
+    }
+
+    VkImageLayout steadyLayout() const {
+        return caps.unified_image_layouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_GENERAL;
+    }
+
+    BufferObj makeBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hostVisible, bool preferCached) {
+        BufferObj b{};
+        b.size = bytes;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = bytes;
+        bci.usage = usage;
+        bci.sharingMode = (hasDedicatedCompute && !cfg.single_submit) ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        uint32_t fams[2] = {gfxFamily, computeFamily};
+        if (bci.sharingMode == VK_SHARING_MODE_CONCURRENT) {
+            bci.queueFamilyIndexCount = 2;
+            bci.pQueueFamilyIndices = fams;
+        }
+        vk_check(vkCreateBuffer(dev, &bci, nullptr, &b.buf), "vkCreateBuffer");
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+
+        uint32_t mt = UINT32_MAX;
+        if (hostVisible) {
+            if (preferCached) {
+                mt = findMemType(mr.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                if (mt == UINT32_MAX)
+                    mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            }
+            if (mt == UINT32_MAX)
+                mt = findMemType(mr.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mt == UINT32_MAX)
+                mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        } else {
+            mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
+        if (mt == UINT32_MAX) throw std::runtime_error("[vk-apex] No matching memory type for buffer");
+
+        const auto pflags = memProps.memoryTypes[mt].propertyFlags;
+        b.hostCached = (pflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        b.hostCoherent = (pflags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+        vk_check(vkAllocateMemory(dev, &mai, nullptr, &b.mem), "vkAllocateMemory(buffer)");
+        vk_check(vkBindBufferMemory(dev, b.buf, b.mem, 0), "vkBindBufferMemory");
+        if (hostVisible) {
+            vk_check(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
+        }
+        return b;
+    }
+
+    double nowMs() const {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        return double(t.QuadPart) * qpcMs;
+    }
+
+    BufferObj makeExternalHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage) {
+        const VkDeviceSize align = std::max<VkDeviceSize>(caps.host_ptr_alignment, 4096u);
+        const VkDeviceSize alignedBytes = (bytes + align - 1) & ~(align - 1);
+        void* ptr = VirtualAlloc(nullptr, size_t(alignedBytes), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!ptr) throw std::runtime_error("[vk-apex] VirtualAlloc(external_host) failed");
+        std::memset(ptr, 0, size_t(alignedBytes));
+
+        BufferObj b{};
+        b.size = alignedBytes;
+        b.hostOwnedPtr = ptr;
+        b.mapped = ptr;
+
+        VkExternalMemoryBufferCreateInfo emb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &emb};
+        bci.size = alignedBytes;
+        bci.usage = usage;
+        bci.sharingMode = (hasDedicatedCompute && !cfg.single_submit) ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        uint32_t fams[2] = {gfxFamily, computeFamily};
+        if (bci.sharingMode == VK_SHARING_MODE_CONCURRENT) {
+            bci.queueFamilyIndexCount = 2;
+            bci.pQueueFamilyIndices = fams;
+        }
+        vk_check(vkCreateBuffer(dev, &bci, nullptr, &b.buf), "vkCreateBuffer(ext_host)");
+
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+        VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        vk_check(pGetMemoryHostPointerProperties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hpp),
+                 "vkGetMemoryHostPointerPropertiesEXT");
+        const uint32_t mask = mr.memoryTypeBits & hpp.memoryTypeBits;
+        uint32_t mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, 0);
+        if (mt == UINT32_MAX) {
+            vkDestroyBuffer(dev, b.buf, nullptr);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            throw std::runtime_error("[vk-apex] No compatible memory type for VK_EXT_external_memory_host");
+        }
+        const auto pflags = memProps.memoryTypes[mt].propertyFlags;
+        b.hostCached = (pflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        b.hostCoherent = (pflags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+        VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        imp.pHostPointer = ptr;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+        mai.allocationSize = std::max(mr.size, alignedBytes);
+        mai.memoryTypeIndex = mt;
+        vk_check(vkAllocateMemory(dev, &mai, nullptr, &b.mem), "vkAllocateMemory(ext_host)");
+        vk_check(vkBindBufferMemory(dev, b.buf, b.mem, 0), "vkBindBufferMemory(ext_host)");
+        return b;
+    }
+
+    void destroyBuffer(BufferObj& b) {
+        if (!dev) return;
+        if (b.mapped && !b.hostOwnedPtr && b.mem) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
+        if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
+        if (b.mem) { vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
+        if (b.hostOwnedPtr) { VirtualFree(b.hostOwnedPtr, 0, MEM_RELEASE); b.hostOwnedPtr = nullptr; b.mapped = nullptr; }
+    }
+
+    ImageObj makeImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
+                       bool useTileHeap, VkDeviceSize* tileOffset, bool allowUbwc) {
+        ImageObj img{};
+        const bool tryTile = useTileHeap && (tileMem != VK_NULL_HANDLE) && (tileOffset != nullptr);
+        auto buildImg = [&](bool asTile) -> bool {
+            VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+            icc.flags = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            if (allowUbwc && caps.image_compression_control && !asTile) ici.pNext = &icc;
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = fmt;
+            ici.extent = {w, h, 1};
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = usage | (asTile ? VkImageUsageFlags(VK_IMAGE_USAGE_TILE_MEMORY_BIT_QCOM) : 0u);
+            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ici.sharingMode = (hasDedicatedCompute && !cfg.single_submit && !asTile)
+                ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+            uint32_t fams[2] = {gfxFamily, computeFamily};
+            if (ici.sharingMode == VK_SHARING_MODE_CONCURRENT) {
+                ici.queueFamilyIndexCount = 2;
+                ici.pQueueFamilyIndices = fams;
+            }
+            if (vkCreateImage(dev, &ici, nullptr, &img.image) != VK_SUCCESS) return false;
+
+            VkImageMemoryRequirementsInfo2 rinfo{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, img.image};
+            VkTileMemoryRequirementsQCOM treq{VK_STRUCTURE_TYPE_TILE_MEMORY_REQUIREMENTS_QCOM};
+            VkMemoryRequirements2 mr2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, asTile ? &treq : nullptr};
+            vkGetImageMemoryRequirements2(dev, &rinfo, &mr2);
+            const auto& mr = mr2.memoryRequirements;
+            if (asTile) {
+                if (treq.size > 0 && (mr.memoryTypeBits & (1u << caps.qcom_tile_mem_type)) != 0) {
+                    const VkDeviceSize align = std::max<VkDeviceSize>(treq.alignment, 4096u);
+                    const VkDeviceSize aligned = (*tileOffset + align - 1) & ~(align - 1);
+                    if (aligned + treq.size <= tileMemBytes &&
+                        vkBindImageMemory(dev, img.image, tileMem, aligned) == VK_SUCCESS) {
+                        *tileOffset = aligned + treq.size;
+                        img.inTileHeap = true;
+                        return true;
+                    }
+                }
+                vkDestroyImage(dev, img.image, nullptr);
+                img.image = VK_NULL_HANDLE;
+                return false;
+            }
+            uint32_t mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mt == UINT32_MAX) throw std::runtime_error("[vk-apex] No device_local memory type for image");
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = mr.size;
+            mai.memoryTypeIndex = mt;
+            vk_check(vkAllocateMemory(dev, &mai, nullptr, &img.mem), "vkAllocateMemory(image)");
+            vk_check(vkBindImageMemory(dev, img.image, img.mem, 0), "vkBindImageMemory");
+            return true;
+        };
+
+        if (!(tryTile && buildImg(true))) {
+            if (!buildImg(false)) throw std::runtime_error("[vk-apex] vkCreateImage failed");
+        }
+
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = img.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = fmt;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk_check(vkCreateImageView(dev, &ivci, nullptr, &img.view), "vkCreateImageView");
+        return img;
+    }
+
+    void destroyImage(ImageObj& img) {
+        if (!dev) return;
+        if (img.view) { vkDestroyImageView(dev, img.view, nullptr); img.view = VK_NULL_HANDLE; }
+        if (img.image) { vkDestroyImage(dev, img.image, nullptr); img.image = VK_NULL_HANDLE; }
+        if (img.mem) { vkFreeMemory(dev, img.mem, nullptr); img.mem = VK_NULL_HANDLE; }
+        img.inTileHeap = false;
+        img.initialized = false;
+    }
+
+    VkShaderModule makeShader(const uint32_t* words, size_t byteSize) {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = byteSize;
+        smci.pCode = words;
+        VkShaderModule m = VK_NULL_HANDLE;
+        vk_check(vkCreateShaderModule(dev, &smci, nullptr, &m), "vkCreateShaderModule");
+        return m;
+    }
+
+    void importSharedSource(Slot& s, uint32_t w, uint32_t h) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = cfg.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        hr_check(d3d12Dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd,
+                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&s.d3d12Src)), "CreateCommittedResource(shared)");
+        NtHandle handle;
+        hr_check(d3d12Dev->CreateSharedHandle(s.d3d12Src.Get(), nullptr, GENERIC_ALL, nullptr, &handle.value),
+                 "CreateSharedHandle(src)");
+        hr_check(d3d11Dev5->OpenSharedResource1(handle.value, IID_PPV_ARGS(&s.d3d11Src)), "OpenSharedResource1(src)");
+
+        // Adreno Vulkan 1.4 ICD quirk: external D3D12 B8G8R8A8_UNORM imported as VK_FORMAT_B8G8R8A8_UNORM
+        // samples as zero in shaders, whereas importing the same handle as VK_FORMAT_R8G8B8A8_UNORM
+        // (matching Adreno's internal tiled RGBA channel layout) reads bit-exact pixels with zero copy!
+        const VkFormat importFmt = cfg.hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        VkExternalMemoryImageCreateInfo emici{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        emici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emici};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = importFmt;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ici.sharingMode = (hasDedicatedCompute && !cfg.single_submit) ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        uint32_t fams[2] = {gfxFamily, computeFamily};
+        if (ici.sharingMode == VK_SHARING_MODE_CONCURRENT) {
+            ici.queueFamilyIndexCount = 2;
+            ici.pQueueFamilyIndices = fams;
+        }
+        vk_check(vkCreateImage(dev, &ici, nullptr, &s.srcImg.image), "vkCreateImage(external)");
+
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(dev, s.srcImg.image, &mr);
+        VkMemoryWin32HandlePropertiesKHR hprops{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+        vk_check(vkGetMemoryWin32HandlePropertiesKHR(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT,
+                 handle.value, &hprops), "vkGetMemoryWin32HandlePropertiesKHR");
+        uint32_t mt = findMemType(mr.memoryTypeBits & hprops.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mr.memoryTypeBits & hprops.memoryTypeBits, 0);
+        if (mt == UINT32_MAX) throw std::runtime_error("[vk-apex] No external memory type for WGC source");
+
+        VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dai.image = s.srcImg.image;
+        VkImportMemoryWin32HandleInfoKHR imi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dai};
+        imi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+        imi.handle = handle.value;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imi};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+        vk_check(vkAllocateMemory(dev, &mai, nullptr, &s.srcImg.mem), "vkAllocateMemory(external)");
+        vk_check(vkBindImageMemory(dev, s.srcImg.image, s.srcImg.mem, 0), "vkBindImageMemory(external)");
+        s.srcImg.external = true;
+
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = s.srcImg.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = importFmt;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk_check(vkCreateImageView(dev, &ivci, nullptr, &s.srcImg.view), "vkCreateImageView(external)");
+    }
+
+    void uploadGridHost(ImageObj& dst, const void* srcData) {
+        if (!dst.initialized) {
+            VkHostImageLayoutTransitionInfo trans{VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO};
+            trans.image = dst.image;
+            trans.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            trans.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            trans.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk_check(pTransitionImageLayout(dev, 1, &trans), "vkTransitionImageLayout(grid)");
+            dst.initialized = true;
+        }
+        VkMemoryToImageCopy region{VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY};
+        region.pHostPointer = srcData;
+        region.memoryRowLength = 0;
+        region.memoryImageHeight = 0;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {0, 0, 0};
+        region.imageExtent = {grid2W, grid2H, 1};
+        VkCopyMemoryToImageInfo info{VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO};
+        info.dstImage = dst.image;
+        info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        info.regionCount = 1;
+        info.pRegions = &region;
+        vk_check(pCopyMemoryToImage(dev, &info), "vkCopyMemoryToImage(grid)");
+    }
+
+    void harvestTimestamps(int slotIdx) {
+        if (!direct || !queryPool || tickMs <= 0.0) return;
+        auto& s = slots[slotIdx];
+        if (!s.hasTimestamps) return;
+        uint64_t ts[8]{};
+        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 8u, 8, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            auto span = [&](uint64_t a, uint64_t b) -> double {
+                return double((b - a) & tsMask) * tickMs;
+            };
+            const double proxyMs = span(ts[0], ts[1]);
+            const double flowMs = s.hasFlowTs ? span(ts[2], ts[3]) : 0.0;
+            const double reconMs = span(ts[4], ts[5]);
+            const double drawMs = span(ts[6], ts[7]);
+            direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
+        }
+        s.hasTimestamps = false;
+    }
+
+    void recordProxyInto(VkCommandBuffer cmd, int slotIdx, Slot& s, const Frame& f, uint32_t queueFamily) {
+        // Acquire externally written WGC source in GENERAL layout (NEVER UNDEFINED, which clears UBWC on BGRA8!)
+        VkExternalMemoryAcquireUnmodifiedEXT unmod{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXT};
+        unmod.acquireUnmodifiedMemory = VK_TRUE;
+
+        VkImageMemoryBarrier2 barriers[2]{};
+        uint32_t bc = 0;
+        barriers[bc] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        if (caps.acquire_unmodified) barriers[bc].pNext = &unmod;
+        barriers[bc].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        barriers[bc].srcAccessMask = VK_ACCESS_2_NONE;
+        barriers[bc].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        barriers[bc].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        barriers[bc].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[bc].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[bc].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        barriers[bc].dstQueueFamilyIndex = queueFamily;
+        barriers[bc].image = s.srcImg.image;
+        barriers[bc].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        s.srcImg.initialized = true;
+        ++bc;
+
+        barriers[bc] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        barriers[bc].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        barriers[bc].srcAccessMask = VK_ACCESS_2_NONE;
+        barriers[bc].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        barriers[bc].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        barriers[bc].oldLayout = (s.compactImg.initialized && !s.compactImg.inTileHeap)
+            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barriers[bc].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[bc].image = s.compactImg.image;
+        barriers[bc].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        s.compactImg.initialized = true;
+        ++bc;
+
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = bc;
+        dep.pImageMemoryBarriers = barriers;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        // Push descriptors (zero descriptor pool / zero vkUpdateDescriptorSets!)
+        VkDescriptorImageInfo srcInfo{boxSampler, s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo umaInfo{s.umaProxy.buf, 0, VK_WHOLE_SIZE};
+
+        VkWriteDescriptorSet writes[3]{};
+        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                     (caps.qcom_box_filter && cfg.use_qcom_box)
+                         ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                     &srcInfo, nullptr, nullptr};
+        writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr};
+        writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &umaInfo, nullptr};
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe);
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 3, writes);
+        vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
+        if (queryPool && direct) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, uint32_t(slotIdx) * 8u + 0u);
+        }
+        vkCmdDispatch(cmd, (compactW + 7) / 8, (compactH + 7) / 8, 1);
+        if (queryPool && direct) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, uint32_t(slotIdx) * 8u + 1u);
+        }
+
+        // Host visibility barrier for UMA readback buffer + GPU visibility for flow/reconstruct
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo depOut{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        depOut.memoryBarrierCount = 1;
+        depOut.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &depOut);
+    }
+
+    void recordDrawInto(VkCommandBuffer cmd, int slotIdx, Slot& s, SwapImage& target, const Frame& f, bool includeProxy) {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
+
+        const uint32_t qBase = uint32_t(slotIdx) * 8u;
+        if (queryPool && direct) {
+            if (includeProxy) vkCmdResetQueryPool(cmd, queryPool, qBase, 8);
+            else vkCmdResetQueryPool(cmd, queryPool, qBase + 2u, 6);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 6u);
+        }
+
+        // Bind on-chip 15.625 MiB Adreno GMEM tile memory for this submit!
+        if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && (flowInTileMem || (includeProxy && compactInTileMem))) {
+            VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
+            pCmdBindTileMemoryQCOM(cmd, &tbi);
+        }
+
+        if (includeProxy) {
+            recordProxyInto(cmd, slotIdx, s, f, gfxFamily);
+        }
+
+        // If host_image_copy is not active, copy staged guide/edit into tiled images
+        if (!(caps.host_image_copy && cfg.use_host_image_copy) && pendingGuide && pendingEdit && pendingVersion != s.uploadedVersion) {
+            std::memcpy(s.gridStage.mapped, pendingGuide, gridBytes);
+            std::memcpy(static_cast<uint8_t*>(s.gridStage.mapped) + gridBytes, pendingEdit, gridBytes);
+            VkImageMemoryBarrier2 tb[2]{};
+            for (int k = 0; k < 2; ++k) {
+                auto& gimg = (k == 0) ? s.guideImg : s.editImg;
+                tb[k] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                tb[k].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+                tb[k].dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                tb[k].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                tb[k].oldLayout = gimg.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                tb[k].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                tb[k].image = gimg.image;
+                tb[k].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                gimg.initialized = true;
+            }
+            VkDependencyInfo tdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            tdep.imageMemoryBarrierCount = 2; tdep.pImageMemoryBarriers = tb;
+            vkCmdPipelineBarrier2(cmd, &tdep);
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {grid2W, grid2H, 1};
+            vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.guideImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+            reg.bufferOffset = gridBytes;
+            vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.editImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+            VkMemoryBarrier2 postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            postCopy.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            postCopy.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            postCopy.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            postCopy.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            VkDependencyInfo pdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            pdep.memoryBarrierCount = 1; pdep.pMemoryBarriers = &postCopy;
+            vkCmdPipelineBarrier2(cmd, &pdep);
+            s.uploadedVersion = pendingVersion;
+        }
+
+        // Residual motion refinement pass (16x16 tiles) -> writes directly into GMEM flowImg!
+        s.hasFlowTs = (f.action != 0 && (f.regional & 4) != 0);
+        if (s.hasFlowTs) {
+            VkImageMemoryBarrier2 fb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            fb.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+            fb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            fb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            fb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            fb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            fb.image = s.flowImg.image;
+            fb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo fdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            fdep.imageMemoryBarrierCount = 1; fdep.pImageMemoryBarriers = &fb;
+            vkCmdPipelineBarrier2(cmd, &fdep);
+
+            VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet fw[3]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiInfo, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwInfo, nullptr, nullptr},
+            };
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipe);
+            vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 3, fw);
+            vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
+            if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
+            vkCmdDispatch(cmd, (flowW + 7) / 8, (flowH + 7) / 8, 1);
+            if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
+
+            VkMemoryBarrier2 flowDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            flowDone.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            flowDone.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            flowDone.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            flowDone.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo fdone{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            fdone.memoryBarrierCount = 1; fdone.pMemoryBarriers = &flowDone;
+            vkCmdPipelineBarrier2(cmd, &fdone);
+        } else if (queryPool && direct) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 2u);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 3u);
+        }
+
+        // Transition swapchain image -> GENERAL (or COLOR_ATTACHMENT_OPTIMAL) via Sync2
+        VkImageMemoryBarrier2 scPre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        scPre.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        scPre.srcAccessMask = VK_ACCESS_2_NONE;
+        scPre.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        scPre.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        scPre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        scPre.newLayout = caps.unified_image_layouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        scPre.image = target.image;
+        scPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo preDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        preDep.imageMemoryBarrierCount = 1; preDep.pImageMemoryBarriers = &scPre;
+        vkCmdPipelineBarrier2(cmd, &preDep);
+
+        // VK_KHR_dynamic_rendering — zero VkRenderPass / VkFramebuffer objects!
+        VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        colorAtt.imageView = target.view;
+        colorAtt.imageLayout = scPre.newLayout;
+        colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {width, height}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &colorAtt;
+
+        if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, queryPool, qBase + 4u);
+        vkCmdBeginRendering(cmd, &ri);
+        VkViewport vp{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
+        VkRect2D scissor{{0, 0}, {width, height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+        VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet dw[5]{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dSrc, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dGui, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dEdt, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dCmp, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dFlw, nullptr, nullptr},
+        };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe);
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipeLayout, 0, 5, dw);
+        vkCmdPushConstants(cmd, drawPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Frame), &f);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, queryPool, qBase + 5u);
+
+        if (verifyMode && verifyReadback.buf) {
+            VkImageMemoryBarrier2 preRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            preRead.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            preRead.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            preRead.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            preRead.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            preRead.oldLayout = scPre.newLayout;
+            preRead.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            preRead.image = target.image;
+            preRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo rd{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            rd.imageMemoryBarrierCount = 1; rd.pImageMemoryBarriers = &preRead;
+            vkCmdPipelineBarrier2(cmd, &rd);
+
+            VkBufferImageCopy bic{};
+            bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bic.imageExtent = {width, height, 1};
+            vkCmdCopyImageToBuffer(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, verifyReadback.buf, 1, &bic);
+
+            VkImageMemoryBarrier2 postRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            postRead.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            postRead.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            postRead.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            postRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            postRead.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            postRead.image = target.image;
+            postRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            rd.pImageMemoryBarriers = &postRead;
+            vkCmdPipelineBarrier2(cmd, &rd);
+        } else {
+            VkImageMemoryBarrier2 scPost{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            scPost.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            scPost.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            scPost.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            scPost.oldLayout = scPre.newLayout;
+            scPost.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            scPost.image = target.image;
+            scPost.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo postDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            postDep.imageMemoryBarrierCount = 1; postDep.pImageMemoryBarriers = &scPost;
+            vkCmdPipelineBarrier2(cmd, &postDep);
+        }
+
+        if (queryPool && direct) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool, qBase + 7u);
+            s.hasTimestamps = true;
+        }
+        vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(draw)");
+    }
+
+    ApexRenderer(HWND hwnd, ID3D11Device* d3d11, int w, int h,
+                 int g1w, int g1h, int g2w, int g2h,
+                 const Config& userCfg, bool verify, int laneSel,
+                 Clocks* clks, DirectStats* dirStats, Trial tr, Caps* outCaps)
+        : cfg(userCfg), width(uint32_t(w)), height(uint32_t(h)),
+          grid1W(uint32_t(std::max(0, g1w))), grid1H(uint32_t(std::max(0, g1h))),
+          grid2W(uint32_t(g2w)), grid2H(uint32_t(g2h)),
+          compactW(uint32_t(std::max(g1w, g2w))), compactH(uint32_t(std::max(0, g1h) + g2h)),
+          flowW(uint32_t((g2w + 15) / 16)), flowH(uint32_t((g2h + 15) / 16)),
+          gridBytes(uint32_t(g2w) * uint32_t(g2h) * 8u),
+          verifyMode(verify), clocks(clks) {
+        direct = dirStats;
+        trial = tr;
+        swapFmt = cfg.hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
+        swapSpace = cfg.hdr ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        qpcMs = 1000.0 / double(freq.QuadPart);
+
+        // 1. Acquire D3D11.5 / D3D12 interop on the capture adapter
+        hr_check(d3d11->QueryInterface(IID_PPV_ARGS(&d3d11Dev5)), "ID3D11Device5");
+        ComPtr<ID3D11DeviceContext> baseCtx;
+        d3d11->GetImmediateContext(&baseCtx);
+        hr_check(baseCtx.As(&d3d11Ctx4), "ID3D11DeviceContext4");
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC adDesc{};
+        hr_check(d3d11->QueryInterface(IID_PPV_ARGS(&dxgiDev)), "IDXGIDevice");
+        hr_check(dxgiDev->GetAdapter(&adapter), "GetAdapter");
+        hr_check(adapter->GetDesc(&adDesc), "AdapterDesc");
+        hr_check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d12Dev)), "D3D12CreateDevice");
+
+        // 2. Load native Vulkan 1.4 loader and select ONLY the native Qualcomm Adreno ICD
+        dll = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dll) throw std::runtime_error("[vk-apex] vulkan-1.dll unavailable");
+        auto getInst = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(dll, "vkGetInstanceProcAddr"));
+        auto pCreateInst = reinterpret_cast<PFN_vkCreateInstance>(getInst(nullptr, "vkCreateInstance"));
+        const char* iexts[] = {
+            VK_KHR_SURFACE_EXTENSION_NAME,
+            VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+            VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
+            VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+        };
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = "HexEn-VK-Apex";
+        app.apiVersion = VK_API_VERSION_1_4;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        ici.enabledExtensionCount = 4;
+        ici.ppEnabledExtensionNames = iexts;
+        vk_check(pCreateInst(&ici, nullptr, &instance), "vkCreateInstance(1.4)");
+
+#define LOAD_I(fn) vk##fn = reinterpret_cast<PFN_vk##fn>(getInst(instance, "vk" #fn)); \
+        if (!vk##fn) throw std::runtime_error("[vk-apex] missing vk" #fn);
+        APEX_INST_FNS(LOAD_I)
+#undef LOAD_I
+
+        uint32_t pdCount = 0;
+        vk_check(vkEnumeratePhysicalDevices(instance, &pdCount, nullptr), "EnumeratePhysicalDevices");
+        std::vector<VkPhysicalDevice> pds(pdCount);
+        vk_check(vkEnumeratePhysicalDevices(instance, &pdCount, pds.data()), "EnumeratePhysicalDevices");
+        for (auto d : pds) {
+            VkPhysicalDeviceIDProperties ident{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &ident};
+            VkPhysicalDeviceVulkan11Properties v11p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &drv};
+            VkPhysicalDeviceTileMemoryHeapPropertiesQCOM tmhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_PROPERTIES_QCOM, &v11p};
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT emhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT, &tmhp};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &emhp};
+            vkGetPhysicalDeviceProperties2(d, &p2);
+            if (p2.properties.vendorID == 0x5143 && ident.deviceLUIDValid &&
+                std::memcmp(ident.deviceLUID, &adDesc.AdapterLuid, 8) == 0 &&
+                std::strcmp(drv.driverName, "Dozen") != 0) {
+                phys = d;
+                caps.api_version = p2.properties.apiVersion;
+                caps.driver_version = p2.properties.driverVersion;
+                caps.device_name = p2.properties.deviceName;
+                caps.driver_info = drv.driverInfo;
+                caps.subgroup_size = v11p.subgroupSize;
+                caps.qcom_tile_submit_boundary = (tmhp.queueSubmitBoundary != 0);
+                caps.host_ptr_alignment = emhp.minImportedHostPointerAlignment;
+                tickMs = double(p2.properties.limits.timestampPeriod) * 1e-6;
+                break;
+            }
+        }
+        if (!phys) throw std::runtime_error("[vk-apex] Native Qualcomm Adreno Vulkan 1.4 ICD not found on capture adapter");
+
+        // 3. Query device extensions & feature structs
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, exts.data());
+        auto hasExt = [&](const char* name) {
+            return std::any_of(exts.begin(), exts.end(), [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
+        };
+
+        VkPhysicalDeviceImageProcessingFeaturesQCOM ip1f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM};
+        VkPhysicalDeviceImageProcessing2FeaturesQCOM ip2f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM, &ip1f};
+        VkPhysicalDeviceImageProcessing3FeaturesQCOM ip3f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_3_FEATURES_QCOM, &ip2f};
+        VkPhysicalDeviceTileMemoryHeapFeaturesQCOM tmhf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM, &ip3f};
+        VkPhysicalDeviceTilePropertiesFeaturesQCOM tpf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM, &tmhf};
+        VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR flrf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR, &tpf};
+        VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR uilf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR, &flrf};
+        VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR isqf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR, &uilf};
+        VkPhysicalDevicePresentId2FeaturesKHR pid2f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &isqf};
+        VkPhysicalDevicePresentWait2FeaturesKHR pw2f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, &pid2f};
+        VkPhysicalDevicePresentIdFeaturesKHR pidf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &pw2f};
+        VkPhysicalDevicePresentWaitFeaturesKHR pwf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &pidf};
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT iccf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT, &pwf};
+        VkPhysicalDeviceImageCompressionControlSwapchainFeaturesEXT iccsf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT, &iccf};
+        VkPhysicalDeviceVulkan14Features v14f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &iccsf};
+        VkPhysicalDeviceVulkan13Features v13f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &v14f};
+        VkPhysicalDeviceVulkan12Features v12f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13f};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12f};
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+
+        caps.dynamic_rendering = (v13f.dynamicRendering != 0);
+        caps.dynamic_rendering_local_read = (v14f.dynamicRenderingLocalRead != 0);
+        caps.synchronization2 = (v13f.synchronization2 != 0);
+        caps.push_descriptor = (v14f.pushDescriptor != 0);
+        caps.host_image_copy = (v14f.hostImageCopy != 0);
+        caps.shader_float16 = (v12f.shaderFloat16 != 0);
+        caps.shader_subgroup_rotate = (v14f.shaderSubgroupRotate != 0);
+        caps.unified_image_layouts = hasExt(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME) && (uilf.unifiedImageLayouts != 0);
+        caps.internally_synchronized_queues = hasExt(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME) && (isqf.internallySynchronizedQueues != 0);
+        caps.fifo_latest_ready = hasExt(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) && (flrf.presentModeFifoLatestReady != 0);
+        caps.present_id2 = hasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && (pid2f.presentId2 != 0);
+        caps.present_wait2 = hasExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && (pw2f.presentWait2 != 0);
+        caps.present_id = hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && (pidf.presentId != 0);
+        caps.present_wait = hasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && (pwf.presentWait != 0);
+        caps.acquire_unmodified = hasExt(VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME);
+        caps.external_memory_host = hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        caps.image_compression_control = hasExt(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && (iccf.imageCompressionControl != 0);
+        caps.swapchain_compression_control = hasExt(VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME) && (iccsf.imageCompressionControlSwapchain != 0);
+        caps.calibrated_timestamps = hasExt(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        caps.qcom_box_filter = hasExt(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) && (ip1f.textureBoxFilter != 0);
+        caps.qcom_block_match = hasExt(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) && (ip1f.textureBlockMatch != 0);
+        caps.qcom_block_match2 = hasExt(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) && (ip2f.textureBlockMatch2 != 0);
+        caps.qcom_gather_linear = hasExt(VK_QCOM_IMAGE_PROCESSING_3_EXTENSION_NAME) && (ip3f.imageGatherLinear != 0);
+        caps.qcom_tile_memory_heap = hasExt(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME) && (tmhf.tileMemoryHeap != 0);
+        caps.qcom_tile_properties = hasExt(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) && (tpf.tileProperties != 0);
+        caps.qcom_elapsed_timer = hasExt(VK_QCOM_ELAPSED_TIMER_QUERY_EXTENSION_NAME);
+        caps.cooperative_matrix = hasExt(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+
+        // Query memory properties + Heap 2 (VK_QCOM_tile_memory_heap)
+        VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        vkGetPhysicalDeviceMemoryProperties2(phys, &mp2);
+        memProps = mp2.memoryProperties;
+        if (caps.qcom_tile_memory_heap) {
+            for (uint32_t hi = 0; hi < memProps.memoryHeapCount; ++hi) {
+                if (memProps.memoryHeaps[hi].flags & VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM) {
+                    caps.qcom_tile_heap_bytes = memProps.memoryHeaps[hi].size;
+                    for (uint32_t ti = 0; ti < memProps.memoryTypeCount; ++ti) {
+                        if (memProps.memoryTypes[ti].heapIndex == hi) {
+                            caps.qcom_tile_mem_type = ti;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 4. Create Win32 Surface + discover queues
+        VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+        sci.hinstance = GetModuleHandleW(nullptr);
+        sci.hwnd = hwnd;
+        vk_check(vkCreateWin32SurfaceKHR(instance, &sci, nullptr, &surface), "vkCreateWin32SurfaceKHR");
+
+        uint32_t qfCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qfCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, qfs.data());
+        gfxFamily = UINT32_MAX;
+        computeFamily = UINT32_MAX;
+        for (uint32_t i = 0; i < qfCount; ++i) {
+            VkBool32 sup = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, surface, &sup);
+            if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && sup && gfxFamily == UINT32_MAX) {
+                gfxFamily = i;
+                tsMask = (qfs[i].timestampValidBits >= 64) ? ~0ull : ((1ull << qfs[i].timestampValidBits) - 1ull);
+            }
+            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && computeFamily == UINT32_MAX) {
+                computeFamily = i;
+            }
+        }
+        if (gfxFamily == UINT32_MAX) throw std::runtime_error("[vk-apex] No presentable graphics queue");
+        hasDedicatedCompute = (computeFamily != UINT32_MAX && laneSel != 0);
+        if (!hasDedicatedCompute) computeFamily = gfxFamily;
+
+        // 5. Create Vulkan 1.4 logical device with all verified console extensions
+        std::vector<const char*> dexts = {
+            VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+        };
+        auto addExt = [&](bool ok, const char* name) { if (ok) dexts.push_back(name); };
+        addExt(caps.fifo_latest_ready && cfg.use_fifo_latest, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+        addExt(caps.unified_image_layouts, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+        addExt(caps.internally_synchronized_queues, VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME);
+        addExt(caps.present_id2, VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+        addExt(caps.present_wait2, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+        addExt(!caps.present_id2 && caps.present_id, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+        addExt(!caps.present_wait2 && caps.present_wait, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+        addExt(caps.acquire_unmodified, VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME);
+        addExt(caps.external_memory_host && cfg.use_external_host_proxy, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        addExt(caps.image_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+        addExt(caps.swapchain_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME);
+        addExt(caps.calibrated_timestamps, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        addExt(caps.qcom_box_filter && cfg.use_qcom_box, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
+        addExt(caps.qcom_tile_memory_heap && cfg.use_tile_memory, VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
+        addExt(caps.qcom_tile_properties, VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
+
+        void* pNext = nullptr;
+        VkPhysicalDeviceVulkan11Features en11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        en11.storageBuffer16BitAccess = VK_TRUE;
+        en11.pNext = pNext; pNext = &en11;
+
+        VkPhysicalDeviceVulkan12Features en12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        en12.shaderFloat16 = caps.shader_float16 ? VK_TRUE : VK_FALSE;
+        en12.timelineSemaphore = VK_TRUE;
+        en12.pNext = pNext; pNext = &en12;
+
+        VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        en13.dynamicRendering = VK_TRUE;
+        en13.synchronization2 = VK_TRUE;
+        en13.pNext = pNext; pNext = &en13;
+
+        VkPhysicalDeviceVulkan14Features en14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+        en14.pushDescriptor = VK_TRUE;
+        en14.hostImageCopy = (caps.host_image_copy && cfg.use_host_image_copy) ? VK_TRUE : VK_FALSE;
+        en14.dynamicRenderingLocalRead = caps.dynamic_rendering_local_read ? VK_TRUE : VK_FALSE;
+        en14.pNext = pNext; pNext = &en14;
+
+        VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR enUil{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR, nullptr, VK_TRUE};
+        if (caps.unified_image_layouts) { enUil.pNext = pNext; pNext = &enUil; }
+
+        VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR enFlr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR, nullptr, VK_TRUE};
+        if (caps.fifo_latest_ready && cfg.use_fifo_latest) { enFlr.pNext = pNext; pNext = &enFlr; }
+
+        VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR enIsq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR, nullptr, VK_TRUE};
+        if (caps.internally_synchronized_queues) { enIsq.pNext = pNext; pNext = &enIsq; }
+
+        VkPhysicalDevicePresentId2FeaturesKHR enPid2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, nullptr, VK_TRUE};
+        VkPhysicalDevicePresentWait2FeaturesKHR enPw2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, nullptr, VK_TRUE};
+        VkPhysicalDevicePresentIdFeaturesKHR enPid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr, VK_TRUE};
+        VkPhysicalDevicePresentWaitFeaturesKHR enPw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, nullptr, VK_TRUE};
+        if (caps.present_id2) { enPid2.pNext = pNext; pNext = &enPid2; }
+        else if (caps.present_id) { enPid.pNext = pNext; pNext = &enPid; }
+        if (caps.present_wait2) { enPw2.pNext = pNext; pNext = &enPw2; }
+        else if (caps.present_wait) { enPw.pNext = pNext; pNext = &enPw; }
+
+        VkPhysicalDeviceImageProcessingFeaturesQCOM enIp1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM};
+        enIp1.textureBoxFilter = VK_TRUE;
+        if (caps.qcom_box_filter && cfg.use_qcom_box) { enIp1.pNext = pNext; pNext = &enIp1; }
+
+        VkPhysicalDeviceTileMemoryHeapFeaturesQCOM enTmh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM, nullptr, VK_TRUE};
+        if (caps.qcom_tile_memory_heap && cfg.use_tile_memory) { enTmh.pNext = pNext; pNext = &enTmh; }
+
+        VkPhysicalDeviceTilePropertiesFeaturesQCOM enTp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM, nullptr, VK_TRUE};
+        if (caps.qcom_tile_properties) { enTp.pNext = pNext; pNext = &enTp; }
+
+        float qPrio = 0.5f;
+        VkDeviceQueueCreateInfo qcis[2]{};
+        qcis[0] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr,
+                   caps.internally_synchronized_queues ? VkDeviceQueueCreateFlags(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) : 0u,
+                   gfxFamily, 1, &qPrio};
+        uint32_t qcCount = 1;
+        if (hasDedicatedCompute) {
+            qcis[1] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr,
+                       caps.internally_synchronized_queues ? VkDeviceQueueCreateFlags(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) : 0u,
+                       computeFamily, 1, &qPrio};
+            qcCount = 2;
+        }
+
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pNext};
+        dci.queueCreateInfoCount = qcCount;
+        dci.pQueueCreateInfos = qcis;
+        dci.enabledExtensionCount = uint32_t(dexts.size());
+        dci.ppEnabledExtensionNames = dexts.data();
+        vk_check(vkCreateDevice(phys, &dci, nullptr, &dev), "vkCreateDevice(Vulkan 1.4 Apex)");
+
+#define LOAD_D(fn) vk##fn = reinterpret_cast<PFN_vk##fn>(vkGetDeviceProcAddr(dev, "vk" #fn)); \
+        if (!vk##fn) throw std::runtime_error("[vk-apex] missing device vk" #fn);
+        APEX_DEV_FNS(LOAD_D)
+#undef LOAD_D
+        pCopyMemoryToImage = reinterpret_cast<PFN_vkCopyMemoryToImage>(vkGetDeviceProcAddr(dev, "vkCopyMemoryToImage"));
+        pTransitionImageLayout = reinterpret_cast<PFN_vkTransitionImageLayout>(vkGetDeviceProcAddr(dev, "vkTransitionImageLayout"));
+        pCmdBindTileMemoryQCOM = reinterpret_cast<PFN_vkCmdBindTileMemoryQCOM>(vkGetDeviceProcAddr(dev, "vkCmdBindTileMemoryQCOM"));
+        pGetDynamicRenderingTilePropertiesQCOM = reinterpret_cast<PFN_vkGetDynamicRenderingTilePropertiesQCOM>(
+            vkGetDeviceProcAddr(dev, "vkGetDynamicRenderingTilePropertiesQCOM"));
+        pWaitForPresent = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(dev, "vkWaitForPresentKHR"));
+        pWaitForPresent2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(vkGetDeviceProcAddr(dev, "vkWaitForPresent2KHR"));
+        pGetCalibratedTimestamps = reinterpret_cast<PFN_vkGetCalibratedTimestampsKHR>(vkGetDeviceProcAddr(dev, "vkGetCalibratedTimestampsKHR"));
+        pGetMemoryHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+            vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT"));
+
+        const VkDeviceQueueCreateFlags qFlags = caps.internally_synchronized_queues
+            ? VkDeviceQueueCreateFlags(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) : 0u;
+        VkDeviceQueueInfo2 qInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, nullptr, qFlags, gfxFamily, 0};
+        vkGetDeviceQueue2(dev, &qInfo, &gfxQueue);
+        if (hasDedicatedCompute) {
+            qInfo.queueFamilyIndex = computeFamily;
+            vkGetDeviceQueue2(dev, &qInfo, &computeQueue);
+        } else {
+            computeQueue = gfxQueue;
+        }
+        if (!gfxQueue || !computeQueue) throw std::runtime_error("[vk-apex] vkGetDeviceQueue2 returned null queue");
+
+        // 6. Create Swapchain (FIFO_LATEST_READY_KHR if supported, UBWC compression enabled!)
+        uint32_t pmc = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmc, nullptr);
+        std::vector<VkPresentModeKHR> pms(pmc);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmc, pms.data());
+        activePresentMode = VK_PRESENT_MODE_FIFO_KHR;
+        if (caps.fifo_latest_ready && cfg.use_fifo_latest &&
+            std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) != pms.end()) {
+            activePresentMode = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+        }
+
+        VkImageCompressionControlEXT scComp{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+        scComp.flags = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+        VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        if (caps.swapchain_compression_control) sc.pNext = &scComp;
+        if (caps.present_id2) sc.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+        if (caps.present_wait2) sc.flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+        sc.surface = surface;
+        sc.minImageCount = 3;
+        sc.imageFormat = swapFmt;
+        sc.imageColorSpace = swapSpace;
+        sc.imageExtent = {width, height};
+        sc.imageArrayLayers = 1;
+        sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (verifyMode ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+        sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sc.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        sc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sc.presentMode = activePresentMode;
+        sc.clipped = VK_TRUE;
+        vk_check(vkCreateSwapchainKHR(dev, &sc, nullptr, &swapchain), "vkCreateSwapchainKHR");
+
+        uint32_t scCount = 0;
+        vkGetSwapchainImagesKHR(dev, swapchain, &scCount, nullptr);
+        std::vector<VkImage> scImgs(scCount);
+        vkGetSwapchainImagesKHR(dev, swapchain, &scCount, scImgs.data());
+        swapImages.resize(scCount);
+        for (uint32_t i = 0; i < scCount; ++i) {
+            swapImages[i].image = scImgs[i];
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = scImgs[i];
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = swapFmt;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk_check(vkCreateImageView(dev, &ivci, nullptr, &swapImages[i].view), "vkCreateImageView(swap)");
+            VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            vk_check(vkCreateSemaphore(dev, &smci, nullptr, &swapImages[i].renderFinished), "vkCreateSemaphore(sc)");
+        }
+
+        // Query live Adreno Dynamic Rendering tile size (telemetry!)
+        if (caps.qcom_tile_properties && pGetDynamicRenderingTilePropertiesQCOM && !swapImages.empty()) {
+            VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            att.imageView = swapImages[0].view;
+            att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {width, height}};
+            ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
+            VkTilePropertiesQCOM tp{VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM};
+            if (pGetDynamicRenderingTilePropertiesQCOM(dev, &ri, &tp) == VK_SUCCESS) {
+                caps.tile_width = tp.tileSize.width;
+                caps.tile_height = tp.tileSize.height;
+            }
+        }
+
+        // 7. Allocate on-chip Adreno GMEM Tile Memory (Heap 2, up to 8 MiB of 15.625 MiB!)
+        if (caps.qcom_tile_memory_heap && cfg.use_tile_memory && caps.qcom_tile_mem_type != UINT32_MAX &&
+            caps.qcom_tile_heap_bytes >= (4u << 20)) {
+            const VkDeviceSize wantTile = std::min<VkDeviceSize>(caps.qcom_tile_heap_bytes, 8u << 20);
+            VkMemoryAllocateInfo tmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            tmai.allocationSize = wantTile;
+            tmai.memoryTypeIndex = caps.qcom_tile_mem_type;
+            if (vkAllocateMemory(dev, &tmai, nullptr, &tileMem) == VK_SUCCESS) {
+                tileMemBytes = wantTile;
+            }
+        }
+
+        // 8. Command pools, pipeline cache, QCOM box-filter sampler, push-descriptor layouts & pipelines
+        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = gfxFamily;
+        vk_check(vkCreateCommandPool(dev, &cpci, nullptr, &gfxPool), "vkCreateCommandPool(gfx)");
+        if (hasDedicatedCompute) {
+            cpci.queueFamilyIndex = computeFamily;
+            vk_check(vkCreateCommandPool(dev, &cpci, nullptr, &computePool), "vkCreateCommandPool(compute)");
+        } else {
+            computePool = gfxPool;
+        }
+
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        vk_check(vkCreatePipelineCache(dev, &pcci, nullptr, &pipeCache), "vkCreatePipelineCache");
+
+        if (tickMs > 0.0) {
+            VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 24; // 8 timestamps x 3 slots
+            vkCreateQueryPool(dev, &qpci, nullptr, &queryPool);
+        }
+
+        if (caps.qcom_box_filter && cfg.use_qcom_box) {
+            VkSamplerCreateInfo sciBox{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sciBox.flags = VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM;
+            sciBox.magFilter = VK_FILTER_NEAREST;
+            sciBox.minFilter = VK_FILTER_NEAREST;
+            sciBox.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sciBox.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sciBox.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sciBox.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            vk_check(vkCreateSampler(dev, &sciBox, nullptr, &boxSampler), "vkCreateSampler(QCOM box)");
+        }
+
+        auto makePushLayout = [&](const VkDescriptorSetLayoutBinding* bindings, uint32_t count,
+                                  VkShaderStageFlags pcStages, VkDescriptorSetLayout& setL, VkPipelineLayout& pipeL) {
+            VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dsl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
+            dsl.bindingCount = count;
+            dsl.pBindings = bindings;
+            vk_check(vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &setL), "vkCreateDescriptorSetLayout(push)");
+            VkPushConstantRange pcr{pcStages, 0, sizeof(Frame)};
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            plci.setLayoutCount = 1; plci.pSetLayouts = &setL;
+            plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+            vk_check(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeL), "vkCreatePipelineLayout");
+        };
+
+        // Proxy compute pipeline (QCOM box filter or fallback)
+        const bool useBox = caps.qcom_box_filter && cfg.use_qcom_box;
+        VkDescriptorSetLayoutBinding proxyB[3]{
+            {0, useBox ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        makePushLayout(proxyB, 3, VK_SHADER_STAGE_COMPUTE_BIT, proxySetLayout, proxyPipeLayout);
+
+        // Flow compute pipeline
+        VkDescriptorSetLayoutBinding flowB[3]{
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        makePushLayout(flowB, 3, VK_SHADER_STAGE_COMPUTE_BIT, flowSetLayout, flowPipeLayout);
+
+        // Fragment reconstruct pipeline (VK_KHR_dynamic_rendering)
+        VkDescriptorSetLayoutBinding drawB[5]{
+            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        };
+        makePushLayout(drawB, 5, VK_SHADER_STAGE_FRAGMENT_BIT, drawSetLayout, drawPipeLayout);
+
+        // Create compute pipelines
+        {
+            VkShaderModule pm = useBox
+                ? makeShader(vkApexProxyBox_spv, sizeof(vkApexProxyBox_spv))
+                : makeShader(vkApexProxyFallback_spv, sizeof(vkApexProxyFallback_spv));
+            VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, pm, "main", nullptr};
+            cp.layout = proxyPipeLayout;
+            vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &proxyPipe), "vkCreateComputePipelines(proxy)");
+            vkDestroyShaderModule(dev, pm, nullptr);
+
+            VkShaderModule fm = cfg.wide_refine
+                ? makeShader(vkApexFlowWide_spv, sizeof(vkApexFlowWide_spv))
+                : makeShader(vkApexFlow_spv, sizeof(vkApexFlow_spv));
+            cp.stage.module = fm;
+            cp.layout = flowPipeLayout;
+            vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &flowPipe), "vkCreateComputePipelines(flow)");
+            vkDestroyShaderModule(dev, fm, nullptr);
+        }
+
+        // Create dynamic-rendering graphics pipeline (zero VkRenderPass!)
+        {
+            VkShaderModule vm = makeShader(vkApexFsVert_spv, sizeof(vkApexFsVert_spv));
+            VkShaderModule fm = makeShader(vkApexReconstruct_spv, sizeof(vkApexReconstruct_spv));
+            VkPipelineShaderStageCreateInfo stages[2]{
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr},
+            };
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+            vp.viewportCount = 1; vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineColorBlendAttachmentState cba{};
+            cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = 1; cb.pAttachments = &cba;
+            VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            ds.dynamicStateCount = 2; ds.pDynamicStates = dyn;
+
+            VkPipelineRenderingCreateInfo prci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            prci.colorAttachmentCount = 1;
+            prci.pColorAttachmentFormats = &swapFmt;
+
+            VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci};
+            gp.stageCount = 2; gp.pStages = stages;
+            gp.pVertexInputState = &vi; gp.pInputAssemblyState = &ia;
+            gp.pViewportState = &vp; gp.pRasterizationState = &rs;
+            gp.pMultisampleState = &ms; gp.pColorBlendState = &cb;
+            gp.pDynamicState = &ds; gp.layout = drawPipeLayout;
+            vk_check(vkCreateGraphicsPipelines(dev, pipeCache, 1, &gp, nullptr, &drawPipe), "vkCreateGraphicsPipelines(apex)");
+            vkDestroyShaderModule(dev, vm, nullptr);
+            vkDestroyShaderModule(dev, fm, nullptr);
+        }
+
+        // 9. Create shared D3D11->Vulkan capture timeline semaphore + proxy completion timeline
+        {
+            hr_check(d3d11Dev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&captureFenceD3D)), "CreateFence(shared)");
+            NtHandle fh;
+            hr_check(captureFenceD3D->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fh.value), "CreateSharedHandle(fence)");
+            VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+            VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci};
+            vk_check(vkCreateSemaphore(dev, &smci, nullptr, &captureSem), "vkCreateSemaphore(capture)");
+            VkImportSemaphoreWin32HandleInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR};
+            imp.semaphore = captureSem;
+            imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+            imp.handle = fh.value;
+            vk_check(vkImportSemaphoreWin32HandleKHR(dev, &imp), "vkImportSemaphoreWin32HandleKHR");
+
+            vk_check(vkCreateSemaphore(dev, &smci, nullptr, &proxyDoneSem), "vkCreateSemaphore(proxyDone)");
+        }
+
+        // 10. Allocate 3 ring slots (strictly respecting queueSubmitBoundary=0 for GMEM tile heap!)
+        const bool compactTileAllowed = (tileMem != VK_NULL_HANDLE) && (cfg.single_submit || caps.qcom_tile_submit_boundary);
+        const bool flowTileAllowed = (tileMem != VK_NULL_HANDLE);
+        const VkImageUsageFlags gridUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+            ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        const VkDeviceSize umaBytes = VkDeviceSize(compactW) * VkDeviceSize(compactH) * 8u;
+
+        for (auto& s : slots) {
+            importSharedSource(s, width, height);
+            // Tile memory aliases across slots cleanly because each submit owns its own on-chip GMEM lifetime!
+            VkDeviceSize tileOff = 0;
+            s.compactImg = makeImage(compactW, compactH, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                     compactTileAllowed, &tileOff, true);
+            s.flowImg = makeImage(flowW, flowH, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  VK_IMAGE_USAGE_STORAGE_BIT,
+                                  flowTileAllowed, &tileOff, false);
+            compactInTileMem = compactInTileMem || s.compactImg.inTileHeap;
+            flowInTileMem = flowInTileMem || s.flowImg.inTileHeap;
+
+            s.guideImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, true);
+            s.editImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, true);
+            if (cfg.use_external_host_proxy && caps.external_memory_host && pGetMemoryHostPointerProperties) {
+                s.umaProxy = makeExternalHostBuffer(umaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            } else {
+                s.umaProxy = makeBuffer(umaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true);
+            }
+            if (!(caps.host_image_copy && cfg.use_host_image_copy)) {
+                s.gridStage = makeBuffer(VkDeviceSize(gridBytes) * 2u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, false);
+            }
+
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cbai.commandBufferCount = 1;
+            cbai.commandPool = computePool;
+            vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.proxyCmd), "AllocCmd(proxy)");
+            cbai.commandPool = gfxPool;
+            vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.drawCmd), "AllocCmd(draw)");
+
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+            vk_check(vkCreateFence(dev, &fci, nullptr, &s.drawFence), "vkCreateFence(slot)");
+            VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            vk_check(vkCreateSemaphore(dev, &smci, nullptr, &s.imageAvail), "vkCreateSemaphore(avail)");
+        }
+
+        if (verifyMode) {
+            const VkDeviceSize rbBytes = VkDeviceSize(width) * VkDeviceSize(height) * (cfg.hdr ? 8u : 4u);
+            verifyReadback = makeBuffer(rbBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
+            verifyHostBuf.resize(size_t(rbBytes));
+        }
+
+        if (outCaps) *outCaps = caps;
+        std::fprintf(stderr,
+            "[vk-apex] Vulkan 1.4 ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | "
+            "qcomBox=%d tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
+            grid1W, grid1H, grid2W, grid2H,
+            activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" : "FIFO",
+            int(useBox), tileMem ? "ON" : "OFF", double(tileMemBytes) / (1024.0 * 1024.0),
+            int(compactInTileMem), int(flowInTileMem), caps.tile_width, caps.tile_height,
+            int(caps.host_image_copy && cfg.use_host_image_copy), int(caps.unified_image_layouts),
+            int(cfg.skip_ready_sem));
+    }
+
+    ~ApexRenderer() override {
+        drain();
+        if (obsThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(obsMu);
+                obsQuit = true;
+            }
+            obsCv.notify_all();
+            obsThread.join();
+        }
+        if (obsWakeEvent) CloseHandle(obsWakeEvent);
+        if (dev) {
+            vkDeviceWaitIdle(dev);
+            destroyBuffer(verifyReadback);
+            for (auto& s : slots) {
+                if (s.leaseRelease) s.leaseRelease();
+                destroyImage(s.srcImg);
+                destroyImage(s.compactImg);
+                destroyImage(s.flowImg);
+                destroyImage(s.guideImg);
+                destroyImage(s.editImg);
+                destroyBuffer(s.umaProxy);
+                destroyBuffer(s.gridStage);
+                if (s.drawFence) vkDestroyFence(dev, s.drawFence, nullptr);
+                if (s.imageAvail) vkDestroySemaphore(dev, s.imageAvail, nullptr);
+            }
+            for (auto& si : swapImages) {
+                if (si.view) vkDestroyImageView(dev, si.view, nullptr);
+                if (si.renderFinished) vkDestroySemaphore(dev, si.renderFinished, nullptr);
+            }
+            if (swapchain) vkDestroySwapchainKHR(dev, swapchain, nullptr);
+            if (captureSem) vkDestroySemaphore(dev, captureSem, nullptr);
+            if (proxyDoneSem) vkDestroySemaphore(dev, proxyDoneSem, nullptr);
+            if (proxyPipe) vkDestroyPipeline(dev, proxyPipe, nullptr);
+            if (flowPipe) vkDestroyPipeline(dev, flowPipe, nullptr);
+            if (drawPipe) vkDestroyPipeline(dev, drawPipe, nullptr);
+            if (proxyPipeLayout) vkDestroyPipelineLayout(dev, proxyPipeLayout, nullptr);
+            if (flowPipeLayout) vkDestroyPipelineLayout(dev, flowPipeLayout, nullptr);
+            if (drawPipeLayout) vkDestroyPipelineLayout(dev, drawPipeLayout, nullptr);
+            if (proxySetLayout) vkDestroyDescriptorSetLayout(dev, proxySetLayout, nullptr);
+            if (flowSetLayout) vkDestroyDescriptorSetLayout(dev, flowSetLayout, nullptr);
+            if (drawSetLayout) vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
+            if (boxSampler) vkDestroySampler(dev, boxSampler, nullptr);
+            if (pipeCache) vkDestroyPipelineCache(dev, pipeCache, nullptr);
+            if (queryPool) vkDestroyQueryPool(dev, queryPool, nullptr);
+            if (tileMem) vkFreeMemory(dev, tileMem, nullptr);
+            if (computePool && computePool != gfxPool) vkDestroyCommandPool(dev, computePool, nullptr);
+            if (gfxPool) vkDestroyCommandPool(dev, gfxPool, nullptr);
+            vkDestroyDevice(dev, nullptr);
+        }
+        if (surface && instance) vkDestroySurfaceKHR(instance, surface, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+        if (dll) FreeLibrary(dll);
+    }
+
+    // AsyncVk interface
+    bool beforeCapture() override { return true; }
+
+    void hold(std::function<void()> release, unsigned) override {
+        slots[curSlot].leaseRelease = std::move(release);
+    }
+
+    void drain() override {
+        if (!dev) return;
+        vkDeviceWaitIdle(dev);
+        for (int i = 0; i < 3; ++i) {
+            harvestTimestamps(i);
+            if (slots[i].leaseRelease) { slots[i].leaseRelease(); slots[i].leaseRelease = nullptr; }
+        }
+    }
+
+    int capture(ID3D11Texture2D* tex, int cx, int cy, const ReferenceSlots*, const MakeGrid&) override {
+        if (obsErr) std::rethrow_exception(obsErr);
+        curSlot = (curSlot + 1) % 3;
+        auto& s = slots[curSlot];
+        vk_check(vkWaitForFences(dev, 1, &s.drawFence, VK_TRUE, 250000000), "vkWaitForFences(slot)");
+        harvestTimestamps(curSlot);
+        while (obsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
+        if (s.leaseRelease) { s.leaseRelease(); s.leaseRelease = nullptr; }
+
+        // Cropped GPU-to-GPU copy from WGC texture to shared Vulkan slot + signal timeline fence
+        D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx) + width, UINT(cy) + height, 1};
+        d3d11Ctx4->CopySubresourceRegion(s.d3d11Src.Get(), 0, 0, 0, 0, tex, 0, &box);
+        ++captureSeq;
+        hr_check(d3d11Ctx4->Signal(captureFenceD3D.Get(), captureSeq), "Signal(captureFence)");
+        d3d11Ctx4->Flush();
+
+        s.proxyRecorded = false;
+        if (!cfg.single_submit) {
+            // Early-proxy submit immediately on dedicated compute (or gfx) queue for lowest NPU offer latency!
+            Frame pf{};
+            pf.width = int(width); pf.height = int(height);
+            pf.outWidth = int(width); pf.outHeight = int(height);
+            pf.hdr = cfg.hdr ? 1 : 0;
+            pf.white = inputWhite;
+            pf.firstW = int(grid1W); pf.firstH = int(grid1H);
+            pf.gridW = int(grid2W); pf.gridH = int(grid2H);
+
+            vk_check(vkResetCommandBuffer(s.proxyCmd, 0), "ResetCmd(proxy)");
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
+            if (queryPool && direct) {
+                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 8u, 2);
+            }
+            if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && compactInTileMem) {
+                VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
+                pCmdBindTileMemoryQCOM(s.proxyCmd, &tbi);
+            }
+            recordProxyInto(s.proxyCmd, curSlot, s, pf, computeFamily);
+            vk_check(vkEndCommandBuffer(s.proxyCmd), "EndCmd(proxy)");
+
+            // --vk-skip-ready-sem optimization (proven -92% proxy_start in R22!):
+            // Skip external cross-API semaphore wait if D3D11 capture fence already reached captureSeq.
+            bool waitCapture = true;
+            if (cfg.skip_ready_sem) {
+                uint64_t doneVal = 0;
+                if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
+                    waitCapture = false;
+                    if (direct) ++direct->semSkipped;
+                }
+            }
+            ++proxySeq;
+            s.proxyTicket = proxySeq;
+
+            VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+            waitInfo.semaphore = captureSem;
+            waitInfo.value = captureSeq;
+            waitInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            cmdInfo.commandBuffer = s.proxyCmd;
+            VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+            sigInfo.semaphore = proxyDoneSem;
+            sigInfo.value = proxySeq;
+            sigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+            VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            sub.waitSemaphoreInfoCount = waitCapture ? 1u : 0u;
+            sub.pWaitSemaphoreInfos = waitCapture ? &waitInfo : nullptr;
+            sub.commandBufferInfoCount = 1;
+            sub.pCommandBufferInfos = &cmdInfo;
+            sub.signalSemaphoreInfoCount = 1;
+            sub.pSignalSemaphoreInfos = &sigInfo;
+            vk_check(vkQueueSubmit2(computeQueue, 1, &sub, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
+            s.proxyRecorded = true;
+            if (direct) ++direct->proxyEarly;
+        }
+        return curSlot;
+    }
+
+    void* completed(int slotIdx) override {
+        if (slotIdx < 0 || slotIdx >= 3) return nullptr;
+        auto& s = slots[slotIdx];
+        if (!s.proxyTicket) return nullptr;
+        uint64_t val = 0;
+        if (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) != VK_SUCCESS || val < s.proxyTicket) return nullptr;
+        if (s.umaProxy.hostCached && !s.umaProxy.hostCoherent) {
+            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s.umaProxy.mem, 0, VK_WHOLE_SIZE};
+            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+        }
+        return s.umaProxy.mapped;
+    }
+
+    Grids pack_target(uint64_t, Grids scratchGrids) override {
+        return scratchGrids;
+    }
+
+    void render(Frame f, const void* guide, const void* edit, uint64_t version) override {
+        pendingFrame = f;
+        pendingGuide = guide;
+        pendingEdit = edit;
+        pendingVersion = version;
+        hasPendingDraw = true;
+    }
+
+    bool present(HANDLE wake, Pickup pickup, Select select, Pacing*, bool) override {
+        if (!hasPendingDraw) return false;
+        auto& s = slots[curSlot];
+
+        // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
+        if (s.proxyRecorded && wake) {
+            if (!obsThread.joinable()) {
+                DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &obsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
+                obsThread = std::thread([this]() {
+                    uint64_t seen = 0;
+                    try {
+                        for (;;) {
+                            int slot = -1;
+                            Pickup cb;
+                            {
+                                std::unique_lock<std::mutex> lk(obsMu);
+                                obsCv.wait(lk, [&]() { return obsQuit || obsRequested > seen; });
+                                if (obsQuit) return;
+                                seen = obsRequested;
+                                slot = obsSlot;
+                                cb = std::move(obsPickup);
+                            }
+                            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &seen};
+                            VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
+                            if (wr == VK_TIMEOUT) continue;
+                            vk_check(wr, "observer vkWaitSemaphores");
+                            if (cb && slot >= 0 && slot < 3) {
+                                obsReadingSlot.store(slot, std::memory_order_release);
+                                auto& sl = slots[slot];
+                                if (sl.umaProxy.hostCached && !sl.umaProxy.hostCoherent) {
+                                    VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, sl.umaProxy.mem, 0, VK_WHOLE_SIZE};
+                                    vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+                                }
+                                cb(sl.umaProxy.mapped);
+                                obsReadingSlot.store(-1, std::memory_order_release);
+                            } else if (obsWakeEvent) {
+                                SetEvent(obsWakeEvent);
+                            }
+                        }
+                    } catch (...) {
+                        obsReadingSlot.store(-1, std::memory_order_release);
+                        obsErr = std::current_exception();
+                    }
+                });
+            }
+            {
+                std::lock_guard<std::mutex> lk(obsMu);
+                if (obsWakeEvent) ResetEvent(obsWakeEvent);
+                obsSlot = curSlot;
+                obsPickup = std::move(pickup);
+                obsRequested = s.proxyTicket;
+            }
+            obsCv.notify_one();
+        }
+
+        // Pace to previous present if FIFO (FIFO_LATEST_READY skips stale backlog automatically!)
+        if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && presentId > 1) {
+            const uint64_t waitId = presentId - 1;
+            if (caps.present_wait2 && pWaitForPresent2) {
+                VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, 250000000};
+                pWaitForPresent2(dev, swapchain, &pw);
+            } else if (caps.present_wait && pWaitForPresent) {
+                pWaitForPresent(dev, swapchain, waitId, 250000000);
+            }
+        }
+
+        uint32_t imgIdx = 0;
+        VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
+
+        // Allow late selection of the freshest NPU correction right after WSI admission!
+        if (select) select();
+
+        // Direct Vulkan 1.4 Host Image Copy (vkCopyMemoryToImage) for tiled guide & edit (zero staging!)
+        s.uploadCpuMs = 0.0;
+        if (caps.host_image_copy && cfg.use_host_image_copy && pendingGuide && pendingEdit && pendingVersion != s.uploadedVersion) {
+            const double tu0 = nowMs();
+            uploadGridHost(s.guideImg, pendingGuide);
+            uploadGridHost(s.editImg, pendingEdit);
+            s.uploadCpuMs = nowMs() - tu0;
+            s.uploadedVersion = pendingVersion;
+            if (direct) { ++direct->gridWrites; direct->hostCopyMs += s.uploadCpuMs; }
+        }
+
+        const double ts0 = nowMs();
+        vk_check(vkResetFences(dev, 1, &s.drawFence), "vkResetFences(slot)");
+        vk_check(vkResetCommandBuffer(s.drawCmd, 0), "vkResetCommandBuffer(draw)");
+        const bool includeProxy = !s.proxyRecorded;
+        recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], pendingFrame, includeProxy);
+
+        VkSemaphoreSubmitInfo waits[2]{};
+        uint32_t wc = 0;
+        waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s.imageAvail, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+        if (includeProxy) {
+            bool waitCap = true;
+            if (cfg.skip_ready_sem) {
+                uint64_t doneVal = 0;
+                if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
+                    waitCap = false;
+                    if (direct) ++direct->semSkipped;
+                }
+            }
+            if (waitCap) {
+                waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, captureSem, captureSeq, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+            }
+            ++proxySeq;
+            s.proxyTicket = proxySeq;
+            if (direct) ++direct->proxyPiggybacked;
+        } else {
+            waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0};
+        }
+
+        VkSemaphoreSubmitInfo sigs[2]{};
+        uint32_t sc = 0;
+        sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, swapImages[imgIdx].renderFinished, 0,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+        if (includeProxy) {
+            sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        }
+
+        VkCommandBufferSubmitInfo cbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, s.drawCmd, 0};
+        VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        sub.waitSemaphoreInfoCount = wc; sub.pWaitSemaphoreInfos = waits;
+        sub.commandBufferInfoCount = 1; sub.pCommandBufferInfos = &cbs;
+        sub.signalSemaphoreInfoCount = sc; sub.pSignalSemaphoreInfos = sigs;
+        vk_check(vkQueueSubmit2(gfxQueue, 1, &sub, s.drawFence), "vkQueueSubmit2(draw)");
+        s.submitCpuMs = nowMs() - ts0;
+
+        ++presentId;
+        VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
+        VkPresentIdKHR pid1{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        if (caps.present_id2) pi.pNext = &pid2;
+        else if (caps.present_id) pi.pNext = &pid1;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &swapImages[imgIdx].renderFinished;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain;
+        pi.pImageIndices = &imgIdx;
+        VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
+        hasPendingDraw = false;
+        return pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR;
+    }
+
+    const void* checked_output() override {
+        if (!verifyMode || !verifyReadback.mapped) return nullptr;
+        vk_check(vkWaitForFences(dev, 1, &slots[curSlot].drawFence, VK_TRUE, 250000000), "vkWaitForFences(verify)");
+        if (verifyReadback.hostCached && !verifyReadback.hostCoherent) {
+            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, verifyReadback.mem, 0, VK_WHOLE_SIZE};
+            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+        }
+        std::memcpy(verifyHostBuf.data(), verifyReadback.mapped, verifyHostBuf.size());
+        return verifyHostBuf.data();
+    }
+
+    const void* checked_box_grid() override {
+        return completed(curSlot);
+    }
+};
+
+} // namespace
+
+std::unique_ptr<AsyncVk> make_vulkan_apex(
+    HWND hwnd, ID3D11Device* d3d11_device,
+    int width, int height,
+    int grid1_w, int grid1_h, int grid2_w, int grid2_h,
+    const Config& cfg,
+    bool verify, int lane,
+    AsyncVk::Clocks* clocks,
+    AsyncVk::DirectStats* direct,
+    AsyncVk::Trial trial,
+    Caps* out_caps) {
+    return std::make_unique<ApexRenderer>(
+        hwnd, d3d11_device, width, height, grid1_w, grid1_h, grid2_w, grid2_h,
+        cfg, verify, lane, clocks, direct, trial, out_caps);
+}
+
+} // namespace hexen::vk_apex
+
+#ifdef HEXEN_VK_APEX_STANDALONE_FACTORY
+// Drop-in replacement for make_async_vk when building scripts/async_vulkan.py --apex.
+std::unique_ptr<AsyncVk> make_async_vk(
+    HWND hwnd, ID3D11Device* dev, int w, int h, int g1w, int g1h, int g2w, int g2h,
+    bool, bool verify, int lane, bool, AsyncVk::Shadow, AsyncVk::ShadowStats&,
+    AsyncVk::Clocks* clocks, bool, bool, AsyncVk::DirectStats* direct, AsyncVk::Trial trial) {
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = !trial.fieldLazy; // fieldLazy repurposed as SDR hint when passed via Apex wrapper
+    cfg.use_qcom_box = true;
+    cfg.use_tile_memory = true;
+    cfg.single_submit = trial.piggybackProxy;
+    cfg.use_fifo_latest = true;
+    cfg.use_host_image_copy = true;
+    cfg.skip_ready_sem = true;
+    return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
+}
+#endif

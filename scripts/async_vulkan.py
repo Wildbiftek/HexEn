@@ -8,14 +8,36 @@ OUT = ROOT / "results" / "async-vulkan"
 PLAYER = OUT / "hexen_async.exe"
 
 
-def variant_directory(typed,fragment,ahead,prime):
-    for enabled, name in ((prime,"prime"),(ahead,"ahead"),(fragment,"fragment"),(typed,"typed")):
+def variant_directory(typed,fragment,ahead,prime,apex=False):
+    for enabled, name in ((apex,"apex"),(prime,"prime"),(ahead,"ahead"),(fragment,"fragment"),(typed,"typed")):
         if enabled:
             return OUT/name
     return OUT
 
 
-def shaders(typed=False,fragment=False,ahead=False,prime=False):
+def apex_shaders(directory):
+    directory.mkdir(exist_ok=True, parents=True)
+    compiler = ROOT/"tooling/native_toolchain/vulkan_matrix/glslang.exe"
+    jobs = [
+        ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX"], "vkApexProxyBox"),
+        ("native/vk_apex_proxy.comp", [], "vkApexProxyFallback"),
+        ("native/vk_apex_flow.comp", [], "vkApexFlow"),
+        ("native/vk_apex_flow.comp", ["-DAPEX_WIDE_REFINE"], "vkApexFlowWide"),
+        ("native/vk_apex_fs.vert", [], "vkApexFsVert"),
+        ("native/vk_apex_reconstruct.frag", [], "vkApexReconstruct"),
+    ]
+    for rel, extra, sym in jobs:
+        subprocess.run(
+            [compiler, "-V", "--target-env", "vulkan1.4", *extra,
+             "--vn", sym + "_spv", ROOT / rel, "-o", directory / (sym + ".hpp")],
+            check=True, timeout=30,
+        )
+
+
+def shaders(typed=False,fragment=False,ahead=False,prime=False,apex=False):
+    if apex:
+        apex_shaders(variant_directory(typed,fragment,ahead,prime,apex=True))
+        return
     fragment = fragment or ahead or prime
     OUT.mkdir(exist_ok=True, parents=True)
     code = (ROOT/"native/hybrid_shader.hpp").read_text(encoding="utf8")
@@ -95,14 +117,16 @@ def shaders(typed=False,fragment=False,ahead=False,prime=False):
                        check=True, timeout=30)
 
 
-def build(part="all",typed=False,fragment=False,ahead=False,prime=False):
+def build(part="all",typed=False,fragment=False,ahead=False,prime=False,apex=False):
     headers = discover_vulkan_include()
     if not headers:
         raise RuntimeError("Missing Vulkan headers")
-    shaders(typed,fragment,ahead,prime)
-    directory=variant_directory(typed,fragment,ahead,prime)
+    shaders(typed,fragment,ahead,prime,apex=apex)
+    directory=variant_directory(typed,fragment,ahead,prime,apex=apex)
     args = overlay.overlay_compile_command(COMPILER, ROOT/"native/universal_hexagon_overlay.cpp", directory/PLAYER.name)
     flags = [s for s in args[:args.index("-o")-1] if not s.startswith("-Wl,") and s != "-municode"]
+    if apex:
+        flags.extend(["-DHEXEN_VK_APEX", "-DHEXEN_VK_APEX_STANDALONE_FACTORY"])
     if typed:
         flags.append("-DHEXEN_VK_TYPED")
     if ahead:
@@ -111,7 +135,8 @@ def build(part="all",typed=False,fragment=False,ahead=False,prime=False):
         flags.append("-DHEXEN_VK_PRIME")
     if fragment or ahead or prime:
         flags.append("-DHEXEN_VK_FRAGMENT")
-    for name, src in (("vk","async_vulkan"), ("player","universal_hexagon_overlay")):
+    vk_src = "vulkan_apex" if apex else "async_vulkan"
+    for name, src in (("vk", vk_src), ("player", "universal_hexagon_overlay")):
         if part in ("all",name):
             subprocess.run([*flags, "-DUNICODE", "-D_UNICODE", "-DHEXEN_ASYNC_VK", f"-I{headers}", f"-I{directory}", "-c",
                             ROOT/f"native/{src}.cpp", "-o", directory/(name+".o")], check=True, timeout=240)
@@ -124,9 +149,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--part", choices=("all","vk","player","shaders"), default="all")
     variant=parser.add_mutually_exclusive_group()
+    variant.add_argument("--apex",action="store_true",help="Build the console-grade Vulkan 1.4 Apex backend (QCOM Box+TileHeap+Wave64 FP16+FIFO_LATEST_READY+SDR/HDR)")
     variant.add_argument("--prime",action="store_true",help="Submit proxy before waiting for the previous display")
     variant.add_argument("--ahead",action="store_true",help="Test two pending presents on the graphics path")
     variant.add_argument("--fragment",action="store_true",help="Resolve to a graphics color attachment")
     variant.add_argument("--typed",action="store_true",help="Use FP16 texel views for guide and correction")
     opts = parser.parse_args()
-    shaders(opts.typed,opts.fragment,opts.ahead,opts.prime) if opts.part=="shaders" else build(opts.part,opts.typed,opts.fragment,opts.ahead,opts.prime)
+    shaders(opts.typed,opts.fragment,opts.ahead,opts.prime,apex=opts.apex) if opts.part=="shaders" else build(opts.part,opts.typed,opts.fragment,opts.ahead,opts.prime,apex=opts.apex)

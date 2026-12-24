@@ -1,0 +1,109 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Wave-64 aligned (8x8 = 64 lanes = 1 exact Adreno X2-90 wave).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FramePC {
+    ivec2 sourceSize;
+    ivec2 outputSize;
+    int action;
+    int hdrMode;
+    float white;
+    int reserved;
+    vec2 displacement;
+    float editGain;
+    float ageWeight;
+    ivec2 origin;
+    int lockMode;
+    int regional;
+    ivec2 grid1;
+    ivec2 grid2;
+    int splitX;
+    int splitMode;
+    ivec2 viewPad;
+} pc;
+
+// Push-descriptor set 0 (all images in VK_IMAGE_LAYOUT_GENERAL via VK_KHR_unified_image_layouts):
+//   0: compactImg (read straight from on-chip VK_QCOM_tile_memory_heap GMEM!)
+//   1: tiledGuide (host-copied via vkCopyMemoryToImage, UBWC tiled)
+//   2: flowOut (written straight to on-chip VK_QCOM_tile_memory_heap GMEM!)
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D compactImg;
+layout(set = 0, binding = 1) uniform texture2D tiledGuide;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D flowOut;
+
+f16vec4 guideAt(ivec2 xy) {
+    if (xy.x < 0 || xy.y < 0 || xy.x >= pc.grid2.x || xy.y >= pc.grid2.y) return f16vec4(0.0hf);
+    return f16vec4(texelFetch(tiledGuide, xy, 0));
+}
+
+void main() {
+    ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+    if (tile.x * 16 >= pc.grid2.x || tile.y * 16 >= pc.grid2.y) return;
+
+    ivec2 center = min(tile * 16 + 8, pc.grid2 - 7);
+    ivec2 prior = ivec2(round(pc.displacement));
+    int yOff = ((pc.reserved & 2) != 0) ? 0 : pc.grid1.y;
+
+    // Cache the 9 local patch samples once in FP16 registers (50% VGPR footprint vs FP32).
+    f16vec3 nowP[9];
+    ivec2 samplePos[9];
+    [[unroll]] for (int j = 0; j < 9; ++j) {
+        ivec2 p = clamp(center + ivec2(j % 3 - 1, j / 3 - 1) * 6, ivec2(0), pc.grid2 - 1);
+        samplePos[j] = p;
+        nowP[j] = f16vec3(imageLoad(compactImg, ivec2(p.x, p.y + yOff)).rgb);
+    }
+
+    float16_t best = 1e4hf;
+    float16_t runner = 1e4hf;
+    float16_t initial = 0.0hf;
+    ivec2 chosen = ivec2(0);
+
+#ifdef APEX_WIDE_REFINE
+    const int kCount = 289;
+    const int kSpan = 17;
+    const int kHalf = 8;
+    const int kZeroIdx = 144;
+#else
+    const int kCount = 81;
+    const int kSpan = 9;
+    const int kHalf = 4;
+    const int kZeroIdx = 40;
+#endif
+
+    for (int i = -1; i < kCount; ++i) {
+        if (i == kZeroIdx) continue;
+        ivec2 d = (i < 0) ? ivec2(0) : ivec2(i % kSpan - kHalf, i / kSpan - kHalf);
+        float16_t cost = 0.0hf;
+        [[unroll]] for (int j = 0; j < 9; ++j) {
+            f16vec4 ref = guideAt(samplePos[j] - prior - d);
+            f16vec3 ad = abs(nowP[j] - ref.rgb);
+            float16_t err = ad.x + ad.y + ad.z;
+            cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
+        }
+        if (i < 0) {
+            initial = cost;
+            if (cost < 0.05hf) {
+                imageStore(flowOut, tile, vec4(0.0));
+                return;
+            }
+        }
+        cost += 0.012hf * float16_t(abs(d.x) + abs(d.y));
+        if (cost < best) {
+            runner = best;
+            best = cost;
+            chosen = d;
+        } else {
+            runner = min(runner, cost);
+        }
+    }
+
+    if (best >= 0.77hf * initial || best > 0.82hf || (runner - best) < 0.020hf) {
+        imageStore(flowOut, tile, vec4(0.0));
+        return;
+    }
+    vec2 outDelta = vec2(prior + chosen) - pc.displacement;
+    imageStore(flowOut, tile, vec4(outDelta, 0.0, 0.0));
+}

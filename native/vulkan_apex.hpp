@@ -1,0 +1,82 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include "async_vulkan.hpp"
+
+namespace hexen::vk_apex {
+
+// Live-queried console capability bitmask for the native Qualcomm Adreno Vulkan 1.4 ICD.
+struct Caps {
+    uint32_t api_version = 0;
+    uint32_t driver_version = 0;
+    std::string device_name;
+    std::string driver_info;
+
+    // Vulkan 1.4 Core & zero-overhead submission stack
+    bool dynamic_rendering = false;
+    bool dynamic_rendering_local_read = false;
+    bool synchronization2 = false;
+    bool push_descriptor = false;
+    bool unified_image_layouts = false;
+    bool host_image_copy = false;
+    bool internally_synchronized_queues = false;
+    bool shader_float16 = false;
+    bool shader_subgroup_rotate = false;
+    uint32_t subgroup_size = 0;
+
+    // Low-latency presentation & cross-API zero-copy
+    bool fifo_latest_ready = false;
+    bool present_id2 = false;
+    bool present_wait2 = false;
+    bool present_id = false;
+    bool present_wait = false;
+    bool acquire_unmodified = false;
+    bool external_memory_host = false;
+    uint64_t host_ptr_alignment = 4096;
+    bool image_compression_control = false;
+    bool swapchain_compression_control = false;
+    bool calibrated_timestamps = false;
+
+    // Adreno-exclusive VK_QCOM_* silicon extensions
+    bool qcom_box_filter = false;
+    bool qcom_block_match = false;
+    bool qcom_block_match2 = false;
+    bool qcom_gather_linear = false;
+    bool qcom_tile_memory_heap = false;
+    bool qcom_tile_submit_boundary = false;
+    uint64_t qcom_tile_heap_bytes = 0;
+    uint32_t qcom_tile_mem_type = UINT32_MAX;
+    bool qcom_tile_properties = false;
+    uint32_t tile_width = 0;
+    uint32_t tile_height = 0;
+    bool qcom_elapsed_timer = false;
+    bool cooperative_matrix = false;
+};
+
+struct Config {
+    bool hdr = true;                // true = R16G16B16A16_SFLOAT scRGB, false = B8G8R8A8_UNORM SDR
+    bool use_qcom_box = true;       // Single-pass hardware TP textureBoxFilterQCOM area proxy
+    bool use_tile_memory = true;    // Bind transient compact/flow images into 15.625 MiB GMEM heap 2
+    bool single_submit = false;     // true = fuse proxy+flow+reconstruct in 1 submit (full GMEM for compact+flow)
+    bool use_fifo_latest = true;    // VK_PRESENT_MODE_FIFO_LATEST_READY_KHR (fallback FIFO)
+    bool use_host_image_copy = true;// vkCopyMemoryToImage direct tiled guide/edit upload
+    bool skip_ready_sem = true;     // Skip redundant WDDM external semaphore wait when fence is signaled
+    bool wide_refine = false;       // +/-8 residual motion search instead of +/-4
+    bool use_external_host_proxy = false; // VK_EXT_external_memory_host zero-copy ION/host-pointer proxy output
+};
+
+// Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).
+std::unique_ptr<AsyncVk> make_vulkan_apex(
+    HWND hwnd, ID3D11Device* d3d11_device,
+    int width, int height,
+    int grid1_w, int grid1_h, int grid2_w, int grid2_h,
+    const Config& cfg,
+    bool verify,
+    int lane,
+    AsyncVk::Clocks* clocks,
+    AsyncVk::DirectStats* direct,
+    AsyncVk::Trial trial,
+    Caps* out_caps = nullptr);
+
+} // namespace hexen::vk_apex

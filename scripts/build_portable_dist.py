@@ -423,7 +423,7 @@ def stage_portable_dist(
                  "gpu_pulse.cpp", "panel_layout.cpp", "producer.comp", "queue_lanes.cpp",
                  "qcom_box_filter.comp", "qcom_block_sad.comp", "tile_stage1.comp", "tile_stage2.comp",
                  "tile_fused.comp", "vk_hybrid_proxy.comp", "vk_hybrid_reconstruct.comp", "vk_motion_shadow.comp",
-                 "realign_replay.cpp", "starvation_fixture.hpp", "starvation_replay.cpp", "vulkan_producer.cpp"):
+                 "realign_replay.cpp", "starvation_fixture.hpp", "starvation_replay.cpp", "vulkan_apex_bench.cpp", "vulkan_producer.cpp"):
         _copy_file(ROOT / "tests" / name, out_dir / "tests" / name)
 
     # 4. Clean nrprobe/*.py
@@ -434,7 +434,10 @@ def stage_portable_dist(
     # 5. Active native C++17 sources + vendored MIT nlohmann/json (exclude native/archive/)
     max_native_mtime = 0.0
     for p in sorted((ROOT / "native").iterdir()):
-        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name in {"hexen.ico","motion_sme.S","qcom_framewarp.comp"}):
+        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name in {
+            "hexen.ico", "motion_sme.S", "qcom_framewarp.comp",
+            "vk_apex_proxy.comp", "vk_apex_flow.comp", "vk_apex_fs.vert", "vk_apex_reconstruct.frag",
+        }):
             dst = out_dir / "native" / p.name
             _copy_file(p, dst)
             max_native_mtime = max(max_native_mtime, dst.stat().st_mtime)
