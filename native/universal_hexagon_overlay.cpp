@@ -20057,7 +20057,7 @@ int wmain(int argc, wchar_t** argv) {
     bool verify_sync_async = false;
     bool verify_overlap_recovery = false;
     fs::path verify_overlap_out;
-    bool overlap_recovery = false, disable_dx_retry=false, disable_npu_retry=false;
+    bool overlap_recovery = false, explicit_overlap_recovery = false, disable_dx_retry=false, disable_npu_retry=false;
     double overlap_retry_base_ms = hexen::resilience::OverlapRecoveryPolicy::kDefaultBaseBackoffMs;
     int inject_overlap_fault_cause = -1;
     int inject_overlap_fault_count = 0;
@@ -20065,7 +20065,7 @@ int wmain(int argc, wchar_t** argv) {
     fs::path verify_npu_out;
     int stress_family_switches = 0;
     fs::path stress_family_switches_out;
-    bool npu_recovery = false;
+    bool npu_recovery = false, explicit_npu_recovery = false;
     bool npu_inject_active = false;
     hexen::resilience::NpuInjectionSpec npu_inject_spec{};
     bool audit_power = false;
@@ -20753,11 +20753,12 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--readback-whole") readback_whole=true;
             else if (arg == L"--readback-profile") readback_profile=true;
             else if (arg == L"--readback-trace") readback_trace=true;
-            else if (arg == L"--overlap-recovery") overlap_recovery = true;
-            else if (arg == L"--no-overlap-recovery") { overlap_recovery = false; disable_dx_retry=true; }
+            else if (arg == L"--overlap-recovery") { overlap_recovery = true; explicit_overlap_recovery = true; }
+            else if (arg == L"--no-overlap-recovery") { overlap_recovery = false; explicit_overlap_recovery = false; disable_dx_retry=true; }
             else if (arg == L"--overlap-retry-base-ms") {
                 overlap_retry_base_ms = std::max(10.0, std::stod(need()));
                 overlap_recovery = true;
+                explicit_overlap_recovery = true;
             }
             else if (arg == L"--inject-overlap-fault") {
                 hexen::resilience::FailureCause fc{};
@@ -20769,13 +20770,14 @@ int wmain(int argc, wchar_t** argv) {
                 inject_overlap_fault_cause = int(fc);
                 inject_overlap_fault_count = fcnt;
                 overlap_recovery = true;
+                explicit_overlap_recovery = true;
             }
             else if (arg == L"--verify-overlap-recovery") {
                 verify_overlap_recovery = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_overlap_out = fs::path(argv[++i]);
             }
-            else if (arg == L"--npu-recovery") npu_recovery = true;
-            else if (arg == L"--no-npu-recovery") { npu_recovery = false; disable_npu_retry=true; }
+            else if (arg == L"--npu-recovery") { npu_recovery = true; explicit_npu_recovery = true; }
+            else if (arg == L"--no-npu-recovery") { npu_recovery = false; explicit_npu_recovery = false; disable_npu_retry=true; }
             else if (arg == L"--inject-npu-fail") {
                 const std::string spec = utf8_from_wide(need());
                 hexen::resilience::NpuInjectionSpec parsed{};
@@ -21322,11 +21324,13 @@ int wmain(int argc, wchar_t** argv) {
         if (share_cpu == 0) st.auto_prism_share.store(false);
         st.thermal_guard.store(thermal_guard);
         st.thermal_cadence.store(thermal_cadence);
-        st.overlap_recovery_enabled.store(overlap_recovery);
+        const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
+        const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
+        st.overlap_recovery_enabled.store(eff_overlap_recovery);
         st.overlap_retry_base_ms = overlap_retry_base_ms;
         st.inject_overlap_fault_cause.store(inject_overlap_fault_cause);
         st.inject_overlap_fault_remaining.store(inject_overlap_fault_count);
-        st.npu_recovery_enabled.store(npu_recovery);
+        st.npu_recovery_enabled.store(eff_npu_recovery);
         st.npu_inject_active.store(npu_inject_active);
         if (npu_inject_active) {
             std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
@@ -21585,7 +21589,7 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("Matched shader and shared input require a resident guide");
         st.sync_resident=sync_resident;
         st.sync_upload=sync_upload;
-        if(sync_verify && (!sync_matched || temporal!=0.f || npu_inject_active || overlap_recovery))
+        if(sync_verify && (!sync_matched || temporal!=0.f || npu_inject_active || eff_overlap_recovery))
             throw std::runtime_error("Sync verification needs matched mode with --temporal 0");
         st.sync_verify=sync_verify;
         if((async_events || vk_verify) && (session_seconds<=0 || session_log_path.empty() || sync_mode || use_prefs))
