@@ -130,7 +130,11 @@ class TestHighResAnd4KRef(unittest.TestCase):
         ):
             self.assertIn(sym, panel_hpp)
 
-        extras_hpp = (ROOT / "native" / "overlay_extras.hpp").read_text(encoding="utf-8")
+        extras_hpp = (
+            (ROOT / "native" / "overlay_extras.hpp").read_text(encoding="utf-8")
+            + "\n"
+            + (ROOT / "native" / "thermal_pacing.hpp").read_text(encoding="utf-8")
+        )
         self.assertIn("is_tile_ref", extras_hpp)
 
         eng_hpp = (ROOT / "native" / "universal_teacher_engine.hpp").read_text(encoding="utf-8")

@@ -57,7 +57,11 @@ class TestOverlayFeatures(unittest.TestCase):
         ):
             self.assertIn(sym, post_view_hpp, f"Missing symbol {sym!r} in overlay_post_view.hpp")
 
-        extras_hpp = (NATIVE_DIR / "overlay_extras.hpp").read_text(encoding="utf-8")
+        extras_hpp = (
+            (NATIVE_DIR / "overlay_extras.hpp").read_text(encoding="utf-8")
+            + "\n"
+            + (NATIVE_DIR / "thermal_pacing.hpp").read_text(encoding="utf-8")
+        )
         for sym in (
             "write_bgra_png_wic",
             "save_matched_png_trio",

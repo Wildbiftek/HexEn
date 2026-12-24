@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace overlay_extras {
 // Unified SoC Power-Band Thresholds (shared between ThermalPacingGovernor and Framewarp PowerGate)
@@ -206,5 +207,99 @@ struct ThermalPacingGovernor {
         }
         return d;
     }
+};
+
+inline double sync_processing_ms(double pack_ms, double qnn_ms, double dec_ms, double comp_ms) {
+    return std::max(0.0, pack_ms) + std::max(0.0, qnn_ms) + std::max(0.0, dec_ms) + std::max(0.0, comp_ms);
+}
+
+// -----------------------------------------------------------------------------
+// Feature #5: Auto-Cadence Preset Governor (Hysteresis-guarded 1x / 2x ladder stepper)
+// -----------------------------------------------------------------------------
+class AutoPresetGovernor {
+public:
+    void reset() {
+        last_step_ms_ = 0.0;
+        last_eval_ms_ = 0.0;
+        up_streak_ = 0;
+        down_streak_ = 0;
+    }
+
+    // Returns new preset index if a step should happen, or -1 if staying on cur_idx.
+    // For Sync mode, rolling_proc_ms must be processing time only (excluding queue/Present waits).
+    template <class Preset>
+    int evaluate(const std::vector<Preset>& presets,
+                 int cur_idx, bool is_sync,
+                 double rolling_npu_ms, double rolling_proc_ms,
+                 double now_ms_val, bool ignore_time_gate = false) {
+        if (presets.size() < 2 || cur_idx < 0 || cur_idx >= int(presets.size())) return -1;
+        if (presets[size_t(cur_idx)].is_tile_ref) return -1;
+        if (rolling_npu_ms <= 0.1) return -1;
+        if (!ignore_time_gate) {
+            if (last_eval_ms_ > 0.0 && (now_ms_val - last_eval_ms_) < 1500.0) return -1;
+            last_eval_ms_ = now_ms_val;
+            if (last_step_ms_ > 0.0 && (now_ms_val - last_step_ms_) < 3000.0) return -1;
+        }
+
+        const bool want_2x = presets[size_t(cur_idx)].is_2x;
+        std::vector<int> ladder;
+        ladder.reserve(presets.size());
+        for (int i = 0; i < int(presets.size()); ++i) {
+            if (presets[size_t(i)].is_2x == want_2x && !presets[size_t(i)].is_tile_ref) ladder.push_back(i);
+        }
+        if (ladder.size() < 2) return -1;
+        std::stable_sort(ladder.begin(), ladder.end(), [&](int a, int b) {
+            const double ga = presets[size_t(a)].gop;
+            const double gb = presets[size_t(b)].gop;
+            if (ga > 0.0 && gb > 0.0 && std::fabs(ga - gb) > 1e-3) return ga < gb;
+            return a < b;
+        });
+
+        int pos = -1;
+        for (int k = 0; k < int(ladder.size()); ++k) {
+            if (ladder[size_t(k)] == cur_idx) { pos = k; break; }
+        }
+        if (pos < 0) return -1;
+
+        const bool overloaded = is_sync ? (rolling_proc_ms > 16.5) : (rolling_npu_ms > 18.2);
+        if (overloaded) {
+            up_streak_ = 0;
+            if (pos > 0 && (++down_streak_ >= 1)) {
+                down_streak_ = 0;
+                last_step_ms_ = now_ms_val;
+                return ladder[size_t(pos - 1)];
+            }
+            return -1;
+        }
+        down_streak_ = 0;
+
+        if (pos + 1 < int(ladder.size())) {
+            const int nxt_idx = ladder[size_t(pos + 1)];
+            const double g_cur = presets[size_t(cur_idx)].gop;
+            const double g_nxt = presets[size_t(nxt_idx)].gop;
+            const double ratio = (g_cur > 0.0 && g_nxt > 0.0) ? (g_nxt / g_cur) : 1.35;
+            const double proj_npu = rolling_npu_ms * ratio;
+            const double host_overhead = std::max(0.0, rolling_proc_ms - rolling_npu_ms);
+            const bool has_headroom = is_sync ? ((host_overhead + proj_npu) <= 13.8) : (proj_npu <= 15.0);
+            if (has_headroom) {
+                if (++up_streak_ >= 2) {
+                    up_streak_ = 0;
+                    last_step_ms_ = now_ms_val;
+                    return nxt_idx;
+                }
+            } else {
+                up_streak_ = 0;
+            }
+        } else {
+            up_streak_ = 0;
+        }
+        return -1;
+    }
+
+private:
+    double last_step_ms_ = 0.0;
+    double last_eval_ms_ = 0.0;
+    int up_streak_ = 0;
+    int down_streak_ = 0;
 };
 } // namespace overlay_extras

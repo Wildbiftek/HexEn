@@ -1,4 +1,5 @@
 #include <cassert>
+#include <vector>
 #include "slipstream.hpp"
 #include "thermal_pacing.hpp"
 
@@ -9,6 +10,12 @@ static_assert(slipstream::PowerGate::kOnWatts == overlay_extras::PowerBandLimits
 static_assert(slipstream::PowerGate::kCoolSamplesNeeded == overlay_extras::PowerBandLimits::kCoolSamplesNeeded);
 static_assert(slipstream::PowerGate::kMinOnMs == overlay_extras::PowerBandLimits::kMinOnMs);
 static_assert(slipstream::PowerGate::kStaleMs == overlay_extras::PowerBandLimits::kStaleMs);
+
+struct DummyPreset {
+    bool is_2x = false;
+    bool is_tile_ref = false;
+    double gop = 0.0;
+};
 
 int main() {
     using namespace overlay_extras;
@@ -57,5 +64,15 @@ int main() {
     assert(pg.evaluate(1, 43.0, 7000.0, 7100.0, false) == slipstream::PowerGate::Rearm);
     assert(pg.evaluate(1, 41.0, 9000.0, 9100.0, false) == slipstream::PowerGate::Rearm);
     assert(pg.evaluate(1, 41.0, 11000.0, 11100.0, false) == slipstream::PowerGate::Ready);
+
+    // Step 4b: CPU Sync AutoPresetGovernor stays on 1x_384 when processing time is 12 ms
+    // even if wall time including Present/admission wait is 33.3 ms.
+    AutoPresetGovernor ag;
+    std::vector<DummyPreset> ladder{{false, false, 15.0}, {false, false, 24.0}, {false, false, 38.0}};
+    const double proc_ms = sync_processing_ms(1.0, 9.0, 0.5, 1.5); // 12.0 ms
+    assert(proc_ms == 12.0);
+    assert(ag.evaluate(ladder, 1, true, 9.0, proc_ms, 5000.0, true) == -1);
+    // Passing wall time with wait (33.3 ms > 16.5 ms) would falsely downshift to index 0:
+    assert(ag.evaluate(ladder, 1, true, 9.0, 33.3, 10000.0, true) == 0);
     return 0;
 }
