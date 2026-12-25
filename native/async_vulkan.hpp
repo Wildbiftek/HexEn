@@ -6,6 +6,7 @@
 #include <functional>
 #include <vector>
 #include "vk_correction_pacing.hpp"
+#include "vk_ion_ring.hpp"
 
 // Worker-thread only. VK headers and loader stay out of the release build.
 struct AsyncVk {
@@ -152,7 +153,11 @@ struct AsyncVk {
     virtual void clear_ion_lift() {}
     virtual bool ion_lift_active() const { return false; }
     virtual void arm_ion_slot(int /*ion_slot*/, float /*inv_wp*/, float /*style*/, float /*tone*/, float /*structure*/, bool /*custom_cond*/) {}
+    virtual void arm_ion_token(hexen::vk_ion::SlotToken tok, float inv_wp, float style, float tone, float structure, bool custom_cond) {
+        arm_ion_slot(tok.valid() ? tok.slot : -1, inv_wp, style, tone, structure, custom_cond);
+    }
     virtual int completed_ion_slot(int /*capture_slot*/) const { return -1; }
+    virtual hexen::vk_ion::SlotToken completed_ion_token(int /*capture_slot*/) const { return {}; }
     virtual double last_ion_lift_gpu_ms() const { return 0.0; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);

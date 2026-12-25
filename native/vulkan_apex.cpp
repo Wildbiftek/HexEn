@@ -234,8 +234,10 @@ struct ApexRenderer final : AsyncVk {
     LiftPC ionBasePC{};
     bool ionLiftReady = false;
     int armedIonSlot = -1;
+    hexen::vk_ion::SlotToken armedIonToken{};
     LiftPC armedIonPC{};
     std::atomic<int> pickedIonSlot{-1};
+    hexen::vk_ion::SlotToken pickedIonToken{};
     std::atomic<double> lastIonLiftMs{0.0};
 
     struct Slot {
@@ -261,6 +263,7 @@ struct ApexRenderer final : AsyncVk {
         bool hasFlowTs = false;
         bool hasIonLiftTs = false;
         int ionSlot = -1;
+        hexen::vk_ion::SlotToken ionToken{};
         LiftPC ionPC{};
         double uploadCpuMs = 0.0;
         double submitCpuMs = 0.0;
@@ -282,6 +285,7 @@ struct ApexRenderer final : AsyncVk {
     HANDLE obsWakeEvent = nullptr;
     uint64_t obsRequested = 0;
     int obsSlot = -1;
+    hexen::vk_ion::SlotToken obsIonToken{};
     Pickup obsPickup;
     bool obsQuit = false;
     std::atomic<int> obsReadingSlot{-1};
@@ -1765,8 +1769,10 @@ struct ApexRenderer final : AsyncVk {
 
         s.proxyRecorded = false;
         s.ionSlot = armedIonSlot;
+        s.ionToken = armedIonToken;
         s.ionPC = armedIonPC;
         armedIonSlot = -1;
+        armedIonToken = {};
         if (!cfg.single_submit) {
             // Early-proxy submit immediately on dedicated compute (or gfx) queue for lowest NPU offer latency!
             Frame pf{};
@@ -1862,7 +1868,7 @@ struct ApexRenderer final : AsyncVk {
         hasPendingDraw = true;
     }
 
-    void armObserver(int slotIdx, uint64_t ticket, HANDLE wake, Pickup&& pickup) {
+    void armObserver(int slotIdx, uint64_t ticket, hexen::vk_ion::SlotToken ionTok, HANDLE wake, Pickup&& pickup) {
         if (!wake || !ticket) return;
         if (!obsThread.joinable()) {
             DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &obsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
@@ -1871,6 +1877,7 @@ struct ApexRenderer final : AsyncVk {
                 try {
                     for (;;) {
                         int slot = -1;
+                        hexen::vk_ion::SlotToken tok{};
                         Pickup cb;
                         {
                             std::unique_lock<std::mutex> lk(obsMu);
@@ -1878,6 +1885,7 @@ struct ApexRenderer final : AsyncVk {
                             if (obsQuit) return;
                             seen = obsRequested;
                             slot = obsSlot;
+                            tok = obsIonToken;
                             cb = std::move(obsPickup);
                         }
                         VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &seen};
@@ -1891,22 +1899,27 @@ struct ApexRenderer final : AsyncVk {
                                 VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, sl.umaProxy.mem, 0, VK_WHOLE_SIZE};
                                 vkInvalidateMappedMemoryRanges(dev, 1, &mr);
                             }
-                            if (sl.ionSlot >= 0 && sl.ionSlot < ionSlotCount) {
-                                auto& ib = ionOutBufs[size_t(sl.ionSlot)];
+                            const int ionIdx = tok.valid() ? tok.slot : sl.ionSlot;
+                            if (ionIdx >= 0 && ionIdx < ionSlotCount) {
+                                auto& ib = ionOutBufs[size_t(ionIdx)];
                                 if (ib.mem && !ib.hostCoherent) {
                                     VkMappedMemoryRange imr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, ib.mem, 0, VK_WHOLE_SIZE};
                                     vkInvalidateMappedMemoryRanges(dev, 1, &imr);
                                 }
                             }
-                            pickedIonSlot.store(sl.ionSlot, std::memory_order_release);
+                            pickedIonToken = tok;
+                            pickedIonSlot.store(ionIdx, std::memory_order_release);
                             cb(sl.umaProxy.mapped);
                             pickedIonSlot.store(-1, std::memory_order_release);
+                            pickedIonToken = {};
                             obsReadingSlot.store(-1, std::memory_order_release);
                         } else if (obsWakeEvent) {
                             SetEvent(obsWakeEvent);
                         }
                     }
                 } catch (...) {
+                    pickedIonSlot.store(-1, std::memory_order_release);
+                    pickedIonToken = {};
                     obsReadingSlot.store(-1, std::memory_order_release);
                     obsErr = std::current_exception();
                 }
@@ -1916,6 +1929,7 @@ struct ApexRenderer final : AsyncVk {
             std::lock_guard<std::mutex> lk(obsMu);
             if (obsWakeEvent) ResetEvent(obsWakeEvent);
             obsSlot = slotIdx;
+            obsIonToken = ionTok;
             obsPickup = std::move(pickup);
             obsRequested = ticket;
         }
@@ -1928,7 +1942,7 @@ struct ApexRenderer final : AsyncVk {
 
         // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
         if (s.proxyRecorded && wake) {
-            armObserver(curSlot, s.proxyTicket, wake, std::move(pickup));
+            armObserver(curSlot, s.proxyTicket, s.ionToken, wake, std::move(pickup));
         }
 
         // Pace to previous present if FIFO (FIFO_LATEST_READY skips stale backlog automatically!)
@@ -2011,7 +2025,7 @@ struct ApexRenderer final : AsyncVk {
         // In Full-GMEM single-submit mode (--vk-piggyback-proxy), proxyDoneSem is signaled by drawCmd:
         // arm the observer right after submit so Hexagon V81 picks up the proxy + ION lift immediately!
         if (includeProxy && wake) {
-            armObserver(curSlot, s.proxyTicket, wake, std::move(pickup));
+            armObserver(curSlot, s.proxyTicket, s.ionToken, wake, std::move(pickup));
         }
 
         ++presentId;
@@ -2093,6 +2107,11 @@ struct ApexRenderer final : AsyncVk {
         ionLiftReady = false;
         ionSlotCount = 0;
         armedIonSlot = -1;
+        armedIonToken = {};
+        for (auto& s : slots) {
+            s.ionSlot = -1;
+            s.ionToken = {};
+        }
         for (auto& b : ionOutBufs) destroyBuffer(b);
         destroyBuffer(ionNoiseBuf);
         destroyBuffer(ionWeightsBuf);
@@ -2103,9 +2122,11 @@ struct ApexRenderer final : AsyncVk {
     void arm_ion_slot(int ion_slot, float inv_wp, float style, float tone, float structure, bool custom_cond) override {
         if (!ionLiftReady || ion_slot < 0 || ion_slot >= ionSlotCount) {
             armedIonSlot = -1;
+            armedIonToken = {};
             return;
         }
         armedIonSlot = ion_slot;
+        armedIonToken = {};
         armedIonPC = ionBasePC;
         armedIonPC.invWp = inv_wp;
         armedIonPC.style = style;
@@ -2114,10 +2135,28 @@ struct ApexRenderer final : AsyncVk {
         armedIonPC.customCond = custom_cond ? 1 : 0;
     }
 
+    void arm_ion_token(hexen::vk_ion::SlotToken tok, float inv_wp, float style, float tone, float structure, bool custom_cond) override {
+        if (!ionLiftReady || !tok.valid() || tok.slot >= ionSlotCount) {
+            armedIonSlot = -1;
+            armedIonToken = {};
+            return;
+        }
+        arm_ion_slot(tok.slot, inv_wp, style, tone, structure, custom_cond);
+        armedIonToken = tok;
+    }
+
     int completed_ion_slot(int capture_slot) const override {
         if (capture_slot < 0) return pickedIonSlot.load(std::memory_order_acquire);
         if (capture_slot >= 3) return -1;
         return slots[capture_slot].ionSlot;
+    }
+
+    hexen::vk_ion::SlotToken completed_ion_token(int capture_slot) const override {
+        if (capture_slot < 0) {
+            return (pickedIonSlot.load(std::memory_order_acquire) >= 0) ? pickedIonToken : hexen::vk_ion::SlotToken{};
+        }
+        if (capture_slot >= 3) return {};
+        return slots[capture_slot].ionToken;
     }
 
     double last_ion_lift_gpu_ms() const override {

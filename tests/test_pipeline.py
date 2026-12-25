@@ -772,6 +772,9 @@ class PipelineTests(unittest.TestCase):
     def test_thermal_pacing(self):
         self.compile_and_run("thermal_pacing")
 
+    def test_vk_ion_ring(self):
+        self.compile_and_run("vk_ion_ring")
+
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

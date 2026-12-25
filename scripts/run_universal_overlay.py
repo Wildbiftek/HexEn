@@ -191,6 +191,7 @@ SOURCES = [
     NATIVE_DIR / "hybrid_shader.hpp",
     NATIVE_DIR / "live_hybrid.hpp",
     NATIVE_DIR / "async_vulkan.hpp",
+    NATIVE_DIR / "vk_ion_ring.hpp",
     NATIVE_DIR / "vulkan_apex.hpp",
     NATIVE_DIR / "vulkan_apex.cpp",
     NATIVE_DIR / "vk_apex_proxy.comp",
