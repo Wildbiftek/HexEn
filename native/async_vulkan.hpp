@@ -117,6 +117,7 @@ struct AsyncVk {
         double hostCopyMs=0;
         uint64_t opportunities=0, busy=0, timedOut=0, synced=0, clocks=0, clockMiss=0, late=0, semSkipped=0;
         uint64_t proxyPiggybacked=0, proxyEarly=0;
+        uint64_t flowStillTiles=0, flowMovedTiles=0, flowGaveUpTiles=0, flowCatchupTiles=0;
         double waited=0, slept=0, refreshMs=0;
     };
     DirectStats* direct=nullptr;
@@ -167,6 +168,7 @@ struct AsyncVk {
     virtual int completed_ion_slot(int /*capture_slot*/) const { return -1; }
     virtual hexen::vk_ion::SlotToken completed_ion_token(int /*capture_slot*/) const { return {}; }
     virtual double last_ion_lift_gpu_ms() const { return 0.0; }
+    virtual std::array<uint64_t, 4> flow_stats() const { return {0, 0, 0, 0}; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK

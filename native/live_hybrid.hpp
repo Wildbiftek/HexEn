@@ -191,6 +191,8 @@ struct HybridStats {
                 {"vk_direct",{{"fence",vk_direct.fence},{"imports",vk_direct.imports},{"frames",vk_direct.frames},
                               {"released",vk_direct.released},{"waits",vk_direct.waits},
                               {"lanes",vk_direct.lanes},{"switches",vk_direct.switches},{"superseded",vk_direct.superseded},{"peak",vk_direct.peak},{"wait_ms",vk_direct.waitMs},{"sem_skipped",vk_direct.semSkipped},{"proxy_piggybacked",vk_direct.proxyPiggybacked},{"proxy_early",vk_direct.proxyEarly}}},
+                {"vk_flow",{{"still_tiles",vk_direct.flowStillTiles},{"moved_tiles",vk_direct.flowMovedTiles},
+                            {"gave_up_tiles",vk_direct.flowGaveUpTiles},{"catchup_tiles",vk_direct.flowCatchupTiles}}},
                 {"dx12_queue_ms",queue_rows},{"dx12_priority",queue_priority},
                 {"final_draw",{{"standard",final_draw.standard},{"specialized",final_draw.specialized},
                                {"entries",final_draw.entries},{"exits",final_draw.exits}}},
@@ -1454,6 +1456,13 @@ struct LiveHybrid {
         if(last!=sampled_at) vk_input_stamp(worker);
         ++stats.submitted;
         ++stats.vk_frames;
+        if (vk) {
+            const auto fs = vk->flow_stats();
+            stats.vk_direct.flowStillTiles = fs[0];
+            stats.vk_direct.flowMovedTiles = fs[1];
+            stats.vk_direct.flowGaveUpTiles = fs[2];
+            stats.vk_direct.flowCatchupTiles = fs[3];
+        }
         if(!compare_output) return;
         auto actual=static_cast<const __fp16*>(vk->checked_output());
         if(vk->trial.fieldBox){

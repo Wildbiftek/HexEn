@@ -784,6 +784,21 @@ class PipelineTests(unittest.TestCase):
     def test_gpu_antiflicker(self):
         self.compile_and_run("gpu_antiflicker")
 
+    def test_motion_chain_accuracy_smoke(self):
+        if os.name != "nt":
+            self.skipTest("ARM64 NEON motion test")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "motion_chain_accuracy.exe"
+            subprocess.run(
+                [COMPILER, "-std=c++17", "-O2", "-static", "-march=armv8.6-a+fp16+dotprod+i8mm",
+                 "-Inative", "-Inative/third_party", "tests/motion_chain_accuracy.cpp", "-o", exe],
+                cwd=Path(__file__).resolve().parents[1], check=True, timeout=120,
+            )
+            subprocess.run([exe, "--quick", "--threads", "4"], cwd=folder, check=True, timeout=60)
+
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

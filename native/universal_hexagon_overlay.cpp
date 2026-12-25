@@ -5085,11 +5085,23 @@ struct DisplayAlignment {
         Reason reason=Reason::Grid; // A grid switch skips align() altogether.
     };
     std::vector<double> costs;
+    std::vector<double> multilayer_costs;
     uint64_t frames = 0, applied = 0, path_tiles=0, path_guides=0;
+    uint64_t matcher_global = 0, matcher_legacy_local = 0, matcher_multilayer = 0;
+    uint64_t matcher_ambient = 0, matcher_rejected = 0;
+    uint64_t ml_why_continuous = 0, ml_why_parallax = 0, ml_why_lens = 0, ml_why_hold = 0, ml_why_chain = 0;
+    uint64_t ml_tiles_total = 0, ml_tiles_hidden = 0, ml_tiles_weak = 0;
     float smooth_weight = 1.0f;
     int multilayer_hold = 0;
 
-    void reset_stats() { costs.clear(); frames = applied = path_tiles = path_guides = 0; field.clear_path(); field.clear_temporal_coarse(); smooth_weight = 1.0f; multilayer_hold = 0; }
+    void reset_stats() {
+        costs.clear(); multilayer_costs.clear();
+        frames = applied = path_tiles = path_guides = 0;
+        matcher_global = matcher_legacy_local = matcher_multilayer = matcher_ambient = matcher_rejected = 0;
+        ml_why_continuous = ml_why_parallax = ml_why_lens = ml_why_hold = ml_why_chain = 0;
+        ml_tiles_total = ml_tiles_hidden = ml_tiles_weak = 0;
+        field.clear_path(); field.clear_temporal_coarse(); smooth_weight = 1.0f; multilayer_hold = 0;
+    }
 
     Result align(const universal_teacher::UniversalTeacherEngine& engine,
                  const std::vector<float>& ref, const std::vector<float>& edit,
@@ -5128,6 +5140,7 @@ struct DisplayAlignment {
             if (regions) ++regions->phase_fits;
         }
         bool use_multilayer = false;
+        int ml_why = 0; // 1=continuous_recovery, 2=parallax, 3=lens_motion, 4=hold, 5=chain
         if (!result.accept) {
             const size_t expected=size_t(engine.grid_w())*engine.grid_h()*3;
             result.reason=ref.size()!=expected || cur.size()!=expected
@@ -5153,6 +5166,7 @@ struct DisplayAlignment {
                         smooth_weight = std::min(1.0f, std::max(0.90f, smooth_weight + 0.12f));
                         result.weight = smooth_weight;
                         use_multilayer = true;
+                        ml_why = 1;
                     }
                 }
                 if (!use_multilayer) {
@@ -5185,6 +5199,11 @@ struct DisplayAlignment {
         }
         prefer_fresh.store(cuts.observe(result.accept && !result.ambient_only), std::memory_order_relaxed);
         if (!result.accept || !enabled || result.ambient_only) {
+            if (measure) {
+                if (!result.accept) ++matcher_rejected;
+                else if (result.ambient_only) ++matcher_ambient;
+                else ++matcher_global;
+            }
             if (predictor) predictor->clear();
             field.clear_path();
             field.clear_temporal_coarse();
@@ -5219,16 +5238,20 @@ struct DisplayAlignment {
             if (coarse.has_parallax || coarse.has_lens_motion) {
                 use_multilayer = true;
                 multilayer_hold = 6;
+                ml_why = coarse.has_parallax ? 2 : 3;
             } else if (multilayer_hold > 0 && coarse.coherent) {
                 // Smooth 6-frame hysteresis prevents frame-to-frame thrashing between
                 // build_multilayer and LocalMotion::build on borderline strafes/foliage.
                 --multilayer_hold;
                 use_multilayer = true;
+                ml_why = 4;
             } else {
                 multilayer_hold = 0;
             }
         }
+        bool used_multilayer_ok = false;
         if (use_multilayer) {
+            const double t_ml = measure ? now_ms() : 0.0;
             if (field.build_multilayer(ref, result.predicted ? *result.predicted : edit, cur,
                                        engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool)) {
                 result.dx = 0;
@@ -5236,6 +5259,20 @@ struct DisplayAlignment {
                 result.sub_dx = 0.0f;
                 result.sub_dy = 0.0f;
                 result.motion = &field;
+                used_multilayer_ok = true;
+                if (measure) {
+                    const double ml_ms = now_ms() - t_ml;
+                    if (multilayer_costs.size() < 20000) multilayer_costs.push_back(ml_ms);
+                    ++matcher_multilayer;
+                    if (ml_why == 1) ++ml_why_continuous;
+                    else if (ml_why == 2) ++ml_why_parallax;
+                    else if (ml_why == 3) ++ml_why_lens;
+                    else if (ml_why == 4) ++ml_why_hold;
+                    else if (ml_why == 5) ++ml_why_chain;
+                    ml_tiles_total += field.last_total_tiles();
+                    ml_tiles_hidden += field.last_hidden_tiles();
+                    ml_tiles_weak += field.last_weak_tiles();
+                }
             }
         } else {
             hexen::camera::Estimate rotation;
@@ -5251,6 +5288,10 @@ struct DisplayAlignment {
                 result.motion = &field;
         }
         if (measure) {
+            if (!used_multilayer_ok) {
+                if (result.motion) ++matcher_legacy_local;
+                else ++matcher_global;
+            }
             result.local_ms = now_ms() - t;
             ++frames;
             if (result.motion) ++applied;
@@ -5764,6 +5805,29 @@ struct AsyncTeacherRunner {
             {"source_motion_guides",alignment.path_guides},{"source_motion_tiles",alignment.path_tiles},
             {"local_motion_ms_median", percentile(alignment.costs, 0.50)},
             {"local_motion_ms_p95", percentile(alignment.costs, 0.95)},
+            {"motion_telemetry", {
+                {"matcher_frames", {
+                    {"global_only", alignment.matcher_global},
+                    {"legacy_local", alignment.matcher_legacy_local},
+                    {"multilayer", alignment.matcher_multilayer},
+                    {"ambient_only", alignment.matcher_ambient},
+                    {"rejected", alignment.matcher_rejected},
+                }},
+                {"multilayer_trigger", {
+                    {"continuous_recovery", alignment.ml_why_continuous},
+                    {"parallax", alignment.ml_why_parallax},
+                    {"lens_motion", alignment.ml_why_lens},
+                    {"hold_hysteresis", alignment.ml_why_hold},
+                    {"chain_trigger", alignment.ml_why_chain},
+                }},
+                {"multilayer_ms_p50", percentile(alignment.multilayer_costs, 0.50)},
+                {"multilayer_ms_p95", percentile(alignment.multilayer_costs, 0.95)},
+                {"multilayer_tiles", {
+                    {"total", alignment.ml_tiles_total},
+                    {"hidden", alignment.ml_tiles_hidden},
+                    {"weak", alignment.ml_tiles_weak},
+                }},
+            }},
             {"input_history",history_stats},
             {"pair_waits", pair_n}, {"pair_hits", newer_n}, {"pair_wait_ms", held_ms},
             {"pickup_ms_med", percentile(pickup, 0.5)}, {"pickup_ms_p95", percentile(pickup, 0.95)},

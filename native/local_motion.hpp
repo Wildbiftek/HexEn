@@ -282,6 +282,7 @@ class LocalMotion {
     double prev_key_ms_ = 0.0, prev_target_ms_ = 0.0;
     LensModel lens_{};
     std::vector<FlowCell> flow2_, flow1_, bwd1_, flow0_;
+    uint64_t last_hidden_tiles_ = 0, last_weak_tiles_ = 0, last_total_tiles_ = 0;
 
     static uint64_t hash_proxy(const float* src, int w, int h) {
         const size_t n = size_t(w) * size_t(h) * 3;
@@ -1417,6 +1418,12 @@ public:
             }
         }
         flow0_.swap(clean0);
+        last_hidden_tiles_ = last_weak_tiles_ = 0;
+        last_total_tiles_ = uint64_t(flow0_.size());
+        for (const auto& fv : flow0_) {
+            if (fv.occluded) ++last_hidden_tiles_;
+            else if (fv.state != 1) ++last_weak_tiles_;
+        }
 
         // --- Stage E: Smooth Same-Layer Bilinear Warp + 5-Tap Census+RGB Silhouette Selector ---
         const uint8_t* c_cen = cl0.census.data();
@@ -1628,6 +1635,9 @@ public:
     }
     int blocks() const { return blocks_; }
     int traced() const { return traced_; }
+    uint64_t last_hidden_tiles() const { return last_hidden_tiles_; }
+    uint64_t last_weak_tiles() const { return last_weak_tiles_; }
+    uint64_t last_total_tiles() const { return last_total_tiles_; }
     const LensModel& last_lens() const { return lens_; }
     void clear_temporal_coarse() {
         prev_coarse_.clear();

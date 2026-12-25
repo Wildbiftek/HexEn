@@ -277,6 +277,7 @@ struct ApexRenderer final : AsyncVk {
     uint64_t pendingVersion = 0;
     bool hasPendingDraw = false;
     BufferObj verifyReadback;
+    BufferObj flowStatsBuf;
     std::vector<uint8_t> verifyHostBuf;
 
     // Async proxy observer thread (wakes Hexagon V81 immediately when proxy timeline completes)
@@ -885,13 +886,15 @@ struct ApexRenderer final : AsyncVk {
             VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet fw[3]{
+            VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
+            VkWriteDescriptorSet fw[4]{
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiInfo, nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwInfo, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stInfo, nullptr},
             };
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipe);
-            vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 3, fw);
+            vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 4, fw);
             vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
             if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
             vkCmdDispatch(cmd, (flowW + 7) / 8, (flowH + 7) / 8, 1);
@@ -1503,12 +1506,13 @@ struct ApexRenderer final : AsyncVk {
         }
 
         // Flow compute pipeline
-        VkDescriptorSetLayoutBinding flowB[3]{
+        VkDescriptorSetLayoutBinding flowB[4]{
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        makePushLayout(flowB, 3, VK_SHADER_STAGE_COMPUTE_BIT, flowSetLayout, flowPipeLayout);
+        makePushLayout(flowB, 4, VK_SHADER_STAGE_COMPUTE_BIT, flowSetLayout, flowPipeLayout);
 
         // Fragment reconstruct pipeline (VK_KHR_dynamic_rendering)
         VkDescriptorSetLayoutBinding drawB[5]{
@@ -1651,6 +1655,9 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkCreateSemaphore(dev, &smci, nullptr, &s.imageAvail), "vkCreateSemaphore(avail)");
         }
 
+        flowStatsBuf = makeBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
+        if (flowStatsBuf.mapped) std::memset(flowStatsBuf.mapped, 0, 16);
+
         if (verifyMode) {
             const VkDeviceSize rbBytes = VkDeviceSize(width) * VkDeviceSize(height) * (cfg.hdr ? 8u : 4u);
             verifyReadback = makeBuffer(rbBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
@@ -1684,6 +1691,7 @@ struct ApexRenderer final : AsyncVk {
         if (dev) {
             vkDeviceWaitIdle(dev);
             clear_ion_lift();
+            destroyBuffer(flowStatsBuf);
             destroyBuffer(verifyReadback);
             for (auto& s : slots) {
                 if (s.leaseRelease) s.leaseRelease();
@@ -2115,6 +2123,17 @@ struct ApexRenderer final : AsyncVk {
 
     const void* checked_box_grid() override {
         return completed(curSlot);
+    }
+
+    std::array<uint64_t, 4> flow_stats() const override {
+        if (!flowStatsBuf.mapped) return {0, 0, 0, 0};
+        if (flowStatsBuf.hostCached && !flowStatsBuf.hostCoherent) {
+            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, flowStatsBuf.mem, 0, VK_WHOLE_SIZE};
+            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+        }
+        uint32_t raw[4]{};
+        std::memcpy(raw, flowStatsBuf.mapped, sizeof(raw));
+        return {uint64_t(raw[0]), uint64_t(raw[1]), uint64_t(raw[2]), uint64_t(raw[3])};
     }
 
     bool configure_ion_lift(const IonLiftSpec& spec) override {
