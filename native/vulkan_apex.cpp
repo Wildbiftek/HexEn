@@ -21,6 +21,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 
 #include "vulkan_apex.hpp"
+#include "vk_recovery.hpp"
 #include <dxgi1_4.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -1754,7 +1755,53 @@ struct ApexRenderer final : AsyncVk {
         if (obsErr) std::rethrow_exception(obsErr);
         curSlot = (curSlot + 1) % 3;
         auto& s = slots[curSlot];
-        vk_check(vkWaitForFences(dev, 1, &s.drawFence, VK_TRUE, 250000000), "vkWaitForFences(slot)");
+        if (injectFault && injectFault(2)) {
+            if (stallCallback) stallCallback(true);
+            throw std::runtime_error("vkWaitForFences(slot) failed (VK_ERROR_DEVICE_LOST / vk_injected_device_lost)");
+        }
+        const bool inj_timeout = injectFault && injectFault(1);
+        VkResult lastFenceRes = VK_SUCCESS;
+        hexen::resilience::VkFenceStallConfig stallCfg{};
+        stallCfg.step_timeout_ns = stallStepNs > 0 ? stallStepNs : 100000000ull;
+        stallCfg.hide_after_ms = stallHideMs > 0.0 ? stallHideMs : 250.0;
+        stallCfg.fault_after_ms = stallFaultMs > 0.0 ? stallFaultMs : 2000.0;
+        double stalledMs = 0.0;
+        const auto waitOutcome = hexen::resilience::wait_fence_with_stall_policy(
+            [&](uint64_t stepNs) -> int {
+                if (inj_timeout) {
+                    const DWORD sl = DWORD(std::clamp<uint64_t>(stepNs / 1000000ull, 5ull, 50ull));
+                    Sleep(sl);
+                    lastFenceRes = VK_TIMEOUT;
+                    return 1;
+                }
+                lastFenceRes = vkWaitForFences(dev, 1, &s.drawFence, VK_TRUE, stepNs);
+                if (lastFenceRes == VK_SUCCESS) return 0;
+                if (lastFenceRes == VK_TIMEOUT) return 1;
+                return -1;
+            },
+            [this]() { return nowMs(); },
+            [&](bool hide) {
+                if (stallCallback) stallCallback(hide);
+            },
+            [&]() { return stopRequested ? stopRequested() : false; },
+            stallCfg,
+            &stalledMs);
+        if (waitOutcome == hexen::resilience::VkFenceWaitOutcome::Aborted) return -1;
+        if (waitOutcome == hexen::resilience::VkFenceWaitOutcome::StalledTimeout) {
+            if (direct) ++direct->timedOut;
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "Vulkan fence wait stalled %.0fms > %.0fms (VK_TIMEOUT%s)",
+                          stalledMs, stallCfg.fault_after_ms,
+                          inj_timeout ? " / vk_injected_timeout" : "");
+            throw std::runtime_error(msg);
+        }
+        if (waitOutcome == hexen::resilience::VkFenceWaitOutcome::DeviceError) {
+            vk_check(lastFenceRes, "vkWaitForFences(slot)");
+        }
+        if (stalledMs >= stallCfg.hide_after_ms && direct) {
+            ++direct->timedOut;
+        }
         harvestTimestamps(curSlot);
         while (obsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
         if (s.leaseRelease) { s.leaseRelease(); s.leaseRelease = nullptr; }
@@ -1938,6 +1985,10 @@ struct ApexRenderer final : AsyncVk {
 
     bool present(HANDLE wake, Pickup pickup, Select select, Pacing*, bool) override {
         if (!hasPendingDraw) return false;
+        if (injectFault && injectFault(3)) {
+            hasPendingDraw = false;
+            return false;
+        }
         auto& s = slots[curSlot];
 
         // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
@@ -1958,6 +2009,10 @@ struct ApexRenderer final : AsyncVk {
 
         uint32_t imgIdx = 0;
         VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
+        if (acq == VK_ERROR_DEVICE_LOST) {
+            hasPendingDraw = false;
+            throw std::runtime_error("vkAcquireNextImageKHR failed (VK_ERROR_DEVICE_LOST)");
+        }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
 
         // Allow late selection of the freshest NPU correction right after WSI admission!
@@ -2041,6 +2096,9 @@ struct ApexRenderer final : AsyncVk {
         pi.pImageIndices = &imgIdx;
         VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
         hasPendingDraw = false;
+        if (pr == VK_ERROR_DEVICE_LOST) {
+            throw std::runtime_error("vkQueuePresentKHR failed (VK_ERROR_DEVICE_LOST)");
+        }
         return pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR;
     }
 

@@ -57,6 +57,14 @@ struct AsyncVk {
     std::function<bool()> proxyNeeded;
     bool predictPresent=false;
     std::function<bool(double&,double&)> refreshClock;
+    // Stall hide/show hook (true = hide overlay during transient GPU stall, false = recovered).
+    std::function<void(bool)> stallCallback;
+    std::function<bool()> stopRequested;
+    // Optional lab/test fault hook (1=fence_timeout, 2=device_lost, 3=present_fail).
+    std::function<bool(int)> injectFault;
+    double stallHideMs = 250.0;
+    double stallFaultMs = 2000.0;
+    uint64_t stallStepNs = 100000000ull;
     struct DirectStats {
         uint64_t warpCopies=0,warpStarts=0,warpBusy=0,warpLate=0,warpStatic=0,warpSkipped=0,warpSource=0;
         // Real source ordinal, GPU ms, changed fraction, lead, fill API QPC begin/end.

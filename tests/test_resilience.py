@@ -128,6 +128,40 @@ class ResilienceAuditTests(unittest.TestCase):
     def test_overlap_recovery_cpp(self) -> None:
         self._compile_and_run_cpp("overlap_recovery")
 
+    def test_vk_recovery_cpp(self) -> None:
+        self._compile_and_run_cpp("vk_recovery")
+
+    def test_overlay_verify_vk_recovery(self) -> None:
+        exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"
+        model_dir = ROOT / "models" / "dlss5_presetb_unified"
+        if not exe.is_file():
+            self.skipTest("Overlay executable not built")
+        from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
+        sdk, _ = resolve_runtime_sdk()
+        env = sdk_htp_environment(sdk) if sdk else None
+        with tempfile.TemporaryDirectory() as folder:
+            out_json = Path(folder) / "vk_rec.json"
+            cmd = [str(exe), "--verify-vk-recovery", str(out_json)]
+            if (model_dir / "unified_manifest.json").is_file():
+                cmd = [str(exe), "--config", str(model_dir), "--verify-vk-recovery", str(out_json)]
+            proc = subprocess.run(
+                cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=True, timeout=120,
+            )
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(rep["ok"], msg=proc.stdout)
+            self.assertTrue(rep["timeout_hid_overlay"])
+            self.assertTrue(rep["timeout_faulted"])
+            self.assertTrue(rep["timeout_kept_dx12_clean"])
+            self.assertTrue(rep["device_lost_faulted"])
+            self.assertTrue(rep["device_lost_settled_after3"])
+            self.assertTrue(rep["present_fail_bounded3"])
+            self.assertEqual(rep["present_delays_ms"], [150, 400, 1000])
+            self.assertTrue(rep["preset_change_fault_recovered"])
+            self.assertTrue(rep["npu_fault_did_not_blame_vk"])
+            self.assertTrue(rep["npu_rebuild_concurrent_vk_recovered"])
+            self.assertTrue(rep["unlock_cleared_vk"])
+            self.assertTrue(rep["resume_cleared_vk"])
+
     def test_overlay_verify_overlap_recovery(self) -> None:
         exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"
         if not exe.is_file():

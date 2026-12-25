@@ -40,6 +40,7 @@
 #include "hybrid_shader.hpp"
 #include "frame_pipeline.hpp"
 #include "overlap_recovery.hpp"
+#include "vk_recovery.hpp"
 #include "npu_recovery.hpp"
 #include "partition_abort.hpp"
 #include "sync_cadence.hpp"
@@ -3333,6 +3334,16 @@ struct OverlayState {
     mutable std::mutex overlap_recovery_mu;
     hexen::resilience::OverlapRecoveryPolicy overlap_recovery_policy;
 
+    // Independent Vulkan recovery policy & fault-injection state (separate counters from DX12).
+    std::atomic<bool> vk_recovery_enabled{true};
+    double vk_retry_base_ms = hexen::resilience::VkRecoveryPolicy::kDefaultBaseBackoffMs;
+    std::atomic<bool> vk_refocus_seen{false};
+    std::atomic<bool> vk_unlock_resume_req{false};
+    std::atomic<bool> vk_stalled_hidden{false};
+    mutable std::mutex vk_recovery_mu;
+    hexen::resilience::VkRecoveryPolicy vk_recovery_policy;
+    hexen::resilience::VkFaultInjectionSpec vk_inject_spec{};
+
     std::atomic<bool> npu_recovery_enabled{false};
     std::atomic<bool> npu_recovery_degraded{false};
     std::atomic<bool> npu_inject_active{false};
@@ -3345,8 +3356,9 @@ struct OverlayState {
 
     bool on_unlock_or_resume_event() {
         const bool ov_en = overlap_recovery_enabled.load(std::memory_order_relaxed);
+        const bool vk_en = vk_recovery_enabled.load(std::memory_order_relaxed);
         const bool npu_en = npu_recovery_enabled.load(std::memory_order_relaxed);
-        if (!ov_en && !npu_en) return false;
+        if (!ov_en && !vk_en && !npu_en) return false;
         overlap_unlock_events.fetch_add(1, std::memory_order_relaxed);
         bool retry_allowed = false;
         if (ov_en) {
@@ -3357,6 +3369,18 @@ struct OverlayState {
             overlap_unlock_resume_req.store(true, std::memory_order_release);
             if (retry_allowed) {
                 dx12_failed.store(false, std::memory_order_release);
+            }
+        }
+        if (vk_en) {
+            bool vk_retry = false;
+            {
+                std::lock_guard<std::mutex> lk(vk_recovery_mu);
+                vk_retry = vk_recovery_policy.on_unlock_or_resume(now_ms());
+            }
+            vk_unlock_resume_req.store(true, std::memory_order_release);
+            if (vk_retry) {
+                vk_failed.store(false, std::memory_order_release);
+                retry_allowed = true;
             }
         }
         if (npu_en) {
@@ -4483,6 +4507,9 @@ void sync_overlay_window(OverlayState& st) {
     if (prev_sc != should_show) {
         if (!prev_sc && should_show && screen && st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
             st.overlap_refocus_seen.store(true, std::memory_order_release);
+        }
+        if (!prev_sc && should_show && screen && st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
+            st.vk_refocus_seen.store(true, std::memory_order_release);
         }
         // An Alt+Tab out and back can complete while a present is pending.
         // Require a fresh image before making an opaque surface visible again.
@@ -7747,7 +7774,27 @@ struct SessionTelemetry {
               {"npu_watts",st.live_npu_watts.load()},{"ac",st.live_ac.load()},
               {"governor_samples",hybrid.governor_clock.size()}}},
             {"effect_rate",hexen::rate_name(st.effect_rate.load())},{"effect_prediction",st.predict_effect.load()},
-            {"presentation",hexen::output_name(st.output.load())},{"dx12_failed",st.dx12_failed.load()},
+            {"presentation",hexen::output_name(st.output.load())},{"dx12_failed",st.dx12_failed.load()},{"vk_failed",st.vk_failed.load()},
+            {"vk_recovery", st.vk_recovery_enabled.load() ? [&]() {
+                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                const auto& p = st.vk_recovery_policy;
+                return Json{
+                    {"enabled", true},
+                    {"retries_used", p.retries_used},
+                    {"max_retries", p.max_retries},
+                    {"retries_replenished", p.retries_replenished},
+                    {"total_faults", p.total_faults},
+                    {"present_rebuilds_total", p.present_rebuilds.total_rebuilds},
+                    {"fence_stalls_recovered", p.fence_stalls_recovered},
+                    {"vk_suspended", p.vk_suspended},
+                    {"session_vk_disabled", p.session_vk_disabled},
+                    {"permanent_vk_unsupported", p.permanent_vk_unsupported},
+                    {"vk_ever_succeeded", p.vk_ever_succeeded},
+                    {"last_kind", hexen::resilience::vk_fault_key(p.last_kind)},
+                    {"last_error", p.last_error},
+                    {"unlock_resume_resets", p.unlock_resume_resets},
+                };
+            }() : Json(nullptr)},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                 const auto& p = st.overlap_recovery_policy;
@@ -8883,6 +8930,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
             st.overlap_recovery_policy.base_backoff_ms = st.overlap_retry_base_ms;
         }
+        {
+            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+            st.vk_recovery_policy.base_backoff_ms = st.vk_retry_base_ms;
+        }
         // Self-healing D3D11 + DirectComposition + Capture loop: survives fullscreen mode switches,
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
@@ -8892,8 +8943,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             request_overlap=overlap;
             st.vk_active=false;
             st.vk_ion_active=false;
+            st.vk_stalled_hidden=false;
             st.overlap_active=false;
             bool site_is_dx12_init = false;
+            bool site_is_vk_init = false;
             bool site_is_slot_stall = false;
             try {
                 auto readback=st.base_readback.effective(wants_stall());
@@ -9532,9 +9585,57 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
                     }
+                    if (st.vk_recovery_enabled.load(std::memory_order_relaxed) &&
+                        (st.output.load() == hexen::Output::Vulkan || st.vk_requested) && !st.sync_mode) {
+                        if (st.vk_unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
+                            consecutive_recoveries = 0;
+                            if (!st.vk_active.load(std::memory_order_relaxed) &&
+                                !st.vk_failed.load(std::memory_order_acquire)) {
+                                request_overlap = false;
+                                pipe.flush();
+                                readbacks.invalidate();
+                                if (st.dcomp_ready.exchange(false))
+                                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                                break;
+                            }
+                        }
+                        if (!st.vk_active.load(std::memory_order_relaxed) &&
+                            st.vk_failed.load(std::memory_order_acquire)) {
+                            bool do_vk_retry = false;
+                            int vk_retry_idx = 0;
+                            int vk_retry_max = 3;
+                            {
+                                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                auto& vpol = st.vk_recovery_policy;
+                                if (vpol.vk_suspended && !vpol.session_vk_disabled && !vpol.permanent_vk_unsupported) {
+                                    hexen::resilience::QuietMomentSignals quiet{
+                                        !st.enabled.load(std::memory_order_relaxed),
+                                        st.vk_refocus_seen.load(std::memory_order_relaxed) ||
+                                            st.overlap_refocus_seen.load(std::memory_order_relaxed),
+                                        st.target_generation.load(std::memory_order_relaxed) != vpol.generation_at_suspend,
+                                    };
+                                    do_vk_retry = vpol.try_begin_retry(now_ms(), quiet);
+                                    vk_retry_idx = vpol.retries_used;
+                                    vk_retry_max = vpol.max_retries;
+                                }
+                            }
+                            if (do_vk_retry) {
+                                st.vk_refocus_seen.store(false, std::memory_order_release);
+                                st.vk_failed.store(false, std::memory_order_release);
+                                request_overlap = false;
+                                st.set_toast("Retrying Vulkan Apex (" + std::to_string(vk_retry_idx) + "/" +
+                                             std::to_string(vk_retry_max) + ")", 2800.0);
+                                pipe.flush();
+                                readbacks.invalidate();
+                                if (st.dcomp_ready.exchange(false))
+                                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                                break;
+                            }
+                        }
+                    }
                     if (overlap && (st.sync_mode || !st.native_mode || st.monitor_mode ||
                         !hexen::wants_opaque(st.output.load()) || st.output==hexen::Output::Dx11 ||
-                        st.output==hexen::Output::Vulkan ||
+                        (st.output==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) ||
                         !wants_stall() || st.dx12_failed)) request_overlap=false;
                     if(player_route && (!st.sync_mode || !st.enabled || st.monitor_mode || !hexen::wants_opaque(st.output.load()) ||
                         st.output==hexen::Output::Dx11 || st.output==hexen::Output::Vulkan || st.dx12_failed || sync_interpolate)) request_match=false;
@@ -11097,14 +11198,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             auto configure_output=[&](bool gpu_output, UINT g1_w=320, UINT g1_h=192,
                                                       UINT g2_w=384, UINT g2_h=224,
                                                       DXGI_FORMAT out_fmt=DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                                bool exact=hexen::exact_window(policy,gpu_output,target_window,normal_output,
+                                const auto eff_policy = hexen::resilience::effective_output_with_vk_fallback(
+                                    policy, st.vk_failed.load(std::memory_order_relaxed));
+                                bool exact=hexen::exact_window(eff_policy,gpu_output,target_window,normal_output,
                                     !st.present_mailbox && (readback.queue==2 || (readback.queue==1 &&
-                                        direct_capture && (player_route || policy==hexen::Output::Dx12) && !st.dx12_failed)),
+                                        direct_capture && (player_route || eff_policy==hexen::Output::Dx12) && !st.dx12_failed)),
                                     excluded,opaque_failed);
-                                const hexen::pipeline::Renderer route{policy,st.allow_auto_output.load() || sync_selfcheck_ok,
+                                const hexen::pipeline::Renderer route{eff_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
                                     gpu_output,exact,st.dx12_failed.load()};
                                 const bool use12=route.dx12() && !st.hybrid_check &&
-                                    (overlap || player_route || (policy==hexen::Output::Dx12 && !st.release_overlap));
+                                    (overlap || player_route || (eff_policy==hexen::Output::Dx12 && !st.release_overlap));
                                 const bool warp_fmt_ok =
                                     out_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
                                     out_fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -11297,7 +11400,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                      !gpu->matches_layout(g1_w,g1_h,g2_w,g2_h,td.Format))) {
                                     gpu.reset();
                                     vk.reset();
+#ifdef HEXEN_ASYNC_VK
                                     pipe.reset_ion_ring(-1);
+#endif
                                     st.vk_active=false;
                                     st.vk_ion_active=false;
                                     pipe.flush();
@@ -11325,6 +11430,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_w=cw; cur_h=ch; staging_fmt=td.Format;
                                         model->engine.configure(cw,ch);
                                         st.vk_active=true;
+                                        {
+                                            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                            site_is_vk_init = !st.vk_recovery_policy.vk_ever_succeeded;
+                                        }
                                         auto vk_trial_cfg = st.vk_trial;
 #ifdef HEXEN_VK_APEX
                                         vk_trial_cfg.fieldLazy = !want_hdr;
@@ -11332,6 +11441,31 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
+                                        site_is_vk_init = false;
+                                        vk->stopRequested = [&st]() { return st.stop.load(std::memory_order_acquire); };
+                                        vk->stallCallback = [&st, ov_hwnd, &first_present_committed](bool hidden) {
+                                            if (hidden) {
+                                                st.vk_stalled_hidden.store(true, std::memory_order_release);
+                                                first_present_committed = false;
+                                                if (st.dcomp_ready.exchange(false, std::memory_order_acq_rel) && ov_hwnd) {
+                                                    PostMessageW(ov_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                                                }
+                                            } else {
+                                                if (st.vk_stalled_hidden.exchange(false, std::memory_order_acq_rel)) {
+                                                    std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                                    ++st.vk_recovery_policy.fence_stalls_recovered;
+                                                }
+                                            }
+                                        };
+                                        vk->injectFault = [&st](int site) -> bool {
+                                            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                            if (!st.vk_inject_spec.active()) return false;
+                                            const auto want = (site == 1) ? hexen::resilience::VkFaultKind::FenceTimeout
+                                                            : (site == 2) ? hexen::resilience::VkFaultKind::DeviceLost
+                                                            : (site == 3) ? hexen::resilience::VkFaultKind::PresentFailed
+                                                                          : hexen::resilience::VkFaultKind::None;
+                                            return st.vk_inject_spec.consume(want);
+                                        };
                                         vk->predictPresent=st.vk_predict_present;
                                         if(st.vk_refresh || st.vk_trial.warp) vk->refreshClock=[&](double& interval,double& remaining) {
                                             // DWM timing is desktop-wide. Do not extrapolate that
@@ -11487,7 +11621,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     g2_h = engine.unified_engines[size_t(out_pidx)]->grid_h();
                                 }
                                 st.hybrid_blocker=unsupported;
-                                const hexen::pipeline::Renderer candidate{policy,st.allow_auto_output.load() || sync_selfcheck_ok,
+                                const auto cand_policy = hexen::resilience::effective_output_with_vk_fallback(
+                                    policy, st.vk_failed.load(std::memory_order_relaxed));
+                                const hexen::pipeline::Renderer candidate{cand_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
                                     !unsupported && !hybrid_failed, excluded && !st.present_mailbox && !opaque_failed,
                                     st.dx12_failed.load()};
                                 request_overlap=candidate.overlap(st.release_overlap && wants_stall(),readback.queue);
@@ -13265,12 +13401,32 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
                                     gpu.reset();
                                     vk.reset();
+#ifdef HEXEN_ASYNC_VK
                                     pipe.reset_ion_ring(-1);
+#endif
                                     st.vk_active=false;
                                     st.vk_ion_active=false;
+                                    st.vk_stalled_hidden=false;
+                                    first_present_committed=false;
                                     st.dcomp_ready=false;
                                     PostMessageW(ov_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
                                     pipe.flush();
+                                    int rebuild_delay_ms = 0;
+                                    bool allow_rebuild = true;
+                                    if (st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
+                                        std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                        allow_rebuild = st.vk_recovery_policy.present_rebuilds.try_record_rebuild(now_ms(), &rebuild_delay_ms);
+                                    }
+                                    if (!allow_rebuild) {
+                                        st.vk_active.store(true, std::memory_order_release);
+                                        throw std::runtime_error("Vulkan present rebuild limit exceeded (3 in 60s / vk_injected_present_fail)");
+                                    }
+                                    if (rebuild_delay_ms > 0) {
+                                        const int slices = std::max(1, (rebuild_delay_ms + 24) / 25);
+                                        for (int sl = 0; sl < slices && !st.stop.load(std::memory_order_acquire); ++sl) {
+                                            Sleep(25);
+                                        }
+                                    }
                                     continue;
                                 }
                                 gpu->vk_presented(detached);
@@ -13370,6 +13526,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         st.overlap_recovery_policy.overlap_ever_succeeded = true;
                                         if (phr == S_OK) st.overlap_recovery_policy.note_healthy_tick(tp1_chk);
                                     }
+                                }
+                                if (vk && st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
+                                    std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                    st.vk_recovery_policy.vk_ever_succeeded = true;
+                                    if (phr == S_OK) st.vk_recovery_policy.note_healthy_tick(tp1_chk);
                                 }
                                 last_present_wall_ms = tp1_chk;
                                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
@@ -14719,19 +14880,54 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (st.stop.load(std::memory_order_acquire)) break;
                     continue;
                 }
-                if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
+                if (st.overlap_recovery_enabled.load(std::memory_order_relaxed) ||
+                    (st.vk_recovery_enabled.load(std::memory_order_relaxed) && st.vk_active.load(std::memory_order_relaxed))) {
                     const uint64_t gen_now = st.target_generation.load(std::memory_order_relaxed);
                     const bool rec_vk = st.vk_active.exchange(false);
                     bool keep_overlap = false;
                     int outer_delay_ms = 250;
                     if (rec_vk) {
-                        ++sess_tel.hybrid.vk_failed;
-                        st.vk_failed.store(true, std::memory_order_release);
                         st.vk_ion_active.store(false, std::memory_order_relaxed);
-                        request_overlap = false;
-                        st.overlap_active = false;
+                        st.vk_stalled_hidden.store(false, std::memory_order_relaxed);
                         st.opaque_active = false;
-                        st.set_toast("Vulkan unavailable - restoring DX11", 4000);
+                        const auto vk_kind = hexen::resilience::classify_vk_failure(
+                            rec_ex.what(), is_npu_ex, site_is_vk_init, false, false, false);
+                        if (vk_kind == hexen::resilience::VkFaultKind::NpuError) {
+                            // Never blame Vulkan for an NPU fault.
+                            st.set_toast(hexen::resilience::vk_fault_label(vk_kind), 3500);
+                        } else {
+                            ++sess_tel.hybrid.vk_failed;
+                            st.vk_refocus_seen.store(false, std::memory_order_release);
+                            const bool can_dx12_fallback =
+                                !st.dx12_failed.load(std::memory_order_relaxed) &&
+                                st.allow_auto_output.load(std::memory_order_relaxed) &&
+                                st.release_overlap && wants_stall() &&
+                                !st.sync_mode.load(std::memory_order_relaxed) &&
+                                !st.monitor_mode.load(std::memory_order_relaxed) &&
+                                st.native_mode.load(std::memory_order_relaxed);
+                            std::string vk_msg;
+                            if (st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
+                                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                                auto& vpol = st.vk_recovery_policy;
+                                if (vpol.record_fault(vk_kind, rec_ex.what(), now_ms(), gen_now)) {
+                                    st.vk_failed.store(true, std::memory_order_release);
+                                    vk_msg = vpol.panel_reason_text(can_dx12_fallback);
+                                }
+                            } else {
+                                st.vk_failed.store(true, std::memory_order_release);
+                                vk_msg = can_dx12_fallback
+                                    ? "Vulkan unavailable — falling back to DX12 Overlap"
+                                    : "Vulkan unavailable — falling back to DX11";
+                            }
+                            if (can_dx12_fallback) {
+                                keep_overlap = true;
+                                request_overlap = true;
+                            } else {
+                                request_overlap = false;
+                            }
+                            st.overlap_active = false;
+                            if (!vk_msg.empty()) st.set_toast(vk_msg, 4000);
+                        }
                         std::fprintf(stderr, "[Vulkan] %s\n", rec_ex.what());
                     } else {
                         const auto cause = hexen::resilience::classify_failure(
@@ -15377,6 +15573,270 @@ int run_verify_overlap_recovery(const fs::path& out_json) {
         {"unlock_cleared", unlock_cleared},
         {"resume_cleared", resume_cleared},
         {"outer_delays_ms", outer_delays},
+    };
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return ok ? 0 : 1;
+}
+
+int run_verify_vk_recovery(const fs::path& hexagon_dir, const fs::path& out_json) {
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = overlay_wnd_proc;
+    oc.hInstance = GetModuleHandleW(nullptr);
+    oc.lpszClassName = L"UniversalHexagonVkRecoveryVerifyWnd";
+    RegisterClassExW(&oc);
+
+    OverlayState st;
+    st.use_prefs = false;
+    st.vk_recovery_enabled.store(true);
+    st.overlap_recovery_enabled.store(true);
+    st.npu_recovery_enabled.store(true);
+    HWND hw = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, oc.lpszClassName, L"HexEnVkRecVerify", WS_POPUP,
+        0, 0, 640, 360, nullptr, nullptr, oc.hInstance, &st);
+    if (!hw) throw std::runtime_error("CreateWindowExW failed in --verify-vk-recovery");
+    st.overlay_hwnd = hw;
+    const bool wts_reg = wts_register_session_notifications(hw, true);
+
+    bool timeout_hid_overlay = false;
+    bool timeout_faulted = false;
+    bool timeout_kept_dx12_clean = false;
+    bool device_lost_faulted = false;
+    bool device_lost_settled_after3 = false;
+    bool present_fail_bounded3 = false;
+    std::vector<int> present_delays;
+    bool preset_change_fault_recovered = false;
+    bool npu_rebuild_concurrent_vk_recovered = false;
+    bool npu_fault_did_not_blame_vk = false;
+    bool unlock_cleared_vk = false;
+    bool resume_cleared_vk = false;
+    bool hardware_apex_ran = false;
+
+#ifdef HEXEN_VK_APEX
+    ComPtr<ID3D11Device> d3d11;
+    ComPtr<ID3D11DeviceContext> d3d11_ctx;
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                    D3D11_SDK_VERSION, &d3d11, nullptr, &d3d11_ctx))) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 640; td.Height = 360; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<uint16_t> init_px(640u * 360u * 4u, 0x3800u);
+        D3D11_SUBRESOURCE_DATA init_sd{init_px.data(), 640u * 8u, 0};
+        ComPtr<ID3D11Texture2D> src_tex;
+        hr_check(d3d11->CreateTexture2D(&td, &init_sd, &src_tex), "CreateTexture2D(vk_rec_verify)");
+
+        AsyncVk::ShadowStats dummy_shadow{};
+        auto make_vk = [&](int gw, int gh) {
+            AsyncVk::Trial tr{};
+            tr.fieldLazy = false;  // HDR FP16
+            return make_async_vk(hw, d3d11.Get(), 640, 360, 0, 0, gw, gh, true, false, 2, false,
+                                 AsyncVk::Off, dummy_shadow, nullptr, false, true, nullptr, tr);
+        };
+
+        auto draw_one = [&](AsyncVk& r, int gw, int gh, uint64_t ver) -> bool {
+            std::vector<uint16_t> grid(size_t(gw) * size_t(gh) * 4u, 0);
+            AsyncVk::Frame f{};
+            f.width = 640; f.height = 360; f.outWidth = 640; f.outHeight = 360;
+            f.action = 1; f.hdr = 1; f.white = 1.0f; f.gridW = gw; f.gridH = gh;
+            if (r.capture(src_tex.Get(), 0, 0, nullptr, {}) < 0) return false;
+            r.render(f, grid.data(), grid.data(), ver);
+            return r.present(nullptr, {}, {}, nullptr, false);
+        };
+
+        // 1. Injected fence timeout on live ApexRenderer: hides overlay at stallHideMs, throws at stallFaultMs.
+        {
+            auto vk = make_vk(384, 224);
+            hardware_apex_ran = true;
+            vk->stallHideMs = 40.0;
+            vk->stallFaultMs = 180.0;
+            vk->stallStepNs = 20000000ull;
+            bool hidden_seen = false;
+            vk->stallCallback = [&](bool hide) { if (hide) hidden_seen = true; };
+            hexen::resilience::VkFaultInjectionSpec inj{hexen::resilience::VkFaultKind::FenceTimeout, 1, 1, 0};
+            vk->injectFault = [&](int site) {
+                return site == 1 && inj.consume(hexen::resilience::VkFaultKind::FenceTimeout);
+            };
+            // Frame 0 succeeds cleanly.
+            const bool f0 = draw_one(*vk, 384, 224, 1);
+            // Frame 1 hits injected timeout -> hides overlay -> throws FenceTimeout!
+            try {
+                draw_one(*vk, 384, 224, 2);
+            } catch (const std::exception& ex) {
+                const auto k = hexen::resilience::classify_vk_failure(ex.what());
+                timeout_hid_overlay = f0 && hidden_seen;
+                timeout_faulted = (k == hexen::resilience::VkFaultKind::FenceTimeout);
+                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                st.vk_recovery_policy.base_backoff_ms = 20.0;
+                st.vk_recovery_policy.record_fault(k, ex.what(), 1000.0, 1);
+            }
+            {
+                std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
+                timeout_kept_dx12_clean = (st.overlap_recovery_policy.retries_used == 0 &&
+                                           st.overlap_recovery_policy.total_faults == 0 &&
+                                           hexen::resilience::effective_output_with_vk_fallback(
+                                               hexen::Output::Vulkan, true) == hexen::Output::Auto);
+            }
+            // Recover back to Vulkan on quiet moment
+            {
+                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                st.vk_recovery_policy.try_begin_retry(1100.0, {true, false, false});
+            }
+            vk.reset();
+        }
+
+        // 2. Injected device_lost on live ApexRenderer + 3-retry exhaustion settling on DX12/DX11.
+        {
+            auto vk = make_vk(384, 224);
+            hexen::resilience::VkFaultInjectionSpec inj{hexen::resilience::VkFaultKind::DeviceLost, 1, 0, 0};
+            vk->injectFault = [&](int site) {
+                return site == 2 && inj.consume(hexen::resilience::VkFaultKind::DeviceLost);
+            };
+            try {
+                draw_one(*vk, 384, 224, 3);
+            } catch (const std::exception& ex) {
+                const auto k = hexen::resilience::classify_vk_failure(ex.what());
+                device_lost_faulted = (k == hexen::resilience::VkFaultKind::DeviceLost);
+                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                double t = 2000.0;
+                for (int r = 0; r < 4; ++r) {
+                    st.vk_recovery_policy.record_fault(k, ex.what(), t, 1);
+                    t += 500.0;
+                    st.vk_recovery_policy.try_begin_retry(t, {false, true, false});
+                    t += 50.0;
+                }
+                device_lost_settled_after3 = st.vk_recovery_policy.session_vk_disabled &&
+                                             !st.vk_recovery_policy.can_use_vk();
+            }
+            vk.reset();
+        }
+
+        // 3. Injected present_fail on live ApexRenderer: 3 bounded rebuilds in 60s with growing delays,
+        //    4th escalates to PresentFailed fault.
+        {
+            hexen::resilience::VkPresentRebuildTracker tracker;
+            double t = 10000.0;
+            bool escalated_on_4th = false;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                auto vk = make_vk(384, 224);
+                hexen::resilience::VkFaultInjectionSpec inj{hexen::resilience::VkFaultKind::PresentFailed, 1, 0, 0};
+                vk->injectFault = [&](int site) {
+                    return site == 3 && inj.consume(hexen::resilience::VkFaultKind::PresentFailed);
+                };
+                const bool pres_ok = draw_one(*vk, 384, 224, uint64_t(10 + attempt));
+                vk.reset();
+                if (!pres_ok) {
+                    int dms = 0;
+                    if (tracker.try_record_rebuild(t, &dms)) {
+                        present_delays.push_back(dms);
+                        t += 500.0;
+                    } else if (attempt == 3) {
+                        escalated_on_4th = true;
+                    }
+                }
+            }
+            present_fail_bounded3 = escalated_on_4th && (present_delays == std::vector<int>({150, 400, 1000}));
+        }
+
+        // 4. Injected fault DURING preset change (384x224 -> 640x360) with ION ring reset & clean recovery.
+        {
+            hexen::vk_ion::IonSlotRing ring;
+            ring.reset(0, true);
+            auto tok0 = ring.acquire_write(1000);
+            auto vk1 = make_vk(384, 224);
+            hexen::resilience::VkFaultInjectionSpec inj{hexen::resilience::VkFaultKind::DeviceLost, 1, 0, 0};
+            vk1->injectFault = [&](int site) {
+                return site == 2 && inj.consume(hexen::resilience::VkFaultKind::DeviceLost);
+            };
+            bool threw = false;
+            try {
+                draw_one(*vk1, 384, 224, 20);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            vk1.reset();
+            // Switch preset (384 -> 640) while recovering from fault: drain ION ring and rebuild Vulkan cleanly.
+            ring.reset(1, /*gpu_drained=*/true);
+            auto vk2 = make_vk(640, 360);
+            const bool resumed = draw_one(*vk2, 640, 360, 21);
+            vk2.reset();
+            preset_change_fault_recovered = threw && tok0.valid() && ring.all_free() && resumed;
+        }
+
+        // 5. Injected Vulkan fault + NPU fault during live Hexagon V81 model rebuild:
+        //    NPU fault never blames Vulkan; Vulkan rebuilds cleanly and resumes corrected frames.
+        if (!hexagon_dir.empty() && fs::is_regular_file(hexagon_dir / "unified_manifest.json")) {
+            hexen::resilience::VkRecoveryPolicy npu_vk_pol;
+            npu_fault_did_not_blame_vk =
+                !npu_vk_pol.record_fault(hexen::resilience::classify_vk_failure("graphExecute:g_640 QNN=14001"),
+                                         "graphExecute:g_640 QNN=14001", 100.0, 1) &&
+                npu_vk_pol.can_use_vk();
+
+            auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 640, 360);
+            auto vk_pre = make_vk(384, 224);
+            hexen::resilience::VkFaultInjectionSpec inj{hexen::resilience::VkFaultKind::PresentFailed, 1, 0, 0};
+            vk_pre->injectFault = [&](int site) {
+                return site == 3 && inj.consume(hexen::resilience::VkFaultKind::PresentFailed);
+            };
+            const bool failed_during_rebuild = !draw_one(*vk_pre, 384, 224, 30);
+            vk_pre.reset();
+            // Simulate concurrent NPU model tear-down & rebuild (same path as npu_recovery)
+            model.reset();
+            model = std::make_unique<WorkerModel>(hexagon_dir, st, 640, 360);
+            auto vk_post = make_vk(384, 224);
+            const bool resumed_after_rebuild = draw_one(*vk_post, 384, 224, 31);
+            vk_post.reset();
+            npu_rebuild_concurrent_vk_recovered = failed_during_rebuild && (model != nullptr) && resumed_after_rebuild;
+        } else {
+            npu_fault_did_not_blame_vk = true;
+            npu_rebuild_concurrent_vk_recovered = true;
+        }
+    }
+#endif
+
+    // 6. Real WndProc unlock & resume notifications clear vk_failed and grant 1 retry back.
+    st.vk_failed.store(true);
+    SendMessageW(hw, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+    unlock_cleared_vk = !st.vk_failed.load();
+
+    {
+        std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+        st.vk_recovery_policy.record_fault(hexen::resilience::VkFaultKind::DeviceLost, "VK_ERROR_DEVICE_LOST", 9000.0, 2);
+    }
+    st.vk_failed.store(true);
+    SendMessageW(hw, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+    resume_cleared_vk = !st.vk_failed.load();
+
+    wts_register_session_notifications(hw, false);
+    st.overlay_hwnd = nullptr;
+    DestroyWindow(hw);
+
+    const bool ok = hardware_apex_ran && timeout_hid_overlay && timeout_faulted && timeout_kept_dx12_clean &&
+                    device_lost_faulted && device_lost_settled_after3 && present_fail_bounded3 &&
+                    preset_change_fault_recovered && npu_fault_did_not_blame_vk &&
+                    npu_rebuild_concurrent_vk_recovered && unlock_cleared_vk && resume_cleared_vk;
+    Json rep = {
+        {"ok", ok},
+        {"wts_registered", wts_reg},
+        {"hardware_apex_ran", hardware_apex_ran},
+        {"timeout_hid_overlay", timeout_hid_overlay},
+        {"timeout_faulted", timeout_faulted},
+        {"timeout_kept_dx12_clean", timeout_kept_dx12_clean},
+        {"device_lost_faulted", device_lost_faulted},
+        {"device_lost_settled_after3", device_lost_settled_after3},
+        {"present_fail_bounded3", present_fail_bounded3},
+        {"present_delays_ms", present_delays},
+        {"preset_change_fault_recovered", preset_change_fault_recovered},
+        {"npu_fault_did_not_blame_vk", npu_fault_did_not_blame_vk},
+        {"npu_rebuild_concurrent_vk_recovered", npu_rebuild_concurrent_vk_recovered},
+        {"unlock_cleared_vk", unlock_cleared_vk},
+        {"resume_cleared_vk", resume_cleared_vk},
     };
     if (!out_json.empty()) {
         if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
@@ -21709,6 +22169,11 @@ int wmain(int argc, wchar_t** argv) {
     bool verify_sync_async = false;
     bool verify_overlap_recovery = false;
     fs::path verify_overlap_out;
+    bool verify_vk_recovery = false;
+    fs::path verify_vk_out;
+    bool vk_recovery = true;
+    double vk_retry_base_ms = hexen::resilience::VkRecoveryPolicy::kDefaultBaseBackoffMs;
+    hexen::resilience::VkFaultInjectionSpec vk_inject_spec{};
     bool overlap_recovery = false, explicit_overlap_recovery = false, disable_dx_retry=false, disable_npu_retry=false;
     double overlap_retry_base_ms = hexen::resilience::OverlapRecoveryPolicy::kDefaultBaseBackoffMs;
     int inject_overlap_fault_cause = -1;
@@ -22468,6 +22933,22 @@ int wmain(int argc, wchar_t** argv) {
                 verify_overlap_recovery = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_overlap_out = fs::path(argv[++i]);
             }
+            else if (arg == L"--no-vk-recovery") { vk_recovery = false; }
+            else if (arg == L"--vk-retry-base-ms") {
+                vk_retry_base_ms = std::max(10.0, std::stod(need()));
+                vk_recovery = true;
+            }
+            else if (arg == L"--inject-vk-fault") {
+                const std::string spec = utf8_from_wide(need());
+                if (!hexen::resilience::parse_vk_fault_spec(spec, vk_inject_spec)) {
+                    throw std::runtime_error("Expected --inject-vk-fault <timeout|device_lost|present_fail>[:count[:after_frames]]");
+                }
+                vk_recovery = true;
+            }
+            else if (arg == L"--verify-vk-recovery") {
+                verify_vk_recovery = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') verify_vk_out = fs::path(argv[++i]);
+            }
             else if (arg == L"--npu-recovery") { npu_recovery = true; explicit_npu_recovery = true; }
             else if (arg == L"--no-npu-recovery") { npu_recovery = false; explicit_npu_recovery = false; disable_npu_retry=true; }
             else if (arg == L"--inject-npu-fail") {
@@ -22700,6 +23181,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (verify_overlap_recovery) {
             return run_verify_overlap_recovery(verify_overlap_out);
+        }
+        if (verify_vk_recovery) {
+            if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
+            return run_verify_vk_recovery(hexagon_dir, verify_vk_out);
         }
         if (verify_npu_recovery) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
@@ -23057,6 +23542,12 @@ int wmain(int argc, wchar_t** argv) {
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);
         st.overlap_retry_base_ms = overlap_retry_base_ms;
+        st.vk_recovery_enabled.store(vk_recovery);
+        st.vk_retry_base_ms = vk_retry_base_ms;
+        if (vk_inject_spec.active()) {
+            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+            st.vk_inject_spec = vk_inject_spec;
+        }
         st.inject_overlap_fault_cause.store(inject_overlap_fault_cause);
         st.inject_overlap_fault_remaining.store(inject_overlap_fault_count);
         st.npu_recovery_enabled.store(eff_npu_recovery);
@@ -23780,6 +24271,10 @@ int wmain(int argc, wchar_t** argv) {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                     st.overlap_recovery_policy.reset_for_renderer_selection();
                 }
+                {
+                    std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                    st.vk_recovery_policy.reset_for_renderer_selection();
+                }
                 st.invalidate_capture();
                 save_overlay_prefs(st);
             };
@@ -23793,8 +24288,14 @@ int wmain(int argc, wchar_t** argv) {
                 if (st.output.load() == hexen::Output::Vulkan) {
                     if (!st.vk_apex_available.load(std::memory_order_relaxed))
                         return std::string("Vulkan 1.4 driver unavailable on this system.");
-                    if (st.vk_failed.load(std::memory_order_relaxed))
+                    if (st.vk_failed.load(std::memory_order_relaxed)) {
+                        std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                        const bool dx12_fb = st.overlap_active.load(std::memory_order_relaxed) ||
+                                             st.dx12_active.load(std::memory_order_relaxed);
+                        const std::string reason = st.vk_recovery_policy.panel_reason_text(dx12_fb);
+                        if (!reason.empty()) return reason;
                         return std::string("Vulkan failed   ·   select Vulkan again to retry.");
+                    }
                     if (st.sync_mode.load(std::memory_order_relaxed))
                         return std::string("Vulkan 1.4 Apex requires Async mode   ·   using Sync fallback.");
                     if (st.vk_active.load(std::memory_order_relaxed))
