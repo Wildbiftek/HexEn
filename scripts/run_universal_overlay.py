@@ -191,6 +191,13 @@ SOURCES = [
     NATIVE_DIR / "hybrid_shader.hpp",
     NATIVE_DIR / "live_hybrid.hpp",
     NATIVE_DIR / "async_vulkan.hpp",
+    NATIVE_DIR / "vulkan_apex.hpp",
+    NATIVE_DIR / "vulkan_apex.cpp",
+    NATIVE_DIR / "vk_apex_proxy.comp",
+    NATIVE_DIR / "vk_apex_ion_lift.comp",
+    NATIVE_DIR / "vk_apex_flow.comp",
+    NATIVE_DIR / "vk_apex_fs.vert",
+    NATIVE_DIR / "vk_apex_reconstruct.frag",
     NATIVE_DIR / "effect_cadence.hpp",
     NATIVE_DIR / "frame_pipeline.hpp",
     NATIVE_DIR / "coop_link.hpp",
@@ -328,17 +335,73 @@ def overlay_compile_command(compiler: Path, source: Path, output: Path) -> list[
     ]
 
 
+def _prepare_vulkan_apex_build(compiler: Path, work_dir: Path) -> tuple[list[str], Path | None]:
+    """Compile Vulkan 1.4 Apex SPIR-V shaders & vulkan_apex.o when Vulkan headers + glslang exist.
+
+    Zero static link dependency on vulkan-1.dll: vulkan_apex.cpp uses VK_NO_PROTOTYPES and
+    loads vulkan-1.dll dynamically at runtime, falling back gracefully if absent.
+    """
+    try:
+        from scripts import async_vulkan as avk
+        vk_inc = avk.discover_vulkan_include()
+        if not vk_inc or not vk_inc.is_dir():
+            return [], None
+        spv_dir = OUT_DIR / "vk_apex_spv"
+        spv_dir.mkdir(parents=True, exist_ok=True)
+        shader_srcs = [
+            NATIVE_DIR / "vk_apex_proxy.comp",
+            NATIVE_DIR / "vk_apex_ion_lift.comp",
+            NATIVE_DIR / "vk_apex_flow.comp",
+            NATIVE_DIR / "vk_apex_fs.vert",
+            NATIVE_DIR / "vk_apex_reconstruct.frag",
+        ]
+        expected_spvs = [
+            spv_dir / f"{name}.hpp"
+            for name in (
+                "vkApexProxyBox", "vkApexProxyFallback", "vkApexIonLift",
+                "vkApexFlow", "vkApexFlowWide", "vkApexFsVert", "vkApexReconstruct",
+            )
+        ]
+        max_src_mtime = max(p.stat().st_mtime for p in shader_srcs)
+        if not all(p.is_file() and p.stat().st_mtime >= max_src_mtime for p in expected_spvs):
+            avk.apex_shaders(spv_dir)
+        vk_flags = [
+            "-DHEXEN_ASYNC_VK",
+            "-DHEXEN_VK_APEX",
+            "-DHEXEN_VK_APEX_STANDALONE_FACTORY",
+            f"-I{vk_inc}",
+            f"-I{spv_dir}",
+        ]
+        vk_obj = work_dir / "vulkan_apex.o"
+        base_cmd = overlay_compile_command(compiler, NATIVE_DIR / "vulkan_apex.cpp", vk_obj)
+        obj_flags = [s for s in base_cmd[:base_cmd.index("-o") - 1] if not s.startswith("-Wl,") and s != "-municode"]
+        subprocess.run(
+            [*obj_flags, "-DUNICODE", "-D_UNICODE", *vk_flags, "-c",
+             str(NATIVE_DIR / "vulkan_apex.cpp"), "-o", str(vk_obj)],
+            cwd=ROOT, check=True,
+        )
+        return vk_flags, vk_obj
+    except Exception as ex:
+        print(f"[build] Vulkan 1.4 Apex skipped ({ex}); building DX12/DX11 overlay.", flush=True)
+        return [], None
+
+
 def compile_overlay_image(compiler: Path, output: Path, *, windowed: bool = False) -> None:
-    """Link the multi-DPI application icon into both overlay entry points."""
+    """Link the multi-DPI application icon (and Vulkan 1.4 Apex when available) into both entry points."""
     windres = compiler.with_name("aarch64-w64-mingw32-windres.exe")
     if not windres.exists():
         windres = compiler.with_name("windres.exe")
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
-        rc=Path(work)/"hexen.rc"
-        obj=Path(work)/"hexen.o"
+        work_p = Path(work)
+        rc=work_p/"hexen.rc"
+        obj=work_p/"hexen.o"
         rc.write_text('101 ICON "hexen.ico"\n102 RCDATA "../docs/images/hexen_logo_wordmark.png"\n',encoding="ascii")
         subprocess.run([windres,"-i",rc,"-O","coff","-o",obj],cwd=NATIVE_DIR,check=True)
+        vk_flags, vk_obj = _prepare_vulkan_apex_build(compiler, work_p)
         command=overlay_compile_command(compiler,NATIVE_DIR/"universal_hexagon_overlay.cpp",output)
+        if vk_flags and vk_obj is not None:
+            o_idx = command.index("-o")
+            command = [*command[:o_idx - 1], *vk_flags, command[o_idx - 1], str(vk_obj), *command[o_idx:]]
         subprocess.run([*command,obj,*(["-mwindows"] if windowed else [])],cwd=ROOT,check=True)
 
 

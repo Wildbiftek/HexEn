@@ -29,12 +29,13 @@ struct FeatureProfile {
 };
 // Auto keeps the release policy. Explicit APIs are independent of the two
 // historical geometry trials and retain capability checks.
-enum class Output { Auto, Compatible, LabPadded, LabOpaque, Dx11, Dx12 };
+enum class Output { Auto, Compatible, LabPadded, LabOpaque, Dx11, Dx12, Vulkan };
 inline bool wants_gpu(Output p) { return p!=Output::Compatible; }
-inline bool wants_opaque(Output p) { return p==Output::Auto || p==Output::LabOpaque || p==Output::Dx11 || p==Output::Dx12; }
+inline bool wants_opaque(Output p) { return p==Output::Auto || p==Output::LabOpaque || p==Output::Dx11 || p==Output::Dx12 || p==Output::Vulkan; }
 inline Output saved_output(std::string value) {
     if(value=="DX11") return Output::Dx11;
     if(value=="DX12") return Output::Dx12;
+    if(value=="Vulkan") return Output::Vulkan;
     return value=="Compatible" ? Output::Compatible : Output::Auto;
 }
 inline Output next_output(Output p) {
@@ -49,6 +50,7 @@ inline const char* output_name(Output p) {
     switch(p) {
         case Output::Dx11: return "DX11";
         case Output::Dx12: return "DX12";
+        case Output::Vulkan: return "Vulkan";
         case Output::Compatible: return "Compatible";
         case Output::LabPadded: return "Padded test";
         case Output::LabOpaque: return "Opaque test";

@@ -791,15 +791,20 @@ void paint_dashboard(HDC screen) {
                 const auto req = hooks_.output ? hooks_.output() : O::Auto;
                 title("Graphics backend", "Active    " + out,
                       "Requested    " + std::string(hexen::output_name(req)));
-                for (auto renderer : {O::Auto, O::Dx11, O::Dx12, O::Compatible}) {
+                for (auto renderer : {O::Auto, O::Dx12, O::Vulkan, O::Dx11, O::Compatible}) {
+                    const bool vk_ok = !hooks_.can_vulkan || hooks_.can_vulkan();
                     bool ok =
-                        renderer == O::Compatible || !hooks_.can_auto_output || hooks_.can_auto_output();
+                        renderer == O::Compatible ? true
+                        : renderer == O::Vulkan   ? (vk_ok && (!hooks_.can_auto_output || hooks_.can_auto_output()))
+                                                  : (!hooks_.can_auto_output || hooks_.can_auto_output());
                     option(hexen::output_name(renderer),
-                           !ok                   ? "Requires X2, a qualified driver and FP16"
-                           : renderer == O::Auto ? "Recommended   ·   Overlap when eligible"
-                           : renderer == O::Dx11 ? "Hybrid on eligible windows"
-                           : renderer == O::Dx12 ? "Overlap   ·   SDR or HDR window"
-                                                 : "CPU reconstruction   ·   Padded DX11",
+                           renderer == O::Vulkan && !vk_ok ? "Requires Vulkan 1.4 driver"
+                           : !ok                           ? "Requires X2, a qualified driver and FP16"
+                           : renderer == O::Auto           ? "Recommended   ·   Overlap when eligible"
+                           : renderer == O::Dx12           ? "Overlap   ·   SDR or HDR window"
+                           : renderer == O::Vulkan         ? "Apex 1.4   ·   GMEM + Zero-Copy ION"
+                           : renderer == O::Dx11           ? "Hybrid on eligible windows"
+                                                           : "CPU reconstruction   ·   Padded DX11",
                            req == renderer, K::Navigate, 0, [this, renderer] {
                                hooks_.set_renderer(renderer);
                            }, ok && bool(hooks_.set_renderer));
@@ -810,7 +815,11 @@ void paint_dashboard(HDC screen) {
                 SetTextColor(dc, muted);
                 DrawTextW(
                     dc,
-                    to_wide(reason.empty() ? "Overlap starts Hexagon work while DX12 waits for a free slot." : reason).c_str(),
+                    to_wide(reason.empty()
+                                ? (req == O::Vulkan
+                                       ? "Vulkan 1.4 Apex uses on-chip GMEM, QCOM Box, and Zero-Copy ION."
+                                       : "Overlap starts Hexagon work while DX12 waits for a free slot.")
+                                : reason).c_str(),
                     -1, &explanation, DT_WORDBREAK | DT_NOPREFIX);
                 y += 48;
                 more("Capture and presentation timing", K::Capture);

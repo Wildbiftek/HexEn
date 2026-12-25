@@ -3377,7 +3377,10 @@ struct OverlayState {
     bool vk_predict_present=false,vk_refresh=false,vk_zero=false,vk_on12=false,vk_hint=false,vk_capture=false,vk_split_input=false,vk_ahead=false,vk_smooth=false,vk_admit=false,vk_trim=false,vk_clocks=false,vk_batch=false;
     bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false;
     bool vk_ion_lift=true;
+    std::atomic<bool> vk_apex_available{false};
+    std::atomic<bool> vk_failed{false};
     std::atomic<bool> vk_active{false};
+    std::atomic<bool> vk_ion_active{false};
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
     // Literal strings only. The UI reads this without taking the capture lock.
@@ -8717,7 +8720,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
         // Discover eligibility on ordinary DX11 before switching capture.
         // Rebinding only replaces graphics resources, never the QNN model.
-        bool vk_failed=false;
         bool request_overlap=false, request_match=false, logged_match=false;
         bool opaque_failed=false;
         bool waitable_supported=true;
@@ -8733,6 +8735,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             const bool overlap=request_overlap && !st.dx12_failed && !player_route;
             request_overlap=overlap;
             st.vk_active=false;
+            st.vk_ion_active=false;
             st.overlap_active=false;
             bool site_is_dx12_init = false;
             bool site_is_slot_stall = false;
@@ -8758,7 +8761,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 ComPtr<ID3D11Device> device;
                 ComPtr<ID3D11DeviceContext> ctx;
                 ComPtr<ID3D12CommandQueue> direct_capture;
-                if (overlap || player_route || (st.vk_on12 && !vk_failed) || (st.direct_wgc && !st.dx12_failed && st.output==hexen::Output::Dx12)) {
+                if (overlap || player_route || (st.vk_on12 && !st.vk_failed) || (st.direct_wgc && !st.dx12_failed && st.output==hexen::Output::Dx12)) {
                     site_is_dx12_init = !st.overlap_recovery_policy.overlap_ever_succeeded;
                     Dx12Hybrid::create_capture(device,ctx,direct_capture,st.dx12_high && !st.isolate_queue);
                     site_is_dx12_init = false;
@@ -8799,7 +8802,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     hr_check(target->GetGPUThreadPriority(&level),"Verify GPU scheduling hint");
                     if (level!=requested) throw std::runtime_error("GPU scheduling hint unavailable");
                 };
-                if (st.capture_priority || (st.vk_hint && !vk_failed)) set_gpu_hint(dxgi_dev.Get(),1);
+                if (st.capture_priority || (st.vk_hint && !st.vk_failed)) set_gpu_hint(dxgi_dev.Get(),1);
                 hr_check(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf())), "GetParent IDXGIFactory2");
                 hr_check(dxgi_dev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency(1)");
 
@@ -9372,9 +9375,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     if (overlap && (st.sync_mode || !st.native_mode || st.monitor_mode ||
                         !hexen::wants_opaque(st.output.load()) || st.output==hexen::Output::Dx11 ||
+                        st.output==hexen::Output::Vulkan ||
                         !wants_stall() || st.dx12_failed)) request_overlap=false;
                     if(player_route && (!st.sync_mode || !st.enabled || st.monitor_mode || !hexen::wants_opaque(st.output.load()) ||
-                        st.output==hexen::Output::Dx11 || st.dx12_failed || sync_interpolate)) request_match=false;
+                        st.output==hexen::Output::Dx11 || st.output==hexen::Output::Vulkan || st.dx12_failed || sync_interpolate)) request_match=false;
                     if (player_route!=request_match || overlap!=request_overlap || readback.stall!=wants_stall() || sync_interpolate!=wants_midpoints()) {
                         // Frame-latency flags are fixed at swap-chain creation.
                         // Rebind graphics on the owner thread, keeping QNN resident.
@@ -9388,6 +9392,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int want_fam = st.active_family_idx.load(std::memory_order_acquire);
                     if (want_fam != loaded_family_idx && want_fam >= 0 && want_fam < int(st.families.size())) {
                         pipe.shutdown();
+#ifdef HEXEN_ASYNC_VK
+                        if (vk) {
+                            gpu.reset();
+                            vk.reset();
+                            pipe.reset_ion_ring(-1);
+                            st.vk_active = false;
+                            st.vk_ion_active = false;
+                            st.dcomp_ready = false;
+                            first_present_committed = false;
+                        }
+#endif
                         const bool was_null = !model;
                         if (was_null) {
                             hide_overlay_for_npu_recovery();
@@ -9452,6 +9467,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             npu_rebuild_pending = false;
                             if (!model) {
                                 hide_overlay_for_npu_recovery();
+#ifdef HEXEN_ASYNC_VK
+                                if (vk) {
+                                    gpu.reset();
+                                    vk.reset();
+                                    pipe.reset_ion_ring(-1);
+                                    st.vk_active = false;
+                                    st.vk_ion_active = false;
+                                }
+#endif
                                 rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h);
                             }
                             if (gpu) gpu->offered = false;
@@ -9461,6 +9485,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             // The model constructor blocks this worker on every route. Hide the
                             // overlay until a new frame from the rebuilt model is ready.
                             hide_overlay_for_npu_recovery();
+#ifdef HEXEN_ASYNC_VK
+                            if (vk) {
+                                gpu.reset();
+                                vk.reset();
+                                pipe.reset_ion_ring(-1);
+                                st.vk_active = false;
+                                st.vk_ion_active = false;
+                            }
+#endif
                             if (rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h)) {
                                 if (gpu) gpu->offered = false;
                                 prev_src_sig.clear();
@@ -10923,6 +10956,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pending_next.clear();
                                     overlap_tracker.reset();
                                     gpu.reset();
+#ifdef HEXEN_ASYNC_VK
+                                    if (vk && use12) {
+                                        vk.reset();
+                                        pipe.reset_ion_ring(-1);
+                                        st.vk_active = false;
+                                        st.vk_ion_active = false;
+                                        st.dcomp_ready = false;
+                                        first_present_committed = false;
+                                    }
+#endif
                                     dx12.reset();
                                     if(use12) {
                                         try {
@@ -11075,16 +11118,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const bool vk_fmt_ok =
                                     (want_hdr && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
                                     (!want_hdr && td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+                                const bool want_vk = (policy == hexen::Output::Vulkan || st.vk_requested) &&
+                                    st.vk_apex_available.load(std::memory_order_relaxed);
+                                const bool eligible = want_vk && !st.vk_failed.load(std::memory_order_relaxed) &&
+                                    !use12 && !dx12 && !st.sync_mode && exact && excluded && gpu_output && vk_fmt_ok;
 #else
                                 const bool vk_fmt_ok = want_hdr && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-#endif
-                                const bool eligible=st.vk_requested && !vk_failed && !use12 && !dx12 &&
+                                const bool eligible=st.vk_requested && !st.vk_failed.load(std::memory_order_relaxed) && !use12 && !dx12 &&
                                     policy==hexen::Output::Dx11 && exact && excluded && gpu_output && vk_fmt_ok;
+#endif
                                 if(vk && (!eligible || !gpu || cw!=cur_w || ch!=cur_h ||
                                      !gpu->matches_layout(g1_w,g1_h,g2_w,g2_h,td.Format))) {
                                     gpu.reset();
                                     vk.reset();
+                                    pipe.reset_ion_ring(-1);
                                     st.vk_active=false;
+                                    st.vk_ion_active=false;
                                     pipe.flush();
                                     st.dcomp_ready=false;
                                     first_present_committed=false;
@@ -11182,6 +11231,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 ispec.ion_bytes = gslot.in_bytes;
                                                 if (vk->configure_ion_lift(ispec)) {
                                                     pipe.reset_ion_ring(lift_gidx);
+                                                    st.vk_ion_active.store(true, std::memory_order_relaxed);
+                                                } else {
+                                                    st.vk_ion_active.store(false, std::memory_order_relaxed);
                                                 }
                                             }
                                         }
@@ -13031,7 +13083,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
                                     gpu.reset();
                                     vk.reset();
+                                    pipe.reset_ion_ring(-1);
                                     st.vk_active=false;
+                                    st.vk_ion_active=false;
                                     st.dcomp_ready=false;
                                     PostMessageW(ov_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
                                     pipe.flush();
@@ -14486,7 +14540,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     int outer_delay_ms = 250;
                     if (rec_vk) {
                         ++sess_tel.hybrid.vk_failed;
-                        vk_failed = true;
+                        st.vk_failed.store(true, std::memory_order_release);
+                        st.vk_ion_active.store(false, std::memory_order_relaxed);
                         request_overlap = false;
                         st.overlap_active = false;
                         st.opaque_active = false;
@@ -14559,7 +14614,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     st.overlap_active=false;
                     if(st.vk_active.exchange(false)) {
                         ++sess_tel.hybrid.vk_failed;
-                        vk_failed=true;
+                        st.vk_failed.store(true, std::memory_order_release);
+                        st.vk_ion_active.store(false, std::memory_order_relaxed);
                         st.opaque_active=false;
                         st.set_toast("Vulkan unavailable - restoring DX11",4000);
                         std::fprintf(stderr,"[Vulkan] %s\n",rec_ex.what());
@@ -21443,7 +21499,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_predict_present=false,vk_refresh=false,vk_zero=false,vk_on12=false,vk_hint=false,vk_capture=false,vk_split_input=false,vk_ahead=false,vk_smooth=false,vk_admit=false,vk_trim=false,vk_clocks=false,vk_batch=false;
     bool warp_accel=false,warp_poll=false,warp_audit=false,warp_perspective=false,warp_depth=false;
     bool warp_retry=false,warp_relief=false;
-    bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false,vk_verify=false,vk_ion_lift=true,async_events=false,async_display_audit=false,warp_fixed=false,warp_cap=false,warp_tracks=false,warp_nominal=false,warp_ring=false,trim_proxy=false,warp_phase=false,warp_separate=false,warp_seed=false,warp_layers=false,warp_parallax=false;
+    bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false,vk_verify=false,vk_ion_lift=true,vk_lane_explicit=false,async_events=false,async_display_audit=false,warp_fixed=false,warp_cap=false,warp_tracks=false,warp_nominal=false,warp_ring=false,trim_proxy=false,warp_phase=false,warp_separate=false,warp_seed=false,warp_layers=false,warp_parallax=false;
     int warp_transfer=0;
     bool hybrid=false,hybrid_check=false,regional=true,hybrid_early=false,opaque_test=false,split_proxy=false,direct_wgc=false;
     auto submission=hexen::SubmissionWindow::Off;
@@ -21933,10 +21989,14 @@ int wmain(int argc, wchar_t** argv) {
                 vk_requested=value==L"vulkan";
 #endif
                 if (!vk_requested && value!=L"auto" && value!=L"compatible" && value!=L"dx11" && value!=L"dx12")
-                    throw std::runtime_error("Expected --presentation auto|compatible|dx11|dx12");
+                    throw std::runtime_error("Expected --presentation auto|compatible|dx11|dx12|vulkan");
                 explicit_renderer=true;
                 compatible=value==L"compatible";
+#ifdef HEXEN_VK_APEX
+                renderer=vk_requested?hexen::Output::Vulkan:value==L"dx11"?hexen::Output::Dx11:value==L"dx12"?hexen::Output::Dx12:hexen::Output::Auto;
+#else
                 renderer=(vk_requested || value==L"dx11")?hexen::Output::Dx11:value==L"dx12"?hexen::Output::Dx12:hexen::Output::Auto;
+#endif
             }
             else if (arg == L"--sync-trace") sync_trace=true;
             else if (arg == L"--sync-player") sync_player=sync_trace=true;
@@ -22059,6 +22119,7 @@ int wmain(int argc, wchar_t** argv) {
 #if defined(HEXEN_VK_PRIME) || defined(HEXEN_VK_APEX)
             else if (arg == L"--vk-lane") {
                 const auto lane=need();
+                vk_lane_explicit=true;
                 if(lane==L"second") vk_lane=1;
                 else if(lane==L"compute") vk_lane=2;
                 else if(lane==L"auto") vk_lane=3;
@@ -22910,6 +22971,36 @@ int wmain(int argc, wchar_t** argv) {
         st.effect_rate=effect_rate; st.predict_effect=predict_effect; st.sync_frame_gen=sync_frame_gen;
         st.output=hybrid ? (opaque_test?hexen::Output::LabOpaque:hexen::Output::LabPadded) :
             compatible?hexen::Output::Compatible:renderer;
+#ifdef HEXEN_VK_APEX
+        {
+            HMODULE vk_probe = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (vk_probe) {
+                st.vk_apex_available.store(GetProcAddress(vk_probe, "vkGetInstanceProcAddr") != nullptr,
+                                           std::memory_order_relaxed);
+                FreeLibrary(vk_probe);
+            }
+        }
+        // Enable console-grade Vulkan 1.4 Apex defaults (Async Compute + Zero-Copy ION Lift + FIFO_LATEST_READY)
+        // seamlessly for both --presentation vulkan and live HUD backend switches!
+        if (!vk_late && !vk_staged) {
+            vk_pickup = true;
+            vk_select = true;
+            vk_zero = true;
+            vk_ahead = true;
+            if (!vk_lane_explicit) vk_lane = vk_trial.piggybackProxy ? 0 : 2;
+        }
+        if (vk_trial.piggybackProxy && vk_trial.demandProxy)
+            throw std::runtime_error("Cannot request both piggyback and demand proxy scheduling");
+        if (vk_trial.piggybackProxy && vk_lane != 0)
+            throw std::runtime_error("Piggyback Full-GMEM single-submit uses the graphics queue (omit --vk-lane compute)");
+        if (vk_trial.highCompute && vk_trial.lowCompute)
+            throw std::runtime_error("Cannot request both high and low compute priority");
+        st.vk_requested=vk_requested;
+        st.vk_staged=vk_staged;
+        st.vk_shadow=vk_shadow;
+        st.vk_pack=vk_pack;
+        st.vk_hpm=vk_hpm;
+#else
         if(vk_requested && (hybrid || hybrid_check || presentation_probe || sync_mode || direct_wgc ||
                             queue_trace || split_proxy || present_mailbox_override>0 || dx12_high || interactive_tray || use_prefs))
             throw std::runtime_error("Vulkan requires --no-prefs Async window capture with normal queues");
@@ -23029,6 +23120,7 @@ int wmain(int argc, wchar_t** argv) {
         if(vk_trial.warp && (!vk_zero || vk_lane!=2 || vk_trial.pre || vk_clocks || vk_refresh ||
            vk_admit || vk_predict_present || vk_batch || vk_shadow || vk_trial.dxCompute || vk_capture))
             throw std::runtime_error("Framewarp requires the timed direct compute Vulkan path");
+#endif
         st.vk_trial=vk_trial;
         st.vk_predict_present=vk_predict_present;
         st.vk_refresh=vk_refresh;
@@ -23167,7 +23259,10 @@ int wmain(int argc, wchar_t** argv) {
         st.framewarp_enabled=framewarp_override<0 ? st.saved_framewarp : framewarp_override!=0;
         // Ordinary sessions discover eligibility before rebinding. Timed
         // CPU controls must remain independent of automatic routing.
-        st.sync_player=(sync_player || session_seconds<=0) && st.release_overlap && !vk_requested &&
+        st.sync_player=(sync_player || session_seconds<=0) && st.release_overlap &&
+#ifndef HEXEN_VK_APEX
+                       !vk_requested &&
+#endif
                        !slip_mode && !st.dx12_grid_ring && !st.dx12_uma_proxy && !st.split_proxy;
         if((sync_clock || sync_one || sync_isolate || sync_flip) && (!sync_player || !st.sync_player))
             throw std::runtime_error("Sync timing variants require the timed automatic Sync player");
@@ -23190,7 +23285,11 @@ int wmain(int argc, wchar_t** argv) {
         st.sync_flip=sync_flip;
         st.sync_npu_retry=!disable_npu_retry;
         st.sync_dx_retry=!disable_dx_retry;
-        st.framewarp_player=!slip_mode && !vk_requested && st.release_overlap && st.dx12_area_proxy &&
+        st.framewarp_player=!slip_mode &&
+#ifndef HEXEN_VK_APEX
+                            !vk_requested &&
+#endif
+                            st.release_overlap && st.dx12_area_proxy &&
                             (session_seconds<=0 || framewarp_override==1);
         if((quiet_worker || quiet_present) && (!st.framewarp_player || sync_mode || use_prefs ||
             !async_events || session_seconds<=0 || session_seconds>90))
@@ -23482,9 +23581,11 @@ int wmain(int argc, wchar_t** argv) {
             };
             hooks.set_renderer=[&st](hexen::Output p) {
                 if(!st.allow_auto_output && p!=hexen::Output::Compatible) return;
+                if(p==hexen::Output::Vulkan && !st.vk_apex_available.load(std::memory_order_relaxed)) return;
                 st.saved_renderer=p;
                 st.output=p;
                 st.dx12_failed=false;
+                st.vk_failed=false;
                 {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                     st.overlap_recovery_policy.reset_for_renderer_selection();
@@ -23492,11 +23593,27 @@ int wmain(int argc, wchar_t** argv) {
                 st.invalidate_capture();
                 save_overlay_prefs(st);
             };
+            hooks.can_vulkan=[&st] { return st.vk_apex_available.load(std::memory_order_relaxed); };
             hooks.renderer_reason=[&st] {
                 if (st.npu_recovery_enabled.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(st.npu_recovery_mu);
                     const std::string npu_msg = st.npu_recovery_policy.status_message();
                     if (!npu_msg.empty()) return npu_msg;
+                }
+                if (st.output.load() == hexen::Output::Vulkan) {
+                    if (!st.vk_apex_available.load(std::memory_order_relaxed))
+                        return std::string("Vulkan 1.4 driver unavailable on this system.");
+                    if (st.vk_failed.load(std::memory_order_relaxed))
+                        return std::string("Vulkan failed   ·   select Vulkan again to retry.");
+                    if (st.sync_mode.load(std::memory_order_relaxed))
+                        return std::string("Vulkan 1.4 Apex requires Async mode   ·   using Sync fallback.");
+                    if (st.vk_active.load(std::memory_order_relaxed))
+                        return st.vk_ion_active.load(std::memory_order_relaxed)
+                            ? std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Zero-Copy ION.")
+                            : std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + FIFO_LATEST_READY.");
+                    auto why=st.hybrid_blocker.load();
+                    if (why) return std::string("Vulkan unavailable   ·   ")+why;
+                    return std::string("Vulkan 1.4 Apex   ·   waiting for eligible Async window.");
                 }
                 if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -23519,7 +23636,9 @@ int wmain(int argc, wchar_t** argv) {
             hooks.active_output=[&st] {
                 if (!st.enabled || !st.should_capture || !st.dcomp_ready)
                     return std::string("Waiting for picture");
-                std::string active=st.vk_active?"Vulkan  ":st.overlap_active?"DX12 Overlap  ":st.dx12_active?(st.sync_mode?"DX12 Matched Sync  ":"DX12  "):"DX11  ";
+                std::string active=st.vk_active
+                    ?(st.vk_ion_active.load(std::memory_order_relaxed) ? "Vulkan 1.4 Apex  ION  " : "Vulkan 1.4 Apex  ")
+                    :st.overlap_active?"DX12 Overlap  ":st.dx12_active?(st.sync_mode?"DX12 Matched Sync  ":"DX12  "):"DX11  ";
                 active+=hexen::active_output(st.hybrid_active,st.opaque_active);
                 if (st.sync_mode && st.sync_frame_gen) active+="   Frame gen";
                 else if (!st.sync_mode && st.effect_rate.load()!=hexen::Rate::Full) {

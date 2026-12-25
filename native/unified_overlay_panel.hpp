@@ -160,7 +160,7 @@ struct PanelHooks {
     std::function<bool()> can_framewarp, framewarp;
     std::function<void()> toggle_framewarp;
     std::function<std::string()> framewarp_status;
-    std::function<bool()> can_auto_output,can_frame_gen,can_hdr;
+    std::function<bool()> can_auto_output,can_frame_gen,can_hdr,can_vulkan;
     std::function<bool()> can_refine, refine_tiles;
     std::function<void()> toggle_tiles;
     std::function<hexen::Rate()> effect_rate;

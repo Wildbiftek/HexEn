@@ -1,6 +1,6 @@
 # HexEn Vulkan 1.4 Apex Console Backend (Adreno X2-90 / Snapdragon X2)
 
-> **Status:** Optional source-built backend (`python -B -m scripts.async_vulkan --apex` -> `results/async-vulkan/apex/hexen_async.exe`). **DX12 Overlap remains the shipping Auto default** until live unlocked Mode-8 game benchmarks authorize any default change. Vulkan headers and `vulkan-1.dll` stay completely out of the shipping release binaries.
+> **Status:** Built directly into both shipping overlay binaries (`universal_hexagon_overlay.exe` and `HexEn.exe`, dynamically loading `vulkan-1.dll` via `LoadLibraryW` with zero static import dependency) and selectable live under **System → Graphics backend → Vulkan** (or `--presentation vulkan`). **DX12 Overlap remains the `Auto` default** until real-game Mode-8 benchmarks authorize any default change.
 
 ---
 
@@ -18,6 +18,7 @@ Probed directly on Qualcomm Adreno X2-90 (`Driver Build f04e6a2672`, Date `11/24
 - **Native Adreno MMA (`VK_KHR_cooperative_matrix` + `VK_QCOM_cooperative_matrix_conversion`):** 18 native hardware matrix-multiply shapes (`64×64×16`, `64×32×16`, `64×16×16` FP16; `64×64×8` FP32; `64×64×32` INT8/UINT8).
 - **Compression (`VK_EXT_image_compression_control` + `_swapchain`):** `VK_IMAGE_COMPRESSION_DEFAULT_EXT` (UBWC) supported on both `RGBA16F` and `BGRA8` (`FIXED_RATE_DEFAULT` unsupported, `rc = -11`).
 - **Parked (`VK_QCOM_tile_shading` rev 2):** Reports 10/10 flags (`maxApron = 8`, `gran = 16×16`), kept parked and unexecuted because the prior `09/07/2026` driver crashed on live tile-shading dispatches.
+- **Confirmed Driver Stub (`VK_NV_optical_flow`, re-verified on `11/24/2026` driver `0.903.0`):** `VkFormatProperties3` reports `0` formats with `OPTICAL_FLOW_IMAGE/VECTOR/COST` feature bits across all 221 Vulkan + YCbCr formats; `vkGetPhysicalDeviceImageFormatProperties2` with `VkOpticalFlowImageFormatInfoNV` returns `VK_ERROR_FORMAT_NOT_SUPPORTED (-11)` for every usage bit (0..27) and tiling; and all 9 isolated `vkCmdOpticalFlowExecuteNV` quirk variants (`R8`/`RGBA8`, `pNext`/`noPNext`, `FAST`/`MEDIUM`/`SLOW`/`UNKNOWN`, `OPTIMAL`/`LINEAR`, `GENERAL`/`SHADER_READ_ONLY_OPTIMAL`, `barrier1`/`barrier2`, queue index `0`/`1`, `256×256`/`640×384`) timed out at 800 ms while the no-execute control completed in `1.23 ms`. Permanently dropped in favor of HexEn's `0.123 ms` Wave-64 GMEM flow shader (`vk_apex_flow.comp`).
 
 ---
 
@@ -139,13 +140,16 @@ Measured unlocked on Snapdragon X2 Elite Extreme (`Adreno X2-90` + `Hexagon V81`
 
 ## 8. Build & Run
 
+Vulkan 1.4 Apex + Zero-Copy ION Lift is compiled directly into `universal_hexagon_overlay.exe` and `HexEn.exe` whenever Vulkan headers and `glslangValidator` are present (with zero static `vulkan-1.dll` link dependency):
+
 ```powershell
-# Build the optional Vulkan 1.4 Apex player (HDR + SDR + Zero-Copy ION Lift)
-.\.venv\Scripts\python.exe -B -m scripts.async_vulkan --apex
+# Rebuild main overlay + tray executable with Vulkan 1.4 Apex built in
+.\.venv\Scripts\python.exe -B -m scripts.run_universal_overlay --build-only
 
-# Launch against an open game window (Async Compute + Zero-Copy ION Lift — lowest correction age)
-.\results\async-vulkan\apex\hexen_async.exe --presentation vulkan --native --async-events --vk-pickup --vk-select --vk-zero-copy --vk-capture-ahead --wgc-buffers 3 --vk-lane compute --vk-ion-lift --preset 1x_640
+# Or pick "Vulkan" directly inside HexEn.exe -> System -> Graphics backend!
+# CLI launch (zero extra flags required; Async Compute + Zero-Copy ION Lift active by default):
+.\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --preset 1x_640
 
-# Optional Full-GMEM Single-Submit mode (maximum 100% GPU-load stability, +1 frame unloaded age)
-.\results\async-vulkan\apex\hexen_async.exe --presentation vulkan --native --async-events --vk-pickup --vk-select --vk-zero-copy --vk-capture-ahead --wgc-buffers 3 --vk-piggyback-proxy --vk-ion-lift --preset 1x_640
+# Optional Full-GMEM Single-Submit mode (maximum 100% GPU-load stability, +1 frame unloaded age):
+.\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --vk-piggyback-proxy --preset 1x_640
 ```

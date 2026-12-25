@@ -257,7 +257,7 @@ int main() {
     for (int mask = 0; mask < 16; ++mask) {
         Renderer r{Output::Dx12, bool(mask & 1), bool(mask & 2), bool(mask & 4), bool(mask & 8)};
         assert(r.dx12() == (mask == 7));
-        for (auto request : {Output::Auto,Output::Dx12,Output::Dx11,Output::Compatible,
+        for (auto request : {Output::Auto,Output::Dx12,Output::Vulkan,Output::Dx11,Output::Compatible,
                              Output::LabOpaque,Output::LabPadded}) {
             r.request=request;
             bool eligible=mask==7 && (request==Output::Auto || request==Output::Dx12);
