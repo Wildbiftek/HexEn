@@ -29,25 +29,10 @@ struct AsyncVk {
     bool captureProxy=false, captureAhead=false, captureSplit=false;
     hexen::VkQueuePolicy routing;
     struct Trial {
-        bool pre=false, one=false, mailbox=false, lean=false, scan=false, fuse=false, ring=false, tiled=false, high=false, pulse=false;
-        bool elapsed=false, host=false, window=false, dxCompute=false, forecast=false, directQueue=false, dxWake=false, dxTime=false, dxUma=false;
-        bool skipReadySem=false, highCompute=false, lowCompute=false, dxCompact=false;
-        bool piggybackProxy=false, demandProxy=false;
-        int warp=0; // 1 shadow, 2 selective fill
-        bool historyTarget=false,variableWarp=false,warpStages=false,warpPatch=false;
-        int warpPredict=0; // 1 observe, 2 gate, 3 gate + idle history, 4 observe consensus, 5 gate consensus, 6 coordinate history
-        bool observesMotion() const { return warpPredict==1 || warpPredict==4; }
-        bool consensusMotion() const { return warpPredict>=4 && warpPredict<=6; }
-        bool warpPair=false;
-        bool warpCapture=false,warpGuided=false,warpField=false,latestReady=false;
-        bool fieldBox=false,fieldAdaptive=false,fieldCubic=false;
-        bool fieldCompare=false,fieldSmart=false,fieldLazy=false;
-        int warpTestDx=-4; // only used by the generated pan oracle
-        bool warpHierarchy=false; // side-by-side motion audit only
-        bool warpSupport=false; // aggregate motion diagnostics, source lab only
-        int warpDraw=0; // 1/2 span observe/gate, 3/4 budget observe/gate
-        int warpProbe=0; // 1 observe, 2 gate, 3 pressure only, 4 early gate, 5 early observer
-        int warpQueue=0; // 1 timing, 2 queue-aware, 3 queue-aware with sparse motion check
+        bool pre=false, mailbox=false, fuse=false, ring=false, tiled=false, high=false;
+        bool host=false, window=false, dxCompute=false;
+        bool piggybackProxy=false;
+        bool fieldBox=false, fieldLazy=false;
     } trial;
     float inputWhite=1;
     double sourceTime=0;

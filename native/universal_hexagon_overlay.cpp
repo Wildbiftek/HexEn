@@ -3327,7 +3327,6 @@ struct OverlayState {
     bool scanout=false;
     bool high_proxy=false, join_at_draw=false;
     int fill_phase=0;
-    bool sync_surface=false, surface_compute=false, surface_pump=false, surface_split=false;
 #endif
     std::atomic<hexen::Output> output{hexen::Output::Auto};
     std::atomic<bool> opaque_active{false};
@@ -3342,15 +3341,8 @@ struct OverlayState {
     mutable std::mutex overlap_recovery_mu;
     hexen::resilience::OverlapRecoveryPolicy overlap_recovery_policy;
 
-    // Independent Vulkan recovery policy & fault-injection state (separate counters from DX12).
-    std::atomic<bool> vk_recovery_enabled{true};
-    double vk_retry_base_ms = hexen::resilience::VkRecoveryPolicy::kDefaultBaseBackoffMs;
-    std::atomic<bool> vk_refocus_seen{false};
-    std::atomic<bool> vk_unlock_resume_req{false};
-    std::atomic<bool> vk_stalled_hidden{false};
-    mutable std::mutex vk_recovery_mu;
-    hexen::resilience::VkRecoveryPolicy vk_recovery_policy;
-    hexen::resilience::VkFaultInjectionSpec vk_inject_spec{};
+    // Independent Vulkan recovery coordinator (separate counters from DX12).
+    hexen::resilience::VkRecoveryCoordinator vk_recovery;
 
     std::atomic<bool> npu_recovery_enabled{false};
     std::atomic<bool> npu_recovery_degraded{false};
@@ -3364,7 +3356,7 @@ struct OverlayState {
 
     bool on_unlock_or_resume_event() {
         const bool ov_en = overlap_recovery_enabled.load(std::memory_order_relaxed);
-        const bool vk_en = vk_recovery_enabled.load(std::memory_order_relaxed);
+        const bool vk_en = vk_recovery.enabled.load(std::memory_order_relaxed);
         const bool npu_en = npu_recovery_enabled.load(std::memory_order_relaxed);
         if (!ov_en && !vk_en && !npu_en) return false;
         overlap_unlock_events.fetch_add(1, std::memory_order_relaxed);
@@ -3379,17 +3371,9 @@ struct OverlayState {
                 dx12_failed.store(false, std::memory_order_release);
             }
         }
-        if (vk_en) {
-            bool vk_retry = false;
-            {
-                std::lock_guard<std::mutex> lk(vk_recovery_mu);
-                vk_retry = vk_recovery_policy.on_unlock_or_resume(now_ms());
-            }
-            vk_unlock_resume_req.store(true, std::memory_order_release);
-            if (vk_retry) {
-                vk_failed.store(false, std::memory_order_release);
-                retry_allowed = true;
-            }
+        if (vk_en && vk_recovery.on_unlock_or_resume(now_ms())) {
+            vk_failed.store(false, std::memory_order_release);
+            retry_allowed = true;
         }
         if (npu_en) {
             {
@@ -3443,9 +3427,7 @@ struct OverlayState {
     bool ground_recover=false,ground_room=false,ground_advance=false,ground_guard=false;
     bool quiet_worker=false,quiet_present=false;
     bool sync_draw=false,sync_shared=false,sync_cycle=false;
-    bool sync_clock=false,sync_isolate=false,sync_one=false,sync_late=false,sync_flip=false;
-    bool sync_linear=false,sync_priority=false;
-    bool sync_ahead=false, sync_phase=false, sync_offset=false;
+    bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, sync_selfcheck=true, sync_sdr=false;
     bool sync_thermal_action=true;
@@ -4532,8 +4514,8 @@ void sync_overlay_window(OverlayState& st) {
         if (!prev_sc && should_show && screen && st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
             st.overlap_refocus_seen.store(true, std::memory_order_release);
         }
-        if (!prev_sc && should_show && screen && st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
-            st.vk_refocus_seen.store(true, std::memory_order_release);
+        if (!prev_sc && should_show && screen && st.vk_recovery.enabled.load(std::memory_order_relaxed)) {
+            st.vk_recovery.refocus_seen.store(true, std::memory_order_release);
         }
         // An Alt+Tab out and back can complete while a present is pending.
         // Require a fresh image before making an opaque surface visible again.
@@ -7803,9 +7785,9 @@ struct SessionTelemetry {
               {"governor_samples",hybrid.governor_clock.size()}}},
             {"effect_rate",hexen::rate_name(st.effect_rate.load())},{"effect_prediction",st.predict_effect.load()},
             {"presentation",hexen::output_name(st.output.load())},{"dx12_failed",st.dx12_failed.load()},{"vk_failed",st.vk_failed.load()},
-            {"vk_recovery", st.vk_recovery_enabled.load() ? [&]() {
-                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                const auto& p = st.vk_recovery_policy;
+            {"vk_recovery", st.vk_recovery.enabled.load() ? [&]() {
+                std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
+                const auto& p = st.vk_recovery.policy;
                 return Json{
                     {"enabled", true},
                     {"retries_used", p.retries_used},
@@ -7867,13 +7849,10 @@ struct SessionTelemetry {
             {"direct_wgc",st.direct_wgc || ran_player_sync || hybrid.overlap_frames>0},{"matched_player",ran_player_sync},
             {"sync_draw",sync_draw_frames>0},{"sync_shared",sync_shared_frames>0},
             {"sync_shared_fallbacks",sync_shared_failures},
-            {"vk_warp",st.vk_trial.warp},{"vk_history_target",st.vk_trial.historyTarget},{"vk_variable",st.vk_trial.variableWarp},{"vk_warp_queue",st.vk_trial.warpQueue},{"vk_warp_predict",st.vk_trial.warpPredict},{"vk_warp_stages",st.vk_trial.warpStages},{"vk_warp_support",st.vk_trial.warpSupport},{"vk_warp_field",st.vk_trial.warpField},{"vk_field_compare",st.vk_trial.fieldCompare},
-            {"vk_field_box",st.vk_trial.fieldBox},{"vk_field_adaptive",st.vk_trial.fieldAdaptive},{"vk_field_cubic",st.vk_trial.fieldCubic},{"vk_cubic_bounded",st.vk_trial.fieldCubic},
-            {"vk_field_smart",st.vk_trial.fieldSmart},{"vk_field_lazy",st.vk_trial.fieldLazy},{"vk_latest_ready",st.vk_trial.latestReady},{"vk_warp_capture",st.vk_trial.warpCapture},{"vk_warp_guided",st.vk_trial.warpGuided},{"vk_warp_pair",st.vk_trial.warpPair},{"vk_warp_hierarchy",st.vk_trial.warpHierarchy},{"vk_warp_patch",st.vk_trial.warpPatch},{"vk_warp_probe",st.vk_trial.warpProbe},{"vk_warp_draw",st.vk_trial.warpDraw},
-            {"vk_pre",st.vk_trial.pre},{"vk_one",st.vk_trial.one},{"vk_mailbox",st.vk_trial.mailbox},
-            {"vk_forecast",st.vk_trial.forecast},{"vk_dx_direct",st.vk_trial.directQueue},{"vk_dx_wake",st.vk_trial.dxWake},{"vk_dx_uma",st.vk_trial.dxUma},{"vk_dx_time",st.vk_trial.dxTime},{"vk_dx_compute",st.vk_trial.dxCompute},{"vk_window",st.vk_trial.window},{"vk_elapsed",st.vk_trial.elapsed},{"vk_host",st.vk_trial.host},{"vk_pulse",st.vk_trial.pulse},{"vk_high",st.vk_trial.high},{"vk_ring",st.vk_trial.ring},{"vk_tiled",st.vk_trial.tiled},
-            {"vk_lean",st.vk_trial.lean},{"vk_scan",st.vk_trial.scan},{"vk_fuse",st.vk_trial.fuse},{"vk_skip_ready_sem",st.vk_trial.skipReadySem},{"vk_high_compute",st.vk_trial.highCompute},{"vk_low_compute",st.vk_trial.lowCompute},{"vk_dx_compact",st.vk_trial.dxCompact},
-            {"vk_piggyback_proxy",st.vk_trial.piggybackProxy},{"vk_demand_proxy",st.vk_trial.demandProxy},
+            {"vk_field_box",st.vk_trial.fieldBox},{"vk_field_lazy",st.vk_trial.fieldLazy},
+            {"vk_pre",st.vk_trial.pre},{"vk_mailbox",st.vk_trial.mailbox},
+            {"vk_dx_compute",st.vk_trial.dxCompute},{"vk_window",st.vk_trial.window},{"vk_host",st.vk_trial.host},{"vk_high",st.vk_trial.high},{"vk_ring",st.vk_trial.ring},{"vk_tiled",st.vk_trial.tiled},
+            {"vk_fuse",st.vk_trial.fuse},{"vk_piggyback_proxy",st.vk_trial.piggybackProxy},
             {"vk_predict_present",st.vk_predict_present},{"vk_refresh",st.vk_refresh},{"vk_zero",st.vk_zero},{"vk_on12",st.vk_on12},{"vk_hint",st.vk_hint},{"vk_split_input",st.vk_split_input},{"vk_capture",st.vk_capture},{"vk_ahead",st.vk_ahead},{"vk_batch",st.vk_batch},{"vk_trim",st.vk_trim},{"vk_smooth",st.vk_smooth},{"vk_admit",st.vk_admit},{"vk_shadow",int(st.vk_shadow)},{"vk_pack",st.vk_pack},{"vk_hpm",st.vk_hpm},{"vk_select",st.vk_select},{"vk_lane",st.vk_lane},{"vk_pickup",st.vk_pickup},{"vk_staged",st.vk_staged},{"vk_late",st.vk_late},{"vk_requested",st.vk_requested},
             {"overlap_frames",hybrid.overlap_frames},{"release_overlap",st.release_overlap},
             {"capture_clock",st.capture_clock},{"thermal_fresh",st.thermal_fresh},{"refresh_lock",st.refresh_lock},{"proxy_prime",st.proxy_prime},{"gpu_above",st.gpu_above},
@@ -7917,7 +7896,7 @@ struct SessionTelemetry {
             {"calibrated_frames",calibrated_frames},
             {"calibrated_objective",[&](){std::lock_guard<std::mutex> g(st.lock); return st.calibrated_objective;}()},
             {"calibrated_fallback_reason",[&](){std::lock_guard<std::mutex> g(st.lock); return st.calibrated_fallback_reason;}()},
-            {"sync_offset",st.sync_offset},{"sync_phase",st.sync_phase},{"sync_ahead",st.sync_ahead},{"sync_late",st.sync_late},{"sync_clock",st.sync_clock},
+            {"sync_clock",st.sync_clock},
             {"sync_cadence",{{"enabled",st.sync_cadence},
                 {"locked_frames",sync_cadence_stats.locked_frames},
                 {"unlocked_frames",sync_cadence_stats.unlocked_frames},
@@ -7940,7 +7919,7 @@ struct SessionTelemetry {
                 {"preset_steps",sync_thermal_preset_steps}}},
             {"sync_sdr", st.sync_sdr},
             {"sync_selfcheck", st.sync_selfcheck},
-            {"present_sync_interval", (ran_player_sync && st.sync_flip) ? 0 : ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
+            {"present_sync_interval", ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
                                        (!st.sync_mode.load(std::memory_order_relaxed) || st.sync_matched)) ? 0 : 1},
             {"config", {
                 {"enabled", st.enabled.load(std::memory_order_relaxed)},
@@ -8958,10 +8937,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
             st.overlap_recovery_policy.base_backoff_ms = st.overlap_retry_base_ms;
         }
-        {
-            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-            st.vk_recovery_policy.base_backoff_ms = st.vk_retry_base_ms;
-        }
+        st.vk_recovery.apply_base_backoff();
         // Self-healing D3D11 + DirectComposition + Capture loop: survives fullscreen mode switches,
         // DXGI_ERROR_ACCESS_LOST / DEVICE_RESET / resolution changes without reloading Hexagon V81!
         while (!st.stop.load(std::memory_order_acquire)) {
@@ -8971,7 +8947,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             request_overlap=overlap;
             st.vk_active=false;
             st.vk_ion_active=false;
-            st.vk_stalled_hidden=false;
+            st.vk_recovery.stalled_hidden=false;
             st.overlap_active=false;
             bool site_is_dx12_init = false;
             bool site_is_vk_init = false;
@@ -8987,12 +8963,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 double protect_real_until=0;
                 // Pin the route until the capture device and all leases have retired.
                 hexen::pipeline::SyncInputPolicy sync_input;
-                std::unique_ptr<void,decltype(&CloseHandle)> phase_timer(nullptr,&CloseHandle);
-                std::minstd_rand phase_rng(GetCurrentProcessId());
-                std::array<int,4> phase_delays{0,1,3,6};
-                size_t phase_index=phase_delays.size();
                 const bool matched_route=(st.sync_matched || player_route) && !st.dx12_failed;
-                if (matched_route) readback.queue=st.sync_one?1:2;
+                if (matched_route) readback.queue=2;
                 if (sync_interpolate && !readback.queue) readback.queue=2;
                 sess_tel.readback=readback;
                 ComPtr<ID3D11Device> device;
@@ -9448,11 +9420,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (!want_hdr || src_fmt!=DXGI_FORMAT_R16G16B16A16_FLOAT)
                                 throw std::runtime_error("Scanout test requires FP16 WGC");
                             scanout=std::make_unique<CompositionQueue>();
-                            if(st.sync_surface) {
-                                if(!want_dx12) throw std::runtime_error("Missing surface renderer");
-                                scanout->create_shared(adapter.Get(),dx12->dev.Get(),dcomp_dev.Get(),w,h,
-                                                       sess_tel.scanout_log,st.surface_compute);
-                            } else scanout->create(device.Get(),dcomp_dev.Get(),w,h,src_fmt,true,true,sess_tel.scanout_log);
+                            scanout->create(device.Get(),dcomp_dev.Get(),w,h,src_fmt,true,true,sess_tel.scanout_log);
                             chain_ready=true;
                             actual_hdr=true;
                         } else
@@ -9618,9 +9586,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
                     }
-                    if (st.vk_recovery_enabled.load(std::memory_order_relaxed) &&
+                    if (st.vk_recovery.enabled.load(std::memory_order_relaxed) &&
                         (st.output.load() == hexen::Output::Vulkan || st.vk_requested) && !st.sync_mode) {
-                        if (st.vk_unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
+                        if (st.vk_recovery.unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
                             consecutive_recoveries = 0;
                             if (!st.vk_active.load(std::memory_order_relaxed) &&
                                 !st.vk_failed.load(std::memory_order_acquire)) {
@@ -9634,30 +9602,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         if (!st.vk_active.load(std::memory_order_relaxed) &&
                             st.vk_failed.load(std::memory_order_acquire)) {
-                            bool do_vk_retry = false;
-                            int vk_retry_idx = 0;
-                            int vk_retry_max = 3;
-                            {
-                                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                auto& vpol = st.vk_recovery_policy;
-                                if (vpol.vk_suspended && !vpol.session_vk_disabled && !vpol.permanent_vk_unsupported) {
-                                    hexen::resilience::QuietMomentSignals quiet{
-                                        !st.enabled.load(std::memory_order_relaxed),
-                                        st.vk_refocus_seen.load(std::memory_order_relaxed) ||
-                                            st.overlap_refocus_seen.load(std::memory_order_relaxed),
-                                        st.target_generation.load(std::memory_order_relaxed) != vpol.generation_at_suspend,
-                                    };
-                                    do_vk_retry = vpol.try_begin_retry(now_ms(), quiet);
-                                    vk_retry_idx = vpol.retries_used;
-                                    vk_retry_max = vpol.max_retries;
-                                }
-                            }
-                            if (do_vk_retry) {
-                                st.vk_refocus_seen.store(false, std::memory_order_release);
+                            const auto vr = st.vk_recovery.try_quiet_retry(
+                                now_ms(),
+                                !st.enabled.load(std::memory_order_relaxed),
+                                st.overlap_refocus_seen.load(std::memory_order_relaxed),
+                                st.target_generation.load(std::memory_order_relaxed));
+                            if (vr.retry) {
                                 st.vk_failed.store(false, std::memory_order_release);
                                 request_overlap = false;
-                                st.set_toast("Retrying Vulkan Apex (" + std::to_string(vk_retry_idx) + "/" +
-                                             std::to_string(vk_retry_max) + ")", 2800.0);
+                                st.set_toast("Retrying Vulkan Apex (" + std::to_string(vr.retry_idx) + "/" +
+                                             std::to_string(vr.retry_max) + ")", 2800.0);
                                 pipe.flush();
                                 readbacks.invalidate();
                                 if (st.dcomp_ready.exchange(false))
@@ -10246,11 +10200,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     // Drain that copy before waiting for a slot to upload its output.
                     // With Sync generation, two queued flips can cover the next
                     // inference. Reserve the slot only once there is something to upload.
-                    const bool defer=sync_interpolate || (player_route && st.sync_late) || (readback.stall &&
+                    const bool defer=sync_interpolate || (readback.stall &&
                         readbacks.refresh_budget.defer(readbacks.pending(),st.sync_mode.load()));
 #ifdef HEXEN_SCANOUT_LAB
                     // Wait before capture. A late buffer must never hold a WGC surface.
-                    if (scanout && !st.surface_pump && !scanout_back && scanout->acquire(50,scanout_back,scanout_view)!=WAIT_OBJECT_0)
+                    if (scanout && !scanout_back && scanout->acquire(50,scanout_back,scanout_view)!=WAIT_OBJECT_0)
                         throw std::runtime_error("Scanout admission timeout");
 #endif
                     if (readback.queue>0 && admission.event && !using_test_synth && st.enabled.load() && !defer) {
@@ -10613,17 +10567,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                             }
                             if (wait==WAIT_FAILED) readbacks.disable();
-#ifdef HEXEN_ASYNC_VK
-                        } else if (vk && vk->trial.warp && st.vk_active && gpu && st.enabled &&
-                                   st.should_capture && !st.sync_mode && first_present_committed) {
-                            const double end=now_ms()+wgc_wait_ms;
-                            bool source=vk->warpIdle(wgc.signal->handle,[&]{
-                                return gen==st.target_generation.load() && st.should_capture && st.enabled &&
-                                       !st.sync_mode && !wgc.signal->closed.load() && !st.stop.load();
-                            });
-                            wait=source?WAIT_OBJECT_0:WaitForSingleObject(wgc.signal->handle,
-                                DWORD(std::max(0.,end-now_ms())));
-#endif
                         } else if (proxy_eligible()) {
                             // Prefer a ready game image. At most one proxy wake per
                             // capture wait, with no extension of the original deadline.
@@ -10926,15 +10869,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             int thermal_cadence_min_m = 1;
                             if (st.sync_mode.load(std::memory_order_relaxed) && !active_is_dxgi) {
                                 sync_thermal_pacer.observe_source_stamps(rel_ts, now_ms());
-#ifdef HEXEN_SCANOUT_LAB
-                                const bool sync_surface_lab = st.sync_surface;
-#else
-                                constexpr bool sync_surface_lab = false;
-#endif
                                 const bool sync_thermal_eligible = st.enabled.load(std::memory_order_relaxed) &&
                                     st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
                                     !st.sync_verify && !st.record_samples.load(std::memory_order_relaxed) &&
-                                    !st.sync_ahead && !sync_surface_lab &&
                                     st.calibrated_idx.load(std::memory_order_relaxed) < 0 &&
                                     !capture_is_monitor_space && !overlap_promoted;
                                 const bool auto_can_step_down = !matched_route &&
@@ -11289,20 +11226,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     use_uma, g2_only, area, st.dx12_wide_refine,
                                                     area?std::addressof(area_mid):nullptr,slip,
                                                     slip && st.warp_camera?std::addressof(camera_ps):nullptr,st.warp_cubic,
-                                                    slip && st.warp_camera?std::addressof(hold_cs):nullptr,st.draw_fit || sync_draw,resident,sync_draw,resident && st.sync_linear);
+                                                    slip && st.warp_camera?std::addressof(hold_cs):nullptr,st.draw_fit || sync_draw,resident,sync_draw,false);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
-                                                    cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high || (player_route && st.sync_priority),
-                                                    st.isolate_queue || (player_route && st.sync_isolate),compute?cs.Get():nullptr,compute && (overlap || st.adaptive_proxy) ?
+                                                    cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
+                                                    st.isolate_queue,compute?cs.Get():nullptr,compute && (overlap || st.adaptive_proxy) ?
                                                         &sess_tel.hybrid.balance : nullptr,resolve.Get(),
                                                     g1_w,g1_h,g2_w,g2_h,out_fmt,final_ps.Get(),
                                                     use_uma, st.dx12_grid_ring || auto_warp, st.dx12_host_grid, st.dx12_discard,
-                                                    area_mid.Get(), cs.Get(),camera_ps.Get(),hold_cs.Get(),resident,shared_sync,resident && st.sync_linear
+                                                    area_mid.Get(), cs.Get(),camera_ps.Get(),hold_cs.Get(),resident,shared_sync,false
 #ifdef HEXEN_SCANOUT_LAB
                                                     ,st.high_proxy
 #endif
                                                     );
 #ifdef HEXEN_SCANOUT_LAB
-                                                if(st.surface_split) r->split_surface();
                                                 r->join_at_draw=st.join_at_draw;
 #endif
                                                 r->draw_fit=st.draw_fit || sync_draw;
@@ -11463,10 +11399,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_w=cw; cur_h=ch; staging_fmt=td.Format;
                                         model->engine.configure(cw,ch);
                                         st.vk_active=true;
-                                        {
-                                            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                            site_is_vk_init = !st.vk_recovery_policy.vk_ever_succeeded;
-                                        }
+                                        site_is_vk_init = st.vk_recovery.is_vk_init_phase();
                                         auto vk_trial_cfg = st.vk_trial;
 #ifdef HEXEN_VK_APEX
                                         vk_trial_cfg.fieldLazy = !want_hdr;
@@ -11478,29 +11411,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk->stopRequested = [&st]() { return st.stop.load(std::memory_order_acquire); };
                                         vk->stallCallback = [&st, ov_hwnd, &first_present_committed](bool hidden) {
                                             if (hidden) {
-                                                st.vk_stalled_hidden.store(true, std::memory_order_release);
+                                                st.vk_recovery.stalled_hidden.store(true, std::memory_order_release);
                                                 first_present_committed = false;
                                                 if (st.dcomp_ready.exchange(false, std::memory_order_acq_rel) && ov_hwnd) {
                                                     PostMessageW(ov_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                                                 }
                                             } else {
-                                                if (st.vk_stalled_hidden.exchange(false, std::memory_order_acq_rel)) {
-                                                    std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                                    ++st.vk_recovery_policy.fence_stalls_recovered;
-                                                }
+                                                st.vk_recovery.note_stall_recovered();
                                             }
                                         };
-                                        vk->injectFault = [&st](int site) -> bool {
-                                            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                            if (!st.vk_inject_spec.active()) return false;
-                                            const auto want = (site == 1) ? hexen::resilience::VkFaultKind::FenceTimeout
-                                                            : (site == 2) ? hexen::resilience::VkFaultKind::DeviceLost
-                                                            : (site == 3) ? hexen::resilience::VkFaultKind::PresentFailed
-                                                                          : hexen::resilience::VkFaultKind::None;
-                                            return st.vk_inject_spec.consume(want);
-                                        };
+                                        vk->injectFault = [&st](int site) { return st.vk_recovery.consume_injected_fault(site); };
                                         vk->predictPresent=st.vk_predict_present;
-                                        if(st.vk_refresh || st.vk_trial.warp) vk->refreshClock=[&](double& interval,double& remaining) {
+                                        if(st.vk_refresh) vk->refreshClock=[&](double& interval,double& remaining) {
                                             // DWM timing is desktop-wide. Do not extrapolate that
                                             // clock onto a different monitor with another cadence.
                                             MONITORINFO mi{sizeof(mi)};
@@ -11523,7 +11445,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             }
                                             return query_dcomp_vblank(interval,remaining);
                                         };
-                                        if(st.vk_trial.warp) vk->warpClock=std::move(vk->refreshClock);
                                         vk->captureSplit=st.vk_split_input;
                                         vk->coalesceReady=st.vk_zero && st.vk_admit;
                                         vk->proxyNeeded=[&pipe]() -> bool {
@@ -13441,18 +13362,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #endif
                                     st.vk_active=false;
                                     st.vk_ion_active=false;
-                                    st.vk_stalled_hidden=false;
+                                    st.vk_recovery.stalled_hidden=false;
                                     first_present_committed=false;
                                     st.dcomp_ready=false;
                                     PostMessageW(ov_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
                                     pipe.flush();
                                     int rebuild_delay_ms = 0;
-                                    bool allow_rebuild = true;
-                                    if (st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
-                                        std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                        allow_rebuild = st.vk_recovery_policy.present_rebuilds.try_record_rebuild(now_ms(), &rebuild_delay_ms);
-                                    }
-                                    if (!allow_rebuild) {
+                                    if (!st.vk_recovery.try_record_present_rebuild(now_ms(), &rebuild_delay_ms)) {
                                         st.vk_active.store(true, std::memory_order_release);
                                         throw std::runtime_error("Vulkan present rebuild limit exceeded (3 in 60s / vk_injected_present_fail)");
                                     }
@@ -13562,10 +13478,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         if (phr == S_OK) st.overlap_recovery_policy.note_healthy_tick(tp1_chk);
                                     }
                                 }
-                                if (vk && st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
-                                    std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                    st.vk_recovery_policy.vk_ever_succeeded = true;
-                                    if (phr == S_OK) st.vk_recovery_policy.note_healthy_tick(tp1_chk);
+                                if (vk) {
+                                    st.vk_recovery.note_healthy_present(tp1_chk, phr == S_OK);
                                 }
                                 last_present_wall_ms = tp1_chk;
                                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
@@ -14208,7 +14122,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         continue;
                     }
-                    Dx12Hybrid::EditGate edit_gate;
                     pipe.flush();
                     if (reuse_sync_edit) note_npu_idle();
                     else if (!hex.is_unified) idle_timer.reset();
@@ -14251,23 +14164,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             engine.recurrence.at=t_frame0;
                             engine.sync_wp_cfg = {wp_mode_cur, wp_pct_cur};
-                            if(gpu_frame && st.sync_ahead) {
-#ifdef HEXEN_ASYNC_VK
-                                if(audit_sync) dx12->audit.input=borrowed.owner ? borrowed.image.Get() :
-                                    dx12->ring[dx12->pending].base.Get();
-#endif
-                                gpu->queue_matched(swapchain.Get(),sync_id,t_frame0,boost*strength/255.f,
-                                                   hud_guard_cur,edit_gate,
-                                                   st.surface_lock.load(std::memory_order_relaxed),
-                                                   !st.sync_verify);
-                            }
                             try {
-                                __fp16* matched_fp16 = (gpu_frame && !edit_gate.slot)
+                                __fp16* matched_fp16 = gpu_frame
                                     ? gpu->matched_slot_fp16_write_ptr(cur_ticket, st.sync_upload || player_route)
                                     : nullptr;
                                 const bool use_sync_overlap = st.sync_overlap && matched_route && gpu_frame && dx12 &&
                                     dx12->resident_guide && !is_4k_tile && !reuse_sync_edit && !sync_npu_passthrough &&
-                                    !st.sync_ahead && !st.sync_cadence &&
+                                    !st.sync_cadence &&
                                     !st.sync_thermal_stride_active.load(std::memory_order_relaxed) &&
                                     !active_is_dxgi && wgc.signal;
                                 if (use_sync_overlap) {
@@ -14415,13 +14318,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 overlap_tracker.finish_active();
                                 overlap_tracker.reset();
                                 if (!st.npu_recovery_enabled.load(std::memory_order_relaxed)) throw;
-                                if(edit_gate.fence) {
-                                    hr_check(edit_gate.release(true),"Cancel queued matched draw");
-                                    ++sess_tel.sync_cancelled;
-                                    last_sync_out_gidx=-1;
-                                    trigger_npu_fault(nx.what());
-                                    continue;
-                                }
                                 trigger_npu_fault(nx.what());
                                 sync_npu_passthrough = true;
                                 qnn_ms = 0.0;
@@ -14439,16 +14335,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (slot.proxy.size() >= size_t(out_e.grid_w()) * size_t(out_e.grid_h()) * 3u) {
                                 st.screen_env.update_from_proxy_rgb3(slot.proxy.data(), out_e.grid_w(), out_e.grid_h());
                             }
-                            if (edit_gate.slot) {
-                                gpu->pack_matched(slot.edit_grid,slot.proxy,st.sync_upload || player_route,edit_gate);
-                            } else if (fp16_written) {
+                            if (fp16_written) {
                                 gpu->commit_matched_slot_packed(cur_ticket);
                             } else {
                                 gpu->pack_matched_slot(cur_ticket, slot.edit_grid, slot.proxy, st.sync_upload || player_route);
-                            }
-                            if(edit_gate.fence) {
-                                edit_gate.published=now_ms();
-                                hr_check(edit_gate.release(false),"Publish matched edit");
                             }
                             comp_ms=now_ms()-pack_gpu;
                         } else if (sync_npu_passthrough) {
@@ -14615,50 +14505,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const double cad_admit_wait = cadence_took_frame ? std::max(0.0, now_ms() - cad_admit_begin) : 0.0;
                     if (opaque_chain && (gen!=st.target_generation.load() ||
                         !st.should_capture || !st.enabled || (!matched_route && !wants_midpoints()))) continue;
-                    double eligible_cpu=0,phase_shift=0,phase_period=0,phase_left=0;
-                    if((st.sync_phase || st.sync_offset) && gpu_frame && !sync_npu_passthrough) {
-                        // Block-randomized intervention only in timed player trials. No
-                        // polling, extra GPU packet, or use of future display information.
-                        if(st.sync_offset) phase_shift=1;
-                        else {
-                            if(phase_index==phase_delays.size()) {
-                                std::shuffle(phase_delays.begin(),phase_delays.end(),phase_rng);
-                                phase_index=0;
-                            }
-                            phase_shift=phase_delays[phase_index++];
-                            query_dcomp_vblank(phase_period,phase_left);
-                        }
-                        eligible_cpu=now_ms();
-                        if(phase_shift) {
-                            if(!phase_timer) phase_timer.reset(CreateWaitableTimerExW(nullptr,nullptr,
-                                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_MODIFY_STATE|SYNCHRONIZE));
-                            LARGE_INTEGER due{};
-                            due.QuadPart=-LONGLONG(phase_shift*10000);
-                            if(!phase_timer || !SetWaitableTimer(phase_timer.get(),&due,0,nullptr,nullptr,FALSE) ||
-                                WaitForSingleObject(phase_timer.get(),50)!=WAIT_OBJECT_0)
-                                throw std::runtime_error("Sync phase timer failed");
-                            if(gen!=st.target_generation.load() || !st.should_capture || !st.enabled) continue;
-                        }
-                    }
                     const double tp0 = now_ms();
                     if(gpu_frame) {
 #ifdef HEXEN_ASYNC_VK
-                        if(audit_sync && !edit_gate.slot) dx12->audit.input=borrowed.owner ? borrowed.image.Get() :
+                        if(audit_sync) dx12->audit.input=borrowed.owner ? borrowed.image.Get() :
                             dx12->ring[dx12->pending].base.Get();
 #endif
-#ifdef HEXEN_SCANOUT_LAB
-                        if(st.sync_surface) {
-                            if(!scanout_back && scanout->acquire(st.surface_pump ? 50 : 0,scanout_back,scanout_view)!=WAIT_OBJECT_0)
-                                throw std::runtime_error("No initial matched surface");
-                            dx12->surface_output=scanout->imported[scanout->current];
-                        }
-#endif
-                        if(edit_gate.slot) gpu->finish_matched(sync_id,t_frame0,edit_gate);
-                        else gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
-                                                    nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify);
+                        gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
+                                               nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify);
                         if(dx12->shared_input) ++sess_tel.sync_shared_frames;
                         if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
-                        if(dx12->linear_edit && !sync_npu_passthrough) ++sess_tel.sync_linear_frames;
                         if (sess_enabled) {
                             sess_tel.sync_overlap_frames = overlap_tracker.overlapped_frames;
                             sess_tel.sync_overlap_replaced = overlap_tracker.replaced_pending;
@@ -14688,32 +14544,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         upload_ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
                     }
                     if (sess_enabled) present_at=now_ms();
-                    const bool flip_now=gpu_frame && ((st.sync_matched && st.opaque_immediate) ||
-                                                      (player_route && st.sync_flip));
+                    const bool flip_now=gpu_frame && (st.sync_matched && st.opaque_immediate);
                     HRESULT phr=S_OK;
-#ifdef HEXEN_SCANOUT_LAB
-                    if(st.sync_surface) {
-                        // A different device owns the manager. Publish only after
-                        // the actual writer has retired. Never flush a dummy draw.
-                        if(!gpu_frame || !scanout_back || !dx12->surface_output)
-                            throw std::runtime_error("Missing surface at Present");
-                        if(st.surface_pump) {
-                            scanout->publication.start(scanout.get(),dx12->completed.Get(),dx12->serial,++scanout_id);
-                        } else if(dx12->retired()<dx12->serial) {
-                            auto signal=dx12->notify_draw(dx12->serial);
-                            if(!signal || WaitForSingleObject(signal,500)!=WAIT_OBJECT_0 ||
-                               dx12->retired()<dx12->serial)
-                                throw std::runtime_error("Surface completion timeout");
-                        }
-                        if(!st.surface_pump) {
-                            present_at=now_ms();
-                            phr=scanout->present(++scanout_id);
-                        }
-                        dx12->surface_output.Reset();
-                        scanout_back.Reset();
-                        scanout_view.Reset();
-                    } else
-#endif
                     const double cad_before_present = cadence_took_frame ? now_ms() : 0.0;
                     if (!lens_only && !using_test_synth)
                         phr=swapchain->Present1((recording || flip_now) ? 0u : cadence_sync_interval, 0, &present_params);
@@ -14793,7 +14625,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 t_frame0,mapped_at,present_at,tp1,stage.wait,stage.acquire,stage.copy,stage.map,
                                 pack_ms,qnn_ms,dec_ms,comp_ms,tp0-sync_admit,present_at-tp0,
                                 double(gpu_frame && !sync_npu_passthrough),double(gpu_frame),
-                                double(sync_npu_passthrough),double(cw),double(ch),edit_gate.published,eligible_cpu,phase_shift,phase_period,phase_left});
+                                double(sync_npu_passthrough),double(cw),double(ch),0.0,0.0,0.0,0.0,0.0});
                         }
                         sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms, capture_lead);
                     }
@@ -14890,13 +14722,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 if (scanout) {
                     scanout->publication.finish();
                     scanout->drain();
-                    if(st.sync_surface && dx12) {
-                        sess_tel.scanout_log["split"]=bool(dx12->surface_lane);
-                        sess_tel.scanout_log["pump"]=st.surface_pump;
-                        sess_tel.scanout_log["compute_frames"]=dx12->surface_dispatches;
-                        sess_tel.scanout_log["surface_frames"]=scanout_id;
-                        sess_tel.scanout_log["scratch"]=bool(dx12->scratch);
-                    }
                 }
 #endif
             } catch (const std::exception& rec_ex) {
@@ -14916,53 +14741,31 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     continue;
                 }
                 if (st.overlap_recovery_enabled.load(std::memory_order_relaxed) ||
-                    (st.vk_recovery_enabled.load(std::memory_order_relaxed) && st.vk_active.load(std::memory_order_relaxed))) {
+                    (st.vk_recovery.enabled.load(std::memory_order_relaxed) && st.vk_active.load(std::memory_order_relaxed))) {
                     const uint64_t gen_now = st.target_generation.load(std::memory_order_relaxed);
                     const bool rec_vk = st.vk_active.exchange(false);
                     bool keep_overlap = false;
                     int outer_delay_ms = 250;
                     if (rec_vk) {
                         st.vk_ion_active.store(false, std::memory_order_relaxed);
-                        st.vk_stalled_hidden.store(false, std::memory_order_relaxed);
                         st.opaque_active = false;
-                        const auto vk_kind = hexen::resilience::classify_vk_failure(
-                            rec_ex.what(), is_npu_ex, site_is_vk_init, false, false, false);
-                        if (vk_kind == hexen::resilience::VkFaultKind::NpuError) {
-                            // Never blame Vulkan for an NPU fault.
-                            st.set_toast(hexen::resilience::vk_fault_label(vk_kind), 3500);
-                        } else {
+                        const bool can_dx12_fallback =
+                            !st.dx12_failed.load(std::memory_order_relaxed) &&
+                            st.allow_auto_output.load(std::memory_order_relaxed) &&
+                            st.release_overlap && wants_stall() &&
+                            !st.sync_mode.load(std::memory_order_relaxed) &&
+                            !st.monitor_mode.load(std::memory_order_relaxed) &&
+                            st.native_mode.load(std::memory_order_relaxed);
+                        const auto vdec = st.vk_recovery.handle_runtime_fault(
+                            rec_ex.what(), is_npu_ex, site_is_vk_init, can_dx12_fallback, now_ms(), gen_now);
+                        if (vdec.blame_vk) {
                             ++sess_tel.hybrid.vk_failed;
-                            st.vk_refocus_seen.store(false, std::memory_order_release);
-                            const bool can_dx12_fallback =
-                                !st.dx12_failed.load(std::memory_order_relaxed) &&
-                                st.allow_auto_output.load(std::memory_order_relaxed) &&
-                                st.release_overlap && wants_stall() &&
-                                !st.sync_mode.load(std::memory_order_relaxed) &&
-                                !st.monitor_mode.load(std::memory_order_relaxed) &&
-                                st.native_mode.load(std::memory_order_relaxed);
-                            std::string vk_msg;
-                            if (st.vk_recovery_enabled.load(std::memory_order_relaxed)) {
-                                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                                auto& vpol = st.vk_recovery_policy;
-                                if (vpol.record_fault(vk_kind, rec_ex.what(), now_ms(), gen_now)) {
-                                    st.vk_failed.store(true, std::memory_order_release);
-                                    vk_msg = vpol.panel_reason_text(can_dx12_fallback);
-                                }
-                            } else {
-                                st.vk_failed.store(true, std::memory_order_release);
-                                vk_msg = can_dx12_fallback
-                                    ? "Vulkan unavailable — falling back to DX12 Overlap"
-                                    : "Vulkan unavailable — falling back to DX11";
-                            }
-                            if (can_dx12_fallback) {
-                                keep_overlap = true;
-                                request_overlap = true;
-                            } else {
-                                request_overlap = false;
-                            }
+                            if (vdec.suspend_vk) st.vk_failed.store(true, std::memory_order_release);
+                            keep_overlap = vdec.use_dx12_fallback;
+                            request_overlap = vdec.use_dx12_fallback;
                             st.overlap_active = false;
-                            if (!vk_msg.empty()) st.set_toast(vk_msg, 4000);
                         }
+                        if (!vdec.toast_msg.empty()) st.set_toast(vdec.toast_msg, vdec.blame_vk ? 4000 : 3500);
                         std::fprintf(stderr, "[Vulkan] %s\n", rec_ex.what());
                     } else {
                         const auto cause = hexen::resilience::classify_failure(
@@ -15628,7 +15431,7 @@ int run_verify_vk_recovery(const fs::path& hexagon_dir, const fs::path& out_json
 
     OverlayState st;
     st.use_prefs = false;
-    st.vk_recovery_enabled.store(true);
+    st.vk_recovery.enabled.store(true);
     st.overlap_recovery_enabled.store(true);
     st.npu_recovery_enabled.store(true);
     HWND hw = CreateWindowExW(
@@ -15707,9 +15510,9 @@ int run_verify_vk_recovery(const fs::path& hexagon_dir, const fs::path& out_json
                 const auto k = hexen::resilience::classify_vk_failure(ex.what());
                 timeout_hid_overlay = f0 && hidden_seen;
                 timeout_faulted = (k == hexen::resilience::VkFaultKind::FenceTimeout);
-                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                st.vk_recovery_policy.base_backoff_ms = 20.0;
-                st.vk_recovery_policy.record_fault(k, ex.what(), 1000.0, 1);
+                std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
+                st.vk_recovery.policy.base_backoff_ms = 20.0;
+                st.vk_recovery.policy.record_fault(k, ex.what(), 1000.0, 1);
             }
             {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -15720,8 +15523,8 @@ int run_verify_vk_recovery(const fs::path& hexagon_dir, const fs::path& out_json
             }
             // Recover back to Vulkan on quiet moment
             {
-                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                st.vk_recovery_policy.try_begin_retry(1100.0, {true, false, false});
+                std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
+                st.vk_recovery.policy.try_begin_retry(1100.0, {true, false, false});
             }
             vk.reset();
         }
@@ -15738,16 +15541,16 @@ int run_verify_vk_recovery(const fs::path& hexagon_dir, const fs::path& out_json
             } catch (const std::exception& ex) {
                 const auto k = hexen::resilience::classify_vk_failure(ex.what());
                 device_lost_faulted = (k == hexen::resilience::VkFaultKind::DeviceLost);
-                std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
+                std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
                 double t = 2000.0;
                 for (int r = 0; r < 4; ++r) {
-                    st.vk_recovery_policy.record_fault(k, ex.what(), t, 1);
+                    st.vk_recovery.policy.record_fault(k, ex.what(), t, 1);
                     t += 500.0;
-                    st.vk_recovery_policy.try_begin_retry(t, {false, true, false});
+                    st.vk_recovery.policy.try_begin_retry(t, {false, true, false});
                     t += 50.0;
                 }
-                device_lost_settled_after3 = st.vk_recovery_policy.session_vk_disabled &&
-                                             !st.vk_recovery_policy.can_use_vk();
+                device_lost_settled_after3 = st.vk_recovery.policy.session_vk_disabled &&
+                                             !st.vk_recovery.policy.can_use_vk();
             }
             vk.reset();
         }
@@ -15841,8 +15644,8 @@ int run_verify_vk_recovery(const fs::path& hexagon_dir, const fs::path& out_json
     unlock_cleared_vk = !st.vk_failed.load();
 
     {
-        std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-        st.vk_recovery_policy.record_fault(hexen::resilience::VkFaultKind::DeviceLost, "VK_ERROR_DEVICE_LOST", 9000.0, 2);
+        std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
+        st.vk_recovery.policy.record_fault(hexen::resilience::VkFaultKind::DeviceLost, "VK_ERROR_DEVICE_LOST", 9000.0, 2);
     }
     st.vk_failed.store(true);
     SendMessageW(hw, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
@@ -22389,7 +22192,7 @@ int wmain(int argc, wchar_t** argv) {
 #ifdef HEXEN_SCANOUT_LAB
     bool high_proxy=false, join_at_draw=false;
     int fill_phase=0;
-    bool scanout_test=false, surface_test=false, surface_compute=false, surface_pump=false, surface_split=false;
+    bool scanout_test=false;
 #endif
     bool readback_refresh=false, readback_budget=false, readback_whole=false, readback_profile=false;
     int refresh_after_ms=-1;
@@ -22491,9 +22294,7 @@ int wmain(int argc, wchar_t** argv) {
     bool fence_pack=false, draw_fit=false;
     bool quiet_worker=false,quiet_present=false;
     bool sync_draw=false,sync_shared=false,sync_cycle=false;
-    bool sync_clock=false,sync_isolate=false,sync_one=false,sync_late=false,sync_flip=false;
-    bool sync_linear=false,sync_priority=false;
-    bool sync_ahead=false, sync_phase=false, sync_offset=false;
+    bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
     bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false, verify_vk_selfcheck=false;
@@ -22893,16 +22694,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--sync-trace") sync_trace=true;
             else if (arg == L"--sync-player") sync_player=sync_trace=true;
-            else if (arg == L"--sync-offset") sync_offset=true;
-            else if (arg == L"--sync-phase") sync_phase=true;
-            else if (arg == L"--sync-ahead") sync_ahead=true;
-            else if (arg == L"--sync-linear") sync_linear=true;
-            else if (arg == L"--sync-priority") sync_isolate=sync_priority=true;
             else if (arg == L"--sync-clock") sync_clock=true;
-            else if (arg == L"--sync-isolate") sync_isolate=true;
-            else if (arg == L"--sync-one") sync_one=true;
-            else if (arg == L"--sync-late") sync_late=sync_one=true;
-            else if (arg == L"--sync-flip") sync_flip=true;
 #ifdef HEXEN_ASYNC_VK
             else if (arg == L"--vk-staged") vk_staged=true;
             else if (arg == L"--vk-verify") vk_verify=true;
@@ -22937,68 +22729,16 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--vk-capture-ahead") vk_ahead=true;
             else if (arg == L"--vk-batch") vk_batch=true;
             else if (arg == L"--vk-pre") vk_trial.pre=true;
-            else if (arg == L"--vk-one") vk_trial.one=true;
             else if (arg == L"--vk-mailbox") vk_trial.mailbox=true;
             else if (arg == L"--vk-window") vk_trial.window=true;
-            else if (arg == L"--vk-elapsed") vk_trial.elapsed=true;
-            else if (arg == L"--vk-dx-uma") vk_trial.dxUma=true;
-            else if (arg == L"--vk-dx-compact") vk_trial.dxCompact=true;
-            else if (arg == L"--vk-skip-ready-sem") vk_trial.skipReadySem=true;
-            else if (arg == L"--vk-high-compute") vk_trial.highCompute=true;
-            else if (arg == L"--vk-low-compute") vk_trial.lowCompute=true;
             else if (arg == L"--vk-piggyback-proxy") vk_trial.piggybackProxy=true;
-            else if (arg == L"--vk-demand-proxy") vk_trial.demandProxy=true;
-            else if (arg == L"--vk-dx-time") vk_trial.dxTime=true;
-            else if (arg == L"--vk-dx-direct") vk_trial.directQueue=true;
-            else if (arg == L"--vk-dx-wake") vk_trial.dxWake=true;
-            else if (arg == L"--vk-forecast") vk_trial.forecast=true;
             else if (arg == L"--vk-dx-compute") vk_trial.dxCompute=true;
             else if (arg == L"--vk-host") vk_trial.host=true;
-            else if (arg == L"--vk-warp-shadow") vk_trial.warp=1;
-            else if (arg == L"--vk-warp-fill") vk_trial.warp=2;
-            else if (arg == L"--vk-history-target") vk_trial.historyTarget=true;
-            else if (arg == L"--vk-variable") vk_trial.variableWarp=true;
-            else if (arg == L"--vk-warp-time") vk_trial.warpQueue=1;
-            else if (arg == L"--vk-warp-queue") vk_trial.warpQueue=2;
-            else if (arg == L"--vk-warp-precheck") vk_trial.warpQueue=3;
-            else if (arg == L"--vk-motion-observe") vk_trial.warpPredict=1;
-            else if (arg == L"--vk-motion-gate") vk_trial.warpPredict=2;
-            else if (arg == L"--vk-motion-idle") vk_trial.warpPredict=3;
-            else if (arg == L"--vk-motion-consensus-observe") vk_trial.warpPredict=4;
-            else if (arg == L"--vk-motion-consensus") vk_trial.warpPredict=5;
-            else if (arg == L"--vk-motion-coordinated") vk_trial.warpPredict=6;
-            else if (arg == L"--vk-warp-stages") vk_trial.warpStages=true;
-            else if (arg == L"--vk-field-compare") vk_trial.fieldCompare=true;
             else if (arg == L"--vk-field-box") vk_trial.fieldBox=true;
-            else if (arg == L"--vk-field-adaptive") vk_trial.fieldAdaptive=true;
-            else if (arg == L"--vk-field-cubic") vk_trial.fieldCubic=true;
-            else if (arg == L"--vk-field-smart") vk_trial.fieldSmart=true;
             else if (arg == L"--vk-field-lazy") vk_trial.fieldLazy=true;
-            else if (arg == L"--vk-warp-field") vk_trial.warpField=true;
-            else if (arg == L"--vk-latest-ready") vk_trial.latestReady=true;
-            else if (arg == L"--vk-warp-capture") vk_trial.warpCapture=true;
-            else if (arg == L"--vk-warp-guided") vk_trial.warpGuided=true;
-            else if (arg == L"--vk-warp-test-left40") vk_trial.warpTestDx=-40;
-            else if (arg == L"--vk-warp-test-right64") vk_trial.warpTestDx=64;
-            else if (arg == L"--vk-warp-pair") vk_trial.warpPair=true;
-            else if (arg == L"--vk-warp-hierarchy-shadow") vk_trial.warpHierarchy=true;
-            else if (arg == L"--vk-warp-support") vk_trial.warpSupport=true;
-            else if (arg == L"--vk-warp-draw-observe") vk_trial.warpDraw=1;
-            else if (arg == L"--vk-warp-draw-gate") vk_trial.warpDraw=2;
-            else if (arg == L"--vk-warp-draw-budget-observe") vk_trial.warpDraw=3;
-            else if (arg == L"--vk-warp-draw-budget-gate") vk_trial.warpDraw=4;
-            else if (arg == L"--vk-warp-probe-observe") vk_trial.warpProbe=1;
-            else if (arg == L"--vk-warp-probe-gate") vk_trial.warpProbe=2;
-            else if (arg == L"--vk-warp-probe-adaptive") vk_trial.warpProbe=3;
-            else if (arg == L"--vk-warp-probe-early") vk_trial.warpProbe=4;
-            else if (arg == L"--vk-warp-probe-early-observe") vk_trial.warpProbe=5;
-            else if (arg == L"--vk-warp-patch") vk_trial.warpPatch=true;
-            else if (arg == L"--vk-pulse") vk_trial.pulse=true;
             else if (arg == L"--vk-high") vk_trial.high=true;
             else if (arg == L"--vk-ring") vk_trial.ring=true;
             else if (arg == L"--vk-tiled") vk_trial.tiled=true;
-            else if (arg == L"--vk-lean") vk_trial.lean=true;
-            else if (arg == L"--vk-scan") vk_trial.scan=true;
             else if (arg == L"--vk-fuse") vk_trial.fuse=true;
             else if (arg == L"--vk-predict-present") vk_predict_present=true;
             else if (arg == L"--vk-refresh") vk_refresh=true;
@@ -23031,10 +22771,6 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--lab-phase-fence") fill_phase=4;
             else if (arg == L"--lab-draw-join") join_at_draw=true;
             else if (arg == L"--lab-proxy-high") high_proxy=true;
-            else if (arg == L"--sync-surface-split") surface_split=surface_pump=surface_test=surface_compute=true;
-            else if (arg == L"--sync-surface-pump") surface_pump=surface_test=surface_compute=true;
-            else if (arg == L"--sync-surface") surface_test=surface_compute=true;
-            else if (arg == L"--sync-surface-draw") surface_test=true;
 #endif
             else if (arg == L"--opaque-dxgi") opaque_test=hybrid=true;
             else if (arg == L"--hybrid-early") hybrid=hybrid_early=true;
@@ -23789,11 +23525,11 @@ int wmain(int argc, wchar_t** argv) {
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);
         st.overlap_retry_base_ms = overlap_retry_base_ms;
-        st.vk_recovery_enabled.store(vk_recovery);
-        st.vk_retry_base_ms = vk_retry_base_ms;
+        st.vk_recovery.enabled.store(vk_recovery);
+        st.vk_recovery.retry_base_ms = vk_retry_base_ms;
         if (vk_inject_spec.active()) {
-            std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-            st.vk_inject_spec = vk_inject_spec;
+            std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
+            st.vk_recovery.inject_spec = vk_inject_spec;
         }
         st.inject_overlap_fault_cause.store(inject_overlap_fault_cause);
         st.inject_overlap_fault_remaining.store(inject_overlap_fault_count);
@@ -23913,12 +23649,8 @@ int wmain(int argc, wchar_t** argv) {
             vk_ahead = true;
             if (!vk_lane_explicit) vk_lane = vk_trial.piggybackProxy ? 0 : 2;
         }
-        if (vk_trial.piggybackProxy && vk_trial.demandProxy)
-            throw std::runtime_error("Cannot request both piggyback and demand proxy scheduling");
         if (vk_trial.piggybackProxy && vk_lane != 0)
             throw std::runtime_error("Piggyback Full-GMEM single-submit uses the graphics queue (omit --vk-lane compute)");
-        if (vk_trial.highCompute && vk_trial.lowCompute)
-            throw std::runtime_error("Cannot request both high and low compute priority");
         st.vk_requested=vk_requested;
         st.vk_staged=vk_staged;
         st.vk_shadow=vk_shadow;
@@ -23965,85 +23697,27 @@ int wmain(int argc, wchar_t** argv) {
         if((vk_predict_present || vk_refresh) && (!vk_zero || (!vk_trial.dxCompute && (vk_capture || vk_lane!=2)) ||
             wgc_buffers!=3 || vk_admit || (vk_clocks && !vk_trial.pre)))
             throw std::runtime_error("Vulkan presentation pacing needs three-buffer direct compute");
-        if((vk_trial.pre || vk_trial.one || vk_trial.mailbox || vk_trial.lean || vk_trial.scan || vk_trial.fuse) &&
+        if((vk_trial.pre || vk_trial.mailbox || vk_trial.fuse) &&
            (!vk_zero || (vk_capture && !vk_trial.dxCompute) || vk_on12 || vk_admit || wgc_buffers!=3 ||
-            (vk_lane!=2 && vk_lane!=0) || ((vk_trial.one || vk_trial.mailbox) && !vk_trial.pre) ||
-            (vk_trial.one && vk_trial.mailbox) || vk_predict_present))
+            (vk_lane!=2 && vk_lane!=0) || (vk_trial.mailbox && !vk_trial.pre) || vk_predict_present))
             throw std::runtime_error("Vulkan experiments need three-buffer direct capture and compatible pacing");
         if((vk_trial.tiled && !vk_trial.ring) || (vk_trial.ring && (!vk_pack || !vk_zero || vk_on12 ||
             ((!vk_trial.dxCompute && (vk_capture || (vk_lane!=2 && vk_lane!=0))) || (vk_trial.dxCompute && vk_lane)) ||
             wgc_buffers!=3 || vk_admit || vk_predict_present)))
             throw std::runtime_error("Grid sharing requires direct packing and three-buffer Vulkan compute");
-        if((vk_trial.directQueue || vk_trial.dxWake || vk_trial.forecast || vk_trial.dxTime || vk_trial.dxUma || vk_trial.dxCompact) && !vk_trial.dxCompute)
-            throw std::runtime_error("Bridge options require DX12 input");
-        if(vk_trial.dxCompact && !vk_trial.dxUma)
-            throw std::runtime_error("Compact DX12 grid requires UMA proxy");
-        if(vk_trial.skipReadySem && (!vk_zero || vk_capture || vk_on12))
-            throw std::runtime_error("Skip ready semaphore requires direct WGC Vulkan proxy");
-        if(vk_trial.highCompute && vk_trial.lowCompute)
-            throw std::runtime_error("Cannot request both high and low compute priority");
-        if((vk_trial.highCompute || vk_trial.lowCompute) && (!vk_zero || vk_lane!=2 || vk_on12 || vk_trial.high))
-            throw std::runtime_error("Compute queue global priority requires direct Vulkan compute lane");
-        if(vk_trial.piggybackProxy && vk_trial.demandProxy)
-            throw std::runtime_error("Cannot request both piggyback and demand proxy scheduling");
-        if((vk_trial.piggybackProxy || vk_trial.demandProxy) &&
+        if(vk_trial.piggybackProxy &&
            (!vk_zero || vk_capture || vk_on12 || vk_lane!=0 || vk_batch || vk_trial.high))
-            throw std::runtime_error("Piggyback and demand proxy require direct graphics-lane Vulkan without batching");
-        if(vk_trial.forecast && (!vk_trial.pre || !vk_refresh || vk_trial.pulse || vk_trial.one || vk_trial.mailbox))
-            throw std::runtime_error("Forecast requires pre-capture refresh");
+            throw std::runtime_error("Piggyback proxy requires direct graphics-lane Vulkan without batching");
         if(vk_trial.dxCompute && (!vk_zero || !vk_capture || vk_on12 || vk_lane || wgc_buffers!=3 ||
-            vk_predict_present || vk_refresh!=vk_trial.forecast || vk_trial.pulse || vk_trial.one || vk_trial.mailbox ||
-            vk_trial.lean || vk_trial.scan || vk_trial.high || vk_admit))
+            vk_predict_present || vk_refresh || vk_trial.mailbox || vk_trial.high || vk_admit))
             throw std::runtime_error("DX12 proxy requires direct three-buffer WGC and external capture input");
         if(vk_trial.window && vk_shadow!=AsyncVk::Dense && vk_shadow!=AsyncVk::Fixtures)
             throw std::runtime_error("Window search requires the read-only dense or fixture shadow path");
-        if((vk_trial.elapsed && (!vk_clocks || !vk_zero || vk_lane!=2 || vk_batch || vk_capture)) ||
-           (vk_trial.host && !vk_trial.tiled))
-            throw std::runtime_error("Elapsed requires compute GPU clocks and host upload requires tiled grids");
-        if(vk_trial.pulse && (!vk_trial.pre || !vk_refresh || vk_trial.one || vk_trial.mailbox))
-            throw std::runtime_error("Refresh-limited admission needs two-slot pre-capture pacing");
-        if(vk_trial.high && (!vk_zero || !vk_batch || !vk_trial.pre || vk_trial.one || vk_trial.mailbox ||
-            vk_lane || vk_trial.lean || vk_trial.scan || vk_trial.fuse || vk_trial.ring || vk_pack))
+        if(vk_trial.host && !vk_trial.tiled)
+            throw std::runtime_error("Host upload requires tiled grids");
+        if(vk_trial.high && (!vk_zero || !vk_batch || !vk_trial.pre || vk_trial.mailbox ||
+            vk_lane || vk_trial.fuse || vk_trial.ring || vk_pack))
             throw std::runtime_error("Priority diagnostic requires the single graphics queue paired trial");
-        if(vk_trial.warpDraw && (vk_trial.warpProbe || vk_trial.warpPredict!=6 || vk_trial.warpPatch))
-            throw std::runtime_error("Real draw timing requires coordinated Framewarp without the separate probe");
-        if(vk_trial.warpProbe && (vk_trial.warpPredict!=6 || vk_trial.warpPatch))
-            throw std::runtime_error("Queue probe requires coordinated Framewarp with the ordinary matcher");
-        if(vk_trial.warpPatch && vk_trial.warpPredict!=6)
-            throw std::runtime_error("Framewarp patch trial requires coordinated prediction");
-        if(vk_trial.latestReady && (!vk_trial.warpCapture || vk_trial.mailbox))
-            throw std::runtime_error("Latest Ready requires the capture guide lab");
-        if((vk_trial.fieldSmart && vk_trial.fieldLazy) ||
-           ((vk_trial.fieldBox || vk_trial.fieldAdaptive || vk_trial.fieldCubic || vk_trial.fieldCompare || vk_trial.fieldSmart || vk_trial.fieldLazy) && !vk_trial.warpField))
-            throw std::runtime_error("Choose one regional scheduling policy, with regional motion enabled");
-        if(vk_trial.warpField && (!vk_trial.warpCapture || vk_trial.warpGuided))
-            throw std::runtime_error("Regional motion requires capture guides without the global-only search");
-        if(vk_trial.warpTestDx!=-4 && (!vk_verify || !(vk_trial.warpGuided || vk_trial.warpField)))
-            throw std::runtime_error("Wide pan reference requires guided verification");
-        if(vk_trial.warpGuided && !vk_trial.warpCapture)
-            throw std::runtime_error("Camera guidance requires capture guides");
-        if(vk_trial.warpCapture && (!vk_trial.warpSupport || vk_trial.warpHierarchy ||
-                                  vk_trial.warpPatch || vk_trial.warpProbe || !vk_trial.ring))
-            throw std::runtime_error("Capture guides require the coordinated motion audit and split descriptors");
-        if(vk_trial.warpPair && !vk_trial.warpHierarchy)
-            throw std::runtime_error("Paired motion diagnostics require hierarchy shadow");
-        if(vk_trial.warpHierarchy && (!vk_trial.warpSupport || vk_trial.warpPatch || vk_trial.warpProbe))
-            throw std::runtime_error("Hierarchy shadow requires the standard coordinated motion audit");
-        if(vk_trial.warpSupport && (!vk_trial.warpStages || vk_trial.warpPredict!=6))
-            throw std::runtime_error("Motion diagnostics require coordinated Framewarp and stage timestamps");
-        if(vk_trial.warpStages && vk_trial.warpQueue!=3)
-            throw std::runtime_error("Framewarp stage timing requires the sparse precheck");
-        if(vk_trial.warpPredict && (vk_trial.warpQueue!=3 || !vk_trial.historyTarget || vk_trial.scan))
-            throw std::runtime_error("Motion admission requires the three-slot Framewarp precheck path");
-        if(vk_trial.warpQueue && !vk_trial.variableWarp)
-            throw std::runtime_error("Warp queue timing requires variable cadence");
-        if(vk_trial.variableWarp && !vk_trial.warp)
-            throw std::runtime_error("Variable cadence requires Vulkan Framewarp");
-        if(vk_trial.historyTarget && (!vk_trial.warp || !vk_trial.tiled))
-            throw std::runtime_error("History target needs tiled Vulkan Framewarp");
-        if(vk_trial.warp && (!vk_zero || vk_lane!=2 || vk_trial.pre || vk_clocks || vk_refresh ||
-           vk_admit || vk_predict_present || vk_batch || vk_shadow || vk_trial.dxCompute || vk_capture))
-            throw std::runtime_error("Framewarp requires the timed direct compute Vulkan path");
 #endif
         st.vk_trial=vk_trial;
         st.vk_predict_present=vk_predict_present;
@@ -24188,25 +23862,9 @@ int wmain(int argc, wchar_t** argv) {
                        !vk_requested &&
 #endif
                        !slip_mode && !st.dx12_grid_ring && !st.dx12_uma_proxy && !st.split_proxy;
-        if((sync_clock || sync_one || sync_isolate || sync_flip) && (!sync_player || !st.sync_player))
-            throw std::runtime_error("Sync timing variants require the timed automatic Sync player");
-        if(sync_linear && (!sync_trace || (!st.sync_player && !sync_resident)))
-            throw std::runtime_error("Linear edit requires a timed matched player or resident trial");
-        if(sync_ahead && (!sync_trace || (!st.sync_player && !sync_resident) || sync_one || sync_flip))
-            throw std::runtime_error("Early draw requires a timed matched player or resident trial with normal admission");
-        if((sync_phase || sync_offset) && (!sync_player || !st.sync_player || !sync_trace || sync_ahead ||
-            sync_one || sync_flip || (sync_phase && sync_offset)))
-            throw std::runtime_error("Phase trial requires ordinary timed Sync player admission");
-        st.sync_offset=sync_offset;
-        st.sync_phase=sync_phase;
-        st.sync_ahead=sync_ahead;
-        st.sync_priority=sync_priority;
-        st.sync_linear=sync_linear;
+        if(sync_clock && (!sync_player || !st.sync_player))
+            throw std::runtime_error("Sync clock requires the timed automatic Sync player");
         st.sync_clock=sync_clock;
-        st.sync_one=sync_one;
-        st.sync_late=sync_late;
-        st.sync_isolate=sync_isolate;
-        st.sync_flip=sync_flip;
         st.sync_npu_retry=!disable_npu_retry;
         st.sync_dx_retry=!disable_dx_retry;
         st.framewarp_player=!slip_mode &&
@@ -24248,29 +23906,20 @@ int wmain(int argc, wchar_t** argv) {
             st.gpu_above=true;
         }
 #ifdef HEXEN_SCANOUT_LAB
-        if (join_at_draw && (surface_test || high_proxy || resolve_compute))
+        if (join_at_draw && (high_proxy || resolve_compute))
             throw std::runtime_error("Late join requires regular DXGI");
         if ((join_at_draw || high_proxy) && (session_log_path.empty() || session_seconds<=0 || session_seconds>90 ||
-                           use_prefs || interactive_tray || scanout_test || dx12_high || sync_priority ||
-                           (surface_test && !surface_split) || !(sync_resident || warp_camera)))
+                           use_prefs || interactive_tray || scanout_test || dx12_high ||
+                           !(sync_resident || warp_camera)))
             throw std::runtime_error("Proxy trial requires an isolated, timed matched Sync or camera trial");
         st.high_proxy=high_proxy;
         if(fill_phase && (session_log_path.empty() || session_seconds<=0 || session_seconds>90 ||
            use_prefs || interactive_tray || sync_mode || (fill_phase==4 ? !st.framewarp_player : (!warp_camera || !ground_clock)) ||
-           high_proxy || join_at_draw || scanout_test || surface_test))
+           high_proxy || join_at_draw || scanout_test))
             throw std::runtime_error("Phase requires an isolated timed Framewarp trial");
         st.fill_phase=fill_phase;
         st.join_at_draw=join_at_draw;
-        if (surface_test && (scanout_test || !sync_resident || !sync_draw || sync_shared || sync_clock ||
-                             sync_ahead || sync_player || sync_cycle || session_seconds<=0 || session_seconds>90 ||
-                             opaque_immediate || use_prefs || st.split_present || interactive_tray))
-            throw std::runtime_error("Surface test needs bounded matched resident Sync");
-        st.sync_surface=surface_test;
-        st.surface_compute=surface_compute;
-        st.surface_pump=surface_pump;
-        st.surface_split=surface_split;
-        st.scanout=scanout_test || surface_test;
-        if(surface_test) st.resolve_compute=surface_compute;
+        st.scanout=scanout_test;
         if (scanout_test && (session_log_path.empty() || session_seconds<=0 || session_seconds>90 ||
                            use_prefs || sync_mode || (scanout_test && (presentation_probe || opaque_test)) || st.split_present ||
                            present_mailbox_override>0 || interactive_tray))
@@ -24519,10 +24168,7 @@ int wmain(int argc, wchar_t** argv) {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                     st.overlap_recovery_policy.reset_for_renderer_selection();
                 }
-                {
-                    std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
-                    st.vk_recovery_policy.reset_for_renderer_selection();
-                }
+                st.vk_recovery.reset_for_selection();
                 st.invalidate_capture();
                 save_overlay_prefs(st);
             };
@@ -24537,10 +24183,9 @@ int wmain(int argc, wchar_t** argv) {
                     if (!st.vk_apex_available.load(std::memory_order_relaxed))
                         return std::string("Vulkan 1.4 driver unavailable on this system.");
                     if (st.vk_failed.load(std::memory_order_relaxed)) {
-                        std::lock_guard<std::mutex> lk(st.vk_recovery_mu);
                         const bool dx12_fb = st.overlap_active.load(std::memory_order_relaxed) ||
                                              st.dx12_active.load(std::memory_order_relaxed);
-                        const std::string reason = st.vk_recovery_policy.panel_reason_text(dx12_fb);
+                        const std::string reason = st.vk_recovery.panel_reason(dx12_fb);
                         if (!reason.empty()) return reason;
                         return std::string("Vulkan failed   ·   select Vulkan again to retry.");
                     }

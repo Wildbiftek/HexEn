@@ -4,8 +4,10 @@
 #include "presentation_policy.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -430,5 +432,142 @@ inline hexen::Output effective_output_with_vk_fallback(hexen::Output requested, 
     }
     return requested;
 }
+
+// Thread-safe coordinator encapsulating Vulkan recovery policy, fault-injection
+// hooks, quiet-moment retries, and bounded present rebuilds out of run_worker.
+struct VkRecoveryCoordinator {
+    std::atomic<bool> enabled{true};
+    double retry_base_ms = VkRecoveryPolicy::kDefaultBaseBackoffMs;
+    std::atomic<bool> refocus_seen{false};
+    std::atomic<bool> unlock_resume_req{false};
+    std::atomic<bool> stalled_hidden{false};
+    mutable std::mutex mu;
+    VkRecoveryPolicy policy;
+    VkFaultInjectionSpec inject_spec{};
+
+    struct RetryDecision {
+        bool retry = false;
+        int retry_idx = 0;
+        int retry_max = VkRecoveryPolicy::kDefaultMaxRetries;
+    };
+
+    struct FaultDecision {
+        VkFaultKind kind = VkFaultKind::None;
+        bool blame_vk = false;
+        bool suspend_vk = false;
+        bool use_dx12_fallback = false;
+        std::string toast_msg;
+    };
+
+    void apply_base_backoff() {
+        std::lock_guard<std::mutex> lk(mu);
+        policy.base_backoff_ms = retry_base_ms;
+    }
+
+    bool is_vk_init_phase() const {
+        std::lock_guard<std::mutex> lk(mu);
+        return !policy.vk_ever_succeeded;
+    }
+
+    void note_stall_recovered() {
+        if (stalled_hidden.exchange(false, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lk(mu);
+            ++policy.fence_stalls_recovered;
+        }
+    }
+
+    bool consume_injected_fault(int site) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!inject_spec.active()) return false;
+        const auto want = (site == 1) ? VkFaultKind::FenceTimeout
+                        : (site == 2) ? VkFaultKind::DeviceLost
+                        : (site == 3) ? VkFaultKind::PresentFailed
+                                      : VkFaultKind::None;
+        return inject_spec.consume(want);
+    }
+
+    bool on_unlock_or_resume(double now_ms_val) {
+        if (!enabled.load(std::memory_order_relaxed)) return false;
+        bool retry = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            retry = policy.on_unlock_or_resume(now_ms_val);
+        }
+        unlock_resume_req.store(true, std::memory_order_release);
+        return retry;
+    }
+
+    RetryDecision try_quiet_retry(double now_ms_val, bool effect_paused, bool other_refocus, uint64_t target_gen) {
+        RetryDecision out{};
+        if (!enabled.load(std::memory_order_relaxed)) return out;
+        std::lock_guard<std::mutex> lk(mu);
+        if (policy.vk_suspended && !policy.session_vk_disabled && !policy.permanent_vk_unsupported) {
+            QuietMomentSignals quiet{
+                effect_paused,
+                refocus_seen.load(std::memory_order_relaxed) || other_refocus,
+                target_gen != policy.generation_at_suspend,
+            };
+            out.retry = policy.try_begin_retry(now_ms_val, quiet);
+            out.retry_idx = policy.retries_used;
+            out.retry_max = policy.max_retries;
+        }
+        if (out.retry) refocus_seen.store(false, std::memory_order_release);
+        return out;
+    }
+
+    bool try_record_present_rebuild(double now_ms_val, int* out_delay_ms) {
+        if (!enabled.load(std::memory_order_relaxed)) {
+            if (out_delay_ms) *out_delay_ms = 0;
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        return policy.present_rebuilds.try_record_rebuild(now_ms_val, out_delay_ms);
+    }
+
+    void note_healthy_present(double now_ms_val, bool present_ok) {
+        if (!enabled.load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> lk(mu);
+        policy.vk_ever_succeeded = true;
+        if (present_ok) policy.note_healthy_tick(now_ms_val);
+    }
+
+    FaultDecision handle_runtime_fault(const std::string& msg, bool is_npu_ex, bool is_vk_init,
+                                       bool can_dx12_fallback, double now_ms_val, uint64_t gen_now) {
+        FaultDecision out{};
+        stalled_hidden.store(false, std::memory_order_relaxed);
+        out.kind = classify_vk_failure(msg, is_npu_ex, is_vk_init, false, false, false);
+        if (out.kind == VkFaultKind::NpuError) {
+            out.blame_vk = false;
+            out.toast_msg = vk_fault_label(out.kind);
+            return out;
+        }
+        out.blame_vk = true;
+        out.use_dx12_fallback = can_dx12_fallback;
+        refocus_seen.store(false, std::memory_order_release);
+        if (enabled.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (policy.record_fault(out.kind, msg, now_ms_val, gen_now)) {
+                out.suspend_vk = true;
+                out.toast_msg = policy.panel_reason_text(can_dx12_fallback);
+            }
+        } else {
+            out.suspend_vk = true;
+            out.toast_msg = can_dx12_fallback
+                ? "Vulkan unavailable — falling back to DX12 Overlap"
+                : "Vulkan unavailable — falling back to DX11";
+        }
+        return out;
+    }
+
+    void reset_for_selection() {
+        std::lock_guard<std::mutex> lk(mu);
+        policy.reset_for_renderer_selection();
+    }
+
+    std::string panel_reason(bool fallback_is_dx12) const {
+        std::lock_guard<std::mutex> lk(mu);
+        return policy.panel_reason_text(fallback_is_dx12);
+    }
+};
 
 }  // namespace hexen::resilience

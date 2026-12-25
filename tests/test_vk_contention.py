@@ -181,7 +181,6 @@ class VkContentionTests(unittest.TestCase):
     def test_native_contracts_for_reducers_and_dozen_diag(self) -> None:
         vk_hdr = (ROOT / "native" / "async_vulkan.hpp").read_text(encoding="utf-8")
         self.assertIn("piggybackProxy", vk_hdr)
-        self.assertIn("demandProxy", vk_hdr)
         self.assertIn("proxyNeeded", vk_hdr)
         self.assertIn("proxyPiggybacked", vk_hdr)
         self.assertIn("proxyEarly", vk_hdr)
