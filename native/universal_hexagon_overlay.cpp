@@ -660,6 +660,9 @@ struct HexagonSession {
         Qnn_Tensor_t q_out = QNN_TENSOR_INIT;
         uint16_t* ion_in_u16 = nullptr;
         uint16_t* ion_out_u16 = nullptr;
+        std::array<Qnn_Tensor_t, 3> ion_in_ring_q{};
+        std::array<uint16_t*, 3> ion_in_ring_u16{nullptr, nullptr, nullptr};
+        int ion_in_ring_count = 0;
         size_t in_bytes = 0;
         size_t out_bytes = 0;
     };
@@ -983,6 +986,11 @@ public:
                         ion_mgr.register_tensor(slot.q_in, slot.in_dims.data(), 4, QNN_DATATYPE_UFIXED_POINT_16, slot.in_bytes));
                     slot.ion_out_u16 = static_cast<uint16_t*>(
                         ion_mgr.register_tensor(slot.q_out, slot.out_dims.data(), 4, QNN_DATATYPE_UFIXED_POINT_16, slot.out_bytes));
+                    if (slot.ion_in_u16) {
+                        slot.ion_in_ring_q[0] = slot.q_in;
+                        slot.ion_in_ring_u16[0] = slot.ion_in_u16;
+                        slot.ion_in_ring_count = 1;
+                    }
                 }
                 zero_copy_ion_active = (ion_mgr.registered_count() > 0);
             }
@@ -1260,15 +1268,37 @@ public:
         return out_ch == 96 ? "StudentV7 Apex" : "StudentV6 HMX64";
     }
 
+    bool ensure_ion_in_ring(int gidx) {
+        if (!is_unified || gidx < 0 || gidx >= int(unified_graphs.size())) return false;
+        auto& slot = unified_graphs[size_t(gidx)];
+        if (slot.ion_in_ring_count >= 3) return true;
+        if (!slot.ion_in_u16 || !ion_mgr.available() || slot.partition) return false;
+        while (slot.ion_in_ring_count < 3) {
+            const int idx = slot.ion_in_ring_count;
+            Qnn_Tensor_t t = slot.q_in;
+            t.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            t.v1.memHandle = nullptr;
+            void* p = ion_mgr.register_tensor(t, slot.in_dims.data(), 4, QNN_DATATYPE_UFIXED_POINT_16, slot.in_bytes);
+            if (!p) break;
+            slot.ion_in_ring_q[size_t(idx)] = t;
+            slot.ion_in_ring_u16[size_t(idx)] = static_cast<uint16_t*>(p);
+            ++slot.ion_in_ring_count;
+        }
+        return slot.ion_in_ring_count >= 3;
+    }
+
     template <class AbortPred>
     bool execute_unified_graph_abortable(int gidx, uint16_t* in_u16, uint32_t in_bytes,
                                          uint16_t* out_u16, uint32_t out_bytes,
-                                         AbortPred&& should_abort) {
+                                         AbortPred&& should_abort, int ion_in_slot = -1) {
         ++execution_serial;
         const auto& slot = unified_graphs.at(size_t(gidx));
-        Qnn_Tensor_t tin = slot.q_in;
+        Qnn_Tensor_t tin = (ion_in_slot >= 0 && ion_in_slot < slot.ion_in_ring_count)
+            ? slot.ion_in_ring_q[size_t(ion_in_slot)] : slot.q_in;
         Qnn_Tensor_t tout = slot.q_out;
-        if (slot.ion_in_u16) {
+        if (ion_in_slot >= 0 && ion_in_slot < slot.ion_in_ring_count) {
+            // Direct zero-copy GPU-lifted ION tensor: no host copy!
+        } else if (slot.ion_in_u16) {
             if (in_u16 != slot.ion_in_u16) std::memcpy(slot.ion_in_u16, in_u16, in_bytes);
         } else {
             tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
@@ -3137,6 +3167,7 @@ struct OverlayState {
     std::atomic<int> white_point_mode{1};  // 0=Off, 1=Auto Damped, 2=Manual
     std::atomic<int> white_point_pct{100}; // 70..150%
     std::atomic<int> live_wp_pct{100};
+    std::atomic<int> live_wp_milli{1000};
     float nr_style = 0.0f;                 // lab CLI [-0.08..+0.08]
     float nr_tone = 1.0f;                  // CLI [0.50..1.35]
     float nr_structure = 1.0f;             // CLI [0.50..1.35]
@@ -3345,6 +3376,7 @@ struct OverlayState {
     AsyncVk::Trial vk_trial{};
     bool vk_predict_present=false,vk_refresh=false,vk_zero=false,vk_on12=false,vk_hint=false,vk_capture=false,vk_split_input=false,vk_ahead=false,vk_smooth=false,vk_admit=false,vk_trim=false,vk_clocks=false,vk_batch=false;
     bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false;
+    bool vk_ion_lift=true;
     std::atomic<bool> vk_active{false};
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
@@ -5098,12 +5130,75 @@ struct AsyncTeacherRunner {
     double held_ms=0;
     uint64_t pickup_epoch=1; // protected by mu, invalidated before pause/join
 
+    // Zero-Copy Adreno -> Hexagon V81 3-slot ION Lift state machine (protected by mu).
+    // States: 0=Free, 1=GpuWriting, 2=GpuReady, 3=HtpExecuting.
+    int ion_ring_gidx = -1;
+    int ion_slot_state[3] = {0, 0, 0};
+    int ion_slot_wp_milli[3] = {1000, 1000, 1000};
+    int pending_ion_slot = -1;
+    int pending_ion_gidx = -1;
+    int pending_ion_wp_milli = 1000;
+    std::atomic<uint64_t> ion_lifted_frames{0};
+
+    void reset_ion_ring(int gidx) {
+        std::lock_guard<std::mutex> guard(mu);
+        ion_ring_gidx = gidx;
+        for (int i = 0; i < 3; ++i) { ion_slot_state[i] = 0; ion_slot_wp_milli[i] = 1000; }
+        pending_ion_slot = -1;
+        pending_ion_gidx = -1;
+        pending_ion_wp_milli = 1000;
+    }
+
+    int acquire_ion_write_slot(int wp_milli) {
+        std::lock_guard<std::mutex> guard(mu);
+        if (ion_ring_gidx < 0) return -1;
+        for (int i = 0; i < 3; ++i) {
+            if (ion_slot_state[i] == 0) {
+                ion_slot_state[i] = 1;
+                ion_slot_wp_milli[i] = wp_milli;
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    void release_ion_slot_locked(int slot) {
+        if (slot >= 0 && slot < 3) {
+            if (pending_ion_slot == slot) { pending_ion_slot = -1; pending_ion_gidx = -1; }
+            ion_slot_state[slot] = 0;
+        }
+    }
+
+    void release_ion_slot(int slot) {
+        if (slot < 0 || slot >= 3) return;
+        std::lock_guard<std::mutex> guard(mu);
+        release_ion_slot_locked(slot);
+    }
+
+    void commit_ion_ready_locked(int slot, int gidx) {
+        if (pending_ion_slot >= 0 && pending_ion_slot != slot) {
+            ion_slot_state[pending_ion_slot] = 0;
+        }
+        if (slot >= 0 && slot < 3 && gidx >= 0 && gidx == ion_ring_gidx && ion_slot_state[slot] == 1) {
+            ion_slot_state[slot] = 2;
+            pending_ion_slot = slot;
+            pending_ion_gidx = gidx;
+            pending_ion_wp_milli = ion_slot_wp_milli[slot];
+        } else {
+            if (slot >= 0 && slot < 3 && ion_slot_state[slot] == 1) ion_slot_state[slot] = 0;
+            pending_ion_slot = -1;
+            pending_ion_gidx = -1;
+        }
+    }
+
     AsyncVk::Pickup arm_pickup(OverlayState& st, const LiveHybrid& gpu) {
         const uint64_t generation=gpu.generation;
         const int preset=gpu.preset, family=gpu.family;
         const int aw=gpu.grid1_w,ah=gpu.grid1_h,bw=gpu.grid2_w,bh=gpu.grid2_h;
         const double source=gpu.sampled_at, lead=gpu.dx_lead;
         const float temporal=st.temporal.load();
+        AsyncVk* const vk_ptr = gpu.vk;
+        const int lift_gidx = ion_ring_gidx;
         uint64_t epoch;
         {
             std::lock_guard<std::mutex> guard(mu);
@@ -5111,12 +5206,14 @@ struct AsyncTeacherRunner {
             if(st.vk_admit) admission.submitted=source;
         }
         return [=,&st](const void* data) {
+            const int lifted_slot = vk_ptr ? vk_ptr->completed_ion_slot(-1) : -1;
             const double ready=now_ms();
             const size_t stride=size_t(std::max(aw,bw)), cells=stride*(ah+bh);
             auto& p=pickup;
             const bool fused=st.vk_trial.fuse;
             bool compare=epoch==p.previous_epoch && p.previous.size()==cells*4;
             if(!fused && compare && !memcmp(p.previous.data(),data,cells*8)) {
+                release_ion_slot(lifted_slot);
                 ++p.duplicates;
                 return;
             }
@@ -5136,7 +5233,7 @@ struct AsyncTeacherRunner {
                     if(memcmp(p.previous.data(),data,cells*8) || a!=p.a || b!=p.b)
                         throw std::runtime_error("Fused pickup mismatch");
                 }
-                if(compare) { ++p.duplicates; return; }
+                if(compare) { release_ion_slot(lifted_slot); ++p.duplicates; return; }
             } else {
                 compare=false;
                 if(ah) LiveHybrid::unpack(data,stride*8,aw,ah,p.a.data(),compare);
@@ -5151,12 +5248,14 @@ struct AsyncTeacherRunner {
                    st.target_generation!=generation || st.active_family_idx!=family ||
                    st.sync_mode || st.active_rate()!=hexen::Rate::Full ||
                    stop_req || err || source<=p.last) {
+                    release_ion_slot_locked(lifted_slot);
                     ++p.stale;
                     return;
                 }
                 if(st.vk_zero && st.vk_admit) admission.delivery(source,ready);
                 pending_proxy.swap(p.a);
                 pending_proxy2.swap(p.b);
+                commit_ion_ready_locked(lifted_slot, lift_gidx);
                 pending_preset=preset;
                 stamp_pending(source,source,st.pair_policy);
                 queued=pending_time.queued;
@@ -5490,6 +5589,9 @@ struct AsyncTeacherRunner {
             {"disp_consume_lock_us_p99", percentile(dlk, 0.99)},
             {"prod_post_npu_cpu_ms_med", percentile(pcpu, 0.50)},
             {"prod_post_npu_cpu_ms_p95", percentile(pcpu, 0.95)},
+#ifdef HEXEN_ASYNC_VK
+            {"vk_ion_lifted_frames", ion_lifted_frames.load(std::memory_order_relaxed)},
+#endif
         };
     }
 
@@ -5561,11 +5663,34 @@ struct AsyncTeacherRunner {
                     double local_capture_ms = 0.0;
                     double local_capture_lead_ms = -1.0;
                     double local_preparation_ms = 0;
+#ifdef HEXEN_ASYNC_VK
+                    int local_ion_slot = -1;
+                    int local_ion_gidx = -1;
+                    int local_ion_wp_milli = 1000;
+                    auto* ion_self = this;
+                    struct IonSlotGuard {
+                        decltype(ion_self) self = nullptr;
+                        int* slot = nullptr;
+                        ~IonSlotGuard() {
+                            if (self && slot && *slot >= 0) {
+                                self->release_ion_slot(*slot);
+                                *slot = -1;
+                            }
+                        }
+                    } ion_slot_guard{ion_self, &local_ion_slot};
+#endif
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         for (;;) {
                             if (stop_req) break;
                             if (pause_req) {
+#ifdef HEXEN_ASYNC_VK
+                                if (pending_ion_slot >= 0 && pending_ion_slot < 3) {
+                                    ion_slot_state[pending_ion_slot] = 0;
+                                    pending_ion_slot = -1;
+                                    pending_ion_gidx = -1;
+                                }
+#endif
                                 prior = {};
                                 wp_tracker.reset();
                                 input_sequence.reset();
@@ -5693,6 +5818,16 @@ struct AsyncTeacherRunner {
                         paused = false;
                         local_p1.swap(pending_proxy);
                         local_p2.swap(pending_proxy2);
+#ifdef HEXEN_ASYNC_VK
+                        local_ion_slot = pending_ion_slot;
+                        local_ion_gidx = pending_ion_gidx;
+                        local_ion_wp_milli = pending_ion_wp_milli;
+                        if (local_ion_slot >= 0 && local_ion_slot < 3) {
+                            ion_slot_state[local_ion_slot] = 3; // HtpExecuting
+                            pending_ion_slot = -1;
+                            pending_ion_gidx = -1;
+                        }
+#endif
                         pidx = pending_preset;
                         consumed_seq = pending_seq;
                         pending_unread_atomic.store(false, std::memory_order_release);
@@ -5773,6 +5908,7 @@ struct AsyncTeacherRunner {
                     eng.set_white_point_scale(wp_s);
                     st.live_wp_pct.store(int(std::lround(wp_s * 100.0f)), std::memory_order_relaxed);
                     const int cur_wp_milli = e1.white_point_milli();
+                    st.live_wp_milli.store(cur_wp_milli, std::memory_order_relaxed);
                     const auto& previous = output.prev_published();
                     // S1.proxy may be overwritten by the second lift. Keep the
                     // unmodified source for temporal decoding and publication.
@@ -5884,14 +6020,26 @@ struct AsyncTeacherRunner {
                         uint16_t* in1 = hex.unified_in_ptr(pr.pass1_idx, S1);
                         uint16_t* out1 = hex.unified_out_ptr(pr.pass1_idx, S1);
                         const double t0 = now_ms();
-                        if(cond) e1.conditioned_front(S1,local_p1,local_p1,in1,npu_pool,first);
+                        int use_ion_slot = -1;
+#ifdef HEXEN_ASYNC_VK
+                        if (!cond && direct && local_ion_slot >= 0 && local_ion_gidx == pr.pass1_idx &&
+                            std::abs(local_ion_wp_milli - cur_wp_milli) <= 5) {
+                            if (local_ion_wp_milli != cur_wp_milli)
+                                eng.set_white_point_scale(float(local_ion_wp_milli) * 0.001f);
+                            use_ion_slot = local_ion_slot;
+                            ion_lifted_frames.fetch_add(1, std::memory_order_relaxed);
+                        }
+#endif
+                        if (use_ion_slot >= 0) {
+                            // Zero-Copy Adreno -> Hexagon V81 ION Lift already quantized the input tensor!
+                        } else if(cond) e1.conditioned_front(S1,local_p1,local_p1,in1,npu_pool,first);
                         else if (direct) e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
                         else e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
                         const double t1 = now_ms();
                         const CpuTimesMs qcpu0 = get_thread_cpu_times_ms();
                         const bool p1_done = hex.execute_unified_graph_abortable(
                             pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
-                            out1, uint32_t(e1.out_elems() * 2), should_abort_partition);
+                            out1, uint32_t(e1.out_elems() * 2), should_abort_partition, use_ion_slot);
                         const CpuTimesMs qcpu1 = get_thread_cpu_times_ms();
                         step_p1_cpu_ms = std::max(0.0, qcpu1.total() - qcpu0.total());
                         step_qnn_cpu_ms += step_p1_cpu_ms;
@@ -5998,7 +6146,20 @@ struct AsyncTeacherRunner {
                                 hex.reused_graph_calls.fetch_add(1, std::memory_order_relaxed);
                                 hex.reused_first_only.fetch_add(1, std::memory_order_relaxed);
                             } else {
-                                if(cond) e1.conditioned_front(S1,local_p1,local_p1,in1,npu_pool,first);
+                                int use_ion_slot = -1;
+#ifdef HEXEN_ASYNC_VK
+                                if (!cond && fast_lift && e1.is_pure() && local_ion_slot >= 0 &&
+                                    local_ion_gidx == pr.pass1_idx &&
+                                    std::abs(local_ion_wp_milli - cur_wp_milli) <= 5) {
+                                    if (local_ion_wp_milli != cur_wp_milli)
+                                        eng.set_white_point_scale(float(local_ion_wp_milli) * 0.001f);
+                                    use_ion_slot = local_ion_slot;
+                                    ion_lifted_frames.fetch_add(1, std::memory_order_relaxed);
+                                }
+#endif
+                                if (use_ion_slot >= 0) {
+                                    // Zero-Copy Adreno -> Hexagon V81 ION Lift already quantized Pass 1 input!
+                                } else if(cond) e1.conditioned_front(S1,local_p1,local_p1,in1,npu_pool,first);
                                 else if (fast_lift && e1.is_pure()) {
                                     e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
                                 } else {
@@ -6008,7 +6169,7 @@ struct AsyncTeacherRunner {
                                 const CpuTimesMs qcpu1_0 = get_thread_cpu_times_ms();
                                 const bool p1_ok = hex.execute_unified_graph_abortable(
                                     pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
-                                    out1, uint32_t(e1.out_elems() * 2), should_abort_partition);
+                                    out1, uint32_t(e1.out_elems() * 2), should_abort_partition, use_ion_slot);
                                 const CpuTimesMs qcpu1_1 = get_thread_cpu_times_ms();
                                 step_p1_cpu_ms = std::max(0.0, qcpu1_1.total() - qcpu1_0.total());
                                 step_qnn_cpu_ms += step_p1_cpu_ms;
@@ -9639,6 +9800,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             pipe.pending_proxy2.clear();
                         }
                         pipe.pending_preset=gpu->preset;
+#ifdef HEXEN_ASYNC_VK
+                        if (vk && gpu->last_ion_slot >= 0) {
+                            pipe.commit_ion_ready_locked(gpu->last_ion_slot, pipe.ion_ring_gidx);
+                            gpu->last_ion_slot = -1;
+                        }
+#endif
                         pipe.stamp_pending(gpu->last,gpu->last,st.pair_policy);
                         pipe.pending_capture_lead_ms=gpu->lead;
                         pipe.temporal_val=temporal;
@@ -10986,9 +11153,43 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             return (now_ms()-started)>=std::max(0.0,ema-4.0);
                                         };
                                         ++sess_tel.hybrid.vk_rebuilds;
+#ifdef HEXEN_VK_APEX
+                                        opaque_chain = true;
+                                        swapchain_want_hdr = swapchain_is_hdr = want_hdr;
+                                        dx12_chain = false;
+                                        st.live_hdr_active = want_hdr;
+                                        pipe.reset_ion_ring(-1);
+                                        const int vk_pidx = requested_preset(false);
+                                        if (st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
+                                            vk_pidx < int(hex.unified_presets.size())) {
+                                            const int lift_gidx = hex.unified_presets[size_t(vk_pidx)].pass1_idx;
+                                            auto& lift_e = *engine.unified_engines[size_t(lift_gidx)];
+                                            if (lift_e.is_pure() && hex.ensure_ion_in_ring(lift_gidx)) {
+                                                const auto& gslot = hex.unified_graphs[size_t(lift_gidx)];
+                                                AsyncVk::IonLiftSpec ispec{};
+                                                ispec.lift_f16_1024b = lift_e.lift_weights_f16();
+                                                ispec.noise_f16 = lift_e.noise_f16();
+                                                ispec.grid_w = uint32_t(lift_e.grid_w());
+                                                ispec.grid_h = uint32_t(lift_e.grid_h());
+                                                ispec.field_w = uint32_t(lift_e.field_w());
+                                                ispec.field_h = uint32_t(lift_e.field_h());
+                                                ispec.y_offset = 0;
+                                                ispec.in_scale = lift_e.in_scale();
+                                                ispec.in_zp = float(lift_e.in_zp());
+                                                ispec.slot_count = gslot.ion_in_ring_count;
+                                                for (int si = 0; si < ispec.slot_count; ++si)
+                                                    ispec.ion_ptrs[si] = gslot.ion_in_ring_u16[size_t(si)];
+                                                ispec.ion_bytes = gslot.in_bytes;
+                                                if (vk->configure_ion_lift(ispec)) {
+                                                    pipe.reset_ion_ring(lift_gidx);
+                                                }
+                                            }
+                                        }
+#else
                                         opaque_chain=swapchain_want_hdr=swapchain_is_hdr=true;
                                         dx12_chain=false;
                                         st.live_hdr_active=true;
+#endif
                                     }
                                     return;
                                 }
@@ -11320,8 +11521,38 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         close_winrt(frame);
                                         continue;
                                     }
-                                } else if (!gpu->capture(src_tex.Get(), t_frame0, capture_lead, &borrowed, captured_source_ms)) {
-                                    close_winrt(frame);continue;
+                                } else {
+#ifdef HEXEN_VK_APEX
+                                    int armed_ion_wslot = -1;
+                                    if (vk && vk->ion_lift_active() && pipe.ion_ring_gidx >= 0 &&
+                                        hex.is_unified && pipe.ion_ring_gidx < int(engine.unified_engines.size())) {
+                                        auto& lift_e = *engine.unified_engines[size_t(pipe.ion_ring_gidx)];
+                                        const int wp_milli = std::clamp(st.live_wp_milli.load(std::memory_order_relaxed), 700, 1500);
+                                        const float wp_f = float(wp_milli) * 0.001f;
+                                        armed_ion_wslot = pipe.acquire_ion_write_slot(wp_milli);
+                                        if (armed_ion_wslot >= 0) {
+                                            vk->arm_ion_slot(armed_ion_wslot, 1.0f / wp_f,
+                                                             lift_e.nr_style(), lift_e.nr_tone(), lift_e.nr_structure(),
+                                                             lift_e.has_custom_conditioning());
+                                        }
+                                    }
+#endif
+                                    if (!gpu->capture(src_tex.Get(), t_frame0, capture_lead, &borrowed, captured_source_ms)) {
+#ifdef HEXEN_VK_APEX
+                                        if (armed_ion_wslot >= 0) pipe.release_ion_slot(armed_ion_wslot);
+#endif
+                                        close_winrt(frame); continue;
+                                    }
+#ifdef HEXEN_VK_APEX
+                                    if (vk && gpu->vk_slot >= 0 && gpu->vk_slot < 3) {
+                                        const int prev_s = gpu->vk_ion_slots[size_t(gpu->vk_slot)];
+                                        if (prev_s >= 0 && prev_s != armed_ion_wslot) {
+                                            std::lock_guard<std::mutex> lk(pipe.mu);
+                                            if (pipe.ion_slot_state[prev_s] == 1) pipe.ion_slot_state[prev_s] = 0;
+                                        }
+                                        gpu->vk_ion_slots[size_t(gpu->vk_slot)] = armed_ion_wslot;
+                                    }
+#endif
                                 }
                                 if(dx12 && dx12->witness) {
                                     opportunity_row=&sess_tel.hybrid.opportunities.back();
@@ -12697,7 +12928,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     scanout_view, swapchain.Get(), pv.image, split_mode_cur, split_x);
                                     } else if(late_select) {
                                         // The pre-wait dispatch only consumes geometry and HDR constants.
-                                        AsyncVk::Frame input{cw,ch,cw,ch,0,1,gpu->white,1,
+                                        AsyncVk::Frame input{cw,ch,cw,ch,0,gpu->is_hdr()?1:0,gpu->white,1,
                                             0,0,0,0,0,0,0,0,gpu->grid1_w,gpu->grid1_h,gpu->grid2_w,gpu->grid2_h,0,0,{}};
                                         vk->render(input,nullptr,nullptr,0);
                                     } else finish_hybrid(back.Get());
@@ -21212,7 +21443,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_predict_present=false,vk_refresh=false,vk_zero=false,vk_on12=false,vk_hint=false,vk_capture=false,vk_split_input=false,vk_ahead=false,vk_smooth=false,vk_admit=false,vk_trim=false,vk_clocks=false,vk_batch=false;
     bool warp_accel=false,warp_poll=false,warp_audit=false,warp_perspective=false,warp_depth=false;
     bool warp_retry=false,warp_relief=false;
-    bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false,vk_verify=false,async_events=false,async_display_audit=false,warp_fixed=false,warp_cap=false,warp_tracks=false,warp_nominal=false,warp_ring=false,trim_proxy=false,warp_phase=false,warp_separate=false,warp_seed=false,warp_layers=false,warp_parallax=false;
+    bool vk_pack=false,vk_hpm=false,vk_select=false,vk_requested=false,vk_staged=false,vk_pickup=false,vk_late=false,vk_verify=false,vk_ion_lift=true,async_events=false,async_display_audit=false,warp_fixed=false,warp_cap=false,warp_tracks=false,warp_nominal=false,warp_ring=false,trim_proxy=false,warp_phase=false,warp_separate=false,warp_seed=false,warp_layers=false,warp_parallax=false;
     int warp_transfer=0;
     bool hybrid=false,hybrid_check=false,regional=true,hybrid_early=false,opaque_test=false,split_proxy=false,direct_wgc=false;
     auto submission=hexen::SubmissionWindow::Off;
@@ -21823,7 +22054,9 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--vk-smooth") vk_smooth=true;
             else if (arg == L"--vk-admit") vk_admit=true;
             else if (arg == L"--vk-pickup") vk_pickup=true;
-#ifdef HEXEN_VK_PRIME
+            else if (arg == L"--vk-ion-lift") vk_ion_lift=true;
+            else if (arg == L"--no-vk-ion-lift") vk_ion_lift=false;
+#if defined(HEXEN_VK_PRIME) || defined(HEXEN_VK_APEX)
             else if (arg == L"--vk-lane") {
                 const auto lane=need();
                 if(lane==L"second") vk_lane=1;
@@ -22814,6 +23047,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_lane=vk_lane;
         st.vk_pickup=vk_pickup;
         st.vk_late=vk_late;
+        st.vk_ion_lift=vk_ion_lift;
         if(sync_trace && (use_prefs || !sync_mode || session_log_path.empty() ||
                           session_seconds<=0 || session_seconds>90))
             throw std::runtime_error("Sync tracing requires --sync --no-prefs and a session of at most 90 seconds");

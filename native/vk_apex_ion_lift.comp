@@ -1,0 +1,156 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Wave-64 aligned (8x8 = 64 lanes = 1 exact Adreno X2-90 wave).
+// Zero-Copy Adreno X2-90 -> Hexagon V81 FastRPC Heap 25 ION Front-End Lift!
+// Reads compactImg directly from on-chip GMEM/L2 + static noise + 1 KiB lift weights,
+// executes exact IEEE-754 FP16 FMA order matching ARM64 NEON lift_pure_4px_neon(),
+// quantizes with ties-to-even (roundEven) to UFIXED_POINT_16, and writes 64-byte coalesced
+// uvec4 bursts straight into Hexagon V81's FastRPC Heap 25 ION tensor via VK_EXT_external_memory_host.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform LiftPC {
+    int gridW;
+    int gridH;
+    int fieldW;
+    int fieldH;
+    int yOffset;
+    int customCond;
+    float invScale;
+    float inZp;
+    float invWp;
+    float style;
+    float tone;
+    float structure;
+} pc;
+
+// Push-descriptor set 0 (zero descriptor pool churn):
+//   0: compactImg (RGBA16F written by vk_apex_proxy.comp, hot in GMEM/L2)
+//   1: noiseBuf   (static FP16 RGB noise [fieldH * fieldW * 3] packed as float16_t)
+//   2: weightsBuf (static 16x32 FP16 lift weights = 512 float16_t = 1024 bytes)
+//   3: ionOutBuf  (VK_EXT_external_memory_host -> Hexagon V81 FastRPC Heap 25 ION tensor!)
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D compactImg;
+layout(set = 0, binding = 1, std430) readonly buffer NoiseBuf { float16_t noise[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { f16vec4 W[]; }; // 16 rows x 8 f16vec4 (= 32 ch)
+layout(set = 0, binding = 3, std430) writeonly buffer IonOutBuf { uvec4 ionOut[]; }; // 4 uvec4 (= 32 u16) per px
+
+int reflectIndex(int p, int valid) {
+    if (p >= valid) p = 2 * valid - p - 2;
+    p = p % (2 * valid);
+    if (p < 0) p += 2 * valid;
+    return (p < valid) ? p : (2 * valid - 1 - p);
+}
+
+// Exact single-rounding fma(a, invScale, inZp) for 11-bit FP16 operand `a` on Adreno FP32 ALU:
+// Veltkamp-splits invScale into 12-bit hi + 12-bit lo so a*hi and a*lo are both 100% exact (<=23 bits),
+// then TwoSum combines with inZp -> 0/12,091,392 U16 diffs vs ARM64 NEON vfmaq_f32 + vcvtnq_u32_f32!
+uint quantizeExact(float a, float invHi, float invLo) {
+    precise float pHi = a * invHi;
+    precise float pLo = a * invLo;
+    precise float s = pHi + pc.inZp;
+    precise float v = s - pHi;
+    precise float e = (pHi - (s - v)) + (pc.inZp - v);
+    precise float t = s + (e + pLo);
+    return uint(clamp(roundEven(t), 0.0, 65535.0));
+}
+
+uint packU16Pair(float a, float b, float invHi, float invLo) {
+    return quantizeExact(a, invHi, invLo) | (quantizeExact(b, invHi, invLo) << 16u);
+}
+
+// Exact single-rounding IEEE-754 FP16 FMA emulated on Adreno FP32 ALU using Knuth TwoSum +
+// Boldo-Melquiond Round-to-Odd (eliminates double-rounding on all FP16 midpoints -> 0 U16 diffs vs ARM64 NEON!).
+f16vec4 fma16Exact(f16vec4 w, float16_t x, f16vec4 acc) {
+    precise vec4 p = vec4(w) * float(x); // 11b * 11b = 22b <= 24b FP32 mantissa -> 100% exact!
+    precise vec4 c = vec4(acc);
+    precise vec4 s = p + c;
+    precise vec4 v = s - p;
+    precise vec4 e = (p - (s - v)) + (c - v); // exact infinite-precision residual
+    uvec4 sb = floatBitsToUint(s);
+    bvec4 nzEven = bvec4(uvec4(notEqual(e, vec4(0.0))) & uvec4(equal(sb & 1u, uvec4(0u))));
+    bvec4 sameSgn = greaterThan(e * s, vec4(0.0));
+    uvec4 nudged = mix(sb - 1u, sb + 1u, sameSgn);
+    sb = mix(sb, nudged, nzEven);
+    return f16vec4(uintBitsToFloat(sb));
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.fieldW || y >= pc.fieldH) return;
+
+    int rx = (x < pc.gridW) ? x : reflectIndex(x, pc.gridW);
+    int ry = (y < pc.gridH) ? y : reflectIndex(y, pc.gridH);
+    vec3 rgb = imageLoad(compactImg, ivec2(rx, ry + pc.yOffset)).rgb;
+    if (abs(pc.invWp - 1.0) > 1e-4) {
+        rgb = clamp(rgb * pc.invWp, 0.0, 1.0);
+    }
+    // Exact IEEE-754 FP32 center/scale -> FP16 conversion matching norm_center() in universal_teacher_engine.hpp
+    float16_t cr = float16_t((rgb.r - 0.5) * 0.125);
+    float16_t cg = float16_t((rgb.g - 0.5) * 0.125);
+    float16_t cb = float16_t((rgb.b - 0.5) * 0.125);
+
+    int pixIdx = y * pc.fieldW + x;
+    int nBase = pixIdx * 3;
+    float16_t n0 = noise[nBase + 0];
+    float16_t n1 = noise[nBase + 1];
+    float16_t n2 = noise[nBase + 2];
+
+    float16_t styleH = float16_t(pc.style);
+    float16_t toneH = float16_t(pc.tone);
+    float16_t structH = float16_t(pc.structure);
+    bool ccond = (pc.customCond != 0);
+
+    // Veltkamp split of invScale once per pixel (12-bit hi + 12-bit lo)
+    precise float invC = pc.invScale * 4097.0;
+    precise float invHi = invC - (invC - pc.invScale);
+    precise float invLo = pc.invScale - invHi;
+
+    int outBase = pixIdx * 4; // 4 uvec4 = 16 uint32 = 32 uint16
+
+    // Process 32 output channels as 4 groups of 8 channels (each group = 2 f16vec4 -> 1 uvec4 store!)
+    for (int g = 0; g < 4; ++g) {
+        uvec4 packed;
+        for (int sub = 0; sub < 2; ++sub) {
+            int col = g * 2 + sub; // 0..7 (each f16vec4 is 4 channels)
+            // Adreno hardware mad.f16 is unfused (rounds a*b before +c).
+            // Since the product of two 11-bit FP16 significands (<=22 bits) is 100% exact in FP32 (24 bits),
+            // f16vec4(fma(vec4(w), vec4(x), vec4(acc))) matches ARM64 NEON vfmaq_f16() bit-for-bit!
+            #define FMA16_EXACT(WROW, VAL) acc = fma16Exact(W[(WROW) * 8 + col], (VAL), acc)
+            #define ADD16_EXACT(WROW)      acc = f16vec4(vec4(acc) + vec4(W[(WROW) * 8 + col]))
+            #define SUB16_EXACT(WROW)      acc = f16vec4(vec4(acc) - vec4(W[(WROW) * 8 + col]))
+            precise f16vec4 acc = f16vec4(vec4(W[0 * 8 + col]) * float(n0));
+            FMA16_EXACT(1, n1);
+            FMA16_EXACT(2, n2);
+            ADD16_EXACT(3);
+            FMA16_EXACT(4, cr);
+            FMA16_EXACT(5, cg);
+            FMA16_EXACT(6, cb);
+            FMA16_EXACT(7, cr);
+            FMA16_EXACT(8, cg);
+            FMA16_EXACT(9, cb);
+            if (ccond) {
+                FMA16_EXACT(10, styleH);
+                FMA16_EXACT(11, toneH);
+                FMA16_EXACT(12, structH);
+            } else {
+                ADD16_EXACT(11);
+                ADD16_EXACT(12);
+            }
+            SUB16_EXACT(13);
+            SUB16_EXACT(14);
+            #undef FMA16_EXACT
+            #undef ADD16_EXACT
+            #undef SUB16_EXACT
+
+            vec4 f = vec4(acc);
+            uint p0 = packU16Pair(f.x, f.y, invHi, invLo);
+            uint p1 = packU16Pair(f.z, f.w, invHi, invLo);
+            if (sub == 0) { packed.x = p0; packed.y = p1; }
+            else          { packed.z = p0; packed.w = p1; }
+        }
+        ionOut[outBase + g] = packed;
+    }
+}

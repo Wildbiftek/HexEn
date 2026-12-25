@@ -15,23 +15,85 @@ def variant_directory(typed,fragment,ahead,prime,apex=False):
     return OUT
 
 
+def _inject_spirv_rte16(header_path):
+    """Add SPIR-V 1.4+ OpCapability RoundingModeRTE (4467) and OpExecutionMode %main RoundingModeRTE 16 (4462).
+
+    Adreno X2-90 executes FP16 ALU ops in RTZ unless RoundingModeRTE 16 is explicitly declared;
+    declaring RTE 16 aligns GPU FP16 FMAs bit-for-bit with ARM64 NEON vfmaq_f16.
+    """
+    import re
+    text = header_path.read_text(encoding="utf8")
+    m = re.search(r"\{([^}]+)\}", text, re.S)
+    if not m:
+        raise RuntimeError(f"Unexpected SPIR-V header format in {header_path}")
+    words = [int(tok.strip(), 0) for tok in m.group(1).split(",") if tok.strip()]
+    if len(words) < 5 or words[0] != 0x07230203:
+        raise RuntimeError(f"Invalid SPIR-V magic in {header_path}")
+    # Scan instruction boundaries starting at word 5
+    cap_end = 5
+    exec_end = None
+    entry_id = None
+    has_cap = False
+    has_exec = False
+    i = 5
+    while i < len(words):
+        wc = words[i] >> 16
+        op = words[i] & 0xFFFF
+        if wc <= 0:
+            break
+        if op == 17:  # OpCapability
+            cap_end = i + wc
+            if wc >= 2 and words[i + 1] == 4467:
+                has_cap = True
+        elif op == 15:  # OpEntryPoint
+            if wc >= 3 and entry_id is None:
+                entry_id = words[i + 2]
+            if exec_end is None:
+                exec_end = i + wc
+        elif op in (16, 4456):  # OpExecutionMode / OpExecutionModeId
+            exec_end = i + wc
+            if op == 16 and wc >= 4 and words[i + 2] == 4462 and words[i + 3] == 16:
+                has_exec = True
+        i += wc
+    if entry_id is None:
+        raise RuntimeError(f"Missing OpEntryPoint in {header_path}")
+    out = list(words)
+    shift = 0
+    if not has_cap:
+        out[cap_end:cap_end] = [(2 << 16) | 17, 4467]  # OpCapability RoundingModeRTE
+        shift += 2
+    if not has_exec:
+        ins = exec_end + shift
+        out[ins:ins] = [(4 << 16) | 16, entry_id, 4462, 16]  # OpExecutionMode %main RoundingModeRTE 16
+    body = ",\n".join(
+        "\t" + ", ".join(f"0x{w:08x}" for w in out[k:k + 8])
+        for k in range(0, len(out), 8)
+    )
+    patched = text[:m.start(1)] + "\n" + body + "\n" + text[m.end(1):]
+    header_path.write_text(patched, encoding="utf8")
+
+
 def apex_shaders(directory):
     directory.mkdir(exist_ok=True, parents=True)
     compiler = ROOT/"tooling/native_toolchain/vulkan_matrix/glslang.exe"
     jobs = [
         ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX"], "vkApexProxyBox"),
         ("native/vk_apex_proxy.comp", [], "vkApexProxyFallback"),
+        ("native/vk_apex_ion_lift.comp", [], "vkApexIonLift"),
         ("native/vk_apex_flow.comp", [], "vkApexFlow"),
         ("native/vk_apex_flow.comp", ["-DAPEX_WIDE_REFINE"], "vkApexFlowWide"),
         ("native/vk_apex_fs.vert", [], "vkApexFsVert"),
         ("native/vk_apex_reconstruct.frag", [], "vkApexReconstruct"),
     ]
     for rel, extra, sym in jobs:
+        out_hdr = directory / (sym + ".hpp")
         subprocess.run(
             [compiler, "-V", "--target-env", "vulkan1.4", *extra,
-             "--vn", sym + "_spv", ROOT / rel, "-o", directory / (sym + ".hpp")],
+             "--vn", sym + "_spv", ROOT / rel, "-o", out_hdr],
             check=True, timeout=30,
         )
+        if sym == "vkApexIonLift":
+            _inject_spirv_rte16(out_hdr)
 
 
 def shaders(typed=False,fragment=False,ahead=False,prime=False,apex=False):

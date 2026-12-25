@@ -43,6 +43,7 @@
 
 #include "vkApexProxyBox.hpp"
 #include "vkApexProxyFallback.hpp"
+#include "vkApexIonLift.hpp"
 #include "vkApexFlow.hpp"
 #include "vkApexFlowWide.hpp"
 #include "vkApexFsVert.hpp"
@@ -157,14 +158,25 @@ struct ApexRenderer final : AsyncVk {
 
     // Zero descriptor pools: pure VK_KHR_push_descriptor layouts!
     VkDescriptorSetLayout proxySetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ionLiftSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout flowSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout proxyPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout ionLiftPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout flowPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout drawPipeLayout = VK_NULL_HANDLE;
     VkPipeline proxyPipe = VK_NULL_HANDLE;
+    VkPipeline ionLiftPipe = VK_NULL_HANDLE;
     VkPipeline flowPipe = VK_NULL_HANDLE;
     VkPipeline drawPipe = VK_NULL_HANDLE;
+
+    struct LiftPC {
+        int gridW = 0, gridH = 0, fieldW = 0, fieldH = 0;
+        int yOffset = 0, customCond = 0;
+        float invScale = 1.0f, inZp = 0.0f;
+        float invWp = 1.0f, style = 0.0f, tone = 1.0f, structure = 1.0f;
+    };
+    static_assert(sizeof(LiftPC) == 48);
 
     // On-chip 15.625 MiB Adreno GMEM tile memory allocation (shared cleanly per submit!)
     VkDeviceMemory tileMem = VK_NULL_HANDLE;
@@ -208,10 +220,23 @@ struct ApexRenderer final : AsyncVk {
         VkDeviceMemory mem = VK_NULL_HANDLE;
         void* mapped = nullptr;
         void* hostOwnedPtr = nullptr;
+        bool externalBorrowed = false;
         VkDeviceSize size = 0;
         bool hostCached = false;
         bool hostCoherent = false;
     };
+
+    // Zero-Copy Adreno -> Hexagon V81 ION Lift ring state (VK_EXT_external_memory_host)
+    BufferObj ionNoiseBuf;
+    BufferObj ionWeightsBuf;
+    std::array<BufferObj, 3> ionOutBufs;
+    int ionSlotCount = 0;
+    LiftPC ionBasePC{};
+    bool ionLiftReady = false;
+    int armedIonSlot = -1;
+    LiftPC armedIonPC{};
+    std::atomic<int> pickedIonSlot{-1};
+    std::atomic<double> lastIonLiftMs{0.0};
 
     struct Slot {
         // WGC source image (either shared D3D12->Vulkan copy slot OR direct WGC import)
@@ -234,6 +259,9 @@ struct ApexRenderer final : AsyncVk {
         bool proxyRecorded = false;
         bool hasTimestamps = false;
         bool hasFlowTs = false;
+        bool hasIonLiftTs = false;
+        int ionSlot = -1;
+        LiftPC ionPC{};
         double uploadCpuMs = 0.0;
         double submitCpuMs = 0.0;
     } slots[3];
@@ -381,12 +409,62 @@ struct ApexRenderer final : AsyncVk {
         return b;
     }
 
+    BufferObj importExternalIonBuffer(void* hostPtr, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+        BufferObj b{};
+        b.size = bytes;
+        b.externalBorrowed = true;
+        b.mapped = hostPtr;
+
+        VkExternalMemoryBufferCreateInfo emb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &emb};
+        bci.size = bytes;
+        bci.usage = usage;
+        bci.sharingMode = (hasDedicatedCompute && !cfg.single_submit) ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        uint32_t fams[2] = {gfxFamily, computeFamily};
+        if (bci.sharingMode == VK_SHARING_MODE_CONCURRENT) {
+            bci.queueFamilyIndexCount = 2;
+            bci.pQueueFamilyIndices = fams;
+        }
+        vk_check(vkCreateBuffer(dev, &bci, nullptr, &b.buf), "vkCreateBuffer(ion_ext)");
+
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+        VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        vk_check(pGetMemoryHostPointerProperties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostPtr, &hpp),
+                 "vkGetMemoryHostPointerPropertiesEXT(ion)");
+        const uint32_t mask = mr.memoryTypeBits & hpp.memoryTypeBits;
+        uint32_t mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, 0);
+        if (mt == UINT32_MAX) {
+            vkDestroyBuffer(dev, b.buf, nullptr);
+            throw std::runtime_error("[vk-apex] No compatible memory type for Hexagon ION import");
+        }
+        const auto pflags = memProps.memoryTypes[mt].propertyFlags;
+        b.hostCached = (pflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        b.hostCoherent = (pflags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+        VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        imp.pHostPointer = hostPtr;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+        mai.allocationSize = std::max(bytes, mr.size);
+        mai.memoryTypeIndex = mt;
+        vk_check(vkAllocateMemory(dev, &mai, nullptr, &b.mem), "vkAllocateMemory(ion_ext)");
+        vk_check(vkBindBufferMemory(dev, b.buf, b.mem, 0), "vkBindBufferMemory(ion_ext)");
+        return b;
+    }
+
     void destroyBuffer(BufferObj& b) {
         if (!dev) return;
-        if (b.mapped && !b.hostOwnedPtr && b.mem) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
+        if (b.mapped && !b.hostOwnedPtr && !b.externalBorrowed && b.mem) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
         if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
         if (b.mem) { vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
-        if (b.hostOwnedPtr) { VirtualFree(b.hostOwnedPtr, 0, MEM_RELEASE); b.hostOwnedPtr = nullptr; b.mapped = nullptr; }
+        if (b.hostOwnedPtr) { VirtualFree(b.hostOwnedPtr, 0, MEM_RELEASE); b.hostOwnedPtr = nullptr; }
+        b.mapped = nullptr;
+        b.externalBorrowed = false;
     }
 
     ImageObj makeImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
@@ -577,11 +655,11 @@ struct ApexRenderer final : AsyncVk {
     }
 
     void harvestTimestamps(int slotIdx) {
-        if (!direct || !queryPool || tickMs <= 0.0) return;
+        if (!queryPool || tickMs <= 0.0) return;
         auto& s = slots[slotIdx];
         if (!s.hasTimestamps) return;
-        uint64_t ts[8]{};
-        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 8u, 8, sizeof(ts), ts, sizeof(uint64_t),
+        uint64_t ts[10]{};
+        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 10u, 10, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             auto span = [&](uint64_t a, uint64_t b) -> double {
                 return double((b - a) & tsMask) * tickMs;
@@ -590,7 +668,8 @@ struct ApexRenderer final : AsyncVk {
             const double flowMs = s.hasFlowTs ? span(ts[2], ts[3]) : 0.0;
             const double reconMs = span(ts[4], ts[5]);
             const double drawMs = span(ts[6], ts[7]);
-            direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
+            if (s.hasIonLiftTs) lastIonLiftMs.store(span(ts[8], ts[9]), std::memory_order_relaxed);
+            if (direct) direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
         }
         s.hasTimestamps = false;
     }
@@ -650,15 +729,53 @@ struct ApexRenderer final : AsyncVk {
         writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &umaInfo, nullptr};
 
+        const uint32_t qBase = uint32_t(slotIdx) * 10u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe);
         vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 3, writes);
         vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
-        if (queryPool && direct) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, uint32_t(slotIdx) * 8u + 0u);
+        if (queryPool && (direct || ionLiftReady)) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 0u);
         }
         vkCmdDispatch(cmd, (compactW + 7) / 8, (compactH + 7) / 8, 1);
-        if (queryPool && direct) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, uint32_t(slotIdx) * 8u + 1u);
+        if (queryPool && (direct || ionLiftReady)) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 1u);
+        }
+
+        // Optional Zero-Copy GPU -> Hexagon V81 ION Lift chained directly while compactImg is hot in GMEM/L2!
+        s.hasIonLiftTs = (ionLiftReady && ionLiftPipe != VK_NULL_HANDLE && s.ionSlot >= 0 && s.ionSlot < ionSlotCount);
+        if (s.hasIonLiftTs) {
+            VkMemoryBarrier2 mid{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mid.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mid.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            mid.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mid.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo mdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            mdep.memoryBarrierCount = 1; mdep.pMemoryBarriers = &mid;
+            vkCmdPipelineBarrier2(cmd, &mdep);
+
+            VkDescriptorImageInfo lCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo lNoise{ionNoiseBuf.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo lWeights{ionWeightsBuf.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo lIon{ionOutBufs[size_t(s.ionSlot)].buf, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet lw[4]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &lCmp, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lNoise, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lWeights, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lIon, nullptr},
+            };
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ionLiftPipe);
+            vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ionLiftPipeLayout, 0, 4, lw);
+            vkCmdPushConstants(cmd, ionLiftPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(LiftPC), &s.ionPC);
+            if (queryPool && (direct || ionLiftReady)) {
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 8u);
+            }
+            vkCmdDispatch(cmd, uint32_t((s.ionPC.fieldW + 7) / 8), uint32_t((s.ionPC.fieldH + 7) / 8), 1);
+            if (queryPool && (direct || ionLiftReady)) {
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 9u);
+            }
+        } else if (queryPool && (direct || ionLiftReady)) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 8u);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 9u);
         }
 
         // Host visibility barrier for UMA readback buffer + GPU visibility for flow/reconstruct
@@ -678,9 +795,9 @@ struct ApexRenderer final : AsyncVk {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
 
-        const uint32_t qBase = uint32_t(slotIdx) * 8u;
-        if (queryPool && direct) {
-            if (includeProxy) vkCmdResetQueryPool(cmd, queryPool, qBase, 8);
+        const uint32_t qBase = uint32_t(slotIdx) * 10u;
+        if (queryPool && (direct || ionLiftReady)) {
+            if (includeProxy) vkCmdResetQueryPool(cmd, queryPool, qBase, 10);
             else vkCmdResetQueryPool(cmd, queryPool, qBase + 2u, 6);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 6u);
         }
@@ -758,9 +875,9 @@ struct ApexRenderer final : AsyncVk {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipe);
             vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 3, fw);
             vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
-            if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
+            if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
             vkCmdDispatch(cmd, (flowW + 7) / 8, (flowH + 7) / 8, 1);
-            if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
+            if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
 
             VkMemoryBarrier2 flowDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             flowDone.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -770,7 +887,7 @@ struct ApexRenderer final : AsyncVk {
             VkDependencyInfo fdone{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             fdone.memoryBarrierCount = 1; fdone.pMemoryBarriers = &flowDone;
             vkCmdPipelineBarrier2(cmd, &fdone);
-        } else if (queryPool && direct) {
+        } else if (queryPool && (direct || ionLiftReady)) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 2u);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 3u);
         }
@@ -802,7 +919,7 @@ struct ApexRenderer final : AsyncVk {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &colorAtt;
 
-        if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, queryPool, qBase + 4u);
+        if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, queryPool, qBase + 4u);
         vkCmdBeginRendering(cmd, &ri);
         VkViewport vp{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
         VkRect2D scissor{{0, 0}, {width, height}};
@@ -826,7 +943,7 @@ struct ApexRenderer final : AsyncVk {
         vkCmdPushConstants(cmd, drawPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Frame), &f);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
-        if (queryPool && direct) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, queryPool, qBase + 5u);
+        if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, queryPool, qBase + 5u);
 
         if (verifyMode && verifyReadback.buf) {
             VkImageMemoryBarrier2 preRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -871,7 +988,7 @@ struct ApexRenderer final : AsyncVk {
             vkCmdPipelineBarrier2(cmd, &postDep);
         }
 
-        if (queryPool && direct) {
+        if (queryPool && (direct || ionLiftReady)) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool, qBase + 7u);
             s.hasTimestamps = true;
         }
@@ -1083,7 +1200,7 @@ struct ApexRenderer final : AsyncVk {
         addExt(!caps.present_id2 && caps.present_id, VK_KHR_PRESENT_ID_EXTENSION_NAME);
         addExt(!caps.present_wait2 && caps.present_wait, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
         addExt(caps.acquire_unmodified, VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME);
-        addExt(caps.external_memory_host && cfg.use_external_host_proxy, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        addExt(caps.external_memory_host, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         addExt(caps.image_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
         addExt(caps.swapchain_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME);
         addExt(caps.calibrated_timestamps, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
@@ -1282,7 +1399,7 @@ struct ApexRenderer final : AsyncVk {
         if (tickMs > 0.0) {
             VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qpci.queryCount = 24; // 8 timestamps x 3 slots
+            qpci.queryCount = 30; // 10 timestamps x 3 slots (proxy, flow, recon, draw, ionLift)
             vkCreateQueryPool(dev, &qpci, nullptr, &queryPool);
         }
 
@@ -1321,6 +1438,25 @@ struct ApexRenderer final : AsyncVk {
         };
         makePushLayout(proxyB, 3, VK_SHADER_STAGE_COMPUTE_BIT, proxySetLayout, proxyPipeLayout);
 
+        // Zero-Copy Adreno -> Hexagon ION Lift compute pipeline (4 push descriptors, 48-byte LiftPC)
+        {
+            VkDescriptorSetLayoutBinding liftB[4]{
+                {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            };
+            VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dsl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
+            dsl.bindingCount = 4; dsl.pBindings = liftB;
+            vk_check(vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &ionLiftSetLayout), "vkCreateDescriptorSetLayout(ionLift)");
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(LiftPC)};
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            plci.setLayoutCount = 1; plci.pSetLayouts = &ionLiftSetLayout;
+            plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+            vk_check(vkCreatePipelineLayout(dev, &plci, nullptr, &ionLiftPipeLayout), "vkCreatePipelineLayout(ionLift)");
+        }
+
         // Flow compute pipeline
         VkDescriptorSetLayoutBinding flowB[3]{
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1357,6 +1493,12 @@ struct ApexRenderer final : AsyncVk {
             cp.layout = flowPipeLayout;
             vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &flowPipe), "vkCreateComputePipelines(flow)");
             vkDestroyShaderModule(dev, fm, nullptr);
+
+            VkShaderModule lm = makeShader(vkApexIonLift_spv, sizeof(vkApexIonLift_spv));
+            cp.stage.module = lm;
+            cp.layout = ionLiftPipeLayout;
+            vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &ionLiftPipe), "vkCreateComputePipelines(ionLift)");
+            vkDestroyShaderModule(dev, lm, nullptr);
         }
 
         // Create dynamic-rendering graphics pipeline (zero VkRenderPass!)
@@ -1493,6 +1635,7 @@ struct ApexRenderer final : AsyncVk {
         if (obsWakeEvent) CloseHandle(obsWakeEvent);
         if (dev) {
             vkDeviceWaitIdle(dev);
+            clear_ion_lift();
             destroyBuffer(verifyReadback);
             for (auto& s : slots) {
                 if (s.leaseRelease) s.leaseRelease();
@@ -1514,12 +1657,15 @@ struct ApexRenderer final : AsyncVk {
             if (captureSem) vkDestroySemaphore(dev, captureSem, nullptr);
             if (proxyDoneSem) vkDestroySemaphore(dev, proxyDoneSem, nullptr);
             if (proxyPipe) vkDestroyPipeline(dev, proxyPipe, nullptr);
+            if (ionLiftPipe) vkDestroyPipeline(dev, ionLiftPipe, nullptr);
             if (flowPipe) vkDestroyPipeline(dev, flowPipe, nullptr);
             if (drawPipe) vkDestroyPipeline(dev, drawPipe, nullptr);
             if (proxyPipeLayout) vkDestroyPipelineLayout(dev, proxyPipeLayout, nullptr);
+            if (ionLiftPipeLayout) vkDestroyPipelineLayout(dev, ionLiftPipeLayout, nullptr);
             if (flowPipeLayout) vkDestroyPipelineLayout(dev, flowPipeLayout, nullptr);
             if (drawPipeLayout) vkDestroyPipelineLayout(dev, drawPipeLayout, nullptr);
             if (proxySetLayout) vkDestroyDescriptorSetLayout(dev, proxySetLayout, nullptr);
+            if (ionLiftSetLayout) vkDestroyDescriptorSetLayout(dev, ionLiftSetLayout, nullptr);
             if (flowSetLayout) vkDestroyDescriptorSetLayout(dev, flowSetLayout, nullptr);
             if (drawSetLayout) vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
             if (boxSampler) vkDestroySampler(dev, boxSampler, nullptr);
@@ -1539,7 +1685,13 @@ struct ApexRenderer final : AsyncVk {
     bool beforeCapture() override { return true; }
 
     void hold(std::function<void()> release, unsigned) override {
-        slots[curSlot].leaseRelease = std::move(release);
+        // capture() already executed CopySubresourceRegion(d3d11Src, tex) + Signal + Flush()
+        // on WGC's own D3D11 immediate context, so the WGC frame texture is strictly read-ordered
+        // before WGC can ever reuse it. Releasing immediately avoids starving the 2-3 frame WGC pool!
+        if (release) {
+            release();
+            if (direct) ++direct->released;
+        }
     }
 
     void drain() override {
@@ -1566,8 +1718,12 @@ struct ApexRenderer final : AsyncVk {
         ++captureSeq;
         hr_check(d3d11Ctx4->Signal(captureFenceD3D.Get(), captureSeq), "Signal(captureFence)");
         d3d11Ctx4->Flush();
+        if (direct) ++direct->frames;
 
         s.proxyRecorded = false;
+        s.ionSlot = armedIonSlot;
+        s.ionPC = armedIonPC;
+        armedIonSlot = -1;
         if (!cfg.single_submit) {
             // Early-proxy submit immediately on dedicated compute (or gfx) queue for lowest NPU offer latency!
             Frame pf{};
@@ -1582,8 +1738,9 @@ struct ApexRenderer final : AsyncVk {
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
-            if (queryPool && direct) {
-                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 8u, 2);
+            if (queryPool && (direct || ionLiftReady)) {
+                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 10u, 2);
+                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 10u + 8u, 2);
             }
             if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && compactInTileMem) {
                 VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
@@ -1655,59 +1812,73 @@ struct ApexRenderer final : AsyncVk {
         hasPendingDraw = true;
     }
 
+    void armObserver(int slotIdx, uint64_t ticket, HANDLE wake, Pickup&& pickup) {
+        if (!wake || !ticket) return;
+        if (!obsThread.joinable()) {
+            DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &obsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
+            obsThread = std::thread([this]() {
+                uint64_t seen = 0;
+                try {
+                    for (;;) {
+                        int slot = -1;
+                        Pickup cb;
+                        {
+                            std::unique_lock<std::mutex> lk(obsMu);
+                            obsCv.wait(lk, [&]() { return obsQuit || obsRequested > seen; });
+                            if (obsQuit) return;
+                            seen = obsRequested;
+                            slot = obsSlot;
+                            cb = std::move(obsPickup);
+                        }
+                        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &seen};
+                        VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
+                        if (wr == VK_TIMEOUT) continue;
+                        vk_check(wr, "observer vkWaitSemaphores");
+                        if (cb && slot >= 0 && slot < 3) {
+                            obsReadingSlot.store(slot, std::memory_order_release);
+                            auto& sl = slots[slot];
+                            if (sl.umaProxy.hostCached && !sl.umaProxy.hostCoherent) {
+                                VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, sl.umaProxy.mem, 0, VK_WHOLE_SIZE};
+                                vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+                            }
+                            if (sl.ionSlot >= 0 && sl.ionSlot < ionSlotCount) {
+                                auto& ib = ionOutBufs[size_t(sl.ionSlot)];
+                                if (ib.mem && !ib.hostCoherent) {
+                                    VkMappedMemoryRange imr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, ib.mem, 0, VK_WHOLE_SIZE};
+                                    vkInvalidateMappedMemoryRanges(dev, 1, &imr);
+                                }
+                            }
+                            pickedIonSlot.store(sl.ionSlot, std::memory_order_release);
+                            cb(sl.umaProxy.mapped);
+                            pickedIonSlot.store(-1, std::memory_order_release);
+                            obsReadingSlot.store(-1, std::memory_order_release);
+                        } else if (obsWakeEvent) {
+                            SetEvent(obsWakeEvent);
+                        }
+                    }
+                } catch (...) {
+                    obsReadingSlot.store(-1, std::memory_order_release);
+                    obsErr = std::current_exception();
+                }
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(obsMu);
+            if (obsWakeEvent) ResetEvent(obsWakeEvent);
+            obsSlot = slotIdx;
+            obsPickup = std::move(pickup);
+            obsRequested = ticket;
+        }
+        obsCv.notify_one();
+    }
+
     bool present(HANDLE wake, Pickup pickup, Select select, Pacing*, bool) override {
         if (!hasPendingDraw) return false;
         auto& s = slots[curSlot];
 
         // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
         if (s.proxyRecorded && wake) {
-            if (!obsThread.joinable()) {
-                DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &obsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
-                obsThread = std::thread([this]() {
-                    uint64_t seen = 0;
-                    try {
-                        for (;;) {
-                            int slot = -1;
-                            Pickup cb;
-                            {
-                                std::unique_lock<std::mutex> lk(obsMu);
-                                obsCv.wait(lk, [&]() { return obsQuit || obsRequested > seen; });
-                                if (obsQuit) return;
-                                seen = obsRequested;
-                                slot = obsSlot;
-                                cb = std::move(obsPickup);
-                            }
-                            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &seen};
-                            VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
-                            if (wr == VK_TIMEOUT) continue;
-                            vk_check(wr, "observer vkWaitSemaphores");
-                            if (cb && slot >= 0 && slot < 3) {
-                                obsReadingSlot.store(slot, std::memory_order_release);
-                                auto& sl = slots[slot];
-                                if (sl.umaProxy.hostCached && !sl.umaProxy.hostCoherent) {
-                                    VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, sl.umaProxy.mem, 0, VK_WHOLE_SIZE};
-                                    vkInvalidateMappedMemoryRanges(dev, 1, &mr);
-                                }
-                                cb(sl.umaProxy.mapped);
-                                obsReadingSlot.store(-1, std::memory_order_release);
-                            } else if (obsWakeEvent) {
-                                SetEvent(obsWakeEvent);
-                            }
-                        }
-                    } catch (...) {
-                        obsReadingSlot.store(-1, std::memory_order_release);
-                        obsErr = std::current_exception();
-                    }
-                });
-            }
-            {
-                std::lock_guard<std::mutex> lk(obsMu);
-                if (obsWakeEvent) ResetEvent(obsWakeEvent);
-                obsSlot = curSlot;
-                obsPickup = std::move(pickup);
-                obsRequested = s.proxyTicket;
-            }
-            obsCv.notify_one();
+            armObserver(curSlot, s.proxyTicket, wake, std::move(pickup));
         }
 
         // Pace to previous present if FIFO (FIFO_LATEST_READY skips stale backlog automatically!)
@@ -1785,6 +1956,12 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkQueueSubmit2(gfxQueue, 1, &sub, s.drawFence), "vkQueueSubmit2(draw)");
         s.submitCpuMs = nowMs() - ts0;
 
+        // In Full-GMEM single-submit mode (--vk-piggyback-proxy), proxyDoneSem is signaled by drawCmd:
+        // arm the observer right after submit so Hexagon V81 picks up the proxy + ION lift immediately!
+        if (includeProxy && wake) {
+            armObserver(curSlot, s.proxyTicket, wake, std::move(pickup));
+        }
+
         ++presentId;
         VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
         VkPresentIdKHR pid1{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
@@ -1814,6 +1991,85 @@ struct ApexRenderer final : AsyncVk {
 
     const void* checked_box_grid() override {
         return completed(curSlot);
+    }
+
+    bool configure_ion_lift(const IonLiftSpec& spec) override {
+        if (!dev || !caps.external_memory_host || !pGetMemoryHostPointerProperties || !ionLiftPipe) return false;
+        if (!spec.lift_f16_1024b || !spec.noise_f16 || spec.slot_count < 1 || spec.slot_count > 3) return false;
+        if (!spec.grid_w || !spec.grid_h || !spec.field_w || !spec.field_h || !spec.ion_bytes) return false;
+        const size_t align = std::max<size_t>(size_t(caps.host_ptr_alignment), 4096u);
+        if ((spec.ion_bytes % align) != 0) return false;
+        for (int i = 0; i < spec.slot_count; ++i) {
+            if (!spec.ion_ptrs[i] || (reinterpret_cast<uintptr_t>(spec.ion_ptrs[i]) % align) != 0) return false;
+        }
+        drain();
+        clear_ion_lift();
+        try {
+            const VkDeviceSize noiseBytes = VkDeviceSize(spec.field_w) * VkDeviceSize(spec.field_h) * 3u * 2u;
+            ionNoiseBuf = makeBuffer(noiseBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
+            std::memcpy(ionNoiseBuf.mapped, spec.noise_f16, size_t(noiseBytes));
+            ionWeightsBuf = makeBuffer(1024u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
+            std::memcpy(ionWeightsBuf.mapped, spec.lift_f16_1024b, 1024u);
+            for (int i = 0; i < spec.slot_count; ++i) {
+                ionOutBufs[size_t(i)] = importExternalIonBuffer(
+                    spec.ion_ptrs[i], VkDeviceSize(spec.ion_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            }
+            ionSlotCount = spec.slot_count;
+            ionBasePC = LiftPC{};
+            ionBasePC.gridW = int(spec.grid_w);
+            ionBasePC.gridH = int(spec.grid_h);
+            ionBasePC.fieldW = int(spec.field_w);
+            ionBasePC.fieldH = int(spec.field_h);
+            ionBasePC.yOffset = int(spec.y_offset);
+            ionBasePC.invScale = 1.0f / spec.in_scale;
+            ionBasePC.inZp = spec.in_zp;
+            ionLiftReady = true;
+            std::fprintf(stderr,
+                "[vk-apex] Zero-Copy GPU->Hexagon ION Lift ACTIVE: grid %ux%u (field %ux%u, %d slots x %.2f MiB, coherent=%d)\n",
+                spec.grid_w, spec.grid_h, spec.field_w, spec.field_h, spec.slot_count,
+                double(spec.ion_bytes) / (1024.0 * 1024.0), int(ionOutBufs[0].hostCoherent));
+            return true;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[vk-apex] Zero-Copy ION Lift disabled (%s)\n", ex.what());
+            clear_ion_lift();
+            return false;
+        }
+    }
+
+    void clear_ion_lift() override {
+        if (dev) vkDeviceWaitIdle(dev);
+        ionLiftReady = false;
+        ionSlotCount = 0;
+        armedIonSlot = -1;
+        for (auto& b : ionOutBufs) destroyBuffer(b);
+        destroyBuffer(ionNoiseBuf);
+        destroyBuffer(ionWeightsBuf);
+    }
+
+    bool ion_lift_active() const override { return ionLiftReady; }
+
+    void arm_ion_slot(int ion_slot, float inv_wp, float style, float tone, float structure, bool custom_cond) override {
+        if (!ionLiftReady || ion_slot < 0 || ion_slot >= ionSlotCount) {
+            armedIonSlot = -1;
+            return;
+        }
+        armedIonSlot = ion_slot;
+        armedIonPC = ionBasePC;
+        armedIonPC.invWp = inv_wp;
+        armedIonPC.style = style;
+        armedIonPC.tone = tone;
+        armedIonPC.structure = structure;
+        armedIonPC.customCond = custom_cond ? 1 : 0;
+    }
+
+    int completed_ion_slot(int capture_slot) const override {
+        if (capture_slot < 0) return pickedIonSlot.load(std::memory_order_acquire);
+        if (capture_slot >= 3) return -1;
+        return slots[capture_slot].ionSlot;
+    }
+
+    double last_ion_lift_gpu_ms() const override {
+        return lastIonLiftMs.load(std::memory_order_relaxed);
     }
 };
 

@@ -307,6 +307,13 @@ public:
     int32_t out_zp() const { return W_.out_zp; }
     int field_w() const { return field_w_; }
     int field_h() const { return field_h_; }
+    const __fp16* lift_weights_f16() const { return W_.lift; }
+    const __fp16* noise_f16() const { return noise_.data(); }
+    float in_scale() const { return W_.in_scale; }
+    int32_t in_zp() const { return W_.in_zp; }
+    float nr_style() const { return nr_style_; }
+    float nr_tone() const { return nr_tone_; }
+    float nr_structure() const { return nr_structure_; }
 
     void reset_temporal() {
         has_prev_ = false;

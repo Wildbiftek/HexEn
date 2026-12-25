@@ -134,6 +134,26 @@ struct AsyncVk {
     virtual bool present(HANDLE wake,Pickup pickup={},Select select={},Pacing* budget=nullptr,bool batch=false)=0;
     virtual const void* checked_output()=0;
     virtual const void* checked_box_grid()=0;
+
+    // Optional Zero-Copy GPU -> Hexagon ION Lift bridge (implemented by Vulkan 1.4 Apex via VK_EXT_external_memory_host).
+    struct IonLiftSpec {
+        const void* lift_f16_1024b = nullptr; // 16x32 FP16 lift weights (1024 bytes)
+        const void* noise_f16 = nullptr;      // field_h * field_w * 3 FP16 noise
+        uint32_t grid_w = 0, grid_h = 0;
+        uint32_t field_w = 0, field_h = 0;
+        uint32_t y_offset = 0;                // 0 for 1x or Pass 1; grid1_h for Pass 2
+        float in_scale = 1.0f;
+        float in_zp = 0.0f;
+        int slot_count = 0;                   // 1..3 persistent FastRPC Heap 25 ION input tensors
+        void* ion_ptrs[3] = {nullptr, nullptr, nullptr};
+        size_t ion_bytes = 0;
+    };
+    virtual bool configure_ion_lift(const IonLiftSpec&) { return false; }
+    virtual void clear_ion_lift() {}
+    virtual bool ion_lift_active() const { return false; }
+    virtual void arm_ion_slot(int /*ion_slot*/, float /*inv_wp*/, float /*style*/, float /*tone*/, float /*structure*/, bool /*custom_cond*/) {}
+    virtual int completed_ion_slot(int /*capture_slot*/) const { return -1; }
+    virtual double last_ion_lift_gpu_ms() const { return 0.0; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK

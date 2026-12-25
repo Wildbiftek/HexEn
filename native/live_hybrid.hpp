@@ -311,6 +311,8 @@ struct LiveHybrid {
     Dx12Hybrid* dx=nullptr;
     AsyncVk* vk=nullptr;
     int vk_slot=-1;
+    int last_ion_slot=-1;
+    std::array<int,3> vk_ion_slots{-1,-1,-1};
     bool direct_pack=false;
     Tex reference,reference_read;
     Target reference_target;
@@ -1194,6 +1196,7 @@ struct LiveHybrid {
         bool seed=false,observe=false;
         D3D11_MAPPED_SUBRESOURCE m{};
         if(vk) {
+            last_ion_slot=-1;
             for(int i=0;i<3;++i) {
                 auto& s=ring[i];
                 if(!s.stamp || (found && s.stamp<=found->stamp)) continue;
@@ -1201,6 +1204,7 @@ struct LiveHybrid {
                     found=&s;
                     m.pData=data;
                     m.RowPitch=compact_w*8;
+                    last_ion_slot=vk->completed_ion_slot(i);
                 }
             }
             if(!found) return false;
