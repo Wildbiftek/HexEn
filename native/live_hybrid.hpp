@@ -2,6 +2,7 @@
 #include <d3dcompiler.h>
 #include "hybrid_shader.hpp"
 #include "effect_cadence.hpp"
+#include "gpu_antiflicker.hpp"
 
 // Include in the player after the DXGI/WinRT helpers. The capture thread
 // alone owns the immediate context and all resources in this object.
@@ -418,6 +419,8 @@ struct LiveHybrid {
     overlay_extras::ImageTuning uploaded_image{};
     float white = 0;
     bool verify = false, ready = false, offered = false, worker_owned=false;
+    bool gpu_antiflicker = false;
+    hexen::antiflicker::TimeEditFilter edit_filter;
     double last = 0, lead = -1, stable_since = 0;
     double uploaded = 0;
     bool was_local = false;
@@ -443,7 +446,7 @@ struct LiveHybrid {
     std::weak_ptr<const universal_teacher::PublishedEffect> staged_effect;
     void stage_pair(const std::shared_ptr<const universal_teacher::PublishedEffect>& effect) {
         const size_t cells=size_t(grid2_w)*grid2_h;
-        if(!dx || !dx->grid_ring || dx->host_grid || dx->grid_pitch!=UINT(grid2_w*8) ||
+        if(gpu_antiflicker || !dx || !dx->grid_ring || dx->host_grid || dx->grid_pitch!=UINT(grid2_w*8) ||
            cells%4 || effect->edit.size()!=3*cells || effect->proxy.size()!=3*cells) return;
         const int previous=dx->active_pair;
         BYTE* dst=dx->pack_target(0,true);
@@ -635,6 +638,7 @@ struct LiveHybrid {
                      "Vulkan parity target");
         }
         cadence={}; predictor.clear();
+        edit_filter.reset();
         generated=nullptr;
         sampled_at=stable_since=uploaded_prediction=predicted_at=0;
         owned.Reset();
@@ -1525,8 +1529,19 @@ struct LiveHybrid {
         const bool use_pre_mask = regions && !match.identity_match && !cont_mode;
         if (match.accept) {
             const int gw = grid2_w, gh = grid2_h;
+            const bool use_af = gpu_antiflicker && !verify && !compare_output;
+            bool af_changed = false;
+            const float* raw_edit = generated ? generated->data() : effect->edit.data();
+            const float* base_edit = raw_edit;
+            if (use_af) {
+                const uint64_t key_ver = effect->ready_seq ? effect->ready_seq
+                                                           : (effect->source_seq ? effect->source_seq : uint64_t(effect->capture_ms * 1000.0));
+                base_edit = edit_filter.update(key_ver, now, gw, gh, effect->proxy.data(), raw_edit,
+                                               float(match.dx) + match.sub_dx, float(match.dy) + match.sub_dy,
+                                               &af_changed);
+            }
             auto row = [&](int y, bool colors) {
-                auto p = colors ? effect->proxy.data() : (generated ? generated->data() : effect->edit.data());
+                auto p = colors ? effect->proxy.data() : base_edit;
                 return match.motion ? match.motion->row(p, y, gw * 3, colors) : p + size_t(y) * gw * 3;
             };
             if (use_pre_mask) {
@@ -1537,7 +1552,7 @@ struct LiveHybrid {
                 }
                 stats.masked += guard.cleared;
             }
-            if (match.accept && ((use_pre_mask && last_mask_stamp != stable_since) || match.motion || was_local ||
+            if (match.accept && (af_changed || (use_pre_mask && last_mask_stamp != stable_since) || match.motion || was_local ||
                                  uploaded_prediction!=predicted_at || uploaded != effect->capture_ms ||
                                  !(uploaded_image == image))) {
                 const bool tuned = image.active();
@@ -1545,7 +1560,7 @@ struct LiveHybrid {
                 if (!++grid_version) ++grid_version;
                 auto* packed_edit=edit.data.data();
                 auto* packed_guide=guide.data.data();
-                const bool staged=candidate>=0 && dx && !generated && !match.motion && !tuned &&
+                const bool staged=!use_af && candidate>=0 && dx && !generated && !match.motion && !tuned &&
                     (!use_pre_mask || !guard.cleared) &&
                     staged_seq==effect->source_seq && staged_capture==effect->capture_ms &&
                     staged_effect.lock().get()==effect && dx->pairs[candidate].direct_packed &&
@@ -1569,7 +1584,6 @@ struct LiveHybrid {
                         stats.direct_bytes += uint64_t(gw) * gh * 16;
                     }
                 }
-                const float* base_edit = generated ? generated->data() : effect->edit.data();
                 const bool unit_alpha = !use_pre_mask;
                 if(!staged) for (int y = 0; y < gh; ++y) {
                     const float* g = row(y, true);
@@ -1597,6 +1611,7 @@ struct LiveHybrid {
             }
         }
         if (!match.accept) {
+            if (gpu_antiflicker) edit_filter.reset();
             ++stats.unedited;
             if (effect && cadence.mode!=hexen::Rate::Full) cadence.urgent=true;
         } else if (generated) ++stats.predicted;

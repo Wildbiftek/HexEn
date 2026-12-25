@@ -41,6 +41,7 @@ using Microsoft::WRL::ComPtr;
 #include "dx12_hybrid.hpp"
 #include "vulkan_apex.hpp"
 #include "universal_teacher_engine.hpp"
+#include "gpu_antiflicker.hpp"
 #include "third_party/json.hpp"
 
 using Json = nlohmann::json;
@@ -246,13 +247,36 @@ void synth_npu_edit(SceneKind scene, double key_t_ms, double step_t_ms, uint32_t
 }
 
 void pack_grid_rgba16f(const std::vector<float>& rgb3, std::vector<uint16_t>& out_rgba16f) {
-    out_rgba16f.resize(size_t(kGW) * size_t(kGH) * 4u);
-    for (int i = 0; i < kGW * kGH; ++i) {
+    const int n = kGW * kGH;
+    out_rgba16f.resize(size_t(n) * 4u);
+#if defined(__aarch64__)
+    const float* src = rgb3.data();
+    __fp16* dst = reinterpret_cast<__fp16*>(out_rgba16f.data());
+    const float16x4_t zero = vdup_n_f16(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4x3_t v = vld3q_f32(src + size_t(i) * 3u);
+        float16x4x4_t o;
+        o.val[0] = vcvt_f16_f32(v.val[0]);
+        o.val[1] = vcvt_f16_f32(v.val[1]);
+        o.val[2] = vcvt_f16_f32(v.val[2]);
+        o.val[3] = zero;
+        vst4_f16(dst + size_t(i) * 4u, o);
+    }
+    for (; i < n; ++i) {
+        out_rgba16f[size_t(i) * 4u + 0] = f32_to_f16(rgb3[size_t(i) * 3u + 0]);
+        out_rgba16f[size_t(i) * 4u + 1] = f32_to_f16(rgb3[size_t(i) * 3u + 1]);
+        out_rgba16f[size_t(i) * 4u + 2] = f32_to_f16(rgb3[size_t(i) * 3u + 2]);
+        out_rgba16f[size_t(i) * 4u + 3] = 0;
+    }
+#else
+    for (int i = 0; i < n; ++i) {
         out_rgba16f[size_t(i) * 4u + 0] = f32_to_f16(rgb3[size_t(i) * 3u + 0]);
         out_rgba16f[size_t(i) * 4u + 1] = f32_to_f16(rgb3[size_t(i) * 3u + 1]);
         out_rgba16f[size_t(i) * 4u + 2] = f32_to_f16(rgb3[size_t(i) * 3u + 2]);
         out_rgba16f[size_t(i) * 4u + 3] = f32_to_f16(0.0f);
     }
+#endif
 }
 
 // Convert FP16 linear output buffer into compact float32 RGB image for exact metric scoring.
@@ -276,6 +300,7 @@ struct SequenceMetrics {
     double light_lag_ms = 0.0;     // light_change ms after t=250ms to reach 90% of steady jump
     double cut_err_f0_255 = 0.0;   // hard_cut frame-0 MAE * 255 vs fresh cut target
     double avg_render_ms = 0.0;
+    double avg_af_ms = 0.0;        // extra CPU grid-filter + pack ms when gpu_antiflicker active
 };
 
 struct RendererHarness {
@@ -441,6 +466,13 @@ SequenceMetrics evaluate_scene(RendererHarness& h, const std::string& renderer,
     const double step_t_ms = std::ceil((double(step_key_idx) * key_period_ms) / dt_ms) * dt_ms;
     const bool add_key_noise = (scene != SceneKind::LightChange);
 
+    const std::string base_r = (renderer == "dx12_af") ? "dx12"
+                             : (renderer == "vulkan_af") ? "vulkan"
+                             : renderer;
+    const bool use_gpu_af = (renderer == "dx12_af" || renderer == "vulkan_af");
+    hexen::antiflicker::TimeEditFilter gpu_af;
+    std::vector<uint16_t> af_edit_f16;
+    double af_cpu_ms_sum = 0.0;
     std::vector<uint16_t> src_f16;
     std::vector<float> cur_proxy, key_proxy, key_edit, clean_edit;
     std::vector<uint16_t> key_guide_f16, key_edit_f16, clean_edit_f16;
@@ -489,9 +521,25 @@ SequenceMetrics evaluate_scene(RendererHarness& h, const std::string& renderer,
         // Exact camera shift from keyframe -> current display frame in proxy cells.
         // Note: world scrolls left as pan_px increases, so content moved by -(pan_px - key_pan_px).
         const float shift_dx_cells = -(pan_px - key_pan_px) * (float(kGW) / float(kW));
+        const std::vector<uint16_t>* upload_edit_f16 = &key_edit_f16;
+        uint64_t upload_ver = cur_ver;
+        if (use_gpu_af) {
+            const double taf0 = qpc_ms();
+            bool af_ch = false;
+            const float* af_ptr = gpu_af.update(cur_ver, t_ms, kGW, kGH,
+                                                key_proxy.data(), key_edit.data(),
+                                                shift_dx_cells, 0.0f, &af_ch);
+            if (af_ch || af_edit_f16.empty()) {
+                pack_grid_rgba16f(gpu_af.filtered_edit(), af_edit_f16);
+                (void)af_ptr;
+            }
+            af_cpu_ms_sum += (qpc_ms() - taf0);
+            upload_edit_f16 = &af_edit_f16;
+            upload_ver = 1000000ull + gpu_af.output_version();
+        }
         double rms_t = 0.0;
-        h.render_frame(renderer, src_f16, cur_proxy, key_proxy, key_edit,
-                       key_guide_f16, key_edit_f16, cur_ver, shift_dx_cells, 0.0f, cur_rgb, rms_t);
+        h.render_frame(base_r, src_f16, cur_proxy, key_proxy, key_edit,
+                       key_guide_f16, *upload_edit_f16, upload_ver, shift_dx_cells, 0.0f, cur_rgb, rms_t);
         render_ms_sum += rms_t;
 
         // 1. Surface-attached temporal flicker RMS (interior margin avoids border wrap).
@@ -529,7 +577,7 @@ SequenceMetrics evaluate_scene(RendererHarness& h, const std::string& renderer,
             pack_grid_rgba16f(clean_edit, clean_edit_f16);
             double dummy_ms = 0.0;
             // Use stateless DX12/Vulkan or clean CPU reference (temporarily without display history)
-            const std::string ref_r = (renderer == "cpu") ? "dx12" : renderer;
+            const std::string ref_r = (base_r == "cpu") ? "dx12" : base_r;
             h.render_frame(ref_r, src_f16, cur_proxy, cur_proxy, clean_edit,
                            cur_guide_f16, clean_edit_f16, ++version_counter, 0.0f, 0.0f, clean_rgb, dummy_ms);
             const int x0 = std::max(0, prev_obj_x0);
@@ -571,7 +619,7 @@ SequenceMetrics evaluate_scene(RendererHarness& h, const std::string& renderer,
             // Compare cur_rgb against fresh zero-history render of the EXACT SAME post-cut keyframe!
             std::vector<float> fresh_rgb;
             double dummy_ms = 0.0;
-            const std::string ref_r = (renderer == "cpu") ? "dx12" : renderer;
+            const std::string ref_r = (base_r == "cpu") ? "dx12" : base_r;
             h.render_frame(ref_r, src_f16, cur_proxy, key_proxy, key_edit,
                            key_guide_f16, key_edit_f16, ++version_counter, 0.0f, 0.0f, fresh_rgb, dummy_ms);
             double acc = 0.0;
@@ -598,6 +646,7 @@ SequenceMetrics evaluate_scene(RendererHarness& h, const std::string& renderer,
     m.trail_mae_255 = (trail_cnt > 0 ? (trail_abs_sum / double(trail_cnt)) : 0.0) * 255.0;
     m.cut_err_f0_255 = cut_err_f0;
     m.avg_render_ms = render_ms_sum / double(n_frames);
+    m.avg_af_ms = af_cpu_ms_sum / double(n_frames);
     if (scene == SceneKind::LightChange && pre_step_luma_n > 0 && post_step_lumas.size() >= 4) {
         const double pre_l = pre_step_luma_sum / double(pre_step_luma_n);
         double steady_sum = 0.0;
@@ -656,7 +705,7 @@ int main(int argc, char** argv) try {
         }
     }
 
-    const std::vector<std::string> renderers = {"cpu", "dx12", "vulkan"};
+    const std::vector<std::string> renderers = {"cpu", "dx12", "dx12_af", "vulkan", "vulkan_af"};
     const std::vector<double> rates = {12.5, 25.0, 42.0};
     const std::vector<SceneKind> scenes = {
         SceneKind::Still, SceneKind::Pan, SceneKind::MovingObj, SceneKind::LightChange, SceneKind::HardCut};
@@ -669,16 +718,16 @@ int main(int argc, char** argv) try {
     // 1. Primary matrix at 120 FPS display rate across all 3 renderers x 3 NPU rates x 5 scenes
     Json matrix_120 = Json::object();
     std::printf("\n=== MULTI-RENDERER FLICKER BENCHMARK (120 FPS display, 960x540 HDR FP16, 384x224 grid) ===\n");
-    std::printf("%-8s %-6s | %-9s | %-8s %-8s %-8s | %-8s %-8s %-8s | %-7s\n",
-                "Renderer", "NPU_Hz", "Flicker*", "still", "pan", "bg_obj", "trailMAE", "lightLag", "cutF0", "ms/frm");
-    std::printf("-----------------------------------------------------------------------------------------------------\n");
+    std::printf("%-9s %-6s | %-9s | %-8s %-8s %-8s | %-8s %-8s %-8s | %-7s %-6s\n",
+                "Renderer", "NPU_Hz", "Flicker*", "still", "pan", "bg_obj", "trailMAE", "lightLag", "cutF0", "ms/frm", "af_ms");
+    std::printf("------------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& r : renderers) {
         Json r_obj = Json::object();
         double rate_headline_sum = 0.0;
         for (double hz : rates) {
             Json hz_obj = Json::object();
-            double still_rms = 0, pan_rms = 0, bg_rms = 0, trail = 0, lag = 0, cut0 = 0, avg_ms = 0;
+            double still_rms = 0, pan_rms = 0, bg_rms = 0, trail = 0, lag = 0, cut0 = 0, avg_ms = 0, avg_af = 0;
             for (SceneKind sc : scenes) {
                 const auto m = evaluate_scene(harness, r, sc, hz, 120.0, version_counter);
                 hz_obj[scene_name(sc)] = {
@@ -687,6 +736,7 @@ int main(int argc, char** argv) try {
                     {"light_lag_ms", m.light_lag_ms},
                     {"cut_err_f0_255", m.cut_err_f0_255},
                     {"avg_render_ms", m.avg_render_ms},
+                    {"avg_af_ms", m.avg_af_ms},
                 };
                 if (sc == SceneKind::Still) still_rms = m.flicker_rms_255;
                 if (sc == SceneKind::Pan) pan_rms = m.flicker_rms_255;
@@ -694,15 +744,17 @@ int main(int argc, char** argv) try {
                 if (sc == SceneKind::LightChange) lag = m.light_lag_ms;
                 if (sc == SceneKind::HardCut) cut0 = m.cut_err_f0_255;
                 avg_ms += m.avg_render_ms / double(scenes.size());
+                avg_af += m.avg_af_ms / double(scenes.size());
             }
             const double headline = (still_rms + pan_rms + bg_rms) / 3.0;
             hz_obj["headline_flicker_rms_255"] = headline;
+            hz_obj["avg_af_ms"] = avg_af;
             rate_headline_sum += headline;
             char rk[16];
             std::snprintf(rk, sizeof(rk), "%.1f", hz);
             r_obj[rk] = hz_obj;
-            std::printf("%-8s %5.1f  | %8.3f  | %8.3f %8.3f %8.3f | %8.3f %6.1fms %8.3f | %6.2fms\n",
-                        r.c_str(), hz, headline, still_rms, pan_rms, bg_rms, trail, lag, cut0, avg_ms);
+            std::printf("%-9s %5.1f  | %8.3f  | %8.3f %8.3f %8.3f | %8.3f %6.1fms %8.3f | %6.2fms %5.2f\n",
+                        r.c_str(), hz, headline, still_rms, pan_rms, bg_rms, trail, lag, cut0, avg_ms, avg_af);
         }
         r_obj["overall_flicker_rms_255"] = rate_headline_sum / double(rates.size());
         matrix_120[r] = r_obj;
@@ -732,20 +784,29 @@ int main(int argc, char** argv) try {
 
     const double cpu_all = matrix_120["cpu"]["overall_flicker_rms_255"].get<double>();
     const double dx12_all = matrix_120["dx12"]["overall_flicker_rms_255"].get<double>();
+    const double dx12_af_all = matrix_120["dx12_af"]["overall_flicker_rms_255"].get<double>();
     const double vk_all = matrix_120["vulkan"]["overall_flicker_rms_255"].get<double>();
+    const double vk_af_all = matrix_120["vulkan_af"]["overall_flicker_rms_255"].get<double>();
     const double dx12_vs_cpu_pct = cpu_all > 1e-6 ? ((dx12_all / cpu_all) - 1.0) * 100.0 : 0.0;
     const double vk_vs_cpu_pct = cpu_all > 1e-6 ? ((vk_all / cpu_all) - 1.0) * 100.0 : 0.0;
+    const double dx12_af_drop_pct = dx12_all > 1e-6 ? (1.0 - dx12_af_all / dx12_all) * 100.0 : 0.0;
+    const double vk_af_drop_pct = vk_all > 1e-6 ? (1.0 - vk_af_all / vk_all) * 100.0 : 0.0;
     report["summary"] = {
         {"cpu_overall_rms_255", cpu_all},
         {"dx12_overall_rms_255", dx12_all},
+        {"dx12_af_overall_rms_255", dx12_af_all},
+        {"dx12_af_reduction_pct", dx12_af_drop_pct},
         {"vulkan_overall_rms_255", vk_all},
+        {"vulkan_af_overall_rms_255", vk_af_all},
+        {"vulkan_af_reduction_pct", vk_af_drop_pct},
         {"dx12_vs_cpu_excess_pct", dx12_vs_cpu_pct},
         {"vulkan_vs_cpu_excess_pct", vk_vs_cpu_pct},
         {"triggers_step_4b_gpu_antiflicker", dx12_vs_cpu_pct >= 25.0},
     };
-    std::printf("\nSUMMARY: CPU=%.3f  DX12=%.3f (%+.1f%% vs CPU)  Vulkan=%.3f (%+.1f%% vs CPU)  -> Step 4b trigger (>=+25%%): %s\n",
-                cpu_all, dx12_all, dx12_vs_cpu_pct, vk_all, vk_vs_cpu_pct,
-                (dx12_vs_cpu_pct >= 25.0) ? "YES" : "NO");
+    std::printf("\nSUMMARY: CPU=%.3f  DX12=%.3f (%+.1f%% vs CPU) -> DX12+AF=%.3f (-%.1f%%) | "
+                "Vulkan=%.3f (%+.1f%% vs CPU) -> Vulkan+AF=%.3f (-%.1f%%)\n",
+                cpu_all, dx12_all, dx12_vs_cpu_pct, dx12_af_all, dx12_af_drop_pct,
+                vk_all, vk_vs_cpu_pct, vk_af_all, vk_af_drop_pct);
 
     if (!out_path.empty()) {
         std::ofstream f(out_path);

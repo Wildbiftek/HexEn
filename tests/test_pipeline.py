@@ -781,6 +781,9 @@ class PipelineTests(unittest.TestCase):
     def test_vk_selfcheck(self):
         self.compile_and_run("vk_selfcheck")
 
+    def test_gpu_antiflicker(self):
+        self.compile_and_run("gpu_antiflicker")
+
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

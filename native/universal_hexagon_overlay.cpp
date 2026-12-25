@@ -48,6 +48,7 @@
 #include "sync_overlap.hpp"
 #include "sync_selfcheck.hpp"
 #include "vk_selfcheck.hpp"
+#include "gpu_antiflicker.hpp"
 #ifdef HEXEN_VK_APEX
 #include "vulkan_apex.hpp"
 #endif
@@ -3142,6 +3143,7 @@ struct OverlayState {
     std::atomic<bool> thermal_share_cpu{false};
     std::atomic<bool> thermal_cadence{false};
     std::atomic<bool> thermal_relative_caps{false};
+    std::atomic<bool> gpu_antiflicker{false};
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -7751,6 +7753,7 @@ struct SessionTelemetry {
             {"thermal_guard",st.thermal_guard.load()},
             {"thermal_cadence",st.thermal_cadence.load()},
             {"thermal_relative_caps",st.thermal_relative_caps.load()},
+            {"gpu_antiflicker",st.gpu_antiflicker.load()},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -11729,6 +11732,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 st.hybrid_check,hexen::wants_opaque(policy) ? &warm_shaders : nullptr,
                                                 dx12.get(),g1_w,g1_h,g2_w,g2_h,td.Format,vk.get());
                                             gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
+                                            gpu->gpu_antiflicker = st.gpu_antiflicker.load(std::memory_order_relaxed);
                                             gpu->transfer_low=dx12 && dx12->player_warp && st.warp_transfer && !st.proxy_stage;
                                             gpu->transfer_on_hold=st.warp_relief;
                                             gpu->check_low=gpu->transfer_low && st.warp_transfer==2;
@@ -13297,6 +13301,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         } else {
                             auto finish_hybrid=[&](ID3D11Texture2D* target) {
                                 gpu->direct_pack=st.vk_pack;
+                                gpu->gpu_antiflicker=st.gpu_antiflicker.load(std::memory_order_relaxed);
                                 gpu->finish(target,have_edit?cur_eff.get():nullptr,aligned,
                                                 boost*strength/255.f,pv.surface_lock,st.regional_motion,hud_guard_cur,
                                                 now_ms(),elastic_ctrl.source_period_ms(),
@@ -22470,6 +22475,7 @@ int wmain(int argc, wchar_t** argv) {
     bool thermal_guard = true;
     bool thermal_cadence = false;
     bool thermal_relative_caps = false;
+    bool gpu_antiflicker = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -22742,6 +22748,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-thermal-cadence") thermal_cadence = false;
             else if (arg == L"--thermal-relative-caps") thermal_relative_caps = true;
             else if (arg == L"--no-thermal-relative-caps") thermal_relative_caps = false;
+            else if (arg == L"--gpu-antiflicker") gpu_antiflicker = true;
+            else if (arg == L"--no-gpu-antiflicker") gpu_antiflicker = false;
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -23776,6 +23784,7 @@ int wmain(int argc, wchar_t** argv) {
         st.thermal_guard.store(thermal_guard);
         st.thermal_cadence.store(thermal_cadence);
         st.thermal_relative_caps.store(thermal_relative_caps);
+        st.gpu_antiflicker.store(gpu_antiflicker);
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);
