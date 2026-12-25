@@ -72,20 +72,80 @@ Hardware-timestamped (`vkCmdWriteTimestamp2`) median GPU pass timings, p95 total
 
 ---
 
-## 5. Unexplored High-Upside Silicon Avenues (Next Wave)
+## 5. Zero-Copy Adreno X2-90 -> Hexagon V81 ION Lift (`vk_apex_ion_lift.comp`)
 
-1. **Direct GPU -> Hexagon V81 ION ring (`VK_EXT_external_memory_host`):** Wire `HexagonV81Direct`'s FastRPC Heap 25 ION input tensors directly into `ApexRenderer`'s `umaProxy` slots so Adreno writes straight into Hexagon V81's NPU input RAM with zero CPU pack/copy (currently proven in `vulkan_apex_bench.cpp` via `use_external_host_proxy = true`).
-2. **Adreno MMA neural/flow shaders (`VK_KHR_cooperative_matrix` + `VK_QCOM_cooperative_matrix_conversion`):** 18 native FP16/INT8 MMA shapes are live on X2-90 — suitable for a tiny GPU temporal-stability/confidence filter or learned motion estimator running in <0.2 ms right alongside reconstruction.
-3. **One-instruction bilinear gather (`VK_QCOM_image_processing3` `imageGatherLinear`):** Could accelerate 4-tap JBU + 8-tap r28 color-guided disocclusion sampling inside `vk_apex_reconstruct.frag`.
+Via `VK_EXT_external_memory_host`, `ApexRenderer` imports Hexagon V81's 3-slot persistent FastRPC Heap 25 `ION_FLAG_CACHED` input tensor ring (`14.06 MiB × 3` at `1x_640`, `5.25 MiB × 3` at `384`, `3.75 MiB × 3` at `320`) directly into Vulkan device address space (`coherent=1`, zero manual cache flush/invalidate required between Adreno and CDSP).
+
+Immediately after `vk_apex_proxy.comp` writes `compactImg` (while it is still hot in Adreno GMEM/L2), `vk_apex_ion_lift.comp` runs in the same command buffer (Wave-64 `8×8` workgroups, 64-byte `uvec4` coalesced writes) to fuse white-point scaling, conditioning channels, static FP16 noise, the `16×32` FP16 lift GEMM, and `UFIXED_POINT_16` quantization straight into Hexagon's ION buffer — eliminating up to **`14.06 MiB/frame`** of CPU-to-ION write traffic and skipping `run_front_from_proxy` on the producer thread.
+
+**Adreno X2-90 FP16/FP32 FMA Hardware Discovery & Exact Parity Solution:**
+Adreno X2-90 hardware `mad.f16` and `mad.f32` execute unfused (`round(a*b) + c`) even when SPIR-V emits `GLSL.std.450 Fma` + `OpExecutionMode RoundingModeRTE 16`. Because the 31-block ViT backbone amplifies even 1-LSB input differences, `vk_apex_ion_lift.comp` emulates exact IEEE-754 single-rounding FP16 FMA via FP32 exact product + Knuth `TwoSum` + Boldo-Melquiond Round-to-Odd (`fma16Exact`), and exact FP32 FMA quantization via Veltkamp 12+12 split (`quantizeExact`).
+
+**Bit-Exact Live Hardware Verification (`tests/vulkan_apex_ion_bench.cpp`, real `models/dlss5_presetb_unified`, Adreno X2-90 + Hexagon V81):**
+
+| Graph | Grid (ION Size) | CPU NEON (4t / 8t) | GPU ION Lift | Speedup | U16 Input Diffs | Hexagon V81 Output Diffs | QNN HTP p50 | Hardware Coherent |
+|---|---|---:|---:|---:|---:|---:|---:|:---:|
+| **`g_320`** | `320×192` (`3.75 MiB`) | `0.235 / 0.213 ms` | **`0.095 ms`** | **2.5×** | **`0 / 1,966,080`** | **`0 / 245,760`** | `6.27 ms` | `1` (0 copy diff) |
+| **`g_384`** | `384×224` (`5.25 MiB`) | `0.284 / 0.287 ms` | **`0.142 ms`** | **2.0×** | **`0 / 2,752,512`** | **`0 / 344,064`** | `8.64 ms` | `1` (0 copy diff) |
+| **`g_640`** | `640×360` (`14.06 MiB`) | `0.646 / 0.586 ms` | **`0.403 ms`** | **1.6×** | **`0 / 7,372,800`** | **`0 / 921,600`** | `21.12 ms` | `1` (0 copy diff) |
+
+- **Total verified bit-exact:** `0 / 12,091,392` quantized input elements and `0 / 1,511,424` Hexagon V81 output elements across all three production graphs (`rms = 0.000000`, `max = 0`).
 
 ---
 
-## 6. Build & Run
+## 6. Live Unlocked Head-to-Head: Vulkan 1.4 Apex vs DX12 Overlap
+
+Measured unlocked on Snapdragon X2 Elite Extreme (`Adreno X2-90` + `Hexagon V81`) targeting the `2880×1800` 60 FPS x64 DX11 borderless stand-in (`1x_640`, Preset B, mirrored order, 10 s/arm × 2 mirrored rounds for HDR; 8 s/arm for SDR). Heavy GPU load adds `preempt_producer --mode dx12-gfx --chunks 4 --depth 2 --duty 100` (100% rival 3D DX12 workload).
+
+### A. HDR `2880×1800` 60 FPS — Heavy 100% 3D DX12 GPU Contention (2 mirrored rounds)
+
+| Arm | DispFPS (r0 / r1) | Fresh/s (r0 / r1) | Prod CPU/eff | Gap p95 (r0 / r1) | Age p95 (r0 / r1) | ION Lifted | SoC W | Rival 3D b/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`dx12_overlap` (shipping)** | `33.52` (`34.73 / 32.31`) | `23.01` (`24.01 / 22.00`) | `2.34 ms` | `144.93 ms` (`138.3 / 151.6`) | `238.37 ms` (`240.1 / 236.7`) | `0 / 528` | `44.5 W` | `55.7` |
+| **`vk14_apex_cpu` (Compute)** | **`40.71`** (`40.14 / 41.29`) | **`28.28`** (`27.38 / 29.17`) | `1.93 ms` | **`43.56 ms`** (`45.4 / 41.7`) | **`183.27 ms`** (`204.4 / 162.2`) | `0 / 623` | `45.4 W` | `55.1` |
+| **`vk14_apex_ion` (Compute + ION)** | `37.23` (`34.00 / 40.47`) | `25.58` (`23.26 / 27.90`) | **`1.43 ms`** | `58.21 ms` (`66.4 / 50.0`) | `200.63 ms` (`213.3 / 188.0`) | `387 / 579` | `45.1 W` | `55.1` |
+| **`vk14_apex_gmem_ion` (GMEM + ION)** | **`40.94`** (`40.84 / 41.04`) | **`29.20`** (`29.49 / 28.91`) | `1.73 ms` | **`45.60 ms`** (`43.6 / 47.6`) | `208.74 ms` (`220.5 / 197.0`) | `486 / 631` | `46.3 W` | `54.6` |
+
+### B. HDR `2880×1800` 60 FPS — Unloaded (2 mirrored rounds)
+
+| Arm | DispFPS | Fresh/s (r0 / r1) | Prod CPU/eff | QNN p50 | ION Lifted | Gap p95 | Age p95 | SoC W |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`dx12_overlap`** | `57.66` | `42.01` (`42.07 / 41.95`) | `2.73 ms` | `21.16 ms` | `0 / 848` | `17.63 ms` | **`51.71 ms`** | **`15.6 W`** |
+| **`vk14_apex_cpu`** | `57.88` | `42.29` (`42.01 / 42.57`) | `2.70 ms` | `21.10 ms` | `0 / 857` | `17.61 ms` | `53.12 ms` | `17.1 W` |
+| **`vk14_apex_ion`** | `57.68` | **`43.88`** (`43.61 / 44.15`) | **`1.59 ms`** | `20.94 ms` | **`890 / 892` (99.8%)** | **`17.57 ms`** | `53.08 ms` | `16.9 W` |
+| **`vk14_apex_gmem_ion`** | **`58.00`** | **`44.19`** (`44.24 / 44.15`) | `1.71 ms` | **`20.90 ms`** | **`890 / 897` (99.2%)** | `17.71 ms` | `70.13 ms` | `18.3 W` |
+
+### C. SDR BGRA8 `2880×1800` 60 FPS — Unloaded (1 round)
+
+| Arm | DispFPS | Fresh/s | Prod CPU/eff | QNN p50 | ION Lifted | Gap p95 | Age p95 | SoC W |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`dx12_overlap`** | `57.34` | `41.70` | `2.91 ms` | `21.11 ms` | `0 / 338` | **`17.34 ms`** | **`51.80 ms`** | **`15.7 W`** |
+| **`vk14_apex_ion`** | `57.09` | **`43.50`** | `2.08 ms` | `21.00 ms` | **`352 / 353` (99.7%)** | `17.37 ms` | `52.26 ms` | `16.5 W` |
+| **`vk14_apex_gmem_ion`** | **`57.89`** | **`44.04`** | **`1.88 ms`** | **`20.88 ms`** | **`353 / 358` (98.6%)** | `17.48 ms` | `70.40 ms` | `17.6 W` |
+
+**Verdict:**
+- Under **100% 3D GPU contention**, Vulkan 1.4 Apex outperforms shipping DX12 Overlap cleanly in both mirrored rounds: **+21–22% display FPS** (`33.5 -> 40.7–40.9 FPS`), **+23–27% fresh NPU corrections/s** (`23.0 -> 28.3–29.2/s`), and **-69–70% p95 display stutter** (`144.9 ms -> 43.6–45.6 ms`, **3.3× tighter**) with rival 3D throughput within ~1–2% (`55.7` vs `54.6–55.1 b/s`).
+- **Zero-Copy ION Lift (`vk14_apex_ion`)** hits **99.8% HDR / 99.7% SDR** unloaded lift rate, cuts producer CPU time per effect by **-41–42%** (`2.73 -> 1.59 ms`), and boosts fresh NPU throughput by **+4.5% (`+1.9 fresh/s`)** while keeping correction age matched (`53.1 ms` vs `51.7 ms`).
+- **Tradeoffs to watch in real games:** Unloaded SoC power is `+1.3 W` higher than DX12 Overlap (`16.9 W` vs `15.6 W`), and `--vk-piggyback-proxy` (Full-GMEM single-submit) trades `+17 ms` unloaded correction age (`70.1 ms` vs `53.1 ms`) for maximum consistency under 100% 3D load (`40.84 / 41.04 FPS`, `0.20 FPS` spread). Live real-game Mode-8 validation (e.g. KCD 2 / Clair Obscur) remains the gate before considering any default change.
+
+---
+
+## 7. Unexplored High-Upside Silicon Avenues (Future Wave)
+
+1. **Adreno MMA neural/flow shaders (`VK_KHR_cooperative_matrix` + `VK_QCOM_cooperative_matrix_conversion`):** 18 native FP16/INT8 MMA shapes are live on X2-90 — suitable for a tiny GPU temporal-stability/confidence filter or learned motion estimator running in <0.2 ms right alongside reconstruction.
+2. **One-instruction bilinear gather (`VK_QCOM_image_processing3` `imageGatherLinear`):** Could accelerate 4-tap JBU + 8-tap r28 color-guided disocclusion sampling inside `vk_apex_reconstruct.frag`.
+
+---
+
+## 8. Build & Run
 
 ```powershell
-# Build the optional Vulkan 1.4 Apex player (HDR + SDR)
+# Build the optional Vulkan 1.4 Apex player (HDR + SDR + Zero-Copy ION Lift)
 .\.venv\Scripts\python.exe -B -m scripts.async_vulkan --apex
 
-# Launch directly against an open game window
-.\results\async-vulkan\apex\hexen_async.exe --vulkan-async --vk-skip-ready-sem --preset b --res 640
+# Launch against an open game window (Async Compute + Zero-Copy ION Lift — lowest correction age)
+.\results\async-vulkan\apex\hexen_async.exe --presentation vulkan --native --async-events --vk-pickup --vk-select --vk-zero-copy --vk-capture-ahead --wgc-buffers 3 --vk-lane compute --vk-ion-lift --preset 1x_640
+
+# Optional Full-GMEM Single-Submit mode (maximum 100% GPU-load stability, +1 frame unloaded age)
+.\results\async-vulkan\apex\hexen_async.exe --presentation vulkan --native --async-events --vk-pickup --vk-select --vk-zero-copy --vk-capture-ahead --wgc-buffers 3 --vk-piggyback-proxy --vk-ion-lift --preset 1x_640
 ```
