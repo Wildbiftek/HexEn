@@ -163,5 +163,69 @@ int main() {
 
     // action_enabled=false remains inert
     assert(pacer.evaluate_capture(false, ThermalState::Hot, false, false).override_poll_us == -1);
+
+    // Step 3a: Relative Async rate caps (opt-in flag): 85% Warm / 65% Hot of preset max rate, never above 60 / 45 Hz.
+    {
+        ThermalPacingGovernor g640;
+        g640.reset(0);
+        g640.relative_rate_caps = true;
+        // 1x_640 (~21.5 ms -> ~46.51 Hz max): Warm = 39.53 Hz (< 60), Hot = 30.23 Hz (< 45)
+        for (int i = 0; i < 12; ++i) g640.observe_qnn(0, 21.5);
+        auto dw = g640.evaluate(4500.0, 40.0, 1, 21.5);
+        assert(dw.state == ThermalState::Warm && dw.cap_npu_hz > 39.0 && dw.cap_npu_hz < 40.0);
+        g640.evaluate(6000.0, 49.0, 1, 21.5);
+        auto dh = g640.evaluate(8000.0, 49.0, 1, 21.5);
+        assert(dh.state == ThermalState::Hot && dh.cap_npu_hz > 30.0 && dh.cap_npu_hz < 30.6);
+
+        // Fast preset 1x_384 (~9.0 ms -> ~111 Hz max): clamped to legacy 60 Hz Warm / 45 Hz Hot caps!
+        ThermalPacingGovernor g384;
+        g384.reset(1);
+        g384.relative_rate_caps = true;
+        for (int i = 0; i < 12; ++i) g384.observe_qnn(1, 9.0);
+        auto dw3 = g384.evaluate(4500.0, 40.0, 1, 9.0);
+        assert(dw3.state == ThermalState::Warm && dw3.cap_npu_hz == 60.0);
+        g384.evaluate(6000.0, 49.0, 1, 9.0);
+        auto dh3 = g384.evaluate(8000.0, 49.0, 1, 9.0);
+        assert(dh3.state == ThermalState::Hot && dh3.cap_npu_hz == 45.0);
+
+        // Default (relative_rate_caps == false) keeps legacy fixed 60 / 45 Hz even at 21.5 ms.
+        ThermalPacingGovernor gleg;
+        gleg.reset(0);
+        for (int i = 0; i < 12; ++i) gleg.observe_qnn(0, 21.5);
+        auto dwl = gleg.evaluate(4500.0, 40.0, 1, 21.5);
+        assert(dwl.state == ThermalState::Warm && dwl.cap_npu_hz == 60.0);
+        gleg.evaluate(6000.0, 49.0, 1, 21.5);
+        auto dhl = gleg.evaluate(8000.0, 49.0, 1, 21.5);
+        assert(dhl.state == ThermalState::Hot && dhl.cap_npu_hz == 45.0);
+    }
+
+    // Step 3c: Sync Hot 1/2-rate watt-savings guard:
+    // If halving doesn't save >= 2.0 W within 10 s, undo it and wait 5 min (300 s) before retrying.
+    {
+        SyncThermalPacer ps;
+        for (int i = 0; i < 13; ++i) ps.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
+        ps.observe_soc_watts(2000.0, 50.0);  // baseline 50.0 W right before halving engages
+        auto d1 = ps.evaluate_capture(true, ThermalState::Hot, false, false, 0, 2000.0);
+        assert(d1.stride_active && !d1.skip_frame);
+        // Only drops 1.2 W (48.8 W) across 10 s -> MUST revert at t=12000 ms and start 5 min cooldown!
+        assert(!ps.observe_soc_watts(6000.0, 49.0));
+        assert(!ps.observe_soc_watts(10000.0, 48.8));
+        assert(ps.observe_soc_watts(12000.0, 48.9));  // >= 10 s with < 2 W drop -> revert!
+        assert(ps.reverted_for_low_savings == 1);
+        assert(ps.in_ineffective_cooldown(12001.0));
+        // During 5-minute cooldown, Hot keeps interrupt poll only and does NOT halve!
+        auto d_cd = ps.evaluate_capture(true, ThermalState::Hot, false, false, 0, 150000.0);
+        assert(!d_cd.stride_active && !d_cd.skip_frame && d_cd.override_poll_us == 0);
+        // After 5 minutes (12000 + 300000 = 312000), halving is allowed again!
+        ps.observe_soc_watts(312500.0, 50.0);
+        auto d_retry = ps.evaluate_capture(true, ThermalState::Hot, false, false, 0, 312500.0);
+        assert(d_retry.stride_active);
+        // If halving DOES save >= 2.0 W (50.0 -> 47.5 W), it stays active past 10 s!
+        assert(!ps.observe_soc_watts(316000.0, 47.5));
+        assert(!ps.observe_soc_watts(325000.0, 47.8));
+        assert(ps.reverted_for_low_savings == 1);
+        auto d_keep = ps.evaluate_capture(true, ThermalState::Hot, false, false, 0, 326000.0);
+        assert(d_keep.stride_active);
+    }
     return 0;
 }

@@ -3136,6 +3136,7 @@ struct OverlayState {
     std::atomic<double> elastic_source_period_ms{0.0};
     std::atomic<bool> thermal_share_cpu{false};
     std::atomic<bool> thermal_cadence{false};
+    std::atomic<bool> thermal_relative_caps{false};
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -7726,6 +7727,7 @@ struct SessionTelemetry {
             {"prism_emulated",overlay_extras::is_prism_arch(static_cast<overlay_extras::TargetArch>(st.target_arch.load()))},
             {"thermal_guard",st.thermal_guard.load()},
             {"thermal_cadence",st.thermal_cadence.load()},
+            {"thermal_relative_caps",st.thermal_relative_caps.load()},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -9218,8 +9220,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const bool fresh = sample > 0 && tp1 - sample < 3000.0;
                     const double watts = fresh ? st.live_soc_watts.load() : -1.0;
                     const int ac_now = fresh ? st.live_ac.load() : -1;
+                    thermal_gov.relative_rate_caps = st.thermal_relative_caps.load(std::memory_order_relaxed);
                     const auto td = thermal_gov.evaluate(tp1, watts, ac_now,
                         st.thermal_fresh ? thermal_gov.ema_qnn_ms : avg_qnn);
+                    if (is_sync && sync_thermal_pacer.observe_soc_watts(tp1, watts)) {
+                        st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
+                        st.set_toast("Thermal guard: Sync 1/2 reverted (<2 W saved, 5m cooldown)", 3500.0);
+                    }
                     if (st.capture_clock && sess_tel.hybrid.governor_clock.size() < 4096)
                         sess_tel.hybrid.governor_clock.push_back({tp1, double(frames_in_window), avg_qnn,
                             thermal_gov.cold_qnn_ms, thermal_gov.ema_qnn_ms, watts, double(ac_now),
@@ -10908,7 +10915,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
                                     overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, requested_preset(false));
                                 const auto st_dec = sync_thermal_pacer.evaluate_capture(
-                                    sync_thermal_eligible, thermal_gov.state, auto_can_step_down, want_cadence, dropped);
+                                    sync_thermal_eligible, thermal_gov.state, auto_can_step_down, want_cadence, dropped, now_ms());
                                 st.sync_thermal_stride_active.store(st_dec.stride_active, std::memory_order_relaxed);
                                 thermal_cadence_min_m = st_dec.min_cadence_m;
                                 if (st_dec.stride_active && pending_next.valid) {
@@ -22243,6 +22250,7 @@ int wmain(int argc, wchar_t** argv) {
     float nr_tone = 1.0f, nr_structure = 1.0f, nr_style = 0.0f;
     bool thermal_guard = true;
     bool thermal_cadence = false;
+    bool thermal_relative_caps = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -22513,6 +22521,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-thermal-guard") thermal_guard = false;
             else if (arg == L"--thermal-cadence") thermal_cadence = true;
             else if (arg == L"--no-thermal-cadence") thermal_cadence = false;
+            else if (arg == L"--thermal-relative-caps") thermal_relative_caps = true;
+            else if (arg == L"--no-thermal-relative-caps") thermal_relative_caps = false;
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -23538,6 +23548,7 @@ int wmain(int argc, wchar_t** argv) {
         if (share_cpu == 0) st.auto_prism_share.store(false);
         st.thermal_guard.store(thermal_guard);
         st.thermal_cadence.store(thermal_cadence);
+        st.thermal_relative_caps.store(thermal_relative_caps);
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);
