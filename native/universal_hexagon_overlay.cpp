@@ -3445,7 +3445,7 @@ struct OverlayState {
     bool sync_linear=false,sync_priority=false;
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
-    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, sync_selfcheck=false, sync_sdr=false;
+    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, sync_selfcheck=true, sync_sdr=false;
     bool sync_thermal_action=true;
     hexen::sync::SyncSelfCheckCache selfcheck_cache;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
@@ -22490,7 +22490,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
-    bool sync_selfcheck=false, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false, verify_vk_selfcheck=false;
+    bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false, verify_vk_selfcheck=false;
     bool sync_thermal_action=true;
     fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
@@ -22845,6 +22845,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--sync-cadence") sync_cadence=true;
             else if (arg == L"--sync-overlap") sync_overlap=true;
             else if (arg == L"--sync-selfcheck") sync_selfcheck=true;
+            else if (arg == L"--no-sync-selfcheck") sync_selfcheck=false;
             else if (arg == L"--sync-sdr") sync_sdr=true;
             else if (arg == L"--sync-thermal-action") sync_thermal_action=true;
             else if (arg == L"--no-sync-thermal-action") sync_thermal_action=false;
