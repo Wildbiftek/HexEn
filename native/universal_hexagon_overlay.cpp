@@ -170,6 +170,7 @@ constexpr UINT WM_OVERLAY_APPLY_STATE = WM_APP + 10;
 constexpr UINT WM_OVERLAY_REBUILD_PANEL = WM_APP + 11;
 constexpr UINT WM_OVERLAY_DCOMP_READY = WM_APP + 12;
 constexpr UINT WM_OVERLAY_SAMPLE_POWER = WM_APP + 13;
+constexpr UINT WM_OVERLAY_FSE_WARN = WM_APP + 14;
 constexpr UINT_PTR TIMER_TRACK_ID = 101;
 constexpr UINT_PTR TIMER_SELFTEST_ANIM_ID = 102;
 constexpr UINT_PTR TIMER_EXIT_ID = 103;
@@ -987,9 +988,10 @@ public:
                     slot.ion_out_u16 = static_cast<uint16_t*>(
                         ion_mgr.register_tensor(slot.q_out, slot.out_dims.data(), 4, QNN_DATATYPE_UFIXED_POINT_16, slot.out_bytes));
                     if (slot.ion_in_u16) {
-                        slot.ion_in_ring_q[0] = slot.q_in;
-                        slot.ion_in_ring_u16[0] = slot.ion_in_u16;
-                        slot.ion_in_ring_count = 1;
+                        // Keep slot.ion_in_u16 strictly exclusive to CPU fallback lift; GPU ION ring
+                        // buffers (ion_in_ring_u16[0..2]) are allocated separately in ensure_ion_in_ring()
+                        // so Adreno X2-90 can NEVER overwrite a CPU-lifted tensor mid-inference on Preset A!
+                        slot.ion_in_ring_count = 0;
                     }
                 }
                 zero_copy_ion_active = (ion_mgr.registered_count() > 0);
@@ -3445,6 +3447,17 @@ struct OverlayState {
     std::vector<unified_panel::LadderPreset> presets;
     std::vector<ModelFamilyEntry> families;
     unified_panel::LensFeed lens_feed;
+    unified_panel::ScreenSpecularEnv screen_env;
+    // Tray Exclusive Fullscreen auto-pause & warning state (UI thread only; atomic mirror for worker)
+    bool fse_tray_active = false;
+    bool fse_hid_panel = false;
+    DWORD fse_paused_pid = 0;
+    int fse_poll_streak = 0;
+    int fse_clear_streak = 0;
+    double fse_last_poll_ms = 0.0;
+    double fse_last_balloon_ms = -1e9;
+    std::string fse_last_app;
+    std::atomic<bool> fse_standdown{false};
     bool needs_frames() const {
         return enabled.load(std::memory_order_acquire) || lens_feed.wanted.load(std::memory_order_acquire);
     }
@@ -3557,6 +3570,9 @@ struct OverlayState {
     std::atomic<bool> waiting_focus{false};
     std::string capture_route, capture_display;
     HMONITOR tracked_display = nullptr; // UI thread only
+    double fg_null_since_ms = 0.0;      // UI thread only: debounce transient null foreground focus
+    HWND last_unmovable_topmost = nullptr;
+    double topmost_backoff_until_ms = 0.0;
 
     void invalidate_capture() {
         dcomp_ready.store(false);
@@ -3619,7 +3635,10 @@ void update_track_timer_interval(OverlayState& st, HWND ov, bool mon_mode, HWND 
     } else if (!en) {
         const bool have_valid_target = (!mon_mode && target && IsWindow(target));
         const bool need_title_watch = (!mon_mode && !title_needle.empty());
-        want_ms = (mon_mode || (!need_title_watch && have_valid_target)) ? 0u : 500u;
+        // Keep a light 2 Hz poll whenever UI popups are visible or recovering from Exclusive Fullscreen
+        // so games that enter FSE on the same HWND (e.g. RE Engine) immediately trigger UI+effect stand-down!
+        const bool watch_fse = (st.panel_ptr && st.panel_ptr->is_visible()) || st.fse_tray_active || st.fse_hid_panel;
+        want_ms = watch_fse ? 500u : ((mon_mode || (!need_title_watch && have_valid_target)) ? 0u : 500u);
     } else {
         // Enabled, waiting on foreground / unminimize / target launch (backed by instant WinEventHook)
         want_ms = 250u;
@@ -4195,23 +4214,54 @@ bool is_hwnd_above(HWND upper, HWND lower) {
     return false;
 }
 
-bool needs_topmost_raise(HWND ov, HWND panel_hw) {
+bool is_system_shell_topmost(HWND h) {
+    if (!h) return true;
+    wchar_t cls[96]{};
+    const int n = GetClassNameW(h, cls, 96);
+    if (n <= 0) return false;
+    static constexpr const wchar_t* kSystemClasses[] = {
+        L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
+        L"Windows.UI.Core.CoreWindow", L"Xaml_WindowedPopupClass", L"tooltips_class32",
+        L"IME", L"MSCTFIME UI", L"TaskListThumbnailWnd", L"Progman", L"WorkerW",
+        L"EdgeUiInputTopWndClass", L"ForegroundStaging", L"MultitaskingViewFrame",
+        L"Windows.UI.Input.InputSite.WindowClass", L"PopupHost"
+    };
+    for (const wchar_t* s : kSystemClasses) {
+        if (wcscmp(cls, s) == 0) return true;
+    }
+    return false;
+}
+
+HWND find_topmost_blocker(HWND ov, HWND panel_hw) {
     RECT bounds{};
-    if (!GetWindowRect(ov,&bounds)) return false;
+    if (!GetWindowRect(ov,&bounds)) return nullptr;
+    const DWORD self_pid = GetCurrentProcessId();
     for (HWND prev = GetWindow(ov, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
-        // Owned popups (lens and ticker) must sit above their owner. Trying
+        // Owned popups (emblem, lens, and ticker) must sit above their owner. Trying
         // to overtake them every tracking tick makes DWM restack the panel.
         const HWND root=GetAncestor(prev,GA_ROOTOWNER);
         if (root==ov || (panel_hw && root==panel_hw)) continue;
         if (!IsWindowVisible(prev) || IsIconic(prev)) continue;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(prev, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) continue;
+        const LONG_PTR ex = GetWindowLongPtrW(prev, GWL_EXSTYLE);
+        if (!(ex & WS_EX_TOPMOST)) continue;
+        if (is_system_shell_topmost(prev)) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(prev, &pid);
+        // Never fight our own popups or foreign transient toolwindow tooltips/badges.
+        if (pid == self_pid) continue;
+        if ((ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_NOACTIVATE)) continue;
         RECT r{};
         if (!GetWindowRect(prev, &r) || (r.right - r.left) <= 1 || (r.bottom - r.top) <= 1) continue;
         RECT hit{};
-        if (IntersectRect(&hit,&bounds,&r) && (GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
+        if (IntersectRect(&hit,&bounds,&r)) return prev;
     }
-    return false;
+    return nullptr;
+}
+
+bool needs_topmost_raise(HWND ov, HWND panel_hw) {
+    return find_topmost_blocker(ov, panel_hw) != nullptr;
 }
 
 void sync_overlay_window(OverlayState& st) {
@@ -4318,22 +4368,106 @@ void sync_overlay_window(OverlayState& st) {
             refresh_os_hdr_state(st, display, st.last_hdr_poll_ms <= 0.0);
         }
     }
+    // Exclusive Fullscreen protection (checked ALWAYS, even when effect is OFF):
+    // External overlays & topmost UI windows clash with DXGI Exclusive Fullscreen (e.g. RE Engine
+    // forcing games to windowed mode or stalling). Stand down BOTH the effect AND all topmost UI
+    // windows immediately, tear down capture/swapchains, and warn the user from the system tray!
+    const bool fse_now = !st.always_visible.load(std::memory_order_acquire) && is_exclusive_fullscreen_active();
+    if (fse_now) {
+        st.fse_standdown.store(true, std::memory_order_release);
+        st.fse_clear_streak = 0;
+        HWND fg_fse = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (fg_fse) GetWindowThreadProcessId(fg_fse, &fg_pid);
+        if (fg_pid != 0 && fg_pid != GetCurrentProcessId()) st.fse_paused_pid = fg_pid;
+
+        const bool was_enabled = st.enabled.exchange(false, std::memory_order_acq_rel);
+        bool hid_panel_now = false;
+        if (st.panel_ptr && st.panel_ptr->is_visible()) {
+            st.fse_hid_panel = true;
+            st.panel_ptr->show(false);
+            st.show_panel.store(false, std::memory_order_relaxed);
+            hid_panel_now = true;
+        }
+        if (was_enabled || hid_panel_now) {
+            std::fprintf(stderr,
+                         "[overlay] Exclusive Fullscreen detected — paused UI and effect (switch game to Borderless Windowed mode)\n");
+            std::fflush(stderr);
+            st.tray.refresh();
+            st.notify_worker();
+        }
+        if (ov && (!st.fse_tray_active || was_enabled || hid_panel_now)) {
+            PostMessageW(ov, WM_OVERLAY_FSE_WARN, 1, 0);
+        }
+    } else {
+        st.fse_standdown.store(false, std::memory_order_release);
+        if (st.fse_tray_active || st.fse_hid_panel) {
+            HWND fg_cur = GetForegroundWindow();
+            DWORD fg_pid = 0;
+            if (fg_cur) GetWindowThreadProcessId(fg_cur, &fg_pid);
+            const bool same_fse_game = (st.fse_paused_pid != 0 && fg_pid == st.fse_paused_pid);
+            ++st.fse_clear_streak;
+            if (!same_fse_game && st.fse_clear_streak >= 2) {
+                if (st.fse_tray_active) {
+                    st.fse_tray_active = false;
+                    st.tray.set_fse_warning(false);
+                }
+                st.fse_paused_pid = 0;
+                st.fse_clear_streak = 0;
+                if (st.fse_hid_panel && st.panel_ptr) {
+                    st.fse_hid_panel = false;
+                    st.panel_ptr->show(true);
+                    st.show_panel.store(true, std::memory_order_relaxed);
+                }
+            } else if (same_fse_game && st.fse_clear_streak >= 6) {
+                // Game stayed non-FSE for ~3 s (user switched it to Borderless Windowed in-game):
+                // clear the tray warning, keeping effect/panel quiet until user presses Ctrl+Alt+F8 or Insert.
+                if (st.fse_tray_active) {
+                    st.fse_tray_active = false;
+                    st.tray.set_fse_warning(false);
+                }
+                st.fse_paused_pid = 0;
+                st.fse_clear_streak = 0;
+            }
+        }
+    }
+
     const bool screen=st.enabled.load(std::memory_order_acquire);
-    if(screen && st.panel_ptr) st.panel_ptr->fold_for_effect();
+    if (st.panel_ptr) {
+        st.panel_ptr->set_effect_active(screen);
+        if (screen) st.panel_ptr->fold_for_effect();
+    }
     const bool lens=tr.valid && st.lens_feed.overlaps(tr.screen_x,tr.screen_y,tr.width,tr.height);
-    bool should_show = (screen || lens) && tr.valid;
+    bool should_show = (screen || lens) && tr.valid && !fse_now;
     if (should_show && !mon_mode && !st.always_visible.load(std::memory_order_acquire)) {
         HWND fg = GetForegroundWindow();
         bool same_pid = false;
-        if (fg && target) {
+        bool self_pid = false;
+        if (fg) {
             DWORD p1 = 0, p2 = 0;
             GetWindowThreadProcessId(fg, &p1);
-            GetWindowThreadProcessId(target, &p2);
-            same_pid = (p1 != 0 && p1 == p2);
+            self_pid = (p1 != 0 && p1 == GetCurrentProcessId());
+            if (target) {
+                GetWindowThreadProcessId(target, &p2);
+                same_pid = (p1 != 0 && p1 == p2);
+            }
         }
-        const bool fg_ok = (fg == target) || (fg == ov) || same_pid ||
+        const bool fg_ok = (fg == target) || (fg == ov) || same_pid || self_pid ||
                            (fg && target && GetAncestor(fg, GA_ROOTOWNER) == target);
-        if (!fg_ok) should_show = false;
+        if (fg_ok) {
+            st.fg_null_since_ms = 0.0;
+        } else if (!fg) {
+            // Transient null foreground during tray balloons, tooltips, or OS focus handoffs:
+            // debounce 120 ms so the overlay never blinks out and tears down capture on a 16 ms blip!
+            const double tnow = now_ms();
+            if (st.fg_null_since_ms <= 0.0) st.fg_null_since_ms = tnow;
+            if ((tnow - st.fg_null_since_ms) >= 120.0) should_show = false;
+        } else {
+            st.fg_null_since_ms = 0.0;
+            should_show = false;
+        }
+    } else {
+        st.fg_null_since_ms = 0.0;
     }
 
     {
@@ -4364,11 +4498,9 @@ void sync_overlay_window(OverlayState& st) {
             ++st.overlay_hides;
             ShowWindow(ov, SW_HIDE);
         }
-        // The independent controls must remain reachable even before the first frame.
-        if (st.panel_ptr && st.panel_ptr->is_visible() && needs_topmost_raise(st.panel_ptr->hwnd(), ov)) {
-            ++st.stacking_repairs;
-            SetWindowPos(st.panel_ptr->hwnd(), HWND_TOPMOST, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-        }
+        // Do NOT aggressively hammer SetWindowPos(panel_hw, HWND_TOPMOST) while the overlay is hidden
+        // in the background: panel_hw already carries WS_EX_TOPMOST, and fighting other topmost/shell
+        // windows on every timer tick causes visible DWM restacking flicker!
         return;
     }
 
@@ -4388,10 +4520,24 @@ void sync_overlay_window(OverlayState& st) {
     if (moved_or_resized || !was_vis) {
         SetWindowPos(ov, HWND_TOPMOST, tr.screen_x, tr.screen_y, tr.width, tr.height, flags);
         if (!was_vis) SetWindowDisplayAffinity(ov, WDA_EXCLUDEFROMCAPTURE);
-    } else if (needs_topmost_raise(ov, panel_hw)) {
-        ++st.stacking_repairs;
-        // Re-assert topmost ONLY when another external topmost window jumped above ov (avoids 60 Hz DWM/Z-order churn!)
-        SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        st.last_unmovable_topmost = nullptr;
+        st.topmost_backoff_until_ms = 0.0;
+    } else if (HWND blocker = find_topmost_blocker(ov, panel_hw)) {
+        const double tnow = now_ms();
+        if (blocker != st.last_unmovable_topmost || tnow >= st.topmost_backoff_until_ms) {
+            ++st.stacking_repairs;
+            // Re-assert topmost ONLY when another external topmost window jumped above ov.
+            SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // If that blocker is in a higher OS Z-band and refused to yield, back off 1.5 s
+            // instead of hammering DWM restacking 60 times a second!
+            if (is_hwnd_above(blocker, ov)) {
+                st.last_unmovable_topmost = blocker;
+                st.topmost_backoff_until_ms = tnow + 1500.0;
+            } else {
+                st.last_unmovable_topmost = nullptr;
+                st.topmost_backoff_until_ms = 0.0;
+            }
+        }
     }
     if (panel_hw && !is_hwnd_above(panel_hw, ov)) {
         ++st.stacking_repairs;
@@ -4473,6 +4619,36 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st->needs_frames() && !st->stop.load()) st->sample_live_power(now_ms());
             st->power_pending.store(false, std::memory_order_release);
             return 0;
+        case WM_OVERLAY_FSE_WARN: {
+            const bool active = (wp != 0);
+            if (!active) {
+                st->fse_poll_streak = 0;
+                if (st->fse_tray_active) {
+                    st->fse_tray_active = false;
+                    st->tray.set_fse_warning(false);
+                }
+                return 0;
+            }
+            std::string app_name;
+            if (HWND fg = GetForegroundWindow(); fg && fg != hwnd) {
+                app_name = overlay_extras::resolve_hwnd_exe_lower(fg, GetCurrentProcessId());
+            }
+            if (app_name.empty()) {
+                std::lock_guard<std::mutex> g(st->lock);
+                app_name = st->current_app_exe;
+            }
+            const double tnow = now_ms();
+            const bool new_app = (!app_name.empty() && app_name != st->fse_last_app);
+            const bool pop = new_app || !st->fse_tray_active || ((tnow - st->fse_last_balloon_ms) >= 45000.0);
+            st->fse_tray_active = true;
+            if (pop) {
+                st->fse_last_balloon_ms = tnow;
+                st->fse_last_app = app_name;
+            }
+            std::wstring wapp(app_name.begin(), app_name.end());
+            st->tray.set_fse_warning(true, wapp, pop);
+            return 0;
+        }
         case WM_TIMER:
             if (wp == TIMER_TRACK_ID) {
                 st->track_timer_ticks.fetch_add(1, std::memory_order_relaxed);
@@ -4552,6 +4728,9 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case HK_TOGGLE: {
                     const bool next = !st->enabled.load();
                     st->startup_bypass=false;
+                    st->fse_hid_panel = false;
+                    st->fse_paused_pid = 0;
+                    st->fse_clear_streak = 0;
                     st->enabled.store(next, std::memory_order_release);
                     st->tray.refresh();
                     sync_overlay_window(*st);
@@ -4636,10 +4815,14 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 case HK_TOGGLE_PANEL_INS:
                 case HK_TOGGLE_PANEL_M: {
+                    st->fse_hid_panel = false;
+                    st->fse_paused_pid = 0;
+                    st->fse_clear_streak = 0;
                     if (st->panel_ptr) {
                         st->panel_ptr->toggle();
                         st->show_panel.store(st->panel_ptr->is_visible(), std::memory_order_relaxed);
                     }
+                    sync_overlay_window(*st);
                     break;
                 }
                 case HK_PRESET_PREV:
@@ -5908,6 +6091,10 @@ struct AsyncTeacherRunner {
                     const float wp_s = wp_tracker.evaluate(
                         local_p1.data(), e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                         wp_cfg, last_infer_start_ms);
+                    // Feed real-time surrounding-screen speculars for the protruding X emblem and Loupe (<2 us, 32 taps).
+                    if (local_p1.size() >= size_t(e1.grid_w()) * size_t(e1.grid_h()) * 3u) {
+                        st.screen_env.update_from_proxy_rgb3(local_p1.data(), e1.grid_w(), e1.grid_h());
+                    }
                     eng.set_white_point_scale(wp_s);
                     st.live_wp_pct.store(int(std::lround(wp_s * 100.0f)), std::memory_order_relaxed);
                     const int cur_wp_milli = e1.white_point_milli();
@@ -9084,6 +9271,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 };
 
                 auto maybe_warn_fse = [&](const char* reason) {
+                    if (is_exclusive_fullscreen_active() && st.overlay_hwnd) {
+                        PostMessageW(st.overlay_hwnd, WM_OVERLAY_FSE_WARN, 1, 0);
+                    }
                     if (quiet_logs) return;
                     const double tnow = now_ms();
                     if ((tnow - last_fse_warn_ms) < 6000.0) return;
@@ -9560,6 +9750,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             gpu.reset();
                             vk.reset();
                             st.vk_active=false;
+                            if (st.fse_standdown.load(std::memory_order_acquire)) {
+                                if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                                if (dcomp_dev) dcomp_dev->Commit();
+                                swapchain.Reset();
+                            }
                             readbacks.invalidate();
                             st.lens_feed.invalidate();
                             st.dcomp_ready.store(false);
@@ -9625,7 +9820,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         // Candidate 4 (--park-bypass): with session logging off, stop inactive capture and
                         // park on condition variable until enable, target change, family change, or shutdown.
-                        if (st.park_bypass.load(std::memory_order_relaxed)) {
+                        // Always tear down capture immediately during Exclusive Fullscreen stand-down.
+                        if (st.park_bypass.load(std::memory_order_relaxed) ||
+                            st.fse_standdown.load(std::memory_order_acquire)) {
                             if (wgc.pool || dxgi_dup.dup) {
                                 if(vk && vk->direct) vk->drain();
                                 wgc.stop();
@@ -12054,11 +12251,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if(!lens_open || !tr.valid || gen!=st.target_generation.load() || st.enabled.load()) return;
                         const int count=hex.is_unified ? (engine.working(dispatched_preset).is_2x ? 2 : 1) : passes;
                         if (frame_is_hdr) {
-                            lens_bgra_scratch.resize(size_t(ch) * size_t(cw) * 4u);
-                            hexen_hdr::tonemap_lens(pool,
-                                dst_bgra.data(), dst_pitch, lens_bgra_scratch.data(), cw * 4, cw, ch, hdr_params.inv_white_scale);
-                            st.lens_feed.publish(lens_bgra_scratch,cw,ch,tr.screen_x,tr.screen_y,count,boost);
+                            RECT crop_rc{};
+                            if (st.lens_feed.crop_hint(tr.screen_x, tr.screen_y, cw, ch, crop_rc, 160)) {
+                                const int crw = crop_rc.right - crop_rc.left;
+                                const int crh = crop_rc.bottom - crop_rc.top;
+                                lens_bgra_scratch.resize(size_t(crw) * size_t(crh) * 4u);
+                                hexen_hdr::tonemap_lens(pool,
+                                    dst_bgra.data() + size_t(crop_rc.top) * size_t(dst_pitch) + size_t(crop_rc.left) * 8u,
+                                    dst_pitch, lens_bgra_scratch.data(), crw * 4, crw, crh, hdr_params.inv_white_scale);
+                                st.screen_env.update_from_bgra(lens_bgra_scratch.data(), crw * 4, crw, crh);
+                                st.lens_feed.publish(lens_bgra_scratch, crw, crh,
+                                                     tr.screen_x + crop_rc.left, tr.screen_y + crop_rc.top, count, boost);
+                            } else {
+                                lens_bgra_scratch.resize(size_t(ch) * size_t(cw) * 4u);
+                                hexen_hdr::tonemap_lens(pool,
+                                    dst_bgra.data(), dst_pitch, lens_bgra_scratch.data(), cw * 4, cw, ch, hdr_params.inv_white_scale);
+                                st.screen_env.update_from_bgra(lens_bgra_scratch.data(), cw * 4, cw, ch);
+                                st.lens_feed.publish(lens_bgra_scratch,cw,ch,tr.screen_x,tr.screen_y,count,boost);
+                            }
                         } else {
+                            st.screen_env.update_from_bgra(dst_bgra.data(), cw * 4, cw, ch);
                             st.lens_feed.publish(dst_bgra,cw,ch,tr.screen_x,tr.screen_y,count,boost);
                         }
                     };
@@ -12277,13 +12489,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 gpu->poll(mixed ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
                                           *engine.unified_engines[size_t(disp_gidx)],pool,hexen::Rate::Full);
                             }
-                            have_edit=gpu->ready && (!late || !cur_eff || cur_eff->capture_ms<=gpu->last) && cur_eff && cur_eff->out_gidx==disp_gidx &&
+                            const bool vk_eff_ahead = late && st.vk_pickup && cur_eff && cur_eff->capture_ms > gpu->last;
+                            have_edit=(gpu->ready || vk_eff_ahead) && cur_eff && cur_eff->out_gidx==disp_gidx &&
                                 cur_eff->proxy.size()==size_t(gpu->grid2_w)*gpu->grid2_h*3 &&
                                 cur_eff->edit.size()==size_t(gpu->grid2_w)*gpu->grid2_h*3;
                             aligned.accept=false;
                             if (have_edit) {
-                                if (st.identity_align_skip && cur_eff->capture_ms == gpu->last &&
-                                    gpu->last > 0 && cur_eff->capture_ms >= gpu->cadence.cut_at) {
+                                if ((vk_eff_ahead || (st.identity_align_skip && cur_eff->capture_ms == gpu->last && gpu->last > 0)) &&
+                                    cur_eff->capture_ms >= gpu->cadence.cut_at) {
                                     aligned = DisplayAlignment::Result{};
                                     aligned.accept = true;
                                     aligned.identity_match = true;
@@ -12394,7 +12607,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !recording && !using_test_synth && pipe.disp_seq > 0 &&
                                 (t_frame0 - last_micro_npu_dispatch_ms) < 33.3));
                             const bool elastic_live_disp = st.elastic_sync.load(std::memory_order_relaxed) &&
-                                hex.is_unified && !micro_activity_skip_submit &&
+                                hex.is_unified && !micro_activity_skip_submit && !lens_only &&
                                 (st.force_elastic_sync || (!recording && !using_test_synth));
                             const double eff_cap_hz = st.effective_cap_hz();
                             double elastic_wait_ms = elastic_ctrl.compute_micro_deadline_ms(
@@ -14056,7 +14269,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if(reuse_sync_edit || out_gidx<0 || pv.image.active() || split_mode_cur)
                                 throw std::runtime_error("Matched Sync lost its correction or changed image settings");
                             const double pack_gpu=now_ms();
-                            auto& slot=engine.unified_engines.at(size_t(out_gidx))->slot(0);
+                            auto& out_e=*engine.unified_engines.at(size_t(out_gidx));
+                            auto& slot=out_e.slot(0);
+                            if (slot.proxy.size() >= size_t(out_e.grid_w()) * size_t(out_e.grid_h()) * 3u) {
+                                st.screen_env.update_from_proxy_rgb3(slot.proxy.data(), out_e.grid_w(), out_e.grid_h());
+                            }
                             if (edit_gate.slot) {
                                 gpu->pack_matched(slot.edit_grid,slot.proxy,st.sync_upload || player_route,edit_gate);
                             } else if (fp16_written) {
@@ -23472,6 +23689,7 @@ int wmain(int argc, wchar_t** argv) {
             unified_panel::PanelHooks hooks;
             st.lens_feed.changed=[ov_hwnd] { PostMessageW(ov_hwnd,WM_OVERLAY_APPLY_STATE,0,0); };
             hooks.lens_feed=&st.lens_feed;
+            hooks.screen_env=&st.screen_env;
             hooks.folded_strips=st.folded_strips.load();
             hooks.save_folds=[&st](int flags) {
                 st.folded_strips.store(flags);
@@ -23480,6 +23698,9 @@ int wmain(int argc, wchar_t** argv) {
             hooks.get_enabled = [&st]() { return st.enabled.load(std::memory_order_relaxed); };
             hooks.set_enabled = [&st](bool v) {
                 st.startup_bypass=false;
+                st.fse_hid_panel = false;
+                st.fse_paused_pid = 0;
+                st.fse_clear_streak = 0;
                 st.enabled.store(v, std::memory_order_release);
                 st.tray.refresh();
                 sync_overlay_window(st);
@@ -23983,14 +24204,21 @@ int wmain(int argc, wchar_t** argv) {
                 int key = 0;
                 switch (action) {
                     case HexEnTray::Reveal:
+                        st.fse_hid_panel = false;
+                        st.fse_paused_pid = 0;
+                        st.fse_clear_streak = 0;
                         if (st.panel_ptr) {
                             st.panel_ptr->show(true);
                             st.show_panel.store(true);
                         }
+                        sync_overlay_window(st);
                         return;
                     case HexEnTray::Panel: key = HK_TOGGLE_PANEL_M; break;
                     case HexEnTray::Toggle: key = HK_TOGGLE; break;
                     case HexEnTray::Compact:
+                        st.fse_hid_panel = false;
+                        st.fse_paused_pid = 0;
+                        st.fse_clear_streak = 0;
                         if (st.panel_ptr) {
                             st.panel_ptr->set_mini_mode(false);
                             st.mini_panel.store(false);
@@ -23998,6 +24226,7 @@ int wmain(int argc, wchar_t** argv) {
                             st.panel_ptr->show(true);
                             st.show_panel.store(true);
                         }
+                        sync_overlay_window(st);
                         return;
                     case HexEnTray::AutoCapture: case HexEnTray::WindowsCapture: case HexEnTray::Duplication:
                     case HexEnTray::Monitor: case HexEnTray::LockGame: case HexEnTray::Retry:
@@ -24051,7 +24280,7 @@ int wmain(int argc, wchar_t** argv) {
 
         HWINEVENTHOOK h_fg_hook = nullptr;
         HWINEVENTHOOK h_min_hook = nullptr;
-        if (park_bypass) {
+        if (park_bypass || interactive_tray) {
             g_winevent_state.store(&st, std::memory_order_release);
             h_fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                         overlay_winevent_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);

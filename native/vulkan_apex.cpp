@@ -790,7 +790,7 @@ struct ApexRenderer final : AsyncVk {
         vkCmdPipelineBarrier2(cmd, &depOut);
     }
 
-    void recordDrawInto(VkCommandBuffer cmd, int slotIdx, Slot& s, SwapImage& target, const Frame& f, bool includeProxy) {
+    void recordDrawInto(VkCommandBuffer cmd, int slotIdx, Slot& s, SwapImage& target, const Frame& f, bool includeProxy, bool hostGridsUpdated) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
@@ -810,6 +810,19 @@ struct ApexRenderer final : AsyncVk {
 
         if (includeProxy) {
             recordProxyInto(cmd, slotIdx, s, f, gfxFamily);
+        }
+
+        // Explicit host-to-shader cache visibility barrier after vkCopyMemoryToImage so Adreno L2/texture
+        // cache never samples stale edit/guide texels from the prior frame on slow Preset A updates!
+        if (hostGridsUpdated) {
+            VkMemoryBarrier2 hbar{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            hbar.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            hbar.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+            hbar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            hbar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            VkDependencyInfo hdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            hdep.memoryBarrierCount = 1; hdep.pMemoryBarriers = &hbar;
+            vkCmdPipelineBarrier2(cmd, &hdep);
         }
 
         // If host_image_copy is not active, copy staged guide/edit into tiled images
@@ -1185,6 +1198,8 @@ struct ApexRenderer final : AsyncVk {
         hasDedicatedCompute = (computeFamily != UINT32_MAX && laneSel != 0);
         if (!hasDedicatedCompute) computeFamily = gfxFamily;
 
+        const bool hasFullScreenExclusive = hasExt(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+
         // 5. Create Vulkan 1.4 logical device with all verified console extensions
         std::vector<const char*> dexts = {
             VK_KHR_SWAPCHAIN_EXTENSION_NAME,
@@ -1192,6 +1207,7 @@ struct ApexRenderer final : AsyncVk {
             VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
         };
         auto addExt = [&](bool ok, const char* name) { if (ok) dexts.push_back(name); };
+        addExt(hasFullScreenExclusive, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
         addExt(caps.fifo_latest_ready && cfg.use_fifo_latest, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
         addExt(caps.unified_image_layouts, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
         addExt(caps.internally_synchronized_queues, VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME);
@@ -1304,7 +1320,22 @@ struct ApexRenderer final : AsyncVk {
         }
         if (!gfxQueue || !computeQueue) throw std::runtime_error("[vk-apex] vkGetDeviceQueue2 returned null queue");
 
-        // 6. Create Swapchain (FIFO_LATEST_READY_KHR if supported, UBWC compression enabled!)
+        // 6. Create Swapchain (FIFO_LATEST_READY_KHR if supported, UBWC compression enabled,
+        //    and VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT so the overlay NEVER triggers DXGI fullscreen
+        //    takeover that kicks games like Resident Evil 3 out of fullscreen into windowed mode!)
+        {
+            RECT client{};
+            if (!IsWindowVisible(hwnd) &&
+                (!GetClientRect(hwnd, &client) || client.right != int(width) || client.bottom != int(height))) {
+                SetWindowPos(hwnd, nullptr, 0, 0, int(width), int(height),
+                             SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                const auto deadline = GetTickCount64() + 150;
+                while (GetTickCount64() < deadline &&
+                       (!GetClientRect(hwnd, &client) || client.right != int(width) || client.bottom != int(height))) {
+                    Sleep(1);
+                }
+            }
+        }
         uint32_t pmc = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmc, nullptr);
         std::vector<VkPresentModeKHR> pms(pmc);
@@ -1317,8 +1348,17 @@ struct ApexRenderer final : AsyncVk {
 
         VkImageCompressionControlEXT scComp{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
         scComp.flags = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+        VkSurfaceFullScreenExclusiveInfoEXT fsEx{VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT};
+        fsEx.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
         VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
-        if (caps.swapchain_compression_control) sc.pNext = &scComp;
+        if (caps.swapchain_compression_control) {
+            scComp.pNext = const_cast<void*>(sc.pNext);
+            sc.pNext = &scComp;
+        }
+        if (hasFullScreenExclusive) {
+            fsEx.pNext = const_cast<void*>(sc.pNext);
+            sc.pNext = &fsEx;
+        }
         if (caps.present_id2) sc.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
         if (caps.present_wait2) sc.flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
         sc.surface = surface;
@@ -1578,8 +1618,11 @@ struct ApexRenderer final : AsyncVk {
             compactInTileMem = compactInTileMem || s.compactImg.inTileHeap;
             flowInTileMem = flowInTileMem || s.flowImg.inTileHeap;
 
-            s.guideImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, true);
-            s.editImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, true);
+            // Keep host-copied guide/edit grids uncompressed (allowUbwc=false) when VK_KHR_host_image_copy
+            // writes directly from CPU so Adreno texture cache & UBWC metadata stay 100% coherent!
+            const bool gridUbwc = !(caps.host_image_copy && cfg.use_host_image_copy);
+            s.guideImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, gridUbwc);
+            s.editImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, gridUbwc);
             if (cfg.use_external_host_proxy && caps.external_memory_host && pGetMemoryHostPointerProperties) {
                 s.umaProxy = makeExternalHostBuffer(umaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             } else {
@@ -1797,6 +1840,13 @@ struct ApexRenderer final : AsyncVk {
             VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s.umaProxy.mem, 0, VK_WHOLE_SIZE};
             vkInvalidateMappedMemoryRanges(dev, 1, &mr);
         }
+        if (s.ionSlot >= 0 && s.ionSlot < ionSlotCount) {
+            auto& ib = ionOutBufs[size_t(s.ionSlot)];
+            if (ib.mem && !ib.hostCoherent) {
+                VkMappedMemoryRange imr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, ib.mem, 0, VK_WHOLE_SIZE};
+                vkInvalidateMappedMemoryRanges(dev, 1, &imr);
+            }
+        }
         return s.umaProxy.mapped;
     }
 
@@ -1901,12 +1951,14 @@ struct ApexRenderer final : AsyncVk {
 
         // Direct Vulkan 1.4 Host Image Copy (vkCopyMemoryToImage) for tiled guide & edit (zero staging!)
         s.uploadCpuMs = 0.0;
+        bool hostGridsUpdated = false;
         if (caps.host_image_copy && cfg.use_host_image_copy && pendingGuide && pendingEdit && pendingVersion != s.uploadedVersion) {
             const double tu0 = nowMs();
             uploadGridHost(s.guideImg, pendingGuide);
             uploadGridHost(s.editImg, pendingEdit);
             s.uploadCpuMs = nowMs() - tu0;
             s.uploadedVersion = pendingVersion;
+            hostGridsUpdated = true;
             if (direct) { ++direct->gridWrites; direct->hostCopyMs += s.uploadCpuMs; }
         }
 
@@ -1914,7 +1966,7 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkResetFences(dev, 1, &s.drawFence), "vkResetFences(slot)");
         vk_check(vkResetCommandBuffer(s.drawCmd, 0), "vkResetCommandBuffer(draw)");
         const bool includeProxy = !s.proxyRecorded;
-        recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], pendingFrame, includeProxy);
+        recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], pendingFrame, includeProxy, hostGridsUpdated);
 
         VkSemaphoreSubmitInfo waits[2]{};
         uint32_t wc = 0;

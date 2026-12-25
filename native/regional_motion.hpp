@@ -69,18 +69,20 @@ inline bool is_continuous_scene(const float* ref, const float* cur, int w, int h
 }
 
 // Continuous-scene Async age curve: preserves the exact hybrid_age_weight curve
-// within normal latency, and holds a smooth ambient floor through transient GPU
-// contention spikes (up to 450 ms) as long as the scene remains continuous.
+// within normal latency, and holds a monotonically smooth ambient floor (never
+// dipping toward 0 right before the limit and snapping back up to 0.72!) through
+// longer inference / GPU contention spikes (e.g. 71-block Preset A) on continuous scenes.
 inline float continuous_async_age_weight(double age, double guide_age, double period, double work,
                                          bool same_input, bool protected_motion, bool continuous_scene) {
     const float base_w = hybrid_age_weight(age, guide_age, period, work, same_input, protected_motion);
-    if (base_w > 0.0f || !continuous_scene || !std::isfinite(age) || age < 0.0 ||
+    if (!continuous_scene || !std::isfinite(age) || age < 0.0 ||
         !std::isfinite(guide_age) || guide_age < 0.0 || guide_age > 240.0) {
         return base_w;
     }
-    if (age <= 340.0) return 0.72f;
-    if (age >= 450.0) return 0.0f;
-    return float(0.72 * (450.0 - age) / 110.0);
+    const float floor_w = (age <= 340.0) ? 0.72f
+                        : (age >= 450.0) ? 0.0f
+                                         : float(0.72 * (450.0 - age) / 110.0);
+    return std::max(base_w, floor_w);
 }
 
 // Display-only scratch in guide coordinates. The estimator and the mask

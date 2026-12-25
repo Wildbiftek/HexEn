@@ -238,19 +238,30 @@ void paint_dashboard(HDC screen) {
     const RECT background{0, 0, W, H};
     SetDCBrushColor(dc, panel);
     FillRect(dc, &background, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    int hx = mini_mode_ ? 10 : compact_ ? 15 : 24, hy = mini_mode_ ? 22 : compact_ ? 26 : 31;
-    line(hx, hy - 8, hx + 10, hy - 13, lime, 2);
-    line(hx + 10, hy - 13, hx + 22, hy - 8, lime, 2);
-    line(hx, hy - 8, hx, hy + 10, lime, 2);
-    line(hx, hy + 10, hx + 11, hy + 13, lime, 2);
-    line(hx + 11, hy + 13, hx + 22, hy + 6, lime, 2);
-    line(hx + 22, hy + 6, hx + 22, hy - 8, lime, 2);
-    line(hx + 4, hy - 11, hx + 23, hy + 12, RGB(250, 84, 65), 5);
-    line(hx + 25, hy - 12, hx + 3, hy + 13, RGB(250, 84, 65), 5);
+    // Frameless top-left specular shoulder accent along the HUD border where the protruding
+    // glowing-X emblem perches — dynamically tinted by the surrounding screen environment!
+    // Starts inset at (3, 2)/(2, 3) so the 1px outer rail and corner pixel (1, 1) stay untouched.
+    {
+        const auto env = hooks_.screen_env ? hooks_.screen_env->read() : ScreenSpecularEnv::Snapshot{};
+        const COLORREF glow_edge = RGB(
+            std::clamp(int(72 + env.top_r * 78 + env.peak_r * 65), 0, 255),
+            std::clamp(int(58 + env.top_g * 68 + env.peak_g * 52), 0, 255),
+            std::clamp(int(64 + env.top_b * 72 + env.peak_b * 52), 0, 255));
+        const COLORREF glow_soft = RGB(
+            std::clamp(int(42 + env.top_r * 44 + env.peak_r * 30), 0, 255),
+            std::clamp(int(40 + env.top_g * 40 + env.peak_g * 26), 0, 255),
+            std::clamp(int(46 + env.top_b * 44 + env.peak_b * 28), 0, 255));
+        const int cw = mini_mode_ ? 52 : compact_ ? 48 : hooks_.standalone ? 72 : 114;
+        const int ch = mini_mode_ ? 34 : compact_ ? 40 : hooks_.standalone ? 46 : 54;
+        line(3, 2, cw, 2, glow_edge, 2);
+        line(2, 3, 2, ch, glow_edge, 2);
+        line(4, 4, cw - 14, 4, glow_soft, 1);
+    }
+    int hy = mini_mode_ ? 22 : compact_ ? 26 : 31;
     if (hooks_.standalone) {
         const bool can_warp = hooks_.can_framewarp && hooks_.can_framewarp();
         const bool use_warp = can_warp && hooks_.framewarp && hooks_.framewarp();
-        label(61, 10, 133, 42, "HexEn", 5);
+        label(80, 10, 104, 42, "HexEn", 5);
         label(190, 11, 66, 39, "Effect", 2);
         toggle(252, 22, p.enabled);
         hit(188, 8, 105, 44, "Effect", K::ToggleEnabled);
@@ -295,36 +306,36 @@ void paint_dashboard(HDC screen) {
         label(17, 345, 320, 48, "Return to enhancement tray", 2, lime, DT_CENTER);
         link(17, 345, 320, 48, "Return to enhancement", hooks_.switch_player);
     } else if (mini_mode_) {
-        label(47, 1, 123, 22, p.enabled ? mode + "  " + grids : "Bypass", 2);
-        label(47, 21, 123, 20, number(tel.fresh_hz) + " edits/s", 4, muted);
+        label(58, 1, 110, 22, p.enabled ? mode + "  " + grids : "Bypass", 2);
+        label(58, 21, 110, 20, number(tel.fresh_hz) + " edits/s", 4, muted);
         toggle(177, 14, p.enabled);
         hit(170, 4, 46, 38, "Effect", K::ToggleEnabled);
         label(222, 0, 42, H, "+", 3);
         hit(218, 1, 50, 44, "Expand", K::ToggleMini);
     } else {
         if (!compact_ || !hooks_.lens_feed)
-            label(hx + 36, hy - 18, compact_ ? 51 : 95, 36, "HexEn", compact_ ? 2 : 5);
+            label(compact_ ? 56 : 126, hy - 18, compact_ ? 41 : 82, 36, "HexEn", compact_ ? 2 : 5);
         if (hooks_.lens_feed) {
-            const int x = compact_ ? 44 : 232, w = compact_ ? 49 : 100;
+            const int x = compact_ ? 55 : 252, w = compact_ ? 40 : 100;
             const char* name = lens ? "Fold lens" : "Open lens";
             const bool hot = hit(x,hy-15,w,30,name,lens ? K::HideLens : K::FoldStrip,1);
             box(x,hy-15,w,30,lens ? green : card,hot || lens ? lime : border);
             label(x,hy-15,w,30,compact_ ? (lens ? "Fold" : "Lens") : name,1,lens ? lime : white,DT_CENTER);
         }
         if (!compact_) {
-            label(159, hy - 11, hooks_.lens_feed ? 70 : 170, 22,
+            label(210, hy - 11, hooks_.lens_feed ? 40 : 170, 22,
                   hooks_.lens_feed || tel.arch_badge.empty() ? "R28" : "R28  ·  " + tel.arch_badge, 4, muted);
             if (lens) {
                 const bool docked = lens_.docked;
-                const bool hot = hit(337, hy - 15, 90, 30, "Dock lens", K::DockLens);
-                box(337, hy - 15, 90, 30, docked ? card : green, hot || !docked ? lime : border);
-                label(337, hy - 15, 90, 30, docked ? "Undock lens" : "Dock lens", 1,
+                const bool hot = hit(357, hy - 15, 90, 30, "Dock lens", K::DockLens);
+                box(357, hy - 15, 90, 30, docked ? card : green, hot || !docked ? lime : border);
+                label(357, hy - 15, 90, 30, docked ? "Undock lens" : "Dock lens", 1,
                       hot || !docked ? lime : white, DT_CENTER);
             }
             if (parked_) {
-                const bool hot = hit(432, hy - 15, 72, 30, "Raise", K::Raise);
-                box(432, hy - 15, 72, 30, green, lime);
-                label(432, hy - 15, 72, 30, "Raise", 2, hot ? white : lime, DT_CENTER);
+                const bool hot = hit(452, hy - 15, 72, 30, "Raise", K::Raise);
+                box(452, hy - 15, 72, 30, green, lime);
+                label(452, hy - 15, 72, 30, "Raise", 2, hot ? white : lime, DT_CENTER);
             }
         }
         label(W - 252, hy - 11, 48, 22, "Effect", 2);

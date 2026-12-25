@@ -47,11 +47,11 @@ struct PanelProbe {
         assert(rescans==3);
         gate.clear();
         assert(rescans==4);
-        for(int panel:{284,396}) for(int scale:{1,3}) {
+        for(int panel:{284,396}) for(float scale:{1.0f,1.5f,2.5f}) {
             const auto size=LensShape::fit(panel,scale,2880,1158);
             const int r=LensShape::radiusFor(size.cx);
             const auto base=LensShape::face(size.cx/2,LensShape::Hex::height(r),r);
-            assert(base.right-base.left+1==panel*scale);
+            assert(std::abs((base.right-base.left+1)-int(std::lround(panel*scale)))<=2);
             assert(LensShape::anchor(size.cx)==size.cx/2);
             LensArt art;
             std::vector<uint32_t> pane(size.cx*size.cy);
@@ -132,7 +132,7 @@ struct PanelProbe {
         constexpr int w=2880,h=1800;
         std::vector<uint8_t> pixels(size_t(w)*h*4);
         for(size_t i=0;i<pixels.size();++i) pixels[i]=uint8_t(i*17+(i>>13));
-        for(int scale:{1,3}) {
+        for(float scale:{1.0f,2.5f}) {
             auto size=LensShape::fit(396,scale,w,1142);
             const int sw=size.cx,sh=size.cy;
             LensFeed feed;
@@ -145,7 +145,7 @@ struct PanelProbe {
             const auto cold=Clock::now();
             art.prepare(sw,sh);
             const auto build=std::chrono::duration<double,std::milli>(Clock::now()-cold).count();
-            std::printf("%dx prepare %.4f ms\n",scale,build);
+            std::printf("%.1fx prepare %.4f ms\n",scale,build);
             std::vector<uint32_t> output(sw*sh),reference(sw*sh);
             art.draw(output.data(),sw,sh,nullptr);
             std::array<std::vector<double>,2> times;
@@ -172,7 +172,7 @@ struct PanelProbe {
             for(int mode=0;mode<2;++mode) {
                 auto& rows=times[mode];
                 std::sort(rows.begin(),rows.end());
-                std::printf("%dx %s n=%zu median %.4f ms p95 %.4f ms\n",scale,
+                std::printf("%.1fx %s n=%zu median %.4f ms p95 %.4f ms\n",scale,
                             mode?"shared":"copy",rows.size(),(rows[31]+rows[32])/2,rows[60]);
             }
             auto peer=sample;
@@ -186,7 +186,7 @@ struct PanelProbe {
             }
             const auto total=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
             assert(skipped==64);
-            std::printf("%dx unchanged checks %d/64 mean %.4f ms\n",scale,skipped,total/64);
+            std::printf("%.1fx unchanged checks %d/64 mean %.4f ms\n",scale,skipped,total/64);
             art.draw(output.data(),sw,sh,nullptr,false);
             art.draw(reference.data(),sw,sh,nullptr);
             assert(output==reference);
@@ -196,7 +196,7 @@ struct PanelProbe {
         RECT origin{};
         GetWindowRect(p.hwnd(),&origin);
         for(RECT area:{RECT{0,0,2880,1710},RECT{-1920,-1080,0,-48},RECT{52,0,1366,768}}) {
-            for(int scale:{1,3}) {
+            for(float scale:{1.0f,1.5f,2.5f}) {
                 p.lens_.scale=scale;
                 RECT r{area.left-50,area.bottom+300,0,0};
                 p.fit_in(r,area);
@@ -208,7 +208,7 @@ struct PanelProbe {
                 assert(r.bottom+p.reserved_tail()<=area.bottom);
             }
         }
-        p.lens_.scale=1;
+        p.lens_.scale=PanelStrip::kDefaultScale;
         const RECT area=PanelStrip::panel_area(origin);
         RECT parked=origin;
         OffsetRect(&parked,0,area.bottom-2-origin.top);
@@ -260,7 +260,7 @@ struct PanelProbe {
             std::memcpy(pixels.data()+4*(y*w+x),&c,4);
         }
         using Clock=std::chrono::steady_clock;
-        for(int scale:{1,3}) {
+        for(float scale:{1.0f,2.5f}) {
             PanelStrip pane;
             LensFeed feed;
             pane.create(owner,true,&feed,nullptr);
@@ -301,7 +301,7 @@ struct PanelProbe {
             }
             std::sort(costs.begin(),costs.end());
             std::sort(intervals.begin(),intervals.end());
-            std::printf("%dx %dx%d n=360 place p50 %.3f p95 %.3f p99 %.3f max %.3f ms, flush interval p50 %.3f p95 %.3f max %.3f ms, over 12.5 ms %d\n",
+            std::printf("%.1fx %dx%d n=360 place p50 %.3f p95 %.3f p99 %.3f max %.3f ms, flush interval p50 %.3f p95 %.3f max %.3f ms, over 12.5 ms %d\n",
                 scale,sw,sh,costs[179],costs[341],costs[356],costs.back(),intervals[179],intervals[341],
                 intervals.back(),int(intervals.end()-std::upper_bound(intervals.begin(),intervals.end(),12.5)));
             pane.destroy();
@@ -331,6 +331,8 @@ struct PanelProbe {
         check(true);
         parking(p);
         check(true);
+        const auto def_sz=LensShape::fit(p.panel_width(),PanelStrip::kDefaultScale,2880,l.headroom);
+        const int def_w=def_sz.cx, def_h=def_sz.cy;
         std::vector<uint8_t> sample(20*20*4,130);
         const auto t=GetTickCount64();
         RECT glass{};
@@ -341,7 +343,7 @@ struct PanelProbe {
         assert(l.has_frame && l.frame.at(18,10)==0xff828282 && l.frame.at(17,10)==0);
         assert(!l.frame.at(38,10));
         assert(!feed.overlaps(glass.left-1,glass.top,2,1));
-        assert(feed.overlaps(glass.left+base_w/2,glass.top+base_h/2,1,1));
+        assert(feed.overlaps(glass.left+def_w/2,glass.top+def_h/2,1,1));
         assert(!feed.overlaps(glass.right,glass.top,20,20));
         RECT owner{};
         GetWindowRect(p.hwnd(),&owner);
@@ -352,20 +354,20 @@ struct PanelProbe {
         assert(shifted.left==glass.left+8 && shifted.top==glass.top+4);
         // One frame, multiple real WM_MOVE events. Verify the exact new
         // center immediately, with no timer or worker frame in between.
-        constexpr int stride=1024;
-        std::vector<uint8_t> ramp(stride*256*4);
-        for(int i=0;i<stride*256;++i) {
+        constexpr int stride=1600, ramp_h=540;
+        std::vector<uint8_t> ramp(size_t(stride)*ramp_h*4);
+        for(int i=0;i<stride*ramp_h;++i) {
             ramp[4*i]=uint8_t(i);
             ramp[4*i+1]=uint8_t(i>>8);
             ramp[4*i+2]=uint8_t(i>>16);
         }
-        feed.publish(ramp,stride,256,glass.left,glass.top,2,1.75f);
+        feed.publish(ramp,stride,ramp_h,glass.left,glass.top,2,1.75f);
         for(int dx:{132,591,12,0}) {
             SetWindowPos(p.hwnd(),nullptr,owner.left+dx,owner.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
             RECT moved{};
             GetWindowRect(l.window,&moved);
             assert(moved.left==glass.left+dx && moved.top==glass.top);
-            constexpr int x=base_w/2,y=base_h/2;
+            const int x=def_w/2,y=def_h/2;
             assert(l.has_frame && l.frame.at(x,y)==(0xff000000u|unsigned(y*stride+x+dx)));
         }
         UpdateWindow(l.window);
@@ -410,23 +412,23 @@ struct PanelProbe {
         assert(!l.docked);
         SendMessageW(l.window,WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(280,135));
         assert(l.docked);
-        assert(l.art.artwork && l.art.width==base_w);
+        assert(l.art.artwork && l.art.width==def_w);
         UpdateWindow(m.window);
         for(int layout=0;layout<2;++layout) {
             auto cycle=[&]{p.toggle_strip(1,true);};
             cycle();
-            assert(l.scale==3 && l.shown() && feed.wanted && position_matches(p,l));
-            auto sized=LensShape::fit(p.panel_width(),3,2880,l.headroom);
+            assert(l.scale==PanelStrip::kZoomScale && l.shown() && feed.wanted && position_matches(p,l));
+            auto sized=LensShape::fit(p.panel_width(),PanelStrip::kZoomScale,2880,l.headroom);
             assert(sized.cx==l.art.width && sized.cy==l.art.height);
             check_updates();
             const int r=LensShape::radiusFor(sized.cx);
             const auto base=LensShape::face(sized.cx/2,LensShape::Hex::height(r),r);
-            std::printf("Dock %d px, 3x edge %d px, surface %ld x %ld\n",p.panel_width(),
+            std::printf("Dock %d px, 2.5x edge %d px, surface %ld x %ld\n",p.panel_width(),
                         base.right-base.left+1,sized.cx,sized.cy);
             cycle();
             assert(!l.shown() && !feed.wanted && !l.bitmap && m.shown());
             cycle();
-            assert(l.shown() && l.scale==1 && feed.wanted && position_matches(p,l));
+            assert(l.shown() && l.scale==PanelStrip::kDefaultScale && feed.wanted && position_matches(p,l));
             p.toggle_compact();
         }
         p.toggle_strip(1);
@@ -522,6 +524,7 @@ struct PanelProbe {
             DeleteDC(dc);
         };
         auto t=p.hooks_.get_telemetry();
+        l.scale=1.0f;
         l.update(t,true);
         m.update(t,true);
         render("Logo.png");
@@ -564,7 +567,7 @@ struct PanelProbe {
         render("Parked.png",true);
         if(!root.empty()) {
             const auto saved=l.frame;
-            l.scale=3;
+            l.scale=2.5f;
             const auto size=LensShape::fit(p.panel_width(),l.scale,2880,1142);
             auto large=std::make_shared<std::vector<uint8_t>>(size_t(size.cx)*size.cy*4);
             for(int y=0;y<size.cy;++y) for(int x=0;x<size.cx;++x) {
@@ -653,6 +656,7 @@ struct PanelProbe {
         feed.invalidate();
         l.tick(3060);
         assert(!l.has_frame);
+        l.scale=PanelStrip::kDefaultScale;
         SendMessageW(m.window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,12));
         SendMessageW(m.window,WM_LBUTTONUP,0,MAKELPARAM(20,12));
         assert(m.slot==2);
@@ -752,6 +756,47 @@ struct PanelProbe {
         SelectObject(dc,previous);
         DeleteObject(bmp);
         DeleteDC(dc);
+    }
+    // Exercise PanelStrip::step_anim() across undersized, exact-size (cw==anim_src_w_), and
+    // spring-overshoot (cw>anim_src_w_) dimensions to guard against the 0xC0000005 OOB read!
+    static void test_step_anim_bounds() {
+        HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"AnimOwner",
+                                     WS_POPUP, 100, 320, 420, 260, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        assert(owner);
+        PanelStrip strip;
+        strip.create(owner, true, nullptr, nullptr, nullptr);
+        strip.animate_lens = true;
+        strip.optical_lens = true;
+        strip.set_logo_anchor(nullptr, {90, 290, 206, 380});
+        strip.visible = true;
+        strip.anim_src_w_ = 380;
+        strip.anim_src_h_ = 220;
+        strip.anim_src_pixels_.assign(size_t(380) * 220, 0xff4488ccu);
+        strip.anim_from_ = {90, 290, 206, 380};
+        strip.anim_to_ = {120, 100, 500, 320};
+        strip.anim_dur_ms_ = 290.0;
+        strip.anim_is_open_ = true;
+        strip.anim_closing_ = false;
+        strip.anim_active_ = true;
+        const double now = strip.qpc_now_ms();
+        // Step through 40 points including exact-match and spring overshoot > 1.0!
+        for (int k = 0; k <= 40; ++k) {
+            strip.anim_active_ = true;
+            strip.anim_start_ms_ = now - (289.0 * double(k) / 40.0);
+            strip.step_anim();
+        }
+        // Also test exact equal-rect open (cw == anim_src_w_ & ch == anim_src_h_ on frame 0!)
+        strip.anim_from_ = strip.anim_to_;
+        strip.anim_active_ = true;
+        strip.anim_start_ms_ = now - 145.0;
+        strip.step_anim();
+        // Complete animation cleanly
+        strip.anim_active_ = true;
+        strip.anim_start_ms_ = now - 350.0;
+        strip.step_anim();
+        assert(!strip.anim_active_);
+        strip.destroy();
+        DestroyWindow(owner);
     }
 };
 }
@@ -1331,5 +1376,142 @@ int wmain(int argc,wchar_t** argv) {
     click("Return to enhancement");
     assert(returned && !p.find_button("Model",tile));
     p.destroy();
+    // Regression checks for SDF shader X glow, under-gem refraction (X + Loupe bevels),
+    // and single-Loupe nested bezel retraction (when icon asset is present in CWD or resources).
+    if (EmblemArt::master().ready) {
+        ScreenSpecularEnv::Snapshot env{};
+        constexpr int W = 96, H = 96, pad = 16;
+        std::vector<uint32_t> img_cyan(size_t(W) * H, 0), img_gold(size_t(W) * H, 0), img_retract(size_t(W) * H, 0);
+        std::vector<uint32_t> up_cyan(64 * 64, 0xff00e8ffu), up_gold(64 * 64, 0xffffc018u);
+        EmblemArt::UnderPatch patch_c{up_cyan.data(), 64, 64};
+        EmblemArt::UnderPatch patch_g{up_gold.data(), 64, 64};
+        EmblemArt::render(img_cyan.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 0.0f}, &patch_c);
+        EmblemArt::render(img_gold.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 0.0f}, &patch_g);
+        EmblemArt::render(img_retract.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 1.0f}, &patch_c);
+        int halo_px = 0, refr_diff = 0, retract_diff = 0;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const uint32_t c0 = img_cyan[size_t(y) * W + x];
+                if ((x < pad || x >= W - pad || y < pad || y >= H - pad) && ((c0 >> 24) & 255) > 2) ++halo_px;
+                if (c0 != img_gold[size_t(y) * W + x]) ++refr_diff;
+                if (c0 != img_retract[size_t(y) * W + x]) ++retract_diff;
+            }
+        }
+        assert(halo_px > 20 && refr_diff > 40 && retract_diff > 40);
+
+        // Dormant (Effect-ON) X: zero shader glow outside artwork box and strictly darker than active X!
+        std::vector<uint32_t> img_dormant(size_t(W) * H, 0);
+        EmblemArt::render(img_dormant.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.0f, 0.0f, true}, nullptr);
+        int dormant_halo_px = 0;
+        uint64_t sum_active = 0, sum_dormant = 0;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const uint32_t ca = img_cyan[size_t(y) * W + x];
+                const uint32_t cd = img_dormant[size_t(y) * W + x];
+                if ((x < pad || x >= W - pad || y < pad || y >= H - pad) && ((cd >> 24) & 255) > 2) ++dormant_halo_px;
+                sum_active += ((ca >> 16) & 255) + ((ca >> 8) & 255) + (ca & 255);
+                sum_dormant += ((cd >> 16) & 255) + ((cd >> 8) & 255) + (cd & 255);
+            }
+        }
+        assert(dormant_halo_px == 0 && sum_dormant < sum_active / 2);
+    }
+    // Procedural Loupe bevel, Q6 optics, dormant mode, step_anim bounds, and Flame/Smoke VFX checks
+    // (100% self-contained: passes even when executed from an empty temp directory in CI!)
+    {
+        ScreenSpecularEnv::Snapshot env{};
+
+        LensArt lart;
+        const auto sz = LensShape::fit(396, 1.0f, 2880, 1200);
+        auto mk_sample = [&](uint8_t b, uint8_t g, uint8_t r, uint64_t seq) {
+            LensFeed::Sample s{};
+            s.area = {0, 0, sz.cx, sz.cy};
+            s.pitch = sz.cx;
+            s.origin = 0;
+            s.sequence = seq;
+            auto buf = std::make_shared<std::vector<uint8_t>>(size_t(sz.cx) * size_t(sz.cy) * 4u);
+            for (size_t i = 0; i < size_t(sz.cx) * size_t(sz.cy); ++i) {
+                (*buf)[i * 4 + 0] = b; (*buf)[i * 4 + 1] = g; (*buf)[i * 4 + 2] = r; (*buf)[i * 4 + 3] = 255;
+            }
+            s.pixels = buf;
+            return s;
+        };
+        const auto s_cyan = mk_sample(255, 232, 0, 1);
+        const auto s_mag  = mk_sample(160, 16, 255, 2);
+        std::vector<uint32_t> b_cyan(size_t(sz.cx) * sz.cy, 0), b_mag(size_t(sz.cx) * sz.cy, 0), b_yaw(size_t(sz.cx) * sz.cy, 0);
+        lart.draw(b_cyan.data(), sz.cx, sz.cy, &s_cyan, true, true, &env, -2.0f, -0.22f, 0.08f, false);
+        lart.draw(b_mag.data(), sz.cx, sz.cy, &s_mag, true, true, &env, -2.0f, -0.22f, 0.08f, false);
+        lart.draw(b_yaw.data(), sz.cx, sz.cy, &s_cyan, true, true, &env, -2.0f, 0.85f, -0.25f, false);
+        assert(!lart.bevel_gems.empty());
+        int bevel_refr_diff = 0, bevel_yaw_diff = 0;
+        for (const auto& bg : lart.bevel_gems) {
+            const size_t idx = size_t(bg.y) * size_t(sz.cx) + size_t(bg.x);
+            if (b_cyan[idx] != b_mag[idx]) ++bevel_refr_diff;
+            if (b_cyan[idx] != b_yaw[idx]) ++bevel_yaw_diff;
+        }
+        assert(bevel_refr_diff > int(lart.bevel_gems.size() / 2));
+        assert(bevel_yaw_diff > int(lart.bevel_gems.size() / 4));
+
+        // Verify smooth flat emerald-cut bezel (zero repeating triangles along the top straight edge)
+        // and verify !fresh optical reuse matches fresh draw bit-for-bit!
+        {
+            int top_tier1_cnt = 0;
+            for (const auto& bg : lart.bevel_gems) {
+                assert(bg.facet_id < LensArt::kBevelFacets);
+                if (bg.y < sz.cy / 4 && bg.x > (sz.cx * 4) / 10 && bg.x < (sz.cx * 6) / 10 && bg.depth_t >= 70 && bg.depth_t <= 185) {
+                    assert(bg.facet_id == 1); // edge 0 (top), tier 1 (single unbroken flat main slab)
+                    ++top_tier1_cnt;
+                }
+            }
+            assert(top_tier1_cnt > 100);
+            std::vector<uint32_t> b_reuse(size_t(sz.cx) * sz.cy, 0);
+            lart.draw(b_reuse.data(), sz.cx, sz.cy, &s_cyan, true, true, &env, -2.0f, -0.22f, 0.08f, false);
+            lart.draw(b_reuse.data(), sz.cx, sz.cy, &s_cyan, false, true, &env, -2.0f, -0.22f, 0.08f, false);
+            assert(b_reuse == b_cyan);
+        }
+
+        // Dormant (Effect-ON) Loupe: zero bevel gem shader (identical across yaw angles) and dimmed glow!
+        std::vector<uint32_t> b_d0(size_t(sz.cx) * sz.cy, 0), b_d1(size_t(sz.cx) * sz.cy, 0);
+        lart.draw(b_d0.data(), sz.cx, sz.cy, &s_cyan, true, true, &env, -2.0f, -0.22f, 0.08f, true);
+        lart.draw(b_d1.data(), sz.cx, sz.cy, &s_cyan, true, true, &env, -2.0f, 0.85f, -0.25f, true);
+        assert(b_d0 == b_d1);
+
+        // Regression test for PanelStrip::step_anim() bilinear OOB crash (0xC0000005)!
+        PanelProbe::test_step_anim_bounds();
+
+        // Regression test for 1.5x default Loupe unfold fire/sparks shader and fold smoke shader!
+        {
+            const auto sz15 = LensShape::fit(396, PanelStrip::kDefaultScale, 2880, 1200);
+            assert(sz15.cx > 900 && sz15.cy > 450);
+            std::vector<uint32_t> base_img(size_t(sz15.cx) * sz15.cy, 0);
+            LensArt lart15;
+            lart15.draw(base_img.data(), sz15.cx, sz15.cy, nullptr, true, true, &env, -2.0f, -0.22f, 0.08f, false);
+            auto fire_img = base_img;
+            LensVfx::apply_unfold(fire_img.data(), sz15.cx, sz15.cy, 0.22f, 7u);
+            int fire_halo_px = 0;
+            for (size_t i = 0; i < fire_img.size(); ++i) {
+                if (fire_img[i] != base_img[i]) {
+                    const uint32_t r = (fire_img[i] >> 16) & 255u;
+                    const uint32_t b = fire_img[i] & 255u;
+                    if (r > b + 40u) ++fire_halo_px;
+                }
+            }
+            // Center aperture pixel must stay completely untouched by outer fire halo
+            assert(fire_img[size_t(sz15.cy / 2) * sz15.cx + sz15.cx / 2] == base_img[size_t(sz15.cy / 2) * sz15.cx + sz15.cx / 2]);
+            assert(fire_halo_px > 5000);
+
+            const int sw_sm = sz15.cx + 56, sh_sm = sz15.cy + 92;
+            std::vector<uint32_t> smoke_mid(size_t(sw_sm) * sh_sm, 0), smoke_done(size_t(sw_sm) * sh_sm, 0);
+            LensVfx::apply_fold_smoke(smoke_mid.data(), sw_sm, sh_sm, sw_sm / 2, 76 + sz15.cy / 2, LensShape::radiusFor(sz15.cx), 0.24f, 7u);
+            LensVfx::apply_fold_smoke(smoke_done.data(), sw_sm, sh_sm, sw_sm / 2, 76 + sz15.cy / 2, LensShape::radiusFor(sz15.cx), LensVfx::kFoldTotalDurSec + 0.05f, 7u);
+            int smoke_px = 0, done_px = 0;
+            for (uint32_t p : smoke_mid) if ((p >> 24) > 12u) ++smoke_px;
+            for (uint32_t p : smoke_done) if ((p >> 24) > 0u) ++done_px;
+            assert(smoke_px > 5000 && done_px == 0);
+        }
+    }
     CoUninitialize();
 }

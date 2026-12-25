@@ -23,41 +23,40 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r28 · APEX LOCK](docs/R28_RELEASE.md)**
+**[GRAND PRIX r29 · VULCAN PRISM](docs/R29_RELEASE.md)**
 
-*4-level DIS-Census optical flow. −72.1% Async flicker. Native 640 + Framewarp Auto right off the grid.*
+*Vulkan 1.4 Apex + Zero-Copy Adreno→Hexagon ION Lift. Forged Ruby Crystal X. 1.5× Q6 Loupe with Fire & Smoke Ignition.*
 
 ```text
-  ░▒▓█  H E X E N   /   STAGE 28   /   APEX LOCK  █▓▒░
+  ░▒▓█  H E X E N   /   STAGE 29   /   VULCAN PRISM  █▓▒░
 
-           ◉   ◉   ◉   ◉   ◉                GRID   640
-           ✦   ✦   ✦   ✦   ✦                LOCKED IN!
+           ◆   ◆   ◆   ◆   ◆              VK 1.4 APEX
+          🔥  ✦   💎   ✦  🔥              ZERO-COPY ION
                        __
-          ╔═╗       __/28\____                  ▐▞▞▞▞▞▞▞▞
+          ╔═╗       __/29\____                  ▐▞▞▞▞▞▞▞▞
     ≋≋≋≋  ╚═╩══╤═══╧═══════╧═══╤══▷            ▐▚▚▚▚▚▚▚▚
               (●)             (●)               ▐
   ══════════════════════════════════════════════╪═════════
-          ORYON  ×  HEXAGON  ×  ADRENO          ▐  APEX LOCK
+          ADRENO  ⇄  ION  ⇄  HEXAGON           ▐  VULCAN PRISM
 ```
 
-**“Race engineer, the sunlight just walked off his green sleeve.”**
+**“Wait — did Adreno just hand a quantized tensor straight into Hexagon’s ION ring without waking the CPU?”**
 
-**“Not anymore. We bolted the light to the fabric.”**
+**“And did the Loupe just catch fire when it unfolded?”**
 
-In **r28 Apex Lock**, Async tracking jumps to a unified **4-level DIS-Census
-optical-flow** engine (`0.81 ms` at `384×224`, `1.52 ms` at `640×360` on 8
-Oryon threads) with **Framewarp Lens** geometry, **Forward-Backward occlusion**
-checks, and **DX12 Overlap color-guided disocclusion parity**. A new L2/L3-resident
-**display-side Async temporal stabilizer** cuts 12.5 Hz keyframe strobe and warp
-flicker by **−72.1%** (`3.78 → 1.05 LSB`, `1.87 ms` total 8T compose) with a
-**0-frame hard-cut reset**.
+In **r29 Vulcan Prism**, HexEn ships a console-grade **Vulkan 1.4 Apex** backend
+with **15.625 MiB on-chip Adreno GMEM** residency, single-pass hardware
+`textureBoxFilterQCOM` proxies, **~6× lower CPU submit**, and **bit-exact
+Zero-Copy Adreno → Hexagon V81 ION Lift** (`0 / 12,091,392` diffs, **−41–42%**
+producer CPU time, **−69–70% p95 stutter** under 100% 3D GPU load; selectable
+under **System → Graphics backend → Vulkan**, while **DX12 Overlap** remains the
+`Auto` default). On the HUD, a **3D raytraced ruby crystal X** meets a **1.5×
+larger Q6 optical Loupe** (`0.95 ms` at `1.5×`, `2.45 ms` at `2.5×`, smooth
+flat emerald-cut bevels, procedural **IQ-Simplex fire + sparks** on unfold and
+**curling smoke** on fold), plus **Snapdragon X (V73)** Preview tuning and full
+**Exclusive Fullscreen auto-stand-down** with tray alerts.
 
-**Out of the box on Snapdragon X2:** fresh installs now launch directly in
-**Preset B · 1× 640** (native DLSS 5 grid), **Async**, **Framewarp Auto** (now
-supporting both **HDR and 8-bit SDR**), automatic **NPU & DX12 self-recovery**,
-and a direct double-clickable **`HexEn.exe`** in the portable root.
-
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r27 Launch Control](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261224-r27)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r28 Apex Lock](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261224-r28)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without

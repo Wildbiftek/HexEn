@@ -118,6 +118,7 @@ inline int lens_preset(const std::vector<LadderPreset>& presets,int selected) {
 struct PanelHooks {
     bool standalone=false;
     LensFeed* lens_feed=nullptr;
+    ScreenSpecularEnv* screen_env=nullptr;
     int folded_strips=startup_folds(0);
     std::function<void(int)> save_folds;
     std::function<bool()> get_enabled;
@@ -265,8 +266,11 @@ public:
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-        lens_.create(hwnd_,true,hooks_.lens_feed,font_bold_);
+        lens_.create(hwnd_,true,hooks_.lens_feed,font_bold_,hooks_.screen_env);
         marquee_.create(hwnd_,false,nullptr,font_display_);
+        emblem_.create(hwnd_,hooks_.screen_env);
+        lens_.on_loupe_deployed = [this](bool deployed) { emblem_.set_loupe_deployed(deployed); };
+        set_effect_active(hooks_.get_enabled && hooks_.get_enabled());
         if (!stop_timer_when_hidden_ || show_initially) {
             SetTimer(hwnd_, kRefreshTimerId, 250, nullptr);
             timer_active_ = true;
@@ -281,6 +285,7 @@ public:
 
     void destroy() {
         dashboard_surface_.release();
+        emblem_.destroy();
         lens_.destroy();
         marquee_.destroy();
         if (hwnd_) {
@@ -304,7 +309,7 @@ public:
         if (!hwnd_) return;
         if (vis && !visible_) {
             folded_=hooks_.standalone?3:startup_folds(folded_,hooks_.get_enabled && hooks_.get_enabled());
-            lens_.scale=1;
+            lens_.scale=PanelStrip::kDefaultScale;
             lens_.set_docked(true);
             reflow();
         }
@@ -335,9 +340,14 @@ public:
     }
 
     void fold_for_effect() {
+        set_effect_active(true);
         if(folded_&1) return;
         folded_|=1;
         if(visible_) reflow();
+    }
+    void set_effect_active(bool on) {
+        emblem_.set_effect_active(on);
+        lens_.set_effect_active(on);
     }
     void toggle() { show(!visible_); }
     bool is_visible() const { return visible_; }
@@ -427,21 +437,58 @@ private:
     overlay_extras::ImageTuning stored_image_{};
     bool have_stored_image_ = false;
     PanelStrip lens_,marquee_;
+    PanelEmblem emblem_;
+    bool animate_next_lens_=false;
     int folded_=0;
+    void place_emblem(RECT r) {
+        if (!emblem_.window) return;
+        const bool show_em = visible_;
+        emblem_.show(show_em);
+        if (!show_em) return;
+        // Crisp artwork box seated flush in the top-left corner while dramatically breaking out the top!
+        // PanelEmblem automatically adds a transparent unclipped glow halo around all 4 sides.
+        int ew = 72, eh = 56, ox = -8, oy = -20;
+        if (dashboard() && logical_w_ > 0 && logical_h_ > 0) {
+            if (mini_mode_) {
+                ew = std::max(28, MulDiv(54, panel_w_, logical_w_));
+                eh = std::max(22, MulDiv(42, panel_h_, logical_h_));
+                ox = -MulDiv(8, panel_w_, logical_w_);
+                oy = -MulDiv(10, panel_h_, logical_h_);
+            } else if (hooks_.standalone) {
+                ew = std::max(38, MulDiv(74, panel_w_, logical_w_));
+                eh = std::max(30, MulDiv(58, panel_h_, logical_h_));
+                ox = -MulDiv(8, panel_w_, logical_w_);
+                oy = -MulDiv(20, panel_h_, logical_h_);
+            } else if (compact_) {
+                ew = std::max(30, MulDiv(56, panel_w_, logical_w_));
+                eh = std::max(24, MulDiv(44, panel_h_, logical_h_));
+                ox = -MulDiv(12, panel_w_, logical_w_);
+                oy = -MulDiv(16, panel_h_, logical_h_);
+            } else {
+                ew = std::max(56, MulDiv(116, panel_w_, logical_w_));
+                eh = std::max(44, MulDiv(90, panel_h_, logical_h_));
+                ox = -MulDiv(10, panel_w_, logical_w_);
+                oy = -MulDiv(34, panel_h_, logical_h_);
+            }
+        }
+        emblem_.place(r, ew, eh, ox, oy);
+        lens_.set_logo_anchor(emblem_.window, emblem_.art_screen_rect());
+    }
     void toggle_strip(int bit,bool cycle=false) {
         if(bit!=1 && bit!=2) return;
         if(bit==1 && (folded_&1) && hooks_.get_enabled && hooks_.get_enabled()) {
             if(!hooks_.set_enabled) return;
             hooks_.set_enabled(false);
         }
-        if(bit==1 && cycle && !(folded_&1) && lens_.scale==1) {
-            lens_.scale=3;
+        if(bit==1 && cycle && !(folded_&1) && lens_.scale < PanelStrip::kZoomScale - 0.1f) {
+            lens_.scale=PanelStrip::kZoomScale;
+            animate_next_lens_=true;
             reflow();
             return;
         }
         folded_^=bit;
         if(bit==1) {
-            lens_.scale=1;
+            lens_.scale=PanelStrip::kDefaultScale;
             if(folded_&1) lens_.set_docked(true);
         }
         reflow();
@@ -451,9 +498,10 @@ private:
         return dashboard() || mini_mode_ || marquee_.shown() || (!compact_ && page_==BtnKind::Tools);
     }
     void update_strips() {
+        const bool on=hooks_.get_enabled && hooks_.get_enabled();
+        set_effect_active(on);
         if (!marquee_.shown() && !lens_.shown()) return;
         auto tel=hooks_.get_telemetry ? hooks_.get_telemetry() : PanelTelemetry{};
-        const bool on=hooks_.get_enabled && hooks_.get_enabled();
         lens_.update(tel,on);
         marquee_.update(tel,on,!on && lens_.shown());
     }
@@ -500,14 +548,24 @@ private:
         lens_.headroom=lens_room(area);
         const bool room=!lens_.docked || LensShape::fit(panel_w_,lens_.scale,
             area.right-area.left,lens_.headroom).cy>0;
-        lens_.show(use && !(folded_&1) && room);
         marquee_.strip_h=dashboard() && logical_w_>0
             ? std::max(1,MulDiv(PanelStrip::tape_h,panel_w_,logical_w_))
             : PanelStrip::tape_h;
+        // Always anchor the top-left emblem BEFORE showing/folding THE Loupe so its
+        // behind <-> in-front transition tracks the exact logo rect and Z-order!
+        set_effect_active(hooks_.get_enabled && hooks_.get_enabled());
+        place_emblem(r);
         if(use) {
-            lens_.place();
+            lens_.show(!(folded_&1) && room);
+            const bool anim = animate_next_lens_;
+            animate_next_lens_ = false;
+            lens_.place(anim);
             marquee_.place();
             update_strips();
+        } else {
+            lens_.hide_immediate();
+            emblem_.set_loupe_deployed(false);
+            animate_next_lens_ = false;
         }
     }
     void fit_in(RECT& r,RECT area,bool restore=false) const {
@@ -1842,7 +1900,7 @@ private:
             }
             if (b.kind==BtnKind::FoldStrip) {
                 const bool up=!(folded_&b.param);
-                if(up && b.param==1) label+=lens_.scale==3?" 3x":" 1x";
+                if(up && b.param==1) label+=(lens_.scale > 2.0f) ? " 2.5x" : " 1.5x";
                 keycap(dc,b.rc,up?RGB(17,27,41):RGB(57,67,87),RGB(130,147,168),up);
                 const int x=b.rc.left+5;
                 auto led=up?(b.param==1?RGB(99,241,255):RGB(163,246,102)):RGB(118,126,143);
@@ -2248,7 +2306,7 @@ private:
             const auto& b=buttons_[hover_idx_];
             switch (b.kind) {
                 case BtnKind::FoldStrip:
-                    footer=b.param==1 ? L"Lens cycles 1x, 3x and off. Right-click glass to hide." :
+                    footer=b.param==1 ? L"Lens cycles 1.5x, 2.5x and off. Right-click glass to hide." :
                                         L"Show or hide the scrolling display";
                     break;
                 case BtnKind::InputHistory:
@@ -2394,6 +2452,7 @@ private:
                 return 0;
             case PanelStrip::dock_change:
                 if(wp) self->lens_.set_docked(!self->lens_.docked);
+                self->animate_next_lens_=true;
                 self->reflow();
                 return 0;
             case PanelStrip::fold:
@@ -2414,8 +2473,9 @@ private:
                     const auto area=PanelStrip::panel_area(r);
                     self->update_edge(r,area);
                     self->lens_.headroom=self->lens_room(area);
+                    self->place_emblem(r);
                 }
-                if(self->lens_.shown()) self->lens_.place();
+                if(self->lens_.shown()) self->lens_.place(false);
                 if(self->marquee_.shown()) self->marquee_.place();
                 return 0;
             }

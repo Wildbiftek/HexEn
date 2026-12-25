@@ -63,6 +63,36 @@ public:
         if (window_ && !publish(NIM_MODIFY)) retry();
     }
 
+    // Warn from the Windows notification area when an Exclusive Fullscreen game hides the overlay.
+    // Must be called on the UI thread (the thread that owns window_).
+    void set_fse_warning(bool active, const std::wstring& app_name = {}, bool pop_balloon = false) {
+        const bool changed = (fse_warning_ != active) || (active && !app_name.empty() && fse_app_ != app_name);
+        fse_warning_ = active;
+        if (active) {
+            if (!app_name.empty()) fse_app_ = app_name;
+        } else {
+            fse_app_.clear();
+        }
+        if (!window_) return;
+        if (active && pop_balloon) {
+            NOTIFYICONDATAW info = data_;
+            info.cbSize = sizeof(info);
+            info.hWnd = window_;
+            info.uID = 1;
+            info.uFlags = NIF_INFO | NIF_TIP | NIF_SHOWTIP;
+            info.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
+            lstrcpynW(info.szTip, L"HexEn   |   Paused for Exclusive Fullscreen (use Borderless)", 128);
+            lstrcpynW(info.szInfoTitle, L"HexEn — Paused for Exclusive Fullscreen", 64);
+            std::wstring body = fse_app_.empty()
+                ? L"Exclusive Fullscreen blocks external overlays. HexEn paused its UI and effect — switch the game to Borderless Windowed mode, then press Ctrl+Alt+F8 or Insert."
+                : (fse_app_ + L" is in Exclusive Fullscreen, which clashes with external overlays. HexEn paused its UI and effect — switch to Borderless Windowed mode, then press Ctrl+Alt+F8 or Insert.");
+            lstrcpynW(info.szInfo, body.c_str(), 256);
+            Shell_NotifyIconW(NIM_MODIFY, &info);
+        } else if (changed) {
+            refresh();
+        }
+    }
+
     // The wizard owns its picker and progress console. Never pass a user
     // selected path through a command line or block the overlay's event loop.
     void import_weights(const std::filesystem::path& root) {
@@ -115,6 +145,8 @@ private:
     HICON icon_ = nullptr;
     HANDLE import_ = nullptr;
     bool setup_ = false;
+    bool fse_warning_ = false;
+    std::wstring fse_app_;
     NOTIFYICONDATAW data_{};
     UINT created_ = 0;
     bool version4_ = false;
@@ -130,7 +162,9 @@ private:
         data_.uCallbackMessage = notify;
         data_.hIcon = icon_;
         if (!data_.hIcon) data_.hIcon = LoadIconW(nullptr,MAKEINTRESOURCEW(32512));
-        lstrcpynW(data_.szTip,frame_gen_only ? (active ? L"HexEn   |   Frame generation" : L"HexEn   |   Frame generation paused") :
+        lstrcpynW(data_.szTip,
+                 fse_warning_ ? L"HexEn   |   Paused for Exclusive Fullscreen (use Borderless)" :
+                 frame_gen_only ? (active ? L"HexEn   |   Frame generation" : L"HexEn   |   Frame generation paused") :
                  import_ ? L"HexEn   |   Import in progress" :
                  setup_ ? L"HexEn   |   Click to import weights" : active ? L"HexEn   |   Enabled" : L"HexEn   |   Paused",128);
         if (!Shell_NotifyIconW(op,&data_)) return false;
@@ -152,6 +186,13 @@ private:
     void menu(POINT pt) {
         HMENU m = CreatePopupMenu();
         if (!m) return;
+        if (fse_warning_) {
+            std::wstring warn = fse_app_.empty()
+                ? L"Paused for Exclusive Fullscreen — switch game to Borderless"
+                : (L"Paused for Exclusive Fullscreen (" + fse_app_ + L") — switch to Borderless");
+            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, warn.c_str());
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        }
         if (frame_gen_only) {
             AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"HexEn · Standalone frame generation");
             AppendMenuW(m,MF_STRING,Panel,L"Show or hide controls\tInsert");

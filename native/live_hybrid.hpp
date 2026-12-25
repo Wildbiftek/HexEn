@@ -1608,7 +1608,7 @@ struct LiveHybrid {
         const bool refine=match.accept && !match.ambient_only && regions && local_motion && sampled_at>last;
         if(refine) ++stats.refinements;
         if(vk) {
-            AsyncVk::Frame f{width,height,width,height,match.accept?7:0,1,white,1,
+            AsyncVk::Frame f{width,height,width,height,match.accept?7:0,is_hdr()?1:0,is_hdr()?white:1.f,1,
                 pose.dx,pose.dy,pose.gain,pose.age,0,0,lock,pose.regional|(refine?4:0),
                 grid1_w,grid1_h,grid2_w,grid2_h,split_x,split_mode,{}};
             if(compare_output && vk->trial.fieldBox){
