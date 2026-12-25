@@ -39,6 +39,7 @@
 #include <d3dcompiler.h>
 #include "hybrid_shader.hpp"
 #include "frame_pipeline.hpp"
+#include "fse_standdown.hpp"
 #include "overlap_recovery.hpp"
 #include "vk_recovery.hpp"
 #include "npu_recovery.hpp"
@@ -3482,6 +3483,7 @@ struct OverlayState {
     double fse_last_poll_ms = 0.0;
     double fse_last_balloon_ms = -1e9;
     std::string fse_last_app;
+    hexen::fse::StandDownPolicy fse_policy;
     std::atomic<bool> fse_standdown{false};
     bool needs_frames() const {
         return enabled.load(std::memory_order_acquire) || lens_feed.wanted.load(std::memory_order_acquire);
@@ -3662,7 +3664,8 @@ void update_track_timer_interval(OverlayState& st, HWND ov, bool mon_mode, HWND 
         const bool need_title_watch = (!mon_mode && !title_needle.empty());
         // Keep a light 2 Hz poll whenever UI popups are visible or recovering from Exclusive Fullscreen
         // so games that enter FSE on the same HWND (e.g. RE Engine) immediately trigger UI+effect stand-down!
-        const bool watch_fse = (st.panel_ptr && st.panel_ptr->is_visible()) || st.fse_tray_active || st.fse_hid_panel;
+        const bool watch_fse = (st.panel_ptr && st.panel_ptr->is_visible()) || st.fse_tray_active ||
+                           st.fse_hid_panel || st.fse_policy.watching();
         want_ms = watch_fse ? 500u : ((mon_mode || (!need_title_watch && have_valid_target)) ? 0u : 500u);
     } else {
         // Enabled, waiting on foreground / unminimize / target launch (backed by instant WinEventHook)
@@ -4394,67 +4397,81 @@ void sync_overlay_window(OverlayState& st) {
         }
     }
     // Exclusive Fullscreen protection (checked ALWAYS, even when effect is OFF):
-    // External overlays & topmost UI windows clash with DXGI Exclusive Fullscreen (e.g. RE Engine
-    // forcing games to windowed mode or stalling). Stand down BOTH the effect AND all topmost UI
-    // windows immediately, tear down capture/swapchains, and warn the user from the system tray!
-    const bool fse_now = !st.always_visible.load(std::memory_order_acquire) && is_exclusive_fullscreen_active();
-    if (fse_now) {
-        st.fse_standdown.store(true, std::memory_order_release);
-        st.fse_clear_streak = 0;
-        HWND fg_fse = GetForegroundWindow();
-        DWORD fg_pid = 0;
-        if (fg_fse) GetWindowThreadProcessId(fg_fse, &fg_pid);
-        if (fg_pid != 0 && fg_pid != GetCurrentProcessId()) st.fse_paused_pid = fg_pid;
+    // Hides topmost panel for any exclusive-fullscreen app, disables enhancement ONLY when the
+    // foreground FSE app targets our capture (locked game PID, or same monitor in monitor mode),
+    // and auto-resumes enhancement once (per PID) if HexEn paused it and the game stays borderless >= 2 s.
+    const bool fse_os = is_exclusive_fullscreen_active();
+    HWND fg_fse = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg_fse) GetWindowThreadProcessId(fg_fse, &fg_pid);
+    DWORD target_pid = 0;
+    if (!mon_mode && target) GetWindowThreadProcessId(target, &target_pid);
+    bool fg_on_tracked_mon = true;
+    if (fg_fse && st.tracked_display) {
+        fg_on_tracked_mon = (MonitorFromWindow(fg_fse, MONITOR_DEFAULTTONEAREST) == st.tracked_display);
+    }
+    bool fg_is_borderless = false;
+    if (fg_fse && IsWindowVisible(fg_fse) && !IsIconic(fg_fse)) {
+        RECT wr{};
+        MONITORINFO mi{sizeof(mi)};
+        HMONITOR hm = MonitorFromWindow(fg_fse, MONITOR_DEFAULTTONEAREST);
+        if (GetWindowRect(fg_fse, &wr) && hm && GetMonitorInfoW(hm, &mi)) {
+            const RECT& mr = mi.rcMonitor;
+            fg_is_borderless = (wr.left <= mr.left + 2 && wr.top <= mr.top + 2 &&
+                                wr.right >= mr.right - 2 && wr.bottom >= mr.bottom - 2);
+        }
+    }
+    hexen::fse::StandDownInput fse_in{};
+    fse_in.now_ms = now_ms();
+    fse_in.always_visible = st.always_visible.load(std::memory_order_acquire);
+    fse_in.fse_active = fse_os;
+    fse_in.monitor_mode = mon_mode;
+    fse_in.effect_enabled = st.enabled.load(std::memory_order_acquire);
+    fse_in.panel_visible = st.panel_ptr && st.panel_ptr->is_visible();
+    fse_in.self_pid = GetCurrentProcessId();
+    fse_in.target_pid = target_pid;
+    fse_in.fg_pid = fg_pid;
+    fse_in.fg_on_tracked_monitor = fg_on_tracked_mon;
+    fse_in.fg_is_borderless = fg_is_borderless;
+    const auto fse_act = st.fse_policy.evaluate(fse_in);
+    st.fse_hid_panel = st.fse_policy.hid_panel();
+    st.fse_paused_pid = st.fse_policy.paused_pid();
+    const bool fse_now = fse_act.standdown_capture;
+    st.fse_standdown.store(fse_now, std::memory_order_release);
 
-        const bool was_enabled = st.enabled.exchange(false, std::memory_order_acq_rel);
-        bool hid_panel_now = false;
-        if (st.panel_ptr && st.panel_ptr->is_visible()) {
-            st.fse_hid_panel = true;
-            st.panel_ptr->show(false);
-            st.show_panel.store(false, std::memory_order_relaxed);
-            hid_panel_now = true;
-        }
-        if (was_enabled || hid_panel_now) {
-            std::fprintf(stderr,
-                         "[overlay] Exclusive Fullscreen detected — paused UI and effect (switch game to Borderless Windowed mode)\n");
-            std::fflush(stderr);
-            st.tray.refresh();
-            st.notify_worker();
-        }
-        if (ov && (!st.fse_tray_active || was_enabled || hid_panel_now)) {
-            PostMessageW(ov, WM_OVERLAY_FSE_WARN, 1, 0);
-        }
-    } else {
-        st.fse_standdown.store(false, std::memory_order_release);
-        if (st.fse_tray_active || st.fse_hid_panel) {
-            HWND fg_cur = GetForegroundWindow();
-            DWORD fg_pid = 0;
-            if (fg_cur) GetWindowThreadProcessId(fg_cur, &fg_pid);
-            const bool same_fse_game = (st.fse_paused_pid != 0 && fg_pid == st.fse_paused_pid);
-            ++st.fse_clear_streak;
-            if (!same_fse_game && st.fse_clear_streak >= 2) {
-                if (st.fse_tray_active) {
-                    st.fse_tray_active = false;
-                    st.tray.set_fse_warning(false);
-                }
-                st.fse_paused_pid = 0;
-                st.fse_clear_streak = 0;
-                if (st.fse_hid_panel && st.panel_ptr) {
-                    st.fse_hid_panel = false;
-                    st.panel_ptr->show(true);
-                    st.show_panel.store(true, std::memory_order_relaxed);
-                }
-            } else if (same_fse_game && st.fse_clear_streak >= 6) {
-                // Game stayed non-FSE for ~3 s (user switched it to Borderless Windowed in-game):
-                // clear the tray warning, keeping effect/panel quiet until user presses Ctrl+Alt+F8 or Insert.
-                if (st.fse_tray_active) {
-                    st.fse_tray_active = false;
-                    st.tray.set_fse_warning(false);
-                }
-                st.fse_paused_pid = 0;
-                st.fse_clear_streak = 0;
-            }
-        }
+    if (fse_act.disable_effect) {
+        st.enabled.store(false, std::memory_order_release);
+    }
+    if (fse_act.hide_panel && st.panel_ptr && st.panel_ptr->is_visible()) {
+        st.panel_ptr->show(false);
+        st.show_panel.store(false, std::memory_order_relaxed);
+    }
+    if (fse_act.disable_effect || fse_act.hide_panel) {
+        std::fprintf(stderr,
+                     "[overlay] Exclusive Fullscreen detected — paused %s (switch game to Borderless Windowed mode)\n",
+                     fse_act.disable_effect ? "UI and effect" : "panel");
+        std::fflush(stderr);
+        st.tray.refresh();
+        st.notify_worker();
+    }
+    if (fse_act.warn_tray && ov) {
+        PostMessageW(ov, WM_OVERLAY_FSE_WARN, 1, 0);
+    }
+    if (fse_act.clear_tray && st.fse_tray_active) {
+        st.fse_tray_active = false;
+        st.tray.set_fse_warning(false);
+    }
+    if (fse_act.restore_panel && st.panel_ptr) {
+        st.panel_ptr->show(true);
+        st.show_panel.store(true, std::memory_order_relaxed);
+    }
+    if (fse_act.resume_effect) {
+        st.enabled.store(true, std::memory_order_release);
+        st.set_toast("Borderless mode detected — effect resumed", 3200.0);
+        std::fprintf(stderr, "[overlay] Borderless Windowed sustained >=2 s — auto-resumed enhancement\n");
+        std::fflush(stderr);
+        st.tray.refresh();
+        st.notify_worker();
     }
 
     const bool screen=st.enabled.load(std::memory_order_acquire);
@@ -4756,6 +4773,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case HK_TOGGLE: {
                     const bool next = !st->enabled.load();
                     st->startup_bypass=false;
+                    st->fse_policy.note_user_effect_toggle();
                     st->fse_hid_panel = false;
                     st->fse_paused_pid = 0;
                     st->fse_clear_streak = 0;
@@ -4843,6 +4861,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 case HK_TOGGLE_PANEL_INS:
                 case HK_TOGGLE_PANEL_M: {
+                    st->fse_policy.note_user_panel_toggle();
                     st->fse_hid_panel = false;
                     st->fse_paused_pid = 0;
                     st->fse_clear_streak = 0;
@@ -24169,6 +24188,7 @@ int wmain(int argc, wchar_t** argv) {
             hooks.get_enabled = [&st]() { return st.enabled.load(std::memory_order_relaxed); };
             hooks.set_enabled = [&st](bool v) {
                 st.startup_bypass=false;
+                st.fse_policy.note_user_effect_toggle();
                 st.fse_hid_panel = false;
                 st.fse_paused_pid = 0;
                 st.fse_clear_streak = 0;
@@ -24685,6 +24705,7 @@ int wmain(int argc, wchar_t** argv) {
                 int key = 0;
                 switch (action) {
                     case HexEnTray::Reveal:
+                        st.fse_policy.note_user_panel_toggle();
                         st.fse_hid_panel = false;
                         st.fse_paused_pid = 0;
                         st.fse_clear_streak = 0;
@@ -24697,6 +24718,7 @@ int wmain(int argc, wchar_t** argv) {
                     case HexEnTray::Panel: key = HK_TOGGLE_PANEL_M; break;
                     case HexEnTray::Toggle: key = HK_TOGGLE; break;
                     case HexEnTray::Compact:
+                        st.fse_policy.note_user_panel_toggle();
                         st.fse_hid_panel = false;
                         st.fse_paused_pid = 0;
                         st.fse_clear_streak = 0;
