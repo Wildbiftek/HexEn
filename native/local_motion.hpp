@@ -261,8 +261,7 @@ class LocalMotion {
     };
 
     struct Pyramid {
-        const float* src_ptr = nullptr;
-        uint64_t hash = 0;
+        uint64_t seq = 0;
         int w = 0, h = 0;
         PyrLevel lv[4]; // 1/1, 1/2, 1/4, 1/8
         std::vector<float> rgb8; // 1/8-res RGB for flat-color chroma separation
@@ -283,26 +282,6 @@ class LocalMotion {
     LensModel lens_{};
     std::vector<FlowCell> flow2_, flow1_, bwd1_, flow0_;
     uint64_t last_hidden_tiles_ = 0, last_weak_tiles_ = 0, last_total_tiles_ = 0;
-
-    static uint64_t hash_proxy(const float* src, int w, int h) {
-        const size_t n = size_t(w) * size_t(h) * 3;
-        uint64_t hh = 14695981039346656037ull;
-        auto mix = [&](uint64_t v) { hh ^= v; hh *= 1099511628211ull; };
-        mix(uint64_t(w));
-        mix(uint64_t(h));
-        if (n > 0) {
-            const size_t step = std::max<size_t>(1, n / 32);
-            for (size_t i = 0; i < n; i += step) {
-                uint32_t bits = 0;
-                std::memcpy(&bits, src + i, sizeof(bits));
-                mix(bits);
-            }
-            uint32_t last = 0;
-            std::memcpy(&last, src + n - 1, sizeof(last));
-            mix(last);
-        }
-        return hh;
-    }
 
     static void build_census_level(PyrLevel& lv, int rad, returnal_fast::ThreadPool& pool) {
         const int w = lv.w, h = lv.h;
@@ -376,14 +355,12 @@ class LocalMotion {
     }
 
     static void build_pyramid(const float* src, int w, int h, Pyramid& pyr,
-                              returnal_fast::ThreadPool& pool, bool allow_cache) {
-        const uint64_t hh = hash_proxy(src, w, h);
-        if (allow_cache && pyr.src_ptr == src && pyr.hash == hh && pyr.w == w && pyr.h == h &&
+                              returnal_fast::ThreadPool& pool, uint64_t ref_seq) {
+        if (ref_seq != 0 && pyr.seq == ref_seq && pyr.w == w && pyr.h == h &&
             pyr.lv[0].luma.size() == size_t(w) * size_t(h)) {
             return;
         }
-        pyr.src_ptr = src;
-        pyr.hash = hh;
+        pyr.seq = ref_seq;
         pyr.w = w;
         pyr.h = h;
         pyr.lv[0].w = w; pyr.lv[0].h = h;
@@ -829,13 +806,17 @@ public:
                                   int w, int h, int global_dx, int global_dy,
                                   returnal_fast::ThreadPool& pool,
                                   double key_ms = 0.0, double target_ms = 0.0,
-                                  const ExternalSeed* ext_seed = nullptr) {
+                                  const ExternalSeed* ext_seed = nullptr,
+                                  uint64_t ref_seq = 0) {
         CoarseSummary out{};
         lens_ = {};
         if (w < 192 || h < 128 || ref.size() != size_t(w) * h * 3 || cur.size() != ref.size())
             return out;
-        build_pyramid(ref.data(), w, h, ref_pyr_, pool, true);
-        build_pyramid(cur.data(), w, h, cur_pyr_, pool, false);
+        if (ref_seq != 0 && ref_pyr_.seq != 0 && ref_seq < ref_pyr_.seq) {
+            ref_pyr_.seq = 0;
+        }
+        build_pyramid(ref.data(), w, h, ref_pyr_, pool, ref_seq);
+        build_pyramid(cur.data(), w, h, cur_pyr_, pool, 0);
 
         const auto& rl3 = ref_pyr_.lv[3];
         const auto& cl3 = cur_pyr_.lv[3];
@@ -1087,14 +1068,19 @@ public:
     //      and 5-tap cross-verified Census+RGB 2-layer selection across >=6c depth discontinuities.
     bool build_multilayer(const std::vector<float>& ref, const std::vector<float>& delta,
                           ProxyView cur, int w, int h, int global_dx, int global_dy,
-                          returnal_fast::ThreadPool& pool) {
+                          returnal_fast::ThreadPool& pool, uint64_t ref_seq = 0) {
         blocks_ = traced_ = 0;
         if (w < 64 || h < 64 || ref.size() != size_t(w) * h * 3 || delta.size() != ref.size() ||
             cur.size() != ref.size() || coarse_blocks_.empty())
             return false;
-        if (ref_pyr_.w != w || ref_pyr_.h != h || cur_pyr_.w != w || cur_pyr_.h != h) {
-            build_pyramid(ref.data(), w, h, ref_pyr_, pool, true);
-            build_pyramid(cur.data(), w, h, cur_pyr_, pool, false);
+        if (ref_seq != 0 && ref_pyr_.seq != 0 && ref_seq < ref_pyr_.seq) {
+            ref_pyr_.seq = 0;
+        }
+        if (ref_pyr_.w != w || ref_pyr_.h != h || (ref_seq != 0 && ref_pyr_.seq != ref_seq)) {
+            build_pyramid(ref.data(), w, h, ref_pyr_, pool, ref_seq);
+        }
+        if (cur_pyr_.w != w || cur_pyr_.h != h) {
+            build_pyramid(cur.data(), w, h, cur_pyr_, pool, 0);
         }
 
         const int stride = 3 * w;
@@ -1644,6 +1630,8 @@ public:
         prev_nx_ = prev_ny_ = prev_w_ = prev_h_ = 0;
         prev_key_ms_ = prev_target_ms_ = 0.0;
         lens_ = {};
+        ref_pyr_.seq = 0;
+        ref_pyr_.w = ref_pyr_.h = 0;
     }
     void clear_path() {
         stamp_=0; next_=0;

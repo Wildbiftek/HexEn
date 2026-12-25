@@ -5154,7 +5154,7 @@ struct DisplayAlignment {
                 // strongly. Check 1/8-res multi-layer coherence before falling back to ambient-only.
                 if (enabled && !engine.is_foveated()) {
                     const auto coarse = field.estimate_coarse(ref, cur, engine.grid_w(), engine.grid_h(), 0, 0, pool,
-                                                              key_ms, target_ms, ext_seed);
+                                                              key_ms, target_ms, ext_seed, evaluated_disp_seq);
                     if (coarse.coherent) {
                         result.accept = true;
                         result.ambient_only = false;
@@ -5234,7 +5234,8 @@ struct DisplayAlignment {
                     universal_teacher::LocalMotion::has_local_mismatch(ref, cur, engine.grid_w(), engine.grid_h(),
                                                                        result.dx, result.dy))) {
             const auto coarse = field.estimate_coarse(ref, cur, engine.grid_w(), engine.grid_h(),
-                                                      result.dx, result.dy, pool, key_ms, target_ms, ext_seed);
+                                                      result.dx, result.dy, pool, key_ms, target_ms, ext_seed,
+                                                      evaluated_disp_seq);
             if (coarse.has_parallax || coarse.has_lens_motion) {
                 use_multilayer = true;
                 multilayer_hold = 6;
@@ -5253,7 +5254,8 @@ struct DisplayAlignment {
         if (use_multilayer) {
             const double t_ml = measure ? now_ms() : 0.0;
             if (field.build_multilayer(ref, result.predicted ? *result.predicted : edit, cur,
-                                       engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool)) {
+                                       engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool,
+                                       evaluated_disp_seq)) {
                 result.dx = 0;
                 result.dy = 0;
                 result.sub_dx = 0.0f;
@@ -6887,6 +6889,8 @@ struct AsyncTeacherRunner {
         late_skip = late_misses = 0;
         alignment.cuts = {};
         alignment.field.clear_path();
+        alignment.field.clear_temporal_coarse();
+        alignment.multilayer_hold = 0;
         alignment.smooth_weight = 1.0f;
         alignment.prefer_fresh.store(false, std::memory_order_relaxed);
         abort_gate.reset_cut_tracking();
@@ -6933,6 +6937,8 @@ struct AsyncTeacherRunner {
         disp_proxy.clear();
         alignment.cuts={};
         alignment.field.clear_path();
+        alignment.field.clear_temporal_coarse();
+        alignment.multilayer_hold=0;
         alignment.smooth_weight=1.0f;
         alignment.prefer_fresh.store(false,std::memory_order_relaxed);
         abort_gate.reset();

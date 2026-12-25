@@ -553,7 +553,7 @@ struct ShippedAligner {
 
     Outcome align(const Engine& engine, const std::vector<float>& ref, const std::vector<float>& edit,
                   ProxyView cur, double key_ms, double target_ms, returnal_fast::ThreadPool& pool,
-                  bool force_multilayer) {
+                  bool force_multilayer, uint64_t ref_seq = 0) {
         Outcome out{};
         const int gw = engine.grid_w(), gh = engine.grid_h();
         bool recovered = false;
@@ -573,9 +573,9 @@ struct ShippedAligner {
         if (force_multilayer) {
             const int gdx = out.accept ? out.dx : 0;
             const int gdy = out.accept ? out.dy : 0;
-            field.estimate_coarse(ref, cur, gw, gh, gdx, gdy, pool, key_ms, target_ms, nullptr);
+            field.estimate_coarse(ref, cur, gw, gh, gdx, gdy, pool, key_ms, target_ms, nullptr, ref_seq);
             const auto t0 = std::chrono::steady_clock::now();
-            if (field.build_multilayer(ref, edit, cur, gw, gh, gdx, gdy, pool)) {
+            if (field.build_multilayer(ref, edit, cur, gw, gh, gdx, gdy, pool, ref_seq)) {
                 out.ml_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 out.accept = true;
                 out.ambient_only = false;
@@ -590,7 +590,7 @@ struct ShippedAligner {
         bool use_ml = false;
         if (!out.accept) {
             if (hexen::is_continuous_scene(ref.data(), cur.data(), gw, gh)) {
-                const auto coarse = field.estimate_coarse(ref, cur, gw, gh, 0, 0, pool, key_ms, target_ms, nullptr);
+                const auto coarse = field.estimate_coarse(ref, cur, gw, gh, 0, 0, pool, key_ms, target_ms, nullptr, ref_seq);
                 if (coarse.coherent) {
                     out.accept = true;
                     out.ambient_only = false;
@@ -622,7 +622,7 @@ struct ShippedAligner {
         } else if (multilayer_hold > 0 || recovered || std::abs(out.dx) >= 10 || std::abs(out.dy) >= 6 ||
                    LocalMotion::has_local_mismatch(ref, cur, gw, gh, out.dx, out.dy)) {
             const auto coarse = field.estimate_coarse(ref, cur, gw, gh, out.dx, out.dy, pool,
-                                                      key_ms, target_ms, nullptr);
+                                                      key_ms, target_ms, nullptr, ref_seq);
             if (coarse.has_parallax || coarse.has_lens_motion) {
                 use_ml = true;
                 multilayer_hold = 6;
@@ -636,7 +636,7 @@ struct ShippedAligner {
 
         if (use_ml) {
             const auto t0 = std::chrono::steady_clock::now();
-            if (field.build_multilayer(ref, edit, cur, gw, gh, out.dx, out.dy, pool)) {
+            if (field.build_multilayer(ref, edit, cur, gw, gh, out.dx, out.dy, pool, ref_seq)) {
                 out.ml_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 out.used_multilayer = true;
                 out.dx = out.dy = 0;
@@ -701,7 +701,8 @@ AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, in
         const auto& ref = frames[size_t(t - age)];
         const auto& cur = frames[size_t(t)];
         const auto out = aligner.align(engine, ref.proxy, ref.edit, ProxyView(cur.proxy),
-                                       ref.time_ms, cur.time_ms, pool, force_multilayer);
+                                       ref.time_ms, cur.time_ms, pool, force_multilayer,
+                                       uint64_t(t - age + 1));
 
         ++st.total_frames;
         if (out.used_multilayer) {

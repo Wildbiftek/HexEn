@@ -1684,6 +1684,116 @@ static void async_640_pan_and_twoband_checks() {
     }
 }
 
+static void check_pyramid_recycled_buffer_384() {
+    // Regression test for Step 2: recycled ref buffer at 384x224 sharing the exact same
+    // memory address AND identical column-0 pixels (where n/32 == 8064 == 7*row_stride
+    // used to cause hash_proxy to collide and silently reuse the stale pyramid!).
+    constexpr int gw = 384, gh = 224;
+    constexpr size_t n = size_t(gw) * size_t(gh) * 3u;
+    returnal_fast::ThreadPool pool(4);
+
+    auto make_scene = [&](std::vector<float>& dst_proxy, std::vector<float>& dst_edit,
+                          int obj_x, int obj_y, float obj_tint) {
+        dst_proxy.resize(n);
+        dst_edit.resize(n);
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t i = (size_t(y) * size_t(gw) + size_t(x)) * 3u;
+                // Identical textured background everywhere (including column x=0 and last pixel!).
+                const float bg = 0.25f + 0.20f * std::sin(float(x) * 0.17f) * std::cos(float(y) * 0.19f);
+                dst_proxy[i + 0] = bg;
+                dst_proxy[i + 1] = bg * 0.92f;
+                dst_proxy[i + 2] = bg * 0.85f;
+                dst_edit[i + 0] = 0.04f;
+                dst_edit[i + 1] = 0.02f;
+                dst_edit[i + 2] = -0.02f;
+                // Interior moving object strictly away from x=0 and last pixel!
+                if (x >= obj_x && x < obj_x + 48 && y >= obj_y && y < obj_y + 64) {
+                    const float u = float(x - obj_x), v = float(y - obj_y);
+                    const float tex = 0.35f + 0.30f * std::sin(u * 0.33f + obj_tint) * std::cos(v * 0.29f);
+                    dst_proxy[i + 0] = std::clamp(0.15f + 0.40f * obj_tint + 0.30f * tex, 0.05f, 0.95f);
+                    dst_proxy[i + 1] = std::clamp(0.50f + 0.30f * tex, 0.05f, 0.95f);
+                    dst_proxy[i + 2] = std::clamp(0.20f + 0.25f * (1.0f - tex), 0.05f, 0.95f);
+                    dst_edit[i + 0] = -0.09f;
+                    dst_edit[i + 1] = +0.16f;
+                    dst_edit[i + 2] = -0.06f;
+                }
+            }
+        }
+    };
+
+    std::vector<float> recycled_ref, recycled_edit, cur_a, cur_b, dummy_edit;
+    make_scene(recycled_ref, recycled_edit, 60, 70, 0.1f);
+    make_scene(cur_a, dummy_edit, 76, 70, 0.1f);
+    const float* orig_ptr = recycled_ref.data();
+
+    universal_teacher::LocalMotion reused_lm, fresh_lm;
+    // Frame 1 (ready_seq = 1): populates ref_pyr_
+    reused_lm.estimate_coarse(recycled_ref, cur_a, gw, gh, 0, 0, pool, 16.0, 64.0, nullptr, 1);
+    check(reused_lm.build_multilayer(recycled_ref, recycled_edit, cur_a, gw, gh, 0, 0, pool, 1),
+          "recycled test frame 1 failed");
+
+    // Frame 2 (ready_seq = 2): overwrite recycled_ref IN PLACE with completely moved object,
+    // keeping address identical AND x=0 column + last element 100% identical!
+    make_scene(recycled_ref, recycled_edit, 220, 90, 0.7f);
+    make_scene(cur_b, dummy_edit, 236, 90, 0.7f);
+    check(recycled_ref.data() == orig_ptr, "expected in-place buffer reuse");
+
+    // Clear temporal coarse on both so only pyramid caching is compared
+    reused_lm.clear_temporal_coarse();
+    // First warm reused_lm again at seq=1, then overwrite in place at seq=2 without clearing!
+    std::vector<float> ref1, edit1;
+    make_scene(ref1, edit1, 60, 70, 0.1f);
+    std::memcpy(recycled_ref.data(), ref1.data(), n * sizeof(float));
+    std::memcpy(recycled_edit.data(), edit1.data(), n * sizeof(float));
+    reused_lm.estimate_coarse(recycled_ref, cur_a, gw, gh, 0, 0, pool, 16.0, 64.0, nullptr, 1);
+    reused_lm.build_multilayer(recycled_ref, recycled_edit, cur_a, gw, gh, 0, 0, pool, 1);
+
+    // Overwrite exact same buffer with scene B and advance ready_seq -> 2
+    std::vector<float> fresh_ref, fresh_edit;
+    make_scene(fresh_ref, fresh_edit, 220, 90, 0.7f);
+    std::memcpy(recycled_ref.data(), fresh_ref.data(), n * sizeof(float));
+    std::memcpy(recycled_edit.data(), fresh_edit.data(), n * sizeof(float));
+
+    reused_lm.estimate_coarse(recycled_ref, cur_b, gw, gh, 0, 0, pool, 100.0, 300.0, nullptr, 2);
+    check(reused_lm.build_multilayer(recycled_ref, recycled_edit, cur_b, gw, gh, 0, 0, pool, 2),
+          "recycled test frame 2 failed");
+
+    fresh_lm.estimate_coarse(fresh_ref, cur_b, gw, gh, 0, 0, pool, 100.0, 300.0, nullptr, 2);
+    check(fresh_lm.build_multilayer(fresh_ref, fresh_edit, cur_b, gw, gh, 0, 0, pool, 2),
+          "fresh test frame 2 failed");
+
+    float max_diff = 0.0f;
+    for (int y = 0; y < gh; ++y) {
+        const float* ra = reused_lm.row(recycled_edit.data(), y, gw * 3, false);
+        const float* rb = fresh_lm.row(fresh_edit.data(), y, gw * 3, false);
+        for (int k = 0; k < gw * 3; ++k) {
+            max_diff = std::max(max_diff, std::fabs(ra[k] - rb[k]));
+        }
+    }
+    check(max_diff == 0.0f, "Recycled buffer with identical edge values diverged from fresh buffer!");
+
+    // Sequence restart test: ready_seq drops back to 1 after flush/restart on different content!
+    std::memcpy(recycled_ref.data(), ref1.data(), n * sizeof(float));
+    std::memcpy(recycled_edit.data(), edit1.data(), n * sizeof(float));
+    reused_lm.estimate_coarse(recycled_ref, cur_a, gw, gh, 0, 0, pool, 400.0, 600.0, nullptr, 1);
+    check(reused_lm.build_multilayer(recycled_ref, recycled_edit, cur_a, gw, gh, 0, 0, pool, 1),
+          "sequence restart frame failed");
+    universal_teacher::LocalMotion fresh_restart;
+    fresh_restart.estimate_coarse(ref1, cur_a, gw, gh, 0, 0, pool, 400.0, 600.0, nullptr, 1);
+    check(fresh_restart.build_multilayer(ref1, edit1, cur_a, gw, gh, 0, 0, pool, 1),
+          "fresh restart frame failed");
+    float restart_diff = 0.0f;
+    for (int y = 0; y < gh; ++y) {
+        const float* ra = reused_lm.row(recycled_edit.data(), y, gw * 3, false);
+        const float* rb = fresh_restart.row(edit1.data(), y, gw * 3, false);
+        for (int k = 0; k < gw * 3; ++k) {
+            restart_diff = std::max(restart_diff, std::fabs(ra[k] - rb[k]));
+        }
+    }
+    check(restart_diff == 0.0f, "Sequence restart failed to invalidate cached reference pyramid!");
+}
+
 int main(int argc, char **argv) {
 
     try {
@@ -1710,6 +1820,7 @@ int main(int argc, char **argv) {
         surface_lock_and_white_point_checks();
         anti_flicker_and_area_proxy_checks();
         async_640_pan_and_twoband_checks();
+        check_pyramid_recycled_buffer_384();
         if (argc==2 && std::string(argv[1])=="--image") {
             image_benchmark();
             return 0;
