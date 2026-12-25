@@ -81,17 +81,17 @@ def run_vulkan_apex_suite(run_ion: bool = True) -> dict:
 def build_live_game_commands(title: str, preset: str, seconds: int, rounds: int,
                              bundle: Path, out_dir: Path, compare_preset: str | None = None) -> list[dict]:
     """Generate mirrored (ABBA) live-game benchmark command descriptors for DX12 Overlap vs Vulkan Apex."""
-    exe = ROOT / "results" / "universal_hexagon_overlay" / "universal_hexagon_overlay.exe"
+    py = sys.executable
     arms: list[tuple[str, list[str]]] = []
     if compare_preset:
         arms = [
-            (f"dx12_{preset}", ["--renderer", "dx12", "--preset", preset]),
-            (f"dx12_{compare_preset}", ["--renderer", "dx12", "--preset", compare_preset]),
+            (f"dx12_{preset}", ["--presentation", "dx12", "--preset", preset]),
+            (f"dx12_{compare_preset}", ["--presentation", "dx12", "--preset", compare_preset]),
         ]
     else:
         arms = [
-            (f"dx12_{preset}", ["--renderer", "dx12", "--preset", preset]),
-            (f"vulkan_{preset}", ["--renderer", "vulkan", "--preset", preset]),
+            (f"dx12_{preset}", ["--presentation", "dx12", "--preset", preset]),
+            (f"vulkan_{preset}", ["--presentation", "vulkan", "--preset", preset]),
         ]
     plan: list[dict] = []
     for r in range(1, rounds + 1):
@@ -99,11 +99,9 @@ def build_live_game_commands(title: str, preset: str, seconds: int, rounds: int,
         for label, extra in ordered:
             log_path = out_dir / f"r{r}_{label}.json"
             cmd = [
-                str(exe),
-                "--config", str(bundle),
+                py, "-m", "scripts.run_universal_overlay",
                 "--title", title,
-                "--no-prefs", "--async", "--capture-clock",
-                "--warmup-seconds", "3",
+                "--no-prefs", "--async", "--measure-energy",
                 "--session-seconds", str(seconds),
                 "--session-log", str(log_path),
                 *extra,
