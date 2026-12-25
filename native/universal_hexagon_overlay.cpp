@@ -47,6 +47,10 @@
 #include "sync_cadence.hpp"
 #include "sync_overlap.hpp"
 #include "sync_selfcheck.hpp"
+#include "vk_selfcheck.hpp"
+#ifdef HEXEN_VK_APEX
+#include "vulkan_apex.hpp"
+#endif
 #include "coop_link.hpp"
 #include "submission_window.hpp"
 #include <tlhelp32.h>
@@ -21952,6 +21956,202 @@ int run_verify_sync_selfcheck(const fs::path& hexagon_dir, const fs::path& out_j
     return entry.passed ? 0 : 1;
 }
 
+int run_verify_vk_selfcheck(const fs::path& out_json) {
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = DefWindowProcW;
+    oc.hInstance = GetModuleHandleW(nullptr);
+    oc.lpszClassName = L"UniversalHexagonVkSelfCheckWnd";
+    RegisterClassExW(&oc);
+    HWND hw = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, oc.lpszClassName, L"HexEnVkSelfCheck", WS_POPUP,
+        0, 0, 640, 360, nullptr, nullptr, oc.hInstance, nullptr);
+    if (!hw) throw std::runtime_error("CreateWindowExW failed in --verify-vk-selfcheck");
+
+    qnn_dep_check::Ver4 gpu_ver{};
+    std::string gpu_driver, description;
+    qnn_dep_check::query_best_class_driver(L"{4d36e968-e325-11ce-bfc1-08002be10318}",
+        "adreno", gpu_ver, gpu_driver, description);
+    const std::string build_id = hexen::sync::compute_exe_build_id();
+    const uint32_t htp_arch = qnn_dep_check::detect_effective_host_htp_arch();
+
+    hexen::vk_check::VkSelfCheckEntry entry{};
+    entry.htp_arch = htp_arch;
+    entry.checked_utc = hexen::sync::utc_now_iso8601();
+    entry.hdr_max_err = 999.0;
+    entry.sdr_max_err = 999.0;
+    entry.degraded_max_err = 999.0;
+    Json caps_json = Json::object();
+
+#ifdef HEXEN_VK_APEX
+    auto f32_to_f16_sc = [](float f) -> uint16_t {
+        uint32_t x = 0; std::memcpy(&x, &f, 4);
+        uint32_t s = (x >> 16) & 0x8000u;
+        int32_t e = int32_t((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t m = x & 0x7FFFFFu;
+        if (e <= 0) return uint16_t(s);
+        if (e >= 31) return uint16_t(s | 0x7C00u);
+        return uint16_t(s | (uint32_t(e) << 10) | (m >> 13));
+    };
+    auto f16_to_f32_sc = [](uint16_t h) -> float {
+        uint32_t s = uint32_t(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x3FFu;
+        uint32_t o = 0;
+        if (e == 0) {
+            if (m == 0) o = s;
+            else {
+                int k = -14;
+                while ((m & 0x400u) == 0) { m <<= 1; --k; }
+                m &= 0x3FFu;
+                o = s | (uint32_t(k + 127) << 23) | (m << 13);
+            }
+        } else if (e == 31) o = s | 0x7F800000u | (m << 13);
+        else o = s | ((e + 112u) << 23) | (m << 13);
+        float f = 0.0f; std::memcpy(&f, &o, 4);
+        return f;
+    };
+
+    ComPtr<ID3D11Device> d3d11;
+    ComPtr<ID3D11DeviceContext> ctx11;
+    hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                               D3D11_SDK_VERSION, &d3d11, nullptr, &ctx11),
+             "D3D11CreateDevice(vk_selfcheck)");
+
+    auto probe_identity = [&](const hexen::vk_apex::Config& cfg, hexen::vk_apex::Caps* out_caps,
+                              double& max_err, uint32_t& nonfin) {
+        constexpr int W = 640, H = 360, GW = 384, GH = 224;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = cfg.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const size_t bpp = cfg.hdr ? 8u : 4u;
+        std::vector<uint8_t> init(size_t(W) * size_t(H) * bpp);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const float r = 0.12f + 0.65f * float(x) / float(W);
+                const float g = 0.10f + 0.55f * float(y) / float(H);
+                const float b = 0.15f + 0.40f * (((x / 32 + y / 32) & 1) ? 1.0f : 0.0f);
+                if (cfg.hdr) {
+                    auto* d = reinterpret_cast<uint16_t*>(init.data() + (size_t(y) * size_t(W) + size_t(x)) * 8u);
+                    d[0] = f32_to_f16_sc(r * 1.5f);
+                    d[1] = f32_to_f16_sc(g * 1.5f);
+                    d[2] = f32_to_f16_sc(b * 1.5f);
+                    d[3] = f32_to_f16_sc(1.0f);
+                } else {
+                    auto* d = init.data() + (size_t(y) * size_t(W) + size_t(x)) * 4u;
+                    d[0] = uint8_t(std::clamp(int(std::lround(b * 255.0f)), 0, 255));
+                    d[1] = uint8_t(std::clamp(int(std::lround(g * 255.0f)), 0, 255));
+                    d[2] = uint8_t(std::clamp(int(std::lround(r * 255.0f)), 0, 255));
+                    d[3] = 255u;
+                }
+            }
+        }
+        D3D11_SUBRESOURCE_DATA sd{init.data(), UINT(W * bpp), 0};
+        ComPtr<ID3D11Texture2D> tex;
+        hr_check(d3d11->CreateTexture2D(&td, &sd, &tex), "CreateTexture2D(vk_selfcheck)");
+        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, GW, GH, cfg, /*verify=*/true, 2, nullptr, nullptr, {}, out_caps);
+        std::vector<uint16_t> zero_grid(size_t(GW) * size_t(GH) * 4u, 0);
+        AsyncVk::Frame f{};
+        f.width = W; f.height = H; f.outWidth = W; f.outHeight = H;
+        f.action = 7; f.hdr = cfg.hdr ? 1 : 0; f.white = 1.0f;
+        f.gain = 1.0f; f.age = 1.0f; f.lock = 1; f.regional = 8;
+        f.gridW = GW; f.gridH = GH;
+        if (vk->capture(tex.Get(), 0, 0, nullptr, {}) < 0) throw std::runtime_error("vk capture failed");
+        vk->render(f, zero_grid.data(), zero_grid.data(), 1);
+        vk->present(nullptr, {}, {}, nullptr, false);
+        const void* out = vk->checked_output();
+        if (!out) throw std::runtime_error("vk checked_output null");
+        max_err = 0.0;
+        if (cfg.hdr) {
+            const auto* op = static_cast<const uint16_t*>(out);
+            const auto* ip = reinterpret_cast<const uint16_t*>(init.data());
+            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
+                for (int c = 0; c < 3; ++c) {
+                    const float a = f16_to_f32_sc(op[i + c]);
+                    const float b = f16_to_f32_sc(ip[i + c]);
+                    if (!std::isfinite(a)) ++nonfin;
+                    else max_err = std::max(max_err, double(std::fabs(a - b)));
+                }
+            }
+        } else {
+            const auto* op = static_cast<const uint8_t*>(out);
+            const auto* ip = init.data();
+            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
+                for (int c = 0; c < 3; ++c) {
+                    max_err = std::max(max_err, std::abs(int(op[i + c]) - int(ip[i + c])) / 255.0);
+                }
+            }
+        }
+        vk.reset();
+    };
+
+    hexen::vk_apex::Caps caps{};
+    hexen::vk_apex::Config hdr_cfg{};
+    hdr_cfg.hdr = true;
+    probe_identity(hdr_cfg, &caps, entry.hdr_max_err, entry.nonfinite);
+
+    hexen::vk_apex::Config sdr_cfg = hdr_cfg;
+    sdr_cfg.hdr = false;
+    probe_identity(sdr_cfg, nullptr, entry.sdr_max_err, entry.nonfinite);
+
+    hexen::vk_apex::Config deg_cfg{};
+    deg_cfg.hdr = true;
+    deg_cfg.use_qcom_box = false;
+    deg_cfg.use_tile_memory = false;
+    deg_cfg.use_fifo_latest = false;
+    deg_cfg.use_host_image_copy = false;
+    deg_cfg.skip_ready_sem = false;
+    probe_identity(deg_cfg, nullptr, entry.degraded_max_err, entry.nonfinite);
+
+    entry.device_name = caps.device_name;
+    entry.ion_coherent = caps.external_memory_host;
+    caps_json = {
+        {"device_name", caps.device_name},
+        {"driver_info", caps.driver_info},
+        {"qcom_box_filter", caps.qcom_box_filter},
+        {"qcom_tile_memory_heap", caps.qcom_tile_memory_heap},
+        {"host_image_copy", caps.host_image_copy},
+        {"unified_image_layouts", caps.unified_image_layouts},
+        {"fifo_latest_ready", caps.fifo_latest_ready},
+        {"external_memory_host", caps.external_memory_host},
+    };
+#endif
+
+    DestroyWindow(hw);
+
+    hexen::vk_check::VkSelfCheckCache cache;
+    cache.record(gpu_driver, build_id, htp_arch, entry);
+    const auto* saved = cache.find(gpu_driver, build_id, htp_arch);
+    const auto res = saved ? *saved : entry;
+
+    Json rep = {
+        {"cache_key", hexen::vk_check::make_vk_selfcheck_key(gpu_driver, build_id, htp_arch)},
+        {"driver_ver", gpu_driver},
+        {"build_id", build_id},
+        {"htp_arch", htp_arch},
+        {"passed", res.passed},
+        {"auto_eligible", res.auto_eligible},
+        {"hdr_ok", res.hdr_ok},
+        {"sdr_ok", res.sdr_ok},
+        {"degraded_ok", res.degraded_ok},
+        {"ion_coherent", res.ion_coherent},
+        {"hdr_max_err", res.hdr_max_err},
+        {"sdr_max_err", res.sdr_max_err},
+        {"degraded_max_err", res.degraded_max_err},
+        {"nonfinite", res.nonfinite},
+        {"caps", caps_json},
+    };
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return res.passed ? 0 : 1;
+}
+
 } // namespace
 
 // Direct double-click startup. Resolve from the executable, even when a
@@ -22290,9 +22490,9 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_ahead=false, sync_phase=false, sync_offset=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
-    bool sync_selfcheck=false, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false;
+    bool sync_selfcheck=false, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false, verify_vk_selfcheck=false;
     bool sync_thermal_action=true;
-    fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out;
+    fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
@@ -22659,6 +22859,10 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--verify-sync-sdr") {
                 verify_sync_sdr = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_sync_sdr_out = fs::path(argv[++i]);
+            }
+            else if (arg == L"--verify-vk-selfcheck") {
+                verify_vk_selfcheck = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') verify_vk_selfcheck_out = fs::path(argv[++i]);
             }
             else if (arg == L"--no-sync-frame-gen") sync_frame_gen=false;
             else if (arg == L"--effect-prediction") predict_effect=true;
@@ -23234,6 +23438,9 @@ int wmain(int argc, wchar_t** argv) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
             if (hexagon_dir.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --verify-sync-sdr");
             return run_verify_sync_selfcheck(hexagon_dir, verify_sync_sdr_out, true);
+        }
+        if (verify_vk_selfcheck) {
+            return run_verify_vk_selfcheck(verify_vk_selfcheck_out);
         }
         if (stress_family_switches > 0) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
