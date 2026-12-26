@@ -200,6 +200,12 @@ struct AsyncVk {
     virtual double last_real_draw_gpu_ms() const { return 0.0; }
     virtual double last_fill_gpu_ms() const { return 0.0; }
     virtual bool present_fill(const WarpFill& /*fill*/, double* /*out_fill_gpu_ms*/ = nullptr) { return false; }
+
+    // Contention-aware dynamic routing & queue-priority telemetry (Vulkan 1.4 Apex).
+    virtual void set_dynamic_single_submit(bool /*enable*/) {}
+    virtual bool dynamic_single_submit_active() const { return false; }
+    virtual bool high_priority_active() const { return false; }
+    virtual double last_proxy_service_ms() const { return 0.0; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK

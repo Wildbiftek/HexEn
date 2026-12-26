@@ -28,6 +28,8 @@ struct Caps {
     uint32_t subgroup_size = 0;
 
     // Low-latency presentation & cross-API zero-copy
+    bool global_priority_supported = false;
+    bool high_priority_active = false;
     bool fifo_latest_ready = false;
     bool present_id2 = false;
     bool present_wait2 = false;
@@ -60,8 +62,10 @@ struct Caps {
 struct Config {
     bool hdr = true;                // true = R16G16B16A16_SFLOAT scRGB, false = B8G8R8A8_UNORM SDR
     bool use_qcom_box = true;       // Single-pass hardware TP textureBoxFilterQCOM area proxy
-    bool use_tile_memory = true;    // Bind transient compact/flow images into 15.625 MiB GMEM heap 2
+    bool use_tile_memory = true;    // Bind transient compact/flow images into Adreno GMEM heap 2
+    bool compact_in_tile_memory = true; // Place compactImg in GMEM when single_submit (false keeps UBWC DEVICE_LOCAL)
     bool single_submit = false;     // true = fuse proxy+flow+reconstruct in 1 submit (full GMEM for compact+flow)
+    bool high_priority = false;     // Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME; --vk-high)
     bool use_fifo_latest = true;    // VK_PRESENT_MODE_FIFO_LATEST_READY_KHR (fallback FIFO)
     bool use_host_image_copy = true;// vkCopyMemoryToImage direct tiled guide/edit upload
     bool skip_ready_sem = true;     // Skip redundant WDDM external semaphore wait when fence is signaled

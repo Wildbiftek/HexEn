@@ -79,7 +79,8 @@ struct NtHandle {
 #define APEX_INST_FNS(X) \
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties2) \
     X(GetPhysicalDeviceFeatures2) X(EnumerateDeviceExtensionProperties) \
-    X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties2) \
+    X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceQueueFamilyProperties2) \
+    X(GetPhysicalDeviceMemoryProperties2) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
     X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
     X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) X(CreateDevice) X(GetDeviceProcAddr) \
@@ -278,6 +279,8 @@ struct ApexRenderer final : AsyncVk {
     Frame lastDrawnFrame{};
     std::atomic<double> lastRealGpuMs{0.0};
     std::atomic<double> lastFillGpuMs{0.0};
+    std::atomic<double> lastProxyServiceMs{0.0};
+    bool dynamicSingleSubmit = false;
 
     // Direct zero-copy WGC D3D11 -> Vulkan import cache & lease retirement (eliminates 41.5 MiB
     // Node-0 CopySubresourceRegion on live Window WGC HDR/SDR surfaces; falls back cleanly to
@@ -335,10 +338,12 @@ struct ApexRenderer final : AsyncVk {
         BufferObj gridStage; // Fallback staging buffer only if host_image_copy unavailable
         VkCommandBuffer proxyCmd = VK_NULL_HANDLE;
         VkCommandBuffer stepCmd = VK_NULL_HANDLE;
+        VkCommandBuffer stepGfxCmd = VK_NULL_HANDLE;
         VkCommandBuffer drawCmd = VK_NULL_HANDLE;
         VkFence drawFence = VK_NULL_HANDLE;
         VkSemaphore imageAvail = VK_NULL_HANDLE;
         uint64_t proxyTicket = 0;
+        double proxySubmitWallMs = 0.0;
         uint64_t stepTicket = 0;
         uint32_t stepRingSlot = 0;
         uint32_t stepTileCount = 0;
@@ -1667,8 +1672,29 @@ struct ApexRenderer final : AsyncVk {
         if (gfxFamily == UINT32_MAX) throw std::runtime_error("[vk-apex] No presentable graphics queue");
         hasDedicatedCompute = (computeFamily != UINT32_MAX && laneSel != 0);
         if (!hasDedicatedCompute) computeFamily = gfxFamily;
+        dynamicSingleSubmit = cfg.single_submit;
 
         const bool hasFullScreenExclusive = hasExt(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+        const bool hasKhrGlobalPrio = hasExt("VK_KHR_global_priority");
+        const bool hasExtGlobalPrio = hasExt("VK_EXT_global_priority");
+        const bool hasGlobalPrioApi = (!baseTier && caps.api_version >= VK_API_VERSION_1_4) ||
+                                      hasKhrGlobalPrio || hasExtGlobalPrio;
+        if (hasGlobalPrioApi && vkGetPhysicalDeviceQueueFamilyProperties2) {
+            std::vector<VkQueueFamilyGlobalPriorityProperties> gpps(
+                qfCount, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES});
+            std::vector<VkQueueFamilyProperties2> qf2(qfCount, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+            for (uint32_t i = 0; i < qfCount; ++i) qf2[i].pNext = &gpps[i];
+            vkGetPhysicalDeviceQueueFamilyProperties2(phys, &qfCount, qf2.data());
+            auto famSupportsHigh = [&](uint32_t fam) -> bool {
+                if (fam >= qfCount) return false;
+                for (uint32_t j = 0; j < gpps[fam].priorityCount && j < VK_MAX_GLOBAL_PRIORITY_SIZE; ++j) {
+                    if (gpps[fam].priorities[j] == VK_QUEUE_GLOBAL_PRIORITY_HIGH) return true;
+                }
+                return false;
+            };
+            caps.global_priority_supported = famSupportsHigh(gfxFamily) &&
+                (!hasDedicatedCompute || famSupportsHigh(computeFamily));
+        }
 
         // 5. Create logical device (Vulkan 1.4 Apex or Vulkan 1.3 + KHR_push_descriptor base tier)
         std::vector<const char*> dexts = {
@@ -1678,6 +1704,11 @@ struct ApexRenderer final : AsyncVk {
         };
         auto addExt = [&](bool ok, const char* name) { if (ok) dexts.push_back(name); };
         addExt(baseTier && caps.push_descriptor_khr, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        const bool wantHighPrio = cfg.high_priority && caps.global_priority_supported;
+        if (wantHighPrio && (baseTier || caps.api_version < VK_API_VERSION_1_4)) {
+            if (hasKhrGlobalPrio) dexts.push_back("VK_KHR_global_priority");
+            else if (hasExtGlobalPrio) dexts.push_back("VK_EXT_global_priority");
+        }
         addExt(hasFullScreenExclusive, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
         addExt(caps.fifo_latest_ready && cfg.use_fifo_latest, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
         addExt(caps.unified_image_layouts, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
@@ -1750,14 +1781,17 @@ struct ApexRenderer final : AsyncVk {
         VkPhysicalDeviceTilePropertiesFeaturesQCOM enTp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM, nullptr, VK_TRUE};
         if (caps.qcom_tile_properties) { enTp.pNext = pNext; pNext = &enTp; }
 
-        float qPrio = 0.5f;
+        float qPrio = wantHighPrio ? 1.0f : 0.5f;
+        // Strictly HIGH (512) only when explicitly opted in (--vk-high); NEVER REALTIME.
+        VkDeviceQueueGlobalPriorityCreateInfo gpci{
+            VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO, nullptr, VK_QUEUE_GLOBAL_PRIORITY_HIGH};
         VkDeviceQueueCreateInfo qcis[2]{};
-        qcis[0] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr,
+        qcis[0] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, wantHighPrio ? &gpci : nullptr,
                    caps.internally_synchronized_queues ? VkDeviceQueueCreateFlags(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) : 0u,
                    gfxFamily, 1, &qPrio};
         uint32_t qcCount = 1;
         if (hasDedicatedCompute) {
-            qcis[1] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr,
+            qcis[1] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, wantHighPrio ? &gpci : nullptr,
                        caps.internally_synchronized_queues ? VkDeviceQueueCreateFlags(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) : 0u,
                        computeFamily, 1, &qPrio};
             qcCount = 2;
@@ -1768,8 +1802,18 @@ struct ApexRenderer final : AsyncVk {
         dci.pQueueCreateInfos = qcis;
         dci.enabledExtensionCount = uint32_t(dexts.size());
         dci.ppEnabledExtensionNames = dexts.data();
-        vk_check(vkCreateDevice(phys, &dci, nullptr, &dev),
-                 baseTier ? "vkCreateDevice(Vulkan 1.3 base-tier)" : "vkCreateDevice(Vulkan 1.4 Apex)");
+        VkResult devRes = vkCreateDevice(phys, &dci, nullptr, &dev);
+        if (devRes != VK_SUCCESS && wantHighPrio) {
+            // Clean fallback to MEDIUM global priority if driver/OS declines HIGH.
+            qPrio = 0.5f;
+            qcis[0].pNext = nullptr;
+            qcis[1].pNext = nullptr;
+            caps.high_priority_active = false;
+            devRes = vkCreateDevice(phys, &dci, nullptr, &dev);
+        } else if (devRes == VK_SUCCESS && wantHighPrio) {
+            caps.high_priority_active = true;
+        }
+        vk_check(devRes, baseTier ? "vkCreateDevice(Vulkan 1.3 base-tier)" : "vkCreateDevice(Vulkan 1.4 Apex)");
 
 #define LOAD_D(fn) vk##fn = reinterpret_cast<PFN_vk##fn>(vkGetDeviceProcAddr(dev, "vk" #fn)); \
         if (!vk##fn) throw std::runtime_error("[vk-apex] missing device vk" #fn);
@@ -2176,7 +2220,8 @@ struct ApexRenderer final : AsyncVk {
         // 10. Allocate 3 ring slots (strictly respecting queueSubmitBoundary=0 for GMEM tile heap!)
         // When --vk-framewarp is enabled, keep compactImg & flowImg in persistent DEVICE_LOCAL so
         // the midpoint fill submit can reuse them in 1 single draw without re-running proxy/flow.
-        const bool compactTileAllowed = !cfg.enable_framewarp && (tileMem != VK_NULL_HANDLE) &&
+        const bool compactTileAllowed = !cfg.enable_framewarp && cfg.compact_in_tile_memory &&
+                                        (tileMem != VK_NULL_HANDLE) &&
                                         (cfg.single_submit || caps.qcom_tile_submit_boundary);
         const bool flowTileAllowed = !cfg.enable_framewarp && (tileMem != VK_NULL_HANDLE);
         const VkImageUsageFlags gridUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -2217,6 +2262,12 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.proxyCmd), "AllocCmd(proxy)");
             cbai.commandPool = cfg.single_submit ? gfxPool : computePool;
             vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.stepCmd), "AllocCmd(step)");
+            if (hasDedicatedCompute && !cfg.single_submit) {
+                cbai.commandPool = gfxPool;
+                vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.stepGfxCmd), "AllocCmd(stepGfx)");
+            } else {
+                s.stepGfxCmd = s.stepCmd;
+            }
             cbai.commandPool = gfxPool;
             vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.drawCmd), "AllocCmd(draw)");
 
@@ -2251,12 +2302,13 @@ struct ApexRenderer final : AsyncVk {
 
         if (outCaps) *outCaps = caps;
         std::fprintf(stderr,
-            "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | "
+            "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
             "baseTier=%d pushKHR=%d qcomBox=%d flowSteps=%d flowCatchup=%d framewarp=%d tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
             activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" : "FIFO",
+            caps.high_priority_active ? "HIGH" : "MEDIUM",
             int(baseTier), int(caps.push_descriptor_khr), int(useBox), int(flowStepsActive), int(flowCatchupActive),
             int(cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE),
             tileMem ? "ON" : "OFF", double(tileMemBytes) / (1024.0 * 1024.0),
@@ -2471,7 +2523,7 @@ struct ApexRenderer final : AsyncVk {
         s.ionPC = armedIonPC;
         armedIonSlot = -1;
         armedIonToken = {};
-        if (!cfg.single_submit) {
+        if (!dynamicSingleSubmit) {
             // Early-proxy submit immediately on dedicated compute (or gfx) queue for lowest NPU offer latency!
             Frame pf{};
             pf.width = int(width); pf.height = int(height);
@@ -2583,6 +2635,7 @@ struct ApexRenderer final : AsyncVk {
                 subs[1].signalSemaphoreInfoCount = 1;
                 subs[1].pSignalSemaphoreInfos = &stepSigInfo;
             }
+            s.proxySubmitWallMs = nowMs();
             vk_check(vkQueueSubmit2(computeQueue, runStepBatch ? 2u : 1u, subs, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
             s.proxyRecorded = true;
             if (direct) ++direct->proxyEarly;
@@ -2639,6 +2692,15 @@ struct ApexRenderer final : AsyncVk {
                         VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
                         if (wr == VK_TIMEOUT) continue;
                         vk_check(wr, "observer vkWaitSemaphores");
+                        if (slot >= 0 && slot < 3) {
+                            const double subMs = slots[slot].proxySubmitWallMs;
+                            if (subMs > 0.0) {
+                                const double svc = nowMs() - subMs;
+                                if (svc >= 0.0 && svc < 500.0) {
+                                    lastProxyServiceMs.store(svc, std::memory_order_relaxed);
+                                }
+                            }
+                        }
                         if (cb && slot >= 0 && slot < 3) {
                             obsReadingSlot.store(slot, std::memory_order_release);
                             auto& sl = slots[slot];
@@ -2797,19 +2859,19 @@ struct ApexRenderer final : AsyncVk {
         subs[0].signalSemaphoreInfoCount = sc; subs[0].pSignalSemaphoreInfos = sigs;
 
         bool runStepBatch = false;
-        VkCommandBufferSubmitInfo stepCbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, s.stepCmd, 0};
+        VkCommandBufferSubmitInfo stepCbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, s.stepGfxCmd, 0};
         VkSemaphoreSubmitInfo stepSig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, 0,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         if (includeProxy && flowStepsActive) {
-            vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step-single)");
+            vk_check(vkResetCommandBuffer(s.stepGfxCmd, 0), "ResetCmd(step-single)");
             VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-            vk_check(vkBeginCommandBuffer(s.stepCmd, &sbi), "BeginCmd(step-single)");
+            vk_check(vkBeginCommandBuffer(s.stepGfxCmd, &sbi), "BeginCmd(step-single)");
             const uint32_t qStep = uint32_t(curSlot) * 12u + 10u;
-            if (queryPool && direct) vkCmdResetQueryPool(s.stepCmd, queryPool, qStep, 2);
+            if (queryPool && direct) vkCmdResetQueryPool(s.stepGfxCmd, queryPool, qStep, 2);
             const auto rec = flowStepsEngine.record_from_uma_buffer(
-                s.stepCmd, s.umaProxy.buf, compactW, grid1H,
+                s.stepGfxCmd, s.umaProxy.buf, compactW, grid1H,
                 (queryPool && direct) ? queryPool : VK_NULL_HANDLE, qStep);
-            vk_check(vkEndCommandBuffer(s.stepCmd), "EndCmd(step-single)");
+            vk_check(vkEndCommandBuffer(s.stepGfxCmd), "EndCmd(step-single)");
             ++stepSeq;
             s.stepTicket = stepSeq;
             s.stepRingSlot = rec.step_slot;
@@ -2829,6 +2891,7 @@ struct ApexRenderer final : AsyncVk {
             subs[1].signalSemaphoreInfoCount = 1; subs[1].pSignalSemaphoreInfos = &stepSig;
             runStepBatch = true;
         }
+        if (includeProxy) s.proxySubmitWallMs = nowMs();
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
         s.submitCpuMs = nowMs() - ts0;
         for (auto& lease : wgcLeases) {
@@ -3265,6 +3328,21 @@ struct ApexRenderer final : AsyncVk {
         if (out_fill_gpu_ms) *out_fill_gpu_ms = lastFillGpuMs.load(std::memory_order_relaxed);
         return pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR;
     }
+
+    void set_dynamic_single_submit(bool enable) override {
+        if (!enable && compactInTileMem && !caps.qcom_tile_submit_boundary) {
+            return; // Static Full-GMEM compactImg requires single-submit; never violate submit boundary!
+        }
+        dynamicSingleSubmit = enable;
+    }
+
+    bool dynamic_single_submit_active() const override { return dynamicSingleSubmit; }
+
+    bool high_priority_active() const override { return caps.high_priority_active; }
+
+    double last_proxy_service_ms() const override {
+        return lastProxyServiceMs.load(std::memory_order_relaxed);
+    }
 };
 
 } // namespace
@@ -3297,6 +3375,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.use_qcom_box = true;
     cfg.use_tile_memory = true;
     cfg.single_submit = trial.piggybackProxy;
+    cfg.high_priority = trial.high;
     cfg.use_fifo_latest = true;
     cfg.use_host_image_copy = true;
     cfg.skip_ready_sem = true;
