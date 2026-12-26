@@ -884,6 +884,47 @@ class PipelineTests(unittest.TestCase):
         for p in vk_arms:
             self.assertNotIn("--no-framewarp", p["cmd"])
 
+    def test_run_universal_overlay_vulkan_and_r30_flags(self):
+        import sys
+        from unittest import mock
+        from scripts import run_universal_overlay as ruo
+        captured: list[list[str]] = []
+
+        def fake_run_overlay(cmd, cfg_dir, sdk_htp, *args, **kwargs):
+            captured.append(list(cmd))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "bundle"
+            (cfg / "context").mkdir(parents=True)
+            (cfg / "context" / "context.bin").write_bytes(b"stub")
+            argv = [
+                "run_universal_overlay.py",
+                "--config", str(cfg),
+                "--monitor", "0",
+                "--presentation", "vulkan",
+                "--no-sync-selfcheck",
+                "--flow-steps", "gpu",
+                "--flow-catchup",
+                "--vk-base-tier",
+                "--gpu-antiflicker",
+                "--no-legacy-bright",
+                "--skip-dep-check",
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(ruo, "build_overlay", return_value=Path("universal_hexagon_overlay.exe")), \
+                 mock.patch.object(ruo, "_run_overlay", side_effect=fake_run_overlay):
+                rc = ruo.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        cmd = captured[0]
+        self.assertIn("--presentation", cmd)
+        self.assertEqual(cmd[cmd.index("--presentation") + 1], "vulkan")
+        for flag in ("--no-sync-selfcheck", "--flow-catchup", "--vk-base-tier",
+                     "--gpu-antiflicker", "--no-legacy-bright"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(cmd[cmd.index("--flow-steps") + 1], "gpu")
+
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

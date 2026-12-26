@@ -794,8 +794,8 @@ def main() -> int:
                     help="Lock Matched Sync display cadence to matching game/refresh intervals without timer waits.")
     ap.add_argument("--sync-overlap", action="store_true",
                     help="Overlap next frame DX12 GPU proxy capture across 3 slots while Hexagon V81 computes.")
-    ap.add_argument("--sync-selfcheck", action="store_true",
-                    help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check.")
+    ap.add_argument("--sync-selfcheck", action=argparse.BooleanOptionalAction, default=None,
+                    help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check (default: on)")
     ap.add_argument("--sync-sdr", action="store_true",
                     help="Enable experimental Matched Sync DX12 path for 8-bit SDR BGRA8 windows.")
     ap.add_argument("--effect-rate",choices=("quality","full","half","quarter","adaptive","adaptive-half"),
@@ -806,8 +806,8 @@ def main() -> int:
     output = ap.add_mutually_exclusive_group()
     ap.add_argument("--camera-fov", type=int, choices=range(50,116), metavar="50..115",
                         help="Experimental Hybrid Local motion camera seed, horizontal degrees")
-    output.add_argument("--presentation", choices=("auto","compatible","dx11","dx12"),
-                        help="Auto prefers exact-size opaque DXGI for HDR windows. Compatible forces padded CPU output.")
+    output.add_argument("--presentation", choices=("auto","compatible","dx11","dx12","vulkan"),
+                        help="Auto prefers DX12 Overlap for eligible windows; vulkan selects Vulkan 1.4 Apex; dx11 selects DX11 Hybrid; compatible forces padded CPU output.")
     router = ap.add_mutually_exclusive_group()
     router.add_argument("--dx12-backoff", action="store_true",
                         help="Timed adaptive DX12 with longer cooldowns for clustered timeouts.")
@@ -876,7 +876,7 @@ def main() -> int:
     ap.add_argument("--vk-base-tier", action=argparse.BooleanOptionalAction, default=None,
                     help="Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (hides 1.4/ip2/tileHeap/extHost; default: off)")
     ap.add_argument("--legacy-bright", action=argparse.BooleanOptionalAction, default=None,
-                    help="Restore r29 White Point Auto HiWp and unguarded HUD Guard behavior for A/B comparison (default: off)")
+                    help="Keep r29 White Point Auto HiWp and legacy HUD Guard behavior (default: on; pass --no-legacy-bright to preview unified bright lighting and text-only HUD Guard)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
                     help="Step 4a Sync ThermalState::Hot action: interrupt polling, Auto step-down, and 1/2 stride on >=49 FPS sources (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
@@ -939,7 +939,7 @@ def main() -> int:
     ap.add_argument("--surface-lock", choices=["off", "balanced", "strict"], default=None,
                     help="Async anti-detachment edge and chroma lock (off, balanced, strict; default: balanced)")
     ap.add_argument("--white-point", type=str, default=None,
-                    help="DLSS 5 exposure anchor / paper white (off, auto, or manual percent 70..150; default: off)")
+                    help="DLSS 5 exposure anchor / paper white (off, auto, or manual percent 70..150; default: auto)")
     ap.add_argument("--temporal-reprojection", action=argparse.BooleanOptionalAction, default=None,
                     help="Align previous neural edits during confident camera pans (default: on)")
     ap.add_argument("--pass1-slipstream", action=argparse.BooleanOptionalAction, default=None,
@@ -1252,8 +1252,8 @@ def main() -> int:
         cmd.append("--sync-cadence")
     if args.sync_overlap:
         cmd.append("--sync-overlap")
-    if args.sync_selfcheck:
-        cmd.append("--sync-selfcheck")
+    if args.sync_selfcheck is not None:
+        cmd.append("--sync-selfcheck" if args.sync_selfcheck else "--no-sync-selfcheck")
     if args.sync_sdr:
         cmd.append("--sync-sdr")
     if args.effect_rate:
