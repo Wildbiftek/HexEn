@@ -111,6 +111,25 @@ Verified on Adreno X2-90 (`32.0.187.1`, Vulkan `1.4.351`) + Hexagon V81 (`30.0.2
   - Reverse direction: `ID3D12Device3::OpenExistingHeapFromAddress` on FastRPC Heap 25 ION returned `S_OK (0x00000000)` at runtime, confirming shared physical UMA backing, but is intentionally **not** used in production DX12 because Microsoft explicitly restricts `OpenExistingHeapFromAddress` to diagnostic/PIX tools.
   - **Production consequence:** Vulkan 1.4 Apex (`VK_EXT_external_memory_host` + coherent `mt = 4` FastRPC ION) remains the only production-legal GPU<->Hexagon V81 zero-copy bridge on Windows ARM64, while DX12 Overlap remains `Auto` default due to WDDM Node-4 Async Compute contention isolation.
 
+### 5b. Zero-History Vulkan Slipstream Framewarp (`--vk-framewarp`, Opt-In, `unlocked, AC`)
+
+Implemented cleanly behind `--vk-framewarp` (default OFF; DX12 and default Vulkan paths untouched):
+
+- **Platform-neutral motion bridge & Node-0 pacer (`native/vk_slipstream.hpp`, `tests/vk_slipstream.cpp`):**
+  - `VkSlipField` aggregates consecutive `vk_flow_steps` dense `8×8` hardware QCOM v1 motion tiles (`80×45` at `640×360`, already in host-cached UMA, `~20 µs` CPU) directly into the `5×3` regional `slipstream::Flow` grid — requiring **zero extra GPU motion search**, **zero alpha-channel patch packing**, and **zero 3-frame full-res history copies** (`592 B` `WarpUBO` vs `124.5 MiB` legacy history ring).
+  - Applies exact `slipstream::Camera` temporal consistency, spatial neighbor consensus, multi-layer strict separation (`0x20000`), uniform-pan collapse (`0x10000`), and a 1-tile-dilated `4096`-bit stationary HUD/foreground hold mask (`0x80000`) built directly from accepted zero-motion `vk_flow_steps` tiles.
+  - `VkSlipPacer` protects WDDM Node-0 real-frame latency via `DwmGetCompositionTimingInfo` cadence lock (`ticks >= 2`, 4-frame warmup), `slipstream::PowerGate` (`45 W` ceiling / `40 W` rearm / `Hot` thermal hold / AC-only), `drawFence` retirement check, live Node-0 queue-residence EWMA budget, WGC-preempted `WaitForMultipleObjects` high-res midpoint timer, and exponential cooldown (`2/4/8/16` frames) on any fill overrun or overlap.
+- **Zero-history single-draw shader (`native/vk_apex_reconstruct.frag` `-DAPEX_SLIP_WARP` -> `vkApexWarp.hpp`):**
+  - Ports DX12 Slipstream's `projectCameraRaw`, explicit 4-tap linear HDR/SDR sampling, shifted lighting coordinates, and stationary-tile `tileHeld` directly into Vulkan dynamic rendering (leaving non-warp `vkApexReconstruct.hpp` byte-for-byte identical).
+  - Reuses the real frame's already-bound `sourceTex`, `tiledGuide`, `tiledEdit`, `compactImg`, and `flowImg` (`compactImg`/`flowImg` kept in persistent `DEVICE_LOCAL` when `--vk-framewarp` is on) with safe `fillFence` synchronization in `capture()`, `retireLeases()`, and `drain()`.
+- **Offscreen Adreno X2-90 hardware parity & GPU timing (`tests/vk_framewarp_replay.cpp`, `unlocked, AC`):**
+  - **Pixel-exact parity vs CPU reference:** `HDR_801x511` (`vk14` & `--vk-base-tier` Vulkan 1.3 identical): `uniform_pan` `maxErr = 0.001923`, `multilayer_strict` `0.001831`, `regional_gradient` `0.000976`, `hud_hold_mask` `0.000916`, `0` NaN; `SDR_960x540`: all 4 modes `maxErr = 0.001961` (`0.5/255`, exact 8-bit rounding).
+  - **End-to-end hardware `vk_flow_steps` QCOM v1 -> `VkSlipField` -> `present_fill()`:** Predicted half-step shift `(8.03, -4.06)` HDR / `(8.02, -3.98)` SDR vs ground-truth `(8.00, -4.00)` — cutting midpoint MAE **`-99.0%`** (`0.09380 -> 0.00093` HDR; `0.05863 -> 0.00056` SDR).
+  - **Full `2880×1800` shipping GPU time (`vkCmdWriteTimestamp2`, active relighting + Surface Lock + `thin8` HUD guard, `n = 23`):**
+    - `HDR FP16`: `uniform_pan` **`1.687 ms` p50** (`2.917 ms` p95), `uniform_plus_hold` **`1.956 ms` p50** (`1.973 ms` p95), `regional_bilinear` **`2.610 ms` p50** (`2.880 ms` p95), `multilayer_strict` **`2.774 ms` p50** (`4.246 ms` p95).
+    - `SDR BGRA8`: `uniform_pan` **`1.865 ms` p50** (`2.008 ms` p95), `uniform_plus_hold` **`2.256 ms` p50** (`2.676 ms` p95), `regional_bilinear` **`3.211 ms` p50** (`4.633 ms` p95), `multilayer_strict` **`2.884 ms` p50** (`2.956 ms` p95).
+  - *Live unlocked real-game pacing validation remains the gate before promoting `--vk-framewarp` on by default.*
+
 ---
 
 ## 6. Live Unlocked Head-to-Head: Vulkan 1.4 Apex vs DX12 Overlap

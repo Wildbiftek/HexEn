@@ -87,8 +87,17 @@ clean opt-out flag: `--legacy-bright`, `--no-gpu-antiflicker`,
   `fifo_latest_ready`, falling back to `VK_KHR_push_descriptor`). Verified
   bit-exact (`0 / 921,600` pixel diffs, `0 / 1,344` short-step diffs) emulated
   on Adreno X2-90 *(real Snapdragon X1-85 hardware not yet tested)*.
-- **CLI Launcher Fix:** `--presentation vulkan` and `--no-sync-selfcheck` now
-  work directly through `scripts.run_universal_overlay` (`HexEn.ps1`).
+- **Zero-History Vulkan Slipstream Framewarp (`--vk-framewarp`, opt-in preview, OFF by default):**
+  Feeds `VkSlipField` directly from the `0.20 ms` `vk_flow_steps` QCOM v1
+  dense tile field (zero extra GPU motion search, zero 3-frame full-res history
+  copies, `592 B` UBO with 1-tile-dilated stationary HUD hold bitmask) and
+  projects midpoint fills via `-DAPEX_SLIP_WARP` (`1.69–2.77 ms` p50 GPU at
+  `2880×1800` HDR FP16, `−99.0%` midpoint MAE end-to-end on Adreno X2-90,
+  `--vk-base-tier` compatible), governed by `VkSlipPacer` (PowerGate + Node-0
+  queue-residence budget + WGC-preempted midpoint timer).
+- **CLI Launcher Fix:** `--presentation vulkan`, `--vk-framewarp`, and
+  `--no-sync-selfcheck` now work directly through `scripts.run_universal_overlay`
+  (`HexEn.ps1`).
 
 ---
 
