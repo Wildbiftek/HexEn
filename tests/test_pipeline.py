@@ -808,6 +808,27 @@ class PipelineTests(unittest.TestCase):
             )
             subprocess.run([exe, "--quick"], cwd=folder, check=True, timeout=60)
 
+    def test_vk_flow_catchup_smoke(self):
+        if os.name != "nt":
+            self.skipTest("Adreno Vulkan catch-up test")
+        from scripts.run_universal_overlay import COMPILER, OUT_DIR
+        from scripts import async_vulkan as avk
+        vk_inc = avk.discover_vulkan_include()
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
+            self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
+        spv_dir = OUT_DIR / "vk_apex_spv"
+        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+            avk.apex_shaders(spv_dir)
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "vk_flow_catchup_bench.exe"
+            subprocess.run(
+                [COMPILER, "-std=c++17", "-O2", "-static", "-march=armv8.6-a+fp16+dotprod+i8mm",
+                 "-Inative", f"-I{spv_dir}", f"-I{vk_inc}",
+                 "tests/vk_flow_catchup_bench.cpp", "-o", exe],
+                cwd=Path(__file__).resolve().parents[1], check=True, timeout=120,
+            )
+            subprocess.run([exe, "--quick"], cwd=folder, check=True, timeout=60)
+
     def test_motion_chain_accuracy_smoke(self):
         if os.name != "nt":
             self.skipTest("ARM64 NEON motion test")

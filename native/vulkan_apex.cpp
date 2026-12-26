@@ -48,6 +48,7 @@
 #include "vkApexIonLift.hpp"
 #include "vkApexFlow.hpp"
 #include "vkApexFlowWide.hpp"
+#include "vkApexFlowCatchup.hpp"
 #include "vkApexFsVert.hpp"
 #include "vkApexReconstruct.hpp"
 
@@ -163,14 +164,17 @@ struct ApexRenderer final : AsyncVk {
     VkDescriptorSetLayout proxySetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout ionLiftSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout flowSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout flowCatchupSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout proxyPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout ionLiftPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout flowPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout flowCatchupPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout drawPipeLayout = VK_NULL_HANDLE;
     VkPipeline proxyPipe = VK_NULL_HANDLE;
     VkPipeline ionLiftPipe = VK_NULL_HANDLE;
     VkPipeline flowPipe = VK_NULL_HANDLE;
+    VkPipeline flowCatchupPipe = VK_NULL_HANDLE;
     VkPipeline drawPipe = VK_NULL_HANDLE;
 
     struct LiftPC {
@@ -201,6 +205,11 @@ struct ApexRenderer final : AsyncVk {
     uint64_t presentId = 0;
     hexen::vk_flow_steps::Engine flowStepsEngine;
     bool flowStepsActive = false;
+    bool flowCatchupActive = false;
+    // Two most recent submitted short steps (index 0 = newest, index 1 = previous) for --flow-catchup.
+    uint32_t recentStepSlots[2]{0, 0};
+    uint64_t recentStepTickets[2]{0, 0};
+    int recentStepCount = 0;
 
     uint32_t width = 0, height = 0;
     uint32_t grid1W = 0, grid1H = 0, grid2W = 0, grid2H = 0;
@@ -903,15 +912,37 @@ struct ApexRenderer final : AsyncVk {
             VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
-            VkWriteDescriptorSet fw[4]{
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiInfo, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwInfo, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stInfo, nullptr},
-            };
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipe);
-            vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 4, fw);
-            vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
+            const bool useCatchup = flowCatchupActive && flowCatchupPipe != VK_NULL_HANDLE &&
+                                    f.pad[1] > 0 && recentStepCount > 0;
+            if (useCatchup) {
+                Frame fc = f;
+                fc.pad[1] = std::min(f.pad[1], std::min(2, recentStepCount));
+                VkDescriptorBufferInfo sb0{flowStepsEngine.tile_buffer(recentStepSlots[0]), 0, VK_WHOLE_SIZE};
+                VkDescriptorBufferInfo sb1{
+                    flowStepsEngine.tile_buffer(recentStepCount >= 2 ? recentStepSlots[1] : recentStepSlots[0]),
+                    0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet fw6[6]{
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiInfo, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwInfo, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stInfo, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb1, nullptr},
+                };
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipe);
+                vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipeLayout, 0, 6, fw6);
+                vkCmdPushConstants(cmd, flowCatchupPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &fc);
+            } else {
+                VkWriteDescriptorSet fw[4]{
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiInfo, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwInfo, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stInfo, nullptr},
+                };
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipe);
+                vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 4, fw);
+                vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
+            }
             if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
             vkCmdDispatch(cmd, (flowW + 7) / 8, (flowH + 7) / 8, 1);
             if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
@@ -1246,8 +1277,9 @@ struct ApexRenderer final : AsyncVk {
         addExt(caps.image_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
         addExt(caps.swapchain_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME);
         addExt(caps.calibrated_timestamps, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        const bool wantFlowSteps = cfg.enable_flow_steps || cfg.enable_flow_catchup;
         const bool wantQcomIp1 = (caps.qcom_box_filter && cfg.use_qcom_box) ||
-                                 (caps.qcom_r8_block_match && cfg.enable_flow_steps);
+                                 (caps.qcom_r8_block_match && wantFlowSteps);
         addExt(wantQcomIp1, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
         addExt(caps.qcom_tile_memory_heap && cfg.use_tile_memory, VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
         addExt(caps.qcom_tile_properties, VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
@@ -1293,7 +1325,7 @@ struct ApexRenderer final : AsyncVk {
 
         VkPhysicalDeviceImageProcessingFeaturesQCOM enIp1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM};
         enIp1.textureBoxFilter = (caps.qcom_box_filter && cfg.use_qcom_box) ? VK_TRUE : VK_FALSE;
-        enIp1.textureBlockMatch = (caps.qcom_r8_block_match && cfg.enable_flow_steps) ? VK_TRUE : VK_FALSE;
+        enIp1.textureBlockMatch = (caps.qcom_r8_block_match && wantFlowSteps) ? VK_TRUE : VK_FALSE;
         if (wantQcomIp1) { enIp1.pNext = pNext; pNext = &enIp1; }
 
         VkPhysicalDeviceTileMemoryHeapFeaturesQCOM enTmh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM, nullptr, VK_TRUE};
@@ -1535,6 +1567,17 @@ struct ApexRenderer final : AsyncVk {
         };
         makePushLayout(flowB, 4, VK_SHADER_STAGE_COMPUTE_BIT, flowSetLayout, flowPipeLayout);
 
+        // Flow catch-up compute pipeline (Step 5: +2 short-step SSBO bindings)
+        VkDescriptorSetLayoutBinding flowCB[6]{
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        makePushLayout(flowCB, 6, VK_SHADER_STAGE_COMPUTE_BIT, flowCatchupSetLayout, flowCatchupPipeLayout);
+
         // Fragment reconstruct pipeline (VK_KHR_dynamic_rendering)
         VkDescriptorSetLayoutBinding drawB[5]{
             {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -1563,6 +1606,12 @@ struct ApexRenderer final : AsyncVk {
             cp.layout = flowPipeLayout;
             vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &flowPipe), "vkCreateComputePipelines(flow)");
             vkDestroyShaderModule(dev, fm, nullptr);
+
+            VkShaderModule fcm = makeShader(vkApexFlowCatchup_spv, sizeof(vkApexFlowCatchup_spv));
+            cp.stage.module = fcm;
+            cp.layout = flowCatchupPipeLayout;
+            vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &flowCatchupPipe), "vkCreateComputePipelines(flowCatchup)");
+            vkDestroyShaderModule(dev, fcm, nullptr);
 
             VkShaderModule lm = makeShader(vkApexIonLift_spv, sizeof(vkApexIonLift_spv));
             cp.stage.module = lm;
@@ -1630,7 +1679,7 @@ struct ApexRenderer final : AsyncVk {
         }
 
         // Optional Step 4 Vulkan QCOM v1 R8 short-step motion engine (ordinary device memory, off by default)
-        if (cfg.enable_flow_steps && caps.qcom_r8_block_match) {
+        if (wantFlowSteps && caps.qcom_r8_block_match) {
             hexen::vk_flow_steps::FnTable fsFn{};
             fsFn.getPhysicalDeviceFormatProperties2 = vkGetPhysicalDeviceFormatProperties2;
             fsFn.createImage = vkCreateImage;
@@ -1675,6 +1724,7 @@ struct ApexRenderer final : AsyncVk {
             fsCfg.queue_family_b = computeFamily;
             flowStepsEngine.init(dev, pipeCache, memProps, fsFn, fsCfg);
             flowStepsActive = flowStepsEngine.ready();
+            flowCatchupActive = flowStepsActive && cfg.enable_flow_catchup;
         }
 
         // 10. Allocate 3 ring slots (strictly respecting queueSubmitBoundary=0 for GMEM tile heap!)
@@ -1789,14 +1839,17 @@ struct ApexRenderer final : AsyncVk {
             if (proxyPipe) vkDestroyPipeline(dev, proxyPipe, nullptr);
             if (ionLiftPipe) vkDestroyPipeline(dev, ionLiftPipe, nullptr);
             if (flowPipe) vkDestroyPipeline(dev, flowPipe, nullptr);
+            if (flowCatchupPipe) vkDestroyPipeline(dev, flowCatchupPipe, nullptr);
             if (drawPipe) vkDestroyPipeline(dev, drawPipe, nullptr);
             if (proxyPipeLayout) vkDestroyPipelineLayout(dev, proxyPipeLayout, nullptr);
             if (ionLiftPipeLayout) vkDestroyPipelineLayout(dev, ionLiftPipeLayout, nullptr);
             if (flowPipeLayout) vkDestroyPipelineLayout(dev, flowPipeLayout, nullptr);
+            if (flowCatchupPipeLayout) vkDestroyPipelineLayout(dev, flowCatchupPipeLayout, nullptr);
             if (drawPipeLayout) vkDestroyPipelineLayout(dev, drawPipeLayout, nullptr);
             if (proxySetLayout) vkDestroyDescriptorSetLayout(dev, proxySetLayout, nullptr);
             if (ionLiftSetLayout) vkDestroyDescriptorSetLayout(dev, ionLiftSetLayout, nullptr);
             if (flowSetLayout) vkDestroyDescriptorSetLayout(dev, flowSetLayout, nullptr);
+            if (flowCatchupSetLayout) vkDestroyDescriptorSetLayout(dev, flowCatchupSetLayout, nullptr);
             if (drawSetLayout) vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
             if (boxSampler) vkDestroySampler(dev, boxSampler, nullptr);
             if (pipeCache) vkDestroyPipelineCache(dev, pipeCache, nullptr);
@@ -1948,6 +2001,13 @@ struct ApexRenderer final : AsyncVk {
                 s.stepTileCount = rec.tile_count;
                 s.stepProduced = rec.produced_step;
                 s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
+                if (rec.produced_step) {
+                    recentStepSlots[1] = recentStepSlots[0];
+                    recentStepTickets[1] = recentStepTickets[0];
+                    recentStepSlots[0] = rec.step_slot;
+                    recentStepTickets[0] = s.stepTicket;
+                    recentStepCount = std::min(2, recentStepCount + 1);
+                }
                 runStepBatch = true;
             }
 
@@ -2158,7 +2218,7 @@ struct ApexRenderer final : AsyncVk {
         const bool includeProxy = !s.proxyRecorded;
         recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], pendingFrame, includeProxy, hostGridsUpdated);
 
-        VkSemaphoreSubmitInfo waits[2]{};
+        VkSemaphoreSubmitInfo waits[3]{};
         uint32_t wc = 0;
         waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s.imageAvail, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
         if (includeProxy) {
@@ -2179,6 +2239,19 @@ struct ApexRenderer final : AsyncVk {
         } else {
             waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0};
+        }
+        // Step 5: draw waits for stepDoneSem ONLY when --flow-catchup is enabled AND flow catch-up ran!
+        if (flowCatchupActive && s.hasFlowTs && pendingFrame.pad[1] > 0 && recentStepCount > 0 && recentStepTickets[0] > 0) {
+            uint64_t stepDoneVal = 0;
+            const bool alreadyDone = (vkGetSemaphoreCounterValue(dev, stepDoneSem, &stepDoneVal) == VK_SUCCESS &&
+                                      stepDoneVal >= recentStepTickets[0]);
+            if (alreadyDone) {
+                if (direct) ++direct->flowCatchupAlreadyReady;
+            } else {
+                waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, recentStepTickets[0],
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+                if (direct) ++direct->flowCatchupWaits;
+            }
         }
 
         VkSemaphoreSubmitInfo sigs[2]{};
@@ -2217,6 +2290,13 @@ struct ApexRenderer final : AsyncVk {
             s.stepTileCount = rec.tile_count;
             s.stepProduced = rec.produced_step;
             s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
+            if (rec.produced_step) {
+                recentStepSlots[1] = recentStepSlots[0];
+                recentStepTickets[1] = recentStepTickets[0];
+                recentStepSlots[0] = rec.step_slot;
+                recentStepTickets[0] = s.stepTicket;
+                recentStepCount = std::min(2, recentStepCount + 1);
+            }
             stepSig.value = s.stepTicket;
             subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
             subs[1].commandBufferInfoCount = 1; subs[1].pCommandBufferInfos = &stepCbs;
@@ -2404,6 +2484,9 @@ struct ApexRenderer final : AsyncVk {
 
     void reset_flow_steps() override {
         if (flowStepsActive) flowStepsEngine.reset_history();
+        recentStepCount = 0;
+        recentStepSlots[0] = recentStepSlots[1] = 0;
+        recentStepTickets[0] = recentStepTickets[1] = 0;
     }
 };
 
@@ -2440,7 +2523,8 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.use_fifo_latest = true;
     cfg.use_host_image_copy = true;
     cfg.skip_ready_sem = true;
-    cfg.enable_flow_steps = trial.flowSteps;
+    cfg.enable_flow_steps = trial.flowSteps || trial.flowCatchup;
+    cfg.enable_flow_catchup = trial.flowCatchup;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

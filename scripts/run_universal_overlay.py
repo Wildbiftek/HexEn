@@ -376,7 +376,7 @@ def _prepare_vulkan_apex_build(compiler: Path, work_dir: Path) -> tuple[list[str
             spv_dir / f"{name}.hpp"
             for name in (
                 "vkApexProxyBox", "vkApexProxyFallback", "vkApexIonLift",
-                "vkApexFlow", "vkApexFlowWide", "vkApexFsVert", "vkApexReconstruct",
+                "vkApexFlow", "vkApexFlowWide", "vkApexFlowCatchup", "vkApexFsVert", "vkApexReconstruct",
                 "vkFlowLumaUma", "vkFlowLumaImg", "vkFlowPyr", "vkFlowBrightL0",
                 "vkFlowMatchQ", "vkFlowMatchH", "vkFlowMatchF",
             )
@@ -871,6 +871,8 @@ def main() -> int:
                     help="Elapsed-time motion-compensated edit-grid anti-flicker filter for DX12 Overlap and Vulkan (default: off)")
     ap.add_argument("--flow-steps", choices=["off", "record", "cpu", "gpu"], default=None,
                     help="Frame-to-frame short-step motion chain on Vulkan (off|record|cpu|gpu; default: off)")
+    ap.add_argument("--flow-catchup", action=argparse.BooleanOptionalAction, default=None,
+                    help="Measured +-2 GPU catch-up search around 0..2 short steps in Vulkan flow (default: off)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
                     help="Step 4a Sync ThermalState::Hot action: interrupt polling, Auto step-down, and 1/2 stride on >=49 FPS sources (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
@@ -1333,6 +1335,8 @@ def main() -> int:
         cmd.append("--gpu-antiflicker" if args.gpu_antiflicker else "--no-gpu-antiflicker")
     if args.flow_steps is not None:
         cmd += ["--flow-steps", args.flow_steps]
+    if args.flow_catchup is not None:
+        cmd.append("--flow-catchup" if args.flow_catchup else "--no-flow-catchup")
     if args.sync_thermal_action is not None:
         cmd.append("--sync-thermal-action" if args.sync_thermal_action else "--no-sync-thermal-action")
     if args.all_models:

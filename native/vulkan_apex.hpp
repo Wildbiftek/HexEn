@@ -65,7 +65,8 @@ struct Config {
     bool skip_ready_sem = true;     // Skip redundant WDDM external semaphore wait when fence is signaled
     bool wide_refine = false;       // +/-8 residual motion search instead of +/-4
     bool use_external_host_proxy = false; // VK_EXT_external_memory_host zero-copy ION/host-pointer proxy output
-    bool enable_flow_steps = false; // Step 4: Vulkan QCOM v1 R8 short-step motion engine (off by default)
+    bool enable_flow_steps = false;   // Step 4: Vulkan QCOM v1 R8 short-step motion engine (off by default)
+    bool enable_flow_catchup = false; // Step 5: Measured +-2 catch-up search using 0..2 short steps (off by default)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).

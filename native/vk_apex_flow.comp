@@ -39,6 +39,10 @@ layout(set = 0, binding = 3, std430) buffer FlowStats {
     uint gaveUpTiles;
     uint catchupTiles;
 } stats;
+#ifdef APEX_FLOW_CATCHUP
+layout(set = 0, binding = 4, std430) readonly buffer StepBuf0 { uint stepTiles0[]; };
+layout(set = 0, binding = 5, std430) readonly buffer StepBuf1 { uint stepTiles1[]; };
+#endif
 
 shared uint sStill;
 shared uint sMoved;
@@ -81,6 +85,7 @@ void main() {
         float16_t initial = 0.0hf;
         ivec2 chosen = ivec2(0);
         bool isStill = false;
+        bool wonCatchup = false;
 
 #ifdef APEX_WIDE_REFINE
         const int kCount = 289;
@@ -123,6 +128,84 @@ void main() {
             }
         }
 
+#ifdef APEX_FLOW_CATCHUP
+        // Step 5 Measured Catch-Up:
+        // Search +-2 cells around (prior + short steps since CPU's measured frame, 0..2 steps max).
+        // Strict deduplication skips any position already scored in [-kHalf..+kHalf] so the
+        // (runner - best) uniqueness gate is never poisoned by a duplicate hit.
+        // Distance penalty is measured from the second start (stepDelta).
+        int stepCount = clamp(pc.viewPad.y, 0, 2);
+        if (!isStill && stepCount > 0) {
+            int stepCols = (pc.grid2.x + 7) / 8;
+            int stepRows = (pc.grid2.y + 7) / 8;
+            ivec2 pos = center;
+            bool stepOk = true;
+
+            // Step 0: pick the lowest-cost accepted 8x8 step among the 4 sub-tiles covering this 16x16 tile.
+            ivec2 subBase = clamp(tile * 2, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
+            uint bestP0 = 0u;
+            uint bestC0 = 0xFFFFFFFFu;
+            for (int sy = 0; sy < 2; ++sy) {
+                int ry = min(subBase.y + sy, stepRows - 1);
+                for (int sx = 0; sx < 2; ++sx) {
+                    int rx = min(subBase.x + sx, stepCols - 1);
+                    uint p = stepTiles0[ry * stepCols + rx];
+                    if (((p >> 16u) & 1u) != 0u) {
+                        uint c = (p >> 17u) & 0x7FFFu;
+                        if (c < bestC0) { bestC0 = c; bestP0 = p; }
+                    }
+                }
+            }
+            if (bestC0 == 0xFFFFFFFFu) {
+                stepOk = false;
+            } else {
+                ivec2 v0 = ivec2(bitfieldExtract(int(bestP0), 0, 8), bitfieldExtract(int(bestP0), 8, 8));
+                pos -= v0;
+                if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
+            }
+
+            // Step 1 (optional): preceding short step (cur-2 -> cur-1)
+            if (stepOk && stepCount == 2) {
+                ivec2 st1 = clamp(pos / 8, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
+                uint p1 = stepTiles1[st1.y * stepCols + st1.x];
+                if (((p1 >> 16u) & 1u) == 0u) {
+                    stepOk = false;
+                } else {
+                    ivec2 v1 = ivec2(bitfieldExtract(int(p1), 0, 8), bitfieldExtract(int(p1), 8, 8));
+                    pos -= v1;
+                    if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
+                }
+            }
+
+            ivec2 stepDelta = center - pos;
+            if (stepOk && (abs(stepDelta.x) > (kHalf - 2) || abs(stepDelta.y) > (kHalf - 2))) {
+                for (uint k = 0u; k < 25u; ++k) {
+                    ivec2 d2 = ivec2(int(k % 5u) - 2, int(k / 5u) - 2);
+                    ivec2 d = stepDelta + d2;
+                    // Never score any candidate already evaluated in the primary [-kHalf..+kHalf] box.
+                    if (abs(d.x) <= kHalf && abs(d.y) <= kHalf) continue;
+                    float16_t cost = 0.0hf;
+                    [[unroll]] for (int j = 0; j < 9; ++j) {
+                        f16vec4 ref = guideAt(samplePos[j] - prior - d);
+                        f16vec3 ad = abs(nowP[j] - ref.rgb);
+                        float16_t err = ad.x + ad.y + ad.z;
+                        cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
+                    }
+                    // Distance penalty measured from the second start (stepDelta).
+                    cost += 0.012hf * float16_t(abs(d2.x) + abs(d2.y));
+                    if (cost < best) {
+                        runner = best;
+                        best = cost;
+                        chosen = d;
+                        wonCatchup = true;
+                    } else {
+                        runner = min(runner, cost);
+                    }
+                }
+            }
+        }
+#endif
+
         if (!isStill) {
             if (best >= 0.77hf * initial || best > 0.82hf || (runner - best) < 0.020hf) {
                 imageStore(flowOut, tile, vec4(0.0));
@@ -131,6 +214,7 @@ void main() {
                 vec2 outDelta = vec2(prior + chosen) - pc.displacement;
                 imageStore(flowOut, tile, vec4(outDelta, 0.0, 0.0));
                 atomicAdd(sMoved, 1u);
+                if (wonCatchup) atomicAdd(sCatchup, 1u);
             }
         }
     }

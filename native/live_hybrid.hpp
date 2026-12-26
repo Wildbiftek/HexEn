@@ -194,6 +194,7 @@ struct HybridStats {
                               {"lanes",vk_direct.lanes},{"switches",vk_direct.switches},{"superseded",vk_direct.superseded},{"peak",vk_direct.peak},{"wait_ms",vk_direct.waitMs},{"sem_skipped",vk_direct.semSkipped},{"proxy_piggybacked",vk_direct.proxyPiggybacked},{"proxy_early",vk_direct.proxyEarly}}},
                 {"vk_flow",{{"still_tiles",vk_direct.flowStillTiles},{"moved_tiles",vk_direct.flowMovedTiles},
                             {"gave_up_tiles",vk_direct.flowGaveUpTiles},{"catchup_tiles",vk_direct.flowCatchupTiles},
+                            {"catchup_waits",vk_direct.flowCatchupWaits},{"catchup_already_ready",vk_direct.flowCatchupAlreadyReady},
                             {"step_gpu_ms_samples",vk_direct.flowStepGpuMs.size()},
                             {"step_gpu_ms_p50",[&]{ auto v=vk_direct.flowStepGpuMs; if(v.empty()) return 0.0; std::sort(v.begin(),v.end()); return v[v.size()/2]; }()},
                             {"step_gpu_ms_p95",[&]{ auto v=vk_direct.flowStepGpuMs; if(v.empty()) return 0.0; std::sort(v.begin(),v.end()); return v[std::min(v.size()-1,size_t(0.95*double(v.size()-1)))]; }()}}},
@@ -320,6 +321,7 @@ struct LiveHybrid {
     AsyncVk* vk=nullptr;
     int vk_slot=-1;
     uint64_t vk_capture_seq=0;
+    uint64_t vk_last_polled_seq=0;
     std::function<void(int slot_idx, const void* grid2_rgba16f, size_t row_pitch,
                        int gw, int gh, uint64_t capture_seq, double stamp_ms)> on_vk_step_frame;
     hexen::vk_ion::SlotToken last_ion_token{};
@@ -660,6 +662,7 @@ struct LiveHybrid {
                 slot.control = texture(w, h, 0, output_fmt);
         }
         vk_capture_seq = 0;
+        vk_last_polled_seq = 0;
     }
     void draw(Target& target, int action, Alignment a, int split_mode = 0, int split_x = 0) {
         int w = action == 1 ? compact_w : width, h = action == 1 ? compact_h : height;
@@ -1230,6 +1233,7 @@ struct LiveHybrid {
                 }
             }
             if(!found) return false;
+            vk_last_polled_seq = found->capture_seq;
             if (on_vk_step_frame && ready_vk_n > 0) {
                 for (int a = 0; a < ready_vk_n; ++a)
                     for (int b = a + 1; b < ready_vk_n; ++b)
@@ -1254,6 +1258,7 @@ struct LiveHybrid {
                     found=ring+i;
             }
             if(!found) return false;
+            vk_last_polled_seq = found->capture_seq;
             if (dx->selection) {
                 const auto& s=dx->ring[found-ring];
                 dx->router.observe(s.generation,s.submitted,s.delta,
@@ -1661,9 +1666,12 @@ struct LiveHybrid {
         const bool refine=match.accept && !match.ambient_only && regions && local_motion && sampled_at>last;
         if(refine) ++stats.refinements;
         if(vk) {
+            const uint64_t cur_vk_seq = vk_capture_seq + 1u;
+            const int catchup_steps = (refine && vk->flow_steps_gpu_active() && cur_vk_seq > vk_last_polled_seq)
+                ? int(std::min<uint64_t>(2u, cur_vk_seq - vk_last_polled_seq)) : 0;
             AsyncVk::Frame f{width,height,width,height,match.accept?7:0,is_hdr()?1:0,is_hdr()?white:1.f,1,
                 pose.dx,pose.dy,pose.gain,pose.age,0,0,lock,pose.regional|(refine?4:0),
-                grid1_w,grid1_h,grid2_w,grid2_h,split_x,split_mode,{}};
+                grid1_w,grid1_h,grid2_w,grid2_h,split_x,split_mode,{0,catchup_steps}};
             if(compare_output && vk->trial.fieldBox){
                 checkPose=pose;
                 if(refine) checkPose.regional|=4;

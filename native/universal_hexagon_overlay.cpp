@@ -3146,6 +3146,7 @@ struct OverlayState {
     std::atomic<bool> thermal_relative_caps{false};
     std::atomic<bool> gpu_antiflicker{false};
     std::atomic<int> flow_steps_mode{0};  // 0=off, 1=record, 2=cpu, 3=gpu (Vulkan only; DX12 unchanged)
+    std::atomic<bool> flow_catchup{false}; // Step 5: Vulkan GPU measured +-2 catch-up (off by default)
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -5096,6 +5097,7 @@ struct DisplayAlignment {
     float smooth_weight = 1.0f;
     int multilayer_hold = 0;
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
+    bool flow_catchup = false;
     bool flow_steps_gpu_used = false;
     double flow_steps_prev_vk_ms = 0.0;
     uint64_t flow_steps_prev_vk_seq = 0;
@@ -7900,6 +7902,7 @@ struct SessionTelemetry {
             {"thermal_relative_caps",st.thermal_relative_caps.load()},
             {"gpu_antiflicker",st.gpu_antiflicker.load()},
             {"flow_steps",hexen::flow_steps::mode_name(static_cast<hexen::flow_steps::Mode>(st.flow_steps_mode.load()))},
+            {"flow_catchup",st.flow_catchup.load()},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -11619,8 +11622,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         {
                                             const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                                 st.flow_steps_mode.load(std::memory_order_relaxed));
-                                            vk_trial_cfg.flowSteps = (fsm == hexen::flow_steps::Mode::Gpu ||
-                                                                      fsm == hexen::flow_steps::Mode::Record);
+                                            const bool fc = st.flow_catchup.load(std::memory_order_relaxed);
+                                            vk_trial_cfg.flowSteps = fc || (fsm == hexen::flow_steps::Mode::Gpu ||
+                                                                            fsm == hexen::flow_steps::Mode::Record);
+                                            vk_trial_cfg.flowCatchup = fc;
                                         }
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
@@ -22687,6 +22692,7 @@ int wmain(int argc, wchar_t** argv) {
     bool thermal_relative_caps = false;
     bool gpu_antiflicker = false;
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
+    bool flow_catchup = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -22971,6 +22977,8 @@ int wmain(int argc, wchar_t** argv) {
                 if (!hexen::flow_steps::parse_mode(v, flow_steps_mode))
                     throw std::runtime_error("Expected --flow-steps=off|record|cpu|gpu");
             }
+            else if (arg == L"--flow-catchup") flow_catchup = true;
+            else if (arg == L"--no-flow-catchup") flow_catchup = false;
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -24007,6 +24015,7 @@ int wmain(int argc, wchar_t** argv) {
         st.thermal_relative_caps.store(thermal_relative_caps);
         st.gpu_antiflicker.store(gpu_antiflicker);
         st.flow_steps_mode.store(int(flow_steps_mode));
+        st.flow_catchup.store(flow_catchup);
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);

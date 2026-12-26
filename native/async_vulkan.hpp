@@ -48,7 +48,8 @@ struct AsyncVk {
         int warpDraw=0; // 1/2 span observe/gate, 3/4 budget observe/gate
         int warpProbe=0; // 1 observe, 2 gate, 3 pressure only, 4 early gate, 5 early observer
         int warpQueue=0; // 1 timing, 2 queue-aware, 3 queue-aware with sparse motion check
-        bool flowSteps=false; // Step 4: QCOM v1 GPU short-step matcher (off by default)
+        bool flowSteps=false;   // Step 4: QCOM v1 GPU short-step matcher (off by default)
+        bool flowCatchup=false; // Step 5: Measured +-2 GPU catch-up search (off by default)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -119,6 +120,7 @@ struct AsyncVk {
         uint64_t opportunities=0, busy=0, timedOut=0, synced=0, clocks=0, clockMiss=0, late=0, semSkipped=0;
         uint64_t proxyPiggybacked=0, proxyEarly=0;
         uint64_t flowStillTiles=0, flowMovedTiles=0, flowGaveUpTiles=0, flowCatchupTiles=0;
+        uint64_t flowCatchupWaits=0, flowCatchupAlreadyReady=0;
         std::vector<double> flowStepGpuMs;
         double waited=0, slept=0, refreshMs=0;
     };
