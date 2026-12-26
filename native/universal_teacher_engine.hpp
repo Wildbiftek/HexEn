@@ -4220,9 +4220,11 @@ public:
         return out - pb;
     }
 
-    // Unified continuous boost-aware White Point rule (Step 2): single C^1 formula for every W.
-    // Preserves 100% brightening up to knee (0.80), rolls smoothly toward 1.0 accounting for Boost g,
-    // eliminates the W=1.001 HiWp cliff, and keeps output <= 1.0 even at Boost 1.75 / 2-pass.
+    // Unified continuous boost-aware White Point rule (Step 2): single continuous formula for every W.
+    // Darkening keeps exact inverse exposure scaling W*dh (preserving shadow depth & highlight recovery),
+    // while brightening caps display scale at min(W, 1.0), clamps c <= 1.0 before Boost, and rolls smoothly
+    // above knee (0.80) toward 254/255 — restoring bright lighting without SDR daylight blowout, W>1 raw
+    // flicker amplification, or extra clipping.
     static inline void white_point_edit_rgb3_f32(float32x4x3_t pa, float32x4x3_t pb,
                                                  float32x4_t h0, float32x4_t h1, float32x4_t h2,
                                                  float32x4_t v_wp, float32x4_t v_inv_wp,
@@ -4230,10 +4232,14 @@ public:
                                                  float32x4_t& er, float32x4_t& eg, float32x4_t& eb) {
         const float32x4_t v_zero = vdupq_n_f32(0.0f);
         const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t v_ceil = vdupq_n_f32(254.0f / 255.0f);
+        const float32x4_t v_sc_pos = vminq_f32(v_wp, v_one);
         auto calc_c = [&](float32x4_t a, float32x4_t h) {
             const float32x4_t n = vminq_f32(vmaxq_f32(vmulq_f32(a, v_inv_wp), v_zero), v_one);
             const float32x4_t nh = vminq_f32(vmaxq_f32(vaddq_f32(n, h), v_zero), v_one);
-            return vfmaq_f32(a, vsubq_f32(nh, n), v_wp);
+            const float32x4_t dh = vsubq_f32(nh, n);
+            const float32x4_t sc = vbslq_f32(vcgtq_f32(dh, v_zero), v_sc_pos, v_wp);
+            return vminq_f32(vfmaq_f32(a, dh, sc), v_one);
         };
         const float32x4_t c0 = calc_c(pa.val[0], h0);
         const float32x4_t c1 = calc_c(pa.val[1], h1);
@@ -4255,7 +4261,7 @@ public:
         const float32x4_t v_eps = vdupq_n_f32(1e-6f);
         auto finish = [&](float32x4_t c, float32x4_t b, float32x4_t d, float32x4_t t) {
             const float32x4_t k = vmaxq_f32(b, v_knee);
-            const float32x4_t r = vmaxq_f32(v_zero, vsubq_f32(v_one, k));
+            const float32x4_t r = vmaxq_f32(v_zero, vsubq_f32(v_ceil, k));
             const float32x4_t x = vmaxq_f32(v_zero, vsubq_f32(t, k));
             const float32x4_t t_soft = vfmaq_f32(k, vmulq_f32(r, x), fast_rcp_f32(vaddq_f32(vaddq_f32(r, x), v_eps)));
             const float32x4_t e_soft = vmulq_f32(vsubq_f32(t_soft, b), v_inv_g);
@@ -4275,14 +4281,18 @@ public:
                                                    float32x4_t v_knee = vdupq_n_f32(0.80f)) {
         const float32x4_t v_zero = vdupq_n_f32(0.0f);
         const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t v_ceil = vdupq_n_f32(254.0f / 255.0f);
+        const float32x4_t v_sc_pos = vminq_f32(v_wp, v_one);
         const float32x4_t v_eps = vdupq_n_f32(1e-6f);
         const float32x4_t n = vminq_f32(vmaxq_f32(vmulq_f32(pa, v_inv_wp), v_zero), v_one);
         const float32x4_t nh = vminq_f32(vmaxq_f32(vaddq_f32(n, h025), v_zero), v_one);
-        const float32x4_t c = vfmaq_f32(pa, vsubq_f32(nh, n), v_wp);
+        const float32x4_t dh = vsubq_f32(nh, n);
+        const float32x4_t sc = vbslq_f32(vcgtq_f32(dh, v_zero), v_sc_pos, v_wp);
+        const float32x4_t c = vminq_f32(vfmaq_f32(pa, dh, sc), v_one);
         const float32x4_t d = vsubq_f32(c, pb);
         const float32x4_t t = vfmaq_f32(pb, d, v_g);
         const float32x4_t k = vmaxq_f32(pb, v_knee);
-        const float32x4_t r = vmaxq_f32(v_zero, vsubq_f32(v_one, k));
+        const float32x4_t r = vmaxq_f32(v_zero, vsubq_f32(v_ceil, k));
         const float32x4_t x = vmaxq_f32(v_zero, vsubq_f32(t, k));
         const float32x4_t t_soft = vfmaq_f32(k, vmulq_f32(r, x), fast_rcp_f32(vaddq_f32(vaddq_f32(r, x), v_eps)));
         const float32x4_t e_soft = vmulq_f32(vsubq_f32(t_soft, pb), v_inv_g);
@@ -4295,14 +4305,17 @@ public:
                                                 float boost_g = 1.0f, float knee = 0.80f) {
         const float g = std::max(1.0f, boost_g);
         const float n = std::clamp(pa * inv_wp, 0.0f, 1.0f);
-        const float c = pa + wp * (std::clamp(n + h025, 0.0f, 1.0f) - n);
+        const float dh = std::clamp(n + h025, 0.0f, 1.0f) - n;
+        const float sc = (dh > 0.0f) ? std::min(wp, 1.0f) : wp;
+        const float c = std::min(pa + sc * dh, 1.0f);
         if (c <= pb) {
             return std::max(c, 0.0f) - pb;
         }
         float t = pb + g * (c - pb);
         if (t > knee) {
+            constexpr float kCeil = 254.0f / 255.0f;
             const float k = std::max(pb, knee);
-            const float r = std::max(0.0f, 1.0f - k);
+            const float r = std::max(0.0f, kCeil - k);
             const float x = t - k;
             t = k + (r * x) / (r + x + 1e-6f);
             return (t - pb) / g;
