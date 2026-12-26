@@ -50,6 +50,7 @@
 #include "vk_selfcheck.hpp"
 #include "gpu_antiflicker.hpp"
 #include "flow_steps.hpp"
+#include "vk_slipstream.hpp"
 #ifdef HEXEN_VK_APEX
 #include "vulkan_apex.hpp"
 #endif
@@ -3197,6 +3198,7 @@ struct OverlayState {
     std::atomic<int> flow_steps_mode{3};      // 0=off, 1=record, 2=cpu, 3=gpu (default gpu on Vulkan; DX12 unchanged)
     std::atomic<bool> flow_catchup{true};     // Step 5: Vulkan GPU measured +-2 catch-up (default on for Vulkan)
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
+    std::atomic<bool> vk_framewarp{false}; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
     std::atomic<bool> legacy_hud{false};      // Thin-stroke + HDR linear-contrast text-only HUD Guard on by default (--legacy-bright to opt out)
@@ -5134,6 +5136,7 @@ struct DisplayAlignment {
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Gpu;
     bool flow_catchup = true;
     bool vk_base_tier = false;
+    bool vk_framewarp = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool flow_steps_gpu_used = false;
@@ -7442,6 +7445,25 @@ struct SessionTelemetry {
     hexen::sync::CadenceLock::Stats sync_cadence_stats{};
     uint64_t sync_overlap_frames=0, sync_overlap_replaced=0, sync_overlap_busy=0;
     uint64_t sync_thermal_hot_frames=0, sync_thermal_stride_skips=0, sync_thermal_poll0_frames=0, sync_thermal_preset_steps=0;
+    struct VkFramewarpStats {
+        uint64_t opportunities = 0;
+        uint64_t fills_presented = 0;
+        uint64_t fills_failed = 0;
+        uint64_t preempted = 0;
+        uint64_t veto_power = 0;
+        uint64_t veto_cadence = 0;
+        uint64_t veto_cooldown = 0;
+        uint64_t veto_real_busy = 0;
+        uint64_t veto_budget = 0;
+        uint64_t veto_motion = 0;
+        uint64_t veto_fence = 0;
+        uint64_t veto_cutoff = 0;
+        uint64_t uniform_fills = 0;
+        uint64_t layer_fills = 0;
+        uint64_t hold_mask_fills = 0;
+        std::vector<double> fill_gpu_ms;
+        std::vector<double> real_service_ms;
+    } vk_fw;
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -7957,6 +7979,7 @@ struct SessionTelemetry {
             {"flow_steps",hexen::flow_steps::mode_name(static_cast<hexen::flow_steps::Mode>(st.flow_steps_mode.load()))},
             {"flow_catchup",st.flow_catchup.load()},
             {"vk_base_tier",st.vk_base_tier.load()},
+            {"vk_framewarp",st.vk_framewarp.load()},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -8026,6 +8049,28 @@ struct SessionTelemetry {
                     {"unlock_resume_resets", p.unlock_resume_resets},
                 };
             }() : Json(nullptr)},
+            {"vk_framewarp_stats", st.vk_framewarp.load() ? Json{
+                {"enabled", true},
+                {"opportunities", vk_fw.opportunities},
+                {"fills_presented", vk_fw.fills_presented},
+                {"fills_failed", vk_fw.fills_failed},
+                {"preempted", vk_fw.preempted},
+                {"veto_power", vk_fw.veto_power},
+                {"veto_cadence", vk_fw.veto_cadence},
+                {"veto_cooldown", vk_fw.veto_cooldown},
+                {"veto_real_busy", vk_fw.veto_real_busy},
+                {"veto_budget", vk_fw.veto_budget},
+                {"veto_motion", vk_fw.veto_motion},
+                {"veto_fence", vk_fw.veto_fence},
+                {"veto_cutoff", vk_fw.veto_cutoff},
+                {"uniform_fills", vk_fw.uniform_fills},
+                {"layer_fills", vk_fw.layer_fills},
+                {"hold_mask_fills", vk_fw.hold_mask_fills},
+                {"fill_gpu_ms_p50", percentile(vk_fw.fill_gpu_ms, 0.50)},
+                {"fill_gpu_ms_p95", percentile(vk_fw.fill_gpu_ms, 0.95)},
+                {"real_service_ms_p50", percentile(vk_fw.real_service_ms, 0.50)},
+                {"real_service_ms_p95", percentile(vk_fw.real_service_ms, 0.95)},
+            } : Json(nullptr)},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                 const auto& p = st.overlap_recovery_policy;
@@ -9282,6 +9327,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 std::unique_ptr<Dx12Hybrid> dx12;
                 std::unique_ptr<AsyncVk> vk;
                 std::unique_ptr<LiveHybrid> gpu;
+                struct VkSlipState {
+                    hexen::vk_slip::VkSlipField field;
+                    hexen::vk_slip::VkSlipPacer pacer;
+                    HANDLE timer = nullptr;
+                    bool fill_in_flight = false;
+                    double fill_submit_ms = 0.0;
+                    double fill_source_dt = 0.0;
+                    void reset() {
+                        field.reset();
+                        pacer.reset();
+                        fill_in_flight = false;
+                        fill_submit_ms = 0.0;
+                        fill_source_dt = 0.0;
+                    }
+                    ~VkSlipState() { if (timer) CloseHandle(timer); }
+                } vk_slip;
                 st.dx12_active=false;
                 st.hybrid_blocker=nullptr;
                 LiveHybrid::Shaders warm_shaders; // Only shader objects survive a focus loss.
@@ -9943,6 +10004,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (vk) {
                                     gpu.reset();
                                     vk.reset();
+                                    vk_slip.reset();
                                     pipe.reset_ion_ring(-1);
                                     st.vk_active = false;
                                     st.vk_ion_active = false;
@@ -10209,6 +10271,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         overlap_tracker.reset();
                         pipe.flush();
                         ov_shadow = {};
+                        vk_slip.reset();
                         if(vk && vk->direct) vk->drain();
                         wgc.stop();
                         dxgi_dup.stop();
@@ -11016,6 +11079,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(!vk->beforeCapture()) {
                                     gpu.reset();
                                     vk.reset();
+                                    vk_slip.reset();
                                     st.vk_active=false;
                                     st.dcomp_ready=false;
                                     PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
@@ -11594,6 +11658,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                      !gpu->matches_layout(g1_w,g1_h,g2_w,g2_h,td.Format))) {
                                     gpu.reset();
                                     vk.reset();
+                                    vk_slip.reset();
 #ifdef HEXEN_ASYNC_VK
                                     pipe.reset_ion_ring(-1);
 #endif
@@ -11632,11 +11697,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                                 st.flow_steps_mode.load(std::memory_order_relaxed));
                                             const bool fc = st.flow_catchup.load(std::memory_order_relaxed);
-                                            vk_trial_cfg.flowSteps = fc || (fsm == hexen::flow_steps::Mode::Gpu ||
-                                                                            fsm == hexen::flow_steps::Mode::Record);
+                                            const bool vfw = st.vk_framewarp.load(std::memory_order_relaxed);
+                                            vk_trial_cfg.flowSteps = vfw || fc || (fsm == hexen::flow_steps::Mode::Gpu ||
+                                                                                   fsm == hexen::flow_steps::Mode::Record);
                                             vk_trial_cfg.flowCatchup = fc;
                                             vk_trial_cfg.vkBaseTier = st.vk_base_tier.load(std::memory_order_relaxed);
+                                            vk_trial_cfg.vkFramewarp = vfw;
                                         }
+                                        vk_slip.reset();
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
@@ -13652,6 +13720,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
                                     gpu.reset();
                                     vk.reset();
+                                    vk_slip.reset();
 #ifdef HEXEN_ASYNC_VK
                                     pipe.reset_ion_ring(-1);
 #endif
@@ -14414,6 +14483,196 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             attempt();
                             hr_check(borrowed.release(),"Return Slipstream WGC input");
                             close_winrt(frame);
+                        } else if (vk && vk->framewarp_active() && st.vk_framewarp.load(std::memory_order_relaxed) &&
+                                   phr == S_OK && !npu_hold_off() && first_present_committed && !recording &&
+                                   !split_mode_cur && !capture_is_monitor_space && captured_source_ms > 0.0 &&
+                                   gen == st.target_generation.load() && st.should_capture.load() &&
+                                   st.enabled.load() && wgc.signal && wgc.signal->handle) {
+                            // Option B: Zero-history Vulkan Slipstream midpoint fill fed directly by
+                            // vk_flow_steps (0.20 ms GPU QCOM v1), governed by VkSlipPacer + WGC preemption.
+                            auto attempt_vk_fill = [&]() {
+                                auto& vfs = sess_tel.vk_fw;
+                                ++vfs.opportunities;
+                                const double prev_src = vk_slip.pacer.prev_source_ms;
+                                const double dt_src = (prev_src > 0.0) ? (captured_source_ms - prev_src) : 0.0;
+                                const bool prev_fill_busy = !vk->fill_draw_done();
+                                if (vk_slip.fill_in_flight) {
+                                    vk_slip.pacer.observe_fill_complete(
+                                        vk->last_fill_gpu_ms(), now_ms() - vk_slip.fill_submit_ms,
+                                        vk_slip.fill_source_dt, prev_fill_busy);
+                                    vk_slip.fill_in_flight = false;
+                                }
+                                double period = 0.0, remaining = 0.0;
+                                if (!query_dcomp_vblank(period, remaining)) {
+                                    ++vfs.veto_cadence;
+                                    vk_slip.field.reset();
+                                    return;
+                                }
+                                const bool hot = st.thermal_guard.load(std::memory_order_relaxed) &&
+                                                 thermal_gov.state == overlay_extras::ThermalState::Hot;
+                                const double pstamp = st.power_sample_ms.load(std::memory_order_relaxed);
+                                const double pwatts = st.live_soc_watts.load(std::memory_order_relaxed);
+                                const auto plan = vk_slip.pacer.evaluate(
+                                    captured_source_ms, tp1, now_ms(), period,
+                                    st.live_ac.load(std::memory_order_relaxed), pwatts, pstamp, hot,
+                                    prev_fill_busy);
+
+                                auto wgc_preempted = [&](DWORD wait_ms) -> bool {
+                                    const DWORD wr = WaitForSingleObject(wgc.signal->handle, wait_ms);
+                                    if (wr == WAIT_TIMEOUT) return false;
+                                    if (wr == WAIT_OBJECT_0) SetEvent(wgc.signal->handle);
+                                    ++vfs.preempted;
+                                    return true;
+                                };
+
+                                // Collect the real frame's short-step field even during cadence warmup (steady 1..3)
+                                // so VkSlipField already has two comparable intervals ready on frame 4!
+                                const bool warm_only = (plan.veto == hexen::vk_slip::VkSlipPacer::Veto::Cadence &&
+                                                        vk_slip.pacer.steady >= 1 && vk_slip.pacer.steady < 4);
+                                if (!plan.allow() && !warm_only) {
+                                    switch (plan.veto) {
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Power:    ++vfs.veto_power; vk_slip.field.reset(); break;
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Cadence:  ++vfs.veto_cadence; vk_slip.field.reset(); break;
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Cooldown: ++vfs.veto_cooldown; break;
+                                        case hexen::vk_slip::VkSlipPacer::Veto::RealBusy: ++vfs.veto_real_busy; vk_slip.field.reset(); break;
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Budget:   ++vfs.veto_budget; break;
+                                        default: break;
+                                    }
+                                    return;
+                                }
+                                if (warm_only) {
+                                    ++vfs.veto_cadence;
+                                    if (gpu && gpu->vk_slot >= 0 && vk->flow_steps_gpu_active()) {
+                                        const auto gv = vk->completed_flow_step(gpu->vk_slot);
+                                        if (gv.valid && gv.width > 0 && gv.height > 0) {
+                                            const int sc = int((gv.width + 7u) / 8u);
+                                            const int sr = int((gv.height + 7u) / 8u);
+                                            vk_slip.field.advance(gv.tiles, sc, sr, int(gv.width), int(gv.height),
+                                                                  cw, ch, captured_source_ms, true);
+                                        }
+                                    }
+                                    return;
+                                }
+
+                                // Wait (WGC-preemptable!) for real draw fence to retire before submitting midpoint fill.
+                                const int cur_vk_slot = gpu ? gpu->vk_slot : -1;
+                                while (!vk->real_draw_done(cur_vk_slot)) {
+                                    if (wgc_preempted(0)) return;
+                                    if (now_ms() >= plan.cutoff_ms) {
+                                        ++vfs.veto_fence;
+                                        vk_slip.pacer.observe_real_gpu(vk->last_real_draw_gpu_ms(), now_ms() - tp0);
+                                        return;
+                                    }
+                                    if (wgc_preempted(1)) return;
+                                }
+                                const double real_service = std::max(0.0, now_ms() - tp0);
+                                vk_slip.pacer.observe_real_gpu(vk->last_real_draw_gpu_ms(), real_service);
+                                if (sess_enabled && vfs.real_service_ms.size() < 20000) {
+                                    vfs.real_service_ms.push_back(real_service);
+                                }
+                                if (wgc_preempted(0)) return;
+
+                                // Read dense 8x8 short-step motion field (already in host-cached UMA, ~20 us CPU).
+                                const uint32_t* step_tiles = nullptr;
+                                int step_w = 0, step_h = 0, step_cols = 0, step_rows = 0;
+                                if (cur_vk_slot >= 0 && vk->flow_steps_gpu_active()) {
+                                    const auto gv = vk->completed_flow_step(cur_vk_slot);
+                                    if (gv.valid && gv.width > 0 && gv.height > 0) {
+                                        step_tiles = gv.tiles;
+                                        step_w = int(gv.width);
+                                        step_h = int(gv.height);
+                                        step_cols = (step_w + 7) / 8;
+                                        step_rows = (step_h + 7) / 8;
+                                    }
+                                }
+                                if (!step_tiles) {
+                                    ++vfs.veto_motion;
+                                    vk_slip.field.reset();
+                                    return;
+                                }
+
+                                const auto field_res = vk_slip.field.advance(
+                                    step_tiles, step_cols, step_rows, step_w, step_h,
+                                    cw, ch, captured_source_ms, true);
+                                if (!field_res.valid()) {
+                                    ++vfs.veto_motion;
+                                    return;
+                                }
+
+                                // Interruptible high-res wait until midpoint target (new WGC capture wins instantly!).
+                                const double wait_left = plan.due_ms - now_ms();
+                                if (wait_left > 0.25) {
+                                    if (!vk_slip.timer) {
+                                        vk_slip.timer = CreateWaitableTimerExW(
+                                            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE);
+                                    }
+                                    if (!vk_slip.timer) { ++vfs.veto_cutoff; return; }
+                                    LARGE_INTEGER due{};
+                                    due.QuadPart = -std::max<LONGLONG>(1, LONGLONG(wait_left * 10000.0));
+                                    if (!SetWaitableTimer(vk_slip.timer, &due, 0, nullptr, nullptr, FALSE)) {
+                                        ++vfs.veto_cutoff;
+                                        return;
+                                    }
+                                    HANDLE handles[2] = {wgc.signal->handle, vk_slip.timer};
+                                    const DWORD wr = WaitForMultipleObjects(2, handles, FALSE, DWORD(wait_left) + 3);
+                                    if (wr != WAIT_OBJECT_0 + 1) {
+                                        CancelWaitableTimer(vk_slip.timer);
+                                        if (wr == WAIT_OBJECT_0) {
+                                            SetEvent(handles[0]);
+                                            ++vfs.preempted;
+                                        } else {
+                                            ++vfs.veto_cutoff;
+                                        }
+                                        return;
+                                    }
+                                }
+
+                                // Final pre-submit safety checks (deadline, WGC arrival, power, split/stop).
+                                const double t_sub = now_ms();
+                                if (t_sub > plan.cutoff_ms) { ++vfs.veto_cutoff; return; }
+                                if (wgc_preempted(0)) return;
+                                if (st.stop.load(std::memory_order_acquire) || !st.enabled.load(std::memory_order_relaxed) ||
+                                    st.split_mode.load(std::memory_order_relaxed) != 0 ||
+                                    gen != st.target_generation.load(std::memory_order_relaxed)) return;
+                                if (!vk->real_draw_done(cur_vk_slot) || !vk->fill_draw_done()) {
+                                    ++vfs.veto_fence;
+                                    return;
+                                }
+                                const auto pchk = vk_slip.pacer.power_gate.evaluate(
+                                    st.live_ac.load(std::memory_order_relaxed),
+                                    st.live_soc_watts.load(std::memory_order_relaxed),
+                                    st.power_sample_ms.load(std::memory_order_relaxed),
+                                    t_sub, st.thermal_guard.load(std::memory_order_relaxed) &&
+                                           thermal_gov.state == overlay_extras::ThermalState::Hot);
+                                if (pchk != slipstream::PowerGate::Ready) {
+                                    ++vfs.veto_power;
+                                    vk_slip.field.reset();
+                                    return;
+                                }
+
+                                const auto ubo = field_res.to_ubo(uint32_t(step_cols), uint32_t(step_rows));
+                                AsyncVk::WarpFill wf{};
+                                static_assert(sizeof(wf) == sizeof(ubo), "WarpFill/WarpUboData size mismatch");
+                                std::memcpy(&wf, &ubo, sizeof(wf));
+                                double fill_gpu = 0.0;
+                                if (vk->present_fill(wf, &fill_gpu)) {
+                                    ++vfs.fills_presented;
+                                    if (field_res.uniform) ++vfs.uniform_fills;
+                                    if (field_res.separate_layers) ++vfs.layer_fills;
+                                    if (field_res.has_hold_mask) ++vfs.hold_mask_fills;
+                                    if (sess_enabled && fill_gpu > 0.0 && vfs.fill_gpu_ms.size() < 20000) {
+                                        vfs.fill_gpu_ms.push_back(fill_gpu);
+                                    }
+                                    vk_slip.fill_in_flight = true;
+                                    vk_slip.fill_submit_ms = t_sub;
+                                    vk_slip.fill_source_dt = dt_src;
+                                    st.last_warp_ms.store(t_sub, std::memory_order_relaxed);
+                                } else {
+                                    ++vfs.fills_failed;
+                                }
+                            };
+                            attempt_vk_fill();
                         }
                         continue;
                     }
@@ -22821,6 +23080,7 @@ int wmain(int argc, wchar_t** argv) {
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Gpu;
     bool flow_catchup = true;
     bool vk_base_tier = false;
+    bool vk_framewarp = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool partition_cut_abort = true;
@@ -23109,6 +23369,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-flow-catchup") flow_catchup = false;
             else if (arg == L"--vk-base-tier") vk_base_tier = true;
             else if (arg == L"--no-vk-base-tier") vk_base_tier = false;
+            else if (arg == L"--vk-framewarp") vk_framewarp = true;
+            else if (arg == L"--no-vk-framewarp") vk_framewarp = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
             else if (arg == L"--no-legacy-bright") { legacy_bright = false; legacy_bright_explicit = false; }
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
@@ -24084,6 +24346,7 @@ int wmain(int argc, wchar_t** argv) {
         st.flow_steps_mode.store(int(flow_steps_mode));
         st.flow_catchup.store(flow_catchup);
         st.vk_base_tier.store(vk_base_tier);
+        st.vk_framewarp.store(vk_framewarp);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
         st.legacy_hud.store(legacy_bright);

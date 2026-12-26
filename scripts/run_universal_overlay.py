@@ -198,6 +198,7 @@ SOURCES = [
     NATIVE_DIR / "vulkan_apex.hpp",
     NATIVE_DIR / "vulkan_apex.cpp",
     NATIVE_DIR / "vk_flow_steps.hpp",
+    NATIVE_DIR / "vk_slipstream.hpp",
     NATIVE_DIR / "vk_apex_proxy.comp",
     NATIVE_DIR / "vk_apex_ion_lift.comp",
     NATIVE_DIR / "vk_apex_flow.comp",
@@ -875,6 +876,8 @@ def main() -> int:
                     help="Measured +-2 GPU catch-up search around 0..2 short steps in Vulkan flow (default: on for Vulkan)")
     ap.add_argument("--vk-base-tier", action=argparse.BooleanOptionalAction, default=None,
                     help="Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (hides 1.4/ip2/tileHeap/extHost; default: off)")
+    ap.add_argument("--vk-framewarp", action=argparse.BooleanOptionalAction, default=None,
+                    help="Experimental zero-history Vulkan Slipstream midpoint Framewarp fed by QCOM v1 flow steps (default: off)")
     ap.add_argument("--legacy-bright", action=argparse.BooleanOptionalAction, default=None,
                     help="Restore r29 White Point Auto HiWp and legacy HUD Guard behavior for A/B comparison (default: off)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
@@ -1343,6 +1346,8 @@ def main() -> int:
         cmd.append("--flow-catchup" if args.flow_catchup else "--no-flow-catchup")
     if args.vk_base_tier is not None:
         cmd.append("--vk-base-tier" if args.vk_base_tier else "--no-vk-base-tier")
+    if args.vk_framewarp is not None:
+        cmd.append("--vk-framewarp" if args.vk_framewarp else "--no-vk-framewarp")
     if args.legacy_bright is not None:
         cmd.append("--legacy-bright" if args.legacy_bright else "--no-legacy-bright")
     if args.sync_thermal_action is not None:
