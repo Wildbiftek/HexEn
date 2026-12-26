@@ -687,21 +687,25 @@ struct ApexRenderer final : AsyncVk {
         if (!queryPool || tickMs <= 0.0) return;
         auto& s = slots[slotIdx];
         if (!s.hasTimestamps) return;
-        uint64_t ts[12]{};
-        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 12u, 12, sizeof(ts), ts, sizeof(uint64_t),
+        auto span = [&](uint64_t a, uint64_t b) -> double {
+            return double((b - a) & tsMask) * tickMs;
+        };
+        uint64_t ts[10]{};
+        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 12u, 10, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            auto span = [&](uint64_t a, uint64_t b) -> double {
-                return double((b - a) & tsMask) * tickMs;
-            };
             const double proxyMs = span(ts[0], ts[1]);
             const double flowMs = s.hasFlowTs ? span(ts[2], ts[3]) : 0.0;
             const double reconMs = span(ts[4], ts[5]);
             const double drawMs = span(ts[6], ts[7]);
             if (s.hasIonLiftTs) lastIonLiftMs.store(span(ts[8], ts[9]), std::memory_order_relaxed);
-            if (s.hasStepTs && direct && direct->flowStepGpuMs.size() < 20000) {
-                direct->flowStepGpuMs.push_back(span(ts[10], ts[11]));
-            }
             if (direct) direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
+        }
+        if (s.hasStepTs && direct && direct->flowStepGpuMs.size() < 20000) {
+            uint64_t stepTs[2]{};
+            if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 12u + 10u, 2, sizeof(stepTs), stepTs,
+                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                direct->flowStepGpuMs.push_back(span(stepTs[0], stepTs[1]));
+            }
         }
         s.hasTimestamps = false;
         s.hasStepTs = false;

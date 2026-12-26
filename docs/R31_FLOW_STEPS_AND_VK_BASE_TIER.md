@@ -64,4 +64,28 @@ Stand in a scene with a crossing character (still camera) and also perform brisk
 ```
 - **Pass rule:** Lighting stays locked onto the moving character during still-camera crossings and fast turns (visible reduction in detachment), with zero HUD drag, cut ghosts, or measurable pacing/watt regression vs `t3_off.json`.
 
-> **Also pending on AC (from `docs/R30_VULKAN_VALIDATION_AND_R29_AUDIT.md` Phase C):** DX12 `1x_640` vs `2x_320_384` snapshot/watts check (Test 1), Sync Hot 60 FPS half-rate watt check (Test 3), live injected Vulkan fault non-freeze eyeball check (Test 4), borderless-vs-FSE stand-down check (Test 5), and optional AC `--sync-overlap` (`>= 52 fresh/s`) re-check.
+> **Also pending on AC (from `docs/R30_VULKAN_VALIDATION_AND_R29_AUDIT.md` Phase C):** DX12 `1x_640` vs `2x_320_384` snapshot/watts check (Test 1), Sync Hot 60 FPS half-rate watt check (Test 3), live injected Vulkan fault non-freeze eyeball check (Test 4), and borderless-vs-FSE stand-down check (Test 5).
+
+---
+
+## 3. Unlocked-AC Automated Validation Addendum (`AC=1, 98-100%, Desktop=Default`)
+
+While awaiting live game runs, all non-game and synthetic-window benchmarks were re-run **unlocked on AC power**:
+
+1. **Bug caught & fixed during AC suite (`native/vulkan_apex.cpp` `harvestTimestamps()`):** Expanding the per-slot query pool from `10` to `12` queries in Step 4 caused `vkGetQueryPoolResults(..., 12, ...)` to return `VK_NOT_READY` whenever `--flow-steps` was OFF (queries `10..11` never written), silently zeroing Vulkan `dxTiming` and `last_ion_lift_gpu_ms()`. Fixed by reading base queries `0..9` independently of step queries `10..11`, and added a `total_gpu_p50 > 0` guard in `tests/vulkan_apex_bench.cpp`.
+2. **R30 Sync Options on Unlocked AC (mirrored `sync_duel`, 4×4 arms, 60 FPS HDR source):**
+   - **`--sync-overlap` (`2x_320_384`) — PASS:** `fresh_hz` **`44.40 [44.20..44.48]` → `54.23 [53.32..54.89] fresh/s`** (`+22.1%`, clears `>= 52.0` gate on all 4 arms; battery had been `48.44`); `p95 age` **`58.35 → 41.78 ms` (`-16.57 ms`)**; `p95 gap` `33.37 → 25.19 ms`; `gap_rms` `8.27 → 6.85 ms` (`-17.2%`); `SoC` `21.91 → 23.23 W`.
+   - **`--sync-cadence` (`1x_384`) — NO-GO ON AC (keep opt-in OFF):** On AC, stock `1x_384` already sustains `53.91 [53.53..54.25] fresh/s` (`gap_rms 5.79 ms`, `p95 age 41.72 ms`), whereas `--sync-cadence` drops to `k=4, m=2` (`30.54 fresh/s`, `gap_rms 5.68 ms` = `-1.9%`, inside spread). Useful on battery/constrained clocks (`-50.9%` on battery), not an AC `1x_384` win.
+3. **Unlocked-AC Re-Benchmarks (Steps 3–6, R30 Apex/ION/Flicker, Overlay Self-Checks — ALL PASS):**
+   - **Step 3 CPU single-thread (`motion_chain_accuracy`):** `640×360` **`0.463 ms/step`** dev / **`0.467 ms/step`** heldout (beats the `0.50 ms` target on AC; battery was `0.540/0.614 ms`); `384×224` **`0.172 ms/step`**.
+   - **Step 4 GPU short steps (`vk_flow_steps_bench`):** `640×360` **`0.174 ms` p50** (`p95 0.191 ms`, `proxyDoneSem` delta **`+0.000 ms`**); `384×224` **`0.146 ms` p50** (`p95 0.164 ms`); `0 / 1,087,680` `(dx, dy, accepted)` mismatches.
+   - **Step 5 GPU catch-up (`vk_flow_catchup_bench`):** `100.0%` on all `dx=0..24` (both grids), flow GPU **`+0.0280 ms`** @ `640` / **`+0.0246 ms`** @ `384`, draw wait **`0.003 ms`** after `0.4 ms` WSI lead.
+   - **Step 6 (`vk_base_tier_check`):** `0 / 921,600` pixel diffs (HDR + SDR) and `0 / 1,344` short-step diffs (emulated on X2-90; real Snapdragon X still untested).
+   - **R30 Vulkan 1.4 Apex & V81 Zero-Copy ION (`bench_dx12_vs_vulkan`):** `HDR 1x_640 vk14_apex_split` **`1.368 ms` p50 / `1.397 ms` p95** (`CpuSub 0.060 ms`, `IdMax 0.00000`); ION lift **`0` input / `0` HTP diffs** (`g_320 0.105 ms`, `g_384 0.155 ms`, `g_640 0.534 ms` GPU vs `0.542 ms` 8-thread CPU; `QNN 6.38 / 8.71 / 21.27 ms`).
+   - **R30 Flicker (`bench_renderer_flicker`) & Live Self-Checks:** DX12/Vulkan `--gpu-antiflicker` **`-79.1%`** (`4.961 → 1.037`); `--verify-vk-selfcheck`, `--verify-vk-recovery`, `--verify-sync-selfcheck` (`worst_rms 0.000405`), and `--verify-sync-sdr` (`worst_rms 0.000260`) all **PASS**.
+4. **Automated Live-Window `2880×1800` 60 FPS HDR Async Trials (`dx11_capture` + real `universal_hexagon_overlay.exe`, `1x_640`, unlocked AC):**
+   - **Mirrored ABBA DX12 (`--no-framewarp`) vs Vulkan (`stress=19` 2-layer parallax):** Vulkan delivered **`42.9 | 43.0` vs `41.3 | 41.5` fresh/s** (`+3.7%`, zero spread overlap), tighter `p95 age` (**`57.0 | 56.4 ms` vs `59.4 | 68.8 ms`**), identical `58.5 FPS` / `19.6 ms` gap95, `SoC 27.06 | 27.40 W` vs `26.29 | 27.37 W`, and `0` Vulkan faults.
+   - **Live `--flow-steps record`:** `step_accept_rate = 99.9%`, `chain_color_ok_rate = 99.3%` (`stress=19`) and `100.0%` (`stress=14`), `0` missing steps across `1,051` WGC frames (`stepGPU 0.566–0.627 ms` at `1.6 W` idle GPU DVFS clock).
+   - **Live `--flow-steps gpu --flow-catchup` vs OFF:** On `stress=14` (still-camera moving local patch), multilayer activation jumped from **`0 / 1,059 (0.0%)` → `1,047 / 1,049 (99.8%)`** (`100.0%` color-OK, `4,693` catch-up tiles); on `stress=19`, **`56,511` catch-up tiles** with **`99.0%` (`1,041/1,051`) already ready at draw time** (zero wait) and flat SoC power (`27.92 → 27.87 W`).
+   - **Live `--vk-base-tier --flow-steps gpu --flow-catchup` (`stress=19`):** Ran cleanly end-to-end (`58.0 FPS`, `40.7 fresh/s`, `age95 56.9 ms`, `99.9%` accept, `99.3%` color-OK, `46,975` catch-up tiles, `99.5%` already ready, `0` faults). Real-game Clair Obscur runs in Section 2 remain required for final visual & GPU-contention sign-off.
+

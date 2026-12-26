@@ -367,6 +367,8 @@ int main() {
                     throw std::runtime_error("Active edit did not affect output!");
                 if (r.box_proxy_mean < 0.1 || r.box_proxy_mean > 1.5)
                     throw std::runtime_error("Proxy UMA/ION output out of expected range!");
+                if (r.total_gpu_p50 <= 0.0 || r.recon_gpu_p50 <= 0.0)
+                    throw std::runtime_error("GPU timestamp harvesting returned zero!");
             }
         }
         DestroyWindow(hwnd);
