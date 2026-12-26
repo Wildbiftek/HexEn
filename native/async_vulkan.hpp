@@ -36,6 +36,7 @@ struct AsyncVk {
         bool flowSteps=false;   // Step 4: QCOM v1 GPU short-step matcher
         bool flowCatchup=false; // Step 5: Measured +-2 GPU catch-up search
         bool vkBaseTier=false;  // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier
+        bool vkFramewarp=false; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -183,6 +184,22 @@ struct AsyncVk {
     virtual bool flow_steps_gpu_active() const { return false; }
     virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/) const { return {}; }
     virtual void reset_flow_steps() {}
+
+    // Optional Zero-History Vulkan Slipstream Framewarp (--vk-framewarp, off by default).
+    struct alignas(16) WarpFill {
+        uint32_t shifts[16] = {};
+        uint32_t warp_mask = 0;
+        uint32_t step_cols = 0;
+        uint32_t step_rows = 0;
+        uint32_t hold_enabled = 0;
+        uint32_t hold_bits[128] = {};
+    };
+    virtual bool framewarp_active() const { return false; }
+    virtual bool real_draw_done(int /*capture_slot*/ = -1) const { return true; }
+    virtual bool fill_draw_done() const { return true; }
+    virtual double last_real_draw_gpu_ms() const { return 0.0; }
+    virtual double last_fill_gpu_ms() const { return 0.0; }
+    virtual bool present_fill(const WarpFill& /*fill*/, double* /*out_fill_gpu_ms*/ = nullptr) { return false; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK
