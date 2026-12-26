@@ -23133,7 +23133,8 @@ int wmain(int argc, wchar_t** argv) {
     bool elastic_sync = true;
     bool force_elastic_sync = false;
     bool pass1_slipstream = false;
-    bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_compute_flow = true, dx12_render_pass = true, dx12_defer_join = false, dx12_wide_refine = false;
+    bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
+    bool dx12_compute_flow = true, dx12_render_pass = true, dx12_defer_join = false;
     int slip_mode=0;
     bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
     bool soc_governor=false, warp_reserve=false, ground=false, warp_cubic=false;

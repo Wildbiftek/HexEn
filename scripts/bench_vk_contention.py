@@ -31,12 +31,14 @@ def _desktop_lock_label() -> str:
     try:
         import ctypes
         u = ctypes.windll.user32
+        hd = u.OpenInputDesktop(0, False, 1)
+        if hd == 0:
+            return "locked"
+        u.CloseDesktop(hd)
         hw = u.GetForegroundWindow()
         buf = ctypes.create_unicode_buffer(256)
         u.GetWindowTextW(hw, buf, 256)
-        if "Lock Screen" in buf.value or hw == 0:
-            return "locked"
-        return f"unlocked ({buf.value})"
+        return f"unlocked ({buf.value})" if buf.value else "unlocked"
     except Exception:
         return "unknown"
 

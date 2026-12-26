@@ -198,7 +198,43 @@ Offscreen mirrored-ABBA exploration (`tests/vk_apex_contention_bench.cpp` + `scr
      - `HDR 1x_640` Split: `1.211 -> 1.164 ms` (`TotGPU95: 1.559 -> 1.506 ms`, `-4.9%` on normal ABBA)
      - `HDR 1x_640` Full-GMEM: **`1.657 -> 1.425 ms` (`-0.232 ms / -14.0%`!)**
      - `SDR 1x_640` Split: `1.321 -> 1.269 ms`; `HDR 2x_320_384` Split: `1.175 -> 1.122 ms`.
-   - *Live unlocked real-game Mode-8 validation (`--vk-high`, `--vk-adaptive-contention`, and `--vk-piggyback-proxy`) remains required before promoting any opt-in flag on by default.*
+
+### E. Live Unlocked Mode-8 Validation: Optimized DX12 Overlap vs Vulkan 1.4 Apex (`unlocked, AC`)
+
+Measured **unlocked, AC** on the real shipping `universal_hexagon_overlay.exe` (`2880×1800` 60 FPS HDR x64 DX11 borderless stand-in, real Hexagon V81 `1x_640` Preset B, real SoC/GPU/NPU power rails, mirrored ABBA ×2, `scripts/bench_live_vulkan_dx12.py`), comparing both our new **DX12 Overlap D3D12 best-practice optimizations** (native `ID3D12GraphicsCommandList4::BeginRenderPass(DISCARD)` on Adreno TBDR Tier 1, Direct-queue compute motion flow `csFlow` replacing the graphics RTV flow pass, persistent cached swapchain RTVs, batched `ResourceBarrier` arrays, `D3D12_ROOT_SIGNATURE_FLAG_DENY_*`, `CREATE_NOT_ZEROED`, and in-memory shader bytecode cache — verified bit-exact `0` diffs in `tests/dx12_replay.cpp`) and the **Vulkan 1.4 Apex contention flags** (`--vk-high`, `--vk-adaptive-contention`, `--vk-piggyback-proxy`):
+
+1. **DX12 Overlap Offscreen Hardware-Timestamped ABBA (`tests/dx12_overlap_bench.cpp`, `unlocked, AC`, 100% rival `dx12-gfx`):**
+   - Adreno X2-90 reports `RenderPassesTier = 1` (`list4_active = true`).
+   - `csFlow` + `BeginRenderPass` + cached RTVs + batched barriers cuts `1x_640` DX12 GPU draw time (`Drw50`) from `1.837 / 1.905 ms` -> **`1.730 / 1.755 ms` (`-0.107 to -0.150 ms`/frame, nearly halving flow cost from `0.266–0.320 ms` to `0.159–0.170 ms`)** and cuts CPU record+submit time **`-26.8%`** (`322.0 -> 235.8 µs`).
+   - Adding opt-in `--dx12-host-grid --dx12-defer-join` reaches `Drw50 = 1.702 / 1.723 ms` (`-7.3%` to `-9.6%`) and `SubUs = 209.1 µs` (`-35.1%`).
+
+2. **Live Mode-8 Unloaded (`2880×1800` 60 FPS HDR `1x_640`, mirrored ×2, `unlocked, AC`):**
+
+| Arm | DispFPS | Fresh/s | Gap p95 | Age p95 | ProdCPU | ION Lift | SoC W | GPU W | Policy Tiers / Piggy |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `dx12_legacy` (`--no-dx12-compute-flow --no-dx12-render-pass`) | `56.97` | `40.55` | `19.31 ms` | `53.69 ms` | `2.58 ms` | `0.0%` | `22.99 W` | `0.75 W` | — |
+| `dx12_opt` (shipping default: `BeginRenderPass` + `csFlow`) | `56.75` | `40.34` | `19.41 ms` | `54.08 ms` | `2.65 ms` | `0.0%` | **`22.89 W`** | **`0.73 W`** | — |
+| `vk_default` (shipping Vulkan + TP L1 reconstruct) | `56.20` | `41.87` | `18.84 ms` | `56.43 ms` | **`1.77 ms`** | **`99.7%`** | `25.42 W` | `0.95 W` | — |
+| `vk_high_adapt` (`--vk-high --vk-adaptive-contention`) | `56.07` | `41.89` | **`18.81 ms`** | `56.54 ms` | `1.97 ms` | **`99.7%`** | `25.27 W` | `0.93 W` | **`T907/0/0` (`0` false triggers)** |
+| `vk_gmem_high` (`--vk-piggyback-proxy --vk-high`) | `56.28` | **`41.97`** | `19.04 ms` | `71.81 ms` | `1.84 ms` | **`99.7%`** | `24.97 W` | `0.86 W` | `Piggy=912` |
+
+3. **Live Mode-8 Heavy 100% 3D DX12 Contention — Warmed-Up Mirrored Duel (`2880×1800` 60 FPS HDR `1x_640`, 5 s warmup + mirrored ×2, `unlocked, AC`):**
+
+| Arm | DispFPS (r0 / r1) | Fresh/s | Gap p95 | Age p95 | ProdCPU | ION % | Rival 3D b/s | SoC W | GPU W | Policy Tiers / Piggy |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `dx12_legacy` (`--no-dx12-compute-flow --no-dx12-render-pass`) | `35.00` (`32.43 / 37.56`) | `24.65` | **`76.44 ms`** | `196.43 ms` | `2.24 ms` | `0.0%` | `56.82` | `52.81 W` | `32.20 W` | — |
+| **`dx12_opt` (shipping default: `BeginRenderPass` + `csFlow`)** | **`36.83`** (`38.01 / 35.66`) | **`25.32`** | `84.94 ms` | `185.99 ms` | **`1.69 ms`** | `0.0%` | `56.74` | `53.11 W` | `32.26 W` | — |
+| `dx12_opt_dj` (`+ --dx12-defer-join --dx12-host-grid`) | `35.29` (`35.52 / 35.06`) | `24.54` | `87.22 ms` | `188.12 ms` | `2.12 ms` | `0.0%` | `56.83` | **`52.76 W`** | `31.72 W` | — |
+| **`vk_adapt` (`--vk-adaptive-contention`, MEDIUM prio)** | `35.38` (`34.69 / 36.07`) | `24.42` | `78.18 ms` | **`164.79 ms`** | `1.92 ms` | `2.0%` | `56.64` | `53.60 W` | `31.89 W` | **`T10/0/560 P560`** |
+| `vk_high_adapt` (`--vk-high --vk-adaptive-contention`) | `32.86` (`33.65 / 32.07`) | `22.79` | `83.50 ms` | `192.55 ms` | `2.48 ms` | `3.5%` | `56.71` | `53.02 W` | **`31.61 W`** | `T17/0/513 P513` |
+
+*(In the broader 7-arm un-warmed Mode-8 sweep, `vk_default` averaged `31.52 FPS / 22.53 fresh/s / 80.18 ms Gap95 / 185.26 ms Age95`, `vk_high` alone regressed to `29.88 FPS / 96.93 ms Gap95 / 199.56 ms Age95`, and `vk_gmem_high` averaged `31.95 FPS / 22.10 fresh/s / 212.90 ms Age95`.)*
+
+**Key live Mode-8 findings:**
+- **Shipping `dx12_opt` (`BeginRenderPass` + `csFlow` + cached RTVs + batched barriers)** delivered the highest contended Display FPS (**`36.83 FPS`, `+5.2%`**) and Fresh/s (**`25.32/s`, `+2.7%`**), cut producer CPU **`-24.6%`** (`2.24 -> 1.69 ms`), trimmed correction age **`-10.4 ms`**, and kept unloaded SoC power **`-2.5 W` lower than Vulkan** (`22.89 W` vs `25.42 W`).
+- **`--vk-adaptive-contention` (WITHOUT `--vk-high`) is the standout Vulkan optimization:** zero false triggers unloaded (`T907/0/0`, `99.7%` Zero-Copy ION Lift, `56.5 ms` Age95), while under 100% 3D contention it engages Tier 2 in 5 frames to boost Vulkan from `31.52 -> 35.38 FPS (+12.2%)`, `22.53 -> 24.42 fresh/s (+8.4%)`, and achieve the **lowest correction age of any backend (`164.79 ms`, `-21.2 ms` fresher than `dx12_opt`)** with tighter display gaps (`78.18 ms` vs `84.94 ms`).
+- **Live-DWM Discovery on `--vk-high`:** Although `VK_QUEUE_GLOBAL_PRIORITY_HIGH (512)` boosted offscreen Vulkan throughput `+13–20%`, in live Mode-8 it **regressed** both `vk_default` (`31.52 -> 29.88 FPS`, `Gap95 80.2 -> 96.9 ms`) and `vk_adapt` (`35.38 -> 32.86 FPS`, `Age95 164.8 -> 192.6 ms`) because a high-priority overlay queue contends with `dwm.exe`'s own Node-0 desktop composition queue. Keep `--vk-high` strictly opt-in diagnostic and **do not promote** it.
+- *Live real-game Mode-8 validation (e.g. Clair Obscur) remains the gate before promoting `--vk-adaptive-contention` on by default or changing the `Auto` renderer from DX12 Overlap.*
 
 ---
 
@@ -225,7 +261,7 @@ Vulkan 1.4 Apex + Zero-Copy ION Lift is compiled directly into `universal_hexago
 .\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --vk-piggyback-proxy --preset 1x_640
 
 # Optional Contended-Throughput flags (opt-in, OFF by default):
-#   --vk-high                : VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME)
-#   --vk-adaptive-contention : Two-tier Oryon NEON ION-lift offload + zero-rebuild Dynamic Single-Submit
-.\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --vk-high --vk-adaptive-contention --preset 1x_640
+#   --vk-adaptive-contention : Two-tier Oryon NEON ION-lift offload + zero-rebuild Dynamic Single-Submit (recommended for heavy 3D games)
+#   --vk-high                : VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, diagnostic only; hurts live DWM pacing on Node 0)
+.\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --vk-adaptive-contention --preset 1x_640
 ```
