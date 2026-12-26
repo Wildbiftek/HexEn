@@ -287,6 +287,141 @@ ArmResult run_arm(HWND hwnd, ID3D11Device* d3d11, const char* name,
     return res;
 }
 
+void verify_direct_wgc_import(HWND hwnd, ID3D11Device* d3d11, bool hdr) {
+    const int fullW = 1408, fullH = 800;
+    const int cx = 64, cy = 40;
+    const int w = 1280, h = 720;
+    const int g1w = 0, g1h = 0, g2w = 640, g2h = 360;
+    const size_t bpp = hdr ? 8u : 4u;
+
+    std::vector<uint8_t> initBytes(size_t(fullW) * size_t(fullH) * bpp);
+    for (int y = 0; y < fullH; ++y) {
+        for (int x = 0; x < fullW; ++x) {
+            float r = 0.12f + 0.70f * float(x) / float(fullW);
+            float g = 0.18f + 0.52f * float(y) / float(fullH);
+            float b = 0.25f + 0.40f * (((x / 24 + y / 24) & 1) ? 1.0f : 0.0f);
+            if (hdr) {
+                auto* dst = reinterpret_cast<uint16_t*>(initBytes.data() + (size_t(y) * size_t(fullW) + size_t(x)) * 8u);
+                dst[0] = f32_to_f16(r * 2.0f);
+                dst[1] = f32_to_f16(g * 2.0f);
+                dst[2] = f32_to_f16(b * 2.0f);
+                dst[3] = f32_to_f16(1.0f);
+            } else {
+                auto* dst = initBytes.data() + (size_t(y) * size_t(fullW) + size_t(x)) * 4u;
+                dst[0] = uint8_t(std::clamp(b * 255.0f, 0.0f, 255.0f));
+                dst[1] = uint8_t(std::clamp(g * 255.0f, 0.0f, 255.0f));
+                dst[2] = uint8_t(std::clamp(r * 255.0f, 0.0f, 255.0f));
+                dst[3] = 255;
+            }
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = UINT(fullW); td.Height = UINT(fullH);
+    td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    D3D11_SUBRESOURCE_DATA sd{initBytes.data(), UINT(fullW * bpp), 0};
+    ComPtr<ID3D11Texture2D> sharedTex;
+    if (FAILED(d3d11->CreateTexture2D(&td, &sd, &sharedTex)))
+        throw std::runtime_error("CreateTexture2D(SHARED_NTHANDLE) failed");
+
+    const size_t cells = size_t(g2w) * size_t(g2h);
+    std::vector<uint16_t> guideF16(cells * 4, f32_to_f16(0.5f)), zeroEditF16(cells * 4, 0);
+
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = hdr;
+    cfg.use_qcom_box = true;
+    cfg.use_tile_memory = true;
+    cfg.single_submit = false;
+    cfg.use_fifo_latest = true;
+    cfg.use_host_image_copy = true;
+    cfg.skip_ready_sem = true;
+
+    AsyncVk::Frame f{};
+    f.width = w; f.height = h; f.outWidth = w; f.outHeight = h;
+    f.action = 7; f.hdr = hdr ? 1 : 0; f.white = hdr ? 2.0f : 1.0f;
+    f.gain = 1.0f; f.age = 1.0f; f.lock = 1; f.regional = 2 | 4 | 8;
+    f.firstW = g1w; f.firstH = g1h; f.gridW = g2w; f.gridH = g2h;
+    AsyncVk::Trial tr{};
+
+    // Reference: copy path (direct == nullptr)
+    auto vkCopy = hexen::vk_apex::make_vulkan_apex(
+        hwnd, d3d11, w, h, g1w, g1h, g2w, g2h, cfg, /*verify=*/true, /*lane=*/2,
+        nullptr, nullptr, tr, nullptr);
+    vkCopy->inputWhite = f.white;
+    int copySlot = vkCopy->capture(sharedTex.Get(), cx, cy, nullptr, {});
+    vkCopy->render(f, guideF16.data(), zeroEditF16.data(), 1);
+    vkCopy->present(nullptr, {}, {}, nullptr, false);
+    const void* copyOutPtr = vkCopy->checked_output();
+    if (!copyOutPtr) throw std::runtime_error("verify_direct_wgc: missing copy output");
+    std::vector<uint8_t> copyOut(size_t(w) * size_t(h) * bpp);
+    std::memcpy(copyOut.data(), copyOutPtr, copyOut.size());
+    vkCopy->drain();
+    const void* copyPrxPtr = vkCopy->completed(copySlot);
+    if (!copyPrxPtr) throw std::runtime_error("verify_direct_wgc: missing copy proxy");
+    std::vector<uint16_t> copyPrx(cells * 4);
+    std::memcpy(copyPrx.data(), copyPrxPtr, copyPrx.size() * 2);
+    vkCopy.reset();
+
+    // Direct zero-copy WGC import path (direct != nullptr + hold() lease lifecycle)
+    AsyncVk::DirectStats ds{};
+    auto vkDir = hexen::vk_apex::make_vulkan_apex(
+        hwnd, d3d11, w, h, g1w, g1h, g2w, g2h, cfg, /*verify=*/true, /*lane=*/2,
+        nullptr, &ds, tr, nullptr);
+    vkDir->inputWhite = f.white;
+    int releasedCount = 0;
+    int dirSlot = -1;
+    std::vector<uint8_t> dirOut(size_t(w) * size_t(h) * bpp);
+    for (int iter = 0; iter < 3; ++iter) {
+        dirSlot = vkDir->capture(sharedTex.Get(), cx, cy, nullptr, {});
+        vkDir->render(f, guideF16.data(), zeroEditF16.data(), uint64_t(1 + iter));
+        vkDir->hold([&]() { ++releasedCount; }, 3u);
+        vkDir->present(nullptr, {}, {}, nullptr, false);
+        if (iter == 2) {
+            const void* p = vkDir->checked_output();
+            if (!p) throw std::runtime_error("verify_direct_wgc: missing direct output");
+            std::memcpy(dirOut.data(), p, dirOut.size());
+        }
+    }
+    vkDir->drain();
+    const void* dirPrxPtr = vkDir->completed(dirSlot);
+    if (!dirPrxPtr) throw std::runtime_error("verify_direct_wgc: missing direct proxy");
+    std::vector<uint16_t> dirPrx(cells * 4);
+    std::memcpy(dirPrx.data(), dirPrxPtr, dirPrx.size() * 2);
+    vkDir.reset();
+
+    double maxOutErr = 0.0, maxPrxErr = 0.0;
+    for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+        if (hdr) {
+            const auto* a = reinterpret_cast<const uint16_t*>(dirOut.data()) + i * 4;
+            const auto* b = reinterpret_cast<const uint16_t*>(copyOut.data()) + i * 4;
+            for (int c = 0; c < 3; ++c)
+                maxOutErr = std::max(maxOutErr, std::fabs(double(f16_to_f32(a[c])) - double(f16_to_f32(b[c]))));
+        } else {
+            const auto* a = dirOut.data() + i * 4;
+            const auto* b = copyOut.data() + i * 4;
+            for (int c = 0; c < 3; ++c)
+                maxOutErr = std::max(maxOutErr, std::fabs(double(a[c]) - double(b[c])) / 255.0);
+        }
+    }
+    for (size_t i = 0; i < cells * 4; i += 4) {
+        for (int c = 0; c < 3; ++c)
+            maxPrxErr = std::max(maxPrxErr, std::fabs(double(f16_to_f32(dirPrx[i + c])) - double(f16_to_f32(copyPrx[i + c]))));
+    }
+    std::printf("[direct-wgc %s crop=%d,%d] imports=%llu sem_skipped=%llu released=%d/%llu maxOutErr=%.6f maxPrxErr=%.6f\n",
+                hdr ? "HDR" : "SDR", cx, cy,
+                (unsigned long long)ds.imports, (unsigned long long)ds.semSkipped,
+                releasedCount, (unsigned long long)ds.released, maxOutErr, maxPrxErr);
+    if (releasedCount != 3) throw std::runtime_error("Direct WGC lease leak detected!");
+    if (hdr && ds.imports != 1) throw std::runtime_error("HDR direct WGC import was not used!");
+    if (maxOutErr > (hdr ? 0.002 : 0.005) || maxPrxErr > 0.005)
+        throw std::runtime_error("Direct WGC output/proxy parity mismatch vs copy path!");
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +506,8 @@ int main() {
                     throw std::runtime_error("GPU timestamp harvesting returned zero!");
             }
         }
+        verify_direct_wgc_import(hwnd, d3d11.Get(), true);
+        verify_direct_wgc_import(hwnd, d3d11.Get(), false);
         DestroyWindow(hwnd);
         std::printf("\nALL VULKAN 1.4 APEX BENCHMARK & PARITY CHECKS PASSED.\n");
         return 0;

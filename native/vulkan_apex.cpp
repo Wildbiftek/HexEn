@@ -258,11 +258,54 @@ struct ApexRenderer final : AsyncVk {
     hexen::vk_ion::SlotToken pickedIonToken{};
     std::atomic<double> lastIonLiftMs{0.0};
 
+    // Direct zero-copy WGC D3D11 -> Vulkan import cache & lease retirement (eliminates 41.5 MiB
+    // Node-0 CopySubresourceRegion on live Window WGC HDR/SDR surfaces; falls back cleanly to
+    // s.srcImg copy when a texture lacks SHARED_NTHANDLE or direct import is unavailable).
+    struct WgcExport final : IUnknown {
+        std::atomic<ULONG> refs{1};
+        NtHandle handle;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const auto count = --refs;
+            if (!count) delete this;
+            return count;
+        }
+    };
+    struct WgcImport {
+        ImageObj img;
+        ComPtr<WgcExport> token;
+        uint32_t w = 0, h = 0;
+    };
+    std::array<WgcImport, 4> wgcImports{};
+    struct WgcLease {
+        int slot = -1;
+        uint64_t proxyTicket = 0;
+        VkImage image = VK_NULL_HANDLE;
+        bool drawSubmitted = false;
+        std::function<void()> close;
+    };
+    std::deque<WgcLease> wgcLeases;
+    unsigned wgcCredits = 1;
+    bool directWgcUnsupported = false;
+    bool directWgcSmallPool = false;
+
     struct Slot {
         // WGC source image (either shared D3D12->Vulkan copy slot OR direct WGC import)
         ComPtr<ID3D12Resource> d3d12Src;
         ComPtr<ID3D11Texture2D> d3d11Src;
         ImageObj srcImg;
+        VkImage activeSrcImage = VK_NULL_HANDLE;
+        VkImageView activeSrcView = VK_NULL_HANDLE;
+        int originX = 0, originY = 0;
+        bool usingDirectWgc = false;
         ImageObj compactImg; // GMEM tile heap when single_submit, UBWC device_local when split_submit
         ImageObj flowImg;    // Always GMEM tile heap when tile_memory_heap active!
         ImageObj guideImg;   // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
@@ -656,6 +699,216 @@ struct ApexRenderer final : AsyncVk {
         ivci.format = importFmt;
         ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vk_check(vkCreateImageView(dev, &ivci, nullptr, &s.srcImg.view), "vkCreateImageView(external)");
+        s.activeSrcImage = s.srcImg.image;
+        s.activeSrcView = s.srcImg.view;
+        s.originX = 0;
+        s.originY = 0;
+        s.usingDirectWgc = false;
+    }
+
+    bool importWgcImage(WgcImport& dst, HANDLE ntHandle, uint32_t w, uint32_t h) {
+        constexpr VkExternalMemoryHandleTypeFlagBits kWgcKind = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        const VkFormat importFmt = cfg.hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+
+        VkMemoryWin32HandlePropertiesKHR hprops{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+        if (vkGetMemoryWin32HandlePropertiesKHR(dev, kWgcKind, ntHandle, &hprops) != VK_SUCCESS || !hprops.memoryTypeBits) {
+            return false;
+        }
+
+        VkExternalMemoryImageCreateInfo emici{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        emici.handleTypes = kWgcKind;
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emici};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = importFmt;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ici.sharingMode = (hasDedicatedCompute && !cfg.single_submit) ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        uint32_t fams[2] = {gfxFamily, computeFamily};
+        if (ici.sharingMode == VK_SHARING_MODE_CONCURRENT) {
+            ici.queueFamilyIndexCount = 2;
+            ici.pQueueFamilyIndices = fams;
+        }
+        ImageObj img{};
+        if (vkCreateImage(dev, &ici, nullptr, &img.image) != VK_SUCCESS) return false;
+
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(dev, img.image, &mr);
+        uint32_t mt = findMemType(mr.memoryTypeBits & hprops.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mr.memoryTypeBits & hprops.memoryTypeBits, 0);
+        if (mt == UINT32_MAX) {
+            destroyImage(img);
+            return false;
+        }
+
+        VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dai.image = img.image;
+        VkImportMemoryWin32HandleInfoKHR imi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dai};
+        imi.handleType = kWgcKind;
+        imi.handle = ntHandle;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imi};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+        if (vkAllocateMemory(dev, &mai, nullptr, &img.mem) != VK_SUCCESS ||
+            vkBindImageMemory(dev, img.image, img.mem, 0) != VK_SUCCESS) {
+            destroyImage(img);
+            return false;
+        }
+        img.external = true;
+
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = img.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = importFmt;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(dev, &ivci, nullptr, &img.view) != VK_SUCCESS) {
+            destroyImage(img);
+            return false;
+        }
+        dst.img = img;
+        dst.w = w;
+        dst.h = h;
+        return true;
+    }
+
+    void retireLeases(bool all, int forceSlot = -1, size_t maxKeep = SIZE_MAX) {
+        const size_t limit = (maxKeep == SIZE_MAX) ? size_t(wgcCredits) : maxKeep;
+        while (!wgcLeases.empty()) {
+            const auto& front = wgcLeases.front();
+            if (!all && !front.drawSubmitted && forceSlot != front.slot && wgcLeases.size() <= limit) break;
+            VkFence f = (front.slot >= 0 && front.slot < 3) ? slots[front.slot].drawFence : VK_NULL_HANDLE;
+            bool drawDone = all || (front.drawSubmitted && (!f || vkGetFenceStatus(dev, f) == VK_SUCCESS));
+            bool proxyDone = all;
+            if (!proxyDone) {
+                if (front.proxyTicket > 0) {
+                    uint64_t val = 0;
+                    proxyDone = (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) == VK_SUCCESS && val >= front.proxyTicket);
+                } else {
+                    proxyDone = true;
+                }
+            }
+            if (!drawDone || !proxyDone) {
+                const bool mustWait = all || (wgcLeases.size() > limit) || (forceSlot >= 0 && front.slot == forceSlot);
+                if (!mustWait) break;
+                const double t0 = nowMs();
+                if (!drawDone && front.drawSubmitted && f) {
+                    VkResult lastRes = VK_SUCCESS;
+                    hexen::resilience::VkFenceStallConfig stallCfg{};
+                    stallCfg.step_timeout_ns = stallStepNs > 0 ? stallStepNs : 100000000ull;
+                    stallCfg.hide_after_ms = stallHideMs > 0.0 ? stallHideMs : 250.0;
+                    stallCfg.fault_after_ms = stallFaultMs > 0.0 ? stallFaultMs : 2000.0;
+                    double stalledMs = 0.0;
+                    const auto wo = hexen::resilience::wait_fence_with_stall_policy(
+                        [&](uint64_t stepNs) -> int {
+                            lastRes = vkWaitForFences(dev, 1, &f, VK_TRUE, stepNs);
+                            if (lastRes == VK_SUCCESS) return 0;
+                            if (lastRes == VK_TIMEOUT) return 1;
+                            return -1;
+                        },
+                        [this]() { return nowMs(); },
+                        [&](bool hide) { if (stallCallback) stallCallback(hide); },
+                        [&]() { return stopRequested ? stopRequested() : false; },
+                        stallCfg, &stalledMs);
+                    if (wo == hexen::resilience::VkFenceWaitOutcome::StalledTimeout) {
+                        if (direct) ++direct->timedOut;
+                        throw std::runtime_error("WGC lease draw wait stalled > 2000ms (VK_TIMEOUT)");
+                    }
+                    if (wo == hexen::resilience::VkFenceWaitOutcome::DeviceError) {
+                        vk_check(lastRes, "WGC lease draw wait");
+                    }
+                    if (wo == hexen::resilience::VkFenceWaitOutcome::Aborted) break;
+                }
+                if (!proxyDone && front.proxyTicket > 0) {
+                    uint64_t pt = front.proxyTicket;
+                    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
+                    vk_check(vkWaitSemaphores(dev, &wi, 2000000000ull), "WGC lease proxy wait");
+                }
+                if (direct) {
+                    direct->waitMs += nowMs() - t0;
+                    ++direct->waits;
+                }
+            }
+            auto fn = std::move(wgcLeases.front().close);
+            wgcLeases.pop_front();
+            if (fn) fn();
+            if (direct) ++direct->released;
+        }
+    }
+
+    bool tryBindWgc(ID3D11Texture2D* tex, Slot& s, int cx, int cy) {
+        if (!direct || directWgcUnsupported || directWgcSmallPool || !tex) return false;
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        const DXGI_FORMAT wantFmt = cfg.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (cx < 0 || cy < 0 || uint64_t(cx) + width > d.Width || uint64_t(cy) + height > d.Height ||
+            d.ArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1 || d.Format != wantFmt ||
+            !(d.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) ||
+            (d.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) {
+            return false;
+        }
+        static constexpr GUID kWgcKey{0xd08214db, 0x976e, 0x4faf, {0xb9, 0x84, 0x20, 0x72, 0x2f, 0xfe, 0x06, 0xc9}};
+        ComPtr<WgcExport> token;
+        UINT sz = sizeof(WgcExport*);
+        const HRESULT ghr = tex->GetPrivateData(kWgcKey, &sz, token.GetAddressOf());
+        if (ghr == DXGI_ERROR_NOT_FOUND) {
+            ComPtr<IDXGIResource1> dxr;
+            if (FAILED(tex->QueryInterface(IID_PPV_ARGS(&dxr)))) return false;
+            token.Attach(new WgcExport);
+            if (FAILED(dxr->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &token->handle.value)) ||
+                !token->handle.value) {
+                return false;
+            }
+            if (FAILED(tex->SetPrivateDataInterface(kWgcKey, token.Get()))) return false;
+        } else if (FAILED(ghr) || !token || !token->handle.value) {
+            return false;
+        }
+
+        WgcImport* found = nullptr;
+        for (auto& wi : wgcImports) {
+            if (wi.token.Get() == token.Get() && wi.w == d.Width && wi.h == d.Height && wi.img.image) {
+                found = &wi;
+                break;
+            }
+        }
+        if (!found) {
+            for (auto& wi : wgcImports) {
+                if (!wi.token) { found = &wi; break; }
+            }
+            if (!found) {
+                // WGC recreated its capture pool: drain before releasing old pool imports.
+                drain();
+                for (auto& wi : wgcImports) {
+                    destroyImage(wi.img);
+                    wi.token.Reset();
+                    wi.w = wi.h = 0;
+                }
+                found = &wgcImports[0];
+            }
+            if (!importWgcImage(*found, token->handle.value, d.Width, d.Height)) {
+                directWgcUnsupported = true;
+                return false;
+            }
+            found->token = token;
+            if (direct) ++direct->imports;
+        }
+
+        // Guard against reusing an image still referenced by an unretired GPU lease.
+        for (const auto& lease : wgcLeases) {
+            if (lease.image == found->img.image) {
+                retireLeases(true, -1);
+                break;
+            }
+        }
+        s.activeSrcImage = found->img.image;
+        s.activeSrcView = found->img.view;
+        s.originX = cx;
+        s.originY = cy;
+        s.usingDirectWgc = true;
+        return true;
     }
 
     void uploadGridHost(ImageObj& dst, const void* srcData) {
@@ -728,7 +981,7 @@ struct ApexRenderer final : AsyncVk {
         barriers[bc].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         barriers[bc].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
         barriers[bc].dstQueueFamilyIndex = queueFamily;
-        barriers[bc].image = s.srcImg.image;
+        barriers[bc].image = s.activeSrcImage ? s.activeSrcImage : s.srcImg.image;
         barriers[bc].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         s.srcImg.initialized = true;
         ++bc;
@@ -752,7 +1005,7 @@ struct ApexRenderer final : AsyncVk {
         vkCmdPipelineBarrier2(cmd, &dep);
 
         // Push descriptors (zero descriptor pool / zero vkUpdateDescriptorSets!)
-        VkDescriptorImageInfo srcInfo{boxSampler, s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo srcInfo{boxSampler, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo umaInfo{s.umaProxy.buf, 0, VK_WHOLE_SIZE};
 
@@ -1000,7 +1253,7 @@ struct ApexRenderer final : AsyncVk {
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-        VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1867,6 +2120,10 @@ struct ApexRenderer final : AsyncVk {
             clear_ion_lift();
             destroyBuffer(flowStatsBuf);
             destroyBuffer(verifyReadback);
+            for (auto& wi : wgcImports) {
+                destroyImage(wi.img);
+                wi.token.Reset();
+            }
             for (auto& s : slots) {
                 if (s.leaseRelease) s.leaseRelease();
                 destroyImage(s.srcImg);
@@ -1916,21 +2173,38 @@ struct ApexRenderer final : AsyncVk {
     }
 
     // AsyncVk interface
-    bool beforeCapture() override { return true; }
+    bool beforeCapture() override {
+        if (dev) retireLeases(false, -1);
+        return true;
+    }
 
-    void hold(std::function<void()> release, unsigned) override {
-        // capture() already executed CopySubresourceRegion(d3d11Src, tex) + Signal + Flush()
-        // on WGC's own D3D11 immediate context, so the WGC frame texture is strictly read-ordered
-        // before WGC can ever reuse it. Releasing immediately avoids starving the 2-3 frame WGC pool!
-        if (release) {
+    void hold(std::function<void()> release, unsigned poolSize) override {
+        if (!release) return;
+        const auto& s = slots[curSlot];
+        if (!direct || !s.usingDirectWgc || poolSize < 2) {
+            // Copy path already executed CopySubresourceRegion(d3d11Src, tex) + Signal + Flush()
+            // on WGC's D3D11 immediate context, so the WGC frame can return immediately.
             release();
             if (direct) ++direct->released;
+            return;
         }
+        if (poolSize < 3) {
+            // A 2-buffer WGC pool allows only 1 lease in flight, which forces synchronous depth-1
+            // drawFence waits under heavy 3D GPU contention; switch future frames to copy fallback.
+            directWgcSmallPool = true;
+        }
+        wgcCredits = std::max(1u, poolSize - 1u);
+        // Retire oldest prior lease(s) BEFORE pushing the new one so at least one WGC pool
+        // buffer stays free for the next FrameArrived, while never retiring the new unsubmitted slot.
+        retireLeases(false, -1, size_t(wgcCredits - 1u));
+        wgcLeases.push_back({curSlot, s.proxyTicket, s.activeSrcImage, false, std::move(release)});
+        direct->peak = std::max(direct->peak, uint64_t(wgcLeases.size()));
     }
 
     void drain() override {
         if (!dev) return;
         vkDeviceWaitIdle(dev);
+        retireLeases(true, -1);
         for (int i = 0; i < 3; ++i) {
             harvestTimestamps(i);
             if (slots[i].leaseRelease) { slots[i].leaseRelease(); slots[i].leaseRelease = nullptr; }
@@ -1989,15 +2263,28 @@ struct ApexRenderer final : AsyncVk {
             ++direct->timedOut;
         }
         harvestTimestamps(curSlot);
+        retireLeases(false, curSlot);
         while (obsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
         if (s.leaseRelease) { s.leaseRelease(); s.leaseRelease = nullptr; }
 
-        // Cropped GPU-to-GPU copy from WGC texture to shared Vulkan slot + signal timeline fence
-        D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx) + width, UINT(cy) + height, 1};
-        d3d11Ctx4->CopySubresourceRegion(s.d3d11Src.Get(), 0, 0, 0, 0, tex, 0, &box);
-        ++captureSeq;
-        hr_check(d3d11Ctx4->Signal(captureFenceD3D.Get(), captureSeq), "Signal(captureFence)");
-        d3d11Ctx4->Flush();
+        // Direct zero-copy WGC import when available (eliminates 41.5 MiB Node-0 CopySubresourceRegion!),
+        // with seamless fallback to cropped GPU-to-GPU copy into s.d3d11Src for non-shared surfaces.
+        if (tryBindWgc(tex, s, cx, cy)) {
+            ++captureSeq;
+            hr_check(d3d11Ctx4->Signal(captureFenceD3D.Get(), captureSeq), "Signal(captureFence)");
+            d3d11Ctx4->Flush();
+        } else {
+            s.activeSrcImage = s.srcImg.image;
+            s.activeSrcView = s.srcImg.view;
+            s.originX = 0;
+            s.originY = 0;
+            s.usingDirectWgc = false;
+            D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx) + width, UINT(cy) + height, 1};
+            d3d11Ctx4->CopySubresourceRegion(s.d3d11Src.Get(), 0, 0, 0, 0, tex, 0, &box);
+            ++captureSeq;
+            hr_check(d3d11Ctx4->Signal(captureFenceD3D.Get(), captureSeq), "Signal(captureFence)");
+            d3d11Ctx4->Flush();
+        }
         if (direct) ++direct->frames;
 
         s.proxyRecorded = false;
@@ -2013,6 +2300,7 @@ struct ApexRenderer final : AsyncVk {
             pf.outWidth = int(width); pf.outHeight = int(height);
             pf.hdr = cfg.hdr ? 1 : 0;
             pf.white = inputWhite;
+            pf.left = s.originX; pf.top = s.originY;
             pf.firstW = int(grid1W); pf.firstH = int(grid1H);
             pf.gridW = int(grid2W); pf.gridH = int(grid2H);
 
@@ -2066,10 +2354,19 @@ struct ApexRenderer final : AsyncVk {
             // Skip external cross-API semaphore wait if D3D11 capture fence already reached captureSeq.
             bool waitCapture = true;
             if (cfg.skip_ready_sem) {
-                uint64_t doneVal = 0;
-                if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
-                    waitCapture = false;
-                    if (direct) ++direct->semSkipped;
+                if (s.usingDirectWgc) {
+                    const uint64_t d3dDone = captureFenceD3D->GetCompletedValue();
+                    if (d3dDone == UINT64_MAX) throw std::runtime_error("Capture D3D11 device lost");
+                    if (d3dDone >= captureSeq) {
+                        waitCapture = false;
+                        if (direct) ++direct->semSkipped;
+                    }
+                } else {
+                    uint64_t doneVal = 0;
+                    if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
+                        waitCapture = false;
+                        if (direct) ++direct->semSkipped;
+                    }
                 }
             }
             ++proxySeq;
@@ -2267,7 +2564,10 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkResetFences(dev, 1, &s.drawFence), "vkResetFences(slot)");
         vk_check(vkResetCommandBuffer(s.drawCmd, 0), "vkResetCommandBuffer(draw)");
         const bool includeProxy = !s.proxyRecorded;
-        recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], pendingFrame, includeProxy, hostGridsUpdated);
+        Frame df = pendingFrame;
+        df.left = s.originX;
+        df.top = s.originY;
+        recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], df, includeProxy, hostGridsUpdated);
 
         VkSemaphoreSubmitInfo waits[3]{};
         uint32_t wc = 0;
@@ -2275,10 +2575,19 @@ struct ApexRenderer final : AsyncVk {
         if (includeProxy) {
             bool waitCap = true;
             if (cfg.skip_ready_sem) {
-                uint64_t doneVal = 0;
-                if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
-                    waitCap = false;
-                    if (direct) ++direct->semSkipped;
+                if (s.usingDirectWgc) {
+                    const uint64_t d3dDone = captureFenceD3D->GetCompletedValue();
+                    if (d3dDone == UINT64_MAX) throw std::runtime_error("Capture D3D11 device lost");
+                    if (d3dDone >= captureSeq) {
+                        waitCap = false;
+                        if (direct) ++direct->semSkipped;
+                    }
+                } else {
+                    uint64_t doneVal = 0;
+                    if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
+                        waitCap = false;
+                        if (direct) ++direct->semSkipped;
+                    }
                 }
             }
             if (waitCap) {
@@ -2356,6 +2665,12 @@ struct ApexRenderer final : AsyncVk {
         }
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
         s.submitCpuMs = nowMs() - ts0;
+        for (auto& lease : wgcLeases) {
+            if (lease.slot == curSlot) {
+                lease.drawSubmitted = true;
+                lease.proxyTicket = s.proxyTicket;
+            }
+        }
 
         // In Full-GMEM single-submit mode (--vk-piggyback-proxy), proxyDoneSem is signaled by drawCmd:
         // arm the observer right after submit so Hexagon V81 picks up the proxy + ION lift immediately!

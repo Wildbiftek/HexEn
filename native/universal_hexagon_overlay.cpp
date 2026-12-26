@@ -9267,7 +9267,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hr_check(dxgi_dev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency(1)");
 
                 WgcCapture wgc;
-                wgc.buffers=(player_route || st.sync_overlap) ? 3 : st.wgc_buffers;
+                const bool want_vk_3buf = st.vk_zero && (st.vk_requested || st.output.load() == hexen::Output::Vulkan);
+                wgc.buffers=(player_route || st.sync_overlap || want_vk_3buf) ? 3 : st.wgc_buffers;
                 wgc.trace=st.readback_trace || st.capture_clock;
                 wgc.attach_device(device.Get());
                 DesktopDupCapture dxgi_dup;
