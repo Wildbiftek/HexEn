@@ -205,22 +205,44 @@ float4 reconstruct(int2 p) {
         }
         [branch] if(protect>0 && !(regional & 32)) {
             int2 hstep=max(int2(2,2),(14*fit+sourceSize/2)/sourceSize);
+            int2 dstep=max(int2(2,2),(10*fit+sourceSize/2)/sourceSize);
             int hyOff=(viewPad.x&1)?0:grid1.y;
-            float3 hc0=now;
             float3 hcL=currentProxy.Load(int3(int2(max(0,cell.x-hstep.x),cell.y+hyOff),0)).rgb;
             float3 hcR=currentProxy.Load(int3(int2(min(grid.x-1,cell.x+hstep.x),cell.y+hyOff),0)).rgb;
             float3 hcU=currentProxy.Load(int3(int2(cell.x,max(0,cell.y-hstep.y)+hyOff),0)).rgb;
             float3 hcD=currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+hstep.y)+hyOff),0)).rgb;
-            float pC=max(max(hc0.x,hc0.y),hc0.z);
             float pL=max(max(hcL.x,hcL.y),hcL.z);
             float pR=max(max(hcR.x,hcR.y),hcR.z);
             float pU=max(max(hcU.x,hcU.y),hcU.z);
             float pD=max(max(hcD.x,hcD.y),hcD.z);
-            float lowEdge=min(pC,min(min(pL,pR),min(pU,pD)));
-            float lowThin=min(pC,min(max(pL,pR),max(pU,pD)));
-            float low=lerp(lowThin,lowEdge,hudNeutral*hudNeutral);
+            float low=min(max(pL,pR),max(pU,pD));
+            float minAx=min(min(pL,pR),min(pU,pD));
             float p01=hdrMode ? max(max(nativeP.x,nativeP.y),nativeP.z) : peak;
-            float hdiff=hdrMode ? (p01*p01*(.758+.242*p01)-low*low*(.758+.242*low)) : (p01-low);
+            float pLin=hdrMode ? (p01*p01*(.758+.242*p01)) : p01;
+            float axDiff=pLin-(hdrMode ? (low*low*(.758+.242*low)) : low);
+            float minDiff=pLin-(hdrMode ? (minAx*minAx*(.758+.242*minAx)) : minAx);
+            [branch] if(minDiff>.05 && axDiff<.16) {
+                float3 hcUL=currentProxy.Load(int3(int2(max(0,cell.x-dstep.x),max(0,cell.y-dstep.y)+hyOff),0)).rgb;
+                float3 hcDR=currentProxy.Load(int3(int2(min(grid.x-1,cell.x+dstep.x),min(grid.y-1,cell.y+dstep.y)+hyOff),0)).rgb;
+                float3 hcUR=currentProxy.Load(int3(int2(min(grid.x-1,cell.x+dstep.x),max(0,cell.y-dstep.y)+hyOff),0)).rgb;
+                float3 hcDL=currentProxy.Load(int3(int2(max(0,cell.x-dstep.x),min(grid.y-1,cell.y+dstep.y)+hyOff),0)).rgb;
+                float3 hcL1=currentProxy.Load(int3(int2(max(0,cell.x-1),cell.y+hyOff),0)).rgb;
+                float3 hcR1=currentProxy.Load(int3(int2(min(grid.x-1,cell.x+1),cell.y+hyOff),0)).rgb;
+                float3 hcU1=currentProxy.Load(int3(int2(cell.x,max(0,cell.y-1)+hyOff),0)).rgb;
+                float3 hcD1=currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+1)+hyOff),0)).rgb;
+                float pUL=max(max(hcUL.x,hcUL.y),hcUL.z);
+                float pDR=max(max(hcDR.x,hcDR.y),hcDR.z);
+                float pUR=max(max(hcUR.x,hcUR.y),hcUR.z);
+                float pDL=max(max(hcDL.x,hcDL.y),hcDL.z);
+                float pL1=max(max(hcL1.x,hcL1.y),hcL1.z);
+                float pR1=max(max(hcR1.x,hcR1.y),hcR1.z);
+                float pU1=max(max(hcU1.x,hcU1.y),hcU1.z);
+                float pD1=max(max(hcD1.x,hcD1.y),hcD1.z);
+                float lowDg=min(max(pUL,pDR),max(pUR,pDL));
+                float low1=min(max(pL1,pR1),max(pU1,pD1));
+                low=min(low,min(lowDg,low1));
+            }
+            float hdiff=pLin-(hdrMode ? (low*low*(.758+.242*low)) : low);
             protect*=saturate((hdiff-.06)/.10);
         }
         if(protect>0) relit=lerp(relit,base,.88*protect);
@@ -307,22 +329,44 @@ float4 reconstruct(int2 p) {
         }
         [branch] if(protect>min16float(0) && !(regional & 32)) {
             int2 hstep=max(int2(2,2),(14*fit+sourceSize/2)/sourceSize);
+            int2 dstep=max(int2(2,2),(10*fit+sourceSize/2)/sourceSize);
             int hyOff=(viewPad.x&1)?0:grid1.y;
             min16float3 hcL=min16float3(currentProxy.Load(int3(int2(max(0,cell.x-hstep.x),cell.y+hyOff),0)).rgb);
             min16float3 hcR=min16float3(currentProxy.Load(int3(int2(min(grid.x-1,cell.x+hstep.x),cell.y+hyOff),0)).rgb);
             min16float3 hcU=min16float3(currentProxy.Load(int3(int2(cell.x,max(0,cell.y-hstep.y)+hyOff),0)).rgb);
             min16float3 hcD=min16float3(currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+hstep.y)+hyOff),0)).rgb);
-            float pC=float(max(max(now.x,now.y),now.z));
             float pL=float(max(max(hcL.x,hcL.y),hcL.z));
             float pR=float(max(max(hcR.x,hcR.y),hcR.z));
             float pU=float(max(max(hcU.x,hcU.y),hcU.z));
             float pD=float(max(max(hcD.x,hcD.y),hcD.z));
-            float lowEdge=min(pC,min(min(pL,pR),min(pU,pD)));
-            float lowThin=min(pC,min(max(pL,pR),max(pU,pD)));
-            float nw=float(hudNeutral)*float(hudNeutral);
-            float low=lerp(lowThin,lowEdge,nw);
+            float low=min(max(pL,pR),max(pU,pD));
+            float minAx=min(min(pL,pR),min(pU,pD));
             float p01=float(max(max(nativeP.x,nativeP.y),nativeP.z));
-            float hdiff=p01*p01*(.758+.242*p01)-low*low*(.758+.242*low);
+            float pLin=p01*p01*(.758+.242*p01);
+            float axDiff=pLin-low*low*(.758+.242*low);
+            float minDiff=pLin-minAx*minAx*(.758+.242*minAx);
+            [branch] if(minDiff>.05 && axDiff<.16) {
+                min16float3 hcUL=min16float3(currentProxy.Load(int3(int2(max(0,cell.x-dstep.x),max(0,cell.y-dstep.y)+hyOff),0)).rgb);
+                min16float3 hcDR=min16float3(currentProxy.Load(int3(int2(min(grid.x-1,cell.x+dstep.x),min(grid.y-1,cell.y+dstep.y)+hyOff),0)).rgb);
+                min16float3 hcUR=min16float3(currentProxy.Load(int3(int2(min(grid.x-1,cell.x+dstep.x),max(0,cell.y-dstep.y)+hyOff),0)).rgb);
+                min16float3 hcDL=min16float3(currentProxy.Load(int3(int2(max(0,cell.x-dstep.x),min(grid.y-1,cell.y+dstep.y)+hyOff),0)).rgb);
+                min16float3 hcL1=min16float3(currentProxy.Load(int3(int2(max(0,cell.x-1),cell.y+hyOff),0)).rgb);
+                min16float3 hcR1=min16float3(currentProxy.Load(int3(int2(min(grid.x-1,cell.x+1),cell.y+hyOff),0)).rgb);
+                min16float3 hcU1=min16float3(currentProxy.Load(int3(int2(cell.x,max(0,cell.y-1)+hyOff),0)).rgb);
+                min16float3 hcD1=min16float3(currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+1)+hyOff),0)).rgb);
+                float pUL=float(max(max(hcUL.x,hcUL.y),hcUL.z));
+                float pDR=float(max(max(hcDR.x,hcDR.y),hcDR.z));
+                float pUR=float(max(max(hcUR.x,hcUR.y),hcUR.z));
+                float pDL=float(max(max(hcDL.x,hcDL.y),hcDL.z));
+                float pL1=float(max(max(hcL1.x,hcL1.y),hcL1.z));
+                float pR1=float(max(max(hcR1.x,hcR1.y),hcR1.z));
+                float pU1=float(max(max(hcU1.x,hcU1.y),hcU1.z));
+                float pD1=float(max(max(hcD1.x,hcD1.y),hcD1.z));
+                float lowDg=min(max(pUL,pDR),max(pUR,pDL));
+                float low1=min(max(pL1,pR1),max(pU1,pD1));
+                low=min(low,min(lowDg,low1));
+            }
+            float hdiff=pLin-low*low*(.758+.242*low);
             protect*=min16float(saturate((hdiff-.06)/.10));
         }
         if(protect>min16float(0)) relit=lerp(relit,base,.88*float(protect));

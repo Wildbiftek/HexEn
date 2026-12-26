@@ -230,22 +230,43 @@ void main() {
         }
         if (protect > 0.0 && (pc.regional & 32) == 0) {
             ivec2 hstep = max(ivec2(2, 2), (14 * fit + pc.sourceSize / 2) / pc.sourceSize);
+            ivec2 dstep = max(ivec2(2, 2), (10 * fit + pc.sourceSize / 2) / pc.sourceSize);
             f16vec3 hcL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - hstep.x), cell.y + yOff)).rgb);
             f16vec3 hcR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + hstep.x), cell.y + yOff)).rgb);
             f16vec3 hcU = f16vec3(imageLoad(compactImg, ivec2(cell.x, max(0, cell.y - hstep.y) + yOff)).rgb);
             f16vec3 hcD = f16vec3(imageLoad(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + hstep.y) + yOff)).rgb);
-            float pC = float(max(max(now16.x, now16.y), now16.z));
             float pL = float(max(max(hcL.x, hcL.y), hcL.z));
             float pR = float(max(max(hcR.x, hcR.y), hcR.z));
             float pU = float(max(max(hcU.x, hcU.y), hcU.z));
             float pD = float(max(max(hcD.x, hcD.y), hcD.z));
-            float lowEdge = min(pC, min(min(pL, pR), min(pU, pD)));
-            float lowThin = min(pC, min(max(pL, pR), max(pU, pD)));
-            float low = mix(lowThin, lowEdge, hudNeutral * hudNeutral);
+            float low = min(max(pL, pR), max(pU, pD));
+            float minAx = min(min(pL, pR), min(pU, pD));
             float p01 = (pc.hdrMode != 0) ? max(max(nativeP.x, nativeP.y), nativeP.z) : peak;
-            float hdiff = (pc.hdrMode != 0)
-                ? (p01 * p01 * (0.758 + 0.242 * p01) - low * low * (0.758 + 0.242 * low))
-                : (p01 - low);
+            float pLin = (pc.hdrMode != 0) ? (p01 * p01 * (0.758 + 0.242 * p01)) : p01;
+            float axDiff = pLin - ((pc.hdrMode != 0) ? (low * low * (0.758 + 0.242 * low)) : low);
+            float minDiff = pLin - ((pc.hdrMode != 0) ? (minAx * minAx * (0.758 + 0.242 * minAx)) : minAx);
+            if (minDiff > 0.05 && axDiff < 0.16) {
+                f16vec3 hcUL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - dstep.x), max(0, cell.y - dstep.y) + yOff)).rgb);
+                f16vec3 hcDR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + dstep.x), min(grid.y - 1, cell.y + dstep.y) + yOff)).rgb);
+                f16vec3 hcUR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + dstep.x), max(0, cell.y - dstep.y) + yOff)).rgb);
+                f16vec3 hcDL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - dstep.x), min(grid.y - 1, cell.y + dstep.y) + yOff)).rgb);
+                f16vec3 hcL1 = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - 1), cell.y + yOff)).rgb);
+                f16vec3 hcR1 = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + 1), cell.y + yOff)).rgb);
+                f16vec3 hcU1 = f16vec3(imageLoad(compactImg, ivec2(cell.x, max(0, cell.y - 1) + yOff)).rgb);
+                f16vec3 hcD1 = f16vec3(imageLoad(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + 1) + yOff)).rgb);
+                float pUL = float(max(max(hcUL.x, hcUL.y), hcUL.z));
+                float pDR = float(max(max(hcDR.x, hcDR.y), hcDR.z));
+                float pUR = float(max(max(hcUR.x, hcUR.y), hcUR.z));
+                float pDL = float(max(max(hcDL.x, hcDL.y), hcDL.z));
+                float pL1 = float(max(max(hcL1.x, hcL1.y), hcL1.z));
+                float pR1 = float(max(max(hcR1.x, hcR1.y), hcR1.z));
+                float pU1 = float(max(max(hcU1.x, hcU1.y), hcU1.z));
+                float pD1 = float(max(max(hcD1.x, hcD1.y), hcD1.z));
+                float lowDg = min(max(pUL, pDR), max(pUR, pDL));
+                float low1  = min(max(pL1, pR1), max(pU1, pD1));
+                low = min(low, min(lowDg, low1));
+            }
+            float hdiff = pLin - ((pc.hdrMode != 0) ? (low * low * (0.758 + 0.242 * low)) : low);
             protect *= clamp((hdiff - 0.06) / 0.10, 0.0, 1.0);
         }
         if (protect > 0.0) {

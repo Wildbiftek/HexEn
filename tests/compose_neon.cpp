@@ -2057,6 +2057,33 @@ static void check_text_only_hud_guard() {
         const double sdr_arm_false_rem = 1.0 - arm_new / arm_off;
         check(sdr_arm_false_rem <= 0.01, "SDR warm sunlit skin arm next to dark bg had > 1% false HUD protection");
     }
+
+    // 5. Pure-white (R=G=B=255) vertical pillar/sleeve next to dark bg also keeps <= 3% false protection under 4-axis thin8
+    {
+        std::vector<uint8_t> wsrc(size_t(w) * h * 4, 255);
+        for (int y = 0; y < h; ++y) {
+            uint8_t* r = wsrc.data() + size_t(y) * w * 4;
+            for (int x = 0; x < w; ++x) {
+                const uint8_t v = (x >= 200 && x < 340) ? 255 : 16;
+                r[x * 4 + 0] = r[x * 4 + 1] = r[x * 4 + 2] = v; r[x * 4 + 3] = 255;
+            }
+        }
+        std::vector<float> wproxy;
+        e.downsample_proxy(wsrc.data(), w * 4, wproxy, pool);
+        std::vector<uint8_t> wo(wsrc.size()), wn(wsrc.size());
+        e.compose_edit(edit, wproxy, wsrc.data(), w * 4, wo.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, nullptr);
+        e.compose_edit(edit, wproxy, wsrc.data(), w * 4, wn.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, &pv_new);
+        double w_off = 0, w_new = 0;
+        for (int y = 40; y < h - 40; ++y) {
+            for (int x = 200; x < 340; ++x) {
+                const size_t o = (size_t(y) * w + x) * 4;
+                w_off += std::abs(int(wo[o]) - int(wsrc[o]));
+                w_new += std::abs(int(wn[o]) - int(wsrc[o]));
+            }
+        }
+        const double white_edge_false_rem = 1.0 - w_new / w_off;
+        check(white_edge_false_rem <= 0.03, "Pure-white pillar next to dark bg had > 3% false HUD protection");
+    }
 }
 
 int main(int argc, char **argv) {
