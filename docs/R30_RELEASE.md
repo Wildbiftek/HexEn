@@ -23,26 +23,31 @@
 **“Welcome to Zero-Copy Chain.”**
 
 **r30 Zero-Copy Chain** hardens the entire **Vulkan 1.4 Apex** stack for daily
-play, adds **hardware-accelerated frame-to-frame motion chaining and GPU
-catch-up** on Adreno (`VK_QCOM_image_processing` v1), introduces an opt-in
-**elapsed-time anti-flicker filter (`-79.1%` shimmer)** for DX12 and Vulkan,
-enables automatic **Matched Sync driver self-checks** by default, scopes
-**Exclusive Fullscreen stand-down** strictly to the target game with 2-second
-auto-resume, and fixes two subtle r29 bugs (**stale `384×224` motion-pyramid
-cache reuse** and **White Point Auto sticking above `100.1%`** after looking at
-a bright sky).
+play, promotes **hardware-accelerated frame-to-frame motion chaining and GPU
+catch-up** on Adreno (`VK_QCOM_image_processing` v1, default ON for Vulkan),
+**elapsed-time anti-flicker (`-79.1%` shimmer, default ON)** for DX12 and
+Vulkan, **unified bright-area White Point + 4-axis `thin8` Text-Only HUD Guard
++ dark-preserving Surface Lock luminance balance (default ON)**, and automatic
+**Matched Sync driver self-checks (default ON)**, scopes **Exclusive Fullscreen
+stand-down** strictly to the target game with 2-second auto-resume, retires
+dead r27/r29 lab flags, and fixes two subtle r29 bugs (**stale `384×224`
+motion-pyramid cache reuse** and **White Point Auto sticking above `100.1%`**
+after looking at a bright sky).
 
-*(DX12 Overlap remains the `Auto` default renderer and Preset B `1x_640` Async
-remains the default preset; all new motion, anti-flicker, base-tier, and
-bright-lighting features ship cleanly behind opt-in flags.)*
+*(DX12 Overlap with Framewarp remains the `Auto` default renderer and Preset B
+`1x_640` Async remains the default preset; every promoted default retains a
+clean opt-out flag: `--legacy-bright`, `--no-gpu-antiflicker`,
+`--flow-steps=off --no-flow-catchup`, and `--no-sync-selfcheck`.)*
 
 ---
 
 ## Rock-solid Vulkan 1.4 Apex · Zero-Copy WGC, Ticketed ION Ring & Self-Healing Recovery
 
-- **Zero-Copy Direct WGC Import (Vulkan Apex):** Ported direct
+- **Zero-Copy Direct WGC Import & Non-Blocking Lease Retirement (Vulkan Apex):** Ported direct
   `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT` capture import, automatic
-  3-buffer WGC pool sizing, bounded fence-tracked lease retirement, and
+  3-buffer WGC pool sizing, non-blocking fence-tracked lease retirement with
+  automatic per-frame copy fallback when WDDM Node 0 is saturated (eliminating
+  the `~43 ms` `retireLeases` capture stalls under heavy 3D games), and
   capture-semaphore elision (`captureFenceD3D >= captureSeq`) straight into
   `native/vulkan_apex.cpp` — eliminating the `41.5 MiB` `2880×1800` HDR WDDM
   Node-0 staging copy.
@@ -82,7 +87,7 @@ bright-lighting features ship cleanly behind opt-in flags.)*
   33 samples that collapsed to column `x=0` at `384×224`) and clears temporal
   coarse / multilayer hold state on flush/shutdown (`0.000000` max diff vs
   fresh buffers).
-- **Frame-to-Frame Short Steps & Backward Chain (`--flow-steps=record|cpu|gpu`, opt-in on Vulkan):**
+- **Frame-to-Frame Short Steps & Backward Chain (`--flow-steps=gpu`, default ON on Vulkan; `--flow-steps=off` to opt out):**
   Uses Adreno hardware `textureBlockMatchSADQCOM` (`VK_QCOM_image_processing`
   v1, standalone `native/vk_flow_steps.hpp` with zero Windows/D3D types, plus
   bit-exact integer NEON CPU fallback in `native/flow_steps.hpp`) to track
@@ -90,7 +95,7 @@ bright-lighting features ship cleanly behind opt-in flags.)*
   existing long matcher.
   - **Held-out 18-scene accuracy (`tests/motion_chain_accuracy.cpp`):** Core-16 lost frames dropped from **`68.1% → 0.0%`** at `640×360` and **`92.9% → 1.0%`** at `384×224` (`100.0%` switch-on for `>= 3%` moving objects, `0.0%` false triggers on grain/blinking icons/slow lighting).
   - **Live *Clair Obscur: Expedition 33* AC validation (`2880×1800` HDR, `1x_640`, Vulkan 1.4):** **`88.2–91.1%`** step tile accept rate, **`95.2–96.6%`** chain color-check pass rate, **`0.196–0.207 ms`** p50 GPU (`0.223–0.227 ms` p95), and **`+0.000 ms`** NPU start delay.
-- **Measured GPU Catch-Up (`--flow-catchup`, opt-in on Vulkan):** Searches `±2`
+- **Measured GPU Catch-Up (`--flow-catchup`, default ON on Vulkan; `--no-flow-catchup` to opt out):** Searches `±2`
   cells around `0..2` newest short steps inside `vk_apex_flow.comp`
   (`+0.028 ms` GPU).
   - **Generated scenes:** Object tile lock up to `24` cells rose from **`0.0% → 100.0%`** on both `640×360` and `384×224` (`0` still/HUD/cut regressions).
@@ -100,7 +105,7 @@ bright-lighting features ship cleanly behind opt-in flags.)*
 
 ## Calmer image, smarter pit-wall guards & bright-area recovery
 
-- **Elapsed-Time Anti-Flicker Filter (`--gpu-antiflicker`, opt-in for DX12 & Vulkan):**
+- **Elapsed-Time Anti-Flicker Filter (`--gpu-antiflicker`, default ON for DX12 & Vulkan; `--no-gpu-antiflicker` to opt out):**
   Motion-compensated wall-clock IIR filter (`tau = 45 ms`, `native/gpu_antiflicker.hpp`)
   running at **`0.00 ms` GPU** (`0.12–0.22 ms` NEON CPU). Cuts DX12 and Vulkan
   flicker RMS **`−79.1%`** (`4.961 → 1.037` at `120 FPS`, beating CPU `1.655`)
@@ -118,17 +123,28 @@ bright-lighting features ship cleanly behind opt-in flags.)*
   - Added opt-in **`--thermal-relative-caps`** (Warm `85%` / Hot `65%` of the
     active preset's baseline rate, capped at legacy limits) so `1x_640` gets
     meaningful Warm/Hot headroom.
-- **White Point Tracker Recovery Fix (ON by default) & Opt-In Bright-Lighting Preview (`--no-legacy-bright`):**
+- **Unified Bright-Area Relighting, `thin8` Text-Only HUD Guard & Surface Lock Balance (default ON; `--legacy-bright` to opt out):**
   - Tightened `WhitePointAnchorTracker` stopping deadband from `0.005 → 0.0005`
     (with 1-decimal HUD readout and Boost-aware NPU cache key), fixing the bug
     where `W` stayed pinned above `100.1%` for `> 5` minutes after looking away
     from a bright window or sky (now settles back to `100.0%` in `~7 s`).
-  - Added opt-in **`--no-legacy-bright`** previewing the continuous Boost-aware
-    White Point curve and the updated thin-stroke + HDR linear-contrast
-    text-only HUD Guard (`0.00%` false removal on clouds/snow/white walls,
-    `<= 1%` false protection on sunlit skin edges, `96.3–100.0%` HDR `1.0×`
-    text protection over `0.60×` clouds, `+0.020–0.038 ms` GPU). Kept opt-in
-    while SDR highlight clipping/flicker under bright skies is refined.
+  - Unified Boost-aware White Point curve with bounded brightening
+    (`min(W, 1.0) * dh`, `254/255` soft ceiling): restores mid-tone & bright
+    relighting while cutting raw flicker strictly `<= WP Off` on 6/6 test scenes
+    (`daylight_sky −15.6%`, `bright_walls_snow −10.9%`) and eliminating SDR
+    daylight blowout.
+  - Upgraded Text-Only HUD Guard to an early-out **4-axis opposite-pair `thin8`
+    + inner `±1` refinement** with HDR linear contrast (`0.00%` false removal
+    on clouds/snow/white walls, `0.0%` false protection on pure-white object
+    rims & sharp wall edges, `92.3–100.0%` protection on `22–110 px` glyphs
+    across `640×360` and `384×224`, `+0.028–0.0485 ms` GPU at `2880×1800`).
+  - Added dark-preserving **Surface Lock luminance balance** (`lden = 1.0 + 0.9 * max(0, max(peak_p, peak_saved) - 0.25)`)
+    symmetrically across CPU NEON/scalar, DX12 HLSL, and Vulkan Apex GLSL
+    (dark bands `0–63` bit-exact unchanged; cuts bright-band over-attenuation
+    `17–25%` relative on real Returnal still and slow-pan frames).
+- **Housekeeping (`cleanup/r29-retired-flags` merged):** Retired rejected r27/r29
+  scheduling/Vulkan lab flags (`--vk-no-*`, `--sync-ahead`, `--sync-surface`,
+  etc.) and moved Vulkan recovery coordination out of `run_worker`.
 
 See detailed silicon reports in
 [`docs/R30_VULKAN_VALIDATION_AND_R29_AUDIT.md`](R30_VULKAN_VALIDATION_AND_R29_AUDIT.md),
