@@ -18434,7 +18434,14 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         overlay_extras::OverlayPostView view;
         view.image = overlay_extras::read_image(job);
         view.surface_lock = std::clamp(job.value("surface_lock", 0), 0, 2);
-        const auto* tuning = (view.image.active() || view.surface_lock > 0) ? &view : nullptr;
+        view.hud_guard = job.value("hud_guard", false);
+        const bool hdr_job = job.value("hdr", false);
+        const hexen_hdr::HdrSurfaceParams hdr_params = hexen_hdr::HdrSurfaceParams::from_nits(job.value("hdr_white_nits", 160.0f));
+        const int jpitch = hdr_job ? (W * 8) : pitch;
+        const size_t jbytes = size_t(jpitch) * size_t(H);
+        if (src_buf.size() < jbytes) src_buf.resize(jbytes);
+        if (dst_buf.size() < jbytes) dst_buf.resize(jbytes);
+        const auto* tuning = (view.image.active() || view.surface_lock > 0 || view.hud_guard) ? &view : nullptr;
         engine.sync_wp_cfg = {
             std::clamp(job.value("white_point_mode", 0), 0, 2),
             std::clamp(job.value("white_point_pct", 100), 70, 150),
@@ -18524,15 +18531,15 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         for (const auto& fj : job.at("frames")) {
             double prediction_ms=0;
             bool generated=false;
-            const fs::path in_p = fj.at("in_bgra").get<std::string>();
-            const fs::path out_p = study ? fs::path{} : fs::path(fj.at("out_bgra").get<std::string>());
+            const fs::path in_p = hdr_job ? fj.at("in_rgba16f").get<std::string>() : fj.at("in_bgra").get<std::string>();
+            const fs::path out_p = study ? fs::path{} : fs::path(hdr_job ? fj.at("out_rgba16f").get<std::string>() : fj.at("out_bgra").get<std::string>());
             {
                 std::ifstream ifs(in_p, std::ios::binary | std::ios::ate);
-                if (!ifs || size_t(ifs.tellg()) != frame_bytes) {
-                    throw std::runtime_error("Bad input BGRA size: " + in_p.string());
+                if (!ifs || size_t(ifs.tellg()) != jbytes) {
+                    throw std::runtime_error("Bad input frame size: " + in_p.string());
                 }
                 ifs.seekg(0);
-                ifs.read(reinterpret_cast<char*>(src_buf.data()), std::streamsize(frame_bytes));
+                ifs.read(reinterpret_cast<char*>(src_buf.data()), std::streamsize(jbytes));
             }
             nt.frame=fj.value("source_id",uint64_t(fidx+1));
             nt.at=fj.value("source_ms",1000.*fidx/std::max(1.,double(source_fps)));
@@ -18552,10 +18559,19 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             DisplayAlignment::Result aligned;
 
             if (async_cadence_fps <= 0.0) {
-                engine.run_unified_sync(pidx, src_buf.data(), W, H, pitch, dst_buf.data(), pitch,
-                                        strength, boost, temporal, use_native, pool,
-                                        p_ms, q_ms, d_ms, c_ms, npu_c, 0,
-                                        &bridge_ms, nullptr, nullptr, nullptr, legacy_br, tuning);
+                if (hdr_job) {
+                    const int og = engine.run_unified_infer_sync(pidx, src_buf.data(), W, H, jpitch, temporal, pool,
+                                                                 p_ms, q_ms, d_ms, npu_c,
+                                                                 &bridge_ms, nullptr, nullptr, nullptr, legacy_br,
+                                                                 false, nullptr, &hdr_params);
+                    engine.compose_unified_sync(og, src_buf.data(), jpitch, dst_buf.data(), jpitch,
+                                                strength, boost, use_native, pool, c_ms, 0, tuning, &hdr_params);
+                } else {
+                    engine.run_unified_sync(pidx, src_buf.data(), W, H, pitch, dst_buf.data(), pitch,
+                                            strength, boost, temporal, use_native, pool,
+                                            p_ms, q_ms, d_ms, c_ms, npu_c, 0,
+                                            &bridge_ms, nullptr, nullptr, nullptr, legacy_br, tuning);
+                }
             } else {
                 const double frame_t_ms = double(fidx) * (1000.0 / source_fps);
                 // Launch an NPU job on this frame if NPU is free and cadence interval satisfied
@@ -18656,11 +18672,12 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             if (out_p.has_parent_path()) fs::create_directories(out_p.parent_path());
             {
                 std::ofstream ofs(out_p, std::ios::binary);
-                ofs.write(reinterpret_cast<const char*>(dst_buf.data()), std::streamsize(frame_bytes));
+                ofs.write(reinterpret_cast<const char*>(dst_buf.data()), std::streamsize(jbytes));
             }
             job_frames.push_back({
                 {"frame_idx", fidx},
                 {"edit_src_idx", used_src_idx},
+                {"white_point_scale", eo.white_point_scale()},
                 {"prediction_ms",prediction_ms},{"predicted",generated && aligned.accept},
                 {"age_frames", used_src_idx < 0 || !aligned.accept ? Json(nullptr) : Json(fidx - used_src_idx)},
                 {"suppressed_edit", !aligned.accept},
@@ -18676,7 +18693,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 {"decode_and_history_ms",async_cadence_fps>0 ? Json(nullptr) : Json(d_ms)},
                 {"processing_ms",async_cadence_fps>0 ? Json(nullptr) : Json(p_ms+q_ms+d_ms+c_ms)},
                 {"compose_ms", c_ms},
-                {"out_fnv64", hex64(fnv1a_64(dst_buf.data(), frame_bytes))},
+                {"out_fnv64", hex64(fnv1a_64(dst_buf.data(), jbytes))},
             });
             if(nt.enabled && npu_c.load()) {
                 Json passes=Json::array();
