@@ -113,3 +113,22 @@ Run from the HexEn repo root (replace `<GameTitle>` with the game window title w
    .\.venv\Scripts\python.exe -m scripts.run_universal_overlay --title "<GameTitle>" --preset 1x_640 --presentation vulkan --hdr on --no-legacy-bright
    ```
    **Look for:** Place white subtitles/HUD text directly over a bright cloud or sky in both SDR and HDR. In SDR, text should stay crisp and untinted while clouds stay lit. In HDR, specifically watch whether `1.0×` paper-white subtitles over very bright clouds (`> 0.60×` white) pick up any tinting (matching the measured `perceptF32` knee miss).
+
+---
+
+## 7. Live Real-Game Validation Addendum (`Clair Obscur: Expedition 33`, `unlocked, AC`, Vulkan 1.4, `1x_640`)
+
+All 4 checks in Section 6 were executed live in `Clair Obscur: Expedition 33` (`2880×1800` Borderless Windowed, Windows HDR enabled at `160 nits` SDR white, `1x_640` Async, Vulkan 1.4):
+
+| Check | Mode | User Visual Result & Diagnosis |
+|---|---|---|
+| **1A vs 1B (Bright spots, `--legacy-bright` vs `--no-legacy-bright`, HDR-FP16)** | HDR | Bright-area lighting and mid-tone restoration looked **"good actually"**, with one real-game artifact caught below (HUD Guard). |
+| **2 (Sky/window departure recovery, `0.0005` deadband)** | HDR | Confirmed smooth recovery back toward `100.0%` without sticking. |
+| **3 (Outdoor slow pan — shimmer & highlights)** | HDR | Looked clean and well-controlled ("good actually"). |
+| **4-HDR (White text/subtitles over bright HDR sky/clouds)** | HDR | Looked good in HDR. |
+| **4-SDR (`--hdr off --no-legacy-bright`, SDR capture)** | SDR | Reported **"a little too blown out"** — directly confirming our offline Step 2 SDR clipped-pixel miss (`p0/W` pushing `240–255` highlights into clipping when `W < 1` or under SDR tone-compression, whereas HDR scRGB had `0.00%` clipping). |
+
+### Real-Game Artifact Caught on Step 3 Text-Only HUD Guard (Why It Stays Opt-In Behind `--no-legacy-bright`)
+- **Symptom:** Under `--no-legacy-bright` with HUD Guard ON in HDR, the user spotted **jagged pixelation along a sunlit character's arms near the edge of the lighting enhancement**. Toggling HUD Guard OFF (`Ctrl+Alt+H`) immediately resolved it (**"much better w/ HUD guard off"**).
+- **Root cause:** Sunlit low-saturation skin crosses HDR `protect` (`peak > 0.60×`, `sat < 0.25`). The 5-cell text guard samples **nearest integer cells** of the `640×360` proxy (`~4.5×5` screen-pixel blocks) at `±hstep` (`±14 px`), so pixels within `~14 px` of a dark silhouette edge suddenly see `low << peak`, carving a stair-stepped `5×5`-px `0% ↔ 88%` protection contour inside the arm.
+- **Decision:** Keep unified White Point + 5-cell HUD Guard opt-in (`--no-legacy-bright`) until a follow-up fixes (a) **bilinear** proxy sampling + tighter near-white/saturation gating on HUD Guard (eliminating the `5×5`-px skin-edge staircase) and (b) SDR highlight knee / clipping behavior so SDR does not blow out. The `0.0005` `WhitePointAnchorTracker` deadband fix remains ON by default.

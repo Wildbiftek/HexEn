@@ -89,3 +89,43 @@ While awaiting live game runs, all non-game and synthetic-window benchmarks were
    - **Live `--flow-steps gpu --flow-catchup` vs OFF:** On `stress=14` (still-camera moving local patch), multilayer activation jumped from **`0 / 1,059 (0.0%)` → `1,047 / 1,049 (99.8%)`** (`100.0%` color-OK, `4,693` catch-up tiles); on `stress=19`, **`56,511` catch-up tiles** with **`99.0%` (`1,041/1,051`) already ready at draw time** (zero wait) and flat SoC power (`27.92 → 27.87 W`).
    - **Live `--vk-base-tier --flow-steps gpu --flow-catchup` (`stress=19`):** Ran cleanly end-to-end (`58.0 FPS`, `40.7 fresh/s`, `age95 56.9 ms`, `99.9%` accept, `99.3%` color-OK, `46,975` catch-up tiles, `99.5%` already ready, `0` faults). Real-game Clair Obscur runs in Section 2 remain required for final visual & GPU-contention sign-off.
 
+---
+
+## 4. Live Real-Game Validation Addendum (`Clair Obscur: Expedition 33`, `unlocked, AC`, `1x_640` Async HDR-FP16)
+
+All 3 live tests in Section 2 were executed on **Clair Obscur: Expedition 33** (`2880×1800` Borderless Windowed, HDR-FP16 scRGB, `1x_640` Async, `AC=1` / `80–93%` battery, GPU saturated at `~16.5 W`, `SoC ~42.5 W`):
+
+### Test 1 — Mirrored ABBA (4×30 s): DX12 (`--no-framewarp`) vs Vulkan (R31 flow flags OFF)
+Logs: `results/probes/r31_live_ac/test1_dx12_vs_vk/{r1_dx12,r1_vulkan,r2_vulkan,r2_dx12}.json`
+
+| Metric | DX12 R1 | DX12 R2 | **DX12 Mean** | Vulkan R1 | Vulkan R2 | **Vulkan Mean** | **Δ (VK − DX12)** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Shown FPS** | 18.48 | 18.27 | **18.37** | 18.08 | 18.29 | **18.18** | −0.19 (−1.0%) |
+| **Game FPS** | 18.61 | 18.34 | **18.47** | 18.08 | 18.25 | **18.16** | −0.31 (−1.7%) |
+| **Fresh corrections/s** | 14.29 | 17.87 | **16.08** | 11.54 | 11.38 | **11.46** | **−4.62 (−28.7%)** |
+| **NPU calls (30 s)** | 503 | 549 | **526** | 519 | 525 | **522** | −4 (−0.8%) |
+| **Display gap p50 / p95 (ms)** | 51.5 / 74.8 | 53.6 / 77.4 | **52.5 / 76.1** | 53.5 / 76.0 | 53.5 / 74.2 | **53.5 / 75.1** | +1.0 / **−0.9 ms** |
+| **Correction age p50 / p95 (ms)** | 62.1 / 179.5 | 55.9 / 81.5 | **59.0 / 130.5** | 87.3 / 164.7 | 89.5 / 173.9 | **88.4 / 169.3** | **+29.4 / +38.9 ms** |
+| **Compose / Present p50 (ms)** | 0.59 / 0.09 | 0.60 / 0.08 | **0.60 / 0.08** | 2.73 / 3.68 | 2.87 / 3.80 | **2.80 / 3.74** | +2.20 / +3.66 ms |
+| **NPU / GPU / CPU / SoC (W)** | 1.81 / 16.52 / 19.94 / 42.55 | 1.97 / 16.44 / 19.74 / 42.45 | **1.89 / 16.48 / 19.84 / 42.50** | 1.87 / 16.48 / 20.14 / 42.83 | 1.90 / 16.54 / 19.72 / 42.52 | **1.89 / 16.51 / 19.93 / 42.67** | +0.00 / +0.04 / +0.09 / +0.18 W |
+| **System Power (W)** | 72.49 | 71.94 | **72.21** | 72.26 | 72.61 | **72.43** | +0.22 W |
+| **SoC mJ / fresh** | 2977 | 2375 | **2676** | 3710 | 3736 | **3723** | **+1047 (+39.1%)** |
+
+- **Verdict (NO-GO for switching default yet — keep DX12 default):** Stability (`0` faults), FPS (`−1.0%`), display gap (`−0.9 ms` p95), and watts (`+0.18 W` SoC) all matched DX12. However, under heavy `16.5 W` real-game GPU contention (unlike the light `dx11_capture` window in Section 3), Vulkan only displayed **`345` of `522` NPU completions (`11.46 fresh/s` vs `16.08` on DX12, `−28.7%`)**, driving `reused=231–238`, `+29.4 ms` p50 / `+38.9 ms` p95 correction age, and `+39.1%` SoC mJ/fresh. Telemetry points straight at `mapped=481–484 / 545–551` (~12% unmapped offers), `present p50 = 3.74 ms` vs `0.08 ms` on DX12, and `slot_offers = 0`. Fix Vulkan's under-contention fresh-delivery drop before considering Vulkan as default.
+
+### Test 2 — Vulkan `--flow-steps=record` (30 s live gameplay, `test2_flow_record.json`)
+- **Verdict: STRONG PASS**
+  - **Backend:** `gpu_qcom_v1` (`VK_QCOM_image_processing` v1 hardware block-match)
+  - **Steps recorded:** `478` frames (`1,720,800` tiles); **step tile accept rate = `88.24%`** (`1,518,383 / 1,720,800`)
+  - **Chained moves passing flow color check:** **`95.23%`** (`617,877 / 648,813` valid chain tiles; `207 / 493` chains built, `87.1%` valid tiles per chain; drops: `gap=21` from `>100 ms` hitches at ~16.6 FPS, `missing=14`, `cut=0`, `resize=0`) — massively beats the ~50% r21 historical concern.
+  - **Real-game GPU step time:** **`0.207 ms` p50 / `0.227 ms` p95** (`494` samples) — clears `<= 0.25 ms` even under `16.5 W` game GPU saturation.
+  - **Baseline GPU catch-up (catch-up OFF):** `moved=70,298` (`16.1%`), `still=9,470` (`2.2%`), **`gave_up=357,232` (`81.7%`)**; ML hidden `3.06%`, weak `2.05%`.
+
+### Test 3 — Vulkan Visual A/B: `--flow-steps=off --no-flow-catchup` vs `--flow-steps=gpu --flow-catchup` (`test3b_on.json`, 97.0 s)
+- **User visual verdict: PASS ("this is better it seems")** — faster camera turns and character motion across a still camera held lighting more tightly on the character compared to baseline ("seems fine"), with zero HUD drag or visual artifacts.
+- **Live 97 s telemetry (`test3b_on.json`, `1,263` steps, `1,291` presents):**
+  - **Step tile accept rate:** **`91.05%`** (`4,139,767 / 4,546,800`); **chain color-OK rate:** **`96.60%`** (`1,909,461 / 1,976,641`); **`340` chain-driven multilayer switch-ons** (`26.8%` of ML frames); `0` rejected / `0` ambient-only frames (`1,267 / 1,285` ML).
+  - **GPU catch-up rescue:** **`88,240` catch-up tiles** rescued; `moved_tiles` nearly **doubled** (`16.1% → 30.0%`, `163,012`), `still_tiles` rose to `14.0%` (`76,059`), and **`gave_up_tiles` dropped `−25.7 pts` (`81.7% → 56.0%`, `304,649`)**.
+  - **ML hidden/weak tiles dropped:** hidden `3.06% → 1.95%`, weak `2.05% → 1.05%`.
+  - **GPU overhead:** `step_gpu_ms` **`0.196 ms` p50 / `0.223 ms` p95** (`1,289` samples); `compose_ms_med = 3.17 ms` (vs `3.35 ms` in Test 2 without catch-up); `catchup_waits = 1,239`, `catchup_already_ready = 41`.
+
