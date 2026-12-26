@@ -1861,6 +1861,118 @@ static void check_pyramid_recycled_buffer_384() {
     check(restart_diff == 0.0f, "Sequence restart failed to invalidate cached reference pyramid!");
 }
 
+static void check_text_only_hud_guard() {
+    constexpr int w = 1443, h = 900; // odd width exercises NEON + scalar tail
+    constexpr int gw = 320, gh = 180;
+    Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+    e.configure(w, h);
+    returnal_fast::ThreadPool pool(4);
+    auto is_glyph = [](int x, int y, int x0, int y0, int cap_h) -> bool {
+        if (y < y0 || y >= y0 + cap_h || x < x0) return false;
+        const int cw = std::max(10, int(std::lround(cap_h * 0.68)));
+        const int adv = cw + std::max(4, cap_h / 5);
+        const int st = std::max(2, int(std::lround(cap_h * 0.125)));
+        const int gi = (x - x0) / adv, lx = (x - x0) - gi * adv, ly = y - y0;
+        if (gi < 0 || gi >= 8 || lx >= cw) return false;
+        const int my = (cap_h - st) / 2;
+        return lx < st || lx >= cw - st || (ly >= my && ly < my + st); // 'H'
+    };
+
+    // 1. SDR: HUD Guard Off byte-exact + white letters over bright cloud (195) protected >=93% + cloud/wall removed <=2%
+    std::vector<uint8_t> src(size_t(w) * h * 4);
+    std::vector<uint8_t> text_mask(size_t(w) * h, 0);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* r = src.data() + size_t(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            uint8_t v = (y < h / 2) ? uint8_t(232 + int(6 * std::sin(x * 0.01 + y * 0.01))) : 192;
+            if (is_glyph(x, y, 120, 560, 24) || is_glyph(x, y, 120, 680, 60)) {
+                v = 252;
+                text_mask[size_t(y) * w + x] = 1;
+            }
+            r[x * 4 + 0] = r[x * 4 + 1] = r[x * 4 + 2] = v; r[x * 4 + 3] = 255;
+        }
+    }
+    std::vector<float> proxy;
+    e.downsample_proxy(src.data(), w * 4, proxy, pool);
+    std::vector<float> edit(proxy.size(), -0.12f);
+    std::vector<uint8_t> out_off0(src.size()), out_off1(src.size()), out_leg(src.size()), out_new(src.size());
+    overlay_extras::OverlayPostView pv_off{}, pv_leg{}, pv_new{};
+    pv_leg.hud_guard = true; pv_leg.legacy_hud = true;
+    pv_new.hud_guard = true; pv_new.legacy_hud = false;
+    e.compose_edit(edit, proxy, src.data(), w * 4, out_off0.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, nullptr);
+    e.compose_edit(edit, proxy, src.data(), w * 4, out_off1.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, &pv_off);
+    check(out_off0 == out_off1, "SDR HUD Guard Off must be byte-exact");
+    e.compose_edit(edit, proxy, src.data(), w * 4, out_leg.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, &pv_leg);
+    e.compose_edit(edit, proxy, src.data(), w * 4, out_new.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, &pv_new);
+
+    double txt_off = 0, txt_leg = 0, txt_new = 0, cld_off = 0, cld_leg = 0, cld_new = 0;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t o = (size_t(y) * w + x) * 4;
+            if (text_mask[size_t(y) * w + x]) {
+                txt_off += std::abs(int(out_off0[o]) - int(src[o]));
+                txt_leg += std::abs(int(out_leg[o]) - int(src[o]));
+                txt_new += std::abs(int(out_new[o]) - int(src[o]));
+            } else if (y < h / 2 - 40) {
+                cld_off += std::abs(int(out_off0[o]) - int(src[o]));
+                cld_leg += std::abs(int(out_leg[o]) - int(src[o]));
+                cld_new += std::abs(int(out_new[o]) - int(src[o]));
+            }
+        }
+    }
+    const double sdr_txt_kept = (1.0 - txt_new / txt_off) / (1.0 - txt_leg / txt_off);
+    const double sdr_cld_rem_new = 1.0 - cld_new / cld_off;
+    const double sdr_cld_rem_leg = 1.0 - cld_leg / cld_off;
+    check(sdr_txt_kept >= 0.93, "SDR text-only HUD guard kept < 93% of legacy text protection");
+    check(sdr_cld_rem_leg > 0.50 && sdr_cld_rem_new <= 0.02, "SDR bright cloud removal did not drop <= 2%");
+
+    // 2. HDR: HUD Guard Off byte-exact + white letters over 0.25x mid protected >=93% + cloud (0.9x) removed <=2%
+    const auto hdr = hexen_hdr::HdrSurfaceParams::from_nits(160.0f);
+    std::vector<uint8_t> hsrc(size_t(w) * h * 8);
+    __fp16* hf = reinterpret_cast<__fp16*>(hsrc.data());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float m = (y < h / 2) ? (0.90f + 0.08f * std::sin(x * 0.01f + y * 0.01f)) : 0.25f;
+            if (text_mask[size_t(y) * w + x]) m = 1.00f;
+            const float L = m * hdr.sdr_white_scale;
+            const size_t o = (size_t(y) * w + x) * 4;
+            hf[o + 0] = (__fp16)L; hf[o + 1] = (__fp16)L; hf[o + 2] = (__fp16)L; hf[o + 3] = (__fp16)1.0f;
+        }
+    }
+    std::vector<float> hproxy;
+    e.downsample_proxy_rgba16f(hsrc.data(), w * 8, hproxy, hdr.inv_white_scale, pool);
+    std::vector<uint8_t> hoff0(hsrc.size()), hoff1(hsrc.size()), hleg(hsrc.size()), hnew(hsrc.size());
+    e.compose_edit_rgba16f(edit, hproxy, hsrc.data(), w * 8, hoff0.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, nullptr);
+    e.compose_edit_rgba16f(edit, hproxy, hsrc.data(), w * 8, hoff1.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, &pv_off);
+    check(hoff0 == hoff1, "HDR HUD Guard Off must be byte-exact");
+    e.compose_edit_rgba16f(edit, hproxy, hsrc.data(), w * 8, hleg.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, &pv_leg);
+    e.compose_edit_rgba16f(edit, hproxy, hsrc.data(), w * 8, hnew.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, &pv_new);
+    const __fp16* a0 = reinterpret_cast<const __fp16*>(hoff0.data());
+    const __fp16* al = reinterpret_cast<const __fp16*>(hleg.data());
+    const __fp16* an = reinterpret_cast<const __fp16*>(hnew.data());
+    double ht_off = 0, ht_leg = 0, ht_new = 0, hc_off = 0, hc_leg = 0, hc_new = 0;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t o = (size_t(y) * w + x) * 4;
+            const double s0 = double(hf[o]);
+            if (text_mask[size_t(y) * w + x]) {
+                ht_off += std::abs(double(a0[o]) - s0);
+                ht_leg += std::abs(double(al[o]) - s0);
+                ht_new += std::abs(double(an[o]) - s0);
+            } else if (y < h / 2 - 40) {
+                hc_off += std::abs(double(a0[o]) - s0);
+                hc_leg += std::abs(double(al[o]) - s0);
+                hc_new += std::abs(double(an[o]) - s0);
+            }
+        }
+    }
+    const double hdr_txt_kept = (1.0 - ht_new / ht_off) / (1.0 - ht_leg / ht_off);
+    const double hdr_cld_rem_new = 1.0 - hc_new / hc_off;
+    const double hdr_cld_rem_leg = 1.0 - hc_leg / hc_off;
+    check(hdr_txt_kept >= 0.93, "HDR text-only HUD guard kept < 93% of legacy text protection over mid bg");
+    check(hdr_cld_rem_leg > 0.50 && hdr_cld_rem_new <= 0.02, "HDR bright cloud removal did not drop <= 2%");
+}
+
 int main(int argc, char **argv) {
 
     try {
@@ -1888,6 +2000,7 @@ int main(int argc, char **argv) {
         anti_flicker_and_area_proxy_checks();
         async_640_pan_and_twoband_checks();
         check_pyramid_recycled_buffer_384();
+        check_text_only_hud_guard();
         if (argc==2 && std::string(argv[1])=="--image") {
             image_benchmark();
             return 0;

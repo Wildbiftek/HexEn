@@ -778,6 +778,7 @@ struct LiveHybrid {
     // list retires. Never poll a different slot or reuse a previous edit.
     uint64_t matched_source=0, matched_fence=0, packed_source=0;
     bool packed_upload=false;
+    bool legacy_hud=false;
     void await_matched(uint64_t id,const Dx12Hybrid::Lease& lease,
                        std::vector<float>& low,std::vector<float>& high) {
         if(!dx || dx->pending<0 || !id || !dx->split_proxy ||
@@ -823,7 +824,7 @@ struct LiveHybrid {
         gate.ticket=matched_fence;
         gate.bytes=dx->grid_bytes;
         gate.fence=dx->edits_ready.Get();
-        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0);
+        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0) | ((hud && legacy_hud) ? 32 : 0);
         dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                    Alignment{0,0,scale,1,0,0,lock_mode,reg},true,false,
                    s.write,nullptr,false,nullptr,++grid_version,0,0,&gate);
@@ -875,7 +876,7 @@ struct LiveHybrid {
         const void* e=slot ? slot : static_cast<const void*>(edit.data.data());
         const void* g=slot && !dx->resident_guide ? slot+dx->grid_bytes : static_cast<const void*>(guide.data.data());
         dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
-                   Alignment{0,0,scale,1,0,0,0,hud?2:0},corrected,false,
+                   Alignment{0,0,scale,1,0,0,0,(hud?2:0)|((hud&&legacy_hud)?32:0)},corrected,false,
                    corrected?e:nullptr,corrected && !dx->resident_guide?g:nullptr,
                    false,nullptr,corrected?++grid_version:0);
         count_matched(corrected,slot!=nullptr);
@@ -1072,7 +1073,7 @@ struct LiveHybrid {
         const BYTE* slot_ptr = (corrected && tk.packed) ? dx->ring[tk.slot].write : nullptr;
         const void* e = slot_ptr ? slot_ptr : static_cast<const void*>(edit.data.data());
         const void* g = (slot_ptr && !dx->resident_guide) ? (slot_ptr + dx->grid_bytes) : static_cast<const void*>(guide.data.data());
-        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0);
+        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0) | ((hud && legacy_hud) ? 32 : 0);
         dx->render(chain, Settings{width, height, width, height, 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1},
                    Alignment{0, 0, scale, 1, 0, 0, lock_mode, reg}, corrected, false,
                    corrected ? e : nullptr, (corrected && !dx->resident_guide) ? g : nullptr,
@@ -1661,8 +1662,9 @@ struct LiveHybrid {
         else if (effect->capture_ms<stable_since) ++stats.reused;
         bool cropped = source.Get() == owned_view.Get();
         const int cont_flags = cont_mode ? (8 + (match.ambient_only ? 16 : 0)) : 0;
+        const int leg_hud_flag = (hud && legacy_hud) ? 32 : 0;
         Alignment pose{float(match.dx)+match.sub_dx,float(match.dy)+match.sub_dy,strength*match.weight,
-                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)+cont_flags};
+                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)+cont_flags+leg_hud_flag};
         const bool refine=match.accept && !match.ambient_only && regions && local_motion && sampled_at>last;
         if(refine) ++stats.refinements;
         if(vk) {

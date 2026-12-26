@@ -185,20 +185,38 @@ float4 reconstruct(int2 p) {
         relit=saturate(base+delta);
     }
 #ifdef HEXEN_LIVE
-    // Same bright/neutral text roll-off as OverlayPostView's HDR/SDR paths.
+    // Same bright/neutral text roll-off as OverlayPostView's HDR/SDR paths,
+    // gated by 5-cell local contrast on the current small picture so clouds, snow and walls stay lit.
     if(regional & 2) {
+        float protect=0;
         if(hdrMode) {
-            float mn=max(0,min(min(base.x,base.y),base.z)/white);
-            float neutral=saturate((.25-max(0,peak-mn))/.20);
-            float protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
-            relit=lerp(relit,base,.88*protect);
+            if(peak>.60) {
+                float mn=max(0,min(min(base.x,base.y),base.z)/white);
+                float neutral=saturate((.25-max(0,peak-mn))/.20);
+                protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
+            }
         } else if(peak>205./255.) {
             float mn=min(min(base.x,base.y),base.z);
             float wb=saturate((peak-205./255.)*(255./42.));
             float wn=saturate((48./255.-(peak-mn))*(255./36.));
             float wp=saturate((peak-238./255.)*(255./17.));
-            relit=lerp(relit,base,.88*max(wb*wn,wp));
+            protect=max(wb*wn,wp);
         }
+        [branch] if(protect>0 && !(regional & 32)) {
+            int2 hstep=max(int2(2,2),(14*fit+sourceSize/2)/sourceSize);
+            int hyOff=(viewPad.x&1)?0:grid1.y;
+            float3 hc0=now;
+            float3 hcL=currentProxy.Load(int3(int2(max(0,cell.x-hstep.x),cell.y+hyOff),0)).rgb;
+            float3 hcR=currentProxy.Load(int3(int2(min(grid.x-1,cell.x+hstep.x),cell.y+hyOff),0)).rgb;
+            float3 hcU=currentProxy.Load(int3(int2(cell.x,max(0,cell.y-hstep.y)+hyOff),0)).rgb;
+            float3 hcD=currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+hstep.y)+hyOff),0)).rgb;
+            float low=min(max(max(hc0.x,hc0.y),hc0.z),
+                          min(min(max(max(hcL.x,hcL.y),hcL.z),max(max(hcR.x,hcR.y),hcR.z)),
+                              min(max(max(hcU.x,hcU.y),hcU.z),max(max(hcD.x,hcD.y),hcD.z))));
+            float p01=hdrMode ? max(max(nativeP.x,nativeP.y),nativeP.z) : peak;
+            protect*=saturate((p01-low-.06)/.10);
+        }
+        if(protect>0) relit=lerp(relit,base,.88*protect);
     }
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);
@@ -273,10 +291,26 @@ float4 reconstruct(int2 p) {
     float3 relit=max(min(0,base),base+float3(dlin));
 #ifdef HEXEN_LIVE
     if(regional & 2) {
-        min16float mn=max(min16float(0),min(min(base16.x,base16.y),base16.z)/white16);
-        min16float neutral=saturate((min16float(.25)-max(min16float(0),peak-mn))/min16float(.20));
-        min16float protect=max(neutral*saturate((peak-min16float(.60))/min16float(.35)),saturate((peak-min16float(.85))/min16float(.15)));
-        relit=lerp(relit,base,.88*float(protect));
+        min16float protect=min16float(0);
+        if(peak>min16float(.60)) {
+            min16float mn=max(min16float(0),min(min(base16.x,base16.y),base16.z)/white16);
+            min16float neutral=saturate((min16float(.25)-max(min16float(0),peak-mn))/min16float(.20));
+            protect=max(neutral*saturate((peak-min16float(.60))/min16float(.35)),saturate((peak-min16float(.85))/min16float(.15)));
+        }
+        [branch] if(protect>min16float(0) && !(regional & 32)) {
+            int2 hstep=max(int2(2,2),(14*fit+sourceSize/2)/sourceSize);
+            int hyOff=(viewPad.x&1)?0:grid1.y;
+            min16float3 hcL=min16float3(currentProxy.Load(int3(int2(max(0,cell.x-hstep.x),cell.y+hyOff),0)).rgb);
+            min16float3 hcR=min16float3(currentProxy.Load(int3(int2(min(grid.x-1,cell.x+hstep.x),cell.y+hyOff),0)).rgb);
+            min16float3 hcU=min16float3(currentProxy.Load(int3(int2(cell.x,max(0,cell.y-hstep.y)+hyOff),0)).rgb);
+            min16float3 hcD=min16float3(currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+hstep.y)+hyOff),0)).rgb);
+            min16float low=min(max(max(now.x,now.y),now.z),
+                               min(min(max(max(hcL.x,hcL.y),hcL.z),max(max(hcR.x,hcR.y),hcR.z)),
+                                   min(max(max(hcU.x,hcU.y),hcU.z),max(max(hcD.x,hcD.y),hcD.z))));
+            float p01=float(max(max(nativeP.x,nativeP.y),nativeP.z));
+            protect*=min16float(saturate((p01-float(low)-.06)/.10));
+        }
+        if(protect>min16float(0)) relit=lerp(relit,base,.88*float(protect));
     }
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);
@@ -465,13 +499,38 @@ static constexpr UINT kCompactPitch = kCW * 8;
 static constexpr UINT kGridPitch = kGW * 8;
 static constexpr UINT kGridBytes = kGridPitch * kGH;
 
+// Crisp 5x7 uppercase letter strokes ("HEXEN 0123") at 56 px height (8 px stroke) inside [x=2200..2760, y=60..220].
+static bool is_bench_hud_letter(int x, int y) {
+    static constexpr uint8_t kGlyphs[9][7] = {
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // H
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // X
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, // N
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, // 0
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
+        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}, // 2
+        {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E}, // 3
+    };
+    constexpr int kScale = 8; // 40x56 px letters, 8 px strokes
+    constexpr int kX0 = 2216, kY0 = 112, kAdv = 58;
+    if (y < kY0 || y >= kY0 + 7 * kScale || x < kX0) return false;
+    const int rel_x = x - kX0;
+    const int gi = rel_x / kAdv;
+    const int lx = rel_x - gi * kAdv;
+    if (gi < 0 || gi >= 9 || lx >= 5 * kScale) return false;
+    const int gx = lx / kScale;
+    const int gy = (y - kY0) / kScale;
+    return ((kGlyphs[gi][gy] >> (4 - gx)) & 1) != 0;
+}
+
 static std::vector<__fp16> make_hdr_scene() {
     std::vector<__fp16> img(size_t(kW) * kH * 4);
     for (int y = 0; y < kH; ++y) {
         for (int x = 0; x < kW; ++x) {
             float v = 0.04f + 0.55f * (0.5f + 0.5f * std::sin(x * 0.031f + y * 0.017f)) *
                                   (0.5f + 0.5f * std::cos(x * 0.013f - y * 0.029f));
-            // Sharp edge grid + negative WCG border + >1.0 specular + bright neutral HUD block
+            // Sharp edge grid + negative WCG border + >1.0 specular + bright neutral HUD letter shapes
             if ((x % 47 < 3) || (y % 37 < 2)) v += 0.35f;
             float r = v;
             float g = 0.85f * v + 0.08f * std::sin(float(x) * 0.05f);
@@ -482,7 +541,7 @@ static std::vector<__fp16> make_hdr_scene() {
                 g = 3.2f;
                 b = 1.6f;
             }
-            if (x >= 2200 && x < 2760 && y >= 60 && y < 220) {
+            if (is_bench_hud_letter(x, y)) {
                 r = g = b = 1.85f;
             }
             size_t o = (size_t(y) * kW + x) * 4;
@@ -1499,7 +1558,7 @@ static std::vector<BYTE> make_sdr_scene() {
             float r = std::clamp(v, 0.0f, 1.0f);
             float g = std::clamp(0.88f * v + 0.06f * std::sin(float(x) * 0.05f), 0.0f, 1.0f);
             float b = std::clamp(0.76f * v + 0.05f * std::cos(float(y) * 0.07f), 0.0f, 1.0f);
-            if (x >= 2200 && x < 2760 && y >= 60 && y < 220) r = g = b = 0.96f;
+            if (is_bench_hud_letter(x, y)) r = g = b = 0.96f;
             size_t o = (size_t(y) * kW + x) * 4;
             img[o + 0] = BYTE(std::lround(b * 255.0f));
             img[o + 1] = BYTE(std::lround(g * 255.0f));

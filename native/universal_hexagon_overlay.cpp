@@ -3199,6 +3199,7 @@ struct OverlayState {
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     std::atomic<bool> legacy_bright{true};  // Step 2 WP rule stays opt-in (--no-legacy-bright) after clip/flicker gate misses
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
+    std::atomic<bool> legacy_hud{true};   // Step 3 text-only HUD guard stays opt-in (--no-legacy-bright) after HDR bright-cloud gate miss
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -8625,6 +8626,7 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
         }
         if (fp16_written) gpu.commit_matched_slot_packed(cur_tk);
         else gpu.pack_matched_slot(cur_tk, eng_slot.edit_grid, eng_slot.proxy, true);
+        gpu.legacy_hud = false;
         gpu.draw_matched_slot(nullptr, cur_tk, 1.35f, true, true, offscreen_rt.Get());
         dx12->readback_texture(offscreen_rt.Get(), gpu_out.data(), pitch);
         hr_check(cur_lease.release(), "Release selfcheck lease");
@@ -8633,6 +8635,7 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
         const uint8_t* src_bytes = raw_bytes[f].data();
         overlay_extras::OverlayPostView pv{};
         pv.hud_guard = true;
+        pv.legacy_hud = false;
 
         double pr16_mx = 0.0, ed16_mx = 0.0;
         double fp32_pr_rms = 0.0, fp32_pr_mx = 0.0;
@@ -12447,6 +12450,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     pv.loupe_half = std::clamp(std::min(cw, ch) / 5, 64, 220);
                     pv.xray_mode = xray_mode_cur;
                     pv.hud_guard = hud_guard_cur;
+                    pv.legacy_hud = st.legacy_hud.load(std::memory_order_relaxed);
                     pv.surface_lock = sync_now ? 0 : std::clamp(st.surface_lock.load(std::memory_order_relaxed), 0, 2);
                     pv.image = st.image.load();
                     const overlay_extras::OverlayPostView* pv_ptr =
@@ -13472,6 +13476,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
                                     overlay_extras::OverlayPostView clean_pv{};
                                     clean_pv.hud_guard = hud_guard_cur;
+                                    clean_pv.legacy_hud = pv.legacy_hud;
                                     clean_pv.surface_lock = pv.surface_lock;
                                     clean_pv.image = pv.image;
                                     clean_pv.xray_mode = xray_mode_cur;
@@ -13590,6 +13595,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             auto finish_hybrid=[&](ID3D11Texture2D* target) {
                                 gpu->direct_pack=st.vk_pack;
                                 gpu->gpu_antiflicker=st.gpu_antiflicker.load(std::memory_order_relaxed);
+                                gpu->legacy_hud=pv.legacy_hud;
                                 gpu->finish(target,have_edit?cur_eff.get():nullptr,aligned,
                                                 boost*strength/255.f,pv.surface_lock,st.regional_motion,hud_guard_cur,
                                                 now_ms(),elastic_ctrl.source_period_ms(),
@@ -14547,6 +14553,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(audit_sync) dx12->audit.input=borrowed.owner ? borrowed.image.Get() :
                                     dx12->ring[dx12->pending].base.Get();
 #endif
+                                gpu->legacy_hud = pv.legacy_hud;
                                 gpu->queue_matched(swapchain.Get(),sync_id,t_frame0,boost*strength/255.f,
                                                    hud_guard_cur,edit_gate,
                                                    st.surface_lock.load(std::memory_order_relaxed),
@@ -14761,6 +14768,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
                                 overlay_extras::OverlayPostView clean_pv{};
                                 clean_pv.hud_guard = hud_guard_cur;
+                                clean_pv.legacy_hud = pv.legacy_hud;
                                 clean_pv.image = pv.image;
                                 clean_pv.xray_mode = xray_mode_cur;
                                 double dummy_cm = 0.0;
@@ -14946,8 +14954,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
 #endif
                         if(edit_gate.slot) gpu->finish_matched(sync_id,t_frame0,edit_gate);
-                        else gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
+                        else {
+                            gpu->legacy_hud = pv.legacy_hud;
+                            gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
                                                     nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify);
+                        }
                         if(dx12->shared_input) ++sess_tel.sync_shared_frames;
                         if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
                         if(dx12->linear_edit && !sync_npu_passthrough) ++sess_tel.sync_linear_frames;
@@ -18508,6 +18519,9 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         view.image = overlay_extras::read_image(job);
         view.surface_lock = std::clamp(job.value("surface_lock", 0), 0, 2);
         view.hud_guard = job.value("hud_guard", false);
+        const bool job_leg_bright = job.value("legacy_bright", cli_legacy_bright);
+        const bool job_leg_explicit = job.value("legacy_bright", cli_legacy_explicit);
+        view.legacy_hud = job.value("legacy_hud", job_leg_bright);
         const bool hdr_job = job.value("hdr", false);
         const hexen_hdr::HdrSurfaceParams hdr_params = hexen_hdr::HdrSurfaceParams::from_nits(job.value("hdr_white_nits", 160.0f));
         const int jpitch = hdr_job ? (W * 8) : pitch;
@@ -18519,8 +18533,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             std::clamp(job.value("white_point_mode", 0), 0, 2),
             std::clamp(job.value("white_point_pct", 100), 70, 150),
         };
-        const bool job_leg_bright = job.value("legacy_bright", cli_legacy_bright);
-        engine.set_legacy_bright(job_leg_bright, job.value("legacy_bright", cli_legacy_explicit));
+        engine.set_legacy_bright(job_leg_bright, job_leg_explicit);
         engine.set_white_point_knee(job.value("wp_knee", 0.80f));
         engine.set_white_point_boost(boost);
         engine.set_nr_conditioning(
@@ -21715,33 +21728,55 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
     }
 
     // -------------------------------------------------------------------------
-    // Feature #4: Highlight / UI Text Protection Roll-Off (HUD Guard)
+    // Feature #4: Highlight / UI Text Protection Roll-Off (Text-Only HUD Guard)
     // -------------------------------------------------------------------------
     std::vector<uint8_t> hud_src = frames[0];
-    // Draw a crisp bright white HUD text block [y=120..200, x=120..440] with RGB=(252,252,252)
-    // and ensure a strong edit exists underneath by creating a synthetic signed edit test too
-    for (int y = 120; y < 200; ++y) {
+    // Render crisp real white letter shapes ("HEXEN") at 84 px height (12 px strokes) over a
+    // mid-tone HUD strip [y=100..220, x=100..620] (RGB 170..178 <= 205) so the 5-cell text-only guard
+    // sees genuine glyph strokes and proxy cells on letter strokes remain surface-matched (high delta_off).
+    auto is_hud_glyph_px = [](int x, int y) -> bool {
+        static constexpr uint8_t kGlyphs[5][7] = {
+            {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // H
+            {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+            {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // X
+            {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+            {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, // N
+        };
+        constexpr int kScale = 12; // 60x84 px letters, 12 px stroke width (within 22-110 px text range)
+        constexpr int kX0 = 130, kY0 = 118, kAdv = 88;
+        if (y < kY0 || y >= kY0 + 7 * kScale || x < kX0) return false;
+        const int rel_x = x - kX0;
+        const int gi = rel_x / kAdv;
+        const int lx = rel_x - gi * kAdv;
+        if (gi < 0 || gi >= 5 || lx >= 5 * kScale) return false;
+        const int gx = lx / kScale;
+        const int gy = (y - kY0) / kScale;
+        return ((kGlyphs[gi][gy] >> (4 - gx)) & 1) != 0;
+    };
+    for (int y = 100; y < 220; ++y) {
         uint8_t* r = hud_src.data() + size_t(y) * size_t(pitch);
-        for (int x = 120; x < 440; ++x) {
-            r[x * 4 + 0] = 252; r[x * 4 + 1] = 252; r[x * 4 + 2] = 252; r[x * 4 + 3] = 255;
+        for (int x = 100; x < 620; ++x) {
+            if (is_hud_glyph_px(x, y)) {
+                r[x * 4 + 0] = 252; r[x * 4 + 1] = 252; r[x * 4 + 2] = 252; r[x * 4 + 3] = 255;
+            } else {
+                r[x * 4 + 0] = 170; r[x * 4 + 1] = 174; r[x * 4 + 2] = 178; r[x * 4 + 3] = 255;
+            }
         }
     }
-    // Build a synthetic dark/warm-tint edit over the HUD zone to test exact HUD protection roll-off
+    // Downsample the actual text image so hud_proxy reflects true glyph contrast, and apply a strong
+    // signed edit over the HUD zone to test exact text protection roll-off.
     std::vector<float> hud_edit = ref_edit;
-    std::vector<float> hud_proxy = ref_proxy;
+    std::vector<float> hud_proxy;
+    eo.downsample_proxy(hud_src.data(), pitch, hud_proxy, pool);
     for (size_t i = 0; i + 2 < hud_edit.size(); i += 3) {
         if (std::fabs(hud_edit[i]) + std::fabs(hud_edit[i + 1]) + std::fabs(hud_edit[i + 2]) < 0.01f) {
             hud_edit[i] = -0.10f; hud_edit[i + 1] = -0.10f; hud_edit[i + 2] = -0.10f;
         }
     }
-    // Match proxy inside HUD region to white so surface-match confidence c == 1.0 (worst-case HUD tinting!)
     for (int gy = 0; gy < eo.grid_h(); ++gy) {
         for (int gx = 0; gx < eo.grid_w(); ++gx) {
             if (gy < eo.grid_h() / 4 && gx < eo.grid_w() / 4) {
                 const size_t idx = (size_t(gy) * size_t(eo.grid_w()) + size_t(gx)) * 3;
-                hud_proxy[idx + 0] = 252.0f / 255.0f;
-                hud_proxy[idx + 1] = 252.0f / 255.0f;
-                hud_proxy[idx + 2] = 252.0f / 255.0f;
                 hud_edit[idx + 0] = -0.16f;
                 hud_edit[idx + 1] = -0.14f;
                 hud_edit[idx + 2] = -0.06f;
@@ -21768,7 +21803,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         for (int x = 0; x < W; ++x) {
             const int o = x * 4;
             const int mx = std::max({int(s[o + 0]), int(s[o + 1]), int(s[o + 2])});
-            if (y >= 130 && y < 190 && x >= 130 && x < 430) {
+            if (is_hud_glyph_px(x, y)) {
                 hud_delta_off += std::abs(int(a[o + 0]) - int(s[o + 0])) + std::abs(int(a[o + 1]) - int(s[o + 1])) + std::abs(int(a[o + 2]) - int(s[o + 2]));
                 hud_delta_on  += std::abs(int(b[o + 0]) - int(s[o + 0])) + std::abs(int(b[o + 1]) - int(s[o + 1])) + std::abs(int(b[o + 2]) - int(s[o + 2]));
                 hud_px_cnt += 3;
@@ -24124,6 +24159,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_base_tier.store(vk_base_tier);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
+        st.legacy_hud.store(legacy_bright);
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);

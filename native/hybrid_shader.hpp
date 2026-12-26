@@ -765,20 +765,54 @@ float4 reconstruct(int2 p) {
         relit=saturate(base+delta);
     }
 #ifdef HEXEN_LIVE
-    // Same bright/neutral text roll-off as OverlayPostView's HDR/SDR paths.
+    // Same bright/neutral text roll-off as OverlayPostView's HDR/SDR paths,
+    // gated by 5-cell local contrast on the current small picture so clouds, snow and walls stay lit.
     if(regional & 2) {
+        float protect=0;
         if(hdrMode) {
-            float mn=max(0,min(min(base.x,base.y),base.z)/white);
-            float neutral=saturate((.25-max(0,peak-mn))/.20);
-            float protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
-            relit=lerp(relit,base,.88*protect);
+            if(peak>.60) {
+                float mn=max(0,min(min(base.x,base.y),base.z)/white);
+                float neutral=saturate((.25-max(0,peak-mn))/.20);
+                protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
+            }
         } else if(peak>205./255.) {
             float mn=min(min(base.x,base.y),base.z);
             float wb=saturate((peak-205./255.)*(255./42.));
             float wn=saturate((48./255.-(peak-mn))*(255./36.));
             float wp=saturate((peak-238./255.)*(255./17.));
-            relit=lerp(relit,base,.88*max(wb*wn,wp));
+            protect=max(wb*wn,wp);
         }
+        [branch] if(protect>0 && !(regional & 32)) {
+            int2 hstep=max(int2(2,2),(14*fit+sourceSize/2)/sourceSize);
+#ifdef HEXEN_SYNC_DRAW
+            int2 hcell=clamp(int2(floor(coord+.5)),0,grid-1);
+            int hyOff=(viewPad.x&1)?0:grid1.y;
+            float3 hc0=currentProxy.Load(int3(hcell+int2(0,hyOff),0)).rgb;
+            float3 hcL=currentProxy.Load(int3(int2(max(0,hcell.x-hstep.x),hcell.y+hyOff),0)).rgb;
+            float3 hcR=currentProxy.Load(int3(int2(min(grid.x-1,hcell.x+hstep.x),hcell.y+hyOff),0)).rgb;
+            float3 hcU=currentProxy.Load(int3(int2(hcell.x,max(0,hcell.y-hstep.y)+hyOff),0)).rgb;
+            float3 hcD=currentProxy.Load(int3(int2(hcell.x,min(grid.y-1,hcell.y+hstep.y)+hyOff),0)).rgb;
+#elif defined(HEXEN_ASYNC_VK)
+            float3 hc0=now;
+            float3 hcL=currentAt(int2(max(0,cell.x-hstep.x),cell.y));
+            float3 hcR=currentAt(int2(min(grid.x-1,cell.x+hstep.x),cell.y));
+            float3 hcU=currentAt(int2(cell.x,max(0,cell.y-hstep.y)));
+            float3 hcD=currentAt(int2(cell.x,min(grid.y-1,cell.y+hstep.y)));
+#else
+            int hyOff=(viewPad.x&1)?0:grid1.y;
+            float3 hc0=now;
+            float3 hcL=currentProxy.Load(int3(int2(max(0,cell.x-hstep.x),cell.y+hyOff),0)).rgb;
+            float3 hcR=currentProxy.Load(int3(int2(min(grid.x-1,cell.x+hstep.x),cell.y+hyOff),0)).rgb;
+            float3 hcU=currentProxy.Load(int3(int2(cell.x,max(0,cell.y-hstep.y)+hyOff),0)).rgb;
+            float3 hcD=currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+hstep.y)+hyOff),0)).rgb;
+#endif
+            float low=min(max(max(hc0.x,hc0.y),hc0.z),
+                          min(min(max(max(hcL.x,hcL.y),hcL.z),max(max(hcR.x,hcR.y),hcR.z)),
+                              min(max(max(hcU.x,hcU.y),hcU.z),max(max(hcD.x,hcD.y),hcD.z))));
+            float p01=hdrMode ? max(max(nativeP.x,nativeP.y),nativeP.z) : peak;
+            protect*=saturate((p01-low-.06)/.10);
+        }
+        if(protect>0) relit=lerp(relit,base,.88*protect);
     }
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);

@@ -2371,6 +2371,13 @@ public:
                         AsyncComposeOpts async_opts = {}) const {
         const bool tuned = post_view && post_view->image.active();
         const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
+        const float* cur_hud_proxy = (async_opts.cur_proxy &&
+            async_opts.cur_proxy_size == size_t(grid_w_) * size_t(grid_h_) * 3)
+            ? async_opts.cur_proxy
+            : proxy_ptr;
+        const overlay_extras::OverlayPostView::HudProxyView hud_proxy_view{
+            cur_hud_proxy, grid_w_, grid_h_, fit_w_, fit_h_, off_x_, off_y_, src_w_, src_h_
+        };
         const bool async_amb_only = async_opts.enabled && async_opts.ambient_only;
         if (async_amb_only || !async_opts.enabled) reset_async_display_history();
         const float async_amb_k = std::clamp(async_opts.ambient_weight, 0.0f, 1.0f);
@@ -2582,7 +2589,7 @@ public:
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
-                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x);
+                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x, &hud_proxy_view);
                 }
             } else if (!use_jbu) {
                 std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
@@ -2879,7 +2886,7 @@ public:
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
-                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x);
+                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x, &hud_proxy_view);
                 }
             } else {
                 ComposeBandScratch::CornerRow local_cr[2];
@@ -3223,7 +3230,7 @@ public:
                         dp[i + 3] = 255;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
-                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x);
+                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x, &hud_proxy_view);
                 }
             }
 #if defined(__aarch64__)
@@ -3250,6 +3257,13 @@ public:
                                 AsyncComposeOpts async_opts = {}) const {
         const bool tuned = post_view && post_view->image.active();
         const int surf_lock = post_view ? std::clamp(post_view->surface_lock, 0, 2) : 0;
+        const float* cur_hud_proxy = (async_opts.cur_proxy &&
+            async_opts.cur_proxy_size == size_t(grid_w_) * size_t(grid_h_) * 3)
+            ? async_opts.cur_proxy
+            : proxy_ptr;
+        const overlay_extras::OverlayPostView::HudProxyView hud_proxy_view{
+            cur_hud_proxy, grid_w_, grid_h_, fit_w_, fit_h_, off_x_, off_y_, src_w_, src_h_
+        };
         const bool async_amb_only = async_opts.enabled && async_opts.ambient_only;
         if (async_amb_only || !async_opts.enabled) reset_async_display_history();
         const float async_amb_k = std::clamp(async_opts.ambient_weight, 0.0f, 1.0f);
@@ -3470,7 +3484,7 @@ public:
                         dpf[o + 3] = (__fp16)1.0f;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
-                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws);
+                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws, &hud_proxy_view);
                 }
             } else if (!use_jbu) {
                 std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
@@ -3753,7 +3767,7 @@ public:
                         dpf[o + 3] = (__fp16)1.0f;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
-                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws);
+                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws, &hud_proxy_view);
                 }
             } else {
                 ComposeBandScratch::CornerRow local_cr[2];
@@ -4083,7 +4097,7 @@ public:
                         dpf[o + 3] = (__fp16)1.0f;
                     }
                     if (raw_end > 0) paint_split_line(sp, dp);
-                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws);
+                    if (pv_post) post_view->apply_row_rgba16f(y, src_w_, sp, dp, split_x, ws, &hud_proxy_view);
                 }
             }
 #if defined(__aarch64__)

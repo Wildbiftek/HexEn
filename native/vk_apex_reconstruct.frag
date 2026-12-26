@@ -210,20 +210,37 @@ void main() {
         relit = clamp(base + delta, 0.0, 1.0);
     }
 
-    // HUD Text Guard (HDR + SDR parity).
+    // HUD Text Guard (HDR + SDR parity, text-only 5-cell local contrast).
     if ((pc.regional & 2) != 0) {
+        float protect = 0.0;
         if (pc.hdrMode != 0) {
-            float mn = max(0.0, min(min(base.x, base.y), base.z) * invWhite);
-            float neutral = clamp((0.25 - max(0.0, peak - mn)) / 0.20, 0.0, 1.0);
-            float protect = max(neutral * clamp((peak - 0.60) / 0.35, 0.0, 1.0),
-                                clamp((peak - 0.85) / 0.15, 0.0, 1.0));
-            relit = mix(relit, base, 0.88 * protect);
+            if (peak > 0.60) {
+                float mn = max(0.0, min(min(base.x, base.y), base.z) * invWhite);
+                float neutral = clamp((0.25 - max(0.0, peak - mn)) / 0.20, 0.0, 1.0);
+                protect = max(neutral * clamp((peak - 0.60) / 0.35, 0.0, 1.0),
+                              clamp((peak - 0.85) / 0.15, 0.0, 1.0));
+            }
         } else if (peak > 205.0 / 255.0) {
             float mn = min(min(base.x, base.y), base.z);
             float wb = clamp((peak - 205.0 / 255.0) * (255.0 / 42.0), 0.0, 1.0);
             float wn = clamp((48.0 / 255.0 - (peak - mn)) * (255.0 / 36.0), 0.0, 1.0);
             float wp = clamp((peak - 238.0 / 255.0) * (255.0 / 17.0), 0.0, 1.0);
-            relit = mix(relit, base, 0.88 * max(wb * wn, wp));
+            protect = max(wb * wn, wp);
+        }
+        if (protect > 0.0 && (pc.regional & 32) == 0) {
+            ivec2 hstep = max(ivec2(2, 2), (14 * fit + pc.sourceSize / 2) / pc.sourceSize);
+            f16vec3 hcL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - hstep.x), cell.y + yOff)).rgb);
+            f16vec3 hcR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + hstep.x), cell.y + yOff)).rgb);
+            f16vec3 hcU = f16vec3(imageLoad(compactImg, ivec2(cell.x, max(0, cell.y - hstep.y) + yOff)).rgb);
+            f16vec3 hcD = f16vec3(imageLoad(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + hstep.y) + yOff)).rgb);
+            float16_t low16 = min(max(max(now16.x, now16.y), now16.z),
+                                  min(min(max(max(hcL.x, hcL.y), hcL.z), max(max(hcR.x, hcR.y), hcR.z)),
+                                      min(max(max(hcU.x, hcU.y), hcU.z), max(max(hcD.x, hcD.y), hcD.z))));
+            float p01 = (pc.hdrMode != 0) ? max(max(nativeP.x, nativeP.y), nativeP.z) : peak;
+            protect *= clamp((p01 - float(low16) - 0.06) / 0.10, 0.0, 1.0);
+        }
+        if (protect > 0.0) {
+            relit = mix(relit, base, 0.88 * protect);
         }
     }
 
