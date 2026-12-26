@@ -1,0 +1,142 @@
+#version 450
+#extension GL_QCOM_image_processing : require
+
+// Vulkan 1.3 + VK_QCOM_image_processing v1: Full-size (L0) 8x8 block match.
+// Exact candidate order matching CpuShortStepMatcher:
+//   1. (0, 0)
+//   2. last step's motion (if accepted)
+//   3. 4 nearest half-size results (x2)
+//   4. +-1 around best of (1..3)
+// Cost = SAD + 1*(|dx|+|dy|), reject if cost >= 1024, packed 32-bit tile output in host-cached memory.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform MatchFPC {
+    uint c0;
+    uint r0;
+    uint c1;
+    uint r1;
+    uint pad0;         // 40
+    uint hasLastStep;  // 0 or 1
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D curTex;
+layout(set = 0, binding = 1) uniform sampler2D prevTex;
+layout(set = 0, binding = 2) uniform sampler2D adjPrevTex;
+layout(set = 0, binding = 3, std430) readonly buffer StepMeta {
+    uint lumaSum[4];
+    uint meanLuma[4];
+    uint adjActive;
+} meta;
+layout(set = 0, binding = 4, std430) readonly buffer HIn { uint hPacked[]; };
+layout(set = 0, binding = 5, std430) readonly buffer LastStepIn { uint lastTiles[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer OutTiles { uint outTiles[]; };
+
+uint sad8x8(uvec2 t, uvec2 r, bool useAdj) {
+    float raw = useAdj
+        ? textureBlockMatchSADQCOM(curTex, t, adjPrevTex, r, uvec2(8u, 8u)).x
+        : textureBlockMatchSADQCOM(curTex, t, prevTex, r, uvec2(8u, 8u)).x;
+    return uint(raw * 255.0 + 0.25);
+}
+
+void main() {
+    uint tx = gl_GlobalInvocationID.x;
+    uint ty = gl_GlobalInvocationID.y;
+    if (tx >= pc.c0 || ty >= pc.r0) return;
+
+    uvec2 tcoord = uvec2(tx * 8u + pc.pad0, ty * 8u + pc.pad0);
+    bool useAdj = (meta.adjActive != 0u);
+
+    uint bestCost = 0xFFFFFFFFu;
+    int bestDx = 0;
+    int bestDy = 0;
+
+    // Candidate array to avoid redundant hardware block-match calls while keeping exact first-wins-ties order.
+    ivec2 cands[16];
+    uint nCand = 0u;
+
+    // 1. Zero
+    {
+        cands[nCand++] = ivec2(0, 0);
+        uint cost = sad8x8(tcoord, tcoord, useAdj);
+        bestCost = cost;
+        bestDx = 0;
+        bestDy = 0;
+    }
+
+    // 2. Last step's motion
+    if (pc.hasLastStep != 0u) {
+        uint lp = lastTiles[ty * pc.c0 + tx];
+        if (((lp >> 16u) & 1u) != 0u) {
+            int dx = clamp(bitfieldExtract(int(lp), 0, 8), -40, 40);
+            int dy = clamp(bitfieldExtract(int(lp), 8, 8), -40, 40);
+            if (dx != 0 || dy != 0) {
+                cands[nCand++] = ivec2(dx, dy);
+                uvec2 rcoord = uvec2(uint(int(tcoord.x) - dx), uint(int(tcoord.y) - dy));
+                uint cost = sad8x8(tcoord, rcoord, useAdj) + uint(abs(dx) + abs(dy));
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            }
+        }
+    }
+
+    // 3. 4 nearest half-size results (x2)
+    int hx0 = clamp((int(tx) - 1) >> 1, 0, int(pc.c1) - 1);
+    int hx1 = clamp((int(tx) + 1) >> 1, 0, int(pc.c1) - 1);
+    int hy0 = clamp((int(ty) - 1) >> 1, 0, int(pc.r1) - 1);
+    int hy1 = clamp((int(ty) + 1) >> 1, 0, int(pc.r1) - 1);
+    uint hidx[4] = uint[4](
+        uint(hy0) * pc.c1 + uint(hx0),
+        uint(hy0) * pc.c1 + uint(hx1),
+        uint(hy1) * pc.c1 + uint(hx0),
+        uint(hy1) * pc.c1 + uint(hx1)
+    );
+    for (uint n = 0u; n < 4u; ++n) {
+        uint hp = hPacked[hidx[n]];
+        int dx = clamp(bitfieldExtract(int(hp), 0, 8) * 2, -40, 40);
+        int dy = clamp(bitfieldExtract(int(hp), 8, 8) * 2, -40, 40);
+        bool seen = false;
+        for (uint k = 0u; k < nCand; ++k) {
+            if (cands[k].x == dx && cands[k].y == dy) { seen = true; break; }
+        }
+        if (seen) continue;
+        cands[nCand++] = ivec2(dx, dy);
+        uvec2 rcoord = uvec2(uint(int(tcoord.x) - dx), uint(int(tcoord.y) - dy));
+        uint cost = sad8x8(tcoord, rcoord, useAdj) + uint(abs(dx) + abs(dy));
+        if (cost < bestCost) {
+            bestCost = cost;
+            bestDx = dx;
+            bestDy = dy;
+        }
+    }
+
+    // 4. +-1 around the best of (1..3) using single unsigned candidate index j = 0..8
+    int bx = bestDx;
+    int by = bestDy;
+    for (uint j = 0u; j < 9u; ++j) {
+        if (j == 4u) continue;
+        int dx = clamp(bx + int(j % 3u) - 1, -40, 40);
+        int dy = clamp(by + int(j / 3u) - 1, -40, 40);
+        bool seen = false;
+        for (uint k = 0u; k < nCand; ++k) {
+            if (cands[k].x == dx && cands[k].y == dy) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (nCand < 16u) cands[nCand++] = ivec2(dx, dy);
+        uvec2 rcoord = uvec2(uint(int(tcoord.x) - dx), uint(int(tcoord.y) - dy));
+        uint cost = sad8x8(tcoord, rcoord, useAdj) + uint(abs(dx) + abs(dy));
+        if (cost < bestCost) {
+            bestCost = cost;
+            bestDx = dx;
+            bestDy = dy;
+        }
+    }
+
+    uint ux = uint(clamp(bestDx, -127, 127)) & 0xFFu;
+    uint uy = uint(clamp(bestDy, -127, 127)) & 0xFFu;
+    uint ua = (bestCost < 1024u) ? 1u : 0u;
+    uint uc = min(bestCost, 32767u);
+    outTiles[ty * pc.c0 + tx] = ux | (uy << 8u) | (ua << 16u) | (uc << 17u);
+}

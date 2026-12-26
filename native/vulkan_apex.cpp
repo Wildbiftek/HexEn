@@ -22,6 +22,7 @@
 
 #include "vulkan_apex.hpp"
 #include "vk_recovery.hpp"
+#include "vk_flow_steps.hpp"
 #include <dxgi1_4.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -80,7 +81,7 @@ struct NtHandle {
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
     X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
     X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) X(CreateDevice) X(GetDeviceProcAddr) \
-    X(GetPhysicalDeviceImageFormatProperties2)
+    X(GetPhysicalDeviceImageFormatProperties2) X(GetPhysicalDeviceFormatProperties2)
 
 #define APEX_DEV_FNS(X) \
     X(DestroyDevice) X(GetDeviceQueue2) X(DeviceWaitIdle) \
@@ -100,7 +101,8 @@ struct NtHandle {
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) \
     X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdBindPipeline) X(CmdPushConstants) X(CmdPushDescriptorSet) \
-    X(CmdPipelineBarrier2) X(CmdDispatch) X(CmdBeginRendering) X(CmdEndRendering) \
+    X(CmdPipelineBarrier2) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdFillBuffer) \
+    X(CmdBeginRendering) X(CmdEndRendering) \
     X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) \
     X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
     X(CreateSemaphore) X(DestroySemaphore) X(WaitSemaphores) X(GetSemaphoreCounterValue) \
@@ -192,9 +194,13 @@ struct ApexRenderer final : AsyncVk {
     ComPtr<ID3D11Fence> captureFenceD3D;
     VkSemaphore captureSem = VK_NULL_HANDLE;
     VkSemaphore proxyDoneSem = VK_NULL_HANDLE;
+    VkSemaphore stepDoneSem = VK_NULL_HANDLE;
     uint64_t captureSeq = 0;
     uint64_t proxySeq = 0;
+    uint64_t stepSeq = 0;
     uint64_t presentId = 0;
+    hexen::vk_flow_steps::Engine flowStepsEngine;
+    bool flowStepsActive = false;
 
     uint32_t width = 0, height = 0;
     uint32_t grid1W = 0, grid1H = 0, grid2W = 0, grid2H = 0;
@@ -253,10 +259,16 @@ struct ApexRenderer final : AsyncVk {
         BufferObj umaProxy;  // Host-cached UMA or VK_EXT_external_memory_host zero-copy ION proxy output!
         BufferObj gridStage; // Fallback staging buffer only if host_image_copy unavailable
         VkCommandBuffer proxyCmd = VK_NULL_HANDLE;
+        VkCommandBuffer stepCmd = VK_NULL_HANDLE;
         VkCommandBuffer drawCmd = VK_NULL_HANDLE;
         VkFence drawFence = VK_NULL_HANDLE;
         VkSemaphore imageAvail = VK_NULL_HANDLE;
         uint64_t proxyTicket = 0;
+        uint64_t stepTicket = 0;
+        uint32_t stepRingSlot = 0;
+        uint32_t stepTileCount = 0;
+        bool stepProduced = false;
+        bool hasStepTs = false;
         uint64_t uploadedVersion = 0;
         std::function<void()> leaseRelease;
         bool proxyRecorded = false;
@@ -664,8 +676,8 @@ struct ApexRenderer final : AsyncVk {
         if (!queryPool || tickMs <= 0.0) return;
         auto& s = slots[slotIdx];
         if (!s.hasTimestamps) return;
-        uint64_t ts[10]{};
-        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 10u, 10, sizeof(ts), ts, sizeof(uint64_t),
+        uint64_t ts[12]{};
+        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 12u, 12, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             auto span = [&](uint64_t a, uint64_t b) -> double {
                 return double((b - a) & tsMask) * tickMs;
@@ -675,9 +687,13 @@ struct ApexRenderer final : AsyncVk {
             const double reconMs = span(ts[4], ts[5]);
             const double drawMs = span(ts[6], ts[7]);
             if (s.hasIonLiftTs) lastIonLiftMs.store(span(ts[8], ts[9]), std::memory_order_relaxed);
+            if (s.hasStepTs && direct && direct->flowStepGpuMs.size() < 20000) {
+                direct->flowStepGpuMs.push_back(span(ts[10], ts[11]));
+            }
             if (direct) direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
         }
         s.hasTimestamps = false;
+        s.hasStepTs = false;
     }
 
     void recordProxyInto(VkCommandBuffer cmd, int slotIdx, Slot& s, const Frame& f, uint32_t queueFamily) {
@@ -735,7 +751,7 @@ struct ApexRenderer final : AsyncVk {
         writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &umaInfo, nullptr};
 
-        const uint32_t qBase = uint32_t(slotIdx) * 10u;
+        const uint32_t qBase = uint32_t(slotIdx) * 12u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe);
         vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 3, writes);
         vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
@@ -801,7 +817,7 @@ struct ApexRenderer final : AsyncVk {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
 
-        const uint32_t qBase = uint32_t(slotIdx) * 10u;
+        const uint32_t qBase = uint32_t(slotIdx) * 12u;
         if (queryPool && (direct || ionLiftReady)) {
             if (includeProxy) vkCmdResetQueryPool(cmd, queryPool, qBase, 10);
             else vkCmdResetQueryPool(cmd, queryPool, qBase + 2u, 6);
@@ -1153,6 +1169,8 @@ struct ApexRenderer final : AsyncVk {
         caps.calibrated_timestamps = hasExt(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         caps.qcom_box_filter = hasExt(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) && (ip1f.textureBoxFilter != 0);
         caps.qcom_block_match = hasExt(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) && (ip1f.textureBlockMatch != 0);
+        caps.qcom_r8_block_match = caps.qcom_block_match &&
+            hexen::vk_flow_steps::supports_r8_block_match(phys, vkGetPhysicalDeviceFormatProperties2);
         caps.qcom_block_match2 = hasExt(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) && (ip2f.textureBlockMatch2 != 0);
         caps.qcom_gather_linear = hasExt(VK_QCOM_IMAGE_PROCESSING_3_EXTENSION_NAME) && (ip3f.imageGatherLinear != 0);
         caps.qcom_tile_memory_heap = hasExt(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME) && (tmhf.tileMemoryHeap != 0);
@@ -1228,7 +1246,9 @@ struct ApexRenderer final : AsyncVk {
         addExt(caps.image_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
         addExt(caps.swapchain_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME);
         addExt(caps.calibrated_timestamps, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-        addExt(caps.qcom_box_filter && cfg.use_qcom_box, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
+        const bool wantQcomIp1 = (caps.qcom_box_filter && cfg.use_qcom_box) ||
+                                 (caps.qcom_r8_block_match && cfg.enable_flow_steps);
+        addExt(wantQcomIp1, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
         addExt(caps.qcom_tile_memory_heap && cfg.use_tile_memory, VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME);
         addExt(caps.qcom_tile_properties, VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
 
@@ -1272,8 +1292,9 @@ struct ApexRenderer final : AsyncVk {
         else if (caps.present_wait) { enPw.pNext = pNext; pNext = &enPw; }
 
         VkPhysicalDeviceImageProcessingFeaturesQCOM enIp1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM};
-        enIp1.textureBoxFilter = VK_TRUE;
-        if (caps.qcom_box_filter && cfg.use_qcom_box) { enIp1.pNext = pNext; pNext = &enIp1; }
+        enIp1.textureBoxFilter = (caps.qcom_box_filter && cfg.use_qcom_box) ? VK_TRUE : VK_FALSE;
+        enIp1.textureBlockMatch = (caps.qcom_r8_block_match && cfg.enable_flow_steps) ? VK_TRUE : VK_FALSE;
+        if (wantQcomIp1) { enIp1.pNext = pNext; pNext = &enIp1; }
 
         VkPhysicalDeviceTileMemoryHeapFeaturesQCOM enTmh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM, nullptr, VK_TRUE};
         if (caps.qcom_tile_memory_heap && cfg.use_tile_memory) { enTmh.pNext = pNext; pNext = &enTmh; }
@@ -1447,7 +1468,7 @@ struct ApexRenderer final : AsyncVk {
         if (tickMs > 0.0) {
             VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qpci.queryCount = 30; // 10 timestamps x 3 slots (proxy, flow, recon, draw, ionLift)
+            qpci.queryCount = 36; // 12 timestamps x 3 slots (proxy, flow, recon, draw, ionLift, flowStep)
             vkCreateQueryPool(dev, &qpci, nullptr, &queryPool);
         }
 
@@ -1605,6 +1626,55 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkImportSemaphoreWin32HandleKHR(dev, &imp), "vkImportSemaphoreWin32HandleKHR");
 
             vk_check(vkCreateSemaphore(dev, &smci, nullptr, &proxyDoneSem), "vkCreateSemaphore(proxyDone)");
+            vk_check(vkCreateSemaphore(dev, &smci, nullptr, &stepDoneSem), "vkCreateSemaphore(stepDone)");
+        }
+
+        // Optional Step 4 Vulkan QCOM v1 R8 short-step motion engine (ordinary device memory, off by default)
+        if (cfg.enable_flow_steps && caps.qcom_r8_block_match) {
+            hexen::vk_flow_steps::FnTable fsFn{};
+            fsFn.getPhysicalDeviceFormatProperties2 = vkGetPhysicalDeviceFormatProperties2;
+            fsFn.createImage = vkCreateImage;
+            fsFn.destroyImage = vkDestroyImage;
+            fsFn.getImageMemoryRequirements = vkGetImageMemoryRequirements;
+            fsFn.bindImageMemory = vkBindImageMemory;
+            fsFn.createImageView = vkCreateImageView;
+            fsFn.destroyImageView = vkDestroyImageView;
+            fsFn.createBuffer = vkCreateBuffer;
+            fsFn.destroyBuffer = vkDestroyBuffer;
+            fsFn.getBufferMemoryRequirements = vkGetBufferMemoryRequirements;
+            fsFn.bindBufferMemory = vkBindBufferMemory;
+            fsFn.allocateMemory = vkAllocateMemory;
+            fsFn.freeMemory = vkFreeMemory;
+            fsFn.mapMemory = vkMapMemory;
+            fsFn.unmapMemory = vkUnmapMemory;
+            fsFn.invalidateMappedMemoryRanges = vkInvalidateMappedMemoryRanges;
+            fsFn.createSampler = vkCreateSampler;
+            fsFn.destroySampler = vkDestroySampler;
+            fsFn.createDescriptorSetLayout = vkCreateDescriptorSetLayout;
+            fsFn.destroyDescriptorSetLayout = vkDestroyDescriptorSetLayout;
+            fsFn.createPipelineLayout = vkCreatePipelineLayout;
+            fsFn.destroyPipelineLayout = vkDestroyPipelineLayout;
+            fsFn.createShaderModule = vkCreateShaderModule;
+            fsFn.destroyShaderModule = vkDestroyShaderModule;
+            fsFn.createComputePipelines = vkCreateComputePipelines;
+            fsFn.destroyPipeline = vkDestroyPipeline;
+            fsFn.cmdBindPipeline = vkCmdBindPipeline;
+            fsFn.cmdPushConstants = vkCmdPushConstants;
+            fsFn.cmdPushDescriptorSet = vkCmdPushDescriptorSet;
+            fsFn.cmdPipelineBarrier2 = vkCmdPipelineBarrier2;
+            fsFn.cmdDispatch = vkCmdDispatch;
+            fsFn.cmdDispatchIndirect = vkCmdDispatchIndirect;
+            fsFn.cmdFillBuffer = vkCmdFillBuffer;
+            fsFn.cmdWriteTimestamp2 = vkCmdWriteTimestamp2;
+
+            hexen::vk_flow_steps::Engine::Config fsCfg{};
+            fsCfg.width = grid2W;
+            fsCfg.height = grid2H;
+            fsCfg.allow_concurrent_queues = hasDedicatedCompute && !cfg.single_submit;
+            fsCfg.queue_family_a = gfxFamily;
+            fsCfg.queue_family_b = computeFamily;
+            flowStepsEngine.init(dev, pipeCache, memProps, fsFn, fsCfg);
+            flowStepsActive = flowStepsEngine.ready();
         }
 
         // 10. Allocate 3 ring slots (strictly respecting queueSubmitBoundary=0 for GMEM tile heap!)
@@ -1646,6 +1716,8 @@ struct ApexRenderer final : AsyncVk {
             cbai.commandBufferCount = 1;
             cbai.commandPool = computePool;
             vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.proxyCmd), "AllocCmd(proxy)");
+            cbai.commandPool = cfg.single_submit ? gfxPool : computePool;
+            vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.stepCmd), "AllocCmd(step)");
             cbai.commandPool = gfxPool;
             vk_check(vkAllocateCommandBuffers(dev, &cbai, &s.drawCmd), "AllocCmd(draw)");
 
@@ -1667,11 +1739,11 @@ struct ApexRenderer final : AsyncVk {
         if (outCaps) *outCaps = caps;
         std::fprintf(stderr,
             "[vk-apex] Vulkan 1.4 ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | "
-            "qcomBox=%d tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            "qcomBox=%d flowSteps=%d tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
             activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" : "FIFO",
-            int(useBox), tileMem ? "ON" : "OFF", double(tileMemBytes) / (1024.0 * 1024.0),
+            int(useBox), int(flowStepsActive), tileMem ? "ON" : "OFF", double(tileMemBytes) / (1024.0 * 1024.0),
             int(compactInTileMem), int(flowInTileMem), caps.tile_width, caps.tile_height,
             int(caps.host_image_copy && cfg.use_host_image_copy), int(caps.unified_image_layouts),
             int(cfg.skip_ready_sem));
@@ -1690,6 +1762,7 @@ struct ApexRenderer final : AsyncVk {
         if (obsWakeEvent) CloseHandle(obsWakeEvent);
         if (dev) {
             vkDeviceWaitIdle(dev);
+            flowStepsEngine.destroy();
             clear_ion_lift();
             destroyBuffer(flowStatsBuf);
             destroyBuffer(verifyReadback);
@@ -1712,6 +1785,7 @@ struct ApexRenderer final : AsyncVk {
             if (swapchain) vkDestroySwapchainKHR(dev, swapchain, nullptr);
             if (captureSem) vkDestroySemaphore(dev, captureSem, nullptr);
             if (proxyDoneSem) vkDestroySemaphore(dev, proxyDoneSem, nullptr);
+            if (stepDoneSem) vkDestroySemaphore(dev, stepDoneSem, nullptr);
             if (proxyPipe) vkDestroyPipeline(dev, proxyPipe, nullptr);
             if (ionLiftPipe) vkDestroyPipeline(dev, ionLiftPipe, nullptr);
             if (flowPipe) vkDestroyPipeline(dev, flowPipe, nullptr);
@@ -1843,8 +1917,8 @@ struct ApexRenderer final : AsyncVk {
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
             if (queryPool && (direct || ionLiftReady)) {
-                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 10u, 2);
-                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 10u + 8u, 2);
+                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 12u, 2);
+                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 12u + 8u, 2);
             }
             if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && compactInTileMem) {
                 VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
@@ -1852,6 +1926,30 @@ struct ApexRenderer final : AsyncVk {
             }
             recordProxyInto(s.proxyCmd, curSlot, s, pf, computeFamily);
             vk_check(vkEndCommandBuffer(s.proxyCmd), "EndCmd(proxy)");
+
+            // Step 4d: record short step as a 2nd batch in the SAME vkQueueSubmit2 call with its own
+            // timeline semaphore (stepDoneSem) so proxyDoneSem fires just as early for Hexagon V81!
+            bool runStepBatch = false;
+            s.stepTicket = 0;
+            s.stepProduced = false;
+            s.hasStepTs = false;
+            if (flowStepsActive) {
+                vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step)");
+                vk_check(vkBeginCommandBuffer(s.stepCmd, &bi), "BeginCmd(step)");
+                const uint32_t qStep = uint32_t(curSlot) * 12u + 10u;
+                if (queryPool && direct) vkCmdResetQueryPool(s.stepCmd, queryPool, qStep, 2);
+                const auto rec = flowStepsEngine.record_from_uma_buffer(
+                    s.stepCmd, s.umaProxy.buf, compactW, grid1H,
+                    (queryPool && direct) ? queryPool : VK_NULL_HANDLE, qStep);
+                vk_check(vkEndCommandBuffer(s.stepCmd), "EndCmd(step)");
+                ++stepSeq;
+                s.stepTicket = stepSeq;
+                s.stepRingSlot = rec.step_slot;
+                s.stepTileCount = rec.tile_count;
+                s.stepProduced = rec.produced_step;
+                s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
+                runStepBatch = true;
+            }
 
             // --vk-skip-ready-sem optimization (proven -92% proxy_start in R22!):
             // Skip external cross-API semaphore wait if D3D11 capture fence already reached captureSeq.
@@ -1877,14 +1975,29 @@ struct ApexRenderer final : AsyncVk {
             sigInfo.value = proxySeq;
             sigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
-            VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-            sub.waitSemaphoreInfoCount = waitCapture ? 1u : 0u;
-            sub.pWaitSemaphoreInfos = waitCapture ? &waitInfo : nullptr;
-            sub.commandBufferInfoCount = 1;
-            sub.pCommandBufferInfos = &cmdInfo;
-            sub.signalSemaphoreInfoCount = 1;
-            sub.pSignalSemaphoreInfos = &sigInfo;
-            vk_check(vkQueueSubmit2(computeQueue, 1, &sub, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
+            VkCommandBufferSubmitInfo stepCmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            stepCmdInfo.commandBuffer = s.stepCmd;
+            VkSemaphoreSubmitInfo stepSigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+            stepSigInfo.semaphore = stepDoneSem;
+            stepSigInfo.value = s.stepTicket;
+            stepSigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+            VkSubmitInfo2 subs[2]{};
+            subs[0] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            subs[0].waitSemaphoreInfoCount = waitCapture ? 1u : 0u;
+            subs[0].pWaitSemaphoreInfos = waitCapture ? &waitInfo : nullptr;
+            subs[0].commandBufferInfoCount = 1;
+            subs[0].pCommandBufferInfos = &cmdInfo;
+            subs[0].signalSemaphoreInfoCount = 1;
+            subs[0].pSignalSemaphoreInfos = &sigInfo;
+            if (runStepBatch) {
+                subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+                subs[1].commandBufferInfoCount = 1;
+                subs[1].pCommandBufferInfos = &stepCmdInfo;
+                subs[1].signalSemaphoreInfoCount = 1;
+                subs[1].pSignalSemaphoreInfos = &stepSigInfo;
+            }
+            vk_check(vkQueueSubmit2(computeQueue, runStepBatch ? 2u : 1u, subs, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
             s.proxyRecorded = true;
             if (direct) ++direct->proxyEarly;
         }
@@ -2078,11 +2191,39 @@ struct ApexRenderer final : AsyncVk {
         }
 
         VkCommandBufferSubmitInfo cbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, s.drawCmd, 0};
-        VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-        sub.waitSemaphoreInfoCount = wc; sub.pWaitSemaphoreInfos = waits;
-        sub.commandBufferInfoCount = 1; sub.pCommandBufferInfos = &cbs;
-        sub.signalSemaphoreInfoCount = sc; sub.pSignalSemaphoreInfos = sigs;
-        vk_check(vkQueueSubmit2(gfxQueue, 1, &sub, s.drawFence), "vkQueueSubmit2(draw)");
+        VkSubmitInfo2 subs[2]{};
+        subs[0] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        subs[0].waitSemaphoreInfoCount = wc; subs[0].pWaitSemaphoreInfos = waits;
+        subs[0].commandBufferInfoCount = 1; subs[0].pCommandBufferInfos = &cbs;
+        subs[0].signalSemaphoreInfoCount = sc; subs[0].pSignalSemaphoreInfos = sigs;
+
+        bool runStepBatch = false;
+        VkCommandBufferSubmitInfo stepCbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, s.stepCmd, 0};
+        VkSemaphoreSubmitInfo stepSig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, 0,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        if (includeProxy && flowStepsActive) {
+            vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step-single)");
+            VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vk_check(vkBeginCommandBuffer(s.stepCmd, &sbi), "BeginCmd(step-single)");
+            const uint32_t qStep = uint32_t(curSlot) * 12u + 10u;
+            if (queryPool && direct) vkCmdResetQueryPool(s.stepCmd, queryPool, qStep, 2);
+            const auto rec = flowStepsEngine.record_from_uma_buffer(
+                s.stepCmd, s.umaProxy.buf, compactW, grid1H,
+                (queryPool && direct) ? queryPool : VK_NULL_HANDLE, qStep);
+            vk_check(vkEndCommandBuffer(s.stepCmd), "EndCmd(step-single)");
+            ++stepSeq;
+            s.stepTicket = stepSeq;
+            s.stepRingSlot = rec.step_slot;
+            s.stepTileCount = rec.tile_count;
+            s.stepProduced = rec.produced_step;
+            s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
+            stepSig.value = s.stepTicket;
+            subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            subs[1].commandBufferInfoCount = 1; subs[1].pCommandBufferInfos = &stepCbs;
+            subs[1].signalSemaphoreInfoCount = 1; subs[1].pSignalSemaphoreInfos = &stepSig;
+            runStepBatch = true;
+        }
+        vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
         s.submitCpuMs = nowMs() - ts0;
 
         // In Full-GMEM single-submit mode (--vk-piggyback-proxy), proxyDoneSem is signaled by drawCmd:
@@ -2239,6 +2380,31 @@ struct ApexRenderer final : AsyncVk {
     double last_ion_lift_gpu_ms() const override {
         return lastIonLiftMs.load(std::memory_order_relaxed);
     }
+
+    bool flow_steps_gpu_active() const override { return flowStepsActive; }
+
+    GpuFlowStepView completed_flow_step(int capture_slot) const override {
+        GpuFlowStepView v{};
+        if (!flowStepsActive || capture_slot < 0 || capture_slot >= 3) return v;
+        const auto& s = slots[capture_slot];
+        if (!s.stepTicket || !s.stepProduced) return v;
+        uint64_t val = 0;
+        if (vkGetSemaphoreCounterValue(dev, stepDoneSem, &val) != VK_SUCCESS) return v;
+        if (val < s.stepTicket) {
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &stepDoneSem, &s.stepTicket};
+            if (vkWaitSemaphores(dev, &wi, 5000000ull) != VK_SUCCESS) return v;
+        }
+        v.tiles = flowStepsEngine.read_tiles(s.stepRingSlot);
+        v.tile_count = s.stepTileCount;
+        v.width = flowStepsEngine.width();
+        v.height = flowStepsEngine.height();
+        v.valid = (v.tiles != nullptr && v.tile_count > 0);
+        return v;
+    }
+
+    void reset_flow_steps() override {
+        if (flowStepsActive) flowStepsEngine.reset_history();
+    }
 };
 
 } // namespace
@@ -2274,6 +2440,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.use_fifo_latest = true;
     cfg.use_host_image_copy = true;
     cfg.skip_ready_sem = true;
+    cfg.enable_flow_steps = trial.flowSteps;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

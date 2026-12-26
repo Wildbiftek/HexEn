@@ -197,11 +197,17 @@ SOURCES = [
     NATIVE_DIR / "vk_selfcheck.hpp",
     NATIVE_DIR / "vulkan_apex.hpp",
     NATIVE_DIR / "vulkan_apex.cpp",
+    NATIVE_DIR / "vk_flow_steps.hpp",
     NATIVE_DIR / "vk_apex_proxy.comp",
     NATIVE_DIR / "vk_apex_ion_lift.comp",
     NATIVE_DIR / "vk_apex_flow.comp",
     NATIVE_DIR / "vk_apex_fs.vert",
     NATIVE_DIR / "vk_apex_reconstruct.frag",
+    NATIVE_DIR / "vk_flow_luma.comp",
+    NATIVE_DIR / "vk_flow_pyr.comp",
+    NATIVE_DIR / "vk_flow_match_q.comp",
+    NATIVE_DIR / "vk_flow_match_h.comp",
+    NATIVE_DIR / "vk_flow_match_f.comp",
     NATIVE_DIR / "effect_cadence.hpp",
     NATIVE_DIR / "frame_pipeline.hpp",
     NATIVE_DIR / "fse_standdown.hpp",
@@ -360,12 +366,19 @@ def _prepare_vulkan_apex_build(compiler: Path, work_dir: Path) -> tuple[list[str
             NATIVE_DIR / "vk_apex_flow.comp",
             NATIVE_DIR / "vk_apex_fs.vert",
             NATIVE_DIR / "vk_apex_reconstruct.frag",
+            NATIVE_DIR / "vk_flow_luma.comp",
+            NATIVE_DIR / "vk_flow_pyr.comp",
+            NATIVE_DIR / "vk_flow_match_q.comp",
+            NATIVE_DIR / "vk_flow_match_h.comp",
+            NATIVE_DIR / "vk_flow_match_f.comp",
         ]
         expected_spvs = [
             spv_dir / f"{name}.hpp"
             for name in (
                 "vkApexProxyBox", "vkApexProxyFallback", "vkApexIonLift",
                 "vkApexFlow", "vkApexFlowWide", "vkApexFsVert", "vkApexReconstruct",
+                "vkFlowLumaUma", "vkFlowLumaImg", "vkFlowPyr", "vkFlowBrightL0",
+                "vkFlowMatchQ", "vkFlowMatchH", "vkFlowMatchF",
             )
         ]
         max_src_mtime = max(p.stat().st_mtime for p in shader_srcs)

@@ -1,0 +1,75 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+
+// Vulkan 1.3 portable 8-bit BT.601 luma builder with 40-cell edge-repeat padding.
+// Exact integer parity with hexen::flow_steps::LumaPyramid (native/flow_steps.hpp).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform LumaPC {
+    int width;
+    int height;
+    int pad;        // 40 for L0
+    int yOffset;    // grid1_h in 2x presets, 0 in 1x presets
+    int srcStride;  // compactW for UMA buffer, ignored for image input
+    uint curSlot;   // 0..3 slot index in StepMeta.lumaSum[]
+} pc;
+
+#ifdef FLOW_SRC_IMAGE
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D srcImg;
+#else
+layout(set = 0, binding = 0, std430) readonly buffer SrcUmaBuf { uvec2 umaPixels[]; };
+#endif
+layout(set = 0, binding = 1, r8) writeonly uniform image2D dstL0;
+layout(set = 0, binding = 2, std430) buffer StepMeta {
+    uint lumaSum[4];
+    uint meanLuma[4];
+    uint adjActive;
+    uint adjRatioMode;
+    uint adjScaleQ8;
+    int  adjDelta;
+    uvec4 dispL0;  // xyz = indirect workgroups, w = pad
+    uvec4 dispL1;
+    uvec4 dispL2;
+} meta;
+
+shared uint sSum;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) sSum = 0u;
+    barrier();
+
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    int outW = pc.width + 2 * pc.pad;
+    int outH = pc.height + 2 * pc.pad;
+    if (gx < outW && gy < outH) {
+        int ix = gx - pc.pad;
+        int iy = gy - pc.pad;
+        bool inside = (ix >= 0 && ix < pc.width && iy >= 0 && iy < pc.height);
+        int sx = clamp(ix, 0, pc.width - 1);
+        int sy = clamp(iy, 0, pc.height - 1);
+
+#ifdef FLOW_SRC_IMAGE
+        vec3 rgb = imageLoad(srcImg, ivec2(sx, sy + pc.yOffset)).rgb;
+#else
+        uvec2 packed = umaPixels[(sy + pc.yOffset) * pc.srcStride + sx];
+        vec2 rg = unpackHalf2x16(packed.x);
+        vec2 ba = unpackHalf2x16(packed.y);
+        vec3 rgb = vec3(rg.x, rg.y, ba.x);
+#endif
+        vec3 c = clamp(rgb, vec3(0.0), vec3(1.0));
+        uint r8 = min(255u, uint(fma(c.r, 255.0, 0.5)));
+        uint g8 = min(255u, uint(fma(c.g, 255.0, 0.5)));
+        uint b8 = min(255u, uint(fma(c.b, 255.0, 0.5)));
+        uint y8 = (77u * r8 + 150u * g8 + 29u * b8 + 128u) >> 8u;
+        imageStore(dstL0, ivec2(gx, gy), vec4(float(y8) * (1.0 / 255.0), 0.0, 0.0, 0.0));
+        if (inside) {
+            atomicAdd(sSum, y8);
+        }
+    }
+
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && sSum != 0u) {
+        atomicAdd(meta.lumaSum[pc.curSlot], sSum);
+    }
+}

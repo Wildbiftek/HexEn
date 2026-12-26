@@ -48,6 +48,7 @@ struct AsyncVk {
         int warpDraw=0; // 1/2 span observe/gate, 3/4 budget observe/gate
         int warpProbe=0; // 1 observe, 2 gate, 3 pressure only, 4 early gate, 5 early observer
         int warpQueue=0; // 1 timing, 2 queue-aware, 3 queue-aware with sparse motion check
+        bool flowSteps=false; // Step 4: QCOM v1 GPU short-step matcher (off by default)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -118,6 +119,7 @@ struct AsyncVk {
         uint64_t opportunities=0, busy=0, timedOut=0, synced=0, clocks=0, clockMiss=0, late=0, semSkipped=0;
         uint64_t proxyPiggybacked=0, proxyEarly=0;
         uint64_t flowStillTiles=0, flowMovedTiles=0, flowGaveUpTiles=0, flowCatchupTiles=0;
+        std::vector<double> flowStepGpuMs;
         double waited=0, slept=0, refreshMs=0;
     };
     DirectStats* direct=nullptr;
@@ -169,6 +171,15 @@ struct AsyncVk {
     virtual hexen::vk_ion::SlotToken completed_ion_token(int /*capture_slot*/) const { return {}; }
     virtual double last_ion_lift_gpu_ms() const { return 0.0; }
     virtual std::array<uint64_t, 4> flow_stats() const { return {0, 0, 0, 0}; }
+    struct GpuFlowStepView {
+        const uint32_t* tiles = nullptr;
+        uint32_t tile_count = 0;
+        uint32_t width = 0, height = 0;
+        bool valid = false;
+    };
+    virtual bool flow_steps_gpu_active() const { return false; }
+    virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/) const { return {}; }
+    virtual void reset_flow_steps() {}
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK

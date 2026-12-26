@@ -9,9 +9,11 @@
 // "Lost" frame = >20% of visible (non-newly-revealed) object pixels have
 //   |out_r - gt_r| + |out_g - gt_g| + |out_b - gt_b| > 0.09.
 
+#ifndef HEXEN_MOTION_SCENES_ONLY
 #include "universal_teacher_engine.hpp"
 #include "effect_cadence.hpp"
 #include "flow_steps.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -28,9 +30,11 @@
 
 namespace {
 
+#ifndef HEXEN_MOTION_SCENES_ONLY
 using Engine = universal_teacher::UniversalTeacherEngine;
 using LocalMotion = universal_teacher::LocalMotion;
 using ProxyView = universal_teacher::ProxyView;
+#endif
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kLostErrThresh = 0.09f;   // sum of RGB abs errors
@@ -527,6 +531,7 @@ inline void sample_bilinear_rgb3(const float* img, int w, int h, float fx, float
     }
 }
 
+#ifndef HEXEN_MOTION_SCENES_ONLY
 // Replicates the exact shipped DisplayAlignment::align matcher-selection tree
 // from native/universal_hexagon_overlay.cpp so accuracy tests match production 1:1.
 struct ShippedAligner {
@@ -923,3 +928,6 @@ int main(int argc, char** argv) try {
     std::fprintf(stderr, "FATAL: %s\n", ex.what());
     return 1;
 }
+#else
+}  // namespace
+#endif

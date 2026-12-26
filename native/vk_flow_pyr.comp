@@ -1,0 +1,110 @@
+#version 450
+
+// Vulkan 1.3 exact 2x2 pyramid downsample with edge-repeat padding + BrightnessAdjust setup.
+// When compiled with -DFLOW_BRIGHT_L0, applies exact integer BrightnessAdjust to prevL0 -> adjPrevL0.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PyrPC {
+    int srcW;
+    int srcH;
+    int srcPad;
+    int dstW;
+    int dstH;
+    int dstPad;
+    uint curSlot;
+    uint prevSlot;
+    uint flags;  // bit 0: update meanLuma & BrightnessAdjust indirect dispatches; bit 1: hasPrev
+} pc;
+
+layout(set = 0, binding = 0, r8) readonly uniform image2D srcImg;
+layout(set = 0, binding = 1, r8) writeonly uniform image2D dstImg;
+layout(set = 0, binding = 2, std430) buffer StepMeta {
+    uint lumaSum[4];
+    uint meanLuma[4];
+    uint adjActive;
+    uint adjRatioMode;
+    uint adjScaleQ8;
+    int  adjDelta;
+    uvec4 dispL0;
+    uvec4 dispL1;
+    uvec4 dispL2;
+} meta;
+
+uint readU8(ivec2 p) {
+    return uint(round(imageLoad(srcImg, p).r * 255.0));
+}
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+
+#ifdef FLOW_BRIGHT_L0
+    int outW = pc.dstW + 2 * pc.dstPad;
+    int outH = pc.dstH + 2 * pc.dstPad;
+    if (gx >= outW || gy >= outH) return;
+    uint p = readU8(ivec2(gx, gy));
+    uint outV;
+    if (meta.adjRatioMode != 0u) {
+        outV = min(255u, (p * meta.adjScaleQ8 + 128u) >> 8u);
+    } else {
+        outV = uint(clamp(int(p) + meta.adjDelta, 0, 255));
+    }
+    imageStore(dstImg, ivec2(gx, gy), vec4(float(outV) * (1.0 / 255.0), 0.0, 0.0, 0.0));
+#else
+    if ((pc.flags & 1u) != 0u && gx == 0 && gy == 0) {
+        uint pixCnt = max(1u, uint(pc.srcW) * uint(pc.srcH));
+        uint meanCur = meta.lumaSum[pc.curSlot] / pixCnt;
+        meta.meanLuma[pc.curSlot] = meanCur;
+        uint isAdj = 0u;
+        uint ratioMode = 0u;
+        uint scaleQ8 = 256u;
+        int delta = 0;
+        if ((pc.flags & 2u) != 0u) {
+            uint meanPrev = meta.meanLuma[pc.prevSlot];
+            int diff = int(meanCur) - int(meanPrev);
+            if (diff < -2 || diff > 2) {
+                isAdj = 1u;
+                delta = diff;
+                if (meanPrev >= 8u && meanCur >= 8u) {
+                    ratioMode = 1u;
+                    uint q8 = (meanCur * 256u + (meanPrev >> 1u)) / meanPrev;
+                    scaleQ8 = clamp(q8, 128u, 512u);
+                }
+            }
+        }
+        meta.adjActive = isAdj;
+        meta.adjRatioMode = ratioMode;
+        meta.adjScaleQ8 = scaleQ8;
+        meta.adjDelta = delta;
+        if (isAdj != 0u) {
+            int w1 = pc.dstW, h1 = pc.dstH;
+            int w2 = max(8, (w1 + 1) / 2), h2 = max(8, (h1 + 1) / 2);
+            meta.dispL0 = uvec4(uint((pc.srcW + 2 * pc.srcPad + 7) / 8), uint((pc.srcH + 2 * pc.srcPad + 7) / 8), 1u, 0u);
+            meta.dispL1 = uvec4(uint((w1 + 2 * pc.dstPad + 7) / 8), uint((h1 + 2 * pc.dstPad + 7) / 8), 1u, 0u);
+            meta.dispL2 = uvec4(uint((w2 + 32 + 7) / 8), uint((h2 + 32 + 7) / 8), 1u, 0u);
+        } else {
+            meta.dispL0 = uvec4(0u);
+            meta.dispL1 = uvec4(0u);
+            meta.dispL2 = uvec4(0u);
+        }
+    }
+
+    int outW = pc.dstW + 2 * pc.dstPad;
+    int outH = pc.dstH + 2 * pc.dstPad;
+    if (gx >= outW || gy >= outH) return;
+
+    int ox = clamp(gx - pc.dstPad, 0, pc.dstW - 1);
+    int oy = clamp(gy - pc.dstPad, 0, pc.dstH - 1);
+    int sx0 = ox * 2;
+    int sx1 = min(pc.srcW - 1, sx0 + 1);
+    int sy0 = oy * 2;
+    int sy1 = min(pc.srcH - 1, sy0 + 1);
+
+    uint a = readU8(ivec2(sx0 + pc.srcPad, sy0 + pc.srcPad));
+    uint b = readU8(ivec2(sx1 + pc.srcPad, sy0 + pc.srcPad));
+    uint c = readU8(ivec2(sx0 + pc.srcPad, sy1 + pc.srcPad));
+    uint d = readU8(ivec2(sx1 + pc.srcPad, sy1 + pc.srcPad));
+    uint avg = (a + b + c + d + 2u) >> 2u;
+    imageStore(dstImg, ivec2(gx, gy), vec4(float(avg) * (1.0 / 255.0), 0.0, 0.0, 0.0));
+#endif
+}

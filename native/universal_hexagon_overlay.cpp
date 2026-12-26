@@ -5096,6 +5096,9 @@ struct DisplayAlignment {
     float smooth_weight = 1.0f;
     int multilayer_hold = 0;
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
+    bool flow_steps_gpu_used = false;
+    double flow_steps_prev_vk_ms = 0.0;
+    uint64_t flow_steps_prev_vk_seq = 0;
     hexen::flow_steps::StepChainHistory step_chain;
     hexen::flow_steps::ChainField active_chain;
 
@@ -5868,6 +5871,7 @@ struct AsyncTeacherRunner {
                     auto step_ms_copy = cs.step_ms;
                     return Json{
                         {"mode", hexen::flow_steps::mode_name(alignment.flow_steps_mode)},
+                        {"backend", alignment.flow_steps_gpu_used ? "gpu_qcom_v1" : "cpu"},
                         {"steps_recorded", cs.steps_recorded},
                         {"step_tiles_accepted", cs.step_tiles_accepted},
                         {"step_tiles_total", cs.step_tiles_total},
@@ -6954,6 +6958,8 @@ struct AsyncTeacherRunner {
         alignment.field.clear_path();
         alignment.field.clear_temporal_coarse();
         alignment.step_chain.reset();
+        alignment.flow_steps_prev_vk_ms = 0.0;
+        alignment.flow_steps_prev_vk_seq = 0;
         alignment.active_chain.clear();
         alignment.multilayer_hold = 0;
         alignment.smooth_weight = 1.0f;
@@ -7004,6 +7010,8 @@ struct AsyncTeacherRunner {
         alignment.field.clear_path();
         alignment.field.clear_temporal_coarse();
         alignment.step_chain.reset();
+        alignment.flow_steps_prev_vk_ms = 0.0;
+        alignment.flow_steps_prev_vk_seq = 0;
         alignment.active_chain.clear();
         alignment.multilayer_hold=0;
         alignment.smooth_weight=1.0f;
@@ -11608,6 +11616,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         auto vk_trial_cfg = st.vk_trial;
 #ifdef HEXEN_VK_APEX
                                         vk_trial_cfg.fieldLazy = !want_hdr;
+                                        {
+                                            const auto fsm = static_cast<hexen::flow_steps::Mode>(
+                                                st.flow_steps_mode.load(std::memory_order_relaxed));
+                                            vk_trial_cfg.flowSteps = (fsm == hexen::flow_steps::Mode::Gpu ||
+                                                                      fsm == hexen::flow_steps::Mode::Record);
+                                        }
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
@@ -11875,14 +11889,34 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                                     st.flow_steps_mode.load(std::memory_order_relaxed));
                                                 pipe.alignment.flow_steps_mode = fsm;
+                                                pipe.alignment.flow_steps_gpu_used = (vk && vk->flow_steps_gpu_active());
+                                                pipe.alignment.flow_steps_prev_vk_ms = 0.0;
+                                                pipe.alignment.flow_steps_prev_vk_seq = 0;
                                                 pipe.alignment.step_chain.reset();
                                                 if (vk && fsm != hexen::flow_steps::Mode::Off) {
-                                                    gpu->on_vk_step_frame = [&st, &pipe](int, const void* grid2_rgba16f,
+                                                    if (vk->flow_steps_gpu_active()) vk->reset_flow_steps();
+                                                    gpu->on_vk_step_frame = [&st, &pipe, vk_raw = vk.get()](int slot_idx, const void* grid2_rgba16f,
                                                                                          size_t pitch, int gw, int gh,
                                                                                          uint64_t seq, double stamp_ms) {
                                                         const auto m = static_cast<hexen::flow_steps::Mode>(
                                                             st.flow_steps_mode.load(std::memory_order_relaxed));
                                                         if (m == hexen::flow_steps::Mode::Off) return;
+                                                        const bool use_gpu = (vk_raw && vk_raw->flow_steps_gpu_active() &&
+                                                                              (m == hexen::flow_steps::Mode::Gpu || m == hexen::flow_steps::Mode::Record));
+                                                        pipe.alignment.flow_steps_gpu_used = use_gpu;
+                                                        if (use_gpu) {
+                                                            const auto gv = vk_raw->completed_flow_step(slot_idx);
+                                                            if (gv.valid && pipe.alignment.flow_steps_prev_vk_seq > 0) {
+                                                                pipe.alignment.step_chain.ingest_gpu_step(
+                                                                    int(gv.width), int(gv.height),
+                                                                    pipe.alignment.flow_steps_prev_vk_seq, seq,
+                                                                    pipe.alignment.flow_steps_prev_vk_ms, stamp_ms,
+                                                                    gv.tiles, gv.tile_count);
+                                                            }
+                                                            pipe.alignment.flow_steps_prev_vk_seq = seq;
+                                                            pipe.alignment.flow_steps_prev_vk_ms = stamp_ms;
+                                                            return;
+                                                        }
                                                         const double t0 = now_ms();
                                                         const bool produced = pipe.alignment.step_chain.observe_cpu_rgba16f(
                                                             grid2_rgba16f, pitch, gw, gh, seq, stamp_ms);

@@ -77,18 +77,25 @@ def apex_shaders(directory):
     directory.mkdir(exist_ok=True, parents=True)
     compiler = ROOT/"tooling/native_toolchain/vulkan_matrix/glslang.exe"
     jobs = [
-        ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX"], "vkApexProxyBox"),
-        ("native/vk_apex_proxy.comp", [], "vkApexProxyFallback"),
-        ("native/vk_apex_ion_lift.comp", [], "vkApexIonLift"),
-        ("native/vk_apex_flow.comp", [], "vkApexFlow"),
-        ("native/vk_apex_flow.comp", ["-DAPEX_WIDE_REFINE"], "vkApexFlowWide"),
-        ("native/vk_apex_fs.vert", [], "vkApexFsVert"),
-        ("native/vk_apex_reconstruct.frag", [], "vkApexReconstruct"),
+        ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX"], "vkApexProxyBox", "vulkan1.3"),
+        ("native/vk_apex_proxy.comp", [], "vkApexProxyFallback", "vulkan1.3"),
+        ("native/vk_apex_ion_lift.comp", [], "vkApexIonLift", "vulkan1.3"),
+        ("native/vk_apex_flow.comp", [], "vkApexFlow", "vulkan1.3"),
+        ("native/vk_apex_flow.comp", ["-DAPEX_WIDE_REFINE"], "vkApexFlowWide", "vulkan1.3"),
+        ("native/vk_apex_fs.vert", [], "vkApexFsVert", "vulkan1.3"),
+        ("native/vk_apex_reconstruct.frag", [], "vkApexReconstruct", "vulkan1.3"),
+        ("native/vk_flow_luma.comp", [], "vkFlowLumaUma", "vulkan1.3"),
+        ("native/vk_flow_luma.comp", ["-DFLOW_SRC_IMAGE"], "vkFlowLumaImg", "vulkan1.3"),
+        ("native/vk_flow_pyr.comp", [], "vkFlowPyr", "vulkan1.3"),
+        ("native/vk_flow_pyr.comp", ["-DFLOW_BRIGHT_L0"], "vkFlowBrightL0", "vulkan1.3"),
+        ("native/vk_flow_match_q.comp", [], "vkFlowMatchQ", "vulkan1.3"),
+        ("native/vk_flow_match_h.comp", [], "vkFlowMatchH", "vulkan1.3"),
+        ("native/vk_flow_match_f.comp", [], "vkFlowMatchF", "vulkan1.3"),
     ]
-    for rel, extra, sym in jobs:
+    for rel, extra, sym, env_ver in jobs:
         out_hdr = directory / (sym + ".hpp")
         subprocess.run(
-            [compiler, "-V", "--target-env", "vulkan1.4", *extra,
+            [compiler, "-V", "--target-env", env_ver, *extra,
              "--vn", sym + "_spv", ROOT / rel, "-o", out_hdr],
             check=True, timeout=30,
         )

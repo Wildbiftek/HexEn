@@ -1,0 +1,131 @@
+#version 450
+#extension GL_QCOM_image_processing : require
+
+// Vulkan 1.3 + VK_QCOM_image_processing v1: Half-size (L1) 8x8 block match.
+// Exact candidate order matching CpuShortStepMatcher:
+//   1. +-4 around (0,0) (j = 0..80)
+//   2. +-1 around 4 nearest quarter results (x2), skipping [-4..4]
+//   3. +-3 around last step's motion if accepted && |dx|+|dy| > 12 full-res cells
+// Exact integer cost = SAD + 2*(|dx|+|dy|), strict '<' first-wins-ties.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform MatchHPC {
+    uint c1;
+    uint r1;
+    uint c2;
+    uint r2;
+    uint c0;
+    uint r0;
+    uint pad1;         // 24
+    uint hasLastStep;  // 0 or 1
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D curTex;
+layout(set = 0, binding = 1) uniform sampler2D prevTex;
+layout(set = 0, binding = 2) uniform sampler2D adjPrevTex;
+layout(set = 0, binding = 3, std430) readonly buffer StepMeta {
+    uint lumaSum[4];
+    uint meanLuma[4];
+    uint adjActive;
+} meta;
+layout(set = 0, binding = 4, std430) readonly buffer QIn { uint qPacked[]; };
+layout(set = 0, binding = 5, std430) readonly buffer LastStepIn { uint lastTiles[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer HOut { uint hPacked[]; };
+
+uint sad8x8(uvec2 t, uvec2 r, bool useAdj) {
+    float raw = useAdj
+        ? textureBlockMatchSADQCOM(curTex, t, adjPrevTex, r, uvec2(8u, 8u)).x
+        : textureBlockMatchSADQCOM(curTex, t, prevTex, r, uvec2(8u, 8u)).x;
+    return uint(raw * 255.0 + 0.25);
+}
+
+void main() {
+    uint tx = gl_GlobalInvocationID.x;
+    uint ty = gl_GlobalInvocationID.y;
+    if (tx >= pc.c1 || ty >= pc.r1) return;
+
+    uvec2 tcoord = uvec2(tx * 8u + pc.pad1, ty * 8u + pc.pad1);
+    bool useAdj = (meta.adjActive != 0u);
+
+    uint bestCost = 0xFFFFFFFFu;
+    int bestDx = 0;
+    int bestDy = 0;
+
+    // 1. +-4 around (0, 0) using single unsigned candidate index j = 0..80
+    for (uint j = 0u; j < 81u; ++j) {
+        int dx = int(j % 9u) - 4;
+        int dy = int(j / 9u) - 4;
+        uvec2 rcoord = uvec2(uint(int(tcoord.x) - dx), uint(int(tcoord.y) - dy));
+        uint s = sad8x8(tcoord, rcoord, useAdj);
+        uint cost = s + 2u * uint(abs(dx) + abs(dy));
+        if (cost < bestCost) {
+            bestCost = cost;
+            bestDx = dx;
+            bestDy = dy;
+        }
+    }
+
+    // 2. +-1 around the 4 nearest quarter-size results (x2)
+    int qx0 = clamp((int(tx) - 1) >> 1, 0, int(pc.c2) - 1);
+    int qx1 = clamp((int(tx) + 1) >> 1, 0, int(pc.c2) - 1);
+    int qy0 = clamp((int(ty) - 1) >> 1, 0, int(pc.r2) - 1);
+    int qy1 = clamp((int(ty) + 1) >> 1, 0, int(pc.r2) - 1);
+    uint qidx[4] = uint[4](
+        uint(qy0) * pc.c2 + uint(qx0),
+        uint(qy0) * pc.c2 + uint(qx1),
+        uint(qy1) * pc.c2 + uint(qx0),
+        uint(qy1) * pc.c2 + uint(qx1)
+    );
+    for (uint n = 0u; n < 4u; ++n) {
+        uint qp = qPacked[qidx[n]];
+        int cx = bitfieldExtract(int(qp), 0, 8) * 2;
+        int cy = bitfieldExtract(int(qp), 8, 8) * 2;
+        if (cx >= -3 && cx <= 3 && cy >= -3 && cy <= 3) continue;
+        for (uint j = 0u; j < 9u; ++j) {
+            int dx = cx + int(j % 3u) - 1;
+            int dy = cy + int(j / 3u) - 1;
+            if (dx < -20 || dx > 20 || dy < -20 || dy > 20) continue;
+            if (dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4) continue;
+            uvec2 rcoord = uvec2(uint(int(tcoord.x) - dx), uint(int(tcoord.y) - dy));
+            uint s = sad8x8(tcoord, rcoord, useAdj);
+            uint cost = s + 2u * uint(abs(dx) + abs(dy));
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestDx = dx;
+                bestDy = dy;
+            }
+        }
+    }
+
+    // 3. +-3 around last step's motion if accepted && |dx|+|dy| > 12 full-res cells
+    if (pc.hasLastStep != 0u) {
+        uint fx = min(pc.c0 - 1u, tx * 2u);
+        uint fy = min(pc.r0 - 1u, ty * 2u);
+        uint lp = lastTiles[fy * pc.c0 + fx];
+        bool lacc = ((lp >> 16u) & 1u) != 0u;
+        int ldx = bitfieldExtract(int(lp), 0, 8);
+        int ldy = bitfieldExtract(int(lp), 8, 8);
+        if (lacc && (abs(ldx) + abs(ldy) > 12)) {
+            int lhx = (ldx >= 0) ? ((ldx + 1) / 2) : ((ldx - 1) / 2);
+            int lhy = (ldy >= 0) ? ((ldy + 1) / 2) : ((ldy - 1) / 2);
+            for (uint j = 0u; j < 49u; ++j) {
+                int dx = lhx + int(j % 7u) - 3;
+                int dy = lhy + int(j / 7u) - 3;
+                if (dx < -20 || dx > 20 || dy < -20 || dy > 20) continue;
+                if (dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4) continue;
+                uvec2 rcoord = uvec2(uint(int(tcoord.x) - dx), uint(int(tcoord.y) - dy));
+                uint s = sad8x8(tcoord, rcoord, useAdj);
+                uint cost = s + 2u * uint(abs(dx) + abs(dy));
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            }
+        }
+    }
+
+    uint ux = uint(bestDx) & 0xFFu;
+    uint uy = uint(bestDy) & 0xFFu;
+    hPacked[ty * pc.c1 + tx] = ux | (uy << 8u);
+}

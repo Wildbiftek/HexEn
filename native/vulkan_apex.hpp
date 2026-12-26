@@ -41,6 +41,7 @@ struct Caps {
     // Adreno-exclusive VK_QCOM_* silicon extensions
     bool qcom_box_filter = false;
     bool qcom_block_match = false;
+    bool qcom_r8_block_match = false;
     bool qcom_block_match2 = false;
     bool qcom_gather_linear = false;
     bool qcom_tile_memory_heap = false;
@@ -64,6 +65,7 @@ struct Config {
     bool skip_ready_sem = true;     // Skip redundant WDDM external semaphore wait when fence is signaled
     bool wide_refine = false;       // +/-8 residual motion search instead of +/-4
     bool use_external_host_proxy = false; // VK_EXT_external_memory_host zero-copy ION/host-pointer proxy output
+    bool enable_flow_steps = false; // Step 4: Vulkan QCOM v1 R8 short-step motion engine (off by default)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).
