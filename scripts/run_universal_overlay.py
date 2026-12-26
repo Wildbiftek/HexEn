@@ -376,7 +376,7 @@ def _prepare_vulkan_apex_build(compiler: Path, work_dir: Path) -> tuple[list[str
             spv_dir / f"{name}.hpp"
             for name in (
                 "vkApexProxyBox", "vkApexProxyFallback", "vkApexIonLift",
-                "vkApexFlow", "vkApexFlowWide", "vkApexFlowCatchup", "vkApexFsVert", "vkApexReconstruct",
+                "vkApexFlow", "vkApexFlowWide", "vkApexFlowCatchup", "vkApexFsVert", "vkApexReconstruct", "vkApexWarp",
                 "vkFlowLumaUma", "vkFlowLumaImg", "vkFlowPyr", "vkFlowBrightL0",
                 "vkFlowMatchQ", "vkFlowMatchH", "vkFlowMatchF",
             )

@@ -33,8 +33,106 @@ layout(set = 0, binding = 1) uniform texture2D tiledGuide;
 layout(set = 0, binding = 2) uniform texture2D tiledEdit;
 layout(set = 0, binding = 3, rgba16f) readonly uniform image2D compactImg;
 layout(set = 0, binding = 4, rgba16f) readonly uniform image2D flowImg;
+#ifdef APEX_SLIP_WARP
+layout(set = 0, binding = 5, std140) uniform WarpUBO {
+    uvec4 shifts[4];       // 15 packed Q6 int16 (dx, dy) half-step shifts + 1 pad
+    uint warpMask;         // bits 0..14 regions, bit 15 active, bit 16 uniform, bit 17 separate, bit 19 hold
+    uint stepCols;
+    uint stepRows;
+    uint holdEnabled;
+    uvec4 holdBits[32];    // 128 uint32 words = 4096 tile hold bits (80x45 = 3600)
+} warp;
+#endif
 
 layout(location = 0) out vec4 outColor;
+
+#ifdef APEX_SLIP_WARP
+int tileIndex(ivec2 p) {
+    ivec2 cell = clamp(ivec2((vec2(p) * vec2(5.0, 3.0) + 0.25) / vec2(pc.sourceSize)), ivec2(0), ivec2(4, 2));
+    return cell.x + 5 * cell.y;
+}
+
+vec2 shiftAt(int idx) {
+    int word = int(warp.shifts[idx >> 2][idx & 3]);
+    return vec2(float(bitfieldExtract(word, 0, 16)), float(bitfieldExtract(word, 16, 16))) * (1.0 / 64.0);
+}
+
+bool tileHeld(vec2 px, ivec2 grid, ivec2 fit) {
+    vec2 c = vec2(grid - fit) * 0.5 + (px + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
+    ivec2 ic = clamp(ivec2(floor(c + 0.5)), ivec2(0), grid - 1);
+    ivec2 t = clamp(ic >> 3, ivec2(0), ivec2(max(1, int(warp.stepCols)) - 1, max(1, int(warp.stepRows)) - 1));
+    uint bitIdx = uint(t.y) * warp.stepCols + uint(t.x);
+    uint wordIdx = bitIdx >> 5u;
+    if (wordIdx >= 128u) return false;
+    uint word = warp.holdBits[wordIdx >> 2u][wordIdx & 3u];
+    return ((word >> (bitIdx & 31u)) & 1u) != 0u;
+}
+
+// Exact port of DX12 Slipstream projectCameraRaw() (native/hybrid_shader.hpp):
+// zero-history single-draw fractional half-step projection with depth-layer boundary protection.
+vec2 projectCameraRaw(ivec2 p) {
+    vec2 maxPt = vec2(pc.sourceSize - 1);
+    if ((warp.warpMask & 0x10000u) != 0u) {
+        vec2 uniformPoint = vec2(p) - shiftAt(0);
+        return (any(lessThan(uniformPoint, vec2(0.0))) || any(greaterThan(uniformPoint, maxPt)))
+            ? vec2(p) : uniformPoint;
+    }
+    int idx = tileIndex(p);
+    if ((warp.warpMask & (1u << uint(idx))) == 0u) return vec2(p);
+    vec2 center = shiftAt(idx);
+    if ((warp.warpMask & 0x20000u) != 0u) {
+        vec2 pointOnLayer = vec2(p) - center;
+        if (any(lessThan(pointOnLayer, vec2(0.0))) || any(greaterThan(pointOnLayer, maxPt))) return vec2(p);
+        ivec2 low = ivec2(floor(pointOnLayer));
+        ivec2 high = ivec2(ceil(pointOnLayer));
+        if (tileIndex(low) == idx && tileIndex(high) == idx) return pointOnLayer;
+        [[unroll]] for (int tap = 0; tap < 4; ++tap) {
+            int other = tileIndex(ivec2((tap & 1) != 0 ? high.x : low.x, (tap & 2) != 0 ? high.y : low.y));
+            if ((warp.warpMask & (1u << uint(other))) == 0u || any(notEqual(shiftAt(other), center))) {
+                return vec2(p);
+            }
+        }
+        return pointOnLayer;
+    }
+    vec2 gridPos = clamp((vec2(p) + 0.5) * vec2(5.0, 3.0) / vec2(pc.sourceSize) - 0.5, vec2(0.0), vec2(4.0, 2.0));
+    ivec2 st = min(ivec2(gridPos), ivec2(3, 1));
+    vec2 f = gridPos - vec2(st);
+    vec2 delta = vec2(0.0);
+    float centerLimit = 1.0 + 0.12 * dot(center, center);
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        int j = st.x + 5 * st.y + (i & 1) + 5 * (i >> 1);
+        vec2 d = shiftAt(j) - center;
+        float w = ((i & 1) != 0 ? f.x : (1.0 - f.x)) * ((i & 2) != 0 ? f.y : (1.0 - f.y));
+        if ((warp.warpMask & (1u << uint(j))) != 0u && dot(d, d) <= centerLimit) {
+            delta += w * d;
+        }
+    }
+    vec2 q = vec2(p) - (center + delta);
+    if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, maxPt))) return vec2(p);
+    ivec2 a = ivec2(floor(q));
+    ivec2 b = ivec2(ceil(q));
+    uint mask = (1u << uint(tileIndex(a))) | (1u << uint(tileIndex(b))) |
+                (1u << uint(tileIndex(ivec2(a.x, b.y)))) | (1u << uint(tileIndex(ivec2(b.x, a.y))));
+    if ((warp.warpMask & mask) != mask) return vec2(p);
+    if (mask != (1u << uint(idx))) {
+        [[unroll]] for (int t = 0; t < 4; ++t) {
+            ivec2 tap = ivec2((t & 1) != 0 ? b.x : a.x, (t & 2) != 0 ? b.y : a.y);
+            vec2 diff = shiftAt(tileIndex(tap)) - center;
+            if (dot(diff, diff) > centerLimit) return vec2(p);
+        }
+    }
+    return q;
+}
+
+vec2 projectCamera(ivec2 p, ivec2 grid, ivec2 fit) {
+    vec2 q = projectCameraRaw(p);
+    if ((warp.warpMask & 0x80000u) != 0u && warp.holdEnabled != 0u &&
+        any(notEqual(q, vec2(p))) && (tileHeld(vec2(p), grid, fit) || tileHeld(q, grid, fit))) {
+        return vec2(p);
+    }
+    return q;
+}
+#endif
 
 vec3 perceptF32(vec3 v, float invWhite) {
     vec3 x = max(v * invWhite, vec3(0.0));
@@ -48,7 +146,28 @@ vec3 invCurve(vec3 p) {
 
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
+#ifdef APEX_SLIP_WARP
+    ivec2 grid = pc.grid2;
+    ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
+    vec2 projected = vec2(p);
+    if ((warp.warpMask & 0x8000u) != 0u) {
+        projected = projectCamera(p, grid, fit);
+    }
+    vec3 base;
+    if (all(equal(projected, floor(projected)))) {
+        base = texelFetch(sourceTex, ivec2(projected) + pc.origin, 0).rgb;
+    } else {
+        // Explicit 4-tap linear HDR/SDR blend keeps half-pixel phase exact across bright HDR edges & odd crops.
+        ivec2 lo = ivec2(floor(projected)) + pc.origin;
+        ivec2 hi = ivec2(ceil(projected)) + pc.origin;
+        vec2 f = fract(projected);
+        vec3 top = mix(texelFetch(sourceTex, lo, 0).rgb, texelFetch(sourceTex, ivec2(hi.x, lo.y), 0).rgb, f.x);
+        vec3 bottom = mix(texelFetch(sourceTex, ivec2(lo.x, hi.y), 0).rgb, texelFetch(sourceTex, hi, 0).rgb, f.x);
+        base = mix(top, bottom, f.y);
+    }
+#else
     vec3 base = texelFetch(sourceTex, p + pc.origin, 0).rgb;
+#endif
 
     if (pc.action == 0) {
         outColor = vec4(base, 1.0);
@@ -77,9 +196,13 @@ void main() {
     vec3 nativeP = (pc.hdrMode != 0) ? perceptF32(base, invWhite) : base;
     f16vec3 nativeP16 = f16vec3(nativeP);
 
+#ifdef APEX_SLIP_WARP
+    vec2 coord = vec2(grid - fit) * 0.5 + (projected + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
+#else
     ivec2 grid = pc.grid2;
     ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
     vec2 coord = vec2(grid - fit) * 0.5 + (vec2(p) + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
+#endif
 
     ivec2 cell = clamp(ivec2(floor(coord + 0.5)), ivec2(0), grid - 1);
     coord -= pc.displacement;

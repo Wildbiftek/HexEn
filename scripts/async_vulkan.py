@@ -85,6 +85,7 @@ def apex_shaders(directory):
         ("native/vk_apex_flow.comp", ["-DAPEX_FLOW_CATCHUP"], "vkApexFlowCatchup", "vulkan1.3"),
         ("native/vk_apex_fs.vert", [], "vkApexFsVert", "vulkan1.3"),
         ("native/vk_apex_reconstruct.frag", [], "vkApexReconstruct", "vulkan1.3"),
+        ("native/vk_apex_reconstruct.frag", ["-DAPEX_SLIP_WARP"], "vkApexWarp", "vulkan1.3"),
         ("native/vk_flow_luma.comp", [], "vkFlowLumaUma", "vulkan1.3"),
         ("native/vk_flow_luma.comp", ["-DFLOW_SRC_IMAGE"], "vkFlowLumaImg", "vulkan1.3"),
         ("native/vk_flow_pyr.comp", [], "vkFlowPyr", "vulkan1.3"),
