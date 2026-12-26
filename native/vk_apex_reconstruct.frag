@@ -58,8 +58,8 @@ vec2 shiftAt(int idx) {
 }
 
 bool tileHeld(vec2 px, ivec2 grid, ivec2 fit) {
-    vec2 c = vec2(grid - fit) * 0.5 + (px + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
-    ivec2 ic = clamp(ivec2(floor(c + 0.5)), ivec2(0), grid - 1);
+    vec2 c = vec2(grid - fit) * 0.5 + ((px + 0.5) * vec2(fit)) / vec2(pc.sourceSize) - 0.5;
+    ivec2 ic = clamp(ivec2(floor(c + 0.5002)), ivec2(0), grid - 1);
     ivec2 t = clamp(ic >> 3, ivec2(0), ivec2(max(1, int(warp.stepCols)) - 1, max(1, int(warp.stepRows)) - 1));
     uint bitIdx = uint(t.y) * warp.stepCols + uint(t.x);
     uint wordIdx = bitIdx >> 5u;
