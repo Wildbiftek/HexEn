@@ -78,19 +78,30 @@ struct OverlayPostView {
         return std::min(12.92f * t, std::max(0.0f, 1.138f * std::sqrt(std::max(t, 0.0f)) - 0.138f * t));
     }
 
-    static inline float hud_text_factor_at(int x, float peak01, const HudProxyView& pv,
-                                           int step_x, const float* row_c,
-                                           const float* row_u, const float* row_d) {
+    static inline float hdr_inv_curve(float p) {
+        return p * p * (0.758f + 0.242f * p);
+    }
+
+    static inline float hud_text_factor_at(int x, float peak01, float neutral, bool hdr_linear,
+                                           const HudProxyView& pv, int step_x,
+                                           const float* row_c, const float* row_u, const float* row_d) {
         const float coord_x = float(pv.gw - pv.fit_w) * 0.5f +
                               (float(x) + 0.5f) * (float(pv.fit_w) / float(pv.src_w)) - 0.5f;
         const int cx = std::clamp(int(std::floor(coord_x + 0.5f)), 0, pv.gw - 1);
         const int cx_l = std::max(0, cx - step_x);
         const int cx_r = std::min(pv.gw - 1, cx + step_x);
         auto max3 = [](const float* p) { return std::max(p[0], std::max(p[1], p[2])); };
-        const float low = std::min(max3(row_c + cx * 3),
-                          std::min(std::min(max3(row_c + cx_l * 3), max3(row_c + cx_r * 3)),
-                                   std::min(max3(row_u + cx * 3),   max3(row_d + cx * 3))));
-        return std::clamp((peak01 - low - 0.06f) / 0.10f, 0.0f, 1.0f);
+        const float pC = max3(row_c + cx * 3);
+        const float pL = max3(row_c + cx_l * 3);
+        const float pR = max3(row_c + cx_r * 3);
+        const float pU = max3(row_u + cx * 3);
+        const float pD = max3(row_d + cx * 3);
+        const float low_edge = std::min(pC, std::min(std::min(pL, pR), std::min(pU, pD)));
+        const float low_thin = std::min(pC, std::min(std::max(pL, pR), std::max(pU, pD)));
+        const float nw = neutral * neutral;
+        const float low = low_thin + (low_edge - low_thin) * nw;
+        const float diff = hdr_linear ? (hdr_inv_curve(peak01) - hdr_inv_curve(low)) : (peak01 - low);
+        return std::clamp((diff - 0.06f) / 0.10f, 0.0f, 1.0f);
     }
 
     bool needs_full_row_enhance() const {
@@ -173,13 +184,16 @@ struct OverlayPostView {
             if (use_text) {
                 if (float(vmaxvq_f16(prot)) <= 0.0f) continue;
                 alignas(16) __fp16 prot_a[8];
+                alignas(16) __fp16 wn_a[8];
                 alignas(16) uint8_t mx_a[8];
                 alignas(16) __fp16 fac_a[8];
                 vst1q_f16(prot_a, prot);
+                vst1q_f16(wn_a, wn);
                 vst1_u8(mx_a, mx8);
                 for (int k = 0; k < 8; ++k) {
                     if (float(prot_a[k]) > 0.0f) {
                         fac_a[k] = (__fp16)hud_text_factor_at(x + k, float(mx_a[k]) * (1.0f / 255.0f),
+                                                              float(wn_a[k]), false,
                                                               *proxy, step_x, row_c, row_u, row_d);
                     } else {
                         fac_a[k] = (__fp16)0.0f;
@@ -213,7 +227,7 @@ struct OverlayPostView {
             const float wp = std::clamp((float(mx) - 238.0f) * (1.0f / 17.0f), 0.0f, 1.0f);
             float prot = std::max(wb * wn, wp);
             if (use_text && prot > 0.0f) {
-                prot *= hud_text_factor_at(x, float(mx) * (1.0f / 255.0f), *proxy, step_x, row_c, row_u, row_d);
+                prot *= hud_text_factor_at(x, float(mx) * (1.0f / 255.0f), wn, false, *proxy, step_x, row_c, row_u, row_d);
             }
             if (prot <= 0.0f) continue;
             const float keep = 1.0f - 0.88f * prot;
@@ -447,14 +461,17 @@ struct OverlayPostView {
             if (use_text) {
                 if (float(vmaxvq_f16(prot)) <= 0.0f) continue;
                 alignas(16) __fp16 prot_a[8];
+                alignas(16) __fp16 wn_a[8];
                 alignas(16) __fp16 mx_a[8];
                 alignas(16) __fp16 fac_a[8];
                 vst1q_f16(prot_a, prot);
+                vst1q_f16(wn_a, wn);
                 vst1q_f16(mx_a, mx);
                 for (int k = 0; k < 8; ++k) {
                     if (float(prot_a[k]) > 0.0f) {
                         const float peak01 = hdr_percept_peak01(float(mx_a[k]));
-                        fac_a[k] = (__fp16)hud_text_factor_at(x + k, peak01, *proxy, step_x, row_c, row_u, row_d);
+                        fac_a[k] = (__fp16)hud_text_factor_at(x + k, peak01, float(wn_a[k]), true,
+                                                              *proxy, step_x, row_c, row_u, row_d);
                     } else {
                         fac_a[k] = (__fp16)0.0f;
                     }
@@ -483,7 +500,7 @@ struct OverlayPostView {
             const float wp = std::clamp((mx - 0.85f) / 0.15f, 0.0f, 1.0f);
             float prot = std::max(wb * wn, wp);
             if (use_text && prot > 0.0f) {
-                prot *= hud_text_factor_at(x, hdr_percept_peak01(mx), *proxy, step_x, row_c, row_u, row_d);
+                prot *= hud_text_factor_at(x, hdr_percept_peak01(mx), wn, true, *proxy, step_x, row_c, row_u, row_d);
             }
             if (prot <= 0.0f) continue;
             const float keep = 1.0f - 0.88f * prot;

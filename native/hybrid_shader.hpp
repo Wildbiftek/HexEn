@@ -769,18 +769,19 @@ float4 reconstruct(int2 p) {
     // gated by 5-cell local contrast on the current small picture so clouds, snow and walls stay lit.
     if(regional & 2) {
         float protect=0;
+        float hudNeutral=0;
         if(hdrMode) {
             if(peak>.60) {
                 float mn=max(0,min(min(base.x,base.y),base.z)/white);
-                float neutral=saturate((.25-max(0,peak-mn))/.20);
-                protect=max(neutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
+                hudNeutral=saturate((.25-max(0,peak-mn))/.20);
+                protect=max(hudNeutral*saturate((peak-.60)/.35),saturate((peak-.85)/.15));
             }
         } else if(peak>205./255.) {
             float mn=min(min(base.x,base.y),base.z);
             float wb=saturate((peak-205./255.)*(255./42.));
-            float wn=saturate((48./255.-(peak-mn))*(255./36.));
+            hudNeutral=saturate((48./255.-(peak-mn))*(255./36.));
             float wp=saturate((peak-238./255.)*(255./17.));
-            protect=max(wb*wn,wp);
+            protect=max(wb*hudNeutral,wp);
         }
         [branch] if(protect>0 && !(regional & 32)) {
             int2 hstep=max(int2(2,2),(14*fit+sourceSize/2)/sourceSize);
@@ -806,11 +807,17 @@ float4 reconstruct(int2 p) {
             float3 hcU=currentProxy.Load(int3(int2(cell.x,max(0,cell.y-hstep.y)+hyOff),0)).rgb;
             float3 hcD=currentProxy.Load(int3(int2(cell.x,min(grid.y-1,cell.y+hstep.y)+hyOff),0)).rgb;
 #endif
-            float low=min(max(max(hc0.x,hc0.y),hc0.z),
-                          min(min(max(max(hcL.x,hcL.y),hcL.z),max(max(hcR.x,hcR.y),hcR.z)),
-                              min(max(max(hcU.x,hcU.y),hcU.z),max(max(hcD.x,hcD.y),hcD.z))));
+            float pC=max(max(hc0.x,hc0.y),hc0.z);
+            float pL=max(max(hcL.x,hcL.y),hcL.z);
+            float pR=max(max(hcR.x,hcR.y),hcR.z);
+            float pU=max(max(hcU.x,hcU.y),hcU.z);
+            float pD=max(max(hcD.x,hcD.y),hcD.z);
+            float lowEdge=min(pC,min(min(pL,pR),min(pU,pD)));
+            float lowThin=min(pC,min(max(pL,pR),max(pU,pD)));
+            float low=lerp(lowThin,lowEdge,hudNeutral*hudNeutral);
             float p01=hdrMode ? max(max(nativeP.x,nativeP.y),nativeP.z) : peak;
-            protect*=saturate((p01-low-.06)/.10);
+            float hdiff=hdrMode ? (p01*p01*(.758+.242*p01)-low*low*(.758+.242*low)) : (p01-low);
+            protect*=saturate((hdiff-.06)/.10);
         }
         if(protect>0) relit=lerp(relit,base,.88*protect);
     }

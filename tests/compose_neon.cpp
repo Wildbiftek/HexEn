@@ -1971,6 +1971,92 @@ static void check_text_only_hud_guard() {
     const double hdr_cld_rem_leg = 1.0 - hc_leg / hc_off;
     check(hdr_txt_kept >= 0.93, "HDR text-only HUD guard kept < 93% of legacy text protection over mid bg");
     check(hdr_cld_rem_leg > 0.50 && hdr_cld_rem_new <= 0.02, "HDR bright cloud removal did not drop <= 2%");
+
+    // 3. HDR bright-cloud text (1.0x white letters over 0.70x bright cloud) keeps >= 90% legacy protection
+    //    thanks to invCurve linear contrast, while a warm sunlit skin arm next to dark bg gets <= 1% false protection.
+    {
+        std::vector<uint8_t> hsrc2(size_t(w) * h * 8);
+        __fp16* hf2 = reinterpret_cast<__fp16*>(hsrc2.data());
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                float r_m = 0.70f, g_m = 0.70f, b_m = 0.70f;
+                if (y < h / 2) {
+                    // Warm sunlit skin arm (x in [200, 320]) against dark room background (0.06)
+                    if (x >= 200 && x < 320) {
+                        r_m = 0.94f; g_m = 0.72f; b_m = 0.56f;
+                    } else {
+                        r_m = g_m = b_m = 0.06f;
+                    }
+                } else if (text_mask[size_t(y) * w + x]) {
+                    r_m = g_m = b_m = 1.00f;
+                }
+                const size_t o = (size_t(y) * w + x) * 4;
+                hf2[o + 0] = (__fp16)(r_m * hdr.sdr_white_scale);
+                hf2[o + 1] = (__fp16)(g_m * hdr.sdr_white_scale);
+                hf2[o + 2] = (__fp16)(b_m * hdr.sdr_white_scale);
+                hf2[o + 3] = (__fp16)1.0f;
+            }
+        }
+        std::vector<float> hproxy2;
+        e.downsample_proxy_rgba16f(hsrc2.data(), w * 8, hproxy2, hdr.inv_white_scale, pool);
+        std::vector<uint8_t> ho2(hsrc2.size()), hl2(hsrc2.size()), hn2(hsrc2.size());
+        e.compose_edit_rgba16f(edit, hproxy2, hsrc2.data(), w * 8, ho2.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, nullptr);
+        e.compose_edit_rgba16f(edit, hproxy2, hsrc2.data(), w * 8, hl2.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, &pv_leg);
+        e.compose_edit_rgba16f(edit, hproxy2, hsrc2.data(), w * 8, hn2.data(), w * 8, 255.f, 1.35f, false, 0, 0, hdr, pool, 0, &pv_new);
+        const __fp16* b0 = reinterpret_cast<const __fp16*>(ho2.data());
+        const __fp16* bl = reinterpret_cast<const __fp16*>(hl2.data());
+        const __fp16* bn = reinterpret_cast<const __fp16*>(hn2.data());
+        double bt_off = 0, bt_leg = 0, bt_new = 0, arm_off = 0, arm_new = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t o = (size_t(y) * w + x) * 4;
+                const double s0 = double(hf2[o]);
+                if (text_mask[size_t(y) * w + x]) {
+                    bt_off += std::abs(double(b0[o]) - s0);
+                    bt_leg += std::abs(double(bl[o]) - s0);
+                    bt_new += std::abs(double(bn[o]) - s0);
+                } else if (y >= 40 && y < h / 2 - 40 && x >= 200 && x < 320) {
+                    arm_off += std::abs(double(b0[o]) - s0);
+                    arm_new += std::abs(double(bn[o]) - s0);
+                }
+            }
+        }
+        const double hdr_bright_txt_kept = (1.0 - bt_new / bt_off) / (1.0 - bt_leg / bt_off);
+        const double hdr_arm_false_rem = 1.0 - arm_new / arm_off;
+        check(hdr_bright_txt_kept >= 0.90, "HDR text over 0.70x bright cloud kept < 90% of legacy text protection");
+        check(hdr_arm_false_rem <= 0.01, "Warm sunlit skin arm next to dark bg had > 1% false HUD protection");
+    }
+
+    // 4. SDR warm sunlit skin arm next to dark background also keeps <= 1% interior false protection
+    {
+        std::vector<uint8_t> ssrc2(size_t(w) * h * 4, 255);
+        for (int y = 0; y < h; ++y) {
+            uint8_t* r = ssrc2.data() + size_t(y) * w * 4;
+            for (int x = 0; x < w; ++x) {
+                if (x >= 200 && x < 320) {
+                    r[x * 4 + 0] = 158; r[x * 4 + 1] = 190; r[x * 4 + 2] = 248; // BGRA warm sunlit skin
+                } else {
+                    r[x * 4 + 0] = 16; r[x * 4 + 1] = 16; r[x * 4 + 2] = 16;
+                }
+                r[x * 4 + 3] = 255;
+            }
+        }
+        std::vector<float> sproxy2;
+        e.downsample_proxy(ssrc2.data(), w * 4, sproxy2, pool);
+        std::vector<uint8_t> so2(ssrc2.size()), sn2(ssrc2.size());
+        e.compose_edit(edit, sproxy2, ssrc2.data(), w * 4, so2.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, nullptr);
+        e.compose_edit(edit, sproxy2, ssrc2.data(), w * 4, sn2.data(), w * 4, 255.f, 1.35f, false, 0, 0, pool, 0, &pv_new);
+        double arm_off = 0, arm_new = 0;
+        for (int y = 40; y < h - 40; ++y) {
+            for (int x = 200; x < 320; ++x) {
+                const size_t o = (size_t(y) * w + x) * 4 + 2; // R channel
+                arm_off += std::abs(int(so2[o]) - int(ssrc2[o]));
+                arm_new += std::abs(int(sn2[o]) - int(ssrc2[o]));
+            }
+        }
+        const double sdr_arm_false_rem = 1.0 - arm_new / arm_off;
+        check(sdr_arm_false_rem <= 0.01, "SDR warm sunlit skin arm next to dark bg had > 1% false HUD protection");
+    }
 }
 
 int main(int argc, char **argv) {
