@@ -98,3 +98,16 @@ Executed hands-off against live *Clair Obscur: Expedition 33* (`results/probes/r
 | **Test 5: Borderless FSE Stand-Down (`20 s`)** | Auto DX12 on `2880×1800` borderless Clair Obscur: `15.50 fresh/s`, `0` occluded, `0` false FSE stand-downs, `SoC 37.20 W`. | **PASS** |
 | **Bonus: Live `--gpu-antiflicker` DX12 (`20 s`)** | `19.14 FPS` shown & game, **`16.75 fresh/s`**, `age50/95 55.2/131.5 ms`, `gap95 76.3 ms`, `SoC 42.20 W`, `0` faults. | **PASS** |
 | **Still awaiting a 60 FPS game (Skyrim/KCD 2)** | **Test 3** (60 FPS Sync Hot half-rate `2 W` watt-savings guard — Clair Obscur runs ~18 FPS, below the `>= 49 FPS` Sync Hot halving trigger). | Pending 60 FPS game |
+
+---
+
+## 4. Vulkan Memory Coherency Hardening & Native DX12–Hexagon Zero-Copy Audit (`unlocked, AC`)
+
+Executed on Adreno X2-90 (`32.0.187.1`, Vulkan `1.4.351`) + Hexagon V81 (`30.0.230.10000`, QAIRT `2.53.0.261127`), preserving `Auto` -> DX12 Overlap:
+
+| Audit Item | Commit | Verified Result (`unlocked, AC`) | Verdict |
+|---|---|---|---|
+| **A1–A3. Vulkan External-Host Coherency & True Self-Check** | `08a6757` | Fixed `VUID-VkMappedMemoryRange-memory-00684` by explicitly calling `vkMapMemory` on imported ION buffers (strictly requiring `HOST_VISIBLE` `mt=4` `DEV_LOCAL\|HOST_VIS\|HOST_COH`, verifying `mapped == hostPtr`, guarding flush/invalidate by `vkMapped && !hostCoherent`), preferring coherent+cached `mt=6` for UMA staging buffers (`vulkan_apex.cpp`, `vk_flow_steps.hpp`), and flushing `ionNoiseBuf`/`ionWeightsBuf`. Upgraded `--verify-vk-selfcheck` (`vk_selfcheck.hpp`) to run live FastRPC Heap 25 ION allocation + QNN register + Vulkan import + 2 alternating adversarial HDR frames (`GPU->ION->V81` vs `CPU->V81`: `0` diffs) and emit all 12+ `ion_coherency` fields instead of inferring coherency from extension presence. | **PASS** |
+| **A4. 7-Direction Cross-Device Coherency Stress** | `08a6757` | `tests/vk_coherency_stress.cpp`: **0 tensor diffs, 0 canary corruptions** across all 7 paths (`CPU<->GPU`, `CPU<->HTP`, `GPU->HTP`, `HTP->GPU`, `GPU->HTP->GPU`) over **42** wraparound iterations & 3 epochs (mid-stream ring resets, `640×360 -> 960×540` resize/Vk restart, full HTP context restart; non-coherent buffer type reported `UNAVAILABLE` on Adreno `32.0.187.1`). Re-ran `vulkan_apex_ion_bench`: `0 / 12,091,392` input diffs, `0 / 1,511,424` HTP output diffs (`g_320` `0.111 ms`, `g_384` `0.154 ms`, `g_640` `0.525 ms`). | **PASS** |
+| **B1–B3. Native DX12 -> QNN_MEM_TYPE_DX12 Matrix** | `bbe40ca` | `tests/dx12_qnn_mem_probe.cpp`: `QnnGpu.dll` (`3.17.0`) accepted **10/10** valid D3D12 heap/resource types (`0x0 QNN_SUCCESS`) using `ID3D12Resource*`, proving the handle contract. `QnnHtp.dll` (`5.53.0`, V81) rejected **12/12** cases (10 heap types + 2 1D shapes/dtypes) with `0x1f41`, logging internally **`Unsupported Platform Mem Type 4 on arch 81`**. | **DEFINITIVELY UNSUPPORTED ON HTP** |
+| **B4. Reverse Ownership (`OpenExistingHeapFromAddress`)** | `bbe40ca` | `ID3D12Device3::OpenExistingHeapFromAddress(FastRPC_ION_heap25)` returned `S_OK (0x00000000)` at runtime, confirming UMA backing, but is **disqualified for production** because Microsoft explicitly restricts it to diagnostic/PIX tools. | **DO NOT SHIP (DIAGNOSTIC-ONLY)** |

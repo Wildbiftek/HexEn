@@ -53,10 +53,22 @@ clean opt-out flag: `--legacy-bright`, `--no-gpu-antiflicker`,
   Node-0 staging copy.
   - **Bit-exact parity (`2880×1800` HDR & SDR, crop `64,40`):** `maxOutErr = 0.000000`, `maxPrxErr = 0.000000`, `0 / 12,091,392` ION input diffs, `0 / 1,511,424` Hexagon V81 output diffs.
   - **Heavy GPU Contention ABBA (`dx12-gfx` `75%` duty, `2880×1800` HDR, unlocked AC):** Skipped **`100%` (`313/313`)** capture semaphores (`0` faults), matched DX12 fresh delivery (`6.29` vs `6.40/s`), and **beat DX12** on correction age (`p50 189.0` vs `207.3 ms [−18.4 ms]`; `p95 350.7` vs `358.5 ms [−7.8 ms]`) and reused frames (`−10.5%`).
-- **Ticketed ION Ring Ownership (`native/vk_ion_ring.hpp`):** Eliminated two
-  race conditions where late GPU writes could overlap Hexagon V81 reads or
-  orphan ION slots in state 2. Verified across **1,500,000** randomized stress
-  steps (`0` dual owners, `0` RW overlaps, `0` orphans, `all_free = 1`).
+- **Ticketed ION Ring & Spec-Compliant Coherency (`native/vk_ion_ring.hpp`, `native/vulkan_apex.cpp`, `native/vk_selfcheck.hpp`):**
+  Eliminated two race conditions where late GPU writes could overlap Hexagon
+  V81 reads or orphan ION slots in state 2 (verified across **1,500,000**
+  randomized steps: `0` dual owners, `0` RW overlaps, `0` orphans), hardened
+  `VK_EXT_external_memory_host` ION imports to strictly require `HOST_VISIBLE`
+  coherent `mt=4` + explicit `vkMapMemory` (`VUID-VkMappedMemoryRange-memory-00684`
+  compliant) and coherent+cached `mt=6` UMA buffers, and verified **0 tensor
+  diffs / 0 canary corruptions** across all 7 cross-device directions
+  (`CPU↔GPU`, `CPU↔HTP`, `GPU→HTP→GPU`) over 42 wraparound iterations, resizes,
+  and HTP restarts (`tests/vk_coherency_stress.cpp`). `--verify-vk-selfcheck`
+  now verifies live `GPU → ION → Hexagon V81` parity directly instead of
+  inferring coherency from extension flags. *(Expanded probe
+  `tests/dx12_qnn_mem_probe.cpp` also confirmed via QAIRT `2.53.0.261127`
+  verbose logs that `QnnHtp.dll` rejects `QNN_MEM_TYPE_DX12` as `Unsupported
+  Platform Mem Type 4 on arch 81`, keeping Vulkan Apex as the sole
+  production-legal GPU↔Hexagon zero-copy path on Windows ARM64.)*
 - **Non-Freezing Vulkan Recovery (`native/vk_recovery.hpp`):** Replaced hard
   `250 ms` fence throws with `100 ms` short-step waiting (hides overlay at
   `250 ms`, faults only at `2000 ms` or `VK_ERROR_DEVICE_LOST`), bounded
