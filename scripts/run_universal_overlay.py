@@ -882,6 +882,14 @@ def main() -> int:
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & dynamic single-submit (default: off)")
+    ap.add_argument("--dx12-compute-flow", action=argparse.BooleanOptionalAction, default=None,
+                    help="Run DX12 Overlap residual motion flow in compute (csFlow) instead of graphics RTV pass (default: on)")
+    ap.add_argument("--dx12-render-pass", action=argparse.BooleanOptionalAction, default=None,
+                    help="Use D3D12 BeginRenderPass(DISCARD) TBDR render passes in DX12 Overlap (default: on)")
+    ap.add_argument("--dx12-defer-join", action=argparse.BooleanOptionalAction, default=None,
+                    help="Defer DX12 Compute->Direct proxy fence join until draw submission (default: off)")
+    ap.add_argument("--dx12-host-grid", action="store_true",
+                    help="Use WRITE_BACK L0 WriteToSubresource grid uploads in DX12 Overlap (default: off)")
     ap.add_argument("--legacy-bright", action=argparse.BooleanOptionalAction, default=None,
                     help="Restore r29 White Point Auto HiWp and legacy HUD Guard behavior for A/B comparison (default: off)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
@@ -1356,6 +1364,14 @@ def main() -> int:
         cmd.append("--vk-high")
     if args.vk_adaptive_contention is not None:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
+    if args.dx12_compute_flow is not None:
+        cmd.append("--dx12-compute-flow" if args.dx12_compute_flow else "--no-dx12-compute-flow")
+    if args.dx12_render_pass is not None:
+        cmd.append("--dx12-render-pass" if args.dx12_render_pass else "--no-dx12-render-pass")
+    if args.dx12_defer_join is not None:
+        cmd.append("--dx12-defer-join" if args.dx12_defer_join else "--no-dx12-defer-join")
+    if args.dx12_host_grid:
+        cmd.append("--dx12-host-grid")
     if args.legacy_bright is not None:
         cmd.append("--legacy-bright" if args.legacy_bright else "--no-legacy-bright")
     if args.sync_thermal_action is not None:

@@ -507,7 +507,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr,bool draw_fit=false,bool resident_guide=false,bool sync_draw=false,bool linear_edit=false) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr,bool draw_fit=false,bool resident_guide=false,bool sync_draw=false,bool linear_edit=false,ComPtr<ID3DBlob>* flow_cs=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -572,6 +572,7 @@ struct LiveHybrid {
         if (area_mid && area_proxy) *area_mid=build("csAreaMid","cs_5_0");
         if (final_ps) *final_ps=build("psFinal","ps_5_0");
         if (resolve) *resolve=build("csResolve","cs_5_0");
+        if (flow_cs) *flow_cs=build("csFlow","cs_5_0");
         return {v,p};
     }
     void compile_shaders() {

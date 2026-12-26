@@ -90,9 +90,9 @@ struct Dx12Hybrid {
     ComPtr<ID3D12CommandQueue> compute;
     ComPtr<ID3D12Fence> proxy_done;
     ComPtr<ID3D12RootSignature> compute_root, hold_root;
-    ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso;
+    ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso, flow_pso;
     Resource hold_mask;
-    UINT mid_srv_base = 0, hold_srv_base = 0;
+    UINT mid_srv_base = 0, hold_srv_base = 0, flow_uav_base = 0;
     // Compute writes scratch. Direct reads it before the next fenced reuse.
     Resource scratch;
 #ifdef HEXEN_SCANOUT_LAB
@@ -511,14 +511,14 @@ struct Dx12Hybrid {
             check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&final_pso)),"final draw PSO");
         }
     }
-    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve,bool async_queue,ID3DBlob *area_mid,bool high_proxy) {
+    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve,bool async_queue,ID3DBlob *area_mid,bool high_proxy,ID3DBlob *flow_cs=nullptr) {
         if (async_queue) {
             if (!interop) throw std::runtime_error("Compute proxy requires direct WGC");
             create_queue(dev.Get(),compute,high_proxy,D3D12_COMMAND_LIST_TYPE_COMPUTE);
             check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&proxy_done)), "compute fence");
         }
         D3D12_DESCRIPTOR_RANGE ranges[4]{
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,resolve?5u:1u,0,0,0},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,(resolve || flow_cs)?5u:1u,0,0,0},
             {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,resolve?5u:(uma_proxy?2u:1u),0,0,0},
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1u,5u,0,0},
             {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1u,2u,0,0}};
@@ -566,6 +566,11 @@ struct Dx12Hybrid {
             p.CS={resolve->GetBufferPointer(),resolve->GetBufferSize()};
             check(dev->CreateComputePipelineState(&p,IID_PPV_ARGS(&resolve_pso)), "compute resolve PSO");
         }
+        if (flow_cs && !resolve) {
+            p.CS={flow_cs->GetBufferPointer(),flow_cs->GetBufferSize()};
+            check(dev->CreateComputePipelineState(&p,IID_PPV_ARGS(&flow_pso)), "compute flow PSO");
+            flow_pso->SetName(L"HexEn::ComputeFlowPSO");
+        }
     }
     void hold_pipeline(ID3DBlob* hold_cs) {
         D3D12_DESCRIPTOR_RANGE ranges[3]{
@@ -608,7 +613,7 @@ struct Dx12Hybrid {
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
                DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr,
                bool enable_uma_proxy=false, bool enable_grid_ring=false, bool enable_host_grid=false,
-               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false)
+               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false, ID3DBlob* flow_cs=nullptr)
         : uma_proxy(enable_uma_proxy), grid_ring(enable_grid_ring || enable_host_grid), host_grid(enable_host_grid),
           discard_targets(enable_discard), area_proxy(area_mid_cs != nullptr),
           fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
@@ -681,14 +686,15 @@ struct Dx12Hybrid {
         pipeline(vs, ps, final_ps, camera_ps);
         if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
         if (high_proxy && !cs) throw std::runtime_error("Proxy priority requires a compute queue");
-        if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs,high_proxy);
+        if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs, high_proxy, flow_cs);
         if (camera && hold_cs) hold_pipeline(hold_cs);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const UINT base_slots = slots * (resolve ? 18u : proxy_cs ? 17u : 15u) + UINT(resolve ? 5u : 0u);
         mid_srv_base = base_slots;
         hold_srv_base = base_slots + UINT(area_proxy ? slots * 2u : 0u);
+        flow_uav_base = hold_srv_base + UINT(camera ? slots + 2u : 0u);
         heap(srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-             hold_srv_base + UINT(camera ? slots + 2u : 0u), true);
+             flow_uav_base + UINT(flow_pso ? slots : 0u), true);
         if (camera) {
             hold_mask = texture(grid2_w, grid2_h, false, false, true, true, DXGI_FORMAT_R8_UNORM, false);
             D3D12_UNORDERED_ACCESS_VIEW_DESC huav{};
@@ -774,7 +780,8 @@ struct Dx12Hybrid {
             const bool have_proxy_cs = (cs != nullptr) || area_proxy;
             s.compact = texture(compact_g2_only ? grid2_w : compact_w, compact_g2_only ? grid2_h : compact_h,
                                 false, (!cs || selection) && !area_proxy, have_proxy_cs);
-            s.flow = texture(flow_w, flow_h, false, !resolve, resolve!=nullptr, false, kGridFmt, false);
+            const bool flow_is_uav = (resolve != nullptr) || (flow_pso != nullptr);
+            s.flow = texture(flow_w, flow_h, false, !flow_is_uav, flow_is_uav, false, kGridFmt, false);
             if (area_proxy) {
                 const UINT mw = (width + 3u) / 4u, mh = (height + 3u) / 4u;
                 s.mid = texture(mw, mh, false, false, true, true, kGridFmt);
@@ -839,6 +846,8 @@ struct Dx12Hybrid {
             if ((!cs || selection) && !area_proxy) dev->CreateRenderTargetView(s.compact.Get(), nullptr, target(3 * i));
             if (resolve)
                 dev->CreateUnorderedAccessView(s.flow.Get(),nullptr,nullptr,cpu(srv.Get(),17*slots+i,si));
+            else if (flow_pso)
+                dev->CreateUnorderedAccessView(s.flow.Get(),nullptr,nullptr,cpu(srv.Get(),flow_uav_base+i,si));
             else dev->CreateRenderTargetView(s.flow.Get(), nullptr, target(3 * i + 1));
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1910,7 +1919,36 @@ struct Dx12Hybrid {
             ++grid_reuses;
         }
         const auto outputState=blit ? D3D12_RESOURCE_STATE_COPY_DEST : rt;
-        if (refine) {
+        bool cs_flow_ran = false;
+        if (refine && flow_pso) {
+            // Compute flow directly on Direct queue: avoids a full TBDR render pass + ROP resolve!
+            barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            cmd->SetComputeRootSignature(compute_root.Get());
+            cmd->SetPipelineState(flow_pso.Get());
+            auto fp = params;
+            auto fa = pose;
+            fa.cx = s.origin_x; fa.cy = s.origin_y;
+            fp.out_width = int(flow_w); fp.out_height = int(flow_h); fp.action = 2;
+            cmd->SetComputeRoot32BitConstants(0, 8, &fp, 0);
+            cmd->SetComputeRoot32BitConstants(1, 8, &fa, 0);
+            cmd->SetComputeRoot32BitConstants(2, 8, &gv, 0);
+            auto base_gpu = srv->GetGPUDescriptorHandleForHeapStart();
+            auto srv_h = base_gpu; srv_h.ptr += si * (15u * i + 5u);
+            auto uav_h = base_gpu; uav_h.ptr += si * (flow_uav_base + i);
+            cmd->SetComputeRootDescriptorTable(3, srv_h);
+            cmd->SetComputeRootDescriptorTable(4, uav_h);
+            cmd->Dispatch((flow_w + 7u) / 8u, (flow_h + 7u) / 8u, 1);
+            D3D12_RESOURCE_BARRIER fb[2]{
+                tr_bar(s.flow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read),
+                tr_bar(back.Get(), present, outputState),
+            };
+            cmd->ResourceBarrier(2, fb);
+            cmd->SetGraphicsRootSignature(root.Get());
+            cmd->SetPipelineState(output_pso.Get());
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            pose.regional |= 4;
+            cs_flow_ran = true;
+        } else if (refine) {
             barrier(s, s.flow.Get(), read, rt);
             if (discard_targets && !(use_render_pass && s.list4)) cmd->DiscardResource(s.flow.Get(), nullptr);
             draw(1, flow_w, flow_h, 2, pose);
@@ -1931,7 +1969,7 @@ struct Dx12Hybrid {
             auto dst=location(back.Get()),src=location(borrowed);
             cmd->CopyTextureRegion(&dst,0,0,0,&src,&box);
         } else {
-            if (output_pso.Get() != pso.Get()) cmd->SetPipelineState(output_pso.Get());
+            if (!cs_flow_ran && output_pso.Get() != pso.Get()) cmd->SetPipelineState(output_pso.Get());
             int outputAction = accepted ? 7 : 0;
 #ifdef HEXEN_DX12_REPLAY
             if (pose.regional == -1)
@@ -1966,16 +2004,40 @@ struct Dx12Hybrid {
         barrier(s, back.Get(), outputState, copy);
         auto a = location(back.Get()), b = location(snapshot.Get(), width, height, stride, 0, fmt);
         cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
-        barrier(s, back.Get(), copy, present);
+        if (cs_flow_ran) {
+            D3D12_RESOURCE_BARRIER pb[2]{
+                tr_bar(back.Get(), copy, present),
+                tr_bar(s.flow.Get(), read, D3D12_RESOURCE_STATE_COMMON),
+            };
+            cmd->ResourceBarrier(2, pb);
+        } else {
+            barrier(s, back.Get(), copy, present);
+        }
 #else
 #ifdef HEXEN_ASYNC_VK
         if(audit.input) {
             barrier(s,back.Get(),outputState,copy);
             audit_surface(cmd,s,back.Get());
-            barrier(s,back.Get(),copy,present);
+            if (cs_flow_ran) {
+                D3D12_RESOURCE_BARRIER pb[2]{
+                    tr_bar(back.Get(), copy, present),
+                    tr_bar(s.flow.Get(), read, D3D12_RESOURCE_STATE_COMMON),
+                };
+                cmd->ResourceBarrier(2, pb);
+            } else {
+                barrier(s,back.Get(),copy,present);
+            }
         } else
 #endif
-        barrier(s, back.Get(), outputState, present);
+        if (cs_flow_ran) {
+            D3D12_RESOURCE_BARRIER pb[2]{
+                tr_bar(back.Get(), outputState, present),
+                tr_bar(s.flow.Get(), read, D3D12_RESOURCE_STATE_COMMON),
+            };
+            cmd->ResourceBarrier(2, pb);
+        } else {
+            barrier(s, back.Get(), outputState, present);
+        }
 #endif
         if (trace) {
             trace->mark(cmd,i,3);

@@ -1020,6 +1020,11 @@ void csResolve(uint3 id:SV_DispatchThreadID) {
     else value=reconstruct(p);
     compactOutput[id.xy]=value;
 }
+[numthreads(8,8,1)]
+void csFlow(uint3 id:SV_DispatchThreadID) {
+    if (any(id.xy>=uint2(outputSize))) return;
+    compactOutput[id.xy]=refineMotion(int2(id.xy));
+}
 #endif
 #endif
 #endif

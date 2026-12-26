@@ -31,7 +31,7 @@ struct Pose {
     float x, y, gain, age;
     int cx, cy, lock, regional;
 };
-int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false,bool discard=false,bool fit=false) {
+int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool compute=false, bool alternate=false,bool resolve=false,bool pack=false,bool final_shader=false,bool switch_draw=false,bool uma_proxy=false,bool grid_ring=false,bool host_grid=false,bool discard=false,bool fit=false,bool compute_flow=false,bool defer_join=false) {
     auto check = Dx12Hybrid::check;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -69,11 +69,13 @@ int replay(bool direct, std::vector<BYTE>& expected, bool isolate=false, bool co
     hexen::SubmissionWindow::Stats scheduling;
     auto cs=compute?compile("csProxy","cs_5_0"):ComPtr<ID3DBlob>{};
     auto finish=resolve?compile("csResolve","cs_5_0"):ComPtr<ID3DBlob>{};
+    auto flow_cs=(compute_flow && compute && !resolve)?compile("csFlow","cs_5_0"):ComPtr<ID3DBlob>{};
     auto final_ps=final_shader?compile("psFinal","ps_5_0"):ComPtr<ID3DBlob>{};
     hexen::ProxyRouter::Stats balance;
     Dx12Hybrid gpu(a.Get(), d.Get(), ctx.Get(), w, h, vs.Get(), ps.Get(),queue.Get(),false,isolate,cs.Get(),
                    alternate?&balance:nullptr,finish.Get(),320,192,384,224,Dx12Hybrid::kGridFmt,final_ps.Get(),
-                   uma_proxy,grid_ring,host_grid,discard);
+                   uma_proxy,grid_ring,host_grid,discard,nullptr,nullptr,nullptr,nullptr,false,false,false,false,flow_cs.Get());
+    gpu.join_at_draw=defer_join;
     gpu.draw_fit=fit;
     if(fit) {
         // Neither the displayed pair nor unretired pairs may be recycled by
@@ -1535,6 +1537,8 @@ int main(int argc,char** argv) try {
     if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,true)) return rc;
     puts("11on12 host grid + discard");
     if (int rc=replay(true,expected,false,true,true,false,false,false,false,false,true,true,true)) return rc;
+    puts("11on12 compute flow (csFlow) + host grid + defer join");
+    if (int rc=replay(true,expected,false,true,false,false,false,false,false,false,true,true,false,false,true,true)) return rc;
     puts("11on12 uma proxy + grid ring + compute resolve");
     if (int rc=replay(true,expected,false,true,false,true,false,false,false,true,true,false)) return rc;
     puts("1x_448 HDR compute + split 1");
