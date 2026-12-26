@@ -101,7 +101,7 @@ struct NtHandle {
     X(CreateComputePipelines) X(CreateGraphicsPipelines) X(DestroyPipeline) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) \
     X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdBindPipeline) X(CmdPushConstants) X(CmdPushDescriptorSet) \
+    X(CmdBindPipeline) X(CmdPushConstants) \
     X(CmdPipelineBarrier2) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdFillBuffer) \
     X(CmdBeginRendering) X(CmdEndRendering) \
     X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) \
@@ -118,6 +118,8 @@ struct ApexRenderer final : AsyncVk {
     APEX_INST_FNS(DECL)
     APEX_DEV_FNS(DECL)
 #undef DECL
+    // Loaded as core vkCmdPushDescriptorSet on 1.4 or vkCmdPushDescriptorSetKHR on 1.3 / --vk-base-tier.
+    PFN_vkCmdPushDescriptorSet vkCmdPushDescriptorSet = nullptr;
     // Optional Vulkan 1.4 / QCOM / KHR function pointers
     PFN_vkCopyMemoryToImage pCopyMemoryToImage = nullptr;
     PFN_vkTransitionImageLayout pTransitionImageLayout = nullptr;
@@ -1109,12 +1111,12 @@ struct ApexRenderer final : AsyncVk {
         };
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "HexEn-VK-Apex";
-        app.apiVersion = VK_API_VERSION_1_4;
+        app.apiVersion = cfg.base_tier ? VK_API_VERSION_1_3 : VK_API_VERSION_1_4;
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
         ici.enabledExtensionCount = 4;
         ici.ppEnabledExtensionNames = iexts;
-        vk_check(pCreateInst(&ici, nullptr, &instance), "vkCreateInstance(1.4)");
+        vk_check(pCreateInst(&ici, nullptr, &instance), cfg.base_tier ? "vkCreateInstance(1.3)" : "vkCreateInstance(1.4)");
 
 #define LOAD_I(fn) vk##fn = reinterpret_cast<PFN_vk##fn>(getInst(instance, "vk" #fn)); \
         if (!vk##fn) throw std::runtime_error("[vk-apex] missing vk" #fn);
@@ -1131,26 +1133,30 @@ struct ApexRenderer final : AsyncVk {
             VkPhysicalDeviceVulkan11Properties v11p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &drv};
             VkPhysicalDeviceTileMemoryHeapPropertiesQCOM tmhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_PROPERTIES_QCOM, &v11p};
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT emhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT, &tmhp};
-            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &emhp};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                           cfg.base_tier ? static_cast<void*>(&v11p) : static_cast<void*>(&emhp)};
             vkGetPhysicalDeviceProperties2(d, &p2);
             if (p2.properties.vendorID == 0x5143 && ident.deviceLUIDValid &&
                 std::memcmp(ident.deviceLUID, &adDesc.AdapterLuid, 8) == 0 &&
                 std::strcmp(drv.driverName, "Dozen") != 0) {
                 phys = d;
-                caps.api_version = p2.properties.apiVersion;
+                caps.api_version = cfg.base_tier ? std::min(p2.properties.apiVersion, VK_API_VERSION_1_3) : p2.properties.apiVersion;
                 caps.driver_version = p2.properties.driverVersion;
                 caps.device_name = p2.properties.deviceName;
                 caps.driver_info = drv.driverInfo;
                 caps.subgroup_size = v11p.subgroupSize;
-                caps.qcom_tile_submit_boundary = (tmhp.queueSubmitBoundary != 0);
-                caps.host_ptr_alignment = emhp.minImportedHostPointerAlignment;
+                caps.qcom_tile_submit_boundary = !cfg.base_tier && (tmhp.queueSubmitBoundary != 0);
+                caps.host_ptr_alignment = cfg.base_tier ? 4096u : emhp.minImportedHostPointerAlignment;
                 tickMs = double(p2.properties.limits.timestampPeriod) * 1e-6;
                 break;
             }
         }
-        if (!phys) throw std::runtime_error("[vk-apex] Native Qualcomm Adreno Vulkan 1.4 ICD not found on capture adapter");
+        if (!phys) throw std::runtime_error("[vk-apex] Native Qualcomm Adreno Vulkan ICD not found on capture adapter");
 
-        // 3. Query device extensions & feature structs
+        const bool baseTier = cfg.base_tier || (caps.api_version < VK_API_VERSION_1_4);
+        caps.base_tier_active = baseTier;
+
+        // 3. Query device extensions & feature structs (strict Vulkan 1.3 + ip1 only in baseTier!)
         uint32_t extCount = 0;
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, nullptr);
         std::vector<VkExtensionProperties> exts(extCount);
@@ -1169,32 +1175,22 @@ struct ApexRenderer final : AsyncVk {
         VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR isqf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR, &uilf};
         VkPhysicalDevicePresentId2FeaturesKHR pid2f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &isqf};
         VkPhysicalDevicePresentWait2FeaturesKHR pw2f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, &pid2f};
-        VkPhysicalDevicePresentIdFeaturesKHR pidf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &pw2f};
+        VkPhysicalDevicePresentIdFeaturesKHR pidf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, baseTier ? static_cast<void*>(&ip1f) : static_cast<void*>(&pw2f)};
         VkPhysicalDevicePresentWaitFeaturesKHR pwf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &pidf};
         VkPhysicalDeviceImageCompressionControlFeaturesEXT iccf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT, &pwf};
         VkPhysicalDeviceImageCompressionControlSwapchainFeaturesEXT iccsf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT, &iccf};
         VkPhysicalDeviceVulkan14Features v14f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &iccsf};
-        VkPhysicalDeviceVulkan13Features v13f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &v14f};
+        VkPhysicalDeviceVulkan13Features v13f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, baseTier ? static_cast<void*>(&iccsf) : static_cast<void*>(&v14f)};
         VkPhysicalDeviceVulkan12Features v12f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13f};
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12f};
         vkGetPhysicalDeviceFeatures2(phys, &f2);
 
         caps.dynamic_rendering = (v13f.dynamicRendering != 0);
-        caps.dynamic_rendering_local_read = (v14f.dynamicRenderingLocalRead != 0);
         caps.synchronization2 = (v13f.synchronization2 != 0);
-        caps.push_descriptor = (v14f.pushDescriptor != 0);
-        caps.host_image_copy = (v14f.hostImageCopy != 0);
         caps.shader_float16 = (v12f.shaderFloat16 != 0);
-        caps.shader_subgroup_rotate = (v14f.shaderSubgroupRotate != 0);
-        caps.unified_image_layouts = hasExt(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME) && (uilf.unifiedImageLayouts != 0);
-        caps.internally_synchronized_queues = hasExt(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME) && (isqf.internallySynchronizedQueues != 0);
-        caps.fifo_latest_ready = hasExt(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) && (flrf.presentModeFifoLatestReady != 0);
-        caps.present_id2 = hasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && (pid2f.presentId2 != 0);
-        caps.present_wait2 = hasExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && (pw2f.presentWait2 != 0);
         caps.present_id = hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && (pidf.presentId != 0);
         caps.present_wait = hasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && (pwf.presentWait != 0);
         caps.acquire_unmodified = hasExt(VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME);
-        caps.external_memory_host = hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         caps.image_compression_control = hasExt(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && (iccf.imageCompressionControl != 0);
         caps.swapchain_compression_control = hasExt(VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME) && (iccsf.imageCompressionControlSwapchain != 0);
         caps.calibrated_timestamps = hasExt(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
@@ -1202,12 +1198,47 @@ struct ApexRenderer final : AsyncVk {
         caps.qcom_block_match = hasExt(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) && (ip1f.textureBlockMatch != 0);
         caps.qcom_r8_block_match = caps.qcom_block_match &&
             hexen::vk_flow_steps::supports_r8_block_match(phys, vkGetPhysicalDeviceFormatProperties2);
-        caps.qcom_block_match2 = hasExt(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) && (ip2f.textureBlockMatch2 != 0);
-        caps.qcom_gather_linear = hasExt(VK_QCOM_IMAGE_PROCESSING_3_EXTENSION_NAME) && (ip3f.imageGatherLinear != 0);
-        caps.qcom_tile_memory_heap = hasExt(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME) && (tmhf.tileMemoryHeap != 0);
-        caps.qcom_tile_properties = hasExt(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) && (tpf.tileProperties != 0);
-        caps.qcom_elapsed_timer = hasExt(VK_QCOM_ELAPSED_TIMER_QUERY_EXTENSION_NAME);
-        caps.cooperative_matrix = hasExt(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+
+        if (baseTier) {
+            caps.push_descriptor_khr = hasExt(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+            caps.push_descriptor = caps.push_descriptor_khr;
+            if (!caps.push_descriptor_khr) {
+                throw std::runtime_error("[vk-apex] Vulkan 1.3 base-tier requires VK_KHR_push_descriptor");
+            }
+            caps.dynamic_rendering_local_read = false;
+            caps.host_image_copy = false;
+            caps.shader_subgroup_rotate = false;
+            caps.unified_image_layouts = false;
+            caps.internally_synchronized_queues = false;
+            caps.fifo_latest_ready = false;
+            caps.present_id2 = false;
+            caps.present_wait2 = false;
+            caps.external_memory_host = false;
+            caps.qcom_block_match2 = false;
+            caps.qcom_gather_linear = false;
+            caps.qcom_tile_memory_heap = false;
+            caps.qcom_tile_properties = false;
+            caps.qcom_elapsed_timer = false;
+            caps.cooperative_matrix = false;
+        } else {
+            caps.dynamic_rendering_local_read = (v14f.dynamicRenderingLocalRead != 0);
+            caps.push_descriptor = (v14f.pushDescriptor != 0);
+            caps.push_descriptor_khr = false;
+            caps.host_image_copy = (v14f.hostImageCopy != 0);
+            caps.shader_subgroup_rotate = (v14f.shaderSubgroupRotate != 0);
+            caps.unified_image_layouts = hasExt(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME) && (uilf.unifiedImageLayouts != 0);
+            caps.internally_synchronized_queues = hasExt(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME) && (isqf.internallySynchronizedQueues != 0);
+            caps.fifo_latest_ready = hasExt(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) && (flrf.presentModeFifoLatestReady != 0);
+            caps.present_id2 = hasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && (pid2f.presentId2 != 0);
+            caps.present_wait2 = hasExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && (pw2f.presentWait2 != 0);
+            caps.external_memory_host = hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            caps.qcom_block_match2 = hasExt(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) && (ip2f.textureBlockMatch2 != 0);
+            caps.qcom_gather_linear = hasExt(VK_QCOM_IMAGE_PROCESSING_3_EXTENSION_NAME) && (ip3f.imageGatherLinear != 0);
+            caps.qcom_tile_memory_heap = hasExt(VK_QCOM_TILE_MEMORY_HEAP_EXTENSION_NAME) && (tmhf.tileMemoryHeap != 0);
+            caps.qcom_tile_properties = hasExt(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) && (tpf.tileProperties != 0);
+            caps.qcom_elapsed_timer = hasExt(VK_QCOM_ELAPSED_TIMER_QUERY_EXTENSION_NAME);
+            caps.cooperative_matrix = hasExt(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        }
 
         // Query memory properties + Heap 2 (VK_QCOM_tile_memory_heap)
         VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
@@ -1257,13 +1288,14 @@ struct ApexRenderer final : AsyncVk {
 
         const bool hasFullScreenExclusive = hasExt(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 
-        // 5. Create Vulkan 1.4 logical device with all verified console extensions
+        // 5. Create logical device (Vulkan 1.4 Apex or Vulkan 1.3 + KHR_push_descriptor base tier)
         std::vector<const char*> dexts = {
             VK_KHR_SWAPCHAIN_EXTENSION_NAME,
             VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
             VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
         };
         auto addExt = [&](bool ok, const char* name) { if (ok) dexts.push_back(name); };
+        addExt(baseTier && caps.push_descriptor_khr, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
         addExt(hasFullScreenExclusive, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
         addExt(caps.fifo_latest_ready && cfg.use_fifo_latest, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
         addExt(caps.unified_image_layouts, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
@@ -1300,10 +1332,12 @@ struct ApexRenderer final : AsyncVk {
         en13.pNext = pNext; pNext = &en13;
 
         VkPhysicalDeviceVulkan14Features en14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
-        en14.pushDescriptor = VK_TRUE;
-        en14.hostImageCopy = (caps.host_image_copy && cfg.use_host_image_copy) ? VK_TRUE : VK_FALSE;
-        en14.dynamicRenderingLocalRead = caps.dynamic_rendering_local_read ? VK_TRUE : VK_FALSE;
-        en14.pNext = pNext; pNext = &en14;
+        if (!baseTier) {
+            en14.pushDescriptor = VK_TRUE;
+            en14.hostImageCopy = (caps.host_image_copy && cfg.use_host_image_copy) ? VK_TRUE : VK_FALSE;
+            en14.dynamicRenderingLocalRead = caps.dynamic_rendering_local_read ? VK_TRUE : VK_FALSE;
+            en14.pNext = pNext; pNext = &en14;
+        }
 
         VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR enUil{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR, nullptr, VK_TRUE};
         if (caps.unified_image_layouts) { enUil.pNext = pNext; pNext = &enUil; }
@@ -1352,22 +1386,33 @@ struct ApexRenderer final : AsyncVk {
         dci.pQueueCreateInfos = qcis;
         dci.enabledExtensionCount = uint32_t(dexts.size());
         dci.ppEnabledExtensionNames = dexts.data();
-        vk_check(vkCreateDevice(phys, &dci, nullptr, &dev), "vkCreateDevice(Vulkan 1.4 Apex)");
+        vk_check(vkCreateDevice(phys, &dci, nullptr, &dev),
+                 baseTier ? "vkCreateDevice(Vulkan 1.3 base-tier)" : "vkCreateDevice(Vulkan 1.4 Apex)");
 
 #define LOAD_D(fn) vk##fn = reinterpret_cast<PFN_vk##fn>(vkGetDeviceProcAddr(dev, "vk" #fn)); \
         if (!vk##fn) throw std::runtime_error("[vk-apex] missing device vk" #fn);
         APEX_DEV_FNS(LOAD_D)
 #undef LOAD_D
-        pCopyMemoryToImage = reinterpret_cast<PFN_vkCopyMemoryToImage>(vkGetDeviceProcAddr(dev, "vkCopyMemoryToImage"));
-        pTransitionImageLayout = reinterpret_cast<PFN_vkTransitionImageLayout>(vkGetDeviceProcAddr(dev, "vkTransitionImageLayout"));
-        pCmdBindTileMemoryQCOM = reinterpret_cast<PFN_vkCmdBindTileMemoryQCOM>(vkGetDeviceProcAddr(dev, "vkCmdBindTileMemoryQCOM"));
-        pGetDynamicRenderingTilePropertiesQCOM = reinterpret_cast<PFN_vkGetDynamicRenderingTilePropertiesQCOM>(
-            vkGetDeviceProcAddr(dev, "vkGetDynamicRenderingTilePropertiesQCOM"));
+        vkCmdPushDescriptorSet = baseTier
+            ? reinterpret_cast<PFN_vkCmdPushDescriptorSet>(vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR"))
+            : reinterpret_cast<PFN_vkCmdPushDescriptorSet>(vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSet"));
+        if (!vkCmdPushDescriptorSet) {
+            vkCmdPushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSet>(vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR"));
+        }
+        if (!vkCmdPushDescriptorSet) throw std::runtime_error("[vk-apex] missing device vkCmdPushDescriptorSet(KHR)");
+
+        if (!baseTier) {
+            pCopyMemoryToImage = reinterpret_cast<PFN_vkCopyMemoryToImage>(vkGetDeviceProcAddr(dev, "vkCopyMemoryToImage"));
+            pTransitionImageLayout = reinterpret_cast<PFN_vkTransitionImageLayout>(vkGetDeviceProcAddr(dev, "vkTransitionImageLayout"));
+            pCmdBindTileMemoryQCOM = reinterpret_cast<PFN_vkCmdBindTileMemoryQCOM>(vkGetDeviceProcAddr(dev, "vkCmdBindTileMemoryQCOM"));
+            pGetDynamicRenderingTilePropertiesQCOM = reinterpret_cast<PFN_vkGetDynamicRenderingTilePropertiesQCOM>(
+                vkGetDeviceProcAddr(dev, "vkGetDynamicRenderingTilePropertiesQCOM"));
+            pWaitForPresent2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(vkGetDeviceProcAddr(dev, "vkWaitForPresent2KHR"));
+            pGetMemoryHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT"));
+        }
         pWaitForPresent = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(dev, "vkWaitForPresentKHR"));
-        pWaitForPresent2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(vkGetDeviceProcAddr(dev, "vkWaitForPresent2KHR"));
         pGetCalibratedTimestamps = reinterpret_cast<PFN_vkGetCalibratedTimestampsKHR>(vkGetDeviceProcAddr(dev, "vkGetCalibratedTimestampsKHR"));
-        pGetMemoryHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
-            vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT"));
 
         const VkDeviceQueueCreateFlags qFlags = caps.internally_synchronized_queues
             ? VkDeviceQueueCreateFlags(VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) : 0u;
@@ -1788,12 +1833,14 @@ struct ApexRenderer final : AsyncVk {
 
         if (outCaps) *outCaps = caps;
         std::fprintf(stderr,
-            "[vk-apex] Vulkan 1.4 ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | "
-            "qcomBox=%d flowSteps=%d tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | "
+            "baseTier=%d pushKHR=%d qcomBox=%d flowSteps=%d flowCatchup=%d tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
             activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" : "FIFO",
-            int(useBox), int(flowStepsActive), tileMem ? "ON" : "OFF", double(tileMemBytes) / (1024.0 * 1024.0),
+            int(baseTier), int(caps.push_descriptor_khr), int(useBox), int(flowStepsActive), int(flowCatchupActive),
+            tileMem ? "ON" : "OFF", double(tileMemBytes) / (1024.0 * 1024.0),
             int(compactInTileMem), int(flowInTileMem), caps.tile_width, caps.tile_height,
             int(caps.host_image_copy && cfg.use_host_image_copy), int(caps.unified_image_layouts),
             int(cfg.skip_ready_sem));
@@ -2525,6 +2572,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.skip_ready_sem = true;
     cfg.enable_flow_steps = trial.flowSteps || trial.flowCatchup;
     cfg.enable_flow_catchup = trial.flowCatchup;
+    cfg.base_tier = trial.vkBaseTier;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

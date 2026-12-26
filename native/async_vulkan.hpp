@@ -50,6 +50,7 @@ struct AsyncVk {
         int warpQueue=0; // 1 timing, 2 queue-aware, 3 queue-aware with sparse motion check
         bool flowSteps=false;   // Step 4: QCOM v1 GPU short-step matcher (off by default)
         bool flowCatchup=false; // Step 5: Measured +-2 GPU catch-up search (off by default)
+        bool vkBaseTier=false;  // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     } trial;
     float inputWhite=1;
     double sourceTime=0;

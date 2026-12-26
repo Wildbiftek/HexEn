@@ -829,6 +829,33 @@ class PipelineTests(unittest.TestCase):
             )
             subprocess.run([exe, "--quick"], cwd=folder, check=True, timeout=60)
 
+    def test_vk_base_tier_check(self):
+        if os.name != "nt":
+            self.skipTest("Adreno Vulkan 1.3 base-tier test")
+        from scripts.run_universal_overlay import COMPILER, OUT_DIR
+        from scripts import async_vulkan as avk
+        vk_inc = avk.discover_vulkan_include()
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
+            self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
+        spv_dir = OUT_DIR / "vk_apex_spv"
+        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+            avk.apex_shaders(spv_dir)
+        with tempfile.TemporaryDirectory() as folder:
+            vk_obj = Path(folder) / "vulkan_apex.o"
+            exe = Path(folder) / "vk_base_tier_check.exe"
+            common = [
+                COMPILER, "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE",
+                "-march=armv8.6-a+fp16+dotprod+i8mm",
+                "-DHEXEN_ASYNC_VK", "-DHEXEN_VK_APEX",
+                "-Inative", f"-I{spv_dir}", f"-I{vk_inc}",
+            ]
+            subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([*common, "-static", "tests/vk_base_tier_check.cpp", vk_obj, "-o", exe,
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=60)
+
     def test_motion_chain_accuracy_smoke(self):
         if os.name != "nt":
             self.skipTest("ARM64 NEON motion test")

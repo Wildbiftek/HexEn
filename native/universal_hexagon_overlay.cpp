@@ -3147,6 +3147,7 @@ struct OverlayState {
     std::atomic<bool> gpu_antiflicker{false};
     std::atomic<int> flow_steps_mode{0};  // 0=off, 1=record, 2=cpu, 3=gpu (Vulkan only; DX12 unchanged)
     std::atomic<bool> flow_catchup{false}; // Step 5: Vulkan GPU measured +-2 catch-up (off by default)
+    std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -5098,6 +5099,7 @@ struct DisplayAlignment {
     int multilayer_hold = 0;
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
     bool flow_catchup = false;
+    bool vk_base_tier = false;
     bool flow_steps_gpu_used = false;
     double flow_steps_prev_vk_ms = 0.0;
     uint64_t flow_steps_prev_vk_seq = 0;
@@ -7903,6 +7905,7 @@ struct SessionTelemetry {
             {"gpu_antiflicker",st.gpu_antiflicker.load()},
             {"flow_steps",hexen::flow_steps::mode_name(static_cast<hexen::flow_steps::Mode>(st.flow_steps_mode.load()))},
             {"flow_catchup",st.flow_catchup.load()},
+            {"vk_base_tier",st.vk_base_tier.load()},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -11626,6 +11629,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_trial_cfg.flowSteps = fc || (fsm == hexen::flow_steps::Mode::Gpu ||
                                                                             fsm == hexen::flow_steps::Mode::Record);
                                             vk_trial_cfg.flowCatchup = fc;
+                                            vk_trial_cfg.vkBaseTier = st.vk_base_tier.load(std::memory_order_relaxed);
                                         }
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
@@ -22693,6 +22697,7 @@ int wmain(int argc, wchar_t** argv) {
     bool gpu_antiflicker = false;
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
     bool flow_catchup = false;
+    bool vk_base_tier = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -22979,6 +22984,8 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--flow-catchup") flow_catchup = true;
             else if (arg == L"--no-flow-catchup") flow_catchup = false;
+            else if (arg == L"--vk-base-tier") vk_base_tier = true;
+            else if (arg == L"--no-vk-base-tier") vk_base_tier = false;
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -24016,6 +24023,7 @@ int wmain(int argc, wchar_t** argv) {
         st.gpu_antiflicker.store(gpu_antiflicker);
         st.flow_steps_mode.store(int(flow_steps_mode));
         st.flow_catchup.store(flow_catchup);
+        st.vk_base_tier.store(vk_base_tier);
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);

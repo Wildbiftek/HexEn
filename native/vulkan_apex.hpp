@@ -18,6 +18,8 @@ struct Caps {
     bool dynamic_rendering_local_read = false;
     bool synchronization2 = false;
     bool push_descriptor = false;
+    bool push_descriptor_khr = false;
+    bool base_tier_active = false;
     bool unified_image_layouts = false;
     bool host_image_copy = false;
     bool internally_synchronized_queues = false;
@@ -67,6 +69,7 @@ struct Config {
     bool use_external_host_proxy = false; // VK_EXT_external_memory_host zero-copy ION/host-pointer proxy output
     bool enable_flow_steps = false;   // Step 4: Vulkan QCOM v1 R8 short-step motion engine (off by default)
     bool enable_flow_catchup = false; // Step 5: Measured +-2 catch-up search using 0..2 short steps (off by default)
+    bool base_tier = false;           // Step 6: Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (off by default)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).
