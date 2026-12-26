@@ -129,3 +129,18 @@ Logs: `results/probes/r31_live_ac/test1_dx12_vs_vk/{r1_dx12,r1_vulkan,r2_vulkan,
   - **ML hidden/weak tiles dropped:** hidden `3.06% → 1.95%`, weak `2.05% → 1.05%`.
   - **GPU overhead:** `step_gpu_ms` **`0.196 ms` p50 / `0.223 ms` p95** (`1,289` samples); `compose_ms_med = 3.17 ms` (vs `3.35 ms` in Test 2 without catch-up); `catchup_waits = 1,239`, `catchup_already_ready = 41`.
 
+---
+
+## 5. Post-Test-1 Vulkan Zero-Copy Direct WGC Fix (`205a177`, `unlocked, AC`)
+
+Root-cause telemetry from Clair Obscur Test 1 above showed `imports=0`, `sem_skipped=0/551`, and `pickup_ms = 28.2–33.7 ms` vs `2.44 ms` on DX12 because `native/vulkan_apex.cpp` was still copying the full `41.5 MiB` `2880×1800` HDR WGC capture surface via `d3d11Ctx4->CopySubresourceRegion` on WDDM Node 0 every frame.
+
+- **Fix (`205a177`):** Ported zero-copy direct WGC import (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT` with `WgcExport` cached on `ID3D11Texture2D` via `SetPrivateDataInterface`), automatic 3-buffer WGC pool sizing when Vulkan zero-copy is active (`native/universal_hexagon_overlay.cpp`), bounded lease retirement (`wait_fence_with_stall_policy`, seamless copy-path fallback if live-switched from a 2-buffer pool), and `captureFenceD3D->GetCompletedValue() >= captureSeq` capture-semaphore elision.
+- **Bit-exact parity (`tests/vulkan_apex_bench.cpp`, `unlocked, AC`):**
+  - `[direct-wgc HDR crop=64,40] imports=1 sem_skipped=3 released=3/3 maxOutErr=0.000000 maxPrxErr=0.000000`
+  - `[direct-wgc SDR crop=64,40] imports=1 sem_skipped=3 released=3/3 maxOutErr=0.000000 maxPrxErr=0.000000`
+  - ION lift parity unchanged (`0 / 12,091,392` input diffs, `0 / 1,511,424` HTP diffs).
+- **Heavy GPU Contention ABBA (`dx12-gfx` `chunks=2 depth=2 duty=75%`, `2880×1800` HDR, `unlocked, AC`):**
+  - Vulkan zero-copy WGC skipped **`100%` (`313/313`)** capture semaphores (`imports=3`, `0` faults), matched DX12 `pickup_ms` (`92.23` vs `93.08 ms`) and `fresh/s` (`6.29` vs `6.40`), and **beat DX12** on correction age (`p50 189.0` vs `207.3 ms [−18.4 ms]`; `p95 350.7` vs `358.5 ms [−7.8 ms]`) and reused frames (`85` vs `95 [−10.5%]`).
+- **Next live check:** Re-run Section 2 Test 1 in Clair Obscur (`scripts.run_universal_overlay --presentation vulkan`, now wired in `8aa0edd`) before deciding whether to promote Vulkan to `Auto`. DX12 Overlap remains the `Auto` default in the meantime.
+

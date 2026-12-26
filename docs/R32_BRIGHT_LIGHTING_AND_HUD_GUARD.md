@@ -131,4 +131,19 @@ All 4 checks in Section 6 were executed live in `Clair Obscur: Expedition 33` (`
 ### Real-Game Artifact Caught on Step 3 Text-Only HUD Guard (Why It Stays Opt-In Behind `--no-legacy-bright`)
 - **Symptom:** Under `--no-legacy-bright` with HUD Guard ON in HDR, the user spotted **jagged pixelation along a sunlit character's arms near the edge of the lighting enhancement**. Toggling HUD Guard OFF (`Ctrl+Alt+H`) immediately resolved it (**"much better w/ HUD guard off"**).
 - **Root cause:** Sunlit low-saturation skin crosses HDR `protect` (`peak > 0.60×`, `sat < 0.25`). The 5-cell text guard samples **nearest integer cells** of the `640×360` proxy (`~4.5×5` screen-pixel blocks) at `±hstep` (`±14 px`), so pixels within `~14 px` of a dark silhouette edge suddenly see `low << peak`, carving a stair-stepped `5×5`-px `0% ↔ 88%` protection contour inside the arm.
-- **Decision:** Keep unified White Point + 5-cell HUD Guard opt-in (`--no-legacy-bright`) until a follow-up fixes (a) **bilinear** proxy sampling + tighter near-white/saturation gating on HUD Guard (eliminating the `5×5`-px skin-edge staircase) and (b) SDR highlight knee / clipping behavior so SDR does not blow out. The `0.0005` `WhitePointAnchorTracker` deadband fix remains ON by default.
+- **Decision:** Keep unified White Point + 5-cell HUD Guard opt-in (`--no-legacy-bright`) until a follow-up fixes (a) the sunlit skin-edge protection staircase and (b) SDR highlight knee / clipping behavior so SDR does not blow out. The `0.0005` `WhitePointAnchorTracker` deadband fix remains ON by default.
+
+---
+
+## 8. Post-Live Follow-Up: HUD Guard Thin-Stroke & HDR Linear-Contrast Fix (`b9e11b6`, `unlocked, AC`)
+
+Implemented symmetrically across CPU NEON/scalar (`native/overlay_post_view.hpp`), DX12 HLSL (`native/hybrid_shader.hpp`), Vulkan Apex GLSL (`native/vk_apex_reconstruct.frag`), and `tests/hybrid_gpu_bench.cpp` with **zero additional texture loads** (opt-in behind `--no-legacy-bright`):
+
+1. **Eliminates warm sunlit skin-edge pixelation:** Computes both `lowEdge = min(pC, L, R, U, D)` and 2-sided thin-stroke `lowThin = min(pC, min(max(L, R), max(U, D)))`, blending `low = mix(lowThin, lowEdge, hudNeutral²)` using the already-computed neutrality weight. Neutral white HUD text (`hudNeutral = 1.0`) retains full 5-cell contrast protection across `22–110 px`; warm sunlit skin (`hudNeutral = 0.0`, where only `wp` fired) uses `lowThin` and drops interior false protection along dark silhouettes to **`<= 1%` (`0.00%` interior)** in both HDR and SDR (`tests/compose_neon.cpp::check_text_only_hud_guard`).
+2. **Fixes the Step 3 HDR bright-cloud gate miss:** In HDR (`hdrMode != 0`), compares `invCurve(peak01) - invCurve(low)` instead of `peak01 - low`, reversing `perceptF32`'s `0.75×` highlight knee compression.
+   - **HDR `1.0×` white text over `0.60×` cloud (`sRGB 202` eq.):** `75.7–85.4%` → **`96.3–100.0%`** (`640×360`) and **`96.6–100.0%`** (`384×224`).
+   - **HDR `1.0×` white text over `0.70×` cloud (`sRGB 217` eq.):** `20.7–31.1%` → **`89.9–95.2%`** (`640×360`) and **`87.9–94.0%`** (`384×224`); **`1.4×` UI text:** `46.8–56.4%` → **`95.2–100.0%`**.
+   - **Clouds / snow / white walls removed:** **`0.00%`** across all 6 SDR & HDR surfaces (`<= 2.0%` PASS).
+   - **3-path parity (`CPU` vs `DX12` vs `Vulkan`):** SDR `max 1 LSB` (`DX12-CPU mean 0.0127`, `VK-CPU 0.0137`, `DX12-VK 0.0065`); HDR `DX12-VK mean 0.000062, max 0.00195`.
+   - **Extra GPU time (`2880×1800`, 4 ABBA rounds, gate `<= +0.050 ms`):** SDR `640` DX12 **`+0.0274 ms`** / VK **`+0.0198 ms`**; HDR `640` DX12 **`+0.0329 ms`** / VK **`+0.0228 ms`**; SDR `384` DX12 **`+0.0378 ms`** / VK **`+0.0213 ms`**.
+3. **Shipping default unchanged:** `legacy_bright_` stays `true` by default until Step 2 SDR highlight clipping/flicker is resolved and the user re-checks sunlit arms live under `--no-legacy-bright`.
