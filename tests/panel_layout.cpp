@@ -963,7 +963,7 @@ int wmain(int argc,wchar_t** argv) {
                     } else {
                         const float diff = std::fabs(wt - ref_st.smoothed_wp);
                         if (!ref_st.tracking_active && diff > 0.012f) ref_st.tracking_active = true;
-                        else if (ref_st.tracking_active && diff < 0.005f) ref_st.tracking_active = false;
+                        else if (ref_st.tracking_active && diff < 0.0005f) ref_st.tracking_active = false;
                         alpha = ref_st.tracking_active ? (1.0f - std::exp(-float(dt) / 1600.0f)) : 0.0f;
                         max_step = 0.08f * float(dt * 0.001);
                     }
@@ -997,6 +997,41 @@ int wmain(int argc,wchar_t** argv) {
             const float a_val = wp_actual.evaluate(hdr_px.data(), ogw, ogh, off_x, off_y, fit_w, fit_h, {1, 100}, ts);
             const float r_val = scalar_ref_eval(wp_ref, ts);
             assert(std::fabs(a_val - r_val) < 1e-6f);
+        }
+        // Step 2 tracker unsticking: after a bright window pushes W > 1.05, returning to mid-room
+        // must bring W back under 1.001 within 15 seconds (0.0005 stop deadband, not 0.005).
+        {
+            overlay_extras::WhitePointAnchorTracker unstick;
+            constexpr int tw = 40, th = 24;
+            std::vector<float> mid(size_t(tw) * th * 3, 0.40f);
+            std::vector<float> win = mid;
+            for (int i = 0; i < (tw * th) / 20; ++i) {
+                const int idx = (th / 2 * tw + (tw / 4) + (i % (tw / 2))) * 3;
+                win[size_t(idx) + 0] = 0.98f;
+                win[size_t(idx) + 1] = 0.98f;
+                win[size_t(idx) + 2] = 0.98f;
+            }
+            double t = 0.0;
+            float w = unstick.evaluate(mid.data(), tw, th, 0, 0, tw, th, {1, 100}, t);
+            assert(std::fabs(w - 1.0f) < 1e-4f);
+            for (int f = 0; f < 300; ++f) {
+                t += 16.67;
+                w = unstick.evaluate(win.data(), tw, th, 0, 0, tw, th, {1, 100}, t);
+            }
+            assert(w > 1.04f);
+            // Window leaves -> 15 s (900 frames at 60 Hz)
+            for (int f = 0; f < 900; ++f) {
+                t += 16.67;
+                w = unstick.evaluate(mid.data(), tw, th, 0, 0, tw, th, {1, 100}, t);
+            }
+            assert(w < 1.001f);
+            // Verify LastNpuInput invalidates on Boost change when wp_active == true, ignores when Off
+            std::vector<float> p(12, 0.5f);
+            overlay_extras::LastNpuInput key{0, 1, 1000, 1350, true, false};
+            assert(key.matches(0, 1, p, p, 1000, 1350, true, false));
+            assert(!key.matches(0, 1, p, p, 1000, 1750, true, false));
+            overlay_extras::LastNpuInput key_off{0, 1, 1000, 1350, false, false};
+            assert(key_off.matches(0, 1, p, p, 1000, 1750, false, false));
         }
     }
     // ElasticSyncController fit-streak & 90-frame miss cooldown

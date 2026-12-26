@@ -759,6 +759,8 @@ static void surface_lock_and_white_point_checks() {
             raw[i * 4 + 2] = uint16_t(e.out_zp() + 4);
             raw[i * 4 + 3] = uint16_t(e.out_zp());
         }
+        e.set_legacy_bright(false);
+        e.set_white_point_active(false);
         e.set_white_point_scale(1.0f);
         check(!e.has_custom_white_point() && e.white_point_milli() == 1000, "default white point");
         e.decode_raw_delta_grid_ptr(proxy.data(), raw.data(), d_wp1, pool);
@@ -781,30 +783,69 @@ static void surface_lock_and_white_point_checks() {
                 }
             }
         }
+        e.set_legacy_bright(false);
+        e.set_white_point_active(false);
         e.set_white_point_scale(1.0f);
         e.set_nr_conditioning(0.5f, 2.0f, 0.1f); // verify clamping
         check(e.has_custom_conditioning(), "custom conditioning active");
         e.set_nr_conditioning(0.0f, 1.0f, 1.0f);
         check(!e.has_custom_conditioning(), "neutral conditioning inactive");
-        // Verify positive highlight roll-off: at p >= 0.90, wp=1.25 must not push brighter than wp=1.0
+        // Verify positive highlight roll-off: at p >= 0.90, wp=1.25 must stay bounded <= 1.0
         for (int i = 0; i < w * h; ++i) {
             const float p = proxy[i * 3 + 0];
-            if (p >= 0.90f && d_wp1[i * 3 + 0] > 0.001f) {
-                check(d_wp125[i * 3 + 0] <= d_wp1[i * 3 + 0] + 1e-4f,
-                      "white-point > 1.0 positive lift roll-off failed on highlights");
+            if (p >= 0.90f && d_wp125[i * 3 + 0] > 0.0f) {
+                check(p + d_wp125[i * 3 + 0] <= 1.0f + 1e-4f,
+                      "white-point > 1.0 positive lift exceeded 1.0 ceiling on highlights");
             }
         }
-        // Verify white_point_edit_rgb3_f32<HiWp> matches white_point_edit_scalar within 1e-5 across
-        // dark, mid, bright, above-knee (>0.75 / >0.85), >1.0 HDR, and negative scRGB inputs.
+        // Verify unified white_point_edit_rgb3_f32 & legacy_rgb3_f32 match scalar within 1e-5 across
+        // dark, mid, bright, above-knee (>0.80), >1.0 HDR, negative scRGB, W in [0.75, 1.35], and Boost in [1.0, 1.75].
 #if defined(__ARM_NEON) || defined(__aarch64__)
         {
             const float samples_pa[12] = {-0.25f, 0.02f, 0.18f, 0.45f, 0.72f, 0.79f, 0.88f, 0.95f, 1.15f, 0.30f, 0.76f, -0.05f};
             const float samples_pb[12] = {-0.20f, 0.05f, 0.22f, 0.42f, 0.74f, 0.77f, 0.86f, 0.93f, 1.10f, 0.28f, 0.75f,  0.00f};
             const float samples_h[12]  = { 0.12f, -0.08f, 0.15f, -0.18f, 0.08f, 0.12f, 0.20f, -0.25f, 0.15f, -0.35f, 0.30f, 0.10f};
-            for (float test_wp : {1.25f, 0.80f}) {
-                const bool hi = test_wp > 1.001f;
+            for (float test_wp : {0.75f, 0.80f, 1.00f, 1.002f, 1.25f, 1.35f}) {
                 const float inv_w = 1.0f / test_wp;
                 const float32x4_t v_w = vdupq_n_f32(test_wp), v_iw = vdupq_n_f32(inv_w);
+                const float32x4_t v_knee = vdupq_n_f32(0.80f);
+                for (float test_g : {1.00f, 1.35f, 1.75f}) {
+                    const float32x4_t v_g = vdupq_n_f32(test_g), v_ig = vdupq_n_f32(1.0f / test_g);
+                    for (int base = 0; base < 12; base += 4) {
+                        float32x4x3_t pa, pb;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            float a4[4], b4[4];
+                            for (int k = 0; k < 4; ++k) {
+                                a4[k] = samples_pa[(base + k + ch * 3) % 12];
+                                b4[k] = samples_pb[(base + k + ch * 3) % 12];
+                            }
+                            pa.val[ch] = vld1q_f32(a4);
+                            pb.val[ch] = vld1q_f32(b4);
+                        }
+                        float h_arr[3][4];
+                        for (int ch = 0; ch < 3; ++ch)
+                            for (int k = 0; k < 4; ++k)
+                                h_arr[ch][k] = samples_h[(base + k + ch * 5) % 12];
+                        const float32x4_t vh0 = vld1q_f32(h_arr[0]);
+                        const float32x4_t vh1 = vld1q_f32(h_arr[1]);
+                        const float32x4_t vh2 = vld1q_f32(h_arr[2]);
+                        float32x4_t er, eg, eb;
+                        Engine::white_point_edit_rgb3_f32(pa, pb, vh0, vh1, vh2, v_w, v_iw, v_g, v_ig, v_knee, er, eg, eb);
+                        float out[3][4];
+                        vst1q_f32(out[0], er); vst1q_f32(out[1], eg); vst1q_f32(out[2], eb);
+                        for (int ch = 0; ch < 3; ++ch) {
+                            for (int k = 0; k < 4; ++k) {
+                                const int idx = (base + k + ch * 3) % 12;
+                                const float ref = Engine::white_point_edit_scalar(
+                                    samples_pa[idx], samples_pb[idx], h_arr[ch][k], test_wp, inv_w, test_g, 0.80f);
+                                check(std::fabs(out[ch][k] - ref) < 1e-5f,
+                                      "white_point_edit_rgb3_f32 diverged from white_point_edit_scalar");
+                            }
+                        }
+                    }
+                }
+                // Also verify legacy --legacy-bright NEON vs scalar parity
+                const bool hi = test_wp > 1.001f;
                 for (int base = 0; base < 12; base += 4) {
                     float32x4x3_t pa, pb;
                     for (int ch = 0; ch < 3; ++ch) {
@@ -820,27 +861,53 @@ static void surface_lock_and_white_point_checks() {
                     for (int ch = 0; ch < 3; ++ch)
                         for (int k = 0; k < 4; ++k)
                             h_arr[ch][k] = samples_h[(base + k + ch * 5) % 12];
-                    const float32x4_t vh0 = vld1q_f32(h_arr[0]);
-                    const float32x4_t vh1 = vld1q_f32(h_arr[1]);
-                    const float32x4_t vh2 = vld1q_f32(h_arr[2]);
                     float32x4_t er, eg, eb;
-                    if (hi) Engine::white_point_edit_rgb3_f32<true>(pa, pb, vh0, vh1, vh2, v_w, v_iw, er, eg, eb);
-                    else Engine::white_point_edit_rgb3_f32<false>(pa, pb, vh0, vh1, vh2, v_w, v_iw, er, eg, eb);
+                    if (hi) Engine::white_point_edit_legacy_rgb3_f32<true>(pa, pb, vld1q_f32(h_arr[0]), vld1q_f32(h_arr[1]), vld1q_f32(h_arr[2]), v_w, v_iw, er, eg, eb);
+                    else Engine::white_point_edit_legacy_rgb3_f32<false>(pa, pb, vld1q_f32(h_arr[0]), vld1q_f32(h_arr[1]), vld1q_f32(h_arr[2]), v_w, v_iw, er, eg, eb);
                     float out[3][4];
                     vst1q_f32(out[0], er); vst1q_f32(out[1], eg); vst1q_f32(out[2], eb);
                     for (int ch = 0; ch < 3; ++ch) {
                         for (int k = 0; k < 4; ++k) {
                             const int idx = (base + k + ch * 3) % 12;
-                            const float ref = Engine::white_point_edit_scalar(
+                            const float ref = Engine::white_point_edit_legacy_scalar(
                                 samples_pa[idx], samples_pb[idx], h_arr[ch][k], test_wp, inv_w);
                             check(std::fabs(out[ch][k] - ref) < 1e-5f,
-                                  "white_point_edit_rgb3_f32 diverged from white_point_edit_scalar");
+                                  "white_point_edit_legacy_rgb3_f32 diverged from legacy scalar");
                         }
                     }
                 }
             }
         }
 #endif
+        // Step 2 pass gate: W from 0.75 to 1.35 in steps of 0.001 never moves a result by > 1 level (1/255) per step,
+        // and boosted output b + g*edit never exceeds 1.0 (255) for Boost up to 1.75 (both 1-pass and 2-pass).
+        {
+            const float ps[] = {0.0f, 0.10f, 0.25f, 0.375f, 0.50f, 0.625f, 0.75f, 0.80f, 0.875f, 0.94f, 0.99f};
+            const float hs[] = {-0.30f, -0.10f, 0.0f, 0.10f, 0.25f, 0.45f};
+            for (float g : {1.00f, 1.35f, 1.75f}) {
+                for (float p0 : ps) {
+                    for (float h : hs) {
+                        float prev_out = 0.0f;
+                        for (int wi = 750; wi <= 1350; ++wi) {
+                            const float wp = float(wi) * 0.001f;
+                            const float ed = Engine::white_point_edit_scalar(p0, p0, h, wp, 1.0f / wp, g, 0.80f);
+                            const float out_val = p0 + g * ed;
+                            check(out_val <= 1.0f + 1e-5f, "Step 2 unified WP exceeded 1.0 at Boost <= 1.75 (1-pass)");
+                            if (wi > 750) {
+                                check(std::fabs(out_val - prev_out) * 255.0f <= 1.0f,
+                                      "Step 2 unified WP moved > 1 level in 0.001 W step");
+                            }
+                            prev_out = out_val;
+                            // 2-pass check (pass1 uses g=1.0, pass2 uses g)
+                            const float e1 = Engine::white_point_edit_scalar(p0, p0, h, wp, 1.0f / wp, 1.0f, 0.80f);
+                            const float p1 = std::clamp(p0 + e1, 0.0f, 1.0f);
+                            const float e2 = Engine::white_point_edit_scalar(p1, p0, h, wp, 1.0f / wp, g, 0.80f);
+                            check(p0 + g * e2 <= 1.0f + 1e-5f, "Step 2 unified WP exceeded 1.0 at Boost <= 1.75 (2-pass)");
+                        }
+                    }
+                }
+            }
+        }
         // Also verify decode_raw_delta_grid_ptr & decode_total_edit_into NEON vs scalar tail on w=15 (0..6 == 8..14)
         {
             constexpr int pw = 15, ph = 1;

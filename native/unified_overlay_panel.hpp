@@ -86,6 +86,7 @@ struct PanelTelemetry {
     bool thermal_stride_active = false;
     bool effective_share_cpu = false;
     int effective_white_point_pct = 100;
+    int effective_white_point_milli = 1000;
     bool hdr_active = false;
     bool os_hdr_enabled = false;
     int sdr_white_nits = 240;
@@ -1518,7 +1519,8 @@ private:
             const auto wp = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
             const int hm = hooks_.get_hdr_mode ? hooks_.get_hdr_mode() : 0;
             signature += "|sl" + std::to_string(sl) + "|wp" + std::to_string(wp.first) + "." +
-                         std::to_string(wp.second) + "." + std::to_string(tel.effective_white_point_pct) +
+                         std::to_string(wp.second) + "." + std::to_string(tel.effective_white_point_pct) + "." +
+                         std::to_string(tel.effective_white_point_milli) +
                          "|hdr" + std::to_string(hm) + "." + std::to_string(int(tel.hdr_active)) + "." +
                          std::to_string(int(tel.os_hdr_enabled)) + "." + std::to_string(tel.sdr_white_nits);
         }
@@ -2112,7 +2114,11 @@ private:
             } else if (b.kind == BtnKind::CycleWhitePoint) {
                 const auto wp_cur = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
                 if (wp_cur.first == 1) {
-                    label = "WP: Auto (" + std::to_string(tel.effective_white_point_pct) + "%)";
+                    const int milli = (tel.effective_white_point_milli >= 700 && tel.effective_white_point_milli <= 1500)
+                                          ? tel.effective_white_point_milli
+                                          : tel.effective_white_point_pct * 10;
+                    const int tenths = (milli + 5) / 10; // e.g. 1005 -> 100.5%
+                    label = "WP: Auto (" + std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + "%)";
                     bg = RGB(24, 84, 74);
                     bd = RGB(96, 224, 186);
                     fg = RGB(255, 255, 255);

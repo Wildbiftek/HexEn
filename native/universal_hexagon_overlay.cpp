@@ -1858,6 +1858,7 @@ struct AnyStudentEngine {
     overlay_extras::WhitePointAnchorTracker sync_wp_tracker;
     overlay_extras::WhitePointConfig sync_wp_cfg{0, 100};
     int live_sync_wp_pct = 100;
+    int live_sync_wp_milli = 1000;
     int foveated_preset = -1;
     foveated::Plan focus_plan{};
     unified_panel::LadderPreset working_pair{};
@@ -1887,9 +1888,11 @@ struct AnyStudentEngine {
 
         bool matches(const overlay_extras::LastNpuInput& key, int preset, uint64_t execution,
                      const std::vector<float>& first, const std::vector<float>& last,
-                     bool mixed, int wp_milli = 1000) const {
-            return remaining && (!mixed || key.matches(preset, execution, coarse, first, wp_milli)) &&
-                   key.matches(preset, execution, base, last, wp_milli);
+                     bool mixed, int wp_milli = 1000, int boost_milli = 1000,
+                     bool wp_active = false, bool legacy_bright = false) const {
+            return remaining &&
+                   (!mixed || key.matches(preset, execution, coarse, first, wp_milli, boost_milli, wp_active, legacy_bright)) &&
+                   key.matches(preset, execution, base, last, wp_milli, boost_milli, wp_active, legacy_bright);
         }
 
         // Retain only the unfiltered correction. Neither a temporal edit nor a published
@@ -2170,6 +2173,39 @@ struct AnyStudentEngine {
             for (auto& e : unified_engines) e->set_white_point_scale(w);
         } else if (teacher) {
             teacher->set_white_point_scale(w);
+        }
+    }
+
+    void set_white_point_active(bool active) {
+        if (hex.is_unified) {
+            for (auto& e : unified_engines) e->set_white_point_active(active);
+        } else if (teacher) {
+            teacher->set_white_point_active(active);
+        }
+    }
+
+    void set_white_point_boost(float g) {
+        if (hex.is_unified) {
+            for (auto& e : unified_engines) e->set_white_point_boost(g);
+        } else if (teacher) {
+            teacher->set_white_point_boost(g);
+        }
+    }
+
+    void set_white_point_knee(float k) {
+        if (hex.is_unified) {
+            for (auto& e : unified_engines) e->set_white_point_knee(k);
+        } else if (teacher) {
+            teacher->set_white_point_knee(k);
+        }
+    }
+
+    void set_legacy_bright(bool v, bool legacy_deadband = false) {
+        sync_wp_tracker.legacy_deadband = legacy_deadband;
+        if (hex.is_unified) {
+            for (auto& e : unified_engines) e->set_legacy_bright(v);
+        } else if (teacher) {
+            teacher->set_legacy_bright(v);
         }
     }
 
@@ -2519,6 +2555,10 @@ struct AnyStudentEngine {
                     e1.downsample_proxy(src_bgra, pitch, u_delta1, pool);
             }
         }
+        const bool cur_wp_active = (sync_wp_cfg.mode != 0);
+        const int cur_boost_milli = e1.white_point_boost_milli();
+        const bool cur_leg_bright = e1.legacy_bright();
+        set_white_point_active(cur_wp_active);
         if(can_reuse) {
             const float wp_s = sync_wp_tracker.evaluate(
                 u_delta1.data(), e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
@@ -2526,10 +2566,14 @@ struct AnyStudentEngine {
             set_white_point_scale(wp_s);
             live_sync_wp_pct = int(std::lround(wp_s * 100.0f));
             cur_wp_milli = e1.white_point_milli();
+            live_sync_wp_milli = cur_wp_milli;
         }
         const bool same_context = can_reuse && e2.has_prev() &&
             last_sync_input.preset==pidx && last_sync_input.execution==hex.execution_serial &&
-            last_sync_input.wp_milli==cur_wp_milli;
+            last_sync_input.wp_milli==cur_wp_milli &&
+            last_sync_input.wp_active==cur_wp_active &&
+            last_sync_input.legacy_bright==cur_leg_bright &&
+            (!cur_wp_active || last_sync_input.boost_milli==cur_boost_milli);
         if (!same_context) recent.invalidate();
         if (recent.swapped) {
             // The preceding compose needed the returning scene's base.
@@ -2540,11 +2584,14 @@ struct AnyStudentEngine {
         }
         if (can_reuse) {
             const bool first_hit = e2.has_prev() &&
-                last_sync_input.matches(pidx, hex.execution_serial, S1.proxy, u_delta1, cur_wp_milli);
+                last_sync_input.matches(pidx, hex.execution_serial, S1.proxy, u_delta1,
+                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
             const bool primary = first_hit && (!mixed ||
-                last_sync_input.matches(pidx, hex.execution_serial, S2.proxy, u_next_hi, cur_wp_milli));
+                last_sync_input.matches(pidx, hex.execution_serial, S2.proxy, u_next_hi,
+                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright));
             const bool returning = !primary && recent.matches(last_sync_input, pidx, hex.execution_serial,
-                                                               u_delta1, mixed ? u_next_hi : u_delta1, mixed, cur_wp_milli);
+                                                               u_delta1, mixed ? u_next_hi : u_delta1, mixed,
+                                                               cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
             if (primary || returning) {
                 e2.materialize_slot_proxy_history(S2);
                 if (!pair) e1.materialize_slot_proxy_history(S1);
@@ -2603,6 +2650,7 @@ struct AnyStudentEngine {
             set_white_point_scale(wp_s);
             live_sync_wp_pct = int(std::lround(wp_s * 100.0f));
             cur_wp_milli = e1.white_point_milli();
+            live_sync_wp_milli = cur_wp_milli;
             if(conditioned) {
                 e1.conditioned_front(S1,S1.proxy,S1.proxy,in1,pool,nt.pass[0]);
             } else {
@@ -2614,7 +2662,7 @@ struct AnyStudentEngine {
             const double t1 = now_ms();
             hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
                                       out1, uint32_t(e1.out_elems() * 2));
-            if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli};
+            if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright};
             npu_calls.fetch_add(1, std::memory_order_relaxed);
             const double t2 = now_ms();
             if(conditioned) nt.pass[0].publish(e1,S1.proxy,S1.proxy,out1,pool);
@@ -2675,7 +2723,7 @@ struct AnyStudentEngine {
 
         if(conditioned) nt.pass[1].publish(e2,u_proxy_hi,S2.proxy,out2,pool);
         e2.decode_pass2_total_edit(S2, u_proxy_hi, out2, temporal, pool, matched_fp16_dst, out_fp16_written);
-        if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli};
+        if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright};
         const double t5 = now_ms();
 
         const double p1_ms = t1 - t0;
@@ -2720,6 +2768,7 @@ struct AnyStudentEngine {
                           double* out_bridge_lift2_ms = nullptr,
                           double* out_pack1_ms = nullptr,
                           bool legacy_bridge = false, const overlay_extras::OverlayPostView* view = nullptr) {
+        set_white_point_boost(boost);
         const int out_gidx = run_unified_infer_sync(preset_idx, src_bgra, w, h, pitch, temporal, pool,
                                                     pack_ms, qnn_ms, dec_ms, npu_calls,
                                                     out_bridge_ms, out_bridge_interp_ms,
@@ -3148,6 +3197,8 @@ struct OverlayState {
     std::atomic<int> flow_steps_mode{0};  // 0=off, 1=record, 2=cpu, 3=gpu (Vulkan only; DX12 unchanged)
     std::atomic<bool> flow_catchup{false}; // Step 5: Vulkan GPU measured +-2 catch-up (off by default)
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
+    std::atomic<bool> legacy_bright{true};  // Step 2 WP rule stays opt-in (--no-legacy-bright) after clip/flicker gate misses
+    std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -5100,6 +5151,8 @@ struct DisplayAlignment {
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
     bool flow_catchup = false;
     bool vk_base_tier = false;
+    bool legacy_bright = true;
+    bool legacy_bright_explicit = false;
     bool flow_steps_gpu_used = false;
     double flow_steps_prev_vk_ms = 0.0;
     uint64_t flow_steps_prev_vk_seq = 0;
@@ -6247,6 +6300,11 @@ struct AsyncTeacherRunner {
                         st.white_point_mode.load(std::memory_order_relaxed),
                         st.white_point_pct.load(std::memory_order_relaxed),
                     };
+                    const bool cur_leg_bright = st.legacy_bright.load(std::memory_order_relaxed);
+                    const bool cur_leg_deadband = st.legacy_bright_explicit.load(std::memory_order_relaxed);
+                    const bool cur_wp_active = (wp_cfg.mode != 0);
+                    const float cur_boost = st.boost.load(std::memory_order_relaxed);
+                    wp_tracker.legacy_deadband = cur_leg_deadband;
                     const float wp_s = wp_tracker.evaluate(
                         local_p1.data(), e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                         wp_cfg, last_infer_start_ms);
@@ -6254,9 +6312,13 @@ struct AsyncTeacherRunner {
                     if (local_p1.size() >= size_t(e1.grid_w()) * size_t(e1.grid_h()) * 3u) {
                         st.screen_env.update_from_proxy_rgb3(local_p1.data(), e1.grid_w(), e1.grid_h());
                     }
+                    eng.set_legacy_bright(cur_leg_bright, cur_leg_deadband);
+                    eng.set_white_point_active(cur_wp_active);
+                    eng.set_white_point_boost(cur_boost);
                     eng.set_white_point_scale(wp_s);
                     st.live_wp_pct.store(int(std::lround(wp_s * 100.0f)), std::memory_order_relaxed);
                     const int cur_wp_milli = e1.white_point_milli();
+                    const int cur_boost_milli = e1.white_point_boost_milli();
                     st.live_wp_milli.store(cur_wp_milli, std::memory_order_relaxed);
                     const auto& previous = output.prev_published();
                     // S1.proxy may be overwritten by the second lift. Keep the
@@ -6264,18 +6326,24 @@ struct AsyncTeacherRunner {
                     auto& baseline = mixed ? local_p2 : local_p1;
                     const bool same = cacheable && previous && prior.preset == pidx &&
                                       prior.execution == hex.execution_serial &&
-                                      prior.wp_milli == cur_wp_milli;
+                                      prior.wp_milli == cur_wp_milli &&
+                                      prior.wp_active == cur_wp_active &&
+                                      prior.legacy_bright == cur_leg_bright &&
+                                      (!cur_wp_active || prior.boost_milli == cur_boost_milli);
                     if (!same) {
                         recent.invalidate();
                         held_key.reset();
                     }
                     const auto* resident = held_key ? held_key.get() : previous.get();
                     const bool first_hit = same && prior.matches(pidx, hex.execution_serial,
-                                            mixed ? S1.proxy : resident->proxy, local_p1, cur_wp_milli);
+                                            mixed ? S1.proxy : resident->proxy, local_p1,
+                                            cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
                     const bool primary = first_hit && (!mixed ||
-                        prior.matches(pidx, hex.execution_serial, resident->proxy, baseline, cur_wp_milli));
+                        prior.matches(pidx, hex.execution_serial, resident->proxy, baseline,
+                                      cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright));
                     const bool returning = !primary && recent.matches(prior, pidx, hex.execution_serial,
-                                                                        local_p1, baseline, mixed, cur_wp_milli);
+                                                                        local_p1, baseline, mixed,
+                                                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
                     const bool repeat = primary || returning;
                     if (!repeat && (recent.remaining || recent.repeated)) {
                         auto& slot = output.slot(0);
@@ -6666,7 +6734,7 @@ struct AsyncTeacherRunner {
                     prior = {};
                     if (cacheable && output.prev_published().get() == wip.get()) {
                         if (mixed && !repeat) S1.proxy.swap(local_p1);
-                        prior = {pidx, hex.execution_serial, cur_wp_milli};
+                        prior = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright};
                     }
                     const CpuTimesMs step_cpu1 = get_thread_cpu_times_ms();
                     const double step_prod_cpu_ms = std::max(0.0, step_cpu1.total() - step_cpu0.total());
@@ -9333,6 +9401,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
                                passes == o.passes && sync == o.sync && history_command==o.history_command &&
                                wp_mode == o.wp_mode && (wp_mode != 2 || wp_pct == o.wp_pct) &&
+                               (wp_mode == 0 || boost_idx == o.boost_idx) &&
                                hdr_active == o.hdr_active && (!hdr_active || hdr_white_nits == o.hdr_white_nits) &&
                                foveation.same_geometry(o.foveation);
                     }
@@ -14469,6 +14538,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (st.panel_ptr) st.panel_ptr->repaint();
                             }
                             engine.recurrence.at=t_frame0;
+                            engine.set_legacy_bright(st.legacy_bright.load(std::memory_order_relaxed),
+                                                     st.legacy_bright_explicit.load(std::memory_order_relaxed));
+                            engine.set_white_point_boost(boost);
                             engine.sync_wp_cfg = {wp_mode_cur, wp_pct_cur};
                             if(gpu_frame && st.sync_ahead) {
 #ifdef HEXEN_ASYNC_VK
@@ -14617,6 +14689,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     matched_fp16, &fp16_written);
                                 }
                                 st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
+                                st.live_wp_milli.store(engine.live_sync_wp_milli, std::memory_order_relaxed);
                                 if (qnn_ms > 0) {
                                     idle_timer.reset();
                                     mark_npu_healthy();
@@ -18381,7 +18454,7 @@ int run_verify_geometry(const fs::path& hexagon_dir, const fs::path& out_json,
 }
 
 int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int threads,
-                     const fs::path& motion_bundle) {
+                     const fs::path& motion_bundle, bool cli_legacy_bright = true, bool cli_legacy_explicit = false) {
     std::unique_ptr<MotionSession> motion;
     const Json spec = read_json(spec_path);
     const int W = spec.value("width", 2880);
@@ -18446,6 +18519,10 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             std::clamp(job.value("white_point_mode", 0), 0, 2),
             std::clamp(job.value("white_point_pct", 100), 70, 150),
         };
+        const bool job_leg_bright = job.value("legacy_bright", cli_legacy_bright);
+        engine.set_legacy_bright(job_leg_bright, job.value("legacy_bright", cli_legacy_explicit));
+        engine.set_white_point_knee(job.value("wp_knee", 0.80f));
+        engine.set_white_point_boost(boost);
         engine.set_nr_conditioning(
             job.value("nr_style", 0.0f),
             job.value("nr_tone", 1.0f),
@@ -22715,6 +22792,8 @@ int wmain(int argc, wchar_t** argv) {
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
     bool flow_catchup = false;
     bool vk_base_tier = false;
+    bool legacy_bright = true;
+    bool legacy_bright_explicit = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -23003,6 +23082,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-flow-catchup") flow_catchup = false;
             else if (arg == L"--vk-base-tier") vk_base_tier = true;
             else if (arg == L"--no-vk-base-tier") vk_base_tier = false;
+            else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
+            else if (arg == L"--no-legacy-bright") { legacy_bright = false; legacy_bright_explicit = false; }
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -23779,7 +23860,7 @@ int wmain(int argc, wchar_t** argv) {
             return run_verify_async_zerocopy(hexagon_dir, verify_zerocopy_out, verify_frame_bgra, threads);
         }
         if (!render_batch_spec.empty()) {
-            return run_render_batch(hexagon_dir, render_batch_spec, threads,motion_bundle);
+            return run_render_batch(hexagon_dir, render_batch_spec, threads, motion_bundle, legacy_bright, legacy_bright_explicit);
         }
         if (replay_pan_recovery!=pan::Mode::Off && (bench_replay_list.empty() || !local_motion || sync_mode))
             throw std::runtime_error("--replay-pan-recovery requires Async Local motion replay");
@@ -24041,6 +24122,8 @@ int wmain(int argc, wchar_t** argv) {
         st.flow_steps_mode.store(int(flow_steps_mode));
         st.flow_catchup.store(flow_catchup);
         st.vk_base_tier.store(vk_base_tier);
+        st.legacy_bright.store(legacy_bright);
+        st.legacy_bright_explicit.store(legacy_bright_explicit);
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);
@@ -25138,6 +25221,7 @@ int wmain(int argc, wchar_t** argv) {
                     : (st.thermal_cadence.load(std::memory_order_relaxed) && st.thermal_stride.load(std::memory_order_relaxed) > 1);
                 t.effective_share_cpu = st.compute_effective_share_cpu();
                 t.effective_white_point_pct = st.live_wp_pct.load(std::memory_order_relaxed);
+                t.effective_white_point_milli = st.live_wp_milli.load(std::memory_order_relaxed);
                 t.hdr_active = st.live_hdr_active.load(std::memory_order_relaxed);
                 t.os_hdr_enabled = st.os_hdr_enabled.load(std::memory_order_relaxed);
                 t.sdr_white_nits = st.hdr_white_nits_override > 0.0f

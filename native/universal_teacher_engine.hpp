@@ -282,9 +282,21 @@ public:
     void set_anti_flicker_temporal(bool v) { anti_flicker_temporal_ = v; }
     bool anti_flicker_temporal() const { return anti_flicker_temporal_; }
     void set_white_point_scale(float w) { white_point_scale_ = std::clamp(w, 0.70f, 1.50f); }
+    void set_white_point_active(bool active) { white_point_active_ = active; }
+    void set_white_point_boost(float g) { white_point_boost_ = std::max(1.0f, std::isfinite(g) ? g : 1.0f); }
+    void set_white_point_knee(float k) { white_point_knee_ = std::clamp(std::isfinite(k) ? k : 0.80f, 0.50f, 0.99f); }
+    void set_legacy_bright(bool v) { legacy_bright_ = v; }
     float white_point_scale() const { return white_point_scale_; }
+    bool white_point_active() const { return white_point_active_; }
+    float white_point_boost() const { return white_point_boost_; }
+    int white_point_boost_milli() const { return int(std::lround(white_point_boost_ * 1000.0f)); }
+    float white_point_knee() const { return white_point_knee_; }
+    bool legacy_bright() const { return legacy_bright_; }
     int white_point_milli() const { return int(std::lround(white_point_scale_ * 1000.0f)); }
     bool has_custom_white_point() const { return std::fabs(white_point_scale_ - 1.0f) >= 1e-4f; }
+    bool uses_white_point_decode() const {
+        return legacy_bright_ ? has_custom_white_point() : (white_point_active_ || has_custom_white_point());
+    }
     void set_nr_conditioning(float style, float tone, float structure) {
         nr_style_ = std::clamp(style, -0.08f, 0.08f);
         nr_tone_ = std::clamp(tone, 0.50f, 1.35f);
@@ -960,16 +972,18 @@ public:
     void decode_raw_delta_grid_ptr(const float* proxy_ptr, const uint16_t* src_npu_u16,
                                    std::vector<float>& out_delta, returnal_fast::ThreadPool& pool,
                                    uint16_t* dst_npu_u16 = nullptr) const {
-        if (!has_custom_white_point()) {
-            decode_raw_delta_grid_impl<apply_to_proxy, false, false>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+        if (!uses_white_point_decode()) {
+            decode_raw_delta_grid_impl<apply_to_proxy, 0>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+        } else if (!legacy_bright_) {
+            decode_raw_delta_grid_impl<apply_to_proxy, 1>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
         } else if (white_point_scale_ > 1.001f) {
-            decode_raw_delta_grid_impl<apply_to_proxy, true, true>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+            decode_raw_delta_grid_impl<apply_to_proxy, 3>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
         } else {
-            decode_raw_delta_grid_impl<apply_to_proxy, true, false>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
+            decode_raw_delta_grid_impl<apply_to_proxy, 2>(proxy_ptr, src_npu_u16, out_delta, pool, dst_npu_u16);
         }
     }
 
-    template<bool apply_to_proxy, bool CustomWp, bool HiWp>
+    template<bool apply_to_proxy, int WpMode>
     void decode_raw_delta_grid_impl(const float* proxy_ptr, const uint16_t* src_npu_u16,
                                     std::vector<float>& out_delta, returnal_fast::ThreadPool& pool,
                                     uint16_t* dst_npu_u16 = nullptr) const {
@@ -980,6 +994,7 @@ public:
         const float zp = float(W_.out_zp);
         const float wp = white_point_scale_;
         const float inv_wp = 1.0f / wp;
+        const float knee = white_point_knee_;
         const bool fuse_lift = apply_to_proxy && (dst_npu_u16 != nullptr) &&
                                is_pure_ && fast_npu_lift_ &&
                                field_w_ == grid_w_ && field_h_ >= grid_h_ && field_h_ < 2 * grid_h_ &&
@@ -998,12 +1013,13 @@ public:
             const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
             const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
             const float32x4_t v_wp = vdupq_n_f32(wp), v_inv_wp = vdupq_n_f32(inv_wp);
+            const float32x4_t v_knee = vdupq_n_f32(knee);
             const float32x4_t visc = vdupq_n_f32(inv_in_sc), vzp_in = vdupq_n_f32(in_zp);
             const float16x8_t v_style_h = vdupq_n_f16(k_style);
             const float16x8_t v_tone_h = vdupq_n_f16(k_tone);
             const float16x8_t v_struct_h = vdupq_n_f16(k_struct);
             auto norm_center = [&](float32x4_t v) {
-                if constexpr (CustomWp) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
+                if constexpr (WpMode != 0) v = vminq_f32(vmaxq_f32(vmulq_f32(v, v_inv_wp), v_zero), v_one);
                 return vcvt_f16_f32(vmulq_f32(vsubq_f32(v, v_half), v_0125));
             };
             for (int r = r0; r < r1; ++r) {
@@ -1025,9 +1041,14 @@ public:
                     auto half4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2) {
                         float32x4x3_t p = vld3q_f32(prx + (c + off) * 3);
                         float32x4x3_t d;
-                        if constexpr (CustomWp) {
-                            white_point_edit_rgb3_f32<HiWp>(p, p, deq4(q0), deq4(q1), deq4(q2), v_wp, v_inv_wp,
-                                                            d.val[0], d.val[1], d.val[2]);
+                        if constexpr (WpMode == 1) {
+                            // First pass of 2x chain always uses g = 1.0f.
+                            white_point_edit_rgb3_f32(p, p, deq4(q0), deq4(q1), deq4(q2),
+                                                      v_wp, v_inv_wp, v_one, v_one, v_knee,
+                                                      d.val[0], d.val[1], d.val[2]);
+                        } else if constexpr (WpMode == 2 || WpMode == 3) {
+                            white_point_edit_legacy_rgb3_f32<WpMode == 3>(p, p, deq4(q0), deq4(q1), deq4(q2), v_wp, v_inv_wp,
+                                                                          d.val[0], d.val[1], d.val[2]);
                         } else {
                             d.val[0] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[0], deq4(q0)), v_zero), v_one), p.val[0]);
                             d.val[1] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[1], deq4(q1)), v_zero), v_one), p.val[1]);
@@ -1065,10 +1086,14 @@ public:
                     const float h1 = (float(qrow[c * 4 + 1]) - zp) * sc025;
                     const float h2 = (float(qrow[c * 4 + 2]) - zp) * sc025;
                     const float pr = prx[c * 3 + 0], pg = prx[c * 3 + 1], pb = prx[c * 3 + 2];
-                    if constexpr (CustomWp) {
-                        dst[c * 3 + 0] = white_point_edit_scalar(pr, pr, h0, wp, inv_wp);
-                        dst[c * 3 + 1] = white_point_edit_scalar(pg, pg, h1, wp, inv_wp);
-                        dst[c * 3 + 2] = white_point_edit_scalar(pb, pb, h2, wp, inv_wp);
+                    if constexpr (WpMode == 1) {
+                        dst[c * 3 + 0] = white_point_edit_scalar(pr, pr, h0, wp, inv_wp, 1.0f, knee);
+                        dst[c * 3 + 1] = white_point_edit_scalar(pg, pg, h1, wp, inv_wp, 1.0f, knee);
+                        dst[c * 3 + 2] = white_point_edit_scalar(pb, pb, h2, wp, inv_wp, 1.0f, knee);
+                    } else if constexpr (WpMode == 2 || WpMode == 3) {
+                        dst[c * 3 + 0] = white_point_edit_legacy_scalar(pr, pr, h0, wp, inv_wp);
+                        dst[c * 3 + 1] = white_point_edit_legacy_scalar(pg, pg, h1, wp, inv_wp);
+                        dst[c * 3 + 2] = white_point_edit_legacy_scalar(pb, pb, h2, wp, inv_wp);
                     } else {
                         dst[c * 3 + 0] = std::clamp(pr + h0, 0.0f, 1.0f) - pr;
                         dst[c * 3 + 1] = std::clamp(pg + h1, 0.0f, 1.0f) - pg;
@@ -4086,11 +4111,7 @@ private:
         return vmulq_f32(e, vrecpsq_f32(d, e));
     }
 
-    // White-point scaled signed edit with monotonic C^1 highlight shoulder:
-    // - Dark scenes (wp <= 1): preserves 1:1 scene exposure while preventing black-level washout.
-    // - High-key scenes (wp > 1): preserves full wp scaling on negative contact-AO/structure edits,
-    //   rolls positive lift down to 0 by baseline pb >= 0.75 so bright highlights never blow out
-    //   even under 1.35x-1.75x boost, and soft-knees above 0.75 toward 0.96 ceiling.
+    // Legacy r29 White Point rules (kept behind --legacy-bright for direct A/B comparison).
     template<bool HiWp>
     static inline float32x4_t wp_cand_ch_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
                                                float32x4_t v_wp, float32x4_t v_inv_wp,
@@ -4133,10 +4154,10 @@ private:
 
 public:
     template<bool HiWp>
-    static inline void white_point_edit_rgb3_f32(float32x4x3_t pa, float32x4x3_t pb,
-                                                 float32x4_t h0, float32x4_t h1, float32x4_t h2,
-                                                 float32x4_t v_wp, float32x4_t v_inv_wp,
-                                                 float32x4_t& er, float32x4_t& eg, float32x4_t& eb) {
+    static inline void white_point_edit_legacy_rgb3_f32(float32x4x3_t pa, float32x4x3_t pb,
+                                                        float32x4_t h0, float32x4_t h1, float32x4_t h2,
+                                                        float32x4_t v_wp, float32x4_t v_inv_wp,
+                                                        float32x4_t& er, float32x4_t& eg, float32x4_t& eb) {
         float32x4_t ds0, ds1, ds2;
         const float32x4_t c0 = wp_cand_ch_f32<HiWp>(pa.val[0], pb.val[0], h0, v_wp, v_inv_wp, ds0);
         const float32x4_t c1 = wp_cand_ch_f32<HiWp>(pa.val[1], pb.val[1], h1, v_wp, v_inv_wp, ds1);
@@ -4155,18 +4176,7 @@ public:
         eb = wp_shoulder_ch_f32<HiWp>(pa.val[2], pb.val[2], c2, ds2);
     }
 
-    static inline float32x4_t white_point_edit_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
-                                                   float32x4_t v_wp, float32x4_t v_inv_wp) {
-        float32x4_t ds;
-        if (vgetq_lane_f32(v_wp, 0) > 1.001f) {
-            const float32x4_t cand = wp_cand_ch_f32<true>(pa, pb, h025, v_wp, v_inv_wp, ds);
-            return wp_shoulder_ch_f32<true>(pa, pb, cand, ds);
-        }
-        const float32x4_t cand = wp_cand_ch_f32<false>(pa, pb, h025, v_wp, v_inv_wp, ds);
-        return wp_shoulder_ch_f32<false>(pa, pb, cand, ds);
-    }
-
-    static inline float white_point_edit_scalar(float pa, float pb, float h025, float wp, float inv_wp) {
+    static inline float white_point_edit_legacy_scalar(float pa, float pb, float h025, float wp, float inv_wp) {
         const bool hi_wp = (wp > 1.001f);
         const float knee = hi_wp ? 0.75f : 0.85f;
         const float ceil_v = hi_wp ? 0.96f : 1.0f;
@@ -4194,6 +4204,96 @@ public:
             out = std::clamp(cand, 0.0f, 1.0f);
         }
         return out - pb;
+    }
+
+    // Unified continuous boost-aware White Point rule (Step 2): single C^1 formula for every W.
+    // Preserves 100% brightening up to knee (0.80), rolls smoothly toward 1.0 accounting for Boost g,
+    // eliminates the W=1.001 HiWp cliff, and keeps output <= 1.0 even at Boost 1.75 / 2-pass.
+    static inline void white_point_edit_rgb3_f32(float32x4x3_t pa, float32x4x3_t pb,
+                                                 float32x4_t h0, float32x4_t h1, float32x4_t h2,
+                                                 float32x4_t v_wp, float32x4_t v_inv_wp,
+                                                 float32x4_t v_g, float32x4_t v_inv_g, float32x4_t v_knee,
+                                                 float32x4_t& er, float32x4_t& eg, float32x4_t& eb) {
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_one = vdupq_n_f32(1.0f);
+        auto calc_c = [&](float32x4_t a, float32x4_t h) {
+            const float32x4_t n = vminq_f32(vmaxq_f32(vmulq_f32(a, v_inv_wp), v_zero), v_one);
+            const float32x4_t nh = vminq_f32(vmaxq_f32(vaddq_f32(n, h), v_zero), v_one);
+            return vfmaq_f32(a, vsubq_f32(nh, n), v_wp);
+        };
+        const float32x4_t c0 = calc_c(pa.val[0], h0);
+        const float32x4_t c1 = calc_c(pa.val[1], h1);
+        const float32x4_t c2 = calc_c(pa.val[2], h2);
+        const float32x4_t d0 = vsubq_f32(c0, pb.val[0]);
+        const float32x4_t d1 = vsubq_f32(c1, pb.val[1]);
+        const float32x4_t d2 = vsubq_f32(c2, pb.val[2]);
+        const float32x4_t t0 = vfmaq_f32(pb.val[0], d0, v_g);
+        const float32x4_t t1 = vfmaq_f32(pb.val[1], d1, v_g);
+        const float32x4_t t2 = vfmaq_f32(pb.val[2], d2, v_g);
+        const float32x4_t vmax_t = vmaxq_f32(vmaxq_f32(t0, t1), t2);
+        const float32x4_t vmin_c = vminq_f32(vminq_f32(c0, c1), c2);
+        if (vmaxvq_f32(vmax_t) <= vgetq_lane_f32(v_knee, 0) && vminvq_f32(vmin_c) >= 0.0f) {
+            er = d0;
+            eg = d1;
+            eb = d2;
+            return;
+        }
+        const float32x4_t v_eps = vdupq_n_f32(1e-6f);
+        auto finish = [&](float32x4_t c, float32x4_t b, float32x4_t d, float32x4_t t) {
+            const float32x4_t k = vmaxq_f32(b, v_knee);
+            const float32x4_t r = vmaxq_f32(v_zero, vsubq_f32(v_one, k));
+            const float32x4_t x = vmaxq_f32(v_zero, vsubq_f32(t, k));
+            const float32x4_t t_soft = vfmaq_f32(k, vmulq_f32(r, x), fast_rcp_f32(vaddq_f32(vaddq_f32(r, x), v_eps)));
+            const float32x4_t e_soft = vmulq_f32(vsubq_f32(t_soft, b), v_inv_g);
+            const float32x4_t e_pos = vbslq_f32(vcgtq_f32(t, v_knee), e_soft, d);
+            const float32x4_t e_neg = vsubq_f32(vmaxq_f32(c, v_zero), b);
+            return vbslq_f32(vcgtq_f32(c, b), e_pos, e_neg);
+        };
+        er = finish(c0, pb.val[0], d0, t0);
+        eg = finish(c1, pb.val[1], d1, t1);
+        eb = finish(c2, pb.val[2], d2, t2);
+    }
+
+    static inline float32x4_t white_point_edit_f32(float32x4_t pa, float32x4_t pb, float32x4_t h025,
+                                                   float32x4_t v_wp, float32x4_t v_inv_wp,
+                                                   float32x4_t v_g = vdupq_n_f32(1.0f),
+                                                   float32x4_t v_inv_g = vdupq_n_f32(1.0f),
+                                                   float32x4_t v_knee = vdupq_n_f32(0.80f)) {
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t v_eps = vdupq_n_f32(1e-6f);
+        const float32x4_t n = vminq_f32(vmaxq_f32(vmulq_f32(pa, v_inv_wp), v_zero), v_one);
+        const float32x4_t nh = vminq_f32(vmaxq_f32(vaddq_f32(n, h025), v_zero), v_one);
+        const float32x4_t c = vfmaq_f32(pa, vsubq_f32(nh, n), v_wp);
+        const float32x4_t d = vsubq_f32(c, pb);
+        const float32x4_t t = vfmaq_f32(pb, d, v_g);
+        const float32x4_t k = vmaxq_f32(pb, v_knee);
+        const float32x4_t r = vmaxq_f32(v_zero, vsubq_f32(v_one, k));
+        const float32x4_t x = vmaxq_f32(v_zero, vsubq_f32(t, k));
+        const float32x4_t t_soft = vfmaq_f32(k, vmulq_f32(r, x), fast_rcp_f32(vaddq_f32(vaddq_f32(r, x), v_eps)));
+        const float32x4_t e_soft = vmulq_f32(vsubq_f32(t_soft, pb), v_inv_g);
+        const float32x4_t e_pos = vbslq_f32(vcgtq_f32(t, v_knee), e_soft, d);
+        const float32x4_t e_neg = vsubq_f32(vmaxq_f32(c, v_zero), pb);
+        return vbslq_f32(vcgtq_f32(c, pb), e_pos, e_neg);
+    }
+
+    static inline float white_point_edit_scalar(float pa, float pb, float h025, float wp, float inv_wp,
+                                                float boost_g = 1.0f, float knee = 0.80f) {
+        const float g = std::max(1.0f, boost_g);
+        const float n = std::clamp(pa * inv_wp, 0.0f, 1.0f);
+        const float c = pa + wp * (std::clamp(n + h025, 0.0f, 1.0f) - n);
+        if (c <= pb) {
+            return std::max(c, 0.0f) - pb;
+        }
+        float t = pb + g * (c - pb);
+        if (t > knee) {
+            const float k = std::max(pb, knee);
+            const float r = std::max(0.0f, 1.0f - k);
+            const float x = t - k;
+            t = k + (r * x) / (r + x + 1e-6f);
+            return (t - pb) / g;
+        }
+        return c - pb;
     }
 
 private:
@@ -4432,7 +4532,7 @@ private:
     // Single-pass fused U16 dequant + white-point + input-change-gated global DC damping +
     // sub-pixel bilinear warped TAA-tolerant temporal EMA (supports both uniform & foveated grids
     // and continuous fast-pan DC hold, eliminating the second full-grid RAM pass).
-    template<bool CustomWp, bool HiWp, bool Foveated>
+    template<int WpMode, bool Foveated>
     void decode_antiflicker_fused_impl(const uint16_t* src_npu_u16,
                                        const float* add_proxy_ptr,
                                        const float* base_proxy_ptr,
@@ -4449,6 +4549,9 @@ private:
         const float zp = float(W_.out_zp);
         const float wp = white_point_scale_;
         const float inv_wp = 1.0f / wp;
+        const float wp_g = std::max(1.0f, white_point_boost_);
+        const float inv_wp_g = 1.0f / wp_g;
+        const float wp_knee = white_point_knee_;
 
         // 1. Precompute 1D separable previous-grid warp LUTs when foveated (O(W+H), ~4 us, ~3 KB).
         std::vector<int> fov_sx, fov_sy;
@@ -4542,9 +4645,14 @@ private:
                 const uint16_t* q = qrow + x * 4;
                 for (int ch = 0; ch < 3; ++ch) {
                     const float h025 = (float(q[ch]) - zp) * sc025;
-                    const float ev = CustomWp
-                        ? white_point_edit_scalar(pa[k + ch], pb[k + ch], h025, wp, inv_wp)
-                        : (std::clamp(pa[k + ch] + h025, 0.0f, 1.0f) - pb[k + ch]);
+                    float ev;
+                    if constexpr (WpMode == 1) {
+                        ev = white_point_edit_scalar(pa[k + ch], pb[k + ch], h025, wp, inv_wp, wp_g, wp_knee);
+                    } else if constexpr (WpMode == 2 || WpMode == 3) {
+                        ev = white_point_edit_legacy_scalar(pa[k + ch], pb[k + ch], h025, wp, inv_wp);
+                    } else {
+                        ev = std::clamp(pa[k + ch] + h025, 0.0f, 1.0f) - pb[k + ch];
+                    }
                     cur_p_sum[ch] += wxy * double(pb[k + ch]);
                     prev_p_sum[ch] += wxy * double(pp[k + ch]);
                     cur_e_sum[ch] += wxy * double(ev);
@@ -4576,6 +4684,9 @@ private:
             const float32x4_t v_sc025 = vdupq_n_f32(sc025);
             const float32x4_t v_wp = vdupq_n_f32(wp);
             const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
+            const float32x4_t v_wp_g = vdupq_n_f32(wp_g);
+            const float32x4_t v_inv_wp_g = vdupq_n_f32(inv_wp_g);
+            const float32x4_t v_wp_knee = vdupq_n_f32(wp_knee);
             const float32x4_t v_zero = vdupq_n_f32(0.0f);
             const float32x4_t v_one = vdupq_n_f32(1.0f);
             const float32x4_t v_025 = vdupq_n_f32(0.25f);
@@ -4628,9 +4739,13 @@ private:
                         const float32x4x3_t pa = vld3q_f32(padd + col * 3);
                         const float32x4x3_t pb = (add_proxy_ptr == base_proxy_ptr) ? pa : vld3q_f32(pbas + col * 3);
                         float32x4x3_t e;
-                        if constexpr (CustomWp) {
-                            white_point_edit_rgb3_f32<HiWp>(pa, pb, deq4(q0), deq4(q1), deq4(q2),
-                                                            v_wp, v_inv_wp, e.val[0], e.val[1], e.val[2]);
+                        if constexpr (WpMode == 1) {
+                            white_point_edit_rgb3_f32(pa, pb, deq4(q0), deq4(q1), deq4(q2),
+                                                      v_wp, v_inv_wp, v_wp_g, v_inv_wp_g, v_wp_knee,
+                                                      e.val[0], e.val[1], e.val[2]);
+                        } else if constexpr (WpMode == 2 || WpMode == 3) {
+                            white_point_edit_legacy_rgb3_f32<WpMode == 3>(pa, pb, deq4(q0), deq4(q1), deq4(q2),
+                                                                          v_wp, v_inv_wp, e.val[0], e.val[1], e.val[2]);
                         } else {
                             e.val[0] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0)), v_zero), v_one), pb.val[0]);
                             e.val[1] = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1)), v_zero), v_one), pb.val[1]);
@@ -4764,9 +4879,15 @@ private:
                     float ev[3];
                     for (int ch = 0; ch < 3; ++ch) {
                         const float h025 = (float(q[ch]) - zp) * sc025;
-                        ev[ch] = (CustomWp
-                            ? white_point_edit_scalar(padd[c * 3 + ch], pbas[c * 3 + ch], h025, wp, inv_wp)
-                            : (std::clamp(padd[c * 3 + ch] + h025, 0.0f, 1.0f) - pbas[c * 3 + ch])) + dc_corr[ch];
+                        float base_ev;
+                        if constexpr (WpMode == 1) {
+                            base_ev = white_point_edit_scalar(padd[c * 3 + ch], pbas[c * 3 + ch], h025, wp, inv_wp, wp_g, wp_knee);
+                        } else if constexpr (WpMode == 2 || WpMode == 3) {
+                            base_ev = white_point_edit_legacy_scalar(padd[c * 3 + ch], pbas[c * 3 + ch], h025, wp, inv_wp);
+                        } else {
+                            base_ev = std::clamp(padd[c * 3 + ch] + h025, 0.0f, 1.0f) - pbas[c * 3 + ch];
+                        }
+                        ev[ch] = base_ev + dc_corr[ch];
                     }
                     if (row_ok) {
                         int sx = -1, sx1 = -1;
@@ -4838,31 +4959,40 @@ private:
             }
             const float dx_f = float(dx) + sub_dx;
             const float dy_f = float(dy) + sub_dy;
-            if (!has_custom_white_point()) {
+            if (!uses_white_point_decode()) {
                 if (foveated_grid_)
-                    decode_antiflicker_fused_impl<false, false, true>(
+                    decode_antiflicker_fused_impl<0, true>(
                         src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
                         dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
                 else
-                    decode_antiflicker_fused_impl<false, false, false>(
+                    decode_antiflicker_fused_impl<0, false>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+            } else if (!legacy_bright_) {
+                if (foveated_grid_)
+                    decode_antiflicker_fused_impl<1, true>(
+                        src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
+                        dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
+                else
+                    decode_antiflicker_fused_impl<1, false>(
                         src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
                         dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
             } else if (white_point_scale_ > 1.001f) {
                 if (foveated_grid_)
-                    decode_antiflicker_fused_impl<true, true, true>(
+                    decode_antiflicker_fused_impl<3, true>(
                         src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
                         dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
                 else
-                    decode_antiflicker_fused_impl<true, true, false>(
+                    decode_antiflicker_fused_impl<3, false>(
                         src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
                         dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
             } else {
                 if (foveated_grid_)
-                    decode_antiflicker_fused_impl<true, false, true>(
+                    decode_antiflicker_fused_impl<2, true>(
                         src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
                         dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
                 else
-                    decode_antiflicker_fused_impl<true, false, false>(
+                    decode_antiflicker_fused_impl<2, false>(
                         src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr, prev_edit_ptr,
                         dst_edit_ptr, matched, dx_f, dy_f, max_alpha, pool, dst_fp16_rgba);
             }
@@ -4895,19 +5025,22 @@ private:
         trace_alpha.assign(size_t(grid_h_)*grid_w_,0.f);
         trace_history=use_temp;
 #endif
-        if (!has_custom_white_point()) {
-            decode_history_impl<Warp, false, false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
-                                                    prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+        if (!uses_white_point_decode()) {
+            decode_history_impl<Warp, 0>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                         prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+        } else if (!legacy_bright_) {
+            decode_history_impl<Warp, 1>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                         prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
         } else if (white_point_scale_ > 1.001f) {
-            decode_history_impl<Warp, true, true>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
-                                                  prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+            decode_history_impl<Warp, 3>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                         prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
         } else {
-            decode_history_impl<Warp, true, false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
-                                                   prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
+            decode_history_impl<Warp, 2>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                         prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool, dst_fp16_rgba);
         }
     }
 
-    template<bool Warp, bool CustomWp, bool HiWp>
+    template<bool Warp, int WpMode>
     void decode_history_impl(const uint16_t* src_npu_u16,
                              const float* add_proxy_ptr,
                              const float* base_proxy_ptr,
@@ -4923,6 +5056,9 @@ private:
         const float zp = float(W_.out_zp);
         const float wp = white_point_scale_;
         const float inv_wp = 1.0f / wp;
+        const float wp_g = std::max(1.0f, white_point_boost_);
+        const float inv_wp_g = 1.0f / wp_g;
+        const float wp_knee = white_point_knee_;
         const bool do_sig_skip = temporal_sigmoid_skip_;
         pool.parallel_for([&](int band, int bands) {
             const int r0 = (grid_h_ * band) / bands;
@@ -4932,6 +5068,9 @@ private:
             const float32x4_t v_sc = vdupq_n_f32(sc);
             const float32x4_t v_wp = vdupq_n_f32(wp);
             const float32x4_t v_inv_wp = vdupq_n_f32(inv_wp);
+            const float32x4_t v_wp_g = vdupq_n_f32(wp_g);
+            const float32x4_t v_inv_wp_g = vdupq_n_f32(inv_wp_g);
+            const float32x4_t v_wp_knee = vdupq_n_f32(wp_knee);
             const float32x4_t v_zero = vdupq_n_f32(0.0f);
             const float16x4_t v_zero_h = vdup_n_f16((__fp16)0.0f);
             const float32x4_t v_one = vdupq_n_f32(1.0f);
@@ -4964,9 +5103,12 @@ private:
                         float32x4x3_t pa = vld3q_f32(padd + (c + off) * 3);
                         float32x4x3_t pb = (add_proxy_ptr == base_proxy_ptr) ? pa : vld3q_f32(pbas + (c + off) * 3);
                         float32x4_t er, eg, eb;
-                        if constexpr (CustomWp) {
-                            white_point_edit_rgb3_f32<HiWp>(pa, pb, deq4(q0, v_sc025), deq4(q1, v_sc025), deq4(q2, v_sc025),
-                                                            v_wp, v_inv_wp, er, eg, eb);
+                        if constexpr (WpMode == 1) {
+                            white_point_edit_rgb3_f32(pa, pb, deq4(q0, v_sc025), deq4(q1, v_sc025), deq4(q2, v_sc025),
+                                                      v_wp, v_inv_wp, v_wp_g, v_inv_wp_g, v_wp_knee, er, eg, eb);
+                        } else if constexpr (WpMode == 2 || WpMode == 3) {
+                            white_point_edit_legacy_rgb3_f32<WpMode == 3>(pa, pb, deq4(q0, v_sc025), deq4(q1, v_sc025), deq4(q2, v_sc025),
+                                                                          v_wp, v_inv_wp, er, eg, eb);
                         } else {
                             er = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0, v_sc025)), v_zero), v_one), pb.val[0]);
                             eg = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1, v_sc025)), v_zero), v_one), pb.val[1]);
@@ -5041,10 +5183,14 @@ private:
                     const float h3 = (float(qrow[c * 4 + 3]) - zp) * sc;
                     const float p0r = pbas[c * 3 + 0], p0g = pbas[c * 3 + 1], p0b = pbas[c * 3 + 2];
                     float er, eg, eb;
-                    if constexpr (CustomWp) {
-                        er = white_point_edit_scalar(padd[c * 3 + 0], p0r, h0, wp, inv_wp);
-                        eg = white_point_edit_scalar(padd[c * 3 + 1], p0g, h1, wp, inv_wp);
-                        eb = white_point_edit_scalar(padd[c * 3 + 2], p0b, h2, wp, inv_wp);
+                    if constexpr (WpMode == 1) {
+                        er = white_point_edit_scalar(padd[c * 3 + 0], p0r, h0, wp, inv_wp, wp_g, wp_knee);
+                        eg = white_point_edit_scalar(padd[c * 3 + 1], p0g, h1, wp, inv_wp, wp_g, wp_knee);
+                        eb = white_point_edit_scalar(padd[c * 3 + 2], p0b, h2, wp, inv_wp, wp_g, wp_knee);
+                    } else if constexpr (WpMode == 2 || WpMode == 3) {
+                        er = white_point_edit_legacy_scalar(padd[c * 3 + 0], p0r, h0, wp, inv_wp);
+                        eg = white_point_edit_legacy_scalar(padd[c * 3 + 1], p0g, h1, wp, inv_wp);
+                        eb = white_point_edit_legacy_scalar(padd[c * 3 + 2], p0b, h2, wp, inv_wp);
                     } else {
                         er = std::clamp(padd[c * 3 + 0] + h0, 0.0f, 1.0f) - p0r;
                         eg = std::clamp(padd[c * 3 + 1] + h1, 0.0f, 1.0f) - p0g;
@@ -5735,6 +5881,10 @@ private:
     bool anti_flicker_temporal_ = false;
     std::vector<int> gx_box_[4], gy_box_[4];
     float white_point_scale_ = 1.0f;
+    bool white_point_active_ = false;
+    float white_point_boost_ = 1.0f;
+    float white_point_knee_ = 0.80f;
+    bool legacy_bright_ = true; // Kept on r29 WP rule by default until Step 2 clip/flicker gates pass; opt-in via --no-legacy-bright
     float nr_style_ = 0.0f;
     float nr_tone_ = 1.0f;
     float nr_structure_ = 1.0f;

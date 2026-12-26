@@ -971,6 +971,7 @@ struct WhitePointAnchorTracker {
     double cut_settle_ms = 0.0;
     bool primed = false;
     bool tracking_active = false;
+    bool legacy_deadband = false;
     int cut_streak = 0;
 
     void reset() {
@@ -1122,12 +1123,14 @@ struct WhitePointAnchorTracker {
                 const float raw_step = alpha * (w_target - smoothed_wp);
                 const float max_step = 1.20f * float(dt) * 0.001f;
                 smoothed_wp += std::clamp(raw_step, -max_step, max_step);
-                if (std::fabs(w_target - smoothed_wp) < 0.005f) cut_settle_ms = 0.0;
+                const float stop_eps = legacy_deadband ? 0.005f : 0.0005f;
+                if (std::fabs(w_target - smoothed_wp) < stop_eps) cut_settle_ms = 0.0;
             } else {
                 const float err = w_target - smoothed_wp;
                 const float abs_err = std::fabs(err);
+                const float stop_eps = legacy_deadband ? 0.005f : 0.0005f;
                 if (!tracking_active && abs_err >= 0.012f) tracking_active = true;
-                else if (tracking_active && abs_err < 0.005f) tracking_active = false;
+                else if (tracking_active && abs_err < stop_eps) tracking_active = false;
                 if (tracking_active) {
                     const float alpha = 1.0f - std::exp(-float(dt) / 1600.0f);
                     const float raw_step = alpha * err;

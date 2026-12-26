@@ -875,6 +875,8 @@ def main() -> int:
                     help="Measured +-2 GPU catch-up search around 0..2 short steps in Vulkan flow (default: off)")
     ap.add_argument("--vk-base-tier", action=argparse.BooleanOptionalAction, default=None,
                     help="Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (hides 1.4/ip2/tileHeap/extHost; default: off)")
+    ap.add_argument("--legacy-bright", action=argparse.BooleanOptionalAction, default=None,
+                    help="Restore r29 White Point Auto HiWp and unguarded HUD Guard behavior for A/B comparison (default: off)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
                     help="Step 4a Sync ThermalState::Hot action: interrupt polling, Auto step-down, and 1/2 stride on >=49 FPS sources (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
@@ -1341,6 +1343,8 @@ def main() -> int:
         cmd.append("--flow-catchup" if args.flow_catchup else "--no-flow-catchup")
     if args.vk_base_tier is not None:
         cmd.append("--vk-base-tier" if args.vk_base_tier else "--no-vk-base-tier")
+    if args.legacy_bright is not None:
+        cmd.append("--legacy-bright" if args.legacy_bright else "--no-legacy-bright")
     if args.sync_thermal_action is not None:
         cmd.append("--sync-thermal-action" if args.sync_thermal_action else "--no-sync-thermal-action")
     if args.all_models:
