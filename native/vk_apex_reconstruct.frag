@@ -31,8 +31,8 @@ layout(push_constant) uniform FramePC {
 layout(set = 0, binding = 0) uniform texture2D sourceTex;
 layout(set = 0, binding = 1) uniform texture2D tiledGuide;
 layout(set = 0, binding = 2) uniform texture2D tiledEdit;
-layout(set = 0, binding = 3, rgba16f) readonly uniform image2D compactImg;
-layout(set = 0, binding = 4, rgba16f) readonly uniform image2D flowImg;
+layout(set = 0, binding = 3) uniform texture2D compactImg;
+layout(set = 0, binding = 4) uniform texture2D flowImg;
 #ifdef APEX_SLIP_WARP
 layout(set = 0, binding = 5, std140) uniform WarpUBO {
     uvec4 shifts[4];       // 15 packed Q6 int16 (dx, dy) half-step shifts + 1 pad
@@ -207,7 +207,7 @@ void main() {
     ivec2 cell = clamp(ivec2(floor(coord + 0.5)), ivec2(0), grid - 1);
     coord -= pc.displacement;
     if ((pc.regional & 4) != 0) {
-        coord -= imageLoad(flowImg, cell / 16).xy;
+        coord -= texelFetch(flowImg, cell / 16, 0).xy;
     }
 
     bool contAsync = (pc.regional & 8) != 0;
@@ -227,7 +227,7 @@ void main() {
     f16vec2 fracXY = f16vec2(coord - vec2(start));
 
     int yOff = ((pc.reserved & 2) != 0) ? 0 : pc.grid1.y;
-    f16vec3 now16 = f16vec3(imageLoad(compactImg, ivec2(cell.x, cell.y + yOff)).rgb);
+    f16vec3 now16 = f16vec3(texelFetch(compactImg, ivec2(cell.x, cell.y + yOff), 0).rgb);
 
     float16_t total = 0.0hf;
     float16_t best = 0.0hf;
@@ -358,10 +358,10 @@ void main() {
         if (protect > 0.0 && (pc.regional & 32) == 0) {
             ivec2 hstep = max(ivec2(2, 2), (14 * fit + pc.sourceSize / 2) / pc.sourceSize);
             ivec2 dstep = max(ivec2(2, 2), (10 * fit + pc.sourceSize / 2) / pc.sourceSize);
-            f16vec3 hcL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - hstep.x), cell.y + yOff)).rgb);
-            f16vec3 hcR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + hstep.x), cell.y + yOff)).rgb);
-            f16vec3 hcU = f16vec3(imageLoad(compactImg, ivec2(cell.x, max(0, cell.y - hstep.y) + yOff)).rgb);
-            f16vec3 hcD = f16vec3(imageLoad(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + hstep.y) + yOff)).rgb);
+            f16vec3 hcL = f16vec3(texelFetch(compactImg, ivec2(max(0, cell.x - hstep.x), cell.y + yOff), 0).rgb);
+            f16vec3 hcR = f16vec3(texelFetch(compactImg, ivec2(min(grid.x - 1, cell.x + hstep.x), cell.y + yOff), 0).rgb);
+            f16vec3 hcU = f16vec3(texelFetch(compactImg, ivec2(cell.x, max(0, cell.y - hstep.y) + yOff), 0).rgb);
+            f16vec3 hcD = f16vec3(texelFetch(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + hstep.y) + yOff), 0).rgb);
             float pL = float(max(max(hcL.x, hcL.y), hcL.z));
             float pR = float(max(max(hcR.x, hcR.y), hcR.z));
             float pU = float(max(max(hcU.x, hcU.y), hcU.z));
@@ -373,14 +373,14 @@ void main() {
             float axDiff = pLin - ((pc.hdrMode != 0) ? (low * low * (0.758 + 0.242 * low)) : low);
             float minDiff = pLin - ((pc.hdrMode != 0) ? (minAx * minAx * (0.758 + 0.242 * minAx)) : minAx);
             if (minDiff > 0.05 && axDiff < 0.16) {
-                f16vec3 hcUL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - dstep.x), max(0, cell.y - dstep.y) + yOff)).rgb);
-                f16vec3 hcDR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + dstep.x), min(grid.y - 1, cell.y + dstep.y) + yOff)).rgb);
-                f16vec3 hcUR = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + dstep.x), max(0, cell.y - dstep.y) + yOff)).rgb);
-                f16vec3 hcDL = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - dstep.x), min(grid.y - 1, cell.y + dstep.y) + yOff)).rgb);
-                f16vec3 hcL1 = f16vec3(imageLoad(compactImg, ivec2(max(0, cell.x - 1), cell.y + yOff)).rgb);
-                f16vec3 hcR1 = f16vec3(imageLoad(compactImg, ivec2(min(grid.x - 1, cell.x + 1), cell.y + yOff)).rgb);
-                f16vec3 hcU1 = f16vec3(imageLoad(compactImg, ivec2(cell.x, max(0, cell.y - 1) + yOff)).rgb);
-                f16vec3 hcD1 = f16vec3(imageLoad(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + 1) + yOff)).rgb);
+                f16vec3 hcUL = f16vec3(texelFetch(compactImg, ivec2(max(0, cell.x - dstep.x), max(0, cell.y - dstep.y) + yOff), 0).rgb);
+                f16vec3 hcDR = f16vec3(texelFetch(compactImg, ivec2(min(grid.x - 1, cell.x + dstep.x), min(grid.y - 1, cell.y + dstep.y) + yOff), 0).rgb);
+                f16vec3 hcUR = f16vec3(texelFetch(compactImg, ivec2(min(grid.x - 1, cell.x + dstep.x), max(0, cell.y - dstep.y) + yOff), 0).rgb);
+                f16vec3 hcDL = f16vec3(texelFetch(compactImg, ivec2(max(0, cell.x - dstep.x), min(grid.y - 1, cell.y + dstep.y) + yOff), 0).rgb);
+                f16vec3 hcL1 = f16vec3(texelFetch(compactImg, ivec2(max(0, cell.x - 1), cell.y + yOff), 0).rgb);
+                f16vec3 hcR1 = f16vec3(texelFetch(compactImg, ivec2(min(grid.x - 1, cell.x + 1), cell.y + yOff), 0).rgb);
+                f16vec3 hcU1 = f16vec3(texelFetch(compactImg, ivec2(cell.x, max(0, cell.y - 1) + yOff), 0).rgb);
+                f16vec3 hcD1 = f16vec3(texelFetch(compactImg, ivec2(cell.x, min(grid.y - 1, cell.y + 1) + yOff), 0).rgb);
                 float pUL = float(max(max(hcUL.x, hcUL.y), hcUL.z));
                 float pDR = float(max(max(hcDR.x, hcDR.y), hcDR.z));
                 float pUR = float(max(max(hcUR.x, hcUR.y), hcUR.z));

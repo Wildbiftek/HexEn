@@ -63,8 +63,9 @@ double mean_of(const std::vector<double>& v) {
 
 struct Opts {
     std::string name = "custom";
-    std::string scene = "normal"; // normal | bright
+    std::string scene = "normal"; // normal | bright | bright12
     bool hdr = true;
+    int action = 7;
     int width = 2880, height = 1800;
     int g1w = 0, g1h = 0, g2w = 640, g2h = 360;
     int lane = 2;
@@ -111,6 +112,7 @@ int main(int argc, char** argv) try {
         if (a == "--name") o.name = need();
         else if (a == "--scene") o.scene = need();
         else if (a == "--hdr") o.hdr = std::atoi(need().c_str()) != 0;
+        else if (a == "--action") o.action = std::atoi(need().c_str());
         else if (a == "--lane") o.lane = std::atoi(need().c_str());
         else if (a == "--single-submit") o.single_submit = std::atoi(need().c_str()) != 0;
         else if (a == "--dyn-single") o.dyn_single = std::atoi(need().c_str()) != 0;
@@ -148,6 +150,7 @@ int main(int argc, char** argv) try {
     // Build 3-texture SHARED_NTHANDLE source ring (matches live 3-buffer WGC zero-copy import!)
     const size_t bpp = o.hdr ? 8u : 4u;
     const bool brightScene = (o.scene == "bright");
+    const bool bright12Scene = (o.scene == "bright12");
     std::array<ComPtr<ID3D11Texture2D>, 3> srcRing;
     std::vector<uint8_t> pixels(size_t(o.width) * size_t(o.height) * bpp);
 
@@ -158,7 +161,14 @@ int main(int argc, char** argv) try {
             for (int x = 0; x < o.width; ++x) {
                 const float fx = float(x) / float(o.width);
                 float r, g, b;
-                if (brightScene) {
+                if (bright12Scene) {
+                    // Worst-case 12-tap HUD guard trigger: bright horizontal bands (12 px tall ->
+                    // L & R neighbors stay bright so axDiff < 0.16, while U or D at +-14 px is dark
+                    // so minDiff > 0.05 -> forces ALL 12 imageLoad(compactImg) calls across 75% of px!)
+                    const bool brightBand = (fy < 0.85f) && ((y % 28) < 16);
+                    if (brightBand) { r = 0.94f; g = 0.95f; b = 0.96f; }
+                    else            { r = 0.12f; g = 0.13f; b = 0.14f; }
+                } else if (brightScene) {
                     // 75% bright daylight sky / clouds / snow (peak > 0.70 triggers HUD guard!)
                     if (fy < 0.75f) {
                         const float wave = 0.08f * std::sin(fx * 18.0f + shift * 6.0f) * std::cos(fy * 14.0f);
@@ -294,7 +304,7 @@ int main(int argc, char** argv) try {
     AsyncVk::Frame f{};
     f.width = o.width; f.height = o.height;
     f.outWidth = o.width; f.outHeight = o.height;
-    f.action = 7; f.hdr = o.hdr ? 1 : 0; f.white = o.hdr ? 2.0f : 1.0f;
+    f.action = o.action; f.hdr = o.hdr ? 1 : 0; f.white = o.hdr ? 2.0f : 1.0f;
     f.gain = 1.35f; f.age = 1.0f; f.lock = 1;
     f.regional = 1 | (o.hud_guard ? 2 : 0) | (o.run_flow ? 4 : 0) | 8;
     f.firstW = o.g1w; f.firstH = o.g1h; f.gridW = o.g2w; f.gridH = o.g2h;
