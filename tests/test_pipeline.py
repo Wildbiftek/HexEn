@@ -872,6 +872,18 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([exe, "--quick", "--threads", "4"], cwd=folder, check=True, timeout=60)
             subprocess.run([exe, "--quick", "--chain", "--threads", "4"], cwd=folder, check=True, timeout=60)
 
+    def test_dx12_vs_vulkan_plan_disables_framewarp(self):
+        from scripts.bench_dx12_vs_vulkan import build_live_game_commands
+        plan = build_live_game_commands("Clair Obscur", "1x_640", 30, 2, Path("models/b"), Path("results/out"))
+        dx_arms = [p for p in plan if p["arm"].startswith("dx12_")]
+        vk_arms = [p for p in plan if p["arm"].startswith("vulkan_")]
+        self.assertEqual(len(dx_arms), 2)
+        self.assertEqual(len(vk_arms), 2)
+        for p in dx_arms:
+            self.assertIn("--no-framewarp", p["cmd"])
+        for p in vk_arms:
+            self.assertNotIn("--no-framewarp", p["cmd"])
+
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

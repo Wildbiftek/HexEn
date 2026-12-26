@@ -90,7 +90,7 @@ def build_live_game_commands(title: str, preset: str, seconds: int, rounds: int,
         ]
     else:
         arms = [
-            (f"dx12_{preset}", ["--presentation", "dx12", "--preset", preset]),
+            (f"dx12_{preset}", ["--presentation", "dx12", "--preset", preset, "--no-framewarp"]),
             (f"vulkan_{preset}", ["--presentation", "vulkan", "--preset", preset]),
         ]
     plan: list[dict] = []
