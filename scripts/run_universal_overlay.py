@@ -868,15 +868,15 @@ def main() -> int:
     ap.add_argument("--thermal-relative-caps", action=argparse.BooleanOptionalAction, default=None,
                     help="Scale Warm/Hot NPU rate caps relative to the preset's baseline NPU time (85%%/65%%, default: off)")
     ap.add_argument("--gpu-antiflicker", action=argparse.BooleanOptionalAction, default=None,
-                    help="Elapsed-time motion-compensated edit-grid anti-flicker filter for DX12 Overlap and Vulkan (default: off)")
+                    help="Elapsed-time motion-compensated edit-grid anti-flicker filter for DX12 Overlap and Vulkan (default: on)")
     ap.add_argument("--flow-steps", choices=["off", "record", "cpu", "gpu"], default=None,
-                    help="Frame-to-frame short-step motion chain on Vulkan (off|record|cpu|gpu; default: off)")
+                    help="Frame-to-frame short-step motion chain on Vulkan (off|record|cpu|gpu; default: gpu on Vulkan)")
     ap.add_argument("--flow-catchup", action=argparse.BooleanOptionalAction, default=None,
-                    help="Measured +-2 GPU catch-up search around 0..2 short steps in Vulkan flow (default: off)")
+                    help="Measured +-2 GPU catch-up search around 0..2 short steps in Vulkan flow (default: on for Vulkan)")
     ap.add_argument("--vk-base-tier", action=argparse.BooleanOptionalAction, default=None,
                     help="Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (hides 1.4/ip2/tileHeap/extHost; default: off)")
     ap.add_argument("--legacy-bright", action=argparse.BooleanOptionalAction, default=None,
-                    help="Keep r29 White Point Auto HiWp and legacy HUD Guard behavior (default: on; pass --no-legacy-bright to preview unified bright lighting and text-only HUD Guard)")
+                    help="Restore r29 White Point Auto HiWp and legacy HUD Guard behavior for A/B comparison (default: off)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
                     help="Step 4a Sync ThermalState::Hot action: interrupt polling, Auto step-down, and 1/2 stride on >=49 FPS sources (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,

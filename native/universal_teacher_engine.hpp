@@ -5911,7 +5911,7 @@ private:
     bool white_point_active_ = false;
     float white_point_boost_ = 1.0f;
     float white_point_knee_ = 0.80f;
-    bool legacy_bright_ = true; // Kept on r29 WP rule by default until Step 2 clip/flicker gates pass; opt-in via --no-legacy-bright
+    bool legacy_bright_ = false; // Promoted ON by default (bounded-brightening WP + 254/255 ceiling); opt-out via --legacy-bright
     float nr_style_ = 0.0f;
     float nr_tone_ = 1.0f;
     float nr_structure_ = 1.0f;

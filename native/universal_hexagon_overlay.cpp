@@ -3193,13 +3193,13 @@ struct OverlayState {
     std::atomic<bool> thermal_share_cpu{false};
     std::atomic<bool> thermal_cadence{false};
     std::atomic<bool> thermal_relative_caps{false};
-    std::atomic<bool> gpu_antiflicker{false};
-    std::atomic<int> flow_steps_mode{0};  // 0=off, 1=record, 2=cpu, 3=gpu (Vulkan only; DX12 unchanged)
-    std::atomic<bool> flow_catchup{false}; // Step 5: Vulkan GPU measured +-2 catch-up (off by default)
+    std::atomic<bool> gpu_antiflicker{true};  // Elapsed-time motion-compensated anti-flicker (DX12 & Vulkan; --no-gpu-antiflicker to opt out)
+    std::atomic<int> flow_steps_mode{3};      // 0=off, 1=record, 2=cpu, 3=gpu (default gpu on Vulkan; DX12 unchanged)
+    std::atomic<bool> flow_catchup{true};     // Step 5: Vulkan GPU measured +-2 catch-up (default on for Vulkan)
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
-    std::atomic<bool> legacy_bright{true};  // Step 2 WP rule stays opt-in (--no-legacy-bright) after clip/flicker gate misses
+    std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
-    std::atomic<bool> legacy_hud{true};   // Step 3 text-only HUD guard stays opt-in (--no-legacy-bright) after HDR bright-cloud gate miss
+    std::atomic<bool> legacy_hud{false};      // Thin-stroke + HDR linear-contrast text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -5149,10 +5149,10 @@ struct DisplayAlignment {
     uint64_t ml_tiles_total = 0, ml_tiles_hidden = 0, ml_tiles_weak = 0;
     float smooth_weight = 1.0f;
     int multilayer_hold = 0;
-    hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
-    bool flow_catchup = false;
+    hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Gpu;
+    bool flow_catchup = true;
     bool vk_base_tier = false;
-    bool legacy_bright = true;
+    bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool flow_steps_gpu_used = false;
     double flow_steps_prev_vk_ms = 0.0;
@@ -18466,7 +18466,7 @@ int run_verify_geometry(const fs::path& hexagon_dir, const fs::path& out_json,
 }
 
 int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int threads,
-                     const fs::path& motion_bundle, bool cli_legacy_bright = true, bool cli_legacy_explicit = false) {
+                     const fs::path& motion_bundle, bool cli_legacy_bright = false, bool cli_legacy_explicit = false) {
     std::unique_ptr<MotionSession> motion;
     const Json spec = read_json(spec_path);
     const int W = spec.value("width", 2880);
@@ -22824,11 +22824,11 @@ int wmain(int argc, wchar_t** argv) {
     bool thermal_guard = true;
     bool thermal_cadence = false;
     bool thermal_relative_caps = false;
-    bool gpu_antiflicker = false;
-    hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
-    bool flow_catchup = false;
+    bool gpu_antiflicker = true;
+    hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Gpu;
+    bool flow_catchup = true;
     bool vk_base_tier = false;
-    bool legacy_bright = true;
+    bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
