@@ -293,7 +293,7 @@ struct ApexRenderer final : AsyncVk {
         std::function<void()> close;
     };
     std::deque<WgcLease> wgcLeases;
-    unsigned wgcCredits = 1;
+    unsigned wgcCredits = 2;
     bool directWgcUnsupported = false;
     bool directWgcSmallPool = false;
 
@@ -775,11 +775,11 @@ struct ApexRenderer final : AsyncVk {
         return true;
     }
 
-    void retireLeases(bool all, int forceSlot = -1, size_t maxKeep = SIZE_MAX) {
+    void retireLeases(bool all, int forceSlot = -1, size_t maxKeep = SIZE_MAX, bool allowWait = true) {
         const size_t limit = (maxKeep == SIZE_MAX) ? size_t(wgcCredits) : maxKeep;
         while (!wgcLeases.empty()) {
             const auto& front = wgcLeases.front();
-            if (!all && !front.drawSubmitted && forceSlot != front.slot && wgcLeases.size() <= limit) break;
+            if (!all && !front.drawSubmitted && forceSlot != front.slot && (!allowWait || wgcLeases.size() <= limit)) break;
             VkFence f = (front.slot >= 0 && front.slot < 3) ? slots[front.slot].drawFence : VK_NULL_HANDLE;
             bool drawDone = all || (front.drawSubmitted && (!f || vkGetFenceStatus(dev, f) == VK_SUCCESS));
             bool proxyDone = all;
@@ -792,7 +792,7 @@ struct ApexRenderer final : AsyncVk {
                 }
             }
             if (!drawDone || !proxyDone) {
-                const bool mustWait = all || (wgcLeases.size() > limit) || (forceSlot >= 0 && front.slot == forceSlot);
+                const bool mustWait = allowWait && (all || (wgcLeases.size() > limit) || (forceSlot >= 0 && front.slot == forceSlot));
                 if (!mustWait) break;
                 const double t0 = nowMs();
                 if (!drawDone && front.drawSubmitted && f) {
@@ -841,6 +841,14 @@ struct ApexRenderer final : AsyncVk {
 
     bool tryBindWgc(ID3D11Texture2D* tex, Slot& s, int cx, int cy) {
         if (!direct || directWgcUnsupported || directWgcSmallPool || !tex) return false;
+        // Reclaim any finished leases non-blockingly first. If all direct-WGC credits are still
+        // busy on WDDM Node 0 behind a heavy 3D game, skip direct bind for this single frame
+        // (clean ~0.1 ms GPU copy fallback) instead of stalling ~40+ ms synchronously in hold().
+        retireLeases(false, -1, SIZE_MAX, false);
+        if (wgcLeases.size() >= size_t(wgcCredits)) {
+            ++direct->switches;
+            return false;
+        }
         D3D11_TEXTURE2D_DESC d{};
         tex->GetDesc(&d);
         const DXGI_FORMAT wantFmt = cfg.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -896,11 +904,12 @@ struct ApexRenderer final : AsyncVk {
             if (direct) ++direct->imports;
         }
 
-        // Guard against reusing an image still referenced by an unretired GPU lease.
+        // Guard against reusing an image still referenced by an unretired GPU lease:
+        // avoid a synchronous stall by falling back to copy for this frame.
         for (const auto& lease : wgcLeases) {
             if (lease.image == found->img.image) {
-                retireLeases(true, -1);
-                break;
+                ++direct->switches;
+                return false;
             }
         }
         s.activeSrcImage = found->img.image;
@@ -2174,7 +2183,7 @@ struct ApexRenderer final : AsyncVk {
 
     // AsyncVk interface
     bool beforeCapture() override {
-        if (dev) retireLeases(false, -1);
+        if (dev) retireLeases(false, -1, SIZE_MAX, false);
         return true;
     }
 
