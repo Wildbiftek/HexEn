@@ -9,6 +9,7 @@
 #include "returnal_fast_pool.hpp"
 #include "motion_field.hpp"
 #include "camera_alignment.hpp"
+#include "flow_steps.hpp"
 
 namespace universal_teacher {
 
@@ -1068,11 +1069,15 @@ public:
     //      and 5-tap cross-verified Census+RGB 2-layer selection across >=6c depth discontinuities.
     bool build_multilayer(const std::vector<float>& ref, const std::vector<float>& delta,
                           ProxyView cur, int w, int h, int global_dx, int global_dy,
-                          returnal_fast::ThreadPool& pool, uint64_t ref_seq = 0) {
+                          returnal_fast::ThreadPool& pool, uint64_t ref_seq = 0,
+                          const hexen::flow_steps::ChainField* chain = nullptr) {
         blocks_ = traced_ = 0;
         if (w < 64 || h < 64 || ref.size() != size_t(w) * h * 3 || delta.size() != ref.size() ||
             cur.size() != ref.size() || coarse_blocks_.empty())
             return false;
+        const bool have_chain = (chain != nullptr && !chain->empty() &&
+                                 chain->width == w && chain->height == h &&
+                                 chain->cols == (w + 7) / 8 && chain->rows == (h + 7) / 8);
         if (ref_seq != 0 && ref_pyr_.seq != 0 && ref_seq < ref_pyr_.seq) {
             ref_pyr_.seq = 0;
         }
@@ -1111,15 +1116,41 @@ public:
                 for (int tx = 0; tx < c2; ++tx) {
                     const int px = std::min(tx * 8, std::max(0, cl2.w - 8));
                     const int bx = std::clamp((px + 4) * coarse_nx_ / std::max(1, cl2.w), 0, coarse_nx_ - 1);
-                    float sdx[12], sdy[12];
+                    float sdx[16], sdy[16];
                     int ns = 0;
                     auto add_s = [&](float dx_l0, float dy_l0) {
-                        if (ns >= 12) return;
+                        if (ns >= 16) return;
                         const float x2 = dx_l0 * 0.25f, y2 = dy_l0 * 0.25f;
                         for (int k = 0; k < ns; ++k)
                             if (std::fabs(sdx[k] - x2) + std::fabs(sdy[k] - y2) <= 0.75f) return;
                         sdx[ns] = x2; sdy[ns] = y2; ++ns;
                     };
+                    if (have_chain) {
+                        const int cx0 = std::min(chain->cols - 1, tx * 4);
+                        const int cy0 = std::min(chain->rows - 1, ty * 4);
+                        const int cx1 = std::min(chain->cols - 1, tx * 4 + 3);
+                        const int cy1 = std::min(chain->rows - 1, ty * 4 + 3);
+                        const int cmx = (cx0 + cx1) / 2, cmy = (cy0 + cy1) / 2;
+                        const size_t cmi = size_t(cmy) * size_t(chain->cols) + size_t(cmx);
+                        if (chain->valid[cmi]) add_s(chain->dx[cmi], chain->dy[cmi]);
+                        float best_dev = 2.0f, alt_x = 0.f, alt_y = 0.f;
+                        bool has_alt = false;
+                        for (int cy = cy0; cy <= cy1; ++cy) {
+                            for (int cx = cx0; cx <= cx1; ++cx) {
+                                const size_t ci = size_t(cy) * size_t(chain->cols) + size_t(cx);
+                                if (!chain->valid[ci]) continue;
+                                const float dev = std::fabs(chain->dx[ci] - float(global_dx)) +
+                                                  std::fabs(chain->dy[ci] - float(global_dy));
+                                if (dev > best_dev) {
+                                    best_dev = dev;
+                                    alt_x = chain->dx[ci];
+                                    alt_y = chain->dy[ci];
+                                    has_alt = true;
+                                }
+                            }
+                        }
+                        if (has_alt) add_s(alt_x, alt_y);
+                    }
                     const auto& cb = coarse_blocks_[size_t(by) * size_t(coarse_nx_) + size_t(bx)];
                     if (cb.valid) add_s(cb.dx, cb.dy);
                     float ldx = 0.f, ldy = 0.f;
@@ -1174,14 +1205,24 @@ public:
                 for (int tx = 0; tx < c1; ++tx) {
                     const int px = std::min(tx * 8, std::max(0, cl1.w - 8));
                     const int p2x = std::clamp(tx / 2, 0, c2 - 1);
-                    float sdx[8], sdy[8];
+                    float sdx[12], sdy[12];
                     int ns = 0;
                     auto add_s = [&](float x1, float y1) {
-                        if (ns >= 8) return;
+                        if (ns >= 12) return;
                         for (int k = 0; k < ns; ++k)
                             if (std::fabs(sdx[k] - x1) + std::fabs(sdy[k] - y1) <= 0.75f) return;
                         sdx[ns] = x1; sdy[ns] = y1; ++ns;
                     };
+                    if (have_chain) {
+                        for (int oy = 0; oy < 2; ++oy) {
+                            const int cy = std::min(chain->rows - 1, ty * 2 + oy);
+                            for (int ox = 0; ox < 2; ++ox) {
+                                const int cx = std::min(chain->cols - 1, tx * 2 + ox);
+                                const size_t ci = size_t(cy) * size_t(chain->cols) + size_t(cx);
+                                if (chain->valid[ci]) add_s(chain->dx[ci] * 0.5f, chain->dy[ci] * 0.5f);
+                            }
+                        }
+                    }
                     const auto& par = flow2_[size_t(p2y) * size_t(c2) + size_t(p2x)];
                     add_s(par.vx * 2.0f, par.vy * 2.0f);
                     float ldx = 0.f, ldy = 0.f;
@@ -1299,14 +1340,18 @@ public:
                 for (int tx = 0; tx < fcols; ++tx) {
                     const int px = std::min(tx * ft, std::max(0, w - ft));
                     const int p1x = std::clamp(tx / 2, 0, c1 - 1);
-                    float sdx[8], sdy[8];
+                    float sdx[12], sdy[12];
                     int ns = 0;
                     auto add_s = [&](float vx, float vy) {
-                        if (ns >= 8) return;
+                        if (ns >= 12) return;
                         for (int k = 0; k < ns; ++k)
                             if (std::fabs(sdx[k] - vx) + std::fabs(sdy[k] - vy) <= 0.75f) return;
                         sdx[ns] = vx; sdy[ns] = vy; ++ns;
                     };
+                    if (have_chain) {
+                        const size_t ci = size_t(ty) * size_t(chain->cols) + size_t(tx);
+                        if (chain->valid[ci]) add_s(chain->dx[ci], chain->dy[ci]);
+                    }
                     const auto& par = flow1_[size_t(p1y) * size_t(c1) + size_t(p1x)];
                     add_s(par.vx * 2.0f, par.vy * 2.0f);
                     float ldx = 0.f, ldy = 0.f;
@@ -1625,6 +1670,33 @@ public:
     uint64_t last_weak_tiles() const { return last_weak_tiles_; }
     uint64_t last_total_tiles() const { return last_total_tiles_; }
     const LensModel& last_lens() const { return lens_; }
+
+    // Evaluate share of valid chained moves that pass build_multilayer's own L0 structural/colour
+    // check (patch8_cost < 0.22f) for --flow-steps=record telemetry without modifying screen output.
+    void audit_chain_color_check(const std::vector<float>& ref, ProxyView cur,
+                                 int w, int h, returnal_fast::ThreadPool& pool, uint64_t ref_seq,
+                                 const hexen::flow_steps::ChainField& chain,
+                                 uint64_t& out_proposals, uint64_t& out_passed) {
+        out_proposals = out_passed = 0;
+        if (chain.empty() || chain.width != w || chain.height != h) return;
+        if (ref.size() != size_t(w) * size_t(h) * 3u || cur.size() != ref.size()) return;
+        build_pyramid(ref.data(), w, h, ref_pyr_, pool, ref_seq);
+        build_pyramid(cur.data(), w, h, cur_pyr_, pool, 0);
+        const auto& rl0 = ref_pyr_.lv[0];
+        const auto& cl0 = cur_pyr_.lv[0];
+        for (int ty = 0; ty < chain.rows; ++ty) {
+            const int py = std::min(ty * 8, std::max(0, h - 8));
+            for (int tx = 0; tx < chain.cols; ++tx) {
+                const size_t i = size_t(ty) * size_t(chain.cols) + size_t(tx);
+                if (!chain.valid[i]) continue;
+                const int px = std::min(tx * 8, std::max(0, w - 8));
+                ++out_proposals;
+                const float c = patch8_cost(rl0, cl0, px, py,
+                                            int(std::lround(chain.dx[i])), int(std::lround(chain.dy[i])));
+                if (c < 0.22f) ++out_passed;
+            }
+        }
+    }
     void clear_temporal_coarse() {
         prev_coarse_.clear();
         prev_nx_ = prev_ny_ = prev_w_ = prev_h_ = 0;

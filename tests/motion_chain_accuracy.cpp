@@ -11,6 +11,7 @@
 
 #include "universal_teacher_engine.hpp"
 #include "effect_cadence.hpp"
+#include "flow_steps.hpp"
 
 #include <algorithm>
 #include <array>
@@ -553,7 +554,8 @@ struct ShippedAligner {
 
     Outcome align(const Engine& engine, const std::vector<float>& ref, const std::vector<float>& edit,
                   ProxyView cur, double key_ms, double target_ms, returnal_fast::ThreadPool& pool,
-                  bool force_multilayer, uint64_t ref_seq = 0) {
+                  bool force_multilayer, uint64_t ref_seq = 0,
+                  const hexen::flow_steps::ChainField* chain = nullptr) {
         Outcome out{};
         const int gw = engine.grid_w(), gh = engine.grid_h();
         bool recovered = false;
@@ -575,7 +577,7 @@ struct ShippedAligner {
             const int gdy = out.accept ? out.dy : 0;
             field.estimate_coarse(ref, cur, gw, gh, gdx, gdy, pool, key_ms, target_ms, nullptr, ref_seq);
             const auto t0 = std::chrono::steady_clock::now();
-            if (field.build_multilayer(ref, edit, cur, gw, gh, gdx, gdy, pool, ref_seq)) {
+            if (field.build_multilayer(ref, edit, cur, gw, gh, gdx, gdy, pool, ref_seq, chain)) {
                 out.ml_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 out.accept = true;
                 out.ambient_only = false;
@@ -588,10 +590,13 @@ struct ShippedAligner {
         }
 
         bool use_ml = false;
+        const bool chain_available = (chain != nullptr && !chain->empty());
         if (!out.accept) {
-            if (hexen::is_continuous_scene(ref.data(), cur.data(), gw, gh)) {
+            const bool continuous_via_chain = chain_available &&
+                (uint64_t(chain->valid_tiles) * 10u >= uint64_t(chain->cols) * uint64_t(chain->rows) * 3u);
+            if (continuous_via_chain || hexen::is_continuous_scene(ref.data(), cur.data(), gw, gh)) {
                 const auto coarse = field.estimate_coarse(ref, cur, gw, gh, 0, 0, pool, key_ms, target_ms, nullptr, ref_seq);
-                if (coarse.coherent) {
+                if (coarse.coherent || continuous_via_chain) {
                     out.accept = true;
                     out.ambient_only = false;
                     recovered = true;
@@ -619,6 +624,14 @@ struct ShippedAligner {
 
         if (use_ml) {
             multilayer_hold = 6;
+        } else if (chain_available &&
+                   hexen::flow_steps::StepChainHistory::should_trigger_multilayer(
+                       *chain, float(out.dx) + out.sub_dx, float(out.dy) + out.sub_dy)) {
+            // Step 3d: >=3 coherent neighbouring tiles differ from global shift by >2 cells.
+            // Ensure coarse blocks exist for build_multilayer, skipping has_parallax/has_lens_motion gate.
+            field.estimate_coarse(ref, cur, gw, gh, out.dx, out.dy, pool, key_ms, target_ms, nullptr, ref_seq);
+            use_ml = true;
+            multilayer_hold = 6;
         } else if (multilayer_hold > 0 || recovered || std::abs(out.dx) >= 10 || std::abs(out.dy) >= 6 ||
                    LocalMotion::has_local_mismatch(ref, cur, gw, gh, out.dx, out.dy)) {
             const auto coarse = field.estimate_coarse(ref, cur, gw, gh, out.dx, out.dy, pool,
@@ -636,7 +649,7 @@ struct ShippedAligner {
 
         if (use_ml) {
             const auto t0 = std::chrono::steady_clock::now();
-            if (field.build_multilayer(ref, edit, cur, gw, gh, out.dx, out.dy, pool, ref_seq)) {
+            if (field.build_multilayer(ref, edit, cur, gw, gh, out.dx, out.dy, pool, ref_seq, chain)) {
                 out.ml_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 out.used_multilayer = true;
                 out.dx = out.dy = 0;
@@ -665,6 +678,9 @@ struct AccStats {
     uint64_t weak_tiles = 0;
     uint64_t total_tiles = 0;
 
+    double step_ms_sum = 0.0;
+    int step_ms_cnt = 0;
+
     void merge(const AccStats& o) {
         total_frames += o.total_frames;
         lost_frames += o.lost_frames;
@@ -676,6 +692,8 @@ struct AccStats {
         hidden_tiles += o.hidden_tiles;
         weak_tiles += o.weak_tiles;
         total_tiles += o.total_tiles;
+        step_ms_sum += o.step_ms_sum;
+        step_ms_cnt += o.step_ms_cnt;
     }
 
     double lost_pct() const { return total_frames > 0 ? 100.0 * double(lost_frames) / double(total_frames) : 0.0; }
@@ -684,9 +702,11 @@ struct AccStats {
 };
 
 AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, int n_eval,
-                           bool force_multilayer, returnal_fast::ThreadPool& pool) {
+                           bool force_multilayer, bool use_chain, returnal_fast::ThreadPool& pool) {
     Engine engine(Engine::CompositorCanvasTag{}, w, h);
     ShippedAligner aligner;
+    hexen::flow_steps::StepChainHistory history;
+    hexen::flow_steps::ChainField chain;
     AccStats st{};
 
     const int total_t = age + n_eval;
@@ -697,12 +717,28 @@ AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, in
     }
 
     const int stride = w * 3;
-    for (int t = age; t < total_t; ++t) {
+    for (int t = 0; t < total_t; ++t) {
+        if (use_chain) {
+            const auto ts0 = std::chrono::steady_clock::now();
+            const bool did_step = history.observe_cpu_frame(
+                frames[size_t(t)].proxy.data(), w, h, uint64_t(t + 1), frames[size_t(t)].time_ms);
+            if (did_step) {
+                st.step_ms_sum += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ts0).count();
+                ++st.step_ms_cnt;
+            }
+        }
+        if (t < age) continue;
+
         const auto& ref = frames[size_t(t - age)];
         const auto& cur = frames[size_t(t)];
+        const hexen::flow_steps::ChainField* chain_ptr = nullptr;
+        if (use_chain && history.build_chain_by_frame(uint64_t(t - age + 1), uint64_t(t + 1), chain)) {
+            chain_ptr = &chain;
+        }
         const auto out = aligner.align(engine, ref.proxy, ref.edit, ProxyView(cur.proxy),
                                        ref.time_ms, cur.time_ms, pool, force_multilayer,
-                                       uint64_t(t - age + 1));
+                                       uint64_t(t - age + 1), chain_ptr);
 
         ++st.total_frames;
         if (out.used_multilayer) {
@@ -775,11 +811,13 @@ AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, in
 int main(int argc, char** argv) try {
     std::string seed_group = "dev";  // dev (5), heldout (3), all (8)
     bool quick = false;
+    bool use_chain = false;
     int threads = 4;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--seeds" && i + 1 < argc) seed_group = argv[++i];
         else if (a == "--quick") quick = true;
+        else if (a == "--chain") use_chain = true;
         else if (a == "--threads" && i + 1 < argc) threads = std::max(1, std::atoi(argv[++i]));
     }
 
@@ -795,8 +833,8 @@ int main(int argc, char** argv) try {
     const std::array<std::pair<int, int>, 2> grids = {{{640, 360}, {384, 224}}};
     const std::array<int, 2> ages = {4, 7};
 
-    std::printf("=== HEXEN MOTION CHAIN ACCURACY BENCHMARK (seeds=%s[%zu], eval/seq=%d, threads=%d) ===\n",
-                seed_group.c_str(), seeds.size(), n_eval, threads);
+    std::printf("=== HEXEN MOTION CHAIN ACCURACY BENCHMARK (mode=%s, seeds=%s[%zu], eval/seq=%d, threads=%d) ===\n",
+                use_chain ? "CHAIN_CPU" : "R29_BASE", seed_group.c_str(), seeds.size(), n_eval, threads);
 
     for (const auto& [gw, gh] : grids) {
         std::printf("\n--- GRID %dx%d ---\n", gw, gh);
@@ -816,9 +854,9 @@ int main(int argc, char** argv) try {
             for (int age : ages) {
                 if (is_control_scenario(sc) && age != 4) continue;
                 for (uint32_t sd : seeds) {
-                    sc_ship.merge(evaluate_sequence(sc, gw, gh, age, sd, n_eval, false, pool));
+                    sc_ship.merge(evaluate_sequence(sc, gw, gh, age, sd, n_eval, false, use_chain, pool));
                     if (!is_control_scenario(sc) && sc != Scenario::SwitchOn3Pct) {
-                        sc_ml.merge(evaluate_sequence(sc, gw, gh, age, sd, n_eval, true, pool));
+                        sc_ml.merge(evaluate_sequence(sc, gw, gh, age, sd, n_eval, true, use_chain, pool));
                     }
                 }
             }
@@ -875,6 +913,10 @@ int main(int argc, char** argv) try {
         std::printf("SWITCH-ON (>=3%%) | ML_on=%d/%d (%.1f%%) | FALSE-TRIGGERS (still/blink/light): %d/%d (%.1f%%)\n",
                     ship_sw3.ml_on_frames, ship_sw3.total_frames, ship_sw3.ml_pct(),
                     ship_ctrl.ml_on_frames, ship_ctrl.total_frames, ship_ctrl.ml_pct());
+        if (use_chain && ship_all.step_ms_cnt > 0) {
+            std::printf("CPU SHORT-STEP   | single-thread mean=%.3f ms/step (%d steps, incl. 8-bit luma + 3-level pyr)\n",
+                        ship_all.step_ms_sum / double(ship_all.step_ms_cnt), ship_all.step_ms_cnt);
+        }
     }
     return 0;
 } catch (const std::exception& ex) {

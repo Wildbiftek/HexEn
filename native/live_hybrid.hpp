@@ -1,5 +1,6 @@
 #pragma once
 #include <d3dcompiler.h>
+#include <functional>
 #include "hybrid_shader.hpp"
 #include "effect_cadence.hpp"
 #include "gpu_antiflicker.hpp"
@@ -295,6 +296,7 @@ struct LiveHybrid {
         Tex input, control;
         ComPtr<ID3D11Query> event;
         double stamp = 0, lead = -1, motion_stamp = 0;
+        uint64_t capture_seq = 0;
         bool worker=false;
     };
     struct Settings {
@@ -314,6 +316,9 @@ struct LiveHybrid {
     Dx12Hybrid* dx=nullptr;
     AsyncVk* vk=nullptr;
     int vk_slot=-1;
+    uint64_t vk_capture_seq=0;
+    std::function<void(int slot_idx, const void* grid2_rgba16f, size_t row_pitch,
+                       int gw, int gh, uint64_t capture_seq, double stamp_ms)> on_vk_step_frame;
     hexen::vk_ion::SlotToken last_ion_token{};
     std::array<hexen::vk_ion::SlotToken,3> vk_ion_tokens{};
     bool direct_pack=false;
@@ -647,9 +652,11 @@ struct LiveHybrid {
         owned_view.Reset();
         for (auto& slot : ring) {
             slot.stamp = 0;
+            slot.capture_seq = 0;
             if (verify)
                 slot.control = texture(w, h, 0, output_fmt);
         }
+        vk_capture_seq = 0;
     }
     void draw(Target& target, int action, Alignment a, int split_mode = 0, int split_x = 0) {
         int w = action == 1 ? compact_w : width, h = action == 1 ? compact_h : height;
@@ -1203,17 +1210,35 @@ struct LiveHybrid {
         D3D11_MAPPED_SUBRESOURCE m{};
         if(vk) {
             last_ion_token={};
+            struct ReadyVkSlot { int idx; double stamp; uint64_t seq; void* data; };
+            ReadyVkSlot ready_vk[3]{};
+            int ready_vk_n = 0;
             for(int i=0;i<3;++i) {
                 auto& s=ring[i];
-                if(!s.stamp || (found && s.stamp<=found->stamp)) continue;
+                if(!s.stamp) continue;
                 if(auto data=vk->completed(i)) {
-                    found=&s;
-                    m.pData=data;
-                    m.RowPitch=compact_w*8;
-                    last_ion_token=vk->completed_ion_token(i);
+                    ready_vk[ready_vk_n++] = {i, s.stamp, s.capture_seq, data};
+                    if(!found || s.stamp > found->stamp) {
+                        found=&s;
+                        m.pData=data;
+                        m.RowPitch=compact_w*8;
+                        last_ion_token=vk->completed_ion_token(i);
+                    }
                 }
             }
             if(!found) return false;
+            if (on_vk_step_frame && ready_vk_n > 0) {
+                for (int a = 0; a < ready_vk_n; ++a)
+                    for (int b = a + 1; b < ready_vk_n; ++b)
+                        if (ready_vk[b].stamp < ready_vk[a].stamp)
+                            std::swap(ready_vk[a], ready_vk[b]);
+                const size_t pitch = size_t(compact_w) * 8u;
+                for (int a = 0; a < ready_vk_n; ++a) {
+                    const void* high_ptr = static_cast<const BYTE*>(ready_vk[a].data) + size_t(grid1_h) * pitch;
+                    on_vk_step_frame(ready_vk[a].idx, high_ptr, pitch, grid2_w, grid2_h,
+                                     ready_vk[a].seq, ready_vk[a].stamp);
+                }
+            }
         } else if(dx) {
             // A switch may leave different fences in flight. A larger value
             // on the other timeline never authorizes a readback.
@@ -1451,6 +1476,7 @@ struct LiveHybrid {
         ring[vk_slot].worker=worker;
         ring[vk_slot].stamp=sampled_at;
         ring[vk_slot].lead=dx_lead;
+        ring[vk_slot].capture_seq=++vk_capture_seq;
     }
     void vk_presented(bool worker) {
         if(last!=sampled_at) vk_input_stamp(worker);

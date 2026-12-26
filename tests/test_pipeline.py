@@ -784,6 +784,9 @@ class PipelineTests(unittest.TestCase):
     def test_gpu_antiflicker(self):
         self.compile_and_run("gpu_antiflicker")
 
+    def test_flow_steps(self):
+        self.compile_and_run("flow_steps")
+
     def test_motion_chain_accuracy_smoke(self):
         if os.name != "nt":
             self.skipTest("ARM64 NEON motion test")
@@ -798,6 +801,7 @@ class PipelineTests(unittest.TestCase):
                 cwd=Path(__file__).resolve().parents[1], check=True, timeout=120,
             )
             subprocess.run([exe, "--quick", "--threads", "4"], cwd=folder, check=True, timeout=60)
+            subprocess.run([exe, "--quick", "--chain", "--threads", "4"], cwd=folder, check=True, timeout=60)
 
     def compile_and_run(self, name, compiler=None, extra=()):
         compiler = compiler or shutil.which("g++" if os.name == "nt" else "c++")

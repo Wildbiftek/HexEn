@@ -226,6 +226,7 @@ SOURCES = [
     NATIVE_DIR / "universal_v8_engine.hpp",
     NATIVE_DIR / "universal_teacher_engine.hpp",
     NATIVE_DIR / "local_motion.hpp",
+    NATIVE_DIR / "flow_steps.hpp",
     NATIVE_DIR / "neural_history.hpp",
     NATIVE_DIR / "pan_recovery.hpp",
     NATIVE_DIR / "lift_quant.hpp",
@@ -855,6 +856,8 @@ def main() -> int:
                     help="Scale Warm/Hot NPU rate caps relative to the preset's baseline NPU time (85%%/65%%, default: off)")
     ap.add_argument("--gpu-antiflicker", action=argparse.BooleanOptionalAction, default=None,
                     help="Elapsed-time motion-compensated edit-grid anti-flicker filter for DX12 Overlap and Vulkan (default: off)")
+    ap.add_argument("--flow-steps", choices=["off", "record", "cpu", "gpu"], default=None,
+                    help="Frame-to-frame short-step motion chain on Vulkan (off|record|cpu|gpu; default: off)")
     ap.add_argument("--sync-thermal-action", action=argparse.BooleanOptionalAction, default=None,
                     help="Step 4a Sync ThermalState::Hot action: interrupt polling, Auto step-down, and 1/2 stride on >=49 FPS sources (default: on)")
     ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
@@ -1315,6 +1318,8 @@ def main() -> int:
         cmd.append("--thermal-relative-caps" if args.thermal_relative_caps else "--no-thermal-relative-caps")
     if args.gpu_antiflicker is not None:
         cmd.append("--gpu-antiflicker" if args.gpu_antiflicker else "--no-gpu-antiflicker")
+    if args.flow_steps is not None:
+        cmd += ["--flow-steps", args.flow_steps]
     if args.sync_thermal_action is not None:
         cmd.append("--sync-thermal-action" if args.sync_thermal_action else "--no-sync-thermal-action")
     if args.all_models:

@@ -49,6 +49,7 @@
 #include "sync_selfcheck.hpp"
 #include "vk_selfcheck.hpp"
 #include "gpu_antiflicker.hpp"
+#include "flow_steps.hpp"
 #ifdef HEXEN_VK_APEX
 #include "vulkan_apex.hpp"
 #endif
@@ -3144,6 +3145,7 @@ struct OverlayState {
     std::atomic<bool> thermal_cadence{false};
     std::atomic<bool> thermal_relative_caps{false};
     std::atomic<bool> gpu_antiflicker{false};
+    std::atomic<int> flow_steps_mode{0};  // 0=off, 1=record, 2=cpu, 3=gpu (Vulkan only; DX12 unchanged)
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
@@ -5093,6 +5095,9 @@ struct DisplayAlignment {
     uint64_t ml_tiles_total = 0, ml_tiles_hidden = 0, ml_tiles_weak = 0;
     float smooth_weight = 1.0f;
     int multilayer_hold = 0;
+    hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
+    hexen::flow_steps::StepChainHistory step_chain;
+    hexen::flow_steps::ChainField active_chain;
 
     void reset_stats() {
         costs.clear(); multilayer_costs.clear();
@@ -5101,6 +5106,9 @@ struct DisplayAlignment {
         ml_why_continuous = ml_why_parallax = ml_why_lens = ml_why_hold = ml_why_chain = 0;
         ml_tiles_total = ml_tiles_hidden = ml_tiles_weak = 0;
         field.clear_path(); field.clear_temporal_coarse(); smooth_weight = 1.0f; multilayer_hold = 0;
+        step_chain.reset();
+        step_chain.mutable_stats().reset();
+        active_chain.clear();
     }
 
     Result align(const universal_teacher::UniversalTeacherEngine& engine,
@@ -5110,7 +5118,9 @@ struct DisplayAlignment {
                  hexen::EffectPredictor* predictor=nullptr, double key_ms=0, double target_ms=0,
                  hexen::EffectClock* clock=nullptr,int camera_fov=0,int sw=0,int sh=0,
                  uint64_t evaluated_disp_seq=0,uint64_t first_post_cut_seq=0,
-                 const universal_teacher::LocalMotion::ExternalSeed* ext_seed=nullptr) {
+                 const universal_teacher::LocalMotion::ExternalSeed* ext_seed=nullptr,
+                 const hexen::flow_steps::ChainField* chain=nullptr,
+                 bool chain_record_only=false) {
         Result result;
         bool cut_detected = false;
         result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode,
@@ -5141,13 +5151,27 @@ struct DisplayAlignment {
         }
         bool use_multilayer = false;
         int ml_why = 0; // 1=continuous_recovery, 2=parallax, 3=lens_motion, 4=hold, 5=chain
+        const bool chain_present = (chain != nullptr && !chain->empty());
+        const hexen::flow_steps::ChainField* active_chain_ptr = (chain_present && !chain_record_only) ? chain : nullptr;
+        if (chain_present && (chain_record_only || measure) &&
+            ref.size() == cur.size() && ref.size() == size_t(engine.grid_w()) * engine.grid_h() * 3u) {
+            uint64_t tot_c = 0, ok_c = 0;
+            field.audit_chain_color_check(
+                ref, cur, engine.grid_w(), engine.grid_h(), pool, evaluated_disp_seq, *chain, tot_c, ok_c);
+            step_chain.mutable_stats().chain_proposals_color_ok += ok_c;
+            step_chain.mutable_stats().chain_proposals_total += tot_c;
+        }
         if (!result.accept) {
             const size_t expected=size_t(engine.grid_w())*engine.grid_h()*3;
             result.reason=ref.size()!=expected || cur.size()!=expected
                 ? Result::Reason::Invalid : Result::Reason::Mismatch;
+            const bool continuous_via_chain = active_chain_ptr != nullptr &&
+                result.reason == Result::Reason::Mismatch &&
+                (uint64_t(active_chain_ptr->valid_tiles) * 10u >=
+                 uint64_t(active_chain_ptr->cols) * uint64_t(active_chain_ptr->rows) * 3u);
             const bool scene_continuous = continuous_fallback &&
                 result.reason == Result::Reason::Mismatch &&
-                hexen::is_continuous_scene(ref.data(), cur.data(), engine.grid_w(), engine.grid_h());
+                (continuous_via_chain || hexen::is_continuous_scene(ref.data(), cur.data(), engine.grid_w(), engine.grid_h()));
             if (scene_continuous) {
                 // Close-up 3D strafe parallax can defeat single-global shift matching even when
                 // every depth layer (e.g. foreground NPC +100c vs distant background +12c) matches
@@ -5155,7 +5179,7 @@ struct DisplayAlignment {
                 if (enabled && !engine.is_foveated()) {
                     const auto coarse = field.estimate_coarse(ref, cur, engine.grid_w(), engine.grid_h(), 0, 0, pool,
                                                               key_ms, target_ms, ext_seed, evaluated_disp_seq);
-                    if (coarse.coherent) {
+                    if (coarse.coherent || continuous_via_chain) {
                         result.accept = true;
                         result.ambient_only = false;
                         result.recovered = true;
@@ -5166,7 +5190,8 @@ struct DisplayAlignment {
                         smooth_weight = std::min(1.0f, std::max(0.90f, smooth_weight + 0.12f));
                         result.weight = smooth_weight;
                         use_multilayer = true;
-                        ml_why = 1;
+                        ml_why = coarse.coherent ? 1 : 5;
+                        if (ml_why == 5) ++step_chain.mutable_stats().chain_triggers;
                     }
                 }
                 if (!use_multilayer) {
@@ -5229,6 +5254,15 @@ struct DisplayAlignment {
         }
         if (use_multilayer) {
             multilayer_hold = 6;
+        } else if (active_chain_ptr != nullptr && continuous_fallback && !engine.is_foveated() &&
+                   hexen::flow_steps::StepChainHistory::should_trigger_multilayer(
+                       *active_chain_ptr, float(result.dx) + result.sub_dx, float(result.dy) + result.sub_dy)) {
+            field.estimate_coarse(ref, cur, engine.grid_w(), engine.grid_h(),
+                                  result.dx, result.dy, pool, key_ms, target_ms, ext_seed, evaluated_disp_seq);
+            use_multilayer = true;
+            multilayer_hold = 6;
+            ml_why = 5;
+            ++step_chain.mutable_stats().chain_triggers;
         } else if (continuous_fallback && !engine.is_foveated() &&
                    (multilayer_hold > 0 || result.recovered || std::abs(result.dx) >= 10 || std::abs(result.dy) >= 6 ||
                     universal_teacher::LocalMotion::has_local_mismatch(ref, cur, engine.grid_w(), engine.grid_h(),
@@ -5255,7 +5289,7 @@ struct DisplayAlignment {
             const double t_ml = measure ? now_ms() : 0.0;
             if (field.build_multilayer(ref, result.predicted ? *result.predicted : edit, cur,
                                        engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool,
-                                       evaluated_disp_seq)) {
+                                       evaluated_disp_seq, active_chain_ptr)) {
                 result.dx = 0;
                 result.dy = 0;
                 result.sub_dx = 0.0f;
@@ -5829,6 +5863,35 @@ struct AsyncTeacherRunner {
                     {"hidden", alignment.ml_tiles_hidden},
                     {"weak", alignment.ml_tiles_weak},
                 }},
+                {"flow_steps", [&] {
+                    const auto& cs = alignment.step_chain.stats();
+                    auto step_ms_copy = cs.step_ms;
+                    return Json{
+                        {"mode", hexen::flow_steps::mode_name(alignment.flow_steps_mode)},
+                        {"steps_recorded", cs.steps_recorded},
+                        {"step_tiles_accepted", cs.step_tiles_accepted},
+                        {"step_tiles_total", cs.step_tiles_total},
+                        {"step_accept_rate", cs.step_tiles_total > 0
+                            ? double(cs.step_tiles_accepted) / double(cs.step_tiles_total) : 0.0},
+                        {"chains_requested", cs.chains_requested},
+                        {"chains_built", cs.chains_built},
+                        {"chain_tiles_valid", cs.chain_tiles_valid},
+                        {"chain_tiles_total", cs.chain_tiles_total},
+                        {"chain_triggers", cs.chain_triggers},
+                        {"chain_proposals_color_ok", cs.chain_proposals_color_ok},
+                        {"chain_proposals_total", cs.chain_proposals_total},
+                        {"chain_color_ok_rate", cs.chain_proposals_total > 0
+                            ? double(cs.chain_proposals_color_ok) / double(cs.chain_proposals_total) : 0.0},
+                        {"chain_drops", {
+                            {"cut", cs.chain_drops_cut},
+                            {"gap", cs.chain_drops_gap},
+                            {"missing", cs.chain_drops_missing},
+                            {"resize", cs.chain_drops_resize},
+                        }},
+                        {"step_ms_p50", percentile(step_ms_copy, 0.50)},
+                        {"step_ms_p95", percentile(step_ms_copy, 0.95)},
+                    };
+                }()},
             }},
             {"input_history",history_stats},
             {"pair_waits", pair_n}, {"pair_hits", newer_n}, {"pair_wait_ms", held_ms},
@@ -6890,6 +6953,8 @@ struct AsyncTeacherRunner {
         alignment.cuts = {};
         alignment.field.clear_path();
         alignment.field.clear_temporal_coarse();
+        alignment.step_chain.reset();
+        alignment.active_chain.clear();
         alignment.multilayer_hold = 0;
         alignment.smooth_weight = 1.0f;
         alignment.prefer_fresh.store(false, std::memory_order_relaxed);
@@ -6938,6 +7003,8 @@ struct AsyncTeacherRunner {
         alignment.cuts={};
         alignment.field.clear_path();
         alignment.field.clear_temporal_coarse();
+        alignment.step_chain.reset();
+        alignment.active_chain.clear();
         alignment.multilayer_hold=0;
         alignment.smooth_weight=1.0f;
         alignment.prefer_fresh.store(false,std::memory_order_relaxed);
@@ -7824,6 +7891,7 @@ struct SessionTelemetry {
             {"thermal_cadence",st.thermal_cadence.load()},
             {"thermal_relative_caps",st.thermal_relative_caps.load()},
             {"gpu_antiflicker",st.gpu_antiflicker.load()},
+            {"flow_steps",hexen::flow_steps::mode_name(static_cast<hexen::flow_steps::Mode>(st.flow_steps_mode.load()))},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -11803,6 +11871,31 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 dx12.get(),g1_w,g1_h,g2_w,g2_h,td.Format,vk.get());
                                             gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
                                             gpu->gpu_antiflicker = st.gpu_antiflicker.load(std::memory_order_relaxed);
+                                            {
+                                                const auto fsm = static_cast<hexen::flow_steps::Mode>(
+                                                    st.flow_steps_mode.load(std::memory_order_relaxed));
+                                                pipe.alignment.flow_steps_mode = fsm;
+                                                pipe.alignment.step_chain.reset();
+                                                if (vk && fsm != hexen::flow_steps::Mode::Off) {
+                                                    gpu->on_vk_step_frame = [&st, &pipe](int, const void* grid2_rgba16f,
+                                                                                         size_t pitch, int gw, int gh,
+                                                                                         uint64_t seq, double stamp_ms) {
+                                                        const auto m = static_cast<hexen::flow_steps::Mode>(
+                                                            st.flow_steps_mode.load(std::memory_order_relaxed));
+                                                        if (m == hexen::flow_steps::Mode::Off) return;
+                                                        const double t0 = now_ms();
+                                                        const bool produced = pipe.alignment.step_chain.observe_cpu_rgba16f(
+                                                            grid2_rgba16f, pitch, gw, gh, seq, stamp_ms);
+                                                        if (produced) {
+                                                            const double dt = now_ms() - t0;
+                                                            auto& v = pipe.alignment.step_chain.mutable_stats().step_ms;
+                                                            if (v.size() < 20000) v.push_back(dt);
+                                                        }
+                                                    };
+                                                } else {
+                                                    gpu->on_vk_step_frame = nullptr;
+                                                }
+                                            }
                                             gpu->transfer_low=dx12 && dx12->player_warp && st.warp_transfer && !st.proxy_stage;
                                             gpu->transfer_on_hold=st.warp_relief;
                                             gpu->check_low=gpu->transfer_low && st.warp_transfer==2;
@@ -12741,6 +12834,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             if (fw_seed.valid_mask) fw_seed_ptr = &fw_seed;
                                         }
                                     }
+                                    const hexen::flow_steps::ChainField* vk_chain_ptr = nullptr;
+                                    bool vk_chain_record_only = false;
+                                    if (gpu->vk) {
+                                        const auto fsm = static_cast<hexen::flow_steps::Mode>(
+                                            st.flow_steps_mode.load(std::memory_order_relaxed));
+                                        pipe.alignment.flow_steps_mode = fsm;
+                                        if (fsm != hexen::flow_steps::Mode::Off &&
+                                            pipe.alignment.step_chain.build_chain_by_time(
+                                                cur_eff->capture_ms, gpu->last, pipe.alignment.active_chain)) {
+                                            vk_chain_ptr = &pipe.alignment.active_chain;
+                                            vk_chain_record_only = (fsm == hexen::flow_steps::Mode::Record);
+                                        }
+                                    }
                                     aligned=pipe.alignment.align(*engine.unified_engines[size_t(disp_gidx)],
                                         cur_eff->proxy,cur_eff->edit,gpu->second,local_motion,pool,sess_enabled,
                                         st.regional_motion?&hs:nullptr,
@@ -12748,7 +12854,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             cur_eff->capture_ms>=gpu->cadence.reset_at ? &gpu->predictor : nullptr,
                                         cur_eff->capture_ms,gpu->last,&gpu->cadence,st.camera_degrees.load(),cw,ch,
                                         pipe.disp_seq, pipe.abort_gate.first_post_cut_seq(gpu->offered, gpu->last),
-                                        fw_seed_ptr);
+                                        fw_seed_ptr, vk_chain_ptr, vk_chain_record_only);
                                     gpu->generated=aligned.predicted;
                                     gpu->predicted_at=aligned.predicted?gpu->last:0;
                                 }
@@ -22546,6 +22652,7 @@ int wmain(int argc, wchar_t** argv) {
     bool thermal_cadence = false;
     bool thermal_relative_caps = false;
     bool gpu_antiflicker = false;
+    hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Off;
     bool partition_cut_abort = true;
     bool elastic_sync = true;
     bool force_elastic_sync = false;
@@ -22820,6 +22927,16 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-thermal-relative-caps") thermal_relative_caps = false;
             else if (arg == L"--gpu-antiflicker") gpu_antiflicker = true;
             else if (arg == L"--no-gpu-antiflicker") gpu_antiflicker = false;
+            else if (arg == L"--flow-steps") {
+                const std::string v = to_lower_ascii(utf8_from_wide(need()));
+                if (!hexen::flow_steps::parse_mode(v, flow_steps_mode))
+                    throw std::runtime_error("Expected --flow-steps off|record|cpu|gpu");
+            }
+            else if (arg.rfind(L"--flow-steps=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(std::wstring(arg.substr(13))));
+                if (!hexen::flow_steps::parse_mode(v, flow_steps_mode))
+                    throw std::runtime_error("Expected --flow-steps=off|record|cpu|gpu");
+            }
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
             else if (arg == L"--no-partition-cut-abort") partition_cut_abort = false;
             else if (arg == L"--elastic-sync") { elastic_sync = true; force_elastic_sync = true; }
@@ -23855,6 +23972,7 @@ int wmain(int argc, wchar_t** argv) {
         st.thermal_cadence.store(thermal_cadence);
         st.thermal_relative_caps.store(thermal_relative_caps);
         st.gpu_antiflicker.store(gpu_antiflicker);
+        st.flow_steps_mode.store(int(flow_steps_mode));
         const bool eff_overlap_recovery = (explicit_overlap_recovery || !sync_mode) && !disable_dx_retry;
         const bool eff_npu_recovery = (explicit_npu_recovery || !sync_mode) && !disable_npu_retry;
         st.overlap_recovery_enabled.store(eff_overlap_recovery);
