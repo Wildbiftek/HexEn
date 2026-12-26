@@ -83,3 +83,18 @@ Launch a game configured as `"Fullscreen"` that Windows runs as borderless flip-
 .\.venv\Scripts\python.exe -m scripts.sync_duel --overlap-compare --overlap-first --preset 2x_320_384 --source-interval 2 --seconds 20
 ```
 - **Pass rule:** `>= 52.0 fresh/s` median across mirrored rounds with `p95 age <= stock + 2 ms` (already `-12.5 ms` better than stock on battery).
+
+---
+
+## 3. Phase C Live Clair Obscur AC Results (`unlocked, AC`, `2880×1800` HDR)
+
+Executed hands-off against live *Clair Obscur: Expedition 33* (`results/probes/r32_prep_clair_ac/`, `0` occluded frames across all 16 arms):
+
+| Phase C Check | Result (`unlocked, AC`) | Verdict |
+|---|---|---|
+| **Test 1: DX12 `1x_640` vs `2x_320_384` (ABBA `4×30 s`)** | `1x_640`: **`15.84 fresh/s`** (`15.89/15.78`), `age50/95 58.4/155.7 ms`, `gap95 75.4 ms`, `game 18.39 FPS`, **`SoC 41.86 W`** (`41.55/42.17`).<br>`2x_320_384`: `18.16 fresh/s` (`16.20/20.11`), `age50/95 54.0/117.4 ms`, `gap95 75.0 ms`, `game 19.30 FPS`, `SoC 41.18 W` (`39.33/43.03`). | **`87.2%` fresh/s (`>= 85%` PASS)**, **`+0.68 W` (`<= +1.5 W` PASS)**, `gap95 +0.4 ms`, `age50 +4.4 ms` (R1 `age95` favored `1x_640` `150.7 vs 160.3 ms`; R2 `2x` dipped to `74.5 ms` at `20.4 FPS`). Keep `1x_640` default. |
+| **Test 2: DX12 (`--no-framewarp`) vs Vulkan (`205a177` direct WGC, ABBA `4×30 s`)** | DX12: `18.13 FPS`, `15.03 fresh/s`, `age50/95 68.7/175.4 ms`, `gap95 81.3 ms`, `SoC 42.07 W`.<br>Vulkan: `17.80 FPS`, `12.37 fresh/s`, **`age95 165.1 ms (−10.3 ms)`**, `gap95 81.8 ms`, `SoC 42.43 W`, `imports=3`, **`sem_skipped 100%` (`1072/1072`)**, `0` faults. | **Vulkan stable & improved (`+8%` fresh/s, `−25%` pickup vs pre-`205a177`), but DX12 Node-4 Async Compute keeps `Auto` default** (`15.03 vs 12.37 fresh/s` under `16.3 W` UE5 Node-0 saturation). |
+| **Test 4: Live Injected Vulkan Faults (`3×20 s`)** | `timeout:1:60` (`2019 ms` stall → `vk_faults=1`), `device_lost:1:60` (`vk_faults=1`), `present_fail:4:60` (`3` bounded rebuilds → `vk_faults=1`). All 3: `rc=0`, **`dx12_retries_used=0`**, clean DX12 fallback + Vulkan recovery (`imports=6..9`, `0` crashes/freezes). | **PASS (3/3)** |
+| **Test 5: Borderless FSE Stand-Down (`20 s`)** | Auto DX12 on `2880×1800` borderless Clair Obscur: `15.50 fresh/s`, `0` occluded, `0` false FSE stand-downs, `SoC 37.20 W`. | **PASS** |
+| **Bonus: Live `--gpu-antiflicker` DX12 (`20 s`)** | `19.14 FPS` shown & game, **`16.75 fresh/s`**, `age50/95 55.2/131.5 ms`, `gap95 76.3 ms`, `SoC 42.20 W`, `0` faults. | **PASS** |
+| **Still awaiting a 60 FPS game (Skyrim/KCD 2)** | **Test 3** (60 FPS Sync Hot half-rate `2 W` watt-savings guard — Clair Obscur runs ~18 FPS, below the `>= 49 FPS` Sync Hot halving trigger). | Pending 60 FPS game |

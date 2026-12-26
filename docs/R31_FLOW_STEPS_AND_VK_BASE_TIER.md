@@ -144,3 +144,15 @@ Root-cause telemetry from Clair Obscur Test 1 above showed `imports=0`, `sem_ski
   - Vulkan zero-copy WGC skipped **`100%` (`313/313`)** capture semaphores (`imports=3`, `0` faults), matched DX12 `pickup_ms` (`92.23` vs `93.08 ms`) and `fresh/s` (`6.29` vs `6.40`), and **beat DX12** on correction age (`p50 189.0` vs `207.3 ms [−18.4 ms]`; `p95 350.7` vs `358.5 ms [−7.8 ms]`) and reused frames (`85` vs `95 [−10.5%]`).
 - **Next live check:** Re-run Section 2 Test 1 in Clair Obscur (`scripts.run_universal_overlay --presentation vulkan`, now wired in `8aa0edd`) before deciding whether to promote Vulkan to `Auto`. DX12 Overlap remains the `Auto` default in the meantime.
 
+---
+
+## 6. Post-`205a177` Live Clair Obscur AC Re-Test (`unlocked, AC`, `2880×1800` HDR)
+
+Re-ran Section 2 Test 1 (mirrored ABBA `4×30 s`, `1x_640` Async, `results/probes/r32_prep_clair_ac/`) plus live `--flow-steps gpu --flow-catchup` with zero-copy direct WGC enabled:
+
+- **ABBA DX12 (`--no-framewarp`) vs Vulkan (`205a177` direct WGC):**
+  - **Vulkan Direct WGC telemetry:** `imports=3`, **`sem_skipped = 529/529` & `543/543 (100%)`**, `vk_ion_lifted_frames = 502`, `0` faults.
+  - **Before vs After `205a177` (Vulkan):** `fresh/s` rose **`+8.0%`** (`11.46 → 12.37/s`), `pickup_ms_med` dropped **`−27%`** (`30.9 → 22.5 ms`), `age95` beat DX12 (**`165.1 ms` vs `175.4 ms [−10.3 ms]`**), and SoC power matched DX12 (`42.43 W` vs `42.07 W`, inside DX12's `2.51 W` spread).
+  - **Renderer Default Verdict:** **Keep DX12 Overlap as `Auto` default on Windows.** Even with zero-copy WGC eliminating the 41.5 MiB copy, Adreno maps Vulkan Family 0/1 to WDDM Node 0 (`3D`) behind UE5's `~55 ms` render frames (`pickup_p50 = 22.5 ms`, `12.37 fresh/s`), whereas DX12 Compute runs on WDDM Node 4 (`pickup_p50 = 2.9–16.9 ms`, `15.03 fresh/s`). Vulkan 1.4 Apex remains a verified first-class selectable backend (`--presentation vulkan`) unlocking QCOM v1 motion chaining and catch-up.
+- **Full Motion Stack + Direct WGC (`D3_vk_flow_catchup_wgc`, 25 s live Clair Obscur):** **STRONG PASS** — `imports=3`, `sem_skipped = 453/453 (100%)`, **`step_accept_rate = 92.43%`**, **`chain_color_ok_rate = 96.92%`**, **`76` chain triggers**, **`82,737` catch-up tiles rescued**, **`step_gpu_ms_p50 = 0.197 ms`**, `SoC 39.73 W`, `0` faults.
+

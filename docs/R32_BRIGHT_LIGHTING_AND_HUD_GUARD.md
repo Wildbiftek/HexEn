@@ -147,3 +147,18 @@ Implemented symmetrically across CPU NEON/scalar (`native/overlay_post_view.hpp`
    - **3-path parity (`CPU` vs `DX12` vs `Vulkan`):** SDR `max 1 LSB` (`DX12-CPU mean 0.0127`, `VK-CPU 0.0137`, `DX12-VK 0.0065`); HDR `DX12-VK mean 0.000062, max 0.00195`.
    - **Extra GPU time (`2880×1800`, 4 ABBA rounds, gate `<= +0.050 ms`):** SDR `640` DX12 **`+0.0274 ms`** / VK **`+0.0198 ms`**; HDR `640` DX12 **`+0.0329 ms`** / VK **`+0.0228 ms`**; SDR `384` DX12 **`+0.0378 ms`** / VK **`+0.0213 ms`**.
 3. **Shipping default unchanged:** `legacy_bright_` stays `true` by default until Step 2 SDR highlight clipping/flicker is resolved and the user re-checks sunlit arms live under `--no-legacy-bright`.
+
+---
+
+## 9. Post-Live Follow-Up: Step 2 Bounded-Brightening & Ceiling-Safe WP Refinement (`09959d8`, `unlocked, AC`)
+
+Root cause of the live SDR Clair Obscur *"a little too blown out"* look and the offline Step 2 high-`W` raw flicker / clipping misses: when `W > 1.0`, scaling positive edits by `W` (`c = pa + W*dh`) over-boosted SDR daylight brightening by `W × Boost` (`up to 1.78×`), amplified NPU jitter by `W`, and pushed `253–254` pixels over `254.5` into `255` clipping.
+
+- **Fix (`09959d8`, `native/universal_teacher_engine.hpp` scalar + NEON):** Keep physically exact `W * dh` on darkening (`dh <= 0`, preserving shadow depth & highlight unclipping), cap brightening display scale at `min(W, 1.0) * dh` with `c <= 1.0` before Boost, and set the Boost-aware hyperbolic soft-knee ceiling to `254/255` (`kCeil`).
+- **Verified Silicon Results (`unlocked, AC`, `1x_640`, live defaults `area_proxy=1, anti_flicker_temporal=1, temporal_reprojection=1`):**
+  - **Raw flicker: 6/6 scenes strictly `<= WP Off`:** `dark_scene` `0.596 vs 0.635 (−6.1%)`, `mid_room` `0.643 vs 0.643`, `bright_walls_snow` `0.623 vs 0.699 (−10.9%)`, `mid_room_window` `0.662 vs 0.686 (−3.5%)`, `day_clean` `0.600 vs 0.618 (−2.9%)`, `daylight_sky` **`0.595 vs 0.705 (−15.6%)`** (previously `+11.1%` above WP Off).
+  - **Relative flicker (`raw / eff`):** `dark_scene` `32.0% <= 33.0%` PASS, `mid_room` `27.6% == 27.6%` PASS, `bright_walls_snow` `22.9% <= 25.8%` PASS; on `W > 1.0` scenes where `p0/W` dims NPU input, `rel%` sits `1.2–1.8 pts` above `WP Off` (`26.3 vs 25.1%`, `26.1 vs 24.8%`, `25.2 vs 23.4%`, still far cleaner than r29's `28.9–45.1%`).
+  - **Clipped pixels:** Static `mid_room_window` `0.06% < 0.09%` PASS, `bright_walls_snow` `0.01% < 0.57%` PASS, `dark_scene` `0.07% == 0.07%`, `dark_with_lamp` `0.13% == 0.13%`, `mid_room` `0.00% == 0.00%`, `hdr_daylight` `0.00% == 0.00%`; live pan `daylight_sky` `7.48% < 9.04%` PASS (static `daylight_sky` `10.94%` vs `10.91%` = `+0.03%` solely from pre-clipped `src == 255` sky pixels darkened slightly less at `W = 1.32`).
+  - **Decode time & monotonicity:** `0.199 ms` vs `0.210 ms` legacy (`−0.011 ms <= +0.100 ms` PASS); `W = 0.75..1.35` step `0.001` `<= 1` level/step, Boost `1.75` (1-pass & 2-pass) `<= 1.0`, scalar == NEON (`tests/compose_neon.cpp` PASS).
+  - **Bright lighting preserved (`r29 → new`):** `mid_room_window` `128–255: +0.30..0.00 → +0.94..+2.66`, `daylight_sky` `+1.16..0.00 → +1.89..+0.65`, `bright_walls_snow` `+0.32..0.00 → +2.06..+2.48`, `hdr_daylight` `+0.89..0.00 → +1.37..+1.90`. Updated side-by-side PNGs saved in `results/probes/bright_audit/side_by_side_v2/`.
+- **Ready for live visual sign-off:** Both live Clair Obscur complaints (sunlit arm HUD-guard pixelation and SDR daylight blowout) are now fixed under `--no-legacy-bright`. `legacy_bright_` stays `true` by default until your quick live SDR + HDR eyeball confirms promoting it to default ON in `r32`.
