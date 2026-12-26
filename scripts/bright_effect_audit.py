@@ -273,8 +273,9 @@ def _run_render_batch(exe: Path, bundle: Path, spec: dict, threads: int, extra_f
 
 def run_audit(exe: Path, bundle: Path, preset: str, threads: int,
               legacy_bright: bool = False, include_pan: bool = True,
-              save_sbs_dir: Path | None = None, sbs_compare_legacy: bool = False) -> dict:
-    extra = ["--legacy-bright"] if legacy_bright else []
+              save_sbs_dir: Path | None = None, sbs_compare_legacy: bool = False,
+              wp_knee: float = 0.80) -> dict:
+    extra = ["--legacy-bright"] if legacy_bright else ["--no-legacy-bright"]
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         scenes, missing = build_scenes(work)
@@ -305,6 +306,7 @@ def run_audit(exe: Path, bundle: Path, preset: str, threads: int,
                     "reset_temporal_per_frame": True,
                     "hdr": is_hdr,
                     "hdr_white_nits": 160.0,
+                    "wp_knee": wp_knee,
                     **opts,
                     **(extra_job_flags or {}),
                     "frames": [{in_k: str(sc["path"]), out_k: str(out_p)}],
@@ -438,18 +440,27 @@ def run_audit(exe: Path, bundle: Path, preset: str, threads: int,
                             rgb = arr_or_path[..., [2, 1, 0]]
                     return Image.fromarray(rgb).resize((960, 600), Image.Resampling.LANCZOS)
 
+                from PIL import ImageDraw
                 im_in = to_rgb_thumb(sc["arr"], sc["hdr"])
                 im_new = to_rgb_thumb(out_p, sc["hdr"])
+                bar_h = 24
                 if leg_by_name and sc_key in leg_by_name:
                     im_leg = to_rgb_thumb(leg_by_name[sc_key], sc["hdr"])
-                    canvas = Image.new("RGB", (960 * 3 + 4, 600), (24, 24, 28))
-                    canvas.paste(im_in, (0, 0))
-                    canvas.paste(im_leg, (962, 0))
-                    canvas.paste(im_new, (1924, 0))
+                    canvas = Image.new("RGB", (960 * 3 + 4, 600 + bar_h), (20, 22, 26))
+                    canvas.paste(im_in, (0, bar_h))
+                    canvas.paste(im_leg, (962, bar_h))
+                    canvas.paste(im_new, (1924, bar_h))
+                    dr = ImageDraw.Draw(canvas)
+                    dr.text((12, 6), f"Game ({sc_key})", fill=(235, 235, 240))
+                    dr.text((974, 6), "r29 (--legacy-bright)", fill=(255, 185, 120))
+                    dr.text((1936, 6), "New (--no-legacy-bright: unified WP + text HUD)", fill=(120, 235, 190))
                 else:
-                    canvas = Image.new("RGB", (960 * 2 + 2, 600), (24, 24, 28))
-                    canvas.paste(im_in, (0, 0))
-                    canvas.paste(im_new, (962, 0))
+                    canvas = Image.new("RGB", (960 * 2 + 2, 600 + bar_h), (20, 22, 26))
+                    canvas.paste(im_in, (0, bar_h))
+                    canvas.paste(im_new, (962, bar_h))
+                    dr = ImageDraw.Draw(canvas)
+                    dr.text((12, 6), f"Game ({sc_key})", fill=(235, 235, 240))
+                    dr.text((974, 6), "r29" if legacy_bright else "New (--no-legacy-bright)", fill=(120, 235, 190))
                 canvas.save(save_sbs_dir / f"sbs_{sc_key}.png")
 
         return {
@@ -496,6 +507,7 @@ def main() -> int:
     ap.add_argument("--preset", default="1x_640")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--legacy-bright", action="store_true")
+    ap.add_argument("--wp-knee", type=float, default=0.80)
     ap.add_argument("--no-pan", action="store_true")
     ap.add_argument("--save-sbs", type=Path, default=None)
     ap.add_argument("--sbs-compare-legacy", action="store_true")
@@ -504,7 +516,8 @@ def main() -> int:
 
     rep = run_audit(args.exe.resolve(), args.bundle.resolve(), args.preset, args.threads,
                     legacy_bright=args.legacy_bright, include_pan=not args.no_pan,
-                    save_sbs_dir=args.save_sbs, sbs_compare_legacy=args.sbs_compare_legacy)
+                    save_sbs_dir=args.save_sbs, sbs_compare_legacy=args.sbs_compare_legacy,
+                    wp_knee=args.wp_knee)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     print_summary(rep)
