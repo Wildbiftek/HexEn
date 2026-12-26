@@ -167,6 +167,39 @@ Measured unlocked on Snapdragon X2 Elite Extreme (`Adreno X2-90` + `Hexagon V81`
 - **Zero-Copy ION Lift (`vk14_apex_ion`)** hits **99.8% HDR / 99.7% SDR** unloaded lift rate, cuts producer CPU time per effect by **-41–42%** (`2.73 -> 1.59 ms`), and boosts fresh NPU throughput by **+4.5% (`+1.9 fresh/s`)** while keeping correction age matched (`53.1 ms` vs `51.7 ms`).
 - **Tradeoffs to watch in real games:** Unloaded SoC power is `+1.3 W` higher than DX12 Overlap (`16.9 W` vs `15.6 W`), and `--vk-piggyback-proxy` (Full-GMEM single-submit) trades `+17 ms` unloaded correction age (`70.1 ms` vs `53.1 ms`) for maximum consistency under 100% 3D load (`40.84 / 41.04 FPS`, `0.20 FPS` spread). Live real-game Mode-8 validation (e.g. KCD 2 / Clair Obscur) remains the gate before considering any default change.
 
+### D. Contended-Throughput Exploration (`--vk-high`, `--vk-adaptive-contention`, & TP L1 `SAMPLED_IMAGE`, `locked, AC`)
+
+Offscreen mirrored-ABBA exploration (`tests/vk_apex_contention_bench.cpp` + `scripts/bench_vk_contention.py`, `2880×1800` HDR `1x_640` with 3-buffer direct WGC `SHARED_NTHANDLE` ring + real `14.06 MiB` `vk_apex_ion_lift.comp`, alongside `preempt_producer --mode dx12-gfx --chunks 4 --depth 2 --duty 100`, **labeled `locked, AC`**):
+
+1. **Opt-in `VK_QUEUE_GLOBAL_PRIORITY_HIGH (512)` (`--vk-high`, NEVER `REALTIME`, clean `MEDIUM` fallback):**
+   - **Uncapped depth-2 ABBA (2 mirrored rounds):** `split_ion_med` `88.0 FPS` (`Wall50 10.17 ms`, `Wall95 23.59 ms`, rival `95.0%`) -> `split_ion_high` **`106.0 FPS` (`+20.5%`)**, `Wall50 6.71 ms` (`-34.0%`), `Wall95 20.56 ms` (`-12.8%`), rival **`95.6%`** (zero producer starvation).
+   - **Depth-1 saturated Node-0 service latency ABBA (2 mirrored rounds):**
+
+| Arm (`locked, AC`, 100% rival `dx12-gfx`) | FPS | Wall p50 | Wall p95 | PrxSvc p50 | GPU p50 | Rival % |
+|---|---:|---:|---:|---:|---:|---:|
+| `split_ion_med` (shipping default) | `48.7` | `19.36 ms` | `35.98 ms` | `9.07 ms` | `1.559 ms` | `97.0%` |
+| `split_ion_high` (`--vk-high`) | `50.8` | `19.25 ms` | `31.91 ms` | `9.08 ms` | `1.559 ms` | `96.8%` |
+| `split_cpu_med` (`--no-vk-ion-lift`) | `51.6` | `18.94 ms` | `29.46 ms` | `8.82 ms` | `1.556 ms` | `97.6%` |
+| `single_gmem_ion_med` (`--vk-piggyback-proxy`) | `67.2` | `14.89 ms` | `23.24 ms` | `10.79 ms` | `1.871 ms` | `97.0%` |
+| `single_gmem_ion_high` (`--vk-piggyback-proxy --vk-high`) | `67.1` | `14.96 ms` | `19.36 ms` | `12.01 ms` | `1.873 ms` | `97.0%` |
+| **`single_gmem_cpu_high`** (Full-GMEM + CPU Lift + HIGH) | **`72.2` (+48.3%)** | **`12.69 ms`** | **`19.02 ms` (-47.1%)** | `11.58 ms` | **`1.519 ms`** | **`97.6%`** |
+| **`dyn_single_cpu_high`** (Zero-rebuild dynamic Single + CPU Lift + HIGH) | **`67.8` (+39.2%)** | **`14.53 ms`** | **`22.11 ms` (-38.5%)** | `11.59 ms` | `1.534 ms` | **`97.5%`** |
+
+   - **60 Hz-paced ABBA (`16.667 ms` arrival, 2 mirrored rounds, `0` late frames across all arms):** Offloading the `14.06 MiB` GPU ION lift to Oryon NEON (`split_cpu_high` / `dyn_single_cpu_high`) reclaimed **`+2.5 pp` rival `dx12-gfx` game throughput** (`92.1% -> 94.6%`) while tightening `PrxSvc50` from `6.90 ms -> 5.11 ms` (`split_cpu_high`).
+2. **Platform-Neutral Two-Tier Contention Policy (`native/vk_contention_policy.hpp`, opt-in `--vk-adaptive-contention`, OFF by default):**
+   - Computes hardware-isolated `queue_wait_ms = max(0, proxy_service_ms - gpu_exec_ms)` using `obsThread` wake time minus `vkCmdWriteTimestamp2` GPU execution time — immune to Adreno unloaded 60 Hz DCVS downclocking (`6.29 - 5.52 = 0.77 ms` -> stays Tier 0).
+   - **Tier 0 (`< 3.5 ms` wait):** Split Early-Proxy + GPU ION Lift (`0 B` CPU lift, lowest NPU latency).
+   - **Tier 1 (`>= 3.5 ms` for 6 frames, exit `<= 1.8 ms` for 20 frames):** Offload `14.06 MiB` ION lift to Oryon NEON (zero rebuild, reclaims `+2.5 pp` game GPU throughput).
+   - **Tier 2 (`>= 6.5 ms` for 6 frames, exit `<= 3.2 ms` for 20 frames):** Zero-rebuild Dynamic Single-Submit (`1` Node-0 submit/frame via `stepGfxCmd`) + Oryon NEON lift.
+   - **Live Adreno X2-90 dynamic transition verify (`locked, AC`, with `flow_steps` + `flow_catchup` + `HIGH`):** Unloaded 60 Hz stayed `69/69` Tier 0 (`0` false triggers); a 2.0 s mid-run `100% dx12-gfx` burst cleanly ramped `Tier 0 -> Tier 1 -> Tier 2` (`proxy_early = 186`, `proxy_piggybacked = 84`, `transitions_up = 2`) and cleanly recovered back to `Tier 0` (`transitions_down = 2`, `tier_end = 0`, zero chatter).
+3. **Reconstruct Shader Roofline & TP L1 `SAMPLED_IMAGE` Upgrade (`vk_apex_reconstruct.frag`):**
+   - **Roofline decomposition (`2880×1800` HDR, `locked, AC`):** Raw passthrough (`41.5 MiB` read + `41.5 MiB` write) = **`0.243 ms`**; `thin8` HUD guard = only **`+0.026 ms`** on normal frames, **`+0.067–0.076 ms`** on 75%-bright sky and worst-case 12-tap bright scenes (ruling out a separate `compactImg.a` HUD pre-pass whose dispatch+barrier overhead would exceed its `<0.04 ms` ceiling); 8-tap disocclusion branch = `+0.443 ms` when fully mismatched.
+   - **Zero-risk bit-exact TP L1 upgrade:** Switching `compactImg` and `flowImg` reads in `vk_apex_reconstruct.frag` from UAV `STORAGE_IMAGE` (`imageLoad`) to Adreno Texture Processor L1 `SAMPLED_IMAGE` (`texelFetch`) cut `RecGPU` across every preset with `0.00000` identity diff and `0 / 7,372,800` Hexagon V81 ION diff:
+     - `HDR 1x_640` Split: `1.211 -> 1.164 ms` (`TotGPU95: 1.559 -> 1.506 ms`, `-4.9%` on normal ABBA)
+     - `HDR 1x_640` Full-GMEM: **`1.657 -> 1.425 ms` (`-0.232 ms / -14.0%`!)**
+     - `SDR 1x_640` Split: `1.321 -> 1.269 ms`; `HDR 2x_320_384` Split: `1.175 -> 1.122 ms`.
+   - *Live unlocked real-game Mode-8 validation (`--vk-high`, `--vk-adaptive-contention`, and `--vk-piggyback-proxy`) remains required before promoting any opt-in flag on by default.*
+
 ---
 
 ## 7. Unexplored High-Upside Silicon Avenues (Future Wave)
@@ -190,4 +223,9 @@ Vulkan 1.4 Apex + Zero-Copy ION Lift is compiled directly into `universal_hexago
 
 # Optional Full-GMEM Single-Submit mode (maximum 100% GPU-load stability, +1 frame unloaded age):
 .\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --vk-piggyback-proxy --preset 1x_640
+
+# Optional Contended-Throughput flags (opt-in, OFF by default):
+#   --vk-high                : VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME)
+#   --vk-adaptive-contention : Two-tier Oryon NEON ION-lift offload + zero-rebuild Dynamic Single-Submit
+.\results\universal_hexagon_overlay\universal_hexagon_overlay.exe --presentation vulkan --vk-high --vk-adaptive-contention --preset 1x_640
 ```
