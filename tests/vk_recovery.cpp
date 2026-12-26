@@ -1,4 +1,5 @@
 #include "vk_recovery.hpp"
+#include "vk_selfcheck.hpp"
 #include "frame_pipeline.hpp"
 
 #include <cassert>
@@ -185,6 +186,55 @@ void test_fault_spec_parser() {
     assert(!parse_vk_fault_spec("", spec));
 }
 
+void test_vk_ion_coherency_selfcheck_contract() {
+    using namespace hexen::vk_check;
+    // 1. Extension advertisement alone must NEVER mark ion_coherent or zero_copy_safe!
+    VkSelfCheckEntry e{};
+    e.htp_arch = 81;
+    e.ion_report.ext_external_memory_host = true;
+    VkSelfCheckCache::evaluate_entry(e);
+    assert(e.passed);
+    assert(!e.ion_report.zero_copy_safe);
+    assert(!e.ion_coherent);
+
+    // 2. Full coherent hardware verification passes with cache_maintenance_required == false
+    e.ion_report.ion_heap_available = true;
+    e.ion_report.ion_heap_id = 25;
+    e.ion_report.host_ptr_import_ok = true;
+    e.ion_report.supported_mem_type_bits = 0x12;
+    e.ion_report.selected_mem_type_index = 4;
+    e.ion_report.host_visible = true;
+    e.ion_report.host_cached = false;
+    e.ion_report.host_coherent = true;
+    e.ion_report.vk_mapped_same_ptr = true;
+    e.ion_report.qnn_registered = true;
+    e.ion_report.cross_device_verified = true;
+    e.ion_report.verified_mismatches = 0;
+    VkSelfCheckCache::evaluate_entry(e);
+    assert(e.ion_report.zero_copy_safe);
+    assert(!e.ion_report.cache_maintenance_required);
+    assert(e.ion_coherent);
+
+    // 3. Non-coherent HOST_VISIBLE verified memory requires cache maintenance and keeps ion_coherent == false
+    e.ion_report.host_coherent = false;
+    e.ion_report.host_cached = true;
+    VkSelfCheckCache::evaluate_entry(e);
+    assert(e.ion_report.zero_copy_safe);
+    assert(e.ion_report.cache_maintenance_required);
+    assert(!e.ion_coherent);
+
+    // 4. Any cross-device mismatch or aliased map immediately disables zero_copy_safe
+    e.ion_report.host_coherent = true;
+    e.ion_report.verified_mismatches = 1;
+    VkSelfCheckCache::evaluate_entry(e);
+    assert(!e.ion_report.zero_copy_safe && !e.ion_coherent);
+
+    e.ion_report.verified_mismatches = 0;
+    e.ion_report.vk_mapped_same_ptr = false;
+    VkSelfCheckCache::evaluate_entry(e);
+    assert(!e.ion_report.zero_copy_safe && !e.ion_coherent);
+}
+
 }  // namespace
 
 int main() {
@@ -192,6 +242,7 @@ int main() {
     test_present_rebuild_limiter();
     test_vk_recovery_policy_and_cascade_independence();
     test_fault_spec_parser();
+    test_vk_ion_coherency_selfcheck_contract();
     std::printf("[vk_recovery] ALL TESTS PASSED\n");
     return 0;
 }

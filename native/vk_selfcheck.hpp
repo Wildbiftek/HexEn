@@ -8,6 +8,41 @@
 
 namespace hexen::vk_check {
 
+struct IonCoherencyReport {
+    bool ext_external_memory_host = false;
+    uint64_t required_alignment = 4096;
+    bool ion_heap_available = false;
+    int ion_heap_id = -1;
+    bool host_ptr_import_ok = false;
+    uint32_t supported_mem_type_bits = 0;
+    uint32_t selected_mem_type_index = UINT32_MAX;
+    bool host_visible = false;
+    bool host_cached = false;
+    bool host_coherent = false;
+    bool vk_mapped_same_ptr = false;
+    bool qnn_registered = false;
+    bool cross_device_verified = false;
+    bool cache_maintenance_required = false;
+    bool zero_copy_safe = false;
+    uint32_t verified_mismatches = 0;
+    uint32_t uma_mem_type_index = UINT32_MAX;
+    bool uma_host_coherent = false;
+    std::string detail;
+};
+
+inline bool evaluate_ion_coherency(IonCoherencyReport& r) {
+    r.cache_maintenance_required = r.host_ptr_import_ok && r.host_visible && !r.host_coherent;
+    r.zero_copy_safe = r.ext_external_memory_host &&
+                       r.ion_heap_available &&
+                       r.host_ptr_import_ok &&
+                       r.host_visible &&
+                       r.vk_mapped_same_ptr &&
+                       r.qnn_registered &&
+                       r.cross_device_verified &&
+                       (r.verified_mismatches == 0u);
+    return r.zero_copy_safe;
+}
+
 struct VkSelfCheckEntry {
     bool passed = false;
     bool auto_eligible = false;
@@ -15,6 +50,7 @@ struct VkSelfCheckEntry {
     bool sdr_ok = false;
     bool degraded_ok = false;
     bool ion_coherent = false;
+    IonCoherencyReport ion_report{};
     double hdr_max_err = 0.0;
     double sdr_max_err = 0.0;
     double degraded_max_err = 0.0;
@@ -52,6 +88,9 @@ public:
         e.degraded_ok = fin_ok && std::isfinite(e.degraded_max_err) && e.degraded_max_err >= 0.0 &&
                         e.degraded_max_err <= kHdrIdentityLimit;
         e.passed = e.hdr_ok && e.sdr_ok && e.degraded_ok;
+        // Never infer ION coherency from extension support alone.
+        evaluate_ion_coherency(e.ion_report);
+        e.ion_coherent = e.ion_report.zero_copy_safe && e.ion_report.host_coherent;
         // Snapdragon X (Hexagon V73 / X1-85) requires explicit manual validation before Auto eligibility
         // unless driver/silicon passes all three offscreen checks on V81+ (X2-90).
         e.auto_eligible = e.passed && (e.htp_arch >= 81u);

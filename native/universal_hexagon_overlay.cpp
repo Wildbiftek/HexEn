@@ -22110,7 +22110,7 @@ int run_verify_sync_selfcheck(const fs::path& hexagon_dir, const fs::path& out_j
     return entry.passed ? 0 : 1;
 }
 
-int run_verify_vk_selfcheck(const fs::path& out_json) {
+int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_json) {
     WNDCLASSEXW oc{};
     oc.cbSize = sizeof(oc);
     oc.lpfnWndProc = DefWindowProcW;
@@ -22260,7 +22260,178 @@ int run_verify_vk_selfcheck(const fs::path& out_json) {
     probe_identity(deg_cfg, nullptr, entry.degraded_max_err, entry.nonfinite);
 
     entry.device_name = caps.device_name;
-    entry.ion_coherent = caps.external_memory_host;
+    auto& ir = entry.ion_report;
+    ir.ext_external_memory_host = caps.external_memory_host;
+    ir.required_alignment = std::max<uint64_t>(caps.host_ptr_alignment, 4096u);
+
+    // Live cross-device FastRPC ION + Vulkan VK_EXT_external_memory_host + QNN HTP coherency verification.
+    // Never infer coherency from extension advertisement alone.
+    fs::path eff_bundle = hexagon_dir;
+    if (!caps.external_memory_host) {
+        ir.detail = "VK_EXT_external_memory_host unavailable";
+    } else if (eff_bundle.empty() || !fs::exists(eff_bundle)) {
+        ir.detail = "No unified QNN bundle available for live ION+HTP coherency verification";
+    } else {
+        try {
+            OverlayState ion_st;
+            ion_st.use_prefs = false;
+            WorkerModel model(eff_bundle, ion_st, 0, 0);
+            if (!model.hex.is_unified || !model.hex.is_teacher || model.hex.unified_graphs.empty()) {
+                ir.detail = "Bundle is not a unified teacher model";
+            } else {
+                ir.ion_heap_available = model.hex.ion_mgr.available();
+                ir.ion_heap_id = model.hex.ion_mgr.heap_id();
+                // Pick smallest pure unified graph (e.g. g_320 or g_384) for fast exact end-to-end check.
+                int gidx = -1;
+                for (int gi = 0; gi < int(model.hex.unified_graphs.size()); ++gi) {
+                    if (model.engine.unified_engines[size_t(gi)]->is_pure() &&
+                        !model.hex.unified_graphs[size_t(gi)].partition) {
+                        if (gidx < 0 || model.hex.unified_graphs[size_t(gi)].in_bytes <
+                                        model.hex.unified_graphs[size_t(gidx)].in_bytes) {
+                            gidx = gi;
+                        }
+                    }
+                }
+                if (gidx < 0) {
+                    ir.detail = "No pure unified graph found in bundle";
+                } else if (!model.hex.ensure_ion_in_ring(gidx)) {
+                    ir.detail = "FastRPC ION ring allocation or QnnMem_register failed";
+                } else {
+                    ir.qnn_registered = true;
+                    const auto& gslot = model.hex.unified_graphs[size_t(gidx)];
+                    auto& lift_e = *model.engine.unified_engines[size_t(gidx)];
+                    constexpr int W = 640, H = 360;
+                    const int GW = lift_e.grid_w(), GH = lift_e.grid_h();
+                    hexen::vk_apex::Config icfg{};
+                    icfg.hdr = true;
+                    auto vk_ion = hexen::vk_apex::make_vulkan_apex(
+                        hw, d3d11.Get(), W, H, 0, 0, GW, GH, icfg, /*verify=*/true, 2, nullptr, nullptr, {}, nullptr);
+                    vk_ion->inputWhite = 1.0f;
+
+                    AsyncVk::IonLiftSpec ispec{};
+                    ispec.lift_f16_1024b = lift_e.lift_weights_f16();
+                    ispec.noise_f16 = lift_e.noise_f16();
+                    ispec.grid_w = uint32_t(GW);
+                    ispec.grid_h = uint32_t(GH);
+                    ispec.field_w = uint32_t(lift_e.field_w());
+                    ispec.field_h = uint32_t(lift_e.field_h());
+                    ispec.y_offset = 0;
+                    ispec.in_scale = lift_e.in_scale();
+                    ispec.in_zp = float(lift_e.in_zp());
+                    ispec.slot_count = gslot.ion_in_ring_count;
+                    for (int si = 0; si < ispec.slot_count; ++si) {
+                        ispec.ion_ptrs[si] = gslot.ion_in_ring_u16[size_t(si)];
+                    }
+                    ispec.ion_bytes = gslot.in_bytes;
+
+                    const bool configured = vk_ion->configure_ion_lift(ispec);
+                    const auto minfo = vk_ion->ion_memory_info();
+                    ir.uma_mem_type_index = minfo.uma_mem_type_index;
+                    ir.uma_host_coherent = minfo.uma_host_coherent;
+                    ir.host_ptr_import_ok = configured && minfo.import_ok;
+                    ir.supported_mem_type_bits = minfo.supported_mem_type_bits;
+                    ir.selected_mem_type_index = minfo.selected_mem_type_index;
+                    ir.host_visible = minfo.host_visible;
+                    ir.host_cached = minfo.host_cached;
+                    ir.host_coherent = minfo.host_coherent;
+                    ir.vk_mapped_same_ptr = minfo.vk_mapped_same_ptr;
+                    ir.cache_maintenance_required = minfo.cache_maintenance_required;
+
+                    if (!ir.host_ptr_import_ok) {
+                        ir.detail = "configure_ion_lift failed to import FastRPC ION buffer";
+                    } else {
+                        // Run 2 alternating adversarial HDR frames: GPU -> ION -> Hexagon V81 vs CPU NEON -> Hexagon V81.
+                        returnal_fast::ThreadPool pool(4);
+                        std::vector<uint16_t> zero_grid(size_t(GW) * size_t(GH) * 4u, 0);
+                        std::vector<uint16_t> cpu_in(gslot.in_bytes / 2u);
+                        std::vector<uint16_t> out_gpu(gslot.out_bytes / 2u);
+                        std::vector<uint16_t> out_cpu(gslot.out_bytes / 2u);
+                        uint32_t total_mismatches = 0;
+                        for (int pass = 0; pass < 2; ++pass) {
+                            const int slot_i = pass % gslot.ion_in_ring_count;
+                            // Pre-poison ION slot with opposite sentinel pattern to prove stale reads cannot pass.
+                            std::memset(gslot.ion_in_ring_u16[size_t(slot_i)], pass ? 0x5A : 0xA5, gslot.in_bytes);
+
+                            D3D11_TEXTURE2D_DESC td{};
+                            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+                            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                            td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+                            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                            std::vector<uint16_t> src_f16(size_t(W) * size_t(H) * 4u);
+                            for (int y = 0; y < H; ++y) {
+                                for (int x = 0; x < W; ++x) {
+                                    const float r = pass == 0 ? (0.10f + 0.80f * float(x) / float(W))
+                                                              : (0.85f - 0.70f * float(y) / float(H));
+                                    const float g = pass == 0 ? (0.15f + 0.60f * float(y) / float(H))
+                                                              : (0.20f + 0.65f * float((x ^ y) & 63) / 63.0f);
+                                    const float b = pass == 0 ? (0.20f + 0.50f * (((x / 24 + y / 24) & 1) ? 1.0f : 0.0f))
+                                                              : (0.75f - 0.55f * float(x) / float(W));
+                                    auto* d = src_f16.data() + (size_t(y) * size_t(W) + size_t(x)) * 4u;
+                                    d[0] = f32_to_f16_sc(r);
+                                    d[1] = f32_to_f16_sc(g);
+                                    d[2] = f32_to_f16_sc(b);
+                                    d[3] = f32_to_f16_sc(1.0f);
+                                }
+                            }
+                            D3D11_SUBRESOURCE_DATA sd{src_f16.data(), UINT(W * 8), 0};
+                            ComPtr<ID3D11Texture2D> tex;
+                            hr_check(d3d11->CreateTexture2D(&td, &sd, &tex), "CreateTexture2D(ion_coherency)");
+
+                            vk_ion->arm_ion_slot(slot_i, 1.0f, 0.0f, 1.0f, 1.0f, false);
+                            const int cslot = vk_ion->capture(tex.Get(), 0, 0, nullptr, {});
+                            if (cslot < 0) throw std::runtime_error("vk_ion capture failed");
+                            AsyncVk::Frame f{};
+                            f.width = W; f.height = H; f.outWidth = W; f.outHeight = H;
+                            f.action = 0; f.hdr = 1; f.white = 1.0f; f.gridW = GW; f.gridH = GH;
+                            vk_ion->render(f, zero_grid.data(), zero_grid.data(), uint64_t(pass + 1));
+                            vk_ion->present(nullptr, {}, {}, nullptr, false);
+                            vk_ion->drain();
+
+                            const auto* prx16 = static_cast<const uint16_t*>(vk_ion->completed(cslot));
+                            if (!prx16) throw std::runtime_error("vk_ion completed(cslot) null");
+                            std::vector<float> prx32(size_t(GW) * size_t(GH) * 3u);
+                            for (size_t i = 0; i < size_t(GW) * size_t(GH); ++i) {
+                                prx32[i * 3 + 0] = f16_to_f32_sc(prx16[i * 4 + 0]);
+                                prx32[i * 3 + 1] = f16_to_f32_sc(prx16[i * 4 + 1]);
+                                prx32[i * 3 + 2] = f16_to_f32_sc(prx16[i * 4 + 2]);
+                            }
+                            lift_e.run_front_from_proxy_nocopy(lift_e.slot(0), prx32, cpu_in.data(), pool);
+
+                            // Verify GPU -> CPU input tensor visibility
+                            const uint16_t* gpu_in = gslot.ion_in_ring_u16[size_t(slot_i)];
+                            for (size_t i = 0; i < cpu_in.size(); ++i) {
+                                if (gpu_in[i] != cpu_in[i]) ++total_mismatches;
+                            }
+                            // Verify GPU -> Hexagon -> CPU inference output visibility
+                            const bool ok_gpu = model.hex.execute_unified_graph_abortable(
+                                gidx, nullptr, gslot.in_bytes, out_gpu.data(), gslot.out_bytes,
+                                []() { return false; }, slot_i);
+                            const bool ok_cpu = model.hex.execute_unified_graph_abortable(
+                                gidx, cpu_in.data(), gslot.in_bytes, out_cpu.data(), gslot.out_bytes,
+                                []() { return false; }, -1);
+                            if (!ok_gpu || !ok_cpu) {
+                                total_mismatches += 1u;
+                            } else {
+                                for (size_t i = 0; i < out_cpu.size(); ++i) {
+                                    if (out_gpu[i] != out_cpu[i]) ++total_mismatches;
+                                }
+                            }
+                        }
+                        ir.verified_mismatches = total_mismatches;
+                        ir.cross_device_verified = (total_mismatches == 0u);
+                        ir.detail = ir.cross_device_verified
+                            ? ("Verified GPU->ION->Hexagon V81 on " + gslot.name + " (2 alternating frames, 0 diffs)")
+                            : ("Cross-device ION mismatch count=" + std::to_string(total_mismatches));
+                    }
+                    vk_ion.reset();
+                }
+            }
+        } catch (const std::exception& ex) {
+            ir.detail = std::string("ION coherency probe error: ") + ex.what();
+        }
+    }
+    hexen::vk_check::evaluate_ion_coherency(ir);
+    entry.ion_coherent = ir.zero_copy_safe && ir.host_coherent;
     caps_json = {
         {"device_name", caps.device_name},
         {"driver_info", caps.driver_info},
@@ -22270,6 +22441,7 @@ int run_verify_vk_selfcheck(const fs::path& out_json) {
         {"unified_image_layouts", caps.unified_image_layouts},
         {"fifo_latest_ready", caps.fifo_latest_ready},
         {"external_memory_host", caps.external_memory_host},
+        {"host_ptr_alignment", caps.host_ptr_alignment},
     };
 #endif
 
@@ -22291,6 +22463,27 @@ int run_verify_vk_selfcheck(const fs::path& out_json) {
         {"sdr_ok", res.sdr_ok},
         {"degraded_ok", res.degraded_ok},
         {"ion_coherent", res.ion_coherent},
+        {"ion_coherency", {
+            {"ext_external_memory_host", res.ion_report.ext_external_memory_host},
+            {"required_alignment", res.ion_report.required_alignment},
+            {"ion_heap_available", res.ion_report.ion_heap_available},
+            {"ion_heap_id", res.ion_report.ion_heap_id},
+            {"host_ptr_import_ok", res.ion_report.host_ptr_import_ok},
+            {"supported_mem_type_bits", res.ion_report.supported_mem_type_bits},
+            {"selected_mem_type_index", res.ion_report.selected_mem_type_index},
+            {"host_visible", res.ion_report.host_visible},
+            {"host_cached", res.ion_report.host_cached},
+            {"host_coherent", res.ion_report.host_coherent},
+            {"vk_mapped_same_ptr", res.ion_report.vk_mapped_same_ptr},
+            {"qnn_registered", res.ion_report.qnn_registered},
+            {"cross_device_verified", res.ion_report.cross_device_verified},
+            {"cache_maintenance_required", res.ion_report.cache_maintenance_required},
+            {"zero_copy_safe", res.ion_report.zero_copy_safe},
+            {"verified_mismatches", res.ion_report.verified_mismatches},
+            {"uma_mem_type_index", res.ion_report.uma_mem_type_index},
+            {"uma_host_coherent", res.ion_report.uma_host_coherent},
+            {"detail", res.ion_report.detail},
+        }},
         {"hdr_max_err", res.hdr_max_err},
         {"sdr_max_err", res.sdr_max_err},
         {"degraded_max_err", res.degraded_max_err},
@@ -23552,7 +23745,7 @@ int wmain(int argc, wchar_t** argv) {
             return run_verify_sync_selfcheck(hexagon_dir, verify_sync_sdr_out, true);
         }
         if (verify_vk_selfcheck) {
-            return run_verify_vk_selfcheck(verify_vk_selfcheck_out);
+            return run_verify_vk_selfcheck(hexagon_dir.empty() ? tray_default_bundle() : hexagon_dir, verify_vk_selfcheck_out);
         }
         if (stress_family_switches > 0) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();

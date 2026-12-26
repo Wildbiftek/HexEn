@@ -151,6 +151,21 @@ struct AsyncVk {
     virtual bool configure_ion_lift(const IonLiftSpec&) { return false; }
     virtual void clear_ion_lift() {}
     virtual bool ion_lift_active() const { return false; }
+    struct IonMemoryInfo {
+        bool ext_external_memory_host = false;
+        uint64_t required_alignment = 4096;
+        bool import_ok = false;
+        uint32_t supported_mem_type_bits = 0;
+        uint32_t selected_mem_type_index = UINT32_MAX;
+        bool host_visible = false;
+        bool host_cached = false;
+        bool host_coherent = false;
+        bool vk_mapped_same_ptr = false;
+        bool cache_maintenance_required = false;
+        uint32_t uma_mem_type_index = UINT32_MAX;
+        bool uma_host_coherent = false;
+    };
+    virtual IonMemoryInfo ion_memory_info() const { return {}; }
     virtual void arm_ion_slot(int /*ion_slot*/, float /*inv_wp*/, float /*style*/, float /*tone*/, float /*structure*/, bool /*custom_cond*/) {}
     virtual void arm_ion_token(hexen::vk_ion::SlotToken tok, float inv_wp, float style, float tone, float structure, bool custom_cond) {
         arm_ion_slot(tok.valid() ? tok.slot : -1, inv_wp, style, tone, structure, custom_cond);

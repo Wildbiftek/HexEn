@@ -239,7 +239,12 @@ struct ApexRenderer final : AsyncVk {
         void* mapped = nullptr;
         void* hostOwnedPtr = nullptr;
         bool externalBorrowed = false;
+        bool vkMapped = false;
+        bool vkMappedSamePtr = false;
         VkDeviceSize size = 0;
+        uint32_t supportedMemTypeBits = 0;
+        uint32_t memTypeIndex = UINT32_MAX;
+        bool hostVisible = false;
         bool hostCached = false;
         bool hostCoherent = false;
     };
@@ -392,21 +397,36 @@ struct ApexRenderer final : AsyncVk {
         if (hostVisible) {
             if (preferCached) {
                 mt = findMemType(mr.memoryTypeBits,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
                 if (mt == UINT32_MAX)
-                    mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                    mt = findMemType(mr.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                if (mt == UINT32_MAX)
+                    mt = findMemType(mr.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                if (mt == UINT32_MAX)
+                    mt = findMemType(mr.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
             }
             if (mt == UINT32_MAX)
                 mt = findMemType(mr.memoryTypeBits,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             if (mt == UINT32_MAX)
                 mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mt == UINT32_MAX)
+                mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         } else {
             mt = findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         }
         if (mt == UINT32_MAX) throw std::runtime_error("[vk-apex] No matching memory type for buffer");
 
         const auto pflags = memProps.memoryTypes[mt].propertyFlags;
+        b.supportedMemTypeBits = mr.memoryTypeBits;
+        b.memTypeIndex = mt;
+        b.hostVisible = (pflags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
         b.hostCached = (pflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
         b.hostCoherent = (pflags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
@@ -417,8 +437,24 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkBindBufferMemory(dev, b.buf, b.mem, 0), "vkBindBufferMemory");
         if (hostVisible) {
             vk_check(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
+            b.vkMapped = true;
+            b.vkMappedSamePtr = true;
         }
         return b;
+    }
+
+    void flushHostWrites(const BufferObj& b) const {
+        if (b.mem && b.vkMapped && b.hostVisible && !b.hostCoherent) {
+            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, VK_WHOLE_SIZE};
+            vkFlushMappedMemoryRanges(dev, 1, &mr);
+        }
+    }
+
+    void invalidateHostReads(const BufferObj& b) const {
+        if (b.mem && b.vkMapped && b.hostVisible && !b.hostCoherent) {
+            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, VK_WHOLE_SIZE};
+            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+        }
     }
 
     double nowMs() const {
@@ -454,19 +490,29 @@ struct ApexRenderer final : AsyncVk {
 
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+        if (mr.size > alignedBytes) {
+            vkDestroyBuffer(dev, b.buf, nullptr);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            throw std::runtime_error("[vk-apex] External host buffer requirements exceed aligned allocation");
+        }
         VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
         vk_check(pGetMemoryHostPointerProperties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hpp),
                  "vkGetMemoryHostPointerPropertiesEXT");
         const uint32_t mask = mr.memoryTypeBits & hpp.memoryTypeBits;
-        uint32_t mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        uint32_t mt = findMemType(mask,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (mt == UINT32_MAX) mt = findMemType(mask, 0);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         if (mt == UINT32_MAX) {
             vkDestroyBuffer(dev, b.buf, nullptr);
             VirtualFree(ptr, 0, MEM_RELEASE);
-            throw std::runtime_error("[vk-apex] No compatible memory type for VK_EXT_external_memory_host");
+            throw std::runtime_error("[vk-apex] No HOST_VISIBLE memory type for VK_EXT_external_memory_host");
         }
         const auto pflags = memProps.memoryTypes[mt].propertyFlags;
+        b.supportedMemTypeBits = mask;
+        b.memTypeIndex = mt;
+        b.hostVisible = (pflags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
         b.hostCached = (pflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
         b.hostCoherent = (pflags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
@@ -474,18 +520,25 @@ struct ApexRenderer final : AsyncVk {
         imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
         imp.pHostPointer = ptr;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
-        mai.allocationSize = std::max(mr.size, alignedBytes);
+        mai.allocationSize = alignedBytes;
         mai.memoryTypeIndex = mt;
         vk_check(vkAllocateMemory(dev, &mai, nullptr, &b.mem), "vkAllocateMemory(ext_host)");
         vk_check(vkBindBufferMemory(dev, b.buf, b.mem, 0), "vkBindBufferMemory(ext_host)");
+        vk_check(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory(ext_host)");
+        b.vkMapped = true;
+        b.vkMappedSamePtr = (b.mapped == ptr);
         return b;
     }
 
     BufferObj importExternalIonBuffer(void* hostPtr, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+        const VkDeviceSize align = std::max<VkDeviceSize>(caps.host_ptr_alignment, 4096u);
+        if (!hostPtr || bytes == 0 || (reinterpret_cast<uintptr_t>(hostPtr) % align) != 0 || (bytes % align) != 0) {
+            throw std::runtime_error("[vk-apex] External ION pointer or size is not aligned to minImportedHostPointerAlignment");
+        }
         BufferObj b{};
         b.size = bytes;
         b.externalBorrowed = true;
-        b.mapped = hostPtr;
+        b.mapped = nullptr;
 
         VkExternalMemoryBufferCreateInfo emb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
         emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -502,19 +555,27 @@ struct ApexRenderer final : AsyncVk {
 
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+        if (mr.size > bytes) {
+            vkDestroyBuffer(dev, b.buf, nullptr);
+            throw std::runtime_error("[vk-apex] External ION buffer memory requirements exceed host allocation size");
+        }
         VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
         vk_check(pGetMemoryHostPointerProperties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostPtr, &hpp),
                  "vkGetMemoryHostPointerPropertiesEXT(ion)");
         const uint32_t mask = mr.memoryTypeBits & hpp.memoryTypeBits;
-        uint32_t mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (mt == UINT32_MAX) mt = findMemType(mask, 0);
+        uint32_t mt = findMemType(mask,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = findMemType(mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         if (mt == UINT32_MAX) {
             vkDestroyBuffer(dev, b.buf, nullptr);
-            throw std::runtime_error("[vk-apex] No compatible memory type for Hexagon ION import");
+            throw std::runtime_error("[vk-apex] No HOST_VISIBLE memory type for Hexagon ION import");
         }
         const auto pflags = memProps.memoryTypes[mt].propertyFlags;
+        b.supportedMemTypeBits = mask;
+        b.memTypeIndex = mt;
+        b.hostVisible = (pflags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
         b.hostCached = (pflags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
         b.hostCoherent = (pflags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
@@ -522,21 +583,40 @@ struct ApexRenderer final : AsyncVk {
         imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
         imp.pHostPointer = hostPtr;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
-        mai.allocationSize = std::max(bytes, mr.size);
+        mai.allocationSize = bytes;
         mai.memoryTypeIndex = mt;
         vk_check(vkAllocateMemory(dev, &mai, nullptr, &b.mem), "vkAllocateMemory(ion_ext)");
         vk_check(vkBindBufferMemory(dev, b.buf, b.mem, 0), "vkBindBufferMemory(ion_ext)");
+        void* mappedPtr = nullptr;
+        VkResult mapRes = vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &mappedPtr);
+        if (mapRes != VK_SUCCESS || mappedPtr != hostPtr) {
+            if (mapRes == VK_SUCCESS) vkUnmapMemory(dev, b.mem);
+            vkDestroyBuffer(dev, b.buf, nullptr);
+            vkFreeMemory(dev, b.mem, nullptr);
+            b.buf = VK_NULL_HANDLE;
+            b.mem = VK_NULL_HANDLE;
+            throw std::runtime_error(mapRes != VK_SUCCESS
+                ? "[vk-apex] vkMapMemory(ion_ext) failed"
+                : "[vk-apex] vkMapMemory(ion_ext) returned aliased pointer != hostPtr");
+        }
+        b.mapped = mappedPtr;
+        b.vkMapped = true;
+        b.vkMappedSamePtr = true;
         return b;
     }
 
     void destroyBuffer(BufferObj& b) {
         if (!dev) return;
-        if (b.mapped && !b.hostOwnedPtr && !b.externalBorrowed && b.mem) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
+        if (b.vkMapped && b.mem) { vkUnmapMemory(dev, b.mem); b.vkMapped = false; b.mapped = nullptr; }
         if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
         if (b.mem) { vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
         if (b.hostOwnedPtr) { VirtualFree(b.hostOwnedPtr, 0, MEM_RELEASE); b.hostOwnedPtr = nullptr; }
         b.mapped = nullptr;
         b.externalBorrowed = false;
+        b.vkMappedSamePtr = false;
+        b.supportedMemTypeBits = 0;
+        b.memTypeIndex = UINT32_MAX;
+        b.hostVisible = b.hostCached = b.hostCoherent = false;
     }
 
     ImageObj makeImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
@@ -2427,16 +2507,9 @@ struct ApexRenderer final : AsyncVk {
         if (!s.proxyTicket) return nullptr;
         uint64_t val = 0;
         if (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) != VK_SUCCESS || val < s.proxyTicket) return nullptr;
-        if (s.umaProxy.hostCached && !s.umaProxy.hostCoherent) {
-            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s.umaProxy.mem, 0, VK_WHOLE_SIZE};
-            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
-        }
+        invalidateHostReads(s.umaProxy);
         if (s.ionSlot >= 0 && s.ionSlot < ionSlotCount) {
-            auto& ib = ionOutBufs[size_t(s.ionSlot)];
-            if (ib.mem && !ib.hostCoherent) {
-                VkMappedMemoryRange imr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, ib.mem, 0, VK_WHOLE_SIZE};
-                vkInvalidateMappedMemoryRanges(dev, 1, &imr);
-            }
+            invalidateHostReads(ionOutBufs[size_t(s.ionSlot)]);
         }
         return s.umaProxy.mapped;
     }
@@ -2480,17 +2553,10 @@ struct ApexRenderer final : AsyncVk {
                         if (cb && slot >= 0 && slot < 3) {
                             obsReadingSlot.store(slot, std::memory_order_release);
                             auto& sl = slots[slot];
-                            if (sl.umaProxy.hostCached && !sl.umaProxy.hostCoherent) {
-                                VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, sl.umaProxy.mem, 0, VK_WHOLE_SIZE};
-                                vkInvalidateMappedMemoryRanges(dev, 1, &mr);
-                            }
+                            invalidateHostReads(sl.umaProxy);
                             const int ionIdx = tok.valid() ? tok.slot : sl.ionSlot;
                             if (ionIdx >= 0 && ionIdx < ionSlotCount) {
-                                auto& ib = ionOutBufs[size_t(ionIdx)];
-                                if (ib.mem && !ib.hostCoherent) {
-                                    VkMappedMemoryRange imr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, ib.mem, 0, VK_WHOLE_SIZE};
-                                    vkInvalidateMappedMemoryRanges(dev, 1, &imr);
-                                }
+                                invalidateHostReads(ionOutBufs[size_t(ionIdx)]);
                             }
                             pickedIonToken = tok;
                             pickedIonSlot.store(ionIdx, std::memory_order_release);
@@ -2709,10 +2775,7 @@ struct ApexRenderer final : AsyncVk {
     const void* checked_output() override {
         if (!verifyMode || !verifyReadback.mapped) return nullptr;
         vk_check(vkWaitForFences(dev, 1, &slots[curSlot].drawFence, VK_TRUE, 250000000), "vkWaitForFences(verify)");
-        if (verifyReadback.hostCached && !verifyReadback.hostCoherent) {
-            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, verifyReadback.mem, 0, VK_WHOLE_SIZE};
-            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
-        }
+        invalidateHostReads(verifyReadback);
         std::memcpy(verifyHostBuf.data(), verifyReadback.mapped, verifyHostBuf.size());
         return verifyHostBuf.data();
     }
@@ -2723,10 +2786,7 @@ struct ApexRenderer final : AsyncVk {
 
     std::array<uint64_t, 4> flow_stats() const override {
         if (!flowStatsBuf.mapped) return {0, 0, 0, 0};
-        if (flowStatsBuf.hostCached && !flowStatsBuf.hostCoherent) {
-            VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, flowStatsBuf.mem, 0, VK_WHOLE_SIZE};
-            vkInvalidateMappedMemoryRanges(dev, 1, &mr);
-        }
+        invalidateHostReads(flowStatsBuf);
         uint32_t raw[4]{};
         std::memcpy(raw, flowStatsBuf.mapped, sizeof(raw));
         return {uint64_t(raw[0]), uint64_t(raw[1]), uint64_t(raw[2]), uint64_t(raw[3])};
@@ -2747,8 +2807,10 @@ struct ApexRenderer final : AsyncVk {
             const VkDeviceSize noiseBytes = VkDeviceSize(spec.field_w) * VkDeviceSize(spec.field_h) * 3u * 2u;
             ionNoiseBuf = makeBuffer(noiseBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
             std::memcpy(ionNoiseBuf.mapped, spec.noise_f16, size_t(noiseBytes));
+            flushHostWrites(ionNoiseBuf);
             ionWeightsBuf = makeBuffer(1024u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
             std::memcpy(ionWeightsBuf.mapped, spec.lift_f16_1024b, 1024u);
+            flushHostWrites(ionWeightsBuf);
             for (int i = 0; i < spec.slot_count; ++i) {
                 ionOutBufs[size_t(i)] = importExternalIonBuffer(
                     spec.ion_ptrs[i], VkDeviceSize(spec.ion_bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -2764,9 +2826,12 @@ struct ApexRenderer final : AsyncVk {
             ionBasePC.inZp = spec.in_zp;
             ionLiftReady = true;
             std::fprintf(stderr,
-                "[vk-apex] Zero-Copy GPU->Hexagon ION Lift ACTIVE: grid %ux%u (field %ux%u, %d slots x %.2f MiB, coherent=%d)\n",
+                "[vk-apex] Zero-Copy GPU->Hexagon ION Lift ACTIVE: grid %ux%u (field %ux%u, %d slots x %.2f MiB, mt=%u vis=%d cached=%d coherent=%d mappedSame=%d)\n",
                 spec.grid_w, spec.grid_h, spec.field_w, spec.field_h, spec.slot_count,
-                double(spec.ion_bytes) / (1024.0 * 1024.0), int(ionOutBufs[0].hostCoherent));
+                double(spec.ion_bytes) / (1024.0 * 1024.0),
+                ionOutBufs[0].memTypeIndex, int(ionOutBufs[0].hostVisible),
+                int(ionOutBufs[0].hostCached), int(ionOutBufs[0].hostCoherent),
+                int(ionOutBufs[0].vkMappedSamePtr));
             return true;
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "[vk-apex] Zero-Copy ION Lift disabled (%s)\n", ex.what());
@@ -2791,6 +2856,26 @@ struct ApexRenderer final : AsyncVk {
     }
 
     bool ion_lift_active() const override { return ionLiftReady; }
+
+    IonMemoryInfo ion_memory_info() const override {
+        IonMemoryInfo info{};
+        info.ext_external_memory_host = caps.external_memory_host;
+        info.required_alignment = std::max<uint64_t>(caps.host_ptr_alignment, 4096u);
+        info.uma_mem_type_index = slots[0].umaProxy.memTypeIndex;
+        info.uma_host_coherent = slots[0].umaProxy.hostCoherent;
+        if (ionLiftReady && ionSlotCount > 0) {
+            const auto& b = ionOutBufs[0];
+            info.import_ok = (b.mem != VK_NULL_HANDLE);
+            info.supported_mem_type_bits = b.supportedMemTypeBits;
+            info.selected_mem_type_index = b.memTypeIndex;
+            info.host_visible = b.hostVisible;
+            info.host_cached = b.hostCached;
+            info.host_coherent = b.hostCoherent;
+            info.vk_mapped_same_ptr = b.vkMappedSamePtr;
+            info.cache_maintenance_required = info.import_ok && b.hostVisible && !b.hostCoherent;
+        }
+        return info;
+    }
 
     void arm_ion_slot(int ion_slot, float inv_wp, float style, float tone, float structure, bool custom_cond) override {
         if (!ionLiftReady || ion_slot < 0 || ion_slot >= ionSlotCount) {
