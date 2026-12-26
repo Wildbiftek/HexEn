@@ -1,6 +1,8 @@
 #pragma once
 #include <d3dcompiler.h>
 #include <functional>
+#include <mutex>
+#include <unordered_map>
 #include "hybrid_shader.hpp"
 #include "effect_cadence.hpp"
 #include "gpu_antiflicker.hpp"
@@ -538,6 +540,18 @@ struct LiveHybrid {
             if (slip && (!camera_ps || camera) && !is_hold) defines.push_back({"HEXEN_SLIP", "1"});
             if (wide_refine && !is_hold) defines.push_back({"HEXEN_WIDE_REFINE", "1"});
             defines.push_back({nullptr, nullptr});
+            std::string cache_key = std::string(entry) + "|" + profile;
+            for (size_t di = 0; di + 1 < defines.size(); ++di) {
+                cache_key.push_back('|');
+                cache_key += defines[di].Name;
+            }
+            static std::mutex cache_mu;
+            static std::unordered_map<std::string, ComPtr<ID3DBlob>> blob_cache;
+            {
+                std::lock_guard<std::mutex> lk(cache_mu);
+                auto it = blob_cache.find(cache_key);
+                if (it != blob_cache.end() && it->second) return it->second;
+            }
             ComPtr<ID3DBlob> shader, error;
             HRESULT hr = compile(
                 hexen::gpu::shaders, sizeof(hexen::gpu::shaders) - 1, nullptr, defines.data(), nullptr, entry, profile,
@@ -545,6 +559,10 @@ struct LiveHybrid {
             if (FAILED(hr) && error)
                 throw std::runtime_error((char*)error->GetBufferPointer());
             hr_check(hr, "Hybrid shader compile");
+            {
+                std::lock_guard<std::mutex> lk(cache_mu);
+                blob_cache[cache_key] = shader;
+            }
             return shader;
         };
         auto v = build("vs", "vs_5_0"), p = build("ps", "ps_5_0");

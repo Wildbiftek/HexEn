@@ -64,13 +64,12 @@ struct Dx12Hybrid {
         ComPtr<ID3D11Texture2D> capture;
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12GraphicsCommandList4> list4;
         ComPtr<ID3D12CommandAllocator> compute_alloc;
         ComPtr<ID3D12GraphicsCommandList> compute_list;
         BYTE *write = nullptr, *mapped = nullptr;
         uint64_t done = 0, input = 0, proxy = 0, grid_version = 0;
-#ifdef HEXEN_SCANOUT_LAB
         bool deferred_join=false;
-#endif
         bool slow_prime=false, async_proxy=false, warm_motion=false, prime_motion=false;
         unsigned generation=0;
         int opportunity=-1;
@@ -106,10 +105,15 @@ struct Dx12Hybrid {
         check(dev->CreateCommandQueue(&d,IID_PPV_ARGS(&surface_lane)),"create surface queue");
     }
     uint64_t surface_dispatches=0;
-    // Only the bounded DXGI experiment opts in. A cancelled lease still
-    // needs retirement even when no final draw ever reaches the queue.
+    uint64_t phase_wakes=0;
+#endif
+    // Deferred Direct-queue wait for compute proxy retirement (avoids mid-frame Node-0 wait/signal
+    // packets when compute finishes before draw; cancelled leases still retire cleanly).
     bool join_at_draw=false;
-    uint64_t phase_wakes=0, deferred_draws=0, deferred_waits=0, deferred_cancels=0;
+    uint64_t deferred_draws=0, deferred_waits=0, deferred_cancels=0;
+    bool use_render_pass=true;
+    D3D12_RENDER_PASS_TIER render_passes_tier=D3D12_RENDER_PASS_TIER_0;
+    ID3D12Resource* back_rtv_res[4]{};
     HRESULT join_input(Slot& s, bool cancelled) noexcept {
         if (!s.deferred_join) return S_OK;
         const auto ready=proxy_done->GetCompletedValue();
@@ -127,7 +131,6 @@ struct Dx12Hybrid {
         s.deferred_join=false;
         return S_OK;
     }
-#endif
     UINT64 scratch_read=0;
     hexen::ProxyRouter router;
     hexen::ProxyRouter::Stats* selection=nullptr;
@@ -288,11 +291,7 @@ struct Dx12Hybrid {
         }
         HRESULT release() noexcept {
             if (!owner) return S_OK;
-#ifdef HEXEN_SCANOUT_LAB
             const auto joined=owner->join_input(*slot,true);
-#else
-            constexpr HRESULT joined=S_OK;
-#endif
             ID3D12Fence* fences[2]{};
             UINT64 values[2]{};
             UINT n = 0;
@@ -367,6 +366,46 @@ struct Dx12Hybrid {
         return p;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE target(UINT index) { return cpu(rtv.Get(), index, ri); }
+    D3D12_CPU_DESCRIPTOR_HANDLE back_rtv(ID3D12Resource* back, UINT cache_idx) {
+        const UINT slot = (cache_idx < 3u) ? cache_idx : 3u;
+        auto h = target(slots * 3u + slot);
+        if (back_rtv_res[slot] != back) {
+            dev->CreateRenderTargetView(back, nullptr, h);
+            back_rtv_res[slot] = back;
+        }
+        return h;
+    }
+    void invalidate_back_rtvs() {
+        for (auto& p : back_rtv_res) p = nullptr;
+    }
+    bool begin_discard_pass(Slot& s, D3D12_CPU_DESCRIPTOR_HANDLE rt) const {
+        if (use_render_pass && s.list4) {
+            D3D12_RENDER_PASS_RENDER_TARGET_DESC rp{};
+            rp.cpuDescriptor = rt;
+            rp.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
+            rp.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+            s.list4->BeginRenderPass(1, &rp, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+            return true;
+        }
+        s.list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        return false;
+    }
+    void end_discard_pass(Slot& s, bool in_rp) const {
+        if (in_rp && s.list4) s.list4->EndRenderPass();
+    }
+    void create_committed(const D3D12_HEAP_PROPERTIES& hp, D3D12_HEAP_FLAGS flags,
+                          const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state,
+                          Resource& out, const char* label, bool no_zero = true) {
+#ifdef D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        if (no_zero && !(flags & D3D12_HEAP_FLAG_SHARED)) {
+            if (SUCCEEDED(dev->CreateCommittedResource(&hp, flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                                                       &desc, state, nullptr, IID_PPV_ARGS(&out)))) {
+                return;
+            }
+        }
+#endif
+        check(dev->CreateCommittedResource(&hp, flags, &desc, state, nullptr, IID_PPV_ARGS(&out)), label);
+    }
     void heap(ComPtr<ID3D12DescriptorHeap> &h, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, bool visible) {
         D3D12_DESCRIPTOR_HEAP_DESC desc{
             type, count,
@@ -382,17 +421,15 @@ struct Dx12Hybrid {
         d.Height = d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         Resource b;
-        check(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
-                                           upload ? D3D12_RESOURCE_STATE_GENERIC_READ
-                                                  : D3D12_RESOURCE_STATE_COPY_DEST,
-                                           nullptr, IID_PPV_ARGS(&b)),
-              "buffer");
+        create_committed(hp, D3D12_HEAP_FLAG_NONE, d,
+                         upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST,
+                         b, "buffer", true);
         D3D12_RANGE none{0, 0};
         check(b->Map(0, upload ? &none : nullptr, reinterpret_cast<void **>(ptr)), "map");
         return b;
     }
     Resource texture(UINT w, UINT h, bool shared = false, bool render = false, bool uav = false,
-                     bool common = false, DXGI_FORMAT tfmt = kGridFmt) {
+                     bool common = false, DXGI_FORMAT tfmt = kGridFmt, bool no_zero = true) {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
@@ -407,11 +444,10 @@ struct Dx12Hybrid {
                            : D3D12_RESOURCE_FLAG_NONE;
         if (uav) d.Flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         Resource t;
-        check(dev->CreateCommittedResource(&hp, shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &d,
-                                           shared || uav || common ? D3D12_RESOURCE_STATE_COMMON
-                                                  : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                           nullptr, IID_PPV_ARGS(&t)),
-              "texture");
+        create_committed(hp, shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, d,
+                         shared || uav || common ? D3D12_RESOURCE_STATE_COMMON
+                                                 : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                         t, "texture", no_zero && !shared);
         return t;
     }
     void pipeline(ID3DBlob *vs, ID3DBlob *ps, ID3DBlob *final_ps, ID3DBlob *camera_ps) {
@@ -432,8 +468,12 @@ struct Dx12Hybrid {
         param[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         param[5].DescriptorTable={1,&hold_range};
         param[5].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rs{camera?6u:4u, param, 0, nullptr,
-                                     D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        constexpr auto kGfxRootFlags = D3D12_ROOT_SIGNATURE_FLAGS(
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS);
+        D3D12_ROOT_SIGNATURE_DESC rs{camera?6u:4u, param, 0, nullptr, kGfxRootFlags};
         ComPtr<ID3DBlob> data, error;
         check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &data, &error), "serialize");
         check(
@@ -502,8 +542,13 @@ struct Dx12Hybrid {
         samp.AddressU=samp.AddressV=samp.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samp.ShaderRegister=0;
         samp.ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_SIGNATURE_DESC rs{area_mid?7u:5u,params,area_mid?1u:0u,area_mid?&samp:nullptr,
-                                     D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        constexpr auto kCsRootFlags = D3D12_ROOT_SIGNATURE_FLAGS(
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS);
+        D3D12_ROOT_SIGNATURE_DESC rs{area_mid?7u:5u,params,area_mid?1u:0u,area_mid?&samp:nullptr, kCsRootFlags};
         ComPtr<ID3DBlob> blob,err;
         check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&err),"compute root");
         check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),
@@ -541,7 +586,13 @@ struct Dx12Hybrid {
         samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samp.ShaderRegister = 0;
         samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_SIGNATURE_DESC rs{7u, params, 1u, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        constexpr auto kHoldRootFlags = D3D12_ROOT_SIGNATURE_FLAGS(
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS);
+        D3D12_ROOT_SIGNATURE_DESC rs{7u, params, 1u, &samp, kHoldRootFlags};
         ComPtr<ID3DBlob> blob, err;
         check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "hold root");
         check(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -616,6 +667,14 @@ struct Dx12Hybrid {
             if (uma_proxy) compact_g2_only = !adaptive && (selection == nullptr);
         }
         check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)), "completion");
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 opt5{};
+            if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opt5, sizeof(opt5)))) {
+                render_passes_tier = opt5.RenderPassesTier;
+            }
+        }
+        queue->SetName(L"HexEn::DirectQueue");
+        completed->SetName(L"HexEn::CompletedFence");
         camera=camera_ps!=nullptr;
         if(camera && (compact_h<288 || compact_w<160 || !area_mid_cs || width<320 || height<256))
             throw std::runtime_error("Unsupported camera field");
@@ -631,7 +690,7 @@ struct Dx12Hybrid {
         heap(srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
              hold_srv_base + UINT(camera ? slots + 2u : 0u), true);
         if (camera) {
-            hold_mask = texture(grid2_w, grid2_h, false, false, true, true, DXGI_FORMAT_R8_UNORM);
+            hold_mask = texture(grid2_w, grid2_h, false, false, true, true, DXGI_FORMAT_R8_UNORM, false);
             D3D12_UNORDERED_ACCESS_VIEW_DESC huav{};
             huav.Format = DXGI_FORMAT_R8_UNORM;
             huav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -647,7 +706,9 @@ struct Dx12Hybrid {
             scratch=texture(w,h,false,false,true,false,fmt);
             dev->CreateUnorderedAccessView(scratch.Get(),nullptr,nullptr,cpu(srv.Get(),18*slots,si));
         }
-        heap(rtv, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots * 3, false);
+        heap(rtv, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots * 3 + 4, false);
+        srv->SetName(L"HexEn::SrvUavHeap");
+        rtv->SetName(L"HexEn::RtvHeap");
         ri = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         if (grid_ring) {
             const D3D12_RESOURCE_STATES st0 = resolve
@@ -666,8 +727,18 @@ struct Dx12Hybrid {
                 cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
                 D3D12_RANGE none{0, 0};
                 for (UINT p = 0; p < slots; ++p) {
-                    if (FAILED(dev->CreateCommittedResource(&chp, D3D12_HEAP_FLAG_NONE, &cd, st0, nullptr, IID_PPV_ARGS(&pairs[p].edit))) ||
-                        FAILED(dev->CreateCommittedResource(&chp, D3D12_HEAP_FLAG_NONE, &cd, st0, nullptr, IID_PPV_ARGS(&pairs[p].guide))) ||
+                    D3D12_HEAP_FLAGS hflags = D3D12_HEAP_FLAG_NONE;
+#ifdef D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+                    hflags = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+#endif
+                    auto make_host_tex = [&](Resource& dst) -> bool {
+                        if (SUCCEEDED(dev->CreateCommittedResource(&chp, hflags, &cd, st0, nullptr, IID_PPV_ARGS(&dst))))
+                            return true;
+                        return hflags != D3D12_HEAP_FLAG_NONE &&
+                               SUCCEEDED(dev->CreateCommittedResource(&chp, D3D12_HEAP_FLAG_NONE, &cd, st0, nullptr, IID_PPV_ARGS(&dst)));
+                    };
+                    if (!make_host_tex(pairs[p].edit) ||
+                        !make_host_tex(pairs[p].guide) ||
                         FAILED(pairs[p].edit->Map(0, &none, nullptr)) ||
                         FAILED(pairs[p].guide->Map(0, &none, nullptr))) {
                         host_grid = false;
@@ -703,7 +774,7 @@ struct Dx12Hybrid {
             const bool have_proxy_cs = (cs != nullptr) || area_proxy;
             s.compact = texture(compact_g2_only ? grid2_w : compact_w, compact_g2_only ? grid2_h : compact_h,
                                 false, (!cs || selection) && !area_proxy, have_proxy_cs);
-            s.flow = texture(flow_w, flow_h, false, !resolve, resolve!=nullptr);
+            s.flow = texture(flow_w, flow_h, false, !resolve, resolve!=nullptr, false, kGridFmt, false);
             if (area_proxy) {
                 const UINT mw = (width + 3u) / 4u, mh = (height + 3u) / 4u;
                 s.mid = texture(mw, mh, false, false, true, true, kGridFmt);
@@ -802,6 +873,7 @@ struct Dx12Hybrid {
             check(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocator.Get(), pso.Get(),
                                          IID_PPV_ARGS(&s.list)),
                   "list");
+            s.list.As(&s.list4);
             check(s.list->Close(), "initial close");
         }
     }
@@ -910,18 +982,26 @@ struct Dx12Hybrid {
                 if (guides) check(pair.guide->WriteToSubresource(0, nullptr, guides, row_bytes, slice_bytes), "host guide write");
                 ++host_grid_writes;
             } else {
-                auto up = [&](ID3D12Resource* t, const void* data, UINT off) {
-                    if (!pair.direct_packed && data) write_upload_grid(pair.write + off, data);
-                    D3D12_RESOURCE_BARRIER b{};
-                    b.Transition = {t, 0, read_state, D3D12_RESOURCE_STATE_COPY_DEST};
-                    cmd->ResourceBarrier(1, &b);
-                    auto a = location(pair.upload.Get(), grid2_w, grid2_h, grid_pitch, off), b_dst = location(t);
-                    cmd->CopyTextureRegion(&b_dst, 0, 0, 0, &a, nullptr);
-                    b.Transition = {t, 0, D3D12_RESOURCE_STATE_COPY_DEST, read_state};
-                    cmd->ResourceBarrier(1, &b);
+                if (!pair.direct_packed) {
+                    if (edits) write_upload_grid(pair.write, edits);
+                    if (guides) write_upload_grid(pair.write + grid_bytes, guides);
+                }
+                D3D12_RESOURCE_BARRIER pre[2]{
+                    tr_bar(pair.edit.Get(), read_state, D3D12_RESOURCE_STATE_COPY_DEST),
+                    tr_bar(pair.guide.Get(), read_state, D3D12_RESOURCE_STATE_COPY_DEST),
                 };
-                up(pair.edit.Get(), edits, 0);
-                up(pair.guide.Get(), guides, grid_bytes);
+                cmd->ResourceBarrier(2, pre);
+                auto a_edit = location(pair.upload.Get(), grid2_w, grid2_h, grid_pitch, 0);
+                auto b_edit = location(pair.edit.Get());
+                auto a_guide = location(pair.upload.Get(), grid2_w, grid2_h, grid_pitch, grid_bytes);
+                auto b_guide = location(pair.guide.Get());
+                cmd->CopyTextureRegion(&b_edit, 0, 0, 0, &a_edit, nullptr);
+                cmd->CopyTextureRegion(&b_guide, 0, 0, 0, &a_guide, nullptr);
+                D3D12_RESOURCE_BARRIER post[2]{
+                    tr_bar(pair.edit.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read_state),
+                    tr_bar(pair.guide.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read_state),
+                };
+                cmd->ResourceBarrier(2, post);
                 ++grid_uploads;
             }
             pair.uploaded = true;
@@ -988,13 +1068,22 @@ struct Dx12Hybrid {
 
     uint64_t retired() {
         auto n = completed->GetCompletedValue();
-        if (n == UINT64_MAX)
-            throw std::runtime_error("DX12 device removed");
+        if (n == UINT64_MAX) {
+            const HRESULT reason = dev ? dev->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "DX12 device removed (reason=0x%08lx)", static_cast<unsigned long>(reason));
+            throw std::runtime_error(msg);
+        }
         return n;
     }
-    static void barrier(Slot &s, ID3D12Resource *t, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    static D3D12_RESOURCE_BARRIER tr_bar(ID3D12Resource* t, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition = {t, 0, from, to};
+        return b;
+    }
+    static void barrier(Slot &s, ID3D12Resource *t, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        auto b = tr_bar(t, from, to);
         s.list->ResourceBarrier(1, &b);
     }
     static D3D12_TEXTURE_COPY_LOCATION location(ID3D12Resource *r, UINT w = 0, UINT rows = 0,
@@ -1200,18 +1289,28 @@ struct Dx12Hybrid {
         if (discard_targets) cmd->DiscardResource(s.mid.Get(), nullptr);
         cmd->SetPipelineState(mid_pso.Get());
         cmd->Dispatch((mw + 7u) / 8u, (mh + 7u) / 8u, 1);
-        tr(s.mid.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-        tr(s.compact.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_RESOURCE_BARRIER mid_to_cmp[2]{
+            tr_bar(s.mid.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            tr_bar(s.compact.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        };
+        cmd->ResourceBarrier(2, mid_to_cmp);
         if (discard_targets) cmd->DiscardResource(s.compact.Get(), nullptr);
         cmd->SetPipelineState(compute_pso.Get());
         cmd->Dispatch((compact_w + 7u) / 8u, (compact_h + 7u) / 8u, 1);
 
-        tr(s.mid.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (shared_input) {
-            tr(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, final_compact_state);
+            D3D12_RESOURCE_BARRIER fin[2]{
+                tr_bar(s.mid.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                tr_bar(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, final_compact_state),
+            };
+            cmd->ResourceBarrier(2, fin);
         } else {
-            tr(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_RESOURCE_BARRIER pre_copy[2]{
+                tr_bar(s.mid.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                tr_bar(s.compact.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            };
+            cmd->ResourceBarrier(2, pre_copy);
             copy_compact_to_read(cmd, s);
             tr(s.compact.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, final_compact_state);
         }
@@ -1270,13 +1369,11 @@ struct Dx12Hybrid {
         s.proxy=serial;
         // The presenter samples both textures only after compute. Retire even
         // a cancelled frame on the ordinary fence used by the WGC lease.
-#ifdef HEXEN_SCANOUT_LAB
         if (join_at_draw && interop && !resolve_pso) {
             s.done=serial;
             s.deferred_join=true;
             return;
         }
-#endif
         auto* consumer=final_queue();
         if(consumer!=compute.Get())
             check(consumer->Wait(proxy_done.Get(),serial),"join proxy");
@@ -1487,9 +1584,9 @@ struct Dx12Hybrid {
         ComPtr<IDXGISwapChain3> swap;
         Resource back;
         check(chain->QueryInterface(IID_PPV_ARGS(&swap)),"fill chain");
-        check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back)),"fill buffer");
-        auto rt=target(3*i+2);
-        dev->CreateRenderTargetView(back.Get(),nullptr,rt);
+        const UINT bb_idx = swap->GetCurrentBackBufferIndex();
+        check(swap->GetBuffer(bb_idx,IID_PPV_ARGS(&back)),"fill buffer");
+        auto rt=back_rtv(back.Get(), bb_idx);
         check(s.allocator->Reset(),"fill allocator");
         auto cmd=s.list.Get();
         check(cmd->Reset(s.allocator.Get(),camera?camera_pso.Get():output_pso.Get()),"fill list");
@@ -1508,9 +1605,12 @@ struct Dx12Hybrid {
         if(fill_clock) cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
 #endif
         if(use_hold) {
-            barrier(s,hold_mask.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            barrier(s,s.compact.Get(),D3D12_RESOURCE_STATE_COMMON,kBothRead);
-            barrier(s,prev_s.compact.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            D3D12_RESOURCE_BARRIER pre_hold[3]{
+                tr_bar(hold_mask.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                tr_bar(s.compact.Get(),D3D12_RESOURCE_STATE_COMMON,kBothRead),
+                tr_bar(prev_s.compact.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            };
+            cmd->ResourceBarrier(3, pre_hold);
             cmd->SetComputeRootSignature(hold_root.Get());
             cmd->SetPipelineState(hold_pso.Get());
             for(UINT k=0;k<3;++k) cmd->SetComputeRoot32BitConstants(k,8,slip->constants[k],0);
@@ -1523,8 +1623,14 @@ struct Dx12Hybrid {
             cmd->SetComputeRootDescriptorTable(5,prv_h);
             cmd->SetComputeRootDescriptorTable(6,out_h);
             cmd->Dispatch((grid2_w+7u)/8u,(grid2_h+7u)/8u,1);
-            barrier(s,hold_mask.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            D3D12_RESOURCE_BARRIER pre_draw[2]{
+                tr_bar(hold_mask.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                tr_bar(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET),
+            };
+            cmd->ResourceBarrier(2, pre_draw);
             cmd->SetPipelineState(camera_pso.Get());
+        } else {
+            barrier(s,back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
         cmd->SetGraphicsRootSignature(root.Get());
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1532,8 +1638,6 @@ struct Dx12Hybrid {
         D3D12_RECT rect{0,0,LONG(width),LONG(height)};
         cmd->RSSetViewports(1,&vp);
         cmd->RSSetScissorRects(1,&rect);
-        barrier(s,back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
-        cmd->OMSetRenderTargets(1,&rt,FALSE,nullptr);
         auto table=srv->GetGPUDescriptorHandleForHeapStart();
         table.ptr+=si*(15*i+10);
         for(UINT k=0;k<3;++k) cmd->SetGraphicsRoot32BitConstants(k,8,slip->constants[k],0);
@@ -1544,7 +1648,9 @@ struct Dx12Hybrid {
             cmd->SetGraphicsRootDescriptorTable(5,hsrv);
         }
         cmd->SetGraphicsRootDescriptorTable(3,table);
+        const bool in_rp = begin_discard_pass(s, rt);
         cmd->DrawInstanced(3,1,0,0);
+        end_discard_pass(s, in_rp);
 #ifdef HEXEN_DX12_REPLAY
         if(fill_clock) {
             cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
@@ -1553,15 +1659,30 @@ struct Dx12Hybrid {
         barrier(s,back.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
         auto from=location(back.Get()),to=location(snapshot.Get(),width,height,stride,0,fmt);
         cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
-        barrier(s,back.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
-#else
-        barrier(s,back.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
-#endif
         if(use_hold) {
-            barrier(s,hold_mask.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-            barrier(s,s.compact.Get(),kBothRead,D3D12_RESOURCE_STATE_COMMON);
-            barrier(s,prev_s.compact.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            D3D12_RESOURCE_BARRIER post[4]{
+                tr_bar(back.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT),
+                tr_bar(hold_mask.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+                tr_bar(s.compact.Get(),kBothRead,D3D12_RESOURCE_STATE_COMMON),
+                tr_bar(prev_s.compact.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+            };
+            cmd->ResourceBarrier(4, post);
+        } else {
+            barrier(s,back.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
         }
+#else
+        if(use_hold) {
+            D3D12_RESOURCE_BARRIER post[4]{
+                tr_bar(back.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT),
+                tr_bar(hold_mask.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+                tr_bar(s.compact.Get(),kBothRead,D3D12_RESOURCE_STATE_COMMON),
+                tr_bar(prev_s.compact.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+            };
+            cmd->ResourceBarrier(4, post);
+        } else {
+            barrier(s,back.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
+        }
+#endif
         check(cmd->Close(),"close fill");
         ID3D12CommandList* lists[]={cmd};
         queue->ExecuteCommandLists(1,lists);
@@ -1597,7 +1718,9 @@ struct Dx12Hybrid {
             throw std::runtime_error("Compute proxy needs a split frame");
         ComPtr<IDXGISwapChain3> swap;
         Resource back;
+        D3D12_CPU_DESCRIPTOR_HANDLE back_rt_handle{};
         if (!proxy_only) {
+            UINT back_cache_slot = 3u;
             if (offscreen_rt) {
                 back = offscreen_rt;
             } else
@@ -1607,14 +1730,15 @@ struct Dx12Hybrid {
 #endif
             {
                 check(chain->QueryInterface(IID_PPV_ARGS(&swap)), "flip chain");
-                check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "back buffer");
+                back_cache_slot = swap->GetCurrentBackBufferIndex();
+                check(swap->GetBuffer(back_cache_slot, IID_PPV_ARGS(&back)), "back buffer");
             }
             if (resolve_pso) {
                 resolve_compute(i,params,pose,accepted,refine,edits,guides,back.Get(),grid_version,split_x,split_mode);
                 if (explicit_slot < 0 || pending == explicit_slot) pending = -1;
                 return;
             }
-            if (!blit) dev->CreateRenderTargetView(back.Get(), nullptr, target(3 * i + 2));
+            if (!blit) back_rt_handle = back_rtv(back.Get(), back_cache_slot);
         }
         // A split frame appends a second command list to this allocator.
         // Reset the allocator only on first use of a fully retired slot.
@@ -1653,8 +1777,7 @@ struct Dx12Hybrid {
             D3D12_RECT rect{0, 0, w, h};
             cmd->RSSetViewports(1, &vp);
             cmd->RSSetScissorRects(1, &rect);
-            auto rt = target(3 * i + pass);
-            cmd->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            auto rt_h = (pass == 2u) ? back_rt_handle : target(3 * i + pass);
             auto table = srv->GetGPUDescriptorHandleForHeapStart();
             table.ptr += si * (15 * i + 5 * pass);
             cmd->SetGraphicsRoot32BitConstants(0, 8, &params, 0);
@@ -1668,7 +1791,9 @@ struct Dx12Hybrid {
                 cmd->SetGraphicsRootDescriptorTable(5,hsrv);
             }
             cmd->SetGraphicsRootDescriptorTable(3, table);
+            const bool in_rp = begin_discard_pass(s, rt_h);
             cmd->DrawInstanced(3, 1, 0, 0);
+            end_discard_pass(s, in_rp);
         };
         constexpr auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         constexpr auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -1678,8 +1803,11 @@ struct Dx12Hybrid {
         bool direct_area_read = false;
         auto execute = [&] {
             if (direct_area_read) {
-                barrier(s, s.compact.Get(), read, D3D12_RESOURCE_STATE_COMMON);
-                if (s.current_input) barrier(s, s.current_input, read, D3D12_RESOURCE_STATE_COMMON);
+                D3D12_RESOURCE_BARRIER db[2]{
+                    tr_bar(s.compact.Get(), read, D3D12_RESOURCE_STATE_COMMON),
+                    tr_bar(s.current_input ? s.current_input : s.compact.Get(), read, D3D12_RESOURCE_STATE_COMMON),
+                };
+                cmd->ResourceBarrier(s.current_input ? 2u : 1u, db);
             }
             check(cmd->Close(), "close");
             ID3D12CommandList *lists[] = {cmd};
@@ -1689,11 +1817,9 @@ struct Dx12Hybrid {
                     throw std::runtime_error("Invalid matched draw reservation");
                 check(queue->Wait(gate->fence,gate->ticket),"wait for matched edit");
             }
-#ifdef HEXEN_SCANOUT_LAB
             // No other submission may use this lease between the split
             // passes. The draw's own fence retires both lists.
             if(s.deferred_join) check(join_input(s,false),"join input at draw");
-#endif
             if (trace) trace->submitting(i,split_proxy && !proxy_only,proxy_only);
             queue->ExecuteCommandLists(1, lists);
             check(queue->Signal(completed.Get(), serial), "retire");
@@ -1748,31 +1874,55 @@ struct Dx12Hybrid {
         if (accepted && grid_ring) {
             used_pair=prepare_pair(cmd,i,read,edits,guides,grid_version);
         } else if (accepted && (!grid_version || s.grid_version != grid_version)) {
-            auto upload = [&](ID3D12Resource *t, const void *data, UINT off) {
-                if(data!=s.write+off) write_upload_grid(s.write + off, data);
-                barrier(s, t, read, D3D12_RESOURCE_STATE_COPY_DEST);
-                auto a = location(s.upload.Get(), grid2_w, grid2_h, grid_pitch, off), b = location(t);
-                cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
-                barrier(s, t, D3D12_RESOURCE_STATE_COPY_DEST, read);
-            };
-            if (linear_edit) {
-                if (edits!=s.write) throw std::runtime_error("Unexpected matched edit address");
-            } else upload(s.edit.Get(), edits, 0);
-            if(!resident_guide) upload(s.guide.Get(), guides, grid_bytes);
+            const bool up_edit = !linear_edit;
+            const bool up_guide = !resident_guide;
+            if (linear_edit && edits!=s.write) throw std::runtime_error("Unexpected matched edit address");
+            if (up_edit && edits != s.write) write_upload_grid(s.write, edits);
+            if (up_guide && guides != s.write + grid_bytes) write_upload_grid(s.write + grid_bytes, guides);
+            D3D12_RESOURCE_BARRIER pre[2]{};
+            D3D12_RESOURCE_BARRIER post[2]{};
+            UINT nb = 0;
+            if (up_edit) {
+                pre[nb] = tr_bar(s.edit.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
+                post[nb] = tr_bar(s.edit.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+                ++nb;
+            }
+            if (up_guide) {
+                pre[nb] = tr_bar(s.guide.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
+                post[nb] = tr_bar(s.guide.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+                ++nb;
+            }
+            if (nb > 0) {
+                cmd->ResourceBarrier(nb, pre);
+                if (up_edit) {
+                    auto a = location(s.upload.Get(), grid2_w, grid2_h, grid_pitch, 0), b = location(s.edit.Get());
+                    cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
+                }
+                if (up_guide) {
+                    auto a = location(s.upload.Get(), grid2_w, grid2_h, grid_pitch, grid_bytes), b = location(s.guide.Get());
+                    cmd->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
+                }
+                cmd->ResourceBarrier(nb, post);
+            }
             s.grid_version = grid_version;
-            if (!linear_edit) ++grid_uploads;
+            if (up_edit) ++grid_uploads;
         } else if (accepted) {
             ++grid_reuses;
         }
+        const auto outputState=blit ? D3D12_RESOURCE_STATE_COPY_DEST : rt;
         if (refine) {
             barrier(s, s.flow.Get(), read, rt);
-            if (discard_targets) cmd->DiscardResource(s.flow.Get(), nullptr);
+            if (discard_targets && !(use_render_pass && s.list4)) cmd->DiscardResource(s.flow.Get(), nullptr);
             draw(1, flow_w, flow_h, 2, pose);
-            barrier(s, s.flow.Get(), rt, read);
+            D3D12_RESOURCE_BARRIER fb[2]{
+                tr_bar(s.flow.Get(), rt, read),
+                tr_bar(back.Get(), present, outputState),
+            };
+            cmd->ResourceBarrier(2, fb);
             pose.regional |= 4;
+        } else {
+            barrier(s, back.Get(), present, outputState);
         }
-        const auto outputState=blit ? D3D12_RESOURCE_STATE_COPY_DEST : rt;
-        barrier(s, back.Get(), present, outputState);
         if (blit) {
             // COMMON promotes to COPY_SOURCE and decays at Execute. The
             // opaque chain ignores alpha. Keep the exact WGC client crop.
@@ -1795,7 +1945,7 @@ struct Dx12Hybrid {
                     if (final_stats) ++final_stats->specialized;
                 } else if (final_stats) ++final_stats->standard;
             }
-            if (discard_targets) cmd->DiscardResource(back.Get(), nullptr);
+            if (discard_targets && !(use_render_pass && s.list4)) cmd->DiscardResource(back.Get(), nullptr);
 #ifdef HEXEN_DX12_REPLAY
             if(time_real) cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
 #endif
