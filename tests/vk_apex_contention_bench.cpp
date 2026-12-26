@@ -6,6 +6,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include "vulkan_apex.hpp"
+#include "vk_contention_policy.hpp"
 #include "third_party/json.hpp"
 #include <d3d11_4.h>
 #include <wrl/client.h>
@@ -69,6 +70,7 @@ struct Opts {
     int lane = 2;
     bool single_submit = false;
     bool dyn_single = false;
+    bool adaptive_policy = false;
     bool compact_gmem = true;
     bool high_prio = false;
     bool ion_lift = true;
@@ -112,6 +114,7 @@ int main(int argc, char** argv) try {
         else if (a == "--lane") o.lane = std::atoi(need().c_str());
         else if (a == "--single-submit") o.single_submit = std::atoi(need().c_str()) != 0;
         else if (a == "--dyn-single") o.dyn_single = std::atoi(need().c_str()) != 0;
+        else if (a == "--adaptive-policy") o.adaptive_policy = std::atoi(need().c_str()) != 0;
         else if (a == "--compact-gmem") o.compact_gmem = std::atoi(need().c_str()) != 0;
         else if (a == "--high-prio") o.high_prio = std::atoi(need().c_str()) != 0;
         else if (a == "--ion-lift") o.ion_lift = std::atoi(need().c_str()) != 0;
@@ -308,6 +311,14 @@ int main(int argc, char** argv) try {
     uint64_t lateFrames = 0;
     const int totalIters = o.warmup + o.iters;
 
+    hexen::vk_contention::Policy contPolicy;
+    {
+        hexen::vk_contention::Config ccfg{};
+        ccfg.allow_dynamic_single_submit = !o.single_submit;
+        contPolicy.configure(ccfg);
+    }
+    uint64_t adaptiveOffloadFrames = 0;
+
     for (int i = 0; i < totalIters; ++i) {
         if (o.pace_ms > 0.0) {
             const double now = qpc_ms();
@@ -321,7 +332,19 @@ int main(int argc, char** argv) try {
         }
         if (i == o.warmup) steadyT0 = qpc_ms();
         const double t0 = qpc_ms();
-        if (ionConfigured) {
+        bool offloadIon = false;
+        if (o.adaptive_policy) {
+            const double svc = vk->last_proxy_service_ms();
+            const bool wasSingle = vk->dynamic_single_submit_active();
+            const double gpuEst = wasSingle ? vk->last_real_draw_gpu_ms() : (0.20 + vk->last_ion_lift_gpu_ms());
+            const auto dec = (svc > 0.0)
+                ? contPolicy.observe(svc, gpuEst, o.single_submit)
+                : contPolicy.current(o.single_submit);
+            vk->set_dynamic_single_submit(dec.use_single_submit);
+            offloadIon = dec.offload_ion_lift;
+            if (offloadIon) ++adaptiveOffloadFrames;
+        }
+        if (ionConfigured && !offloadIon) {
             vk->arm_ion_slot(i % 3, 1.0f / f.white, 0.0f, 1.0f, 1.0f, false);
         }
         vk->capture(srcRing[size_t(i % 3)].Get(), 0, 0, nullptr, {});
@@ -404,6 +427,15 @@ int main(int argc, char** argv) try {
         {"step_gpu_p50_ms", pct(dstats.flowStepGpuMs, 0.50)},
         {"upload_cpu_p50_ms", pct(uMs, 0.50)},
         {"submit_cpu_p50_ms", pct(sMs, 0.50)},
+        {"adaptive_policy", o.adaptive_policy},
+        {"adaptive_offload_frames", adaptiveOffloadFrames},
+        {"adaptive_tier_end", int(contPolicy.tier())},
+        {"adaptive_frames_t0", contPolicy.stats().frames_tier0},
+        {"adaptive_frames_t1", contPolicy.stats().frames_tier1},
+        {"adaptive_frames_t2", contPolicy.stats().frames_tier2},
+        {"adaptive_up", contPolicy.stats().transitions_up},
+        {"adaptive_down", contPolicy.stats().transitions_down},
+        {"adaptive_peak_wait_ewma_ms", contPolicy.stats().peak_wait_ewma_ms},
     };
     if (paceTimer) CloseHandle(paceTimer);
     CloseHandle(wakeEv);

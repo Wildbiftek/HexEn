@@ -51,6 +51,7 @@
 #include "gpu_antiflicker.hpp"
 #include "flow_steps.hpp"
 #include "vk_slipstream.hpp"
+#include "vk_contention_policy.hpp"
 #ifdef HEXEN_VK_APEX
 #include "vulkan_apex.hpp"
 #endif
@@ -3199,6 +3200,8 @@ struct OverlayState {
     std::atomic<bool> flow_catchup{true};     // Step 5: Vulkan GPU measured +-2 catch-up (default on for Vulkan)
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     std::atomic<bool> vk_framewarp{false}; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
+    std::atomic<bool> vk_adaptive_contention{false}; // Opt-in two-tier Node-0 contention offload & dynamic single-submit (off by default)
+    std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
     std::atomic<bool> legacy_hud{false};      // Thin-stroke + HDR linear-contrast text-only HUD Guard on by default (--legacy-bright to opt out)
@@ -5137,6 +5140,7 @@ struct DisplayAlignment {
     bool flow_catchup = true;
     bool vk_base_tier = false;
     bool vk_framewarp = false;
+    bool vk_adaptive_contention = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool flow_steps_gpu_used = false;
@@ -7464,6 +7468,7 @@ struct SessionTelemetry {
         std::vector<double> fill_gpu_ms;
         std::vector<double> real_service_ms;
     } vk_fw;
+    hexen::vk_contention::Stats vk_cont_stats{};
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -8070,6 +8075,18 @@ struct SessionTelemetry {
                 {"fill_gpu_ms_p95", percentile(vk_fw.fill_gpu_ms, 0.95)},
                 {"real_service_ms_p50", percentile(vk_fw.real_service_ms, 0.50)},
                 {"real_service_ms_p95", percentile(vk_fw.real_service_ms, 0.95)},
+            } : Json(nullptr)},
+            {"vk_adaptive_contention", st.vk_adaptive_contention.load()},
+            {"vk_high_priority_active", st.vk_high_priority_active.load()},
+            {"vk_contention_stats", st.vk_adaptive_contention.load() ? Json{
+                {"enabled", true},
+                {"samples", vk_cont_stats.samples},
+                {"frames_tier0", vk_cont_stats.frames_tier0},
+                {"frames_tier1", vk_cont_stats.frames_tier1},
+                {"frames_tier2", vk_cont_stats.frames_tier2},
+                {"transitions_up", vk_cont_stats.transitions_up},
+                {"transitions_down", vk_cont_stats.transitions_down},
+                {"peak_wait_ewma_ms", vk_cont_stats.peak_wait_ewma_ms},
             } : Json(nullptr)},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -9343,6 +9360,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     ~VkSlipState() { if (timer) CloseHandle(timer); }
                 } vk_slip;
+                hexen::vk_contention::Policy vk_cont_policy;
                 st.dx12_active=false;
                 st.hybrid_blocker=nullptr;
                 LiveHybrid::Shaders warm_shaders; // Only shader objects survive a focus loss.
@@ -11705,10 +11723,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_trial_cfg.vkFramewarp = vfw;
                                         }
                                         vk_slip.reset();
+                                        {
+                                            hexen::vk_contention::Config ccfg{};
+                                            ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
+                                            vk_cont_policy.configure(ccfg);
+                                        }
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
+                                        st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
                                         site_is_vk_init = false;
                                         vk->stopRequested = [&st]() { return st.stop.load(std::memory_order_acquire); };
                                         vk->stallCallback = [&st, ov_hwnd, &first_present_committed](bool hidden) {
@@ -12179,9 +12203,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                 } else {
 #ifdef HEXEN_VK_APEX
+                                    bool adaptive_offload_lift = false;
+                                    if (vk && st.vk_adaptive_contention.load(std::memory_order_relaxed)) {
+                                        const double svc = vk->last_proxy_service_ms();
+                                        const bool was_single = vk->dynamic_single_submit_active();
+                                        const double gpu_est = was_single
+                                            ? vk->last_real_draw_gpu_ms()
+                                            : (0.20 + vk->last_ion_lift_gpu_ms());
+                                        const auto dec = (svc > 0.0)
+                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy)
+                                            : vk_cont_policy.current(st.vk_trial.piggybackProxy);
+                                        vk->set_dynamic_single_submit(dec.use_single_submit);
+                                        adaptive_offload_lift = dec.offload_ion_lift;
+                                        sess_tel.vk_cont_stats = vk_cont_policy.stats();
+                                    }
                                     hexen::vk_ion::SlotToken armed_ion_tok{};
-                                    const int cur_ion_gidx = (vk && vk->ion_lift_active()) ? pipe.ion_ring_gidx_snapshot() : -1;
-                                    if (vk && vk->ion_lift_active() && cur_ion_gidx >= 0 &&
+                                    const int cur_ion_gidx = (!adaptive_offload_lift && vk && vk->ion_lift_active()) ? pipe.ion_ring_gidx_snapshot() : -1;
+                                    if (!adaptive_offload_lift && vk && vk->ion_lift_active() && cur_ion_gidx >= 0 &&
                                         hex.is_unified && cur_ion_gidx < int(engine.unified_engines.size())) {
                                         auto& lift_e = *engine.unified_engines[size_t(cur_ion_gidx)];
                                         const int wp_milli = std::clamp(st.live_wp_milli.load(std::memory_order_relaxed), 700, 1500);
@@ -23081,6 +23119,7 @@ int wmain(int argc, wchar_t** argv) {
     bool flow_catchup = true;
     bool vk_base_tier = false;
     bool vk_framewarp = false;
+    bool vk_adaptive_contention = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool partition_cut_abort = true;
@@ -23371,6 +23410,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-base-tier") vk_base_tier = false;
             else if (arg == L"--vk-framewarp") vk_framewarp = true;
             else if (arg == L"--no-vk-framewarp") vk_framewarp = false;
+            else if (arg == L"--vk-adaptive-contention") vk_adaptive_contention = true;
+            else if (arg == L"--no-vk-adaptive-contention") vk_adaptive_contention = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
             else if (arg == L"--no-legacy-bright") { legacy_bright = false; legacy_bright_explicit = false; }
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
@@ -24347,6 +24388,7 @@ int wmain(int argc, wchar_t** argv) {
         st.flow_catchup.store(flow_catchup);
         st.vk_base_tier.store(vk_base_tier);
         st.vk_framewarp.store(vk_framewarp);
+        st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
         st.legacy_hud.store(legacy_bright);
