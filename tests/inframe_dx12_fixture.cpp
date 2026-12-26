@@ -208,11 +208,15 @@ void scalar_reconstruct(
         int uy = std::min(sy + qy, kGridH - 1);
         size_t off = (size_t(uy) * kGridW + size_t(ux)) * 4;
         float diff2 = 0.0f;
+        float pmax = 0.0f;
         for (int c = 0; c < 3; ++c) {
             float d = (native_p[c] - guides_f[off + c]) * 7.416198487f;
             diff2 += d * d;
+            pmax = std::max(pmax, std::max(native_p[c], guides_f[off + c]));
         }
-        float range = 1.0f / (1.0f + diff2);
+        float lden = 1.0f + 0.9f * std::max(0.0f, pmax - 0.25f);
+        float lden2 = lden * lden;
+        float range = lden2 / (lden2 + diff2);
         float spx = qx ? fx : (1.0f - fx);
         float spy = qy ? fy : (1.0f - fy);
         float wt = spx * spy * range;

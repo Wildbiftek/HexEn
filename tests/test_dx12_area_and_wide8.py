@@ -114,7 +114,7 @@ class Dx12AreaAndWide8Tests(unittest.TestCase):
         for anchor in (
             "float err=dot(abs(now-ref.rgb),float3(1,1,1));",
             "float3 diff=(nativeP-saved.rgb)*7.416198487;",
-            "float range=1/(1+dot(diff,diff));",
+            "float range=lden2/(lden2+dot(diff,diff));",
         ):
             self.assertEqual(lab_block.count(anchor), 1, f"Expected unique anchor: {anchor}")
 

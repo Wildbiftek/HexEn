@@ -265,14 +265,20 @@ static void scene() {
                         const int j =
                             3 * (std::min(int(gy) + r, gh - 1) * gw + std::min(int(gx) + c, gw - 1));
                         double weight = (1 - std::abs(gx - int(gx) - c)) * (1 - std::abs(gy - int(gy) - r));
-                        double d2 = 0;
+                        double d2 = 0, pmax = 0;
                         for (int k = 0; k < 3; ++k) {
                             proxy[k] += weight * 255 * s.proxy[j + k];
-                            double diff = src[i + 2 - k] / 255. - s.proxy[j + k];
+                            const double spv = src[i + 2 - k] / 255.;
+                            const double gpv = s.proxy[j + k];
+                            pmax = std::max(pmax, std::max(spv, gpv));
+                            double diff = spv - gpv;
                             d2 += diff * diff;
                         }
-                        if (jbu)
-                            weight /= 1 + 55 * d2;
+                        if (jbu) {
+                            const double lden = 1.0 + 0.9 * std::max(0.0, pmax - 0.25);
+                            const double lden2 = lden * lden;
+                            weight *= lden2 / (lden2 + 55.0 * d2);
+                        }
                         sum += weight;
                         for (int k = 0; k < 3; ++k)
                             edit[k] += weight * 255 * s.edit_grid[j + k];
@@ -2086,6 +2092,46 @@ static void check_text_only_hud_guard() {
     }
 }
 
+static void check_surface_lock_luminance_balance() {
+    constexpr int w = 64, h = 32, gw = 16, gh = 8;
+    Engine e(Engine::CompositorCanvasTag{}, gw, gh);
+    e.configure(w, h);
+    returnal_fast::ThreadPool pool(2);
+    overlay_extras::OverlayPostView pv{};
+    pv.surface_lock = 1; // Balanced
+    std::vector<float> edit(size_t(gw) * gh * 3, 0.16f); // +40.8 levels before range gating
+
+    auto run_case = [&](uint8_t base_v, float proxy_v) -> double {
+        std::vector<uint8_t> src(size_t(w) * h * 4, 255), dst(size_t(w) * h * 4, 255);
+        for (int i = 0; i < w * h; ++i) {
+            src[i * 4 + 0] = src[i * 4 + 1] = src[i * 4 + 2] = base_v;
+            src[i * 4 + 3] = 255;
+        }
+        std::vector<float> proxy(size_t(gw) * gh * 3, proxy_v);
+        e.compose_edit(edit, proxy, src.data(), w * 4, dst.data(), w * 4,
+                       255.f, 1.0f, true, 0, 0, pool, 0, &pv, true);
+        double sum = 0.0;
+        for (int y = 4; y < h - 4; ++y)
+            for (int x = 8; x < w - 8; ++x)
+                sum += double(int(dst[(y * w + x) * 4 + 0]) - int(base_v));
+        return sum / double((h - 8) * (w - 16));
+    };
+
+    // 1. Dark band (<= 0.25): denom == 1.0 -> exact legacy range = 1 / (1 + 55 * 3 * 0.10^2) = 0.3774 -> conf = 0.3774 -> ~15.4 levels
+    const double d_dark = run_case(48, 48.0f / 255.0f - 0.10f);
+    check(std::fabs(d_dark - 15.4) <= 1.2, "Dark band <= 0.25 Surface Lock range changed unexpectedly");
+
+    // 2. Bright band (0.6875 = 175/255) with same 0.10 per-channel texture delta:
+    //    lden = 1 + 0.9*(0.6875-0.25) = 1.39375, lden^2 = 1.9425 -> range = 1.9425 / (1.9425 + 1.65) = 0.5407 -> ~22.1 levels (> d_dark + 5.0)
+    const double d_bright = run_case(175, 175.0f / 255.0f - 0.10f);
+    check(d_bright >= d_dark + 5.0 && std::fabs(d_bright - 22.1) <= 1.2,
+          "Bright band Surface Lock did not soften texture attenuation as expected");
+
+    // 3. True color mismatch in bright band (||Delta|| = 0.45 -> 0.26/ch): still strongly rejected (range <= 0.205 -> <= 9.5 levels)
+    const double d_reject = run_case(200, 200.0f / 255.0f - 0.26f);
+    check(d_reject <= 9.5, "Bright band Surface Lock failed to reject true color mismatch");
+}
+
 int main(int argc, char **argv) {
 
     try {
@@ -2114,6 +2160,7 @@ int main(int argc, char **argv) {
         async_640_pan_and_twoband_checks();
         check_pyramid_recycled_buffer_384();
         check_text_only_hud_guard();
+        check_surface_lock_luminance_balance();
         if (argc==2 && std::string(argv[1])=="--image") {
             image_benchmark();
             return 0;

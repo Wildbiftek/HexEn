@@ -45,8 +45,12 @@ void main() {
     float total=0., best=0.;
     for(int i=0;i<4;++i) {
         ivec2 q=ivec2(i&1,i>>1), uv=min(ivec2(c)+q,grid-1);
-        vec3 diff=(nativeP-readGuide(uv))*7.416198487;
-        float range=1./(1.+dot(diff,diff));
+        vec3 gcol=readGuide(uv);
+        vec3 diff=(nativeP-gcol)*7.416198487;
+        float pmax=max(max(max(nativeP.x,nativeP.y),nativeP.z),max(max(gcol.x,gcol.y),gcol.z));
+        float lden=1.+0.9*max(0.,pmax-0.25);
+        float lden2=lden*lden;
+        float range=lden2/(lden2+dot(diff,diff));
         vec2 spatial=mix(1.-f,f,vec2(q));
         float weight=range*spatial.x*spatial.y;
         sum+=readEdit(uv)*weight;

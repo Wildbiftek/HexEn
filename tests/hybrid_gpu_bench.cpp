@@ -143,7 +143,9 @@ float4 reconstruct(int2 p) {
         int3 uv=int3(min(start+q,grid-1),0);
         float4 saved=guides.Load(uv);
         float3 diff=(nativeP-saved.rgb)*7.416198487;
-        float range=1/(1+dot(diff,diff));
+        float lden=1+0.9*max(0,max(max(max(nativeP.x,nativeP.y),nativeP.z),max(max(saved.x,saved.y),saved.z))-0.25);
+        float lden2=lden*lden;
+        float range=lden2/(lden2+dot(diff,diff));
         float2 spatial=lerp(1-fracXY,fracXY,float2(q));
 #ifdef HEXEN_LIVE
         // Rejected taps must have no influence on range, hue or normalization.
@@ -283,7 +285,10 @@ float4 reconstruct(int2 p) {
         int3 uv=int3(min(start+q,grid-1),0);
         min16float4 saved=min16float4(guides.Load(uv));
         min16float3 diff=(nativeP-saved.rgb)*min16float(7.416198487);
-        min16float range=min16float(1)/(min16float(1)+dot(diff,diff));
+        min16float pmax=max(max(max(nativeP.x,nativeP.y),nativeP.z),max(max(saved.x,saved.y),saved.z));
+        min16float lden=min16float(1)+min16float(0.9)*max(min16float(0),pmax-min16float(0.25));
+        min16float lden2=lden*lden;
+        min16float range=lden2/(lden2+dot(diff,diff));
         float2 spatial=lerp(1-fracXY,fracXY,float2(q));
         float sp=spatial.x*spatial.y;
 #ifdef HEXEN_LIVE

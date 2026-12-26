@@ -3015,6 +3015,9 @@ public:
                 const __fp16* fx0_ptr = xfr0h_p;
                 const uint8x8_t v_alpha = vdup_n_u8(255);
                 const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+                const float16x8_t v_lzero = vdupq_n_f16((__fp16)0.0f);
+                const float16x8_t v_lthr = vdupq_n_f16((__fp16)1.8540496f);   // 0.25 * sqrt(55)
+                const float16x8_t v_lslp = vdupq_n_f16((__fp16)0.12135597f);  // 0.9 / sqrt(55)
                 const float16x8_t v_sqrtkj = vdupq_n_f16((__fp16)0.02908872f);
                 const float16x8_t v_c35 = vdupq_n_f16((__fp16)3.5f);
                 const float16x8_t v_eps = vdupq_n_f16((__fp16)1e-4f);
@@ -3083,16 +3086,23 @@ public:
                         float16x8_t sbs = vmulq_f16(sb, v_sqrtkj);
                         float16x8_t sgs = vmulq_f16(sg, v_sqrtkj);
                         float16x8_t srs = vmulq_f16(sr, v_sqrtkj);
+                        float16x8_t pmax_s = vmaxq_f16(vmaxq_f16(sbs, sgs), srs);
 
                         float16x8_t v_fx = vld1q_f16(fx_ptr + x);
                         float16x8_t v_fx0 = vld1q_f16(fx0_ptr + x);
 
                         auto range8 = [&](const __fp16* pb, const __fp16* pg, const __fp16* pr) {
-                            float16x8_t db = vsubq_f16(sbs, vld1q_f16(pb + x));
-                            float16x8_t dg = vsubq_f16(sgs, vld1q_f16(pg + x));
-                            float16x8_t dr = vsubq_f16(srs, vld1q_f16(pr + x));
-                            float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(v_one, db, db), dg, dg), dr, dr);
-                            return fast_rcp_f16(denom);
+                            float16x8_t vpb = vld1q_f16(pb + x);
+                            float16x8_t vpg = vld1q_f16(pg + x);
+                            float16x8_t vpr = vld1q_f16(pr + x);
+                            float16x8_t db = vsubq_f16(sbs, vpb);
+                            float16x8_t dg = vsubq_f16(sgs, vpg);
+                            float16x8_t dr = vsubq_f16(srs, vpr);
+                            float16x8_t pmax = vmaxq_f16(pmax_s, vmaxq_f16(vmaxq_f16(vpb, vpg), vpr));
+                            float16x8_t lden = vfmaq_f16(v_one, vmaxq_f16(v_lzero, vsubq_f16(pmax, v_lthr)), v_lslp);
+                            float16x8_t lden2 = vmulq_f16(lden, lden);
+                            float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(lden2, db, db), dg, dg), dr, dr);
+                            return vmulq_f16(lden2, fast_rcp_f16(denom));
                         };
                         float16x8_t r00 = range8(c0.lb.data(), c0.lg.data(), c0.lr.data());
                         float16x8_t r01 = range8(c0.hb.data(), c0.hg.data(), c0.hr.data());
@@ -3172,10 +3182,14 @@ public:
                         const int i = x * 4;
                         const float sb = float(sp[i + 0]), sg = float(sp[i + 1]), sr = float(sp[i + 2]);
                         const float sbs = sb * 0.02908872f, sgs = sg * 0.02908872f, srs = sr * 0.02908872f;
+                        const float pmax_s = std::max(sbs, std::max(sgs, srs));
                         const float fx = xfr_p[x], fx0 = 1.0f - fx;
                         auto rf = [&](float pb, float pg, float pr) {
                             const float db = sbs - pb, dg = sgs - pg, dr = srs - pr;
-                            return 1.0f / (1.0f + db * db + dg * dg + dr * dr);
+                            const float pmax = std::max(pmax_s, std::max(pb, std::max(pg, pr)));
+                            const float lden = 1.0f + 0.12135597f * std::max(0.0f, pmax - 1.8540496f);
+                            const float lden2 = lden * lden;
+                            return lden2 / (lden2 + db * db + dg * dg + dr * dr);
                         };
                         const float r00 = rf(float(c0.lb[x]), float(c0.lg[x]), float(c0.lr[x]));
                         const float r01 = rf(float(c0.hb[x]), float(c0.hg[x]), float(c0.hr[x]));
@@ -3875,6 +3889,9 @@ public:
                 const __fp16* fx_ptr = xfrh_p;
                 const __fp16* fx0_ptr = xfr0h_p;
                 const float16x8_t v_kproxy = vdupq_n_f16((__fp16)kProxyScale);
+                const float16x8_t v_lzero = vdupq_n_f16((__fp16)0.0f);
+                const float16x8_t v_lthr = vdupq_n_f16((__fp16)(0.25f * kProxyScale));
+                const float16x8_t v_lslp = vdupq_n_f16((__fp16)(0.9f / kProxyScale));
                 const float16x8_t v_c35 = vdupq_n_f16((__fp16)3.5f);
                 const float16x8_t v_eps = vdupq_n_f16((__fp16)1e-4f);
                 const bool cont_floor = anti_flicker_temporal_ && !async_two_band;
@@ -3936,16 +3953,23 @@ public:
                         const float16x8_t srs = vmulq_f16(pr01, v_kproxy);
                         const float16x8_t sgs = vmulq_f16(pg01, v_kproxy);
                         const float16x8_t sbs = vmulq_f16(pb01, v_kproxy);
+                        const float16x8_t pmax_s = vmaxq_f16(vmaxq_f16(sbs, sgs), srs);
 
                         const float16x8_t v_fx  = vld1q_f16(fx_ptr + x);
                         const float16x8_t v_fx0 = vld1q_f16(fx0_ptr + x);
 
                         auto range8 = [&](const __fp16* pb, const __fp16* pg, const __fp16* pr) {
-                            const float16x8_t db = vsubq_f16(sbs, vld1q_f16(pb + x));
-                            const float16x8_t dg = vsubq_f16(sgs, vld1q_f16(pg + x));
-                            const float16x8_t dr = vsubq_f16(srs, vld1q_f16(pr + x));
-                            const float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(v_one, db, db), dg, dg), dr, dr);
-                            return fast_rcp_f16(denom);
+                            const float16x8_t vpb = vld1q_f16(pb + x);
+                            const float16x8_t vpg = vld1q_f16(pg + x);
+                            const float16x8_t vpr = vld1q_f16(pr + x);
+                            const float16x8_t db = vsubq_f16(sbs, vpb);
+                            const float16x8_t dg = vsubq_f16(sgs, vpg);
+                            const float16x8_t dr = vsubq_f16(srs, vpr);
+                            const float16x8_t pmax = vmaxq_f16(pmax_s, vmaxq_f16(vmaxq_f16(vpb, vpg), vpr));
+                            const float16x8_t lden = vfmaq_f16(v_one, vmaxq_f16(v_lzero, vsubq_f16(pmax, v_lthr)), v_lslp);
+                            const float16x8_t lden2 = vmulq_f16(lden, lden);
+                            const float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(lden2, db, db), dg, dg), dr, dr);
+                            return vmulq_f16(lden2, fast_rcp_f16(denom));
                         };
                         const float16x8_t r00 = range8(c0.lb.data(), c0.lg.data(), c0.lr.data());
                         const float16x8_t r01 = range8(c0.hb.data(), c0.hg.data(), c0.hr.data());
@@ -4032,10 +4056,14 @@ public:
                         const float pg01 = hexen_hdr::scrgb_to_perceptual_01(Lg, iws);
                         const float pb01 = hexen_hdr::scrgb_to_perceptual_01(Lb, iws);
                         const float srs = pr01 * kProxyScale, sgs = pg01 * kProxyScale, sbs = pb01 * kProxyScale;
+                        const float pmax_s = std::max(sbs, std::max(sgs, srs));
                         const float fx = xfr_p[x], fx0 = 1.0f - fx;
                         auto rf = [&](float pb, float pg, float pr) {
                             const float db = sbs - pb, dg = sgs - pg, dr = srs - pr;
-                            return 1.0f / (1.0f + db * db + dg * dg + dr * dr);
+                            const float pmax = std::max(pmax_s, std::max(pb, std::max(pg, pr)));
+                            const float lden = 1.0f + (0.9f / kProxyScale) * std::max(0.0f, pmax - 0.25f * kProxyScale);
+                            const float lden2 = lden * lden;
+                            return lden2 / (lden2 + db * db + dg * dg + dr * dr);
                         };
                         const float r00 = rf(float(c0.lb[x]), float(c0.lg[x]), float(c0.lr[x]));
                         const float r01 = rf(float(c0.hb[x]), float(c0.hg[x]), float(c0.hr[x]));

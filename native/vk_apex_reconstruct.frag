@@ -118,7 +118,11 @@ void main() {
         ivec2 uv = min(start + q, grid - 1);
         f16vec4 saved = f16vec4(texelFetch(tiledGuide, uv, 0));
         f16vec3 diff = (nativeP16 - saved.rgb) * 7.4161985hf;
-        float16_t range = 1.0hf / (1.0hf + dot(diff, diff));
+        float16_t pmax = max(max(max(nativeP16.x, nativeP16.y), nativeP16.z),
+                             max(max(saved.x, saved.y), saved.z));
+        float16_t lden = 1.0hf + 0.9hf * max(0.0hf, pmax - 0.25hf);
+        float16_t lden2 = lden * lden;
+        float16_t range = lden2 / (lden2 + dot(diff, diff));
         f16vec2 sp = mix(f16vec2(1.0hf) - fracXY, fracXY, f16vec2(q));
         if ((pc.regional & 1) != 0 && saved.a < 0.5hf) continue;
         f16vec3 md = abs(now16 - saved.rgb);

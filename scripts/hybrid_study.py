@@ -100,8 +100,8 @@ def dxc_variants(dxc, folder):
             "half3 err3=abs(half3(now)-half3(ref.rgb)); float err=float(dot(err3,half3(1,1,1)));",
         "float3 diff=(nativeP-saved.rgb)*7.416198487;":
             "half3 diff=(half3(nativeP)-half3(saved.rgb))*half(7.416198487);",
-        "float range=1/(1+dot(diff,diff));":
-            "float range=1/(1+float(dot(diff,diff)));",
+        "float range=lden2/(lden2+dot(diff,diff));":
+            "float range=lden2/(lden2+float(dot(diff,diff)));",
     }
     hashes={"dxc":hashlib.sha256(dxc.read_bytes()).hexdigest()}
     for arm in ("dxc32","dxc16","dxc-final"):

@@ -622,7 +622,9 @@ float4 reconstruct(int2 p) {
 #endif
 #endif
         float3 diff=(nativeP-saved.rgb)*7.416198487;
-        float range=1/(1+dot(diff,diff));
+        float lden=1+0.9*max(0,max(max(max(nativeP.x,nativeP.y),nativeP.z),max(max(saved.x,saved.y),saved.z))-0.25);
+        float lden2=lden*lden;
+        float range=lden2/(lden2+dot(diff,diff));
         float2 spatial=lerp(1-fracXY,fracXY,float2(q));
 #if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
         // Rejected taps must have no influence on range, hue or normalization.
