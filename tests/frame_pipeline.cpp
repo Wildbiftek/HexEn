@@ -200,10 +200,59 @@ static void check_matched_sync_blocker() {
         g.vk_available = true;
         g.tested_hardware = false;
         g.dx12_failed = true;
+        assert(matched_sync_prefers_vk(g));
         assert(matched_sync_blocker(g) == nullptr);
         g.hdr = false;
         g.allow_sdr = true;
         assert(matched_sync_blocker(g) == nullptr);
+    }
+    // Auto + Sync (--auto-vk-sync) gating and Vulkan -> DX12 -> CPU cascade:
+    {
+        // Default (auto_vk_sync=false): Auto stays on DX12 Sync even when Vulkan is available.
+        MatchedSyncGate g = eligible();
+        g.output = Output::Auto;
+        g.vk_available = true;
+        g.auto_vk_sync = false;
+        assert(!matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr);
+
+        // Opt-in --auto-vk-sync on verified X2 whitelist -> selects Vulkan Sync (even if DX12 previously failed).
+        g.auto_vk_sync = true;
+        assert(matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr);
+        g.dx12_failed = true;
+        assert(matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr);
+
+        // Unverified driver WITHOUT cached --verify-vk-sync pass -> NEVER selects Vulkan Sync!
+        g.dx12_failed = false;
+        g.tested_hardware = false;
+        g.vk_sync_verified = false;
+        assert(!matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) != nullptr);
+
+        // Unverified driver WITH cached --verify-vk-sync pass -> selects Vulkan Sync!
+        g.vk_sync_verified = true;
+        assert(matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr);
+
+        // Cascade: Vulkan fault (vk_failed=true) on Auto + Sync MUST cascade to DX12 Sync (never skip DX12!).
+        g = eligible();
+        g.output = Output::Auto;
+        g.auto_vk_sync = true;
+        g.vk_available = true;
+        g.tested_hardware = true;
+        assert(matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr);
+        g.vk_failed = true;
+        assert(!matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr); // DX12 Sync takes over cleanly!
+
+        // Second fault (dx12_failed=true after vk_failed=true) cascades cleanly to CPU Sync.
+        g.dx12_failed = true;
+        assert(!matched_sync_prefers_vk(g));
+        const char* cpu_reason = matched_sync_blocker(g);
+        assert(cpu_reason != nullptr && std::string_view(cpu_reason).find("DX12 failed") != std::string_view::npos);
     }
     check_blocked([](MatchedSyncGate& g) { g.sync_frame_gen = true; }, "Frame Gen");
     check_blocked([](MatchedSyncGate& g) { g.target_window = false; }, "Window WGC");

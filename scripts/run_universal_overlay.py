@@ -885,6 +885,8 @@ def main() -> int:
                     help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in Zero-Copy GPU->Hexagon ION lift inside Vulkan 1.4 Matched Sync (default: off)")
+    ap.add_argument("--auto-vk-sync", action=argparse.BooleanOptionalAction, default=None,
+                    help="Opt-in Auto+Sync selection of Vulkan 1.4 Matched Sync with Vulkan->DX12->CPU cascade (default: off)")
     ap.add_argument("--dx12-compute-flow", action=argparse.BooleanOptionalAction, default=None,
                     help="Run DX12 Overlap residual motion flow in compute (csFlow) instead of graphics RTV pass (default: on)")
     ap.add_argument("--dx12-render-pass", action=argparse.BooleanOptionalAction, default=None,
@@ -1369,6 +1371,8 @@ def main() -> int:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
     if args.vk_sync_ion_lift is not None:
         cmd.append("--vk-sync-ion-lift" if args.vk_sync_ion_lift else "--no-vk-sync-ion-lift")
+    if args.auto_vk_sync is not None:
+        cmd.append("--auto-vk-sync" if args.auto_vk_sync else "--no-auto-vk-sync")
     if args.dx12_compute_flow is not None:
         cmd.append("--dx12-compute-flow" if args.dx12_compute_flow else "--no-dx12-compute-flow")
     if args.dx12_render_pass is not None:

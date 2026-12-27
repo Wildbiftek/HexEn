@@ -195,6 +195,8 @@ struct MatchedSyncGate {
     bool dx12_failed = false;
     bool vk_available = false;
     bool vk_failed = false;
+    bool auto_vk_sync = false;
+    bool vk_sync_verified = false;
     Output output = Output::Auto;
     bool enabled = true;
     bool sync_frame_gen = false;
@@ -218,18 +220,30 @@ struct MatchedSyncGate {
     int passes = 1;
 };
 
+inline constexpr bool matched_sync_prefers_vk(const MatchedSyncGate& g) {
+    if (g.output == Output::Vulkan) {
+        return g.vk_available && !g.vk_failed;
+    }
+    if (g.output == Output::Auto && g.auto_vk_sync) {
+        return g.vk_available && !g.vk_failed && (g.tested_hardware || g.vk_sync_verified);
+    }
+    return false;
+}
+
 inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
     if (!g.enabled)
         return "Effect is off";
     if (!g.sync_player)
         return "Matched Sync disabled for this session";
     const bool wants_vk = (g.output == Output::Vulkan);
+    const bool auto_vk = (g.output == Output::Auto && g.auto_vk_sync &&
+                          g.vk_available && !g.vk_failed && (g.tested_hardware || g.vk_sync_verified));
     if (wants_vk) {
         if (!g.vk_available)
             return "Vulkan 1.4 Apex unavailable on this GPU/driver";
         if (g.vk_failed)
             return "Vulkan failed; using CPU Sync (or reset renderer)";
-    } else {
+    } else if (!auto_vk) {
         if (!g.tested_hardware) {
             if (g.selfcheck_enabled) {
                 if (g.selfcheck_checked && !g.selfcheck_passed)

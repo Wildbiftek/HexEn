@@ -3460,6 +3460,8 @@ struct OverlayState {
     std::atomic<bool> vk_active{false};
     std::atomic<bool> vk_ion_active{false};
     std::atomic<bool> vk_sync_ion_lift{false}; // Opt-in GPU->HTP ION lift in Vulkan Sync (default OFF: +3 ms DCVS map cost on serial Sync critical path)
+    std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
+    std::map<std::string, bool> vk_sync_selfcheck_cache;
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
     // Literal strings only. The UI reads this without taking the capture lock.
@@ -3860,6 +3862,7 @@ void save_overlay_prefs(OverlayState& st) {
             }
         }
         Json selfcheck_j = Json::object();
+        Json vk_sync_sc_j = Json::object();
         {
             std::lock_guard<std::mutex> g(st.lock);
             for (const auto& sc : st.selfcheck_cache.entries) {
@@ -3870,6 +3873,9 @@ void save_overlay_prefs(OverlayState& st) {
                     {"checked_utc", sc.second.checked_utc},
                     {"detail", sc.second.detail},
                 };
+            }
+            for (const auto& vsc : st.vk_sync_selfcheck_cache) {
+                vk_sync_sc_j[vsc.first] = vsc.second;
             }
         }
         fs::create_directories(st.prefs_path.parent_path());
@@ -3906,6 +3912,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"neural_history", st.history.to_json()},
             {"auto_preset", st.auto_preset.load(std::memory_order_relaxed)},
             {"sync_selfcheck_cache", selfcheck_j},
+            {"vk_sync_selfcheck_cache", vk_sync_sc_j},
             {"app_profiles", profiles_j},
         };
         std::ofstream f(st.prefs_path);
@@ -5319,6 +5326,7 @@ struct DisplayAlignment {
     bool vk_framewarp = false;
     bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
+    bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool flow_steps_gpu_used = false;
@@ -8276,6 +8284,7 @@ struct SessionTelemetry {
             } : Json(nullptr)},
             {"vk_adaptive_contention", st.vk_adaptive_contention.load()},
             {"vk_sync_ion_lift", st.vk_sync_ion_lift.load()},
+            {"auto_vk_sync", st.auto_vk_sync.load()},
             {"vk_high_priority_active", st.vk_high_priority_active.load()},
             {"vk_contention_stats", st.vk_adaptive_contention.load() ? Json{
                 {"enabled", true},
@@ -9515,7 +9524,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hr_check(dxgi_dev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency(1)");
 
                 WgcCapture wgc;
-                const bool want_vk_3buf = st.vk_zero && (st.vk_requested || st.output.load() == hexen::Output::Vulkan);
+                const auto wants_vk_3buf = [&]() {
+                    return st.vk_zero && (st.vk_requested || st.output.load() == hexen::Output::Vulkan ||
+                        (st.output.load() == hexen::Output::Auto && st.sync_mode.load() &&
+                         st.auto_vk_sync.load() && !st.vk_failed.load()));
+                };
+                const bool want_vk_3buf = wants_vk_3buf();
                 wgc.buffers=(player_route || (st.sync_overlap && matched_route) || want_vk_3buf) ? 3 : st.wgc_buffers;
                 wgc.trace=st.readback_trace || st.capture_clock;
                 wgc.attach_device(device.Get());
@@ -10156,7 +10170,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         !wants_stall() || st.dx12_failed)) request_overlap=false;
                     if(player_route && (!st.sync_mode || !st.enabled || st.monitor_mode || !hexen::wants_opaque(st.output.load()) ||
                         st.output==hexen::Output::Dx11 || st.output==hexen::Output::Vulkan || st.dx12_failed || sync_interpolate)) request_match=false;
-                    const bool want_vk_3buf_now = st.vk_zero && (st.vk_requested || st.output.load() == hexen::Output::Vulkan);
+                    const bool want_vk_3buf_now = wants_vk_3buf();
                     if (player_route!=request_match || overlap!=request_overlap || readback.stall!=wants_stall() ||
                         sync_interpolate!=wants_midpoints() || want_vk_3buf_now!=want_vk_3buf) {
                         // Frame-latency flags are fixed at swap-chain creation.
@@ -11716,6 +11730,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                             }
                             const bool sync_selfcheck_ok = !tested_x2 && st.sync_selfcheck && selfcheck_checked_cur && selfcheck_passed_cur;
+                            bool vk_sync_verified_cur = false;
+                            if (st.auto_vk_sync.load(std::memory_order_relaxed) && !tested_x2) {
+                                const uint32_t htp_a = model ? model->hex.detected_htp_arch : 0u;
+                                const std::string vk_sc_key = hexen::vk_check::make_vk_selfcheck_key(
+                                    gpu_driver, selfcheck_build_id, htp_a);
+                                std::lock_guard<std::mutex> lk(st.lock);
+                                const auto it = st.vk_sync_selfcheck_cache.find(vk_sc_key);
+                                if (it != st.vk_sync_selfcheck_cache.end() && it->second) {
+                                    vk_sync_verified_cur = true;
+                                }
+                            }
                             hexen::pipeline::MatchedSyncGate sync_gate{};
                             sync_gate.sync_player = st.sync_player;
                             sync_gate.tested_hardware = tested_x2;
@@ -11725,6 +11750,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sync_gate.dx12_failed = st.dx12_failed.load(std::memory_order_relaxed);
                             sync_gate.vk_available = st.vk_apex_available.load(std::memory_order_relaxed);
                             sync_gate.vk_failed = st.vk_failed.load(std::memory_order_relaxed);
+                            sync_gate.auto_vk_sync = st.auto_vk_sync.load(std::memory_order_relaxed);
+                            sync_gate.vk_sync_verified = vk_sync_verified_cur;
                             sync_gate.output = policy;
                             sync_gate.enabled = st.enabled.load(std::memory_order_relaxed);
                             sync_gate.sync_frame_gen = sync_interpolate;
@@ -11748,9 +11775,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sync_gate.passes = requested_passes(false);
                             const char* sync_blocker = hexen::pipeline::matched_sync_blocker(sync_gate);
                             const bool probe_sync = st.sync_mode && (sync_blocker == nullptr);
-                            const bool want_vk_sync = probe_sync && (policy == hexen::Output::Vulkan) &&
-                                !st.vk_failed.load(std::memory_order_relaxed) &&
-                                st.vk_apex_available.load(std::memory_order_relaxed);
+                            const bool want_vk_sync = probe_sync && hexen::pipeline::matched_sync_prefers_vk(sync_gate);
                             const bool normal_output=st.enabled && (!st.sync_mode || sync_interpolate || matched_route || probe_sync) && !st.split_present &&
                                 !st.record_samples && !latch_still_mode && !st.legacy_async_copy;
                             DWORD affinity=0;
@@ -11762,12 +11787,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const auto eff_policy = hexen::resilience::effective_output_with_vk_fallback(
                                     policy, st.vk_failed.load(std::memory_order_relaxed));
                                 bool exact=hexen::exact_window(eff_policy,gpu_output,target_window,normal_output,
-                                    !st.present_mailbox && (readback.queue==2 || (eff_policy==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) || (readback.queue==1 &&
+                                    !st.present_mailbox && (readback.queue==2 || want_vk_sync || (eff_policy==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) || (readback.queue==1 &&
                                         direct_capture && (player_route || eff_policy==hexen::Output::Dx12) && !st.dx12_failed)),
                                     excluded,opaque_failed);
                                 const hexen::pipeline::Renderer route{eff_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
                                     gpu_output,exact,st.dx12_failed.load()};
-                                const bool use12=route.dx12() && !st.hybrid_check &&
+                                const bool use12=route.dx12() && !want_vk_sync && !st.hybrid_check &&
                                     (overlap || player_route || (eff_policy==hexen::Output::Dx12 && !st.release_overlap));
                                 const bool warp_fmt_ok =
                                     out_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
@@ -11956,7 +11981,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
                                     (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
                                 const bool vk_want_hdr = (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-                                const bool want_vk = (policy == hexen::Output::Vulkan || st.vk_requested) &&
+                                const bool want_vk = (policy == hexen::Output::Vulkan || st.vk_requested || want_vk_sync) &&
                                     st.vk_apex_available.load(std::memory_order_relaxed);
                                 const bool eligible = want_vk && !st.vk_failed.load(std::memory_order_relaxed) &&
                                     !use12 && !dx12 && (!st.sync_mode || want_vk_sync) && exact && excluded && gpu_output && vk_fmt_ok;
@@ -12217,7 +12242,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const hexen::pipeline::Renderer candidate{cand_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
                                     !unsupported && !hybrid_failed, excluded && !st.present_mailbox && !opaque_failed,
                                     st.dx12_failed.load()};
-                                request_overlap=candidate.overlap(st.release_overlap && wants_stall(),readback.queue);
+                                request_overlap=!st.sync_mode && !want_vk_sync && candidate.overlap(st.release_overlap && wants_stall(),readback.queue);
                                 request_match=probe_sync && candidate.dx12() && !want_vk_sync;
                                 if(probe_sync && !request_match && !want_vk_sync && !unsupported) {
                                     // Never run the asynchronous DX11 path for a Sync input.
@@ -15809,20 +15834,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (rec_vk) {
                         st.vk_ion_active.store(false, std::memory_order_relaxed);
                         st.opaque_active = false;
+                        const bool is_sync = st.sync_mode.load(std::memory_order_relaxed);
                         const bool can_dx12_fallback =
                             !st.dx12_failed.load(std::memory_order_relaxed) &&
                             st.allow_auto_output.load(std::memory_order_relaxed) &&
-                            st.release_overlap && wants_stall() &&
-                            !st.sync_mode.load(std::memory_order_relaxed) &&
                             !st.monitor_mode.load(std::memory_order_relaxed) &&
-                            st.native_mode.load(std::memory_order_relaxed);
+                            (is_sync
+                                ? (st.sync_player && st.output.load(std::memory_order_relaxed) == hexen::Output::Auto)
+                                : (st.release_overlap && wants_stall() && st.native_mode.load(std::memory_order_relaxed)));
                         const auto vdec = st.vk_recovery.handle_runtime_fault(
                             rec_ex.what(), is_npu_ex, site_is_vk_init, can_dx12_fallback, now_ms(), gen_now);
                         if (vdec.blame_vk) {
                             ++sess_tel.hybrid.vk_failed;
                             if (vdec.suspend_vk) st.vk_failed.store(true, std::memory_order_release);
-                            keep_overlap = vdec.use_dx12_fallback;
-                            request_overlap = vdec.use_dx12_fallback;
+                            keep_overlap = vdec.use_dx12_fallback && !is_sync;
+                            request_overlap = keep_overlap;
+                            if (is_sync && vdec.use_dx12_fallback) request_match = true;
                             st.overlap_active = false;
                         }
                         if (!vdec.toast_msg.empty()) st.set_toast(vdec.toast_msg, vdec.blame_vk ? 4000 : 3500);
@@ -23854,6 +23881,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_framewarp = false;
     bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
+    bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool partition_cut_abort = true;
@@ -24154,6 +24182,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-adaptive-contention") vk_adaptive_contention = false;
             else if (arg == L"--vk-sync-ion-lift") vk_sync_ion_lift = true;
             else if (arg == L"--no-vk-sync-ion-lift") vk_sync_ion_lift = false;
+            else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
+            else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
             else if (arg == L"--no-legacy-bright") { legacy_bright = false; legacy_bright_explicit = false; }
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
@@ -25170,6 +25200,11 @@ int wmain(int argc, wchar_t** argv) {
                         st.selfcheck_cache.entries[it.key()] = std::move(e);
                     }
                 }
+                if (pj.contains("vk_sync_selfcheck_cache") && pj["vk_sync_selfcheck_cache"].is_object()) {
+                    for (auto it = pj["vk_sync_selfcheck_cache"].begin(); it != pj["vk_sync_selfcheck_cache"].end(); ++it) {
+                        if (it.value().is_boolean()) st.vk_sync_selfcheck_cache[it.key()] = it.value().get<bool>();
+                    }
+                }
             } catch (...) {}
         }
 
@@ -25223,6 +25258,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_framewarp.store(vk_framewarp);
         st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.vk_sync_ion_lift.store(vk_sync_ion_lift);
+        st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
         st.legacy_hud.store(legacy_bright);
