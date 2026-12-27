@@ -7,7 +7,7 @@
 // while accurately distinguishing unloaded execution (~0.4-1.1 ms wait) from heavy WDDM
 // Node-0 3D game contention (~5-12 ms wait).
 //
-// Tiers (opt-in via --vk-adaptive-contention, OFF by default):
+// Tiers (default ON for Vulkan; --no-vk-adaptive-contention to opt out):
 //   Tier 0 (Light):
 //     Split Early-Proxy + GPU ION Lift (lowest NPU offer latency & lowest CPU usage).
 //   Tier 1 (OffloadLift):
@@ -16,6 +16,8 @@
 //   Tier 2 (SingleSubmitAndOffload):
 //     Collapse to zero-rebuild Dynamic Single-Submit (1 Node-0 submit/frame instead of 2) +
 //     Oryon CPU NEON lift (slashes saturated p95 service latency under 100% 3D contention).
+//     Gated to >= 40 FPS games (with 36 FPS exit hysteresis) so sub-40 FPS titles stay at
+//     Tier 1 and avoid the single-submit Age95 penalty seen at ~28 FPS.
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +39,9 @@ struct Config {
     double tier2_exit_wait_ms = 3.2;
     int enter_streak = 6;
     int exit_streak = 20;
+    double tier2_min_fps = 40.0;
+    double tier2_exit_fps = 36.0;
+    double fps_ewma_alpha = 0.20;
     bool allow_dynamic_single_submit = true;
 };
 
@@ -46,6 +51,7 @@ struct Decision {
     bool use_single_submit = false;
     double queue_wait_ewma_ms = 0.0;
     double last_queue_wait_ms = 0.0;
+    double game_fps_ewma = 0.0;
 };
 
 struct Stats {
@@ -55,6 +61,7 @@ struct Stats {
     uint64_t frames_tier2 = 0;
     uint64_t transitions_up = 0;
     uint64_t transitions_down = 0;
+    uint64_t tier2_fps_blocked = 0;
     double peak_wait_ewma_ms = 0.0;
 };
 
@@ -72,14 +79,18 @@ public:
     const Stats& stats() const { return stats_; }
     Tier tier() const { return tier_; }
     double ewma_wait_ms() const { return ewma_; }
+    double ewma_fps() const { return (dt_initialized_ && dt_ewma_ms_ > 0.0) ? (1000.0 / dt_ewma_ms_) : 0.0; }
 
     void reset() {
         tier_ = Tier::Light;
         ewma_ = 0.0;
         last_wait_ = 0.0;
         initialized_ = false;
+        dt_ewma_ms_ = 0.0;
+        dt_initialized_ = false;
         up_streak_ = 0;
         down_streak_ = 0;
+        low_fps_streak_ = 0;
     }
 
     void reset_all() {
@@ -95,12 +106,22 @@ public:
                               (cfg_.allow_dynamic_single_submit && tier_ >= Tier::SingleSubmitAndOffload);
         d.queue_wait_ewma_ms = ewma_;
         d.last_queue_wait_ms = last_wait_;
+        d.game_fps_ewma = ewma_fps();
         return d;
     }
 
-    // Observe one retired frame's wall service time and hardware GPU execution time.
+    // Observe one retired frame's wall service time, hardware GPU execution time, and optional game FPS.
+    // Smooths frame interval (dt_ms = 1000/game_fps) rather than instantaneous FPS so bursty WGC
+    // arrivals (e.g. alternating 8.3 ms / 50 ms = 34.3 FPS) never overestimate FPS via Jensen's inequality.
     // Ignores non-finite, non-positive, or >500 ms outlier samples (e.g., suspend/resume).
-    Decision observe(double service_ms, double gpu_exec_ms, bool static_single_submit = false) {
+    // Passing game_fps <= 0 leaves Tier-2 FPS gating unconstrained (for legacy/unit callers without FPS).
+    Decision observe(double service_ms, double gpu_exec_ms, bool static_single_submit = false, double game_fps = 0.0) {
+        if (std::isfinite(game_fps) && game_fps >= 2.0 && game_fps <= 2000.0) {
+            const double dt_ms = 1000.0 / game_fps;
+            const double falpha = std::clamp(cfg_.fps_ewma_alpha, 0.05, 1.0);
+            dt_ewma_ms_ = dt_initialized_ ? (falpha * dt_ms + (1.0 - falpha) * dt_ewma_ms_) : dt_ms;
+            dt_initialized_ = true;
+        }
         if (!std::isfinite(service_ms) || service_ms <= 0.0 || service_ms > 500.0) {
             return current(static_single_submit);
         }
@@ -118,15 +139,26 @@ public:
 
         const int enter_n = std::max(1, cfg_.enter_streak);
         const int exit_n = std::max(1, cfg_.exit_streak);
+        const double cur_fps = ewma_fps();
+        const bool fps_allows_tier2 = !dt_initialized_ || (cur_fps >= cfg_.tier2_min_fps);
+        const bool fps_below_exit = dt_initialized_ && (cur_fps < cfg_.tier2_exit_fps);
 
         if (tier_ == Tier::Light) {
             down_streak_ = 0;
+            low_fps_streak_ = 0;
             if (ewma_ >= cfg_.tier1_enter_wait_ms) {
                 ++up_streak_;
                 if (up_streak_ >= enter_n) {
-                    tier_ = (cfg_.allow_dynamic_single_submit && ewma_ >= cfg_.tier2_enter_wait_ms)
-                        ? Tier::SingleSubmitAndOffload
-                        : Tier::OffloadLift;
+                    if (cfg_.allow_dynamic_single_submit && ewma_ >= cfg_.tier2_enter_wait_ms) {
+                        if (fps_allows_tier2) {
+                            tier_ = Tier::SingleSubmitAndOffload;
+                        } else {
+                            tier_ = Tier::OffloadLift;
+                            ++stats_.tier2_fps_blocked;
+                        }
+                    } else {
+                        tier_ = Tier::OffloadLift;
+                    }
                     up_streak_ = 0;
                     ++stats_.transitions_up;
                 }
@@ -134,13 +166,20 @@ public:
                 up_streak_ = 0;
             }
         } else if (tier_ == Tier::OffloadLift) {
+            low_fps_streak_ = 0;
             if (cfg_.allow_dynamic_single_submit && ewma_ >= cfg_.tier2_enter_wait_ms) {
-                down_streak_ = 0;
-                ++up_streak_;
-                if (up_streak_ >= enter_n) {
-                    tier_ = Tier::SingleSubmitAndOffload;
+                if (fps_allows_tier2) {
+                    down_streak_ = 0;
+                    ++up_streak_;
+                    if (up_streak_ >= enter_n) {
+                        tier_ = Tier::SingleSubmitAndOffload;
+                        up_streak_ = 0;
+                        ++stats_.transitions_up;
+                    }
+                } else {
                     up_streak_ = 0;
-                    ++stats_.transitions_up;
+                    down_streak_ = 0;
+                    ++stats_.tier2_fps_blocked;
                 }
             } else if (ewma_ <= cfg_.tier1_exit_wait_ms) {
                 up_streak_ = 0;
@@ -156,7 +195,17 @@ public:
             }
         } else { // Tier::SingleSubmitAndOffload
             up_streak_ = 0;
-            if (ewma_ <= cfg_.tier2_exit_wait_ms) {
+            if (fps_below_exit) {
+                down_streak_ = 0;
+                ++low_fps_streak_;
+                if (low_fps_streak_ >= enter_n) {
+                    tier_ = Tier::OffloadLift;
+                    low_fps_streak_ = 0;
+                    ++stats_.transitions_down;
+                    ++stats_.tier2_fps_blocked;
+                }
+            } else if (ewma_ <= cfg_.tier2_exit_wait_ms) {
+                low_fps_streak_ = 0;
                 ++down_streak_;
                 if (down_streak_ >= exit_n) {
                     tier_ = (ewma_ <= cfg_.tier1_exit_wait_ms) ? Tier::Light : Tier::OffloadLift;
@@ -164,6 +213,7 @@ public:
                     ++stats_.transitions_down;
                 }
             } else {
+                low_fps_streak_ = 0;
                 down_streak_ = 0;
             }
         }
@@ -181,8 +231,11 @@ private:
     double ewma_ = 0.0;
     double last_wait_ = 0.0;
     bool initialized_ = false;
+    double dt_ewma_ms_ = 0.0;
+    bool dt_initialized_ = false;
     int up_streak_ = 0;
     int down_streak_ = 0;
+    int low_fps_streak_ = 0;
     Stats stats_{};
 };
 

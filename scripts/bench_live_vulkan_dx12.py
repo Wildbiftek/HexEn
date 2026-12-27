@@ -31,8 +31,8 @@ CONTENDED_ARMS: list[tuple[str, str, list[str]]] = [
     ("dx12_legacy", "dx12", ["--presentation", "dx12", "--no-framewarp", "--no-dx12-compute-flow", "--no-dx12-render-pass"]),
     ("dx12_opt", "dx12", ["--presentation", "dx12", "--no-framewarp"]),
     ("dx12_opt_dj", "dx12", ["--presentation", "dx12", "--no-framewarp", "--dx12-defer-join", "--dx12-host-grid"]),
-    ("vk_default", "vk", ["--presentation", "vulkan"]),
-    ("vk_high", "vk", ["--presentation", "vulkan", "--vk-high"]),
+    ("vk_default", "vk", ["--presentation", "vulkan", "--no-vk-adaptive-contention"]),
+    ("vk_high", "vk", ["--presentation", "vulkan", "--vk-high", "--no-vk-adaptive-contention"]),
     ("vk_high_adapt", "vk", ["--presentation", "vulkan", "--vk-high", "--vk-adaptive-contention"]),
     ("vk_gmem_high", "vk", ["--presentation", "vulkan", "--vk-piggyback-proxy", "--vk-high"]),
 ]
@@ -48,7 +48,7 @@ DUEL_ARMS: list[tuple[str, str, list[str]]] = [
 UNLOADED_ARMS: list[tuple[str, str, list[str]]] = [
     ("dx12_legacy", "dx12", ["--presentation", "dx12", "--no-framewarp", "--no-dx12-compute-flow", "--no-dx12-render-pass"]),
     ("dx12_opt", "dx12", ["--presentation", "dx12", "--no-framewarp"]),
-    ("vk_default", "vk", ["--presentation", "vulkan"]),
+    ("vk_default", "vk", ["--presentation", "vulkan", "--no-vk-adaptive-contention"]),
     ("vk_high_adapt", "vk", ["--presentation", "vulkan", "--vk-high", "--vk-adaptive-contention"]),
     ("vk_gmem_high", "vk", ["--presentation", "vulkan", "--vk-piggyback-proxy", "--vk-high"]),
 ]

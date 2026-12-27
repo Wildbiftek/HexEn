@@ -89,6 +89,75 @@ void test_static_single_submit_and_invalid_samples() {
     check(pol.tier() == hexen::vk_contention::Tier::Light, "reset() returns to Tier 0");
 }
 
+void test_fps_tier2_gate_and_unloaded_60hz() {
+    // 1. Sub-40 FPS game (e.g. 28 FPS Clair Obscur) under heavy 10 ms Node-0 wait:
+    //    MUST enter Tier-1 (Oryon NEON ION-lift offload) and stay strictly capped at Tier-1 (never Tier-2).
+    {
+        hexen::vk_contention::Policy pol;
+        hexen::vk_contention::Decision d{};
+        for (int i = 0; i < 60; ++i) {
+            d = pol.observe(11.6, 1.53, false, 28.0);
+        }
+        check(d.tier == hexen::vk_contention::Tier::OffloadLift, "<40 FPS caps at Tier 1");
+        check(d.offload_ion_lift && !d.use_single_submit, "<40 FPS offloads lift without single-submit");
+        check(pol.stats().frames_tier2 == 0, "<40 FPS must record zero Tier-2 frames");
+        check(pol.stats().tier2_fps_blocked > 0, "<40 FPS records Tier-2 FPS gate blocks");
+    }
+
+    // 2. >= 40 FPS game (60 FPS) under heavy 10 ms Node-0 wait enters Tier-2, holds inside [36..40]
+    //    hysteresis band (38 FPS), and steps cleanly down to Tier-1 if game FPS drops to 30 FPS.
+    {
+        hexen::vk_contention::Policy pol;
+        hexen::vk_contention::Decision d{};
+        for (int i = 0; i < 20; ++i) {
+            d = pol.observe(11.6, 1.53, false, 60.0);
+        }
+        check(d.tier == hexen::vk_contention::Tier::SingleSubmitAndOffload, ">=40 FPS allows Tier 2");
+        check(d.offload_ion_lift && d.use_single_submit, "Tier 2 active at 60 FPS");
+
+        // Deadband hysteresis at 38 FPS (> 36 FPS exit): stays in Tier 2 with zero chatter
+        const uint64_t dn_before = pol.stats().transitions_down;
+        for (int i = 0; i < 30; ++i) {
+            d = pol.observe(11.6, 1.53, false, 38.0);
+        }
+        check(d.tier == hexen::vk_contention::Tier::SingleSubmitAndOffload, "38 FPS deadband holds Tier 2");
+        check(pol.stats().transitions_down == dn_before, "No chatter in FPS deadband");
+
+        // Heavy combat drops game to 30 FPS (< 36 FPS exit) -> cleanly steps back down to Tier 1!
+        for (int i = 0; i < 20; ++i) {
+            d = pol.observe(11.6, 1.53, false, 30.0);
+        }
+        check(d.tier == hexen::vk_contention::Tier::OffloadLift, "Drop to 30 FPS steps down to Tier 1");
+        check(d.offload_ion_lift && !d.use_single_submit, "Stepped down cleanly from single-submit");
+    }
+
+    // 4. Bursty WGC arrivals (alternating 8.33 ms = 120 FPS and 50.0 ms = 20 FPS -> true 34.3 FPS):
+    //    Interval-smoothed harmonic FPS stays ~34.3 FPS (< 40 FPS), preventing false Tier-2 via Jensen's inequality!
+    {
+        hexen::vk_contention::Policy pol;
+        hexen::vk_contention::Decision d{};
+        for (int i = 0; i < 60; ++i) {
+            const double burst_fps = (i % 2 == 0) ? (1000.0 / 50.0) : (1000.0 / 8.3333);
+            d = pol.observe(11.6, 1.53, false, burst_fps);
+        }
+        check(d.tier == hexen::vk_contention::Tier::OffloadLift, "Bursty 34.3 FPS must cap at Tier 1");
+        check(pol.stats().frames_tier2 == 0, "Bursty 34.3 FPS must never enter Tier 2");
+        check(d.game_fps_ewma < 38.0, "Harmonic FPS tracks true ~34.3 FPS, not 70 FPS arithmetic mean");
+    }
+
+    // 3. Unloaded 60 Hz (low wait ~0.7 ms) stays strictly in Tier-0 with zero false triggers.
+    {
+        hexen::vk_contention::Policy pol;
+        for (int i = 0; i < 200; ++i) {
+            auto d = pol.observe(1.4, 0.7, false, 60.0);
+            check(d.tier == hexen::vk_contention::Tier::Light, "Unloaded 60 Hz stays Tier 0");
+            check(!d.offload_ion_lift && !d.use_single_submit, "Unloaded 60 Hz has zero offload/piggyback");
+        }
+        check(pol.stats().transitions_up == 0 && pol.stats().frames_tier1 == 0 && pol.stats().frames_tier2 == 0,
+              "Zero false contention triggers at unloaded 60 Hz");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -96,6 +165,7 @@ int main() {
     test_single_spike_rejection();
     test_two_tier_ramp_and_hysteresis_recovery();
     test_static_single_submit_and_invalid_samples();
+    test_fps_tier2_gate_and_unloaded_60hz();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }

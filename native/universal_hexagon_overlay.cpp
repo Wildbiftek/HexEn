@@ -3196,7 +3196,7 @@ struct OverlayState {
     std::atomic<bool> flow_catchup{true};     // Step 5: Vulkan GPU measured +-2 catch-up (default on for Vulkan)
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     std::atomic<bool> vk_framewarp{false}; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
-    std::atomic<bool> vk_adaptive_contention{false}; // Opt-in two-tier Node-0 contention offload & dynamic single-submit (off by default)
+    std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
@@ -5317,7 +5317,7 @@ struct DisplayAlignment {
     bool flow_catchup = true;
     bool vk_base_tier = false;
     bool vk_framewarp = false;
-    bool vk_adaptive_contention = false;
+    bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -8285,6 +8285,7 @@ struct SessionTelemetry {
                 {"frames_tier2", vk_cont_stats.frames_tier2},
                 {"transitions_up", vk_cont_stats.transitions_up},
                 {"transitions_down", vk_cont_stats.transitions_down},
+                {"tier2_fps_blocked", vk_cont_stats.tier2_fps_blocked},
                 {"peak_wait_ewma_ms", vk_cont_stats.peak_wait_ewma_ms},
             } : Json(nullptr)},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
@@ -9574,6 +9575,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     ~VkSlipState() { if (timer) CloseHandle(timer); }
                 } vk_slip;
                 hexen::vk_contention::Policy vk_cont_policy;
+                double vk_cont_prev_src_ms = 0.0;
                 st.dx12_active=false;
                 st.hybrid_blocker=nullptr;
                 LiveHybrid::Shaders warm_shaders; // Only shader objects survive a focus loss.
@@ -12029,6 +12031,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             hexen::vk_contention::Config ccfg{};
                                             ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
                                             vk_cont_policy.configure(ccfg);
+                                            vk_cont_prev_src_ms = 0.0;
                                         }
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
@@ -12562,13 +12565,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #ifdef HEXEN_VK_APEX
                                     bool adaptive_offload_lift = false;
                                     if (vk && st.vk_adaptive_contention.load(std::memory_order_relaxed)) {
+                                        const double cur_src_ts = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
+                                        double inst_game_fps = 0.0;
+                                        if (vk_cont_prev_src_ms > 0.0 && cur_src_ts > vk_cont_prev_src_ms) {
+                                            const double dt = cur_src_ts - vk_cont_prev_src_ms;
+                                            if (dt >= 0.5 && dt <= 500.0) inst_game_fps = 1000.0 / dt;
+                                        }
+                                        vk_cont_prev_src_ms = cur_src_ts;
                                         const double svc = vk->last_proxy_service_ms();
                                         const bool was_single = vk->dynamic_single_submit_active();
                                         const double gpu_est = was_single
                                             ? vk->last_real_draw_gpu_ms()
                                             : (0.20 + vk->last_ion_lift_gpu_ms());
                                         const auto dec = (svc > 0.0)
-                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy)
+                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps)
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
                                         vk->set_dynamic_single_submit(dec.use_single_submit);
                                         adaptive_offload_lift = dec.offload_ion_lift;
@@ -23842,7 +23852,7 @@ int wmain(int argc, wchar_t** argv) {
     bool flow_catchup = true;
     bool vk_base_tier = false;
     bool vk_framewarp = false;
-    bool vk_adaptive_contention = false;
+    bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;

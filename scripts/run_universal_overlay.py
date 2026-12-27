@@ -882,7 +882,7 @@ def main() -> int:
     ap.add_argument("--vk-high", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
-                    help="Opt-in two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & dynamic single-submit (default: off)")
+                    help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in Zero-Copy GPU->Hexagon ION lift inside Vulkan 1.4 Matched Sync (default: off)")
     ap.add_argument("--dx12-compute-flow", action=argparse.BooleanOptionalAction, default=None,
