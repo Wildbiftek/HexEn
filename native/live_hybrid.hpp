@@ -930,7 +930,7 @@ struct LiveHybrid {
         if (vk) {
             if (!id) throw std::runtime_error("Matched capture needs source id");
             vk->inputWhite = white;
-            const int slot_idx = vk->capture(input, cx, cy, nullptr, {});
+            const int slot_idx = vk->capture_masked(input, cx, cy, nullptr, {}, in_use_mask);
             if (slot_idx < 0) {
                 ++stats.vk_busy;
                 return false;
@@ -940,7 +940,8 @@ struct LiveHybrid {
             ring[slot_idx].motion_stamp = 0.0;
             out.slot = slot_idx;
             out.source_id = id;
-            out.proxy_fence = uint64_t(slot_idx + 1);
+            const uint64_t pt = vk->slot_proxy_ticket(slot_idx);
+            out.proxy_fence = pt ? pt : uint64_t(slot_idx + 1);
             out.stamp = stamp;
             out.lead = capture_lead;
             out.packed = false;
@@ -1025,6 +1026,9 @@ struct LiveHybrid {
     void await_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease,
                             std::vector<float>& low_out, std::vector<float>& high_out) {
         if (vk) {
+            const uint64_t pt = vk->slot_proxy_ticket(tk.slot);
+            if (pt && pt != tk.proxy_fence)
+                throw std::runtime_error("Wrong Vulkan matched proxy slot");
             void* mapped = vk->await_proxy(tk.slot, 500);
             if (!mapped) throw std::runtime_error("Vulkan matched proxy timed out");
             const size_t pitch = size_t(compact_w) * 8u;
@@ -1064,6 +1068,9 @@ struct LiveHybrid {
             return;
         }
         if (vk) {
+            const uint64_t pt = vk->slot_proxy_ticket(tk.slot);
+            if (pt && pt != tk.proxy_fence)
+                throw std::runtime_error("Wrong Vulkan matched proxy slot");
             void* mapped = vk->await_proxy(tk.slot, 500);
             if (!mapped) throw std::runtime_error("Vulkan matched proxy timed out");
             const size_t pitch = size_t(compact_w) * 8u;
@@ -1249,6 +1256,9 @@ struct LiveHybrid {
                            int lock_mode = 0, bool continuous = false,
                            int split_x = 0, int split_mode = 0, int xray_mode = 0) {
         if (vk) {
+            const uint64_t pt = vk->slot_proxy_ticket(tk.slot);
+            if (pt && pt != tk.proxy_fence)
+                throw std::runtime_error("Wrong Vulkan matched proxy slot");
             if (tk.slot < 0 || tk.slot >= 3 || !tk.source_id || (corrected && !tk.packed))
                 throw std::runtime_error("Stale Vulkan matched correction");
             const int xray_bits = (std::clamp(xray_mode, 0, 2) & 3) << 6;
@@ -1256,7 +1266,7 @@ struct LiveHybrid {
             AsyncVk::Frame f{width, height, width, height, corrected ? 7 : 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1,
                              0.0f, 0.0f, scale, 1.0f, 0, 0, lock_mode, reg,
                              grid1_w, grid1_h, grid2_w, grid2_h, split_x, split_mode, {0, 0}};
-            vk->render(f, nullptr, corrected ? edit.data.data() : nullptr, corrected ? ++grid_version : 0);
+            vk->render_slot(tk.slot, f, nullptr, corrected ? edit.data.data() : nullptr, corrected ? ++grid_version : 0);
             if (!corrected) ++stats.unedited;
             ++stats.resident_draws;
             matched_source = packed_source = 0;

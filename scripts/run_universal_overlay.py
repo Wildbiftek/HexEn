@@ -798,6 +798,8 @@ def main() -> int:
                     help="Lock Matched Sync display cadence to matching game/refresh intervals without timer waits.")
     ap.add_argument("--sync-overlap", action=argparse.BooleanOptionalAction, default=None,
                     help="Overlap next frame DX12 GPU proxy capture across 3 slots while Hexagon V81 computes (default: on).")
+    ap.add_argument("--vk-sync-overlap", action=argparse.BooleanOptionalAction, default=None,
+                    help="Overlap next frame Vulkan GPU proxy + ION lift across 3 slots while Hexagon V81 computes (default: off).")
     ap.add_argument("--sync-selfcheck", action=argparse.BooleanOptionalAction, default=None,
                     help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check (default: on)")
     ap.add_argument("--sync-sdr", action="store_true",
@@ -1274,6 +1276,8 @@ def main() -> int:
         cmd.append("--sync-cadence")
     if args.sync_overlap is not None:
         cmd.append("--sync-overlap" if args.sync_overlap else "--no-sync-overlap")
+    if args.vk_sync_overlap is not None:
+        cmd.append("--vk-sync-overlap" if args.vk_sync_overlap else "--no-vk-sync-overlap")
     if args.sync_selfcheck is not None:
         cmd.append("--sync-selfcheck" if args.sync_selfcheck else "--no-sync-selfcheck")
     if args.sync_sdr:

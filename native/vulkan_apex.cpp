@@ -380,6 +380,8 @@ struct ApexRenderer final : AsyncVk {
     } slots[3];
 
     int curSlot = 0;
+    int pendingDrawSlot = -1;
+    int lastDrawnSlot = 0;
     Frame pendingFrame{};
     const void* pendingGuide = nullptr;
     const void* pendingEdit = nullptr;
@@ -900,7 +902,8 @@ struct ApexRenderer final : AsyncVk {
         const size_t limit = (maxKeep == SIZE_MAX) ? size_t(wgcCredits) : maxKeep;
         while (!wgcLeases.empty()) {
             const auto& front = wgcLeases.front();
-            if (!all && !front.drawSubmitted && forceSlot != front.slot && (!allowWait || wgcLeases.size() <= limit)) break;
+            // Never pop an undrawn active slot's WGC lease unless explicitly forced or draining all!
+            if (!all && !front.drawSubmitted && forceSlot != front.slot) break;
             VkFence f = (front.slot >= 0 && front.slot < 3) ? slots[front.slot].drawFence : VK_NULL_HANDLE;
             const bool needFillFence = (fillFence != VK_NULL_HANDLE && front.slot >= 0 && front.slot == fillSlot);
             bool drawDone = all || (front.drawSubmitted && (!f || vkGetFenceStatus(dev, f) == VK_SUCCESS) &&
@@ -2572,8 +2575,13 @@ struct ApexRenderer final : AsyncVk {
     }
 
     void hold(std::function<void()> release, unsigned poolSize) override {
+        hold_slot(curSlot, std::move(release), poolSize);
+    }
+
+    void hold_slot(int slotIdx, std::function<void()> release, unsigned poolSize) override {
         if (!release) return;
-        const auto& s = slots[curSlot];
+        const int si = (slotIdx >= 0 && slotIdx < 3) ? slotIdx : curSlot;
+        const auto& s = slots[si];
         if (!direct || !s.usingDirectWgc || poolSize < 2) {
             // Copy path already executed CopySubresourceRegion(d3d11Src, tex) + Signal + Flush()
             // on WGC's D3D11 immediate context, so the WGC frame can return immediately.
@@ -2587,11 +2595,64 @@ struct ApexRenderer final : AsyncVk {
             directWgcSmallPool = true;
         }
         wgcCredits = std::max(1u, poolSize - 1u);
-        // Retire oldest prior lease(s) BEFORE pushing the new one so at least one WGC pool
-        // buffer stays free for the next FrameArrived, while never retiring the new unsubmitted slot.
+        // Retire oldest prior drawn lease(s) BEFORE pushing the new one so at least one WGC pool
+        // buffer stays free for the next FrameArrived, while never retiring an undrawn active slot.
         retireLeases(false, -1, size_t(wgcCredits - 1u));
-        wgcLeases.push_back({curSlot, s.proxyTicket, s.dx12Ticket, s.activeSrcImage, false, std::move(release)});
+        wgcLeases.push_back({si, s.proxyTicket, s.dx12Ticket, s.activeSrcImage, false, std::move(release)});
         direct->peak = std::max(direct->peak, uint64_t(wgcLeases.size()));
+    }
+
+    void release_slot_lease(int slotIdx) override {
+        if (!dev || slotIdx < 0 || slotIdx >= 3) return;
+        auto& s = slots[slotIdx];
+        for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
+            if (it->slot != slotIdx) {
+                ++it;
+                continue;
+            }
+            if (it->drawSubmitted && s.drawFence) {
+                vk_check(vkWaitForFences(dev, 1, &s.drawFence, VK_TRUE, 2000000000ull), "release_slot_lease(draw)");
+            }
+            if (fillFence != VK_NULL_HANDLE && fillSlot == slotIdx) {
+                vk_check(vkWaitForFences(dev, 1, &fillFence, VK_TRUE, 2000000000ull), "release_slot_lease(fill)");
+                harvestFillTimestamps();
+                fillSlot = -1;
+            }
+            if (it->dx12Ticket > 0 && inputProducer) {
+                hexen::vk_input::ProducedSlot ps{};
+                (void)inputProducer->wait(slotIdx, it->dx12Ticket, 2000, ps);
+            } else if (it->proxyTicket > 0) {
+                uint64_t pt = it->proxyTicket;
+                VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
+                (void)vkWaitSemaphores(dev, &wi, 2000000000ull);
+            }
+            auto fn = std::move(it->close);
+            it = wgcLeases.erase(it);
+            if (fn) fn();
+            if (direct) ++direct->released;
+        }
+        if (s.dx12ProducedProxy && s.dx12Ticket > 0 && inputProducer) {
+            hexen::vk_input::ProducedSlot ps{};
+            (void)inputProducer->wait(slotIdx, s.dx12Ticket, 500, ps);
+        } else if (s.proxyTicket > 0) {
+            uint64_t pt = s.proxyTicket;
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
+            (void)vkWaitSemaphores(dev, &wi, 500000000ull);
+        }
+        s.proxyTicket = 0;
+        s.dx12Ticket = 0;
+        s.dx12ProducedProxy = false;
+        s.dx12HostPtr = nullptr;
+        s.proxyRecorded = false;
+        s.ionSlot = -1;
+        s.ionToken = {};
+    }
+
+    uint64_t slot_proxy_ticket(int slotIdx) const override {
+        if (slotIdx < 0 || slotIdx >= 3) return 0;
+        const auto& s = slots[slotIdx];
+        if (s.dx12ProducedProxy) return s.dx12Ticket;
+        return s.proxyTicket;
     }
 
     void drain() override {
@@ -2607,9 +2668,29 @@ struct ApexRenderer final : AsyncVk {
         }
     }
 
-    int capture(ID3D11Texture2D* tex, int cx, int cy, const ReferenceSlots*, const MakeGrid&) override {
+    int capture(ID3D11Texture2D* tex, int cx, int cy, const ReferenceSlots* reference, const MakeGrid& makeGrid) override {
+        return capture_masked(tex, cx, cy, reference, makeGrid, 0u);
+    }
+
+    int capture_masked(ID3D11Texture2D* tex, int cx, int cy, const ReferenceSlots*, const MakeGrid&, uint32_t in_use_mask) override {
         if (obsErr) std::rethrow_exception(obsErr);
-        curSlot = (curSlot + 1) % 3;
+        int chosen = -1;
+        if (in_use_mask == 0u) {
+            chosen = (curSlot + 1) % 3;
+        } else {
+            // Prefer an unmasked slot whose drawFence is already retired to avoid stalling.
+            for (int off = 1; off <= 3; ++off) {
+                const int cand = (curSlot + off) % 3;
+                if (in_use_mask & (1u << uint32_t(cand))) continue;
+                if (chosen < 0) chosen = cand;
+                if (slots[cand].drawFence && vkGetFenceStatus(dev, slots[cand].drawFence) == VK_SUCCESS) {
+                    chosen = cand;
+                    break;
+                }
+            }
+            if (chosen < 0) return -1;
+        }
+        curSlot = chosen;
         auto& s = slots[curSlot];
         if (injectFault && injectFault(2)) {
             if (stallCallback) stallCallback(true);
@@ -2674,7 +2755,23 @@ struct ApexRenderer final : AsyncVk {
             fillSlot = -1;
         }
         harvestTimestamps(curSlot);
-        retireLeases(false, curSlot);
+        retireLeases(false, -1, SIZE_MAX, false);
+        // Specifically retire any remaining lease belonging to curSlot without disturbing other active slots.
+        for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
+            if (it->slot != curSlot) { ++it; continue; }
+            if (it->dx12Ticket > 0 && inputProducer) {
+                hexen::vk_input::ProducedSlot ps{};
+                (void)inputProducer->wait(curSlot, it->dx12Ticket, 2000, ps);
+            } else if (it->proxyTicket > 0) {
+                uint64_t pt = it->proxyTicket;
+                VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
+                (void)vkWaitSemaphores(dev, &wi, 2000000000ull);
+            }
+            auto fn = std::move(it->close);
+            it = wgcLeases.erase(it);
+            if (fn) fn();
+            if (direct) ++direct->released;
+        }
         while (obsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
         if (s.leaseRelease) { s.leaseRelease(); s.leaseRelease = nullptr; }
 
@@ -2920,6 +3017,11 @@ struct ApexRenderer final : AsyncVk {
     }
 
     void render(Frame f, const void* guide, const void* edit, uint64_t version) override {
+        render_slot(curSlot, f, guide, edit, version);
+    }
+
+    void render_slot(int slotIdx, Frame f, const void* guide, const void* edit, uint64_t version) override {
+        pendingDrawSlot = (slotIdx >= 0 && slotIdx < 3) ? slotIdx : curSlot;
         pendingFrame = f;
         pendingGuide = guide;
         pendingEdit = edit;
@@ -3025,13 +3127,15 @@ struct ApexRenderer final : AsyncVk {
         if (!hasPendingDraw) return false;
         if (injectFault && injectFault(3)) {
             hasPendingDraw = false;
+            pendingDrawSlot = -1;
             return false;
         }
-        auto& s = slots[curSlot];
+        const int drawSlot = (pendingDrawSlot >= 0 && pendingDrawSlot < 3) ? pendingDrawSlot : curSlot;
+        auto& s = slots[drawSlot];
 
         // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
         if (s.proxyRecorded && wake) {
-            armObserver(curSlot, s.proxyTicket, s.dx12ProducedProxy, s.dx12Ticket, s.ionToken, wake, std::move(pickup));
+            armObserver(drawSlot, s.proxyTicket, s.dx12ProducedProxy, s.dx12Ticket, s.ionToken, wake, std::move(pickup));
         }
 
         // Pace to previous present if FIFO (FIFO_LATEST_READY skips stale backlog automatically!)
@@ -3049,9 +3153,14 @@ struct ApexRenderer final : AsyncVk {
         VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
         if (acq == VK_ERROR_DEVICE_LOST) {
             hasPendingDraw = false;
+            pendingDrawSlot = -1;
             throw std::runtime_error("vkAcquireNextImageKHR failed (VK_ERROR_DEVICE_LOST)");
         }
-        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+            hasPendingDraw = false;
+            pendingDrawSlot = -1;
+            return false;
+        }
 
         // Allow late selection of the freshest NPU correction right after WSI admission!
         if (select) select();
@@ -3062,7 +3171,7 @@ struct ApexRenderer final : AsyncVk {
         bool dx12StepNeedUma = false;
         if (s.dx12ProducedProxy && inputProducer) {
             hexen::vk_input::ProducedSlot ps{};
-            if (!inputProducer->wait(curSlot, s.dx12Ticket, 500, ps) || !ps.host_rgba16f) {
+            if (!inputProducer->wait(drawSlot, s.dx12Ticket, 500, ps) || !ps.host_rgba16f) {
                 throw std::runtime_error("[vk-apex] DX12 compute input producer timed out before draw");
             }
             s.dx12HostPtr = ps.host_rgba16f;
@@ -3103,7 +3212,7 @@ struct ApexRenderer final : AsyncVk {
         df.top = s.originY;
         lastDrawnFrame = df;
         lastVerifyWasFill = false;
-        recordDrawInto(s.drawCmd, curSlot, s, swapImages[imgIdx], df, includeProxy, hostGridsUpdated);
+        recordDrawInto(s.drawCmd, drawSlot, s, swapImages[imgIdx], df, includeProxy, hostGridsUpdated);
 
         VkSemaphoreSubmitInfo waits[3]{};
         uint32_t wc = 0;
@@ -3174,7 +3283,7 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkResetCommandBuffer(s.stepGfxCmd, 0), "ResetCmd(step-single)");
             VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
             vk_check(vkBeginCommandBuffer(s.stepGfxCmd, &sbi), "BeginCmd(step-single)");
-            const uint32_t qStep = uint32_t(curSlot) * 12u + 10u;
+            const uint32_t qStep = uint32_t(drawSlot) * 12u + 10u;
             if (queryPool && direct) vkCmdResetQueryPool(s.stepGfxCmd, queryPool, qStep, 2);
             const auto rec = flowStepsEngine.record_from_uma_buffer(
                 s.stepGfxCmd, s.umaProxy.buf, compactW, grid1H,
@@ -3204,7 +3313,7 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
         s.submitCpuMs = nowMs() - ts0;
         for (auto& lease : wgcLeases) {
-            if (lease.slot == curSlot) {
+            if (lease.slot == drawSlot) {
                 lease.drawSubmitted = true;
                 lease.proxyTicket = s.proxyTicket;
                 lease.dx12Ticket = s.dx12Ticket;
@@ -3214,7 +3323,7 @@ struct ApexRenderer final : AsyncVk {
         // In Full-GMEM single-submit mode (--vk-piggyback-proxy), proxyDoneSem is signaled by drawCmd:
         // arm the observer right after submit so Hexagon V81 picks up the proxy + ION lift immediately!
         if (includeProxy && wake) {
-            armObserver(curSlot, s.proxyTicket, false, 0, s.ionToken, wake, std::move(pickup));
+            armObserver(drawSlot, s.proxyTicket, false, 0, s.ionToken, wake, std::move(pickup));
         }
 
         ++presentId;
@@ -3229,7 +3338,9 @@ struct ApexRenderer final : AsyncVk {
         pi.pSwapchains = &swapchain;
         pi.pImageIndices = &imgIdx;
         VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
+        lastDrawnSlot = drawSlot;
         hasPendingDraw = false;
+        pendingDrawSlot = -1;
         if (pr == VK_ERROR_DEVICE_LOST) {
             throw std::runtime_error("vkQueuePresentKHR failed (VK_ERROR_DEVICE_LOST)");
         }
@@ -3238,7 +3349,7 @@ struct ApexRenderer final : AsyncVk {
 
     const void* checked_output() override {
         if (!verifyMode || !verifyReadback.mapped) return nullptr;
-        VkFence wf = (lastVerifyWasFill && fillFence != VK_NULL_HANDLE) ? fillFence : slots[curSlot].drawFence;
+        VkFence wf = (lastVerifyWasFill && fillFence != VK_NULL_HANDLE) ? fillFence : slots[lastDrawnSlot].drawFence;
         vk_check(vkWaitForFences(dev, 1, &wf, VK_TRUE, 250000000), "vkWaitForFences(verify)");
         if (lastVerifyWasFill) harvestFillTimestamps();
         invalidateHostReads(verifyReadback);
@@ -3247,7 +3358,7 @@ struct ApexRenderer final : AsyncVk {
     }
 
     const void* checked_box_grid() override {
-        return completed(curSlot);
+        return completed(lastDrawnSlot);
     }
 
     std::array<uint64_t, 4> flow_stats() const override {

@@ -118,15 +118,26 @@ struct AsyncVk {
     };
     DirectStats* direct=nullptr;
     virtual void hold(std::function<void()> release,unsigned poolSize)=0;
+    virtual void hold_slot(int /*slot*/, std::function<void()> release, unsigned poolSize) { hold(std::move(release), poolSize); }
+    virtual void release_slot_lease(int /*slot*/) {}
     virtual void drain()=0;
     using MakeGrid=std::function<void(ID3D11RenderTargetView*,ID3D11Texture2D*)>;
     virtual int capture(ID3D11Texture2D*,int,int,const ReferenceSlots* reference,const MakeGrid& makeGrid)=0;
+    virtual int capture_masked(ID3D11Texture2D* tex, int cx, int cy, const ReferenceSlots* reference,
+                               const MakeGrid& makeGrid, uint32_t in_use_mask) {
+        (void)in_use_mask;
+        return capture(tex, cx, cy, reference, makeGrid);
+    }
+    virtual uint64_t slot_proxy_ticket(int /*slot*/) const { return 0; }
     virtual void* completed(int slot)=0;
     virtual void* await_proxy(int /*slot*/, uint64_t /*timeout_ms*/ = 500) { return nullptr; }
     // Render thread only, after capture() verified the slot's retirement.
     struct Grids { void* guide; void* edit; };
     virtual Grids pack_target(uint64_t version,Grids scratch)=0;
     virtual void render(Frame,const void* guide,const void* edit,uint64_t version)=0;
+    virtual void render_slot(int /*slot*/, Frame f, const void* guide, const void* edit, uint64_t version) {
+        render(f, guide, edit, version);
+    }
     // The completion worker owns the read lease only for this call.
     // All other methods remain confined to the rendering thread.
     using Pickup=std::function<void(const void*)>;
