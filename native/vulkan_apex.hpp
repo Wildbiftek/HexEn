@@ -42,6 +42,9 @@ struct Caps {
     bool image_compression_control = false;
     bool swapchain_compression_control = false;
     bool calibrated_timestamps = false;
+    double calibrated_max_dev_us = -1.0;
+    uint32_t queue_family_count = 0;
+    bool has_dedicated_compute_queue = false;
 
     // Adreno-exclusive VK_QCOM_* silicon extensions
     bool qcom_box_filter = false;

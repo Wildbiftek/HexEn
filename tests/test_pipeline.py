@@ -954,6 +954,39 @@ class PipelineTests(unittest.TestCase):
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=120)
 
+    def test_frame_lifecycle(self):
+        if os.name != "nt":
+            self.skipTest("ARM64 host compiler check")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file():
+            self.skipTest("native compiler unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "frame_lifecycle.exe"
+            subprocess.run([COMPILER, "-std=c++17", "-O2", "-static", "-Inative",
+                            "tests/frame_lifecycle.cpp", "-o", exe],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=60)
+
+    def test_vk_queue_contention_probe(self):
+        if os.name != "nt":
+            self.skipTest("Adreno Vulkan queue contention probe requires Windows ARM64")
+        from scripts.run_universal_overlay import COMPILER, OUT_DIR
+        from scripts.vulkan_live import discover_vulkan_include
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        vk_inc = discover_vulkan_include()
+        spv_dir = OUT_DIR / "vk_apex_spv"
+        if not vk_inc or not (spv_dir / "vkFlowPyr.hpp").is_file():
+            self.skipTest("Vulkan headers or compiled SPIR-V missing")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "vk_queue_probe.exe"
+            subprocess.run([COMPILER, "-std=c++17", "-O2", "-static", "-DUNICODE", "-D_UNICODE",
+                            "-Inative", f"-I{spv_dir}", f"-I{vk_inc}",
+                            "tests/vk_queue_contention_probe.cpp", "-o", exe,
+                            "-ld3d12", "-ldxgi", "-ld3dcompiler", "-luser32", "-lole32", "-luuid"],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=120)
+
     def test_motion_chain_accuracy_smoke(self):
         if os.name != "nt":
             self.skipTest("ARM64 NEON motion test")

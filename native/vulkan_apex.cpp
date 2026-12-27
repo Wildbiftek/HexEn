@@ -1818,6 +1818,8 @@ struct ApexRenderer final : AsyncVk {
             }
         }
         if (gfxFamily == UINT32_MAX) throw std::runtime_error("[vk-apex] No presentable graphics queue");
+        caps.queue_family_count = qfCount;
+        caps.has_dedicated_compute_queue = (computeFamily != UINT32_MAX);
         hasDedicatedCompute = (computeFamily != UINT32_MAX && laneSel != 0);
         if (!hasDedicatedCompute) computeFamily = gfxFamily;
         dynamicSingleSubmit = cfg.single_submit;
@@ -1999,6 +2001,18 @@ struct ApexRenderer final : AsyncVk {
             computeQueue = gfxQueue;
         }
         if (!gfxQueue || !computeQueue) throw std::runtime_error("[vk-apex] vkGetDeviceQueue2 returned null queue");
+
+        // Measure calibrated CPU<->GPU clock uncertainty once via VK_KHR_calibrated_timestamps.
+        if (caps.calibrated_timestamps && pGetCalibratedTimestamps) {
+            VkCalibratedTimestampInfoKHR cinfo[2] = {
+                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_DEVICE_KHR},
+                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR},
+            };
+            uint64_t ts[2]{}, maxDevNs = 0;
+            if (pGetCalibratedTimestamps(dev, 2, cinfo, ts, &maxDevNs) == VK_SUCCESS) {
+                caps.calibrated_max_dev_us = double(maxDevNs) / 1000.0;
+            }
+        }
 
         // 6. Create Swapchain (FIFO_LATEST_READY_KHR if supported, UBWC compression enabled,
         //    and VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT so the overlay NEVER triggers DXGI fullscreen

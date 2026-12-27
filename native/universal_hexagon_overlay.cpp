@@ -134,6 +134,7 @@ using Json = nlohmann::json;
 #include "overlay_tray.hpp"
 #include "overlay_idle.hpp"
 #include "gpu_readback.hpp"
+#include "frame_lifecycle.hpp"
 
 #include <algorithm>
 #include <random>
@@ -3501,6 +3502,7 @@ struct OverlayState {
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, vk_sync_overlap=false, sync_selfcheck=true, sync_sdr=true;
     bool foveate_area=false;
+    bool trace_lifecycle=false;
     bool sync_thermal_action=true;
     hexen::sync::SyncSelfCheckCache selfcheck_cache;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
@@ -7686,6 +7688,9 @@ struct SessionTelemetry {
     hexen::vk_contention::Stats vk_cont_stats{};
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
+    hexen::lifecycle::Log lifecycle;
+    uint64_t lifecycle_source_seq = 0;
+    uint64_t lifecycle_corr_seq = 0;
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -8438,6 +8443,60 @@ struct SessionTelemetry {
             {"sync_sdr", st.sync_sdr},
             {"sync_selfcheck", st.sync_selfcheck},
             {"foveate_area", st.foveate_area},
+            {"trace_lifecycle", st.trace_lifecycle},
+            {"lifecycle", [&]() -> Json {
+                if (!lifecycle.enabled) return Json{{"enabled", false}};
+                auto stage_j = [](const hexen::lifecycle::StageStats& s) -> Json {
+                    return Json{{"n", s.count}, {"p50", s.p50}, {"p95", s.p95}, {"p99", s.p99}, {"max", s.max}, {"mean", s.mean}};
+                };
+                auto sum_j = [&](const hexen::lifecycle::Summary& sm) -> Json {
+                    return Json{
+                        {"total_records", sm.total_records},
+                        {"real_records", sm.real_records},
+                        {"fill_records", sm.fill_records},
+                        {"overlapped_records", sm.overlapped_records},
+                        {"clock_uncertainty_ms", sm.clock_uncertainty_ms},
+                        {"capture_wait_ms", stage_j(sm.capture_wait)},
+                        {"proxy_wall_ms", stage_j(sm.proxy_wall)},
+                        {"proxy_gpu_ms", stage_j(sm.proxy_gpu)},
+                        {"proxy_queue_wait_ms", stage_j(sm.proxy_queue_wait)},
+                        {"pack_ms", stage_j(sm.pack)},
+                        {"npu_wait_ms", stage_j(sm.npu_wait)},
+                        {"npu_exec_ms", stage_j(sm.npu_exec)},
+                        {"post_npu_to_draw_ms", stage_j(sm.post_npu_to_draw)},
+                        {"draw_gpu_ms", stage_j(sm.draw_gpu)},
+                        {"present_call_ms", stage_j(sm.present_call)},
+                        {"worker_wall_ms", stage_j(sm.worker_wall)},
+                        {"total_age_ms", stage_j(sm.total_age)},
+                    };
+                };
+                Json samples = Json::array();
+                const auto& recs = lifecycle.records();
+                const size_t cap = std::min<size_t>(recs.size(), 512);
+                const size_t stride = (cap > 0 && recs.size() > cap) ? (recs.size() / cap) : 1;
+                for (size_t i = 0; i < recs.size() && samples.size() < cap; i += stride) {
+                    const auto& r = recs[i];
+                    samples.push_back({
+                        r.source_seq, r.correction_seq, r.present_seq,
+                        hexen::lifecycle::backend_name(r.backend),
+                        hexen::lifecycle::mode_name(r.mode),
+                        r.is_fill, r.sync_overlapped,
+                        r.capture_wait_ms(), r.proxy_wall_ms(), r.gpu_proxy_ms,
+                        r.pack_ms(), r.npu_exec_ms(), r.post_npu_to_draw_ms(),
+                        r.gpu_draw_ms, r.present_call_ms(), r.total_age_ms()
+                    });
+                }
+                return Json{
+                    {"enabled", true},
+                    {"dropped", lifecycle.dropped()},
+                    {"real", sum_j(lifecycle.summarize(true, false))},
+                    {"fills", sum_j(lifecycle.summarize(false, true))},
+                    {"columns", {"source_seq", "correction_seq", "present_seq", "backend", "mode", "is_fill", "sync_overlapped",
+                                 "capture_wait_ms", "proxy_wall_ms", "gpu_proxy_ms", "pack_ms", "npu_exec_ms",
+                                 "post_npu_to_draw_ms", "gpu_draw_ms", "present_call_ms", "total_age_ms"}},
+                    {"samples", std::move(samples)},
+                };
+            }()},
             {"present_sync_interval", ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
                                        (!st.sync_mode.load(std::memory_order_relaxed) || st.sync_matched)) ? 0 : 1},
             {"config", {
@@ -9828,6 +9887,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         const bool sess_enabled = !st.session_log_path.empty();
         if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
         sess_tel.begin(sess_enabled);
+        sess_tel.lifecycle.reset(sess_enabled && st.trace_lifecycle, 0.0001);
         sess_tel.capabilities={{"profile",profile.name()},{"adreno_driver",gpu_driver},{"npu_driver",npu_driver},
             {"neon",bool(IsProcessorFeaturePresent(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE))},
             {"fp16",bool(IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE))},
@@ -15045,6 +15105,34 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double pres_ms = tp1 - tp0;
                         const double total_ms = tp1 - t_frame0;
                         pipe.prev_present_ms = tp1;
+                        if (sess_tel.lifecycle.enabled && phr == S_OK && !lens_only && !using_test_synth) {
+                            hexen::lifecycle::Record lr{};
+                            lr.source_seq = ++sess_tel.lifecycle_source_seq;
+                            if (got_new_ready && qnn_ms > 0.0) ++sess_tel.lifecycle_corr_seq;
+                            lr.correction_seq = sess_tel.lifecycle_corr_seq;
+                            lr.backend = vk ? hexen::lifecycle::Backend::Vulkan
+                                            : (dx12 ? hexen::lifecycle::Backend::Dx12 : hexen::lifecycle::Backend::Cpu);
+                            lr.mode = hexen::lifecycle::Mode::Async;
+                            lr.is_fill = false;
+                            lr.reused_correction = !got_new_ready;
+                            lr.source_ready_ms = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
+                            lr.capture_accept_ms = t_frame0;
+                            lr.proxy_submit_ms = (copy_at > 0.0) ? copy_at : t_frame0;
+                            lr.proxy_done_ms = (mapped_at >= lr.proxy_submit_ms) ? mapped_at : 0.0;
+                            if (got_new_ready && qnn_ms > 0.0) {
+                                lr.npu_start_ms = std::max(lr.capture_accept_ms, tp0 - qnn_ms);
+                                lr.npu_done_ms = lr.npu_start_ms + qnn_ms;
+                            }
+                            lr.draw_submit_ms = tp0;
+                            lr.present_return_ms = tp1;
+#ifdef HEXEN_VK_APEX
+                            if (vk) {
+                                const double dg = vk->last_real_draw_gpu_ms();
+                                if (dg > 0.0) lr.gpu_draw_ms = dg;
+                            }
+#endif
+                            sess_tel.lifecycle.push(lr);
+                        }
                         const double age_ms = (pipe.disp_capture_ms > 0.0) ? std::max(0.0, tp1 - pipe.disp_capture_ms) : total_ms;
                         last_aligned_accept = aligned.accept;
                         last_aligned_weight = aligned.weight;
@@ -15872,7 +15960,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 std::memcpy(&wf, &ubo, sizeof(wf));
                                 double fill_gpu = 0.0;
                                 if (vk->present_fill(wf, &fill_gpu)) {
+                                    const double t_fill_done = now_ms();
                                     ++vfs.fills_presented;
+                                    if (sess_tel.lifecycle.enabled) {
+                                        hexen::lifecycle::Record flr{};
+                                        flr.source_seq = sess_tel.lifecycle_source_seq;
+                                        flr.correction_seq = sess_tel.lifecycle_corr_seq;
+                                        flr.backend = hexen::lifecycle::Backend::Vulkan;
+                                        flr.mode = hexen::lifecycle::Mode::Async;
+                                        flr.is_fill = true;
+                                        flr.source_ready_ms = (captured_source_ms > 0.0) ? captured_source_ms : t_sub;
+                                        flr.draw_submit_ms = t_sub;
+                                        flr.present_return_ms = t_fill_done;
+                                        if (fill_gpu > 0.0) flr.gpu_draw_ms = fill_gpu;
+                                        sess_tel.lifecycle.push(flr);
+                                    }
                                     st.framewarp_power_hold.store(int(slipstream::Governor::Ready), std::memory_order_relaxed);
                                     st.last_warp_ms.store(now_ms(), std::memory_order_relaxed);
                                     if (field_res.uniform) ++vfs.uniform_fills;
@@ -16527,6 +16629,35 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.deadline_state.store(hex.observe_deadline(frame_deadline, tp0 - t_frame0, qnn_ms),
                                                 std::memory_order_relaxed);
                     if (sess_enabled) {
+                        if (sess_tel.lifecycle.enabled && phr == S_OK && !lens_only && !using_test_synth) {
+                            hexen::lifecycle::Record slr{};
+                            slr.source_seq = sync_id ? sync_id : ++sess_tel.lifecycle_source_seq;
+                            if (!reuse_sync_edit && qnn_ms > 0.0) ++sess_tel.lifecycle_corr_seq;
+                            slr.correction_seq = sess_tel.lifecycle_corr_seq;
+                            slr.backend = sync_use_vk ? hexen::lifecycle::Backend::Vulkan
+                                                      : ((gpu_frame && dx12) ? hexen::lifecycle::Backend::Dx12
+                                                                             : hexen::lifecycle::Backend::Cpu);
+                            slr.mode = hexen::lifecycle::Mode::Sync;
+                            slr.is_fill = false;
+                            slr.reused_correction = reuse_sync_edit;
+                            slr.sync_overlapped = overlap_promoted;
+                            slr.source_ready_ms = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
+                            slr.capture_accept_ms = t_frame0;
+                            slr.proxy_submit_ms = (copy_at > 0.0) ? copy_at : t_frame0;
+                            slr.proxy_done_ms = (mapped_at >= slr.proxy_submit_ms) ? mapped_at : t_frame0;
+                            slr.pack_done_ms = slr.proxy_done_ms + std::max(0.0, pack_ms);
+                            slr.npu_start_ms = slr.pack_done_ms;
+                            slr.npu_done_ms = slr.npu_start_ms + std::max(0.0, qnn_ms) + std::max(0.0, dec_ms);
+                            slr.draw_submit_ms = tp0;
+                            slr.present_return_ms = tp1;
+#ifdef HEXEN_VK_APEX
+                            if (sync_use_vk && vk) {
+                                const double dg = vk->last_real_draw_gpu_ms();
+                                if (dg > 0.0) slr.gpu_draw_ms = dg;
+                            }
+#endif
+                            sess_tel.lifecycle.push(slr);
+                        }
                         if (phr==S_OK && st.calibrated_idx.load()>=0) ++sess_tel.calibrated_frames[active_preset_tag];
                         if (phr==S_OK) record_stages(tp0,tp1,comp_ms,total_ms);
                         if((player_route || sync_use_vk) && gpu_frame && phr==S_OK) sess_tel.ran_player_sync=true;
@@ -24058,6 +24189,14 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
         {"fifo_latest_ready", caps.fifo_latest_ready},
         {"external_memory_host", caps.external_memory_host},
         {"host_ptr_alignment", caps.host_ptr_alignment},
+        {"queue_family_count", caps.queue_family_count},
+        {"has_dedicated_compute_queue", caps.has_dedicated_compute_queue},
+        {"calibrated_timestamps", caps.calibrated_timestamps},
+        {"calibrated_max_dev_us", caps.calibrated_max_dev_us},
+        {"present_id", caps.present_id},
+        {"present_wait", caps.present_wait},
+        {"present_id2", caps.present_id2},
+        {"present_wait2", caps.present_wait2},
     };
 #endif
 
@@ -24489,6 +24628,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, vk_sync_overlap=false, verify_sync_overlap=false;
     bool foveate_area=false;
+    bool trace_lifecycle=false;
     bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false, verify_vk_sync=false;
     bool sync_thermal_action=true;
     fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out, verify_vk_sync_out;
@@ -24900,6 +25040,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-sync-overlap") vk_sync_overlap=false;
             else if (arg == L"--foveate-area") foveate_area=true;
             else if (arg == L"--no-foveate-area") foveate_area=false;
+            else if (arg == L"--trace-lifecycle") trace_lifecycle=true;
+            else if (arg == L"--no-trace-lifecycle") trace_lifecycle=false;
             else if (arg == L"--sync-selfcheck") sync_selfcheck=true;
             else if (arg == L"--no-sync-selfcheck") sync_selfcheck=false;
             else if (arg == L"--sync-sdr") sync_sdr=true;
@@ -26133,6 +26275,7 @@ int wmain(int argc, wchar_t** argv) {
         st.sync_overlap=sync_overlap;
     st.vk_sync_overlap=vk_sync_overlap;
     st.foveate_area=foveate_area;
+    st.trace_lifecycle=trace_lifecycle;
         st.sync_selfcheck=sync_selfcheck;
         st.sync_sdr=sync_sdr;
         st.sync_thermal_action=sync_thermal_action;
