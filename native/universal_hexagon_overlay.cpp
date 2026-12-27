@@ -25961,14 +25961,9 @@ int wmain(int argc, wchar_t** argv) {
                                                          hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
                 return hexen::look::match_preset(tn, sn, st.boost_idx.load(std::memory_order_relaxed), st.image.load());
             };
-            hooks.cycle_look_preset = [&st]() {
-                const int tn = hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed),
-                                                         hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
-                const int sn = hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed),
-                                                         hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
-                const int cur = hexen::look::match_preset(tn, sn, st.boost_idx.load(std::memory_order_relaxed), st.image.load());
-                const int nxt = hexen::look::next_preset_index(cur);
-                const auto& p = hexen::look::kPresets[size_t(nxt)];
+            hooks.set_look_preset = [&st](int idx) {
+                if (idx < 0 || idx >= int(hexen::look::kPresets.size())) return;
+                const auto& p = hexen::look::kPresets[size_t(idx)];
                 st.nr_tone.store(hexen::look::pct_to_float(p.tone_pct, hexen::look::kMinTonePct, hexen::look::kMaxTonePct),
                                  std::memory_order_release);
                 st.nr_structure.store(hexen::look::pct_to_float(p.structure_pct, hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct),
@@ -25981,6 +25976,14 @@ int wmain(int argc, wchar_t** argv) {
                 st.set_toast(std::string("Look preset: ") + p.name);
                 log_status(st, (std::string("Applied Look Preset ") + p.name).c_str());
             };
+            hooks.cycle_look_preset = [&st, set_lp = hooks.set_look_preset]() {
+                const int tn = hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed),
+                                                         hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+                const int sn = hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed),
+                                                         hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
+                const int cur = hexen::look::match_preset(tn, sn, st.boost_idx.load(std::memory_order_relaxed), st.image.load());
+                set_lp(hexen::look::next_preset_index(cur));
+            };
             hooks.reset_image_extras = [&st]() {
                 st.white_point_mode.store(0, std::memory_order_release);
                 st.white_point_pct.store(100, std::memory_order_release);
@@ -25991,12 +25994,15 @@ int wmain(int argc, wchar_t** argv) {
                 st.notify_worker();
             };
             hooks.get_xray = [&st]() { return st.xray_mode.load(std::memory_order_relaxed); };
-            hooks.cycle_xray = [&st]() {
-                const int nx = (st.xray_mode.load(std::memory_order_relaxed) + 1) % 3;
+            hooks.set_xray = [&st](int mode) {
+                const int nx = std::clamp(mode, 0, 2);
                 st.xray_mode.store(nx, std::memory_order_release);
                 static constexpr const char* kXToast[3] = {"X-Ray View: OFF", "X-Ray: 4x Relighting Delta", "X-Ray: AO Cyan / Bounce Heatmap"};
                 st.set_toast(kXToast[nx]);
-                log_status(st, "Cycled Neural X-Ray View (UI)");
+                log_status(st, kXToast[nx]);
+            };
+            hooks.cycle_xray = [&st, set_xr = hooks.set_xray]() {
+                set_xr((st.xray_mode.load(std::memory_order_relaxed) + 1) % 3);
             };
             hooks.trigger_snapshot = [&st]() {
                 st.snapshot_requested.store(true, std::memory_order_release);

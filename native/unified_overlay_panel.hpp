@@ -210,9 +210,11 @@ struct PanelHooks {
     std::function<void(int)> set_nr_structure;
     std::function<int()> get_look_preset;
     std::function<void()> cycle_look_preset;
+    std::function<void(int)> set_look_preset;
     std::function<void()> reset_image_extras;
     std::function<int()> get_xray;
     std::function<void()> cycle_xray;
+    std::function<void(int)> set_xray;
     std::function<void()> trigger_snapshot;
     std::function<void()> toggle_pin_app;
     std::function<void()> on_visible_tick;
@@ -445,6 +447,8 @@ private:
     int capture_width_=0,capture_height_=0;
     int drag_ = -1;
     overlay_extras::ImageTuning stored_image_{};
+    int stored_tone_ = 100;
+    int stored_structure_ = 100;
     bool have_stored_image_ = false;
     PanelStrip lens_,marquee_;
     PanelEmblem emblem_;
@@ -1242,7 +1246,12 @@ private:
                 }
                 break;
             case BtnKind::StoreImage:
-                if (hooks_.get_image) { stored_image_=hooks_.get_image(); have_stored_image_=true; }
+                if (hooks_.get_image) {
+                    stored_image_=hooks_.get_image();
+                    if (hooks_.get_nr_tone) stored_tone_ = hooks_.get_nr_tone();
+                    if (hooks_.get_nr_structure) stored_structure_ = hooks_.get_nr_structure();
+                    have_stored_image_=true;
+                }
                 break;
             case BtnKind::RestoreImage:
             case BtnKind::ResetImage:
@@ -1254,6 +1263,16 @@ private:
                         auto old=hooks_.get_image();
                         hooks_.set_image(stored_image_);
                         stored_image_=old;
+                        if (hooks_.get_nr_tone && hooks_.set_nr_tone) {
+                            const int old_t = hooks_.get_nr_tone();
+                            hooks_.set_nr_tone(stored_tone_);
+                            stored_tone_ = old_t;
+                        }
+                        if (hooks_.get_nr_structure && hooks_.set_nr_structure) {
+                            const int old_s = hooks_.get_nr_structure();
+                            hooks_.set_nr_structure(stored_structure_);
+                            stored_structure_ = old_s;
+                        }
                     }
                     if (hooks_.save_settings) hooks_.save_settings();
                 } else if (b.kind==BtnKind::ResetImage && hooks_.reset_image_extras) {
@@ -1514,7 +1533,23 @@ private:
         if (page_==BtnKind::Capture && hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
         if (page_==BtnKind::Capture && hooks_.predict_effect && hooks_.predict_effect()) signature+="|predict";
         if (dashboard()) {
-            signature+=tel.capture_status+tel.capture_detail;
+            signature+=tel.capture_status+tel.capture_detail+tel.capture_target+tel.capture_error;
+            signature+="|d"+std::to_string(tab_)+"."+std::to_string(int(selected_))+"."+std::to_string(sheet_)+"."+
+                std::to_string(int(expanded_))+"."+std::to_string(img_sub_)+"."+std::to_string(qual_sub_)+"."+
+                std::to_string(sys_sub_)+"."+std::to_string(diag_sub_)+"."+std::to_string(int(have_stored_image_))+
+                "|cm"+std::to_string(tel.capture_mode)+"."+std::to_string(tel.wgc_policy)+
+                "|th"+std::to_string(tel.thermal_state)+"."+std::to_string(int(tel.thermal_sync_mode))+
+                "."+std::to_string(int(tel.thermal_stride_active))+
+                "|st"+std::to_string(int(tel.sustained_tops*100+.5));
+            if(hooks_.get_history) {
+                const auto hp=hooks_.get_history();
+                signature+="|dh"+std::to_string(hp.first)+"."+std::to_string(hp.second);
+                if(selected_==Step::Metrics && diag_sub_==1 && hooks_.history_map && hp.first>0 && hp.second>0)
+                    signature+="|dmap"+std::to_string(GetTickCount64()/250);
+            }
+            if(hooks_.get_stall && hooks_.get_stall()) signature+="|stall";
+            if(hooks_.get_cooperation) signature+="|coop"+std::to_string(hooks_.get_cooperation())+
+                (hooks_.cooperation_active && hooks_.cooperation_active() ? "1" : "0");
             if(hooks_.predict_effect && hooks_.predict_effect()) signature+="|predict";
             if(hooks_.sync_frame_gen && hooks_.sync_frame_gen()) signature+="|syncgen";
             if(hooks_.refine_tiles && hooks_.refine_tiles()) signature+="|tiles";
@@ -2139,8 +2174,7 @@ private:
                     const int milli = (tel.effective_white_point_milli >= 700 && tel.effective_white_point_milli <= 1500)
                                           ? tel.effective_white_point_milli
                                           : tel.effective_white_point_pct * 10;
-                    const int tenths = (milli + 5) / 10; // e.g. 1005 -> 100.5%
-                    label = "WP: Auto (" + std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + "%)";
+                    label = "WP: Auto (" + std::to_string(milli / 10) + "." + std::to_string(milli % 10) + "%)";
                     bg = RGB(24, 84, 74);
                     bd = RGB(96, 224, 186);
                     fg = RGB(255, 255, 255);
