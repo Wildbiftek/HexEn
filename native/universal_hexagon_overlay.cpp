@@ -9432,6 +9432,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         };
         update_fallback_gop(model->hex, model->engine);
         overlay_extras::AutoPresetGovernor auto_gov;
+        overlay_extras::SourceIntervalTracker async_src_interval;
         hexen::auto_hysteresis::GpuPresetHysteresis gpu_auto_hyst;
         overlay_extras::ThermalPacingGovernor thermal_gov;
         thermal_gov.set_htp_arch(model->hex.detected_htp_arch);
@@ -9685,6 +9686,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
                 update_fallback_gop(model->hex, model->engine);
                 auto_gov.reset();
+                async_src_interval.reset();
                 elastic_ctrl.reset();
                 idle_timer.reset();
                 st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
@@ -10512,6 +10514,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
                             update_fallback_gop(model->hex, model->engine);
                             auto_gov.reset();
+                            async_src_interval.reset();
                             elastic_ctrl.reset();
                             idle_timer.reset();
                             st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
@@ -11202,9 +11205,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         // Desktop Duplication has no waitable frame handle. Probe once for
                         // a newer frame, then sleep on completion instead of polling.
                         const int rc = completion && readbacks.full() ? 0 :
-                            dxgi_dup.acquire(src_tex, completion ? 0 : dx_wait_ms, sess_enabled ? &captured_source_ms : nullptr);
+                            dxgi_dup.acquire(src_tex, completion ? 0 : dx_wait_ms,
+                                (sess_enabled || st.auto_preset.load(std::memory_order_relaxed)) ? &captured_source_ms : nullptr);
                         if (sess_enabled) wait_end=now_ms();
                         if (rc == 1 && captured_source_ms > 0) sess_tel.record_wgc_timestamps({captured_source_ms});
+                        if (rc == 1 && !st.sync_mode.load(std::memory_order_relaxed)) {
+                            async_src_interval.observe_stamp(captured_source_ms, now_ms());
+                        }
                         if (rc == 0 && completion) {
                             if (WaitForSingleObject(completion,dx_wait_ms)==WAIT_FAILED) readbacks.disable();
                             readback_wake=true;
@@ -11681,6 +11688,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             frame = wgc.drain_latest(dropped,
                                 (sess_enabled || st.sync_cadence ||
+                                 st.auto_preset.load(std::memory_order_relaxed) ||
                                  (st.sync_mode.load(std::memory_order_relaxed) &&
                                   st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action))
                                 ? &rel_ts : nullptr,
@@ -11739,6 +11747,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !active_is_dxgi && !capture_is_monitor_space && !overlap_promoted;
                             int thermal_cadence_min_m = 1;
                             if (st.sync_mode.load(std::memory_order_relaxed) && !active_is_dxgi) {
+                                async_src_interval.reset();
                                 sync_thermal_pacer.observe_source_stamps(rel_ts, now_ms());
                                 const bool sync_thermal_eligible = st.enabled.load(std::memory_order_relaxed) &&
                                     st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
@@ -11764,6 +11773,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     continue;
                                 }
                             } else {
+                                if (!active_is_dxgi) async_src_interval.observe_stamps(rel_ts, now_ms());
                                 sync_thermal_pacer.reset();
                                 st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
                             }
@@ -14809,7 +14819,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording && !view_only_recompose) {
                                 const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, false,
-                                                                    avg_qnn, avg_tot, tp1);
+                                                                    avg_qnn, avg_tot, tp1, false, false,
+                                                                    async_src_interval.median_ms());
                                 if (nxt_p >= 0 && nxt_p != active_preset_cur &&
                                     gpu_auto_hyst.allow_switch(tp1, active_preset_cur, nxt_p, gpu_frame, nxt_p > active_preset_cur, false)) {
                                     st.active_preset_idx.store(nxt_p, std::memory_order_release);

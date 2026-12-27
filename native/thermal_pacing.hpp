@@ -407,6 +407,55 @@ inline double sync_processing_ms(double pack_ms, double qnn_ms, double dec_ms, d
     return std::max(0.0, pack_ms) + std::max(0.0, qnn_ms) + std::max(0.0, dec_ms) + std::max(0.0, comp_ms);
 }
 
+// Rolling median tracker for captured game frame intervals (used by Async AutoPresetGovernor).
+struct SourceIntervalTracker {
+    static constexpr size_t kRingCap = 16;
+    static constexpr size_t kMinSamples = 6;
+
+    void reset() {
+        intervals_.clear();
+        last_ts_ms_ = 0.0;
+    }
+
+    void observe_stamp(double ts_ms, double fallback_now_ms) {
+        const double s = (std::isfinite(ts_ms) && ts_ms > 0.0) ? ts_ms : fallback_now_ms;
+        if (!std::isfinite(s) || s <= 0.0) return;
+        if (last_ts_ms_ > 0.0 && s > last_ts_ms_) {
+            const double dt = s - last_ts_ms_;
+            if (dt >= 3.0 && dt <= 250.0) {
+                if (intervals_.size() == kRingCap) intervals_.erase(intervals_.begin());
+                intervals_.push_back(dt);
+            }
+        }
+        if (s > last_ts_ms_) last_ts_ms_ = s;
+    }
+
+    void observe_stamps(const std::vector<double>& stamps_ms, double fallback_now_ms) {
+        bool any_positive = false;
+        for (double s : stamps_ms) {
+            if (std::isfinite(s) && s > 0.0) {
+                any_positive = true;
+                observe_stamp(s, fallback_now_ms);
+            }
+        }
+        if (!any_positive) observe_stamp(0.0, fallback_now_ms);
+    }
+
+    double median_ms() const {
+        if (intervals_.size() < kMinSamples) return 0.0;
+        std::vector<double> sorted = intervals_;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t n = sorted.size();
+        return (n & 1u) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+    }
+
+    size_t sample_count() const { return intervals_.size(); }
+
+private:
+    std::vector<double> intervals_;
+    double last_ts_ms_ = 0.0;
+};
+
 // -----------------------------------------------------------------------------
 // Feature #5: Auto-Cadence Preset Governor (Hysteresis-guarded 1x / 2x ladder stepper)
 // -----------------------------------------------------------------------------
@@ -457,12 +506,15 @@ public:
 
     // Returns new preset index if a step should happen, or -1 if staying on cur_idx.
     // For Sync mode, rolling_proc_ms must be processing time only (excluding queue/Present waits).
+    // For Async mode, optional median_source_interval_ms lets limits track the game's frame rate
+    // (step down > max(18.2, 0.85 * min(interval, 35)), step up <= max(15.0, 0.70 * min(interval, 35))).
     template <class Preset>
     int evaluate(const std::vector<Preset>& presets,
                  int cur_idx, bool is_sync,
                  double rolling_npu_ms, double rolling_proc_ms,
                  double now_ms_val, bool ignore_time_gate = false,
-                 bool thermal_hot = false) {
+                 bool thermal_hot = false,
+                 double median_source_interval_ms = 0.0) {
         if (rolling_npu_ms <= 0.1) return -1;
         const auto ladder = build_ladder(presets, cur_idx);
         const int pos = find_ladder_pos(ladder, cur_idx);
@@ -473,8 +525,16 @@ public:
             if (last_step_ms_ > 0.0 && (now_ms_val - last_step_ms_) < 3000.0) return -1;
         }
 
+        double async_down_ms = 18.2;
+        double async_up_ms = 15.0;
+        if (!is_sync && std::isfinite(median_source_interval_ms) && median_source_interval_ms > 0.0) {
+            const double eff_iv = std::min(median_source_interval_ms, 35.0);
+            async_down_ms = std::max(18.2, 0.85 * eff_iv);
+            async_up_ms = std::max(15.0, 0.70 * eff_iv);
+        }
+
         const bool overloaded = (is_sync && thermal_hot) ||
-            (is_sync ? (rolling_proc_ms > 16.5) : (rolling_npu_ms > 18.2));
+            (is_sync ? (rolling_proc_ms > 16.5) : (rolling_npu_ms > async_down_ms));
         if (overloaded) {
             up_streak_ = 0;
             if (pos > 0 && (++down_streak_ >= 1)) {
@@ -493,7 +553,7 @@ public:
             const double ratio = (g_cur > 0.0 && g_nxt > 0.0) ? (g_nxt / g_cur) : 1.35;
             const double proj_npu = rolling_npu_ms * ratio;
             const double host_overhead = std::max(0.0, rolling_proc_ms - rolling_npu_ms);
-            const bool has_headroom = is_sync ? ((host_overhead + proj_npu) <= 13.8) : (proj_npu <= 15.0);
+            const bool has_headroom = is_sync ? ((host_overhead + proj_npu) <= 13.8) : (proj_npu <= async_up_ms);
             if (has_headroom) {
                 if (++up_streak_ >= 2) {
                     up_streak_ = 0;

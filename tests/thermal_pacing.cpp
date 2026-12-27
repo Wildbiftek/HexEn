@@ -292,5 +292,115 @@ int main() {
         assert(ga.async_rel_guard.verified());
         assert(ga.async_rel_guard.reverted_count == 1);
     }
+
+    // Step 3 (r32): FPS-aware Async AutoPresetGovernor thresholds:
+    //   down > max(18.2, 0.85 * min(interval, 35)), up <= max(15.0, 0.70 * min(interval, 35)).
+    //   No interval (0) or 60 FPS -> legacy 18.2 / 15.0 ms. Sync limits untouched (16.5 / 13.8 ms).
+    {
+        // Preset B 1x ladder (realistic GOPs & Hexagon V81 NPU ms):
+        //   0: 1x_320 (15.2 GOP, 6.4 ms)
+        //   1: 1x_384 (24.0 GOP, 8.9 ms)
+        //   2: 1x_448 (31.0 GOP, 10.8 ms)
+        //   3: 1x_512 (38.6 GOP, 14.0 ms)
+        //   4: 1x_640 (58.9 GOP, 21.7 ms)
+        const std::vector<DummyPreset> b1x{
+            {false, false, 15.2}, {false, false, 24.0}, {false, false, 31.0},
+            {false, false, 38.6}, {false, false, 58.9},
+        };
+        const double b1x_ms[] = {6.4, 8.9, 10.8, 14.0, 21.7};
+
+        // 1) 27 FPS (37.0 ms -> clamped 35.0 ms -> down=29.75 ms, up=24.50 ms): 1x_640 (21.7 ms) HOLDS!
+        AutoPresetGovernor g27;
+        for (int step = 0; step < 20; ++step) {
+            const int nxt = g27.evaluate(b1x, 4, false, b1x_ms[4], b1x_ms[4] + 2.0, 1000.0 + step * 2000.0, false, false, 37.0);
+            assert(nxt == -1);
+        }
+        // Starting on 1x_512 at 27 FPS -> steps UP to 1x_640 and holds without bouncing!
+        g27.reset();
+        int cur = 3;
+        int switches = 0;
+        for (int step = 0; step < 30; ++step) {
+            const int nxt = g27.evaluate(b1x, cur, false, b1x_ms[cur], b1x_ms[cur] + 2.0, 1000.0 + step * 2000.0, false, false, 37.0);
+            if (nxt >= 0) { cur = nxt; ++switches; }
+        }
+        assert(cur == 4 && switches == 1);
+
+        // 2) 60 FPS (16.67 ms) AND no interval (0.0 ms): exact same 18.2 / 15.0 ms behavior -> 1x_640 steps down to 1x_512!
+        for (double iv : {0.0, 16.6667}) {
+            AutoPresetGovernor g60;
+            assert(g60.evaluate(b1x, 4, false, 21.7, 23.0, 5000.0, true, false, iv) == 3);
+            assert(g60.evaluate(b1x, 3, false, 14.0, 15.5, 9000.0, true, false, iv) == -1);
+            assert(g60.evaluate(b1x, 3, false, 14.0, 15.5, 13000.0, true, false, iv) == -1);
+        }
+
+        // 3) No back-and-forth oscillation at 30, 40, or 45 FPS across 40 consecutive evaluations (both 1x and 2x ladders)!
+        const std::vector<DummyPreset> b2x{
+            {true, false, 39.2},  // 2x_320_384 (15.3 ms)
+            {true, false, 55.0},  // 2x_384_448 (19.7 ms)
+            {true, false, 62.6},  // 2x_384_512 (22.9 ms)
+            {true, false, 97.5},  // 2x_512_640 (35.7 ms)
+        };
+        const double b2x_ms[] = {15.3, 19.7, 22.9, 35.7};
+
+        for (double fps : {27.0, 30.0, 40.0, 45.0, 60.0}) {
+            const double iv = 1000.0 / fps;
+            // Test 1x ladder starting from top (1x_640) and from mid (1x_448)
+            for (int start_idx : {4, 2}) {
+                AutoPresetGovernor g;
+                int idx = start_idx;
+                int up_cnt = 0, down_cnt = 0;
+                for (int k = 0; k < 40; ++k) {
+                    const int nxt = g.evaluate(b1x, idx, false, b1x_ms[idx], b1x_ms[idx] + 2.0,
+                                               1000.0 + k * 2000.0, false, false, iv);
+                    if (nxt >= 0) {
+                        if (nxt > idx) ++up_cnt;
+                        else ++down_cnt;
+                        idx = nxt;
+                    }
+                }
+                // Monotonic convergence: never steps both up and down!
+                assert(!(up_cnt > 0 && down_cnt > 0));
+                if (fps <= 30.0) assert(idx == 4); // 1x_640 holds at 27 and 30 FPS
+                if (fps >= 40.0) assert(idx == 3); // 1x_512 holds cleanly at 40, 45, 60 FPS
+            }
+            // Test 2x ladder starting from top (2x_512_640) and bottom (2x_320_384)
+            for (int start_idx : {3, 0}) {
+                AutoPresetGovernor g;
+                int idx = start_idx;
+                int up_cnt = 0, down_cnt = 0;
+                for (int k = 0; k < 40; ++k) {
+                    const int nxt = g.evaluate(b2x, idx, false, b2x_ms[idx], b2x_ms[idx] + 2.0,
+                                               1000.0 + k * 2000.0, false, false, iv);
+                    if (nxt >= 0) {
+                        if (nxt > idx) ++up_cnt;
+                        else ++down_cnt;
+                        idx = nxt;
+                    }
+                }
+                assert(!(up_cnt > 0 && down_cnt > 0));
+            }
+        }
+
+        // 4) Sync limits MUST remain untouched (16.5 down / 13.8 up) even when interval=37 ms is passed!
+        AutoPresetGovernor gsync;
+        assert(gsync.evaluate(b1x, 4, true, 14.0, 17.0, 5000.0, true, false, 37.0) == 3);
+        assert(gsync.evaluate(b1x, 3, true, 12.0, 14.0, 9000.0, true, false, 37.0) == -1);
+
+        // 5) SourceIntervalTracker: returns 0 until >= 6 intervals, then accurate median ignoring outliers
+        SourceIntervalTracker tr;
+        double ts = 1000.0;
+        tr.observe_stamps({ts}, ts);
+        for (int i = 0; i < 5; ++i) {
+            ts += 37.0;
+            tr.observe_stamps({ts}, ts);
+            assert(tr.median_ms() == 0.0);
+        }
+        ts += 37.0;
+        tr.observe_stamps({ts}, ts);
+        assert(std::abs(tr.median_ms() - 37.0) < 1e-6);
+        ts += 150.0; // single spike ignored by median
+        tr.observe_stamps({ts}, ts);
+        assert(std::abs(tr.median_ms() - 37.0) < 1e-6);
+    }
     return 0;
 }
