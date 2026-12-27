@@ -3460,7 +3460,7 @@ struct OverlayState {
     bool sync_draw=false,sync_shared=false,sync_cycle=false;
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
-    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, sync_selfcheck=true, sync_sdr=false;
+    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, sync_selfcheck=true, sync_sdr=true;
     bool sync_thermal_action=true;
     hexen::sync::SyncSelfCheckCache selfcheck_cache;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
@@ -9473,7 +9473,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                 WgcCapture wgc;
                 const bool want_vk_3buf = st.vk_zero && (st.vk_requested || st.output.load() == hexen::Output::Vulkan);
-                wgc.buffers=(player_route || st.sync_overlap || want_vk_3buf) ? 3 : st.wgc_buffers;
+                wgc.buffers=(player_route || (st.sync_overlap && matched_route) || want_vk_3buf) ? 3 : st.wgc_buffers;
                 wgc.trace=st.readback_trace || st.capture_clock;
                 wgc.attach_device(device.Get());
                 DesktopDupCapture dxgi_dup;
@@ -15033,7 +15033,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     : nullptr;
                                 const bool use_sync_overlap = st.sync_overlap && matched_route && gpu_frame && dx12 &&
                                     dx12->resident_guide && !is_4k_tile && !reuse_sync_edit && !sync_npu_passthrough &&
-                                    !st.sync_cadence &&
+                                    !st.sync_verify && !st.sync_cadence &&
                                     !st.sync_thermal_stride_active.load(std::memory_order_relaxed) &&
                                     !active_is_dxgi && wgc.signal;
                                 if (use_sync_overlap) {
@@ -23661,7 +23661,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_draw=false,sync_shared=false,sync_cycle=false;
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
-    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
+    bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, verify_sync_overlap=false;
     bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false, verify_vk_sync=false;
     bool sync_thermal_action=true;
     fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out, verify_vk_sync_out;
@@ -24043,6 +24043,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--sync-fg-hold4") sync_fg_hold4=true;
             else if (arg == L"--sync-cadence") sync_cadence=true;
             else if (arg == L"--sync-overlap") sync_overlap=true;
+            else if (arg == L"--no-sync-overlap") sync_overlap=false;
             else if (arg == L"--sync-selfcheck") sync_selfcheck=true;
             else if (arg == L"--no-sync-selfcheck") sync_selfcheck=false;
             else if (arg == L"--sync-sdr") sync_sdr=true;

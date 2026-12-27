@@ -482,8 +482,7 @@ def run(args,target,env,power,path,mode):
             cmd.append("--sync-ahead")
         if args.cadence:
             cmd.append("--sync-cadence")
-        if args.overlap:
-            cmd.append("--sync-overlap")
+        cmd.append("--sync-overlap" if args.overlap else "--no-sync-overlap")
         if args.no_sync_thermal_action:
             cmd.append("--no-sync-thermal-action")
         if args.poll_us is not None:
