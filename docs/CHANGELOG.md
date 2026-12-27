@@ -1,5 +1,21 @@
 # HexEn change log
 
+## [r30 Zero-Copy Chain](R30_RELEASE.md) · 2026-12-26
+
+- **DX12 Overlap (`Auto` default):** Add native Adreno TBDR Tier-1 `BeginRenderPass(DISCARD)`, Direct-queue compute motion flow (`csFlow`), cached swapchain RTVs, batched `ResourceBarrier` arrays, root-signature visibility flags, `CREATE_NOT_ZEROED`, shader bytecode caching, and opt-in `--dx12-defer-join` / `--dx12-host-grid` (`−26.8%` CPU submit, `−8.3 ms` correction age in *Clair Obscur*, `0` pixel diffs).
+- **Vulkan 1.4 Apex:** Add zero-copy Direct WGC import (`−41.5 MiB` staging copy), ticketed generation-token ION ring (`1.5M` steps, `0` overlaps), spec-compliant external-host mapping + live `GPU → ION → Hexagon V81` coherency self-check, TP L1 `SAMPLED_IMAGE` reconstruct (`−14.0%` Full-GMEM GPU), non-freezing fault recovery (**3/3 live in *Clair Obscur***), live/prefs Vulkan-to-DX11 fallback fix, opt-in zero-history `--vk-framewarp` and `--vk-adaptive-contention`, and Vulkan 1.3 `--vk-base-tier`.
+- **Promoted visual, motion & stability defaults:** Hardware QCOM v1 frame-to-frame motion chaining & GPU catch-up on Vulkan (`95.8–99.0%` color-check pass rate in *Clair Obscur*), elapsed-time anti-flicker (`−79.1%` shimmer), unified bright-area White Point + `0.0005` tracker deadband + 4-axis `thin8` Text-Only HUD Guard + dark-preserving Surface Lock luminance balance, automatic Matched Sync driver self-checks, target-scoped Exclusive Fullscreen stand-down with 2-second auto-resume, and Sync Hot 2 W watt-savings guard.
+- **Backend & repo cleanup:** Retire legacy pre-Apex Vulkan (`async_vulkan.cpp` + companions), legacy Student V7/V8 engines, the UI `DX11 Hybrid` picker entry (`Auto` · `DX12` · `Vulkan` · `Compatible`), retired r27/r29 lab flags, and 20 unreferenced legacy experiment scripts (`−7,740+` lines). Existing model bundles work without reconversion.
+
+## [r29 Vulcan Prism](R29_RELEASE.md) · 2026-12-25
+
+- Ship console-grade **Vulkan 1.4 Apex** backend with `15.625 MiB` on-chip Adreno GMEM residency, hardware `textureBoxFilterQCOM` proxies, `FIFO_LATEST_READY`, and bit-exact **Zero-Copy Adreno → Hexagon V81 ION Lift** (`0 / 12,091,392` diffs).
+- Overhaul HUD & Loupe with a 3D raytraced ruby crystal X, `1.5×` larger Q6 optical Loupe with flat emerald-cut prism bevels, procedural IQ-Simplex fire/sparks unfold and smoke fold VFX, Snapdragon X (V73) Preview defaults, and Exclusive Fullscreen stand-down tray alerts.
+
+## [r28 Apex Lock](R28_RELEASE.md) · 2026-12-24
+
+- Upgrade asynchronous motion tracking with multi-layer consensus, color-guided disocclusion fill, and continuous two-band blending, keeping Preset B `1x_640` Async + Framewarp Auto as the Snapdragon X2 default.
+
 ## [r27 Launch Control](R27_RELEASE.md) · 2026-12-24
 
 - Add [Matched DX12 Sync](../QUICKSTART.md#matched-dx12-sync) for supported fixed A and B presets on the tested X2 HDR profile. Keep Async as the startup mode.

@@ -1,43 +1,94 @@
 # HexEn Grand Prix r30 · Zero-Copy Chain
 
-*(Release Candidate Notes — update the download tag link and SHA-256 below once tagged and published on GitHub.)*
-
-[Keep r29 handy](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261225-r29)
+[Download r30 for Windows ARM64](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261226-r30) · [Keep r29 handy](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261225-r29)
 
 ```text
   +----------------------------------------------------------+
   |  P1   ZERO-COPY CHAIN                      LAP   30/30   |
   |                                                          |
+  |     DX12 TBDR + csFlow        ->  -27% SUBMIT, -8ms AGE  |
   |     VULKAN DIRECT WGC + ION   ->  100% SEM SKIP, 0 ERR   |
-  |     QCOM v1 MOTION CHAIN      ->  0.20 ms GPU, 96.6% OK  |
+  |     QCOM v1 MOTION CHAIN      ->  0.20 ms GPU, 99.0% OK  |
   |     ELAPSED-TIME ANTIFLICKER  ->  -79.1% SHIMMER         |
   |                                                          |
   |     BONUS AWARDED        LOCKED ON THROUGH EVERY TURN    |
   +----------------------------------------------------------+
 ```
 
-**“Wait — did Vulkan just import WGC directly without copying 41 MiB, AND chain hardware block-match vectors straight into the flow shader in 0.20 ms?”**
+**“Wait — did DX12 Overlap just drop onto native Adreno TBDR render passes and compute motion flow, while Vulkan imported WGC straight off the swapchain AND chained hardware block-match vectors in 0.20 ms?”**
 
-**“And did the overlay stop getting confused when another app goes fullscreen?”**
+**“And did bright skies stop flattening the lighting while Resident Evil 3 finally holds Vulkan without falling back to DX11?”**
 
 **“Welcome to Zero-Copy Chain.”**
 
-**r30 Zero-Copy Chain** hardens the entire **Vulkan 1.4 Apex** stack for daily
-play, promotes **hardware-accelerated frame-to-frame motion chaining and GPU
-catch-up** on Adreno (`VK_QCOM_image_processing` v1, default ON for Vulkan),
-**elapsed-time anti-flicker (`-79.1%` shimmer, default ON)** for DX12 and
-Vulkan, **unified bright-area White Point + 4-axis `thin8` Text-Only HUD Guard
-+ dark-preserving Surface Lock luminance balance (default ON)**, and automatic
-**Matched Sync driver self-checks (default ON)**, scopes **Exclusive Fullscreen
-stand-down** strictly to the target game with 2-second auto-resume, retires
-dead r27/r29 lab flags, and fixes two subtle r29 bugs (**stale `384×224`
-motion-pyramid cache reuse** and **White Point Auto sticking above `100.1%`**
-after looking at a bright sky).
+**r30 Zero-Copy Chain** is our biggest engine-room overhaul since the Grand
+Prix began — **56 commits** spanning both **DX12 Overlap** and **Vulkan 1.4
+Apex**:
+
+- **Faster DX12 Overlap (`Auto` default):** Native Adreno TBDR Tier-1
+  `BeginRenderPass(DISCARD)`, Direct-queue compute motion flow (`csFlow`,
+  cutting `1x_640` flow nearly in half), cached persistent swapchain RTVs,
+  batched `ResourceBarrier` arrays, root-signature visibility flags,
+  `CREATE_NOT_ZEROED`, and in-memory shader bytecode caching (`−26.8%` CPU
+  submit, `−8.3 ms` correction age in *Clair Obscur*, `0` pixel diffs).
+- **Hardened Vulkan 1.4 Apex:** Zero-copy Direct WGC capture import (`−41.5 MiB`
+  staging copy), ticketed generation-token ION ring (`1.5M` randomized steps,
+  `0` overlaps), spec-compliant external-host mapping + live `GPU → ION →
+  Hexagon V81` coherency self-check, Adreno TP L1 `SAMPLED_IMAGE` reconstruct
+  (`−14.0%` Full-GMEM GPU time), non-freezing short-step fault recovery
+  (verified **3/3 live in *Clair Obscur*** with zero freezes), live/prefs
+  **Vulkan-to-DX11 fallback fix** (auto-enables RGB-JBU, cleanly releases
+  DirectComposition, rebinds 3-buffer WGC, and queries surface capabilities),
+  opt-in **Zero-History `--vk-framewarp`** and **`--vk-adaptive-contention`**,
+  and Vulkan 1.3 `--vk-base-tier`.
+- **Promoted visual & motion upgrades (default ON, with clean opt-outs):**
+  - **QCOM v1 hardware short-step motion chaining & GPU catch-up** on Vulkan
+    (`--flow-steps=off --no-flow-catchup` to opt out).
+  - **Elapsed-time anti-flicker (`−79.1%` shimmer)** on DX12 & Vulkan
+    (`--no-gpu-antiflicker` to opt out).
+  - **Unified Bright-Area White Point + 4-axis `thin8` Text-Only HUD Guard +
+    dark-preserving Surface Lock luminance balance** (`--legacy-bright` to opt
+    out).
+  - **Cached Matched Sync driver self-checks** (`--no-sync-selfcheck` to opt
+    out).
+- **Leaner cockpit & retired dead weight:** Scoped **Exclusive Fullscreen
+  stand-down** strictly to the target game with 2-second auto-resume, cleaned
+  the Graphics backend picker down to **`Auto` · `DX12` · `Vulkan` ·
+  `Compatible`**, and retired **7,740 lines** of legacy pre-Apex Vulkan,
+  Student V7/V8 engines, r27 lab flags, and obsolete experiment scripts.
 
 *(DX12 Overlap with Framewarp remains the `Auto` default renderer and Preset B
-`1x_640` Async remains the default preset; every promoted default retains a
-clean opt-out flag: `--legacy-bright`, `--no-gpu-antiflicker`,
-`--flow-steps=off --no-flow-catchup`, and `--no-sync-selfcheck`.)*
+`1x_640` Async remains the Snapdragon X2 default preset — confirmed by live
+mirrored *Clair Obscur* AC runs where DX12 Overlap's WDDM Node-4 Async Compute
+delivers `5.7 ms` median NPU pickup vs Vulkan's `23.7 ms` on shared Node 0.)*
+
+---
+
+## DX12 Overlap · Native TBDR Tier-1 Render Passes & Compute Motion Flow
+
+- **Direct-Queue `csFlow` & `BeginRenderPass(DISCARD)` (`native/dx12_hybrid.hpp`, `native/hybrid_shader.hpp`, `native/live_hybrid.hpp`, default ON; `--no-dx12-compute-flow` / `--no-dx12-render-pass` to opt out):**
+  - Confirmed Adreno X2-90 `RenderPassesTier = 1`; switched graphics passes to
+    hardware `ID3D12GraphicsCommandList4::BeginRenderPass(DISCARD)` and moved
+    motion flow off a graphics RTV pass onto a Direct-queue `8×8` compute
+    dispatch (`csFlow`), verified **bit-exact `0` diffs** across all arms in
+    `tests/dx12_replay.cpp`.
+  - Added cached persistent swapchain RTVs, batched `ResourceBarrier` arrays,
+    `D3D12_ROOT_SIGNATURE_FLAG_DENY_*` visibility flags, `CREATE_NOT_ZEROED`,
+    `GetDeviceRemovedReason()` diagnostics, thread-safe shader bytecode
+    caching, and opt-in `--dx12-defer-join` / `--dx12-host-grid`.
+  - **Offscreen contended ABBA (`2880×1800` HDR `1x_640`, unlocked AC):** GPU
+    draw `1.837 / 1.905 ms → 1.730 / 1.755 ms` (`−0.107 to −0.150 ms`/frame),
+    CPU submit **`−26.8%`** (`322.0 → 235.8 µs`; `−35.1%` with opt-in
+    `--dx12-defer-join --dx12-host-grid`).
+  - **Live Mode-8 contended duel (`2880×1800` HDR 60 FPS, unlocked AC, mirrored
+    ×2):** Highest throughput across all DX12 and Vulkan arms (`36.83 FPS`
+    [`+5.2%`], `25.32 fresh/s` [`+2.7%`], `−24.6%` producer CPU, `−10.4 ms`
+    Age p95).
+  - **Live *Clair Obscur: Expedition 33* AC mirrored ABBA (`2880×1800` HDR,
+    `1x_640`):** Cut correction age p95 **`−8.3 ms`** (`85.4 → 77.1 ms`) vs
+    legacy DX12, and led Vulkan Apex by `+1.31 FPS`, `+9.4%` fresh/s, `−20%`
+    Gap p95 (`50.6 vs 63.3 ms`), and nearly **2× fresher correction age**
+    (`77.1 vs 141.2 ms`).
 
 ---
 
@@ -74,8 +125,26 @@ clean opt-out flag: `--legacy-bright`, `--no-gpu-antiflicker`,
   `250 ms`, faults only at `2000 ms` or `VK_ERROR_DEVICE_LOST`), bounded
   present rebuilds (`3` in `60 s`), and independent fallback cascade
   **`Vulkan → DX12 Overlap → DX11`** with automatic timed retries (never
-  consuming DX12 retries). Verified via `--inject-vk-fault` (`timeout`,
-  `device_lost`, `present_fail`) and `--verify-vk-recovery`.
+  consuming DX12 retries). Verified **3/3 live in *Clair Obscur*** via
+  `--inject-vk-fault` (`timeout` → `186` DX12 frames, `device_lost` → `253`
+  DX12 frames, `present_fail` → `681 ms` in-place Vulkan rebuild + `282`
+  frames; `0` crashes, `0` frozen frames).
+- **TP L1 Reconstruct Upgrade, Adaptive Contention & RE3 Vulkan Fix:**
+  - Switched `compactImg` & `flowImg` reads in `vk_apex_reconstruct.frag` from
+    UAV `STORAGE_IMAGE` to Adreno TP L1 `SAMPLED_IMAGE` (`−0.232 ms / −14.0%`
+    Full-GMEM GPU time, `0.00000` identity diff).
+  - Added opt-in **`--vk-adaptive-contention`** (`native/vk_contention_policy.hpp`,
+    OFF by default): `0` false triggers unloaded (`T907/0/0`, `99.7%` ION
+    lift), and under 100% 3D contention cuts live Mode-8 Gap p95 to `78.2 ms`
+    and Age p95 to `164.8 ms` (`+12.2%` FPS over default Vulkan; in 28 FPS
+    *Clair Obscur*, cuts Gap p95 `63.3 → 54.9 ms` while trading `+31 ms` Age
+    p95 from Tier 2 piggybacking).
+  - Fixed live/prefs **Vulkan-to-DX11 fallback** (e.g., in *Resident Evil 3*):
+    selecting Vulkan/DX12/Auto automatically enables RGB-JBU (`native_mode`),
+    cleanly detaches and releases `dcomp_target` while rebinding 3-buffer WGC,
+    matches swapchain HDR/SDR format directly to the captured WGC texture,
+    queries `VkSurfaceCapabilitiesKHR`, and shows plain-English panel
+    diagnostics.
 - **Cached Offscreen Vulkan & Sync Driver Self-Checks:** `--sync-selfcheck` is
   now **ON by default** (`--no-sync-selfcheck` to opt out) so Qualcomm driver
   updates no longer silently disable Matched Sync; added matching
@@ -163,11 +232,16 @@ clean opt-out flag: `--legacy-bright`, `--no-gpu-antiflicker`,
     symmetrically across CPU NEON/scalar, DX12 HLSL, and Vulkan Apex GLSL
     (dark bands `0–63` bit-exact unchanged; cuts bright-band over-attenuation
     `17–25%` relative on real Returnal still and slow-pan frames).
-- **Housekeeping (`cleanup/r29-retired-flags` merged):** Retired rejected r27/r29
-  scheduling/Vulkan lab flags (`--vk-no-*`, `--sync-ahead`, `--sync-surface`,
-  etc.) and moved Vulkan recovery coordination out of `run_worker`.
+- **Housekeeping & Backend Retirement:** Retired legacy pre-Apex Vulkan
+  (`async_vulkan.cpp`, `async_dx_proxy.hpp`, `vulkan_framewarp.hpp`,
+  `vulkan_motion_shadow.hpp`), legacy Student V7/V8 model engines, the UI
+  `DX11 Hybrid` picker entry (leaving clean **`Auto` · `DX12` · `Vulkan` ·
+  `Compatible`**), dead r27/r29 scheduling flags, and 20 unreferenced
+  experiment scripts (`−7,740+` lines removed), and moved Vulkan recovery
+  coordination out of `run_worker`.
 
 See detailed silicon reports in
+[`docs/VULKAN_14_APEX_ARCHITECTURE.md`](VULKAN_14_APEX_ARCHITECTURE.md) (§5–§6F),
 [`docs/R30_VULKAN_VALIDATION_AND_R29_AUDIT.md`](R30_VULKAN_VALIDATION_AND_R29_AUDIT.md),
 [`docs/R31_FLOW_STEPS_AND_VK_BASE_TIER.md`](R31_FLOW_STEPS_AND_VK_BASE_TIER.md),
 and [`docs/R32_BRIGHT_LIGHTING_AND_HUD_GUARD.md`](R32_BRIGHT_LIGHTING_AND_HUD_GUARD.md).
@@ -175,8 +249,9 @@ and [`docs/R32_BRIGHT_LIGHTING_AND_HUD_GUARD.md`](R32_BRIGHT_LIGHTING_AND_HUD_GU
 ### A postcard from the foundry
 
 ```text
-  ADRENO  : "Imported WGC straight off the swapchain. Zero copies, zero semaphore waits."
-  QCOM IP : "Hardware block-match done in 0.20 ms. 96.6% of chained tiles passed color check."
+  DX12    : "Native TBDR BeginRenderPass + csFlow compute motion — 5.7 ms NPU pickup in Clair Obscur."
+  ADRENO  : "Imported WGC straight off the swapchain. Zero copies, zero semaphore waits, TP L1 textures."
+  QCOM IP : "Hardware block-match done in 0.20 ms. 99.0% of chained tiles passed color check."
   HEXAGON : "Ticketed ION ring clean across 1.5 million stress steps. Zero stale pyramids."
   TRACKER : "Looked away from the sun — white point back at 100.0% in seven seconds flat."
 ```
@@ -186,3 +261,10 @@ and [`docs/R32_BRIGHT_LIGHTING_AND_HUD_GUARD.md`](R32_BRIGHT_LIGHTING_AND_HUD_GU
 1. Exit any running overlay with **Ctrl+Alt+F12**.
 2. Extract the r30 ZIP into a fresh writable folder and copy your existing
    `models` folder across. **No model reconversion required.**
+
+## Verification & Download
+
+- **Portable ZIP:** `HexEn-Portable-20261226-r30-zero-copy-chain-win-arm64.zip`
+- **SHA-256:** *(stamped at build)*
+- **Tested runtime:** Windows 11 ARM64 (`28000`), Adreno X2-90 (`32.0.187.1`, Vulkan `1.4.351`), Hexagon V81 (`30.0.230.10000`), QAIRT `2.53.0.261127`.
+- **Automated suite:** `756/756` unit tests PASS, `10/10` portable packaging tests PASS, `verify_project_health` PASS, `dx12_replay` (`0` diffs), `--verify-sync-selfcheck` PASS, `--verify-vk-selfcheck` PASS.

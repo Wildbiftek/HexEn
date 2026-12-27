@@ -23,40 +23,46 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r29 · VULCAN PRISM](docs/R29_RELEASE.md)**
+**[GRAND PRIX r30 · ZERO-COPY CHAIN](docs/R30_RELEASE.md)**
 
-*Vulkan 1.4 Apex + Zero-Copy Adreno→Hexagon ION Lift. Forged Ruby Crystal X. 1.5× Q6 Loupe with Fire & Smoke Ignition.*
+*DX12 TBDR + Compute Motion Flow. Vulkan Direct WGC + QCOM v1 Motion Chain. Elapsed-Time Anti-Flicker. Bright-Area Relighting & `thin8` HUD Guard.*
 
 ```text
-  ░▒▓█  H E X E N   /   STAGE 29   /   VULCAN PRISM  █▓▒░
+  ░▒▓█  H E X E N   /   STAGE 30   /   ZERO-COPY CHAIN  █▓▒░
 
-           ◆   ◆   ◆   ◆   ◆              VK 1.4 APEX
-          🔥  ✦   💎   ✦  🔥              ZERO-COPY ION
+           ◆   ◆   ◆   ◆   ◆              DX12 TBDR + csFlow
+          ⚡  ✦   ⛓️   ✦  ⚡              QCOM v1 MOTION CHAIN
                        __
-          ╔═╗       __/29\____                  ▐▞▞▞▞▞▞▞▞
+          ╔═╗       __/30\____                  ▐▞▞▞▞▞▞▞▞
     ≋≋≋≋  ╚═╩══╤═══╧═══════╧═══╤══▷            ▐▚▚▚▚▚▚▚▚
               (●)             (●)               ▐
   ══════════════════════════════════════════════╪═════════
-          ADRENO  ⇄  ION  ⇄  HEXAGON           ▐  VULCAN PRISM
+      WGC  ⇄  ADRENO  ⇄  ION  ⇄  HEXAGON       ▐  ZERO-COPY CHAIN
 ```
 
-**“Wait — did Adreno just hand a quantized tensor straight into Hexagon’s ION ring without waking the CPU?”**
+**“Wait — did DX12 Overlap just shift onto native Adreno TBDR render passes and compute motion flow, while Vulkan imported WGC straight off the swapchain AND chained hardware block-match vectors in 0.20 ms?”**
 
-**“And did the Loupe just catch fire when it unfolded?”**
+**“And did bright skies stop flattening the lighting while the shimmer dropped nearly 80%?”**
 
-In **r29 Vulcan Prism**, HexEn ships a console-grade **Vulkan 1.4 Apex** backend
-with **15.625 MiB on-chip Adreno GMEM** residency, single-pass hardware
-`textureBoxFilterQCOM` proxies, **~6× lower CPU submit**, and **bit-exact
-Zero-Copy Adreno → Hexagon V81 ION Lift** (`0 / 12,091,392` diffs, **−41–42%**
-producer CPU time, **−69–70% p95 stutter** under 100% 3D GPU load; selectable
-under **System → Graphics backend → Vulkan**, while **DX12 Overlap** remains the
-`Auto` default). On the HUD, a **3D raytraced ruby crystal X** meets a **1.5×
-larger Q6 optical Loupe** (`0.95 ms` at `1.5×`, `2.45 ms` at `2.5×`, smooth
-flat emerald-cut bevels, procedural **IQ-Simplex fire + sparks** on unfold and
-**curling smoke** on fold), plus **Snapdragon X (V73)** Preview tuning and full
-**Exclusive Fullscreen auto-stand-down** with tray alerts.
+In **r30 Zero-Copy Chain**, both engines hit a new gear: **DX12 Overlap** (the
+`Auto` default) gains native Adreno TBDR Tier-1 `BeginRenderPass(DISCARD)`,
+Direct-queue compute motion flow (`csFlow`), cached swapchain RTVs, and batched
+barriers (**−26.8% CPU submit**, **−8.3 ms correction age** in *Clair Obscur*,
+`0` pixel diffs). **Vulkan 1.4 Apex** gains **zero-copy Direct WGC import**,
+a ticketed ION ring (`1.5M` stress steps, `0` overlaps), spec-compliant
+external-host coherency + live `GPU → ION → Hexagon V81` self-check, Adreno TP
+L1 reconstruct (`−14.0%` Full-GMEM GPU), non-freezing fault recovery (**3/3
+live in *Clair Obscur***), **QCOM v1 hardware short-step motion chaining & GPU
+catch-up** (`0.20 ms` GPU, **95.8–99.0%** color-check pass rate in *Clair
+Obscur*), opt-in **Zero-History `--vk-framewarp`** and
+**`--vk-adaptive-contention`**, and a live/prefs **Vulkan-to-DX11 fallback
+fix**. Both renderers now ship **elapsed-time anti-flicker (`−79.1%`
+shimmer)**, **unified bright-area White Point + `thin8` Text-Only HUD Guard +
+balanced Surface Lock**, target-scoped **Exclusive Fullscreen stand-down** with
+2-second auto-resume, automatic **Matched Sync self-checks**, and a cleaner
+4-mode Graphics backend picker (**`Auto` · `DX12` · `Vulkan` · `Compatible`**).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r28 Apex Lock](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261224-r28)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r29 Vulcan Prism](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261225-r29)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without
