@@ -3461,6 +3461,9 @@ struct OverlayState {
     std::atomic<bool> vk_ion_active{false};
     std::atomic<bool> vk_sync_ion_lift{false}; // Opt-in GPU->HTP ION lift in Vulkan Sync (default OFF: +3 ms DCVS map cost on serial Sync critical path)
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
+    std::atomic<bool> force_vk_sync_selfcheck_fail{false};
+    std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
+    std::string simulate_driver;
     std::map<std::string, bool> vk_sync_selfcheck_cache;
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
@@ -8240,6 +8243,7 @@ struct SessionTelemetry {
               {"governor_samples",hybrid.governor_clock.size()}}},
             {"effect_rate",hexen::rate_name(st.effect_rate.load())},{"effect_prediction",st.predict_effect.load()},
             {"presentation",hexen::output_name(st.output.load())},{"dx12_failed",st.dx12_failed.load()},{"vk_failed",st.vk_failed.load()},
+            {"vk_sync_selfcheck_runs",st.vk_sync_selfcheck_runs.load()},
             {"vk_recovery", st.vk_recovery.enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.vk_recovery.mu);
                 const auto& p = st.vk_recovery.policy;
@@ -9093,6 +9097,288 @@ hexen::sync::SyncSelfCheckEntry run_matched_hdr_selfcheck_core(
     return entry;
 }
 
+bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
+#ifndef HEXEN_VK_APEX
+    (void)model;
+    if (out_rep) *out_rep = Json{{"passed", false}, {"error", "HEXEN_VK_APEX disabled"}};
+    return false;
+#else
+    if (!model.hex.is_unified || !model.hex.is_teacher)
+        throw std::runtime_error("--verify-vk-sync requires unified teacher bundle");
+    struct VkSyncCheckGuard {
+        AnyStudentEngine& eng;
+        bool prev_area;
+        bool prev_af;
+        overlay_extras::WhitePointConfig prev_wp_cfg;
+        VkSyncCheckGuard(AnyStudentEngine& e)
+            : eng(e), prev_area(e.area_proxy()), prev_af(e.anti_flicker_temporal()), prev_wp_cfg(e.sync_wp_cfg) {
+            eng.set_area_proxy(false);
+            eng.set_anti_flicker_temporal(false);
+        }
+        ~VkSyncCheckGuard() {
+            eng.set_area_proxy(prev_area);
+            eng.set_anti_flicker_temporal(prev_af);
+            eng.sync_wp_cfg = prev_wp_cfg;
+            eng.sync_wp_tracker.reset();
+            eng.recurrence.reset();
+            eng.last_sync_input = {};
+        }
+    } guard(model.engine);
+
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = DefWindowProcW;
+    oc.hInstance = GetModuleHandleW(nullptr);
+    oc.lpszClassName = L"UniversalHexagonVkSyncVerifyWnd";
+    RegisterClassExW(&oc);
+    constexpr int W = 1280, H = 720;
+    HWND hw = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, oc.lpszClassName, L"HexEnVkSyncVerify", WS_POPUP,
+        0, 0, W, H, nullptr, nullptr, oc.hInstance, nullptr);
+    if (!hw) throw std::runtime_error("CreateWindowExW failed in run_verify_vk_sync_core");
+    struct HwndCloser {
+        HWND h;
+        ~HwndCloser() { if (h) DestroyWindow(h); }
+    } hw_guard{hw};
+
+    ComPtr<ID3D11Device> d3d11;
+    ComPtr<ID3D11DeviceContext> ctx11;
+    hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                               D3D11_SDK_VERSION, &d3d11, nullptr, &ctx11),
+             "D3D11CreateDevice(vk_sync)");
+
+    returnal_fast::ThreadPool pool(4);
+    model.engine.configure(W, H);
+
+    auto find_preset = [&](const std::string& id) -> int {
+        for (int i = 0; i < int(model.hex.unified_presets.size()); ++i)
+            if (model.hex.unified_presets[size_t(i)].id == id) return i;
+        return 0;
+    };
+    const int p384 = find_preset("1x_384");
+    const int p512 = find_preset("1x_512");
+
+    auto run_case = [&](const char* name, int req_pidx, bool hdr, bool foveate) -> Json {
+        model.engine.configure(W, H);
+        foveated::Settings fs_cfg = foveate ? foveated::Settings(true, 60, 60, 0, 0) : foveated::Settings{};
+        model.engine.set_foveation(req_pidx, true, 1, fs_cfg);
+        const int eff_pidx = (model.engine.foveated_preset >= 0) ? model.engine.foveated_preset : req_pidx;
+        const auto& pr = model.engine.working(eff_pidx);
+        const int gidx = pr.pass1_idx;
+        auto& eng = *model.engine.unified_engines[size_t(gidx)];
+        const int gw = eng.grid_w(), gh = eng.grid_h();
+
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = hdr;
+        cfg.single_submit = false;
+        cfg.use_qcom_box = !foveate;
+        cfg.use_tile_memory = true;
+        cfg.use_fifo_latest = true;
+        cfg.use_host_image_copy = true;
+        cfg.skip_ready_sem = true;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, gw, gh, cfg, true, 2, nullptr, nullptr, {});
+        const auto warp = foveated::make_gpu_warp(model.engine.focus_plan, 0, 0, gw, gh, false);
+        vk->set_foveation(warp);
+        HybridStats hs{};
+        LiveHybrid gpu(d3d11.Get(), ctx11.Get(), hs, false, nullptr, nullptr, 0, 0, gw, gh,
+                       hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM, vk.get());
+        const hexen_hdr::HdrSurfaceParams hdr_p = hexen_hdr::HdrSurfaceParams::from_nits(240.0f);
+        gpu.configure(W, H, 0, 0, eff_pidx, 0, 1, hdr ? hdr_p.sdr_white_scale : 1.0f);
+        gpu.set_foveation(warp);
+
+        // Configure Zero-Copy GPU -> Hexagon ION Lift inside Vulkan Matched Sync.
+        bool ion_lift_active = false;
+        if (eng.is_pure() && model.hex.ensure_ion_in_ring(gidx)) {
+            const auto& gslot = model.hex.unified_graphs[size_t(gidx)];
+            AsyncVk::IonLiftSpec ispec{};
+            ispec.lift_f16_1024b = eng.lift_weights_f16();
+            ispec.noise_f16 = eng.noise_f16();
+            ispec.grid_w = uint32_t(eng.grid_w());
+            ispec.grid_h = uint32_t(eng.grid_h());
+            ispec.field_w = uint32_t(eng.field_w());
+            ispec.field_h = uint32_t(eng.field_h());
+            ispec.y_offset = 0;
+            ispec.in_scale = eng.in_scale();
+            ispec.in_zp = float(eng.in_zp());
+            ispec.slot_count = gslot.ion_in_ring_count;
+            for (int si = 0; si < ispec.slot_count; ++si)
+                ispec.ion_ptrs[si] = gslot.ion_in_ring_u16[size_t(si)];
+            ispec.ion_bytes = gslot.in_bytes;
+            ion_lift_active = vk->configure_ion_lift(ispec);
+        }
+
+        const size_t bpp = hdr ? 8u : 4u;
+        const int pitch = W * int(bpp);
+        std::vector<uint8_t> src(size_t(H) * size_t(pitch));
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const float u = float(x) / float(W), v = float(y) / float(H);
+                const float r = std::clamp(0.10f + 0.65f * u + 0.15f * std::sin(u * 14.0f) * std::cos(v * 9.0f), 0.02f, 0.96f);
+                const float g = std::clamp(0.12f + 0.55f * v + 0.14f * std::cos(u * 11.0f + v * 7.0f), 0.02f, 0.96f);
+                const float b = std::clamp(0.14f + 0.45f * (1.0f - u) + 0.12f * std::sin(v * 13.0f), 0.02f, 0.96f);
+                if (hdr) {
+                    auto* p = reinterpret_cast<__fp16*>(src.data() + size_t(y) * size_t(pitch) + size_t(x) * 8u);
+                    p[0] = __fp16(r * hdr_p.sdr_white_scale);
+                    p[1] = __fp16(g * hdr_p.sdr_white_scale);
+                    p[2] = __fp16(b * hdr_p.sdr_white_scale);
+                    p[3] = __fp16(1.0f);
+                } else {
+                    auto* p = src.data() + size_t(y) * size_t(pitch) + size_t(x) * 4u;
+                    p[0] = uint8_t(std::clamp(int(std::lround(b * 255.0f)), 0, 255));
+                    p[1] = uint8_t(std::clamp(int(std::lround(g * 255.0f)), 0, 255));
+                    p[2] = uint8_t(std::clamp(int(std::lround(r * 255.0f)), 0, 255));
+                    p[3] = 255u;
+                }
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd{src.data(), UINT(pitch), 0};
+        ComPtr<ID3D11Texture2D> tex;
+        hr_check(d3d11->CreateTexture2D(&td, &sd, &tex), "CreateTexture2D(vk_sync)");
+
+        LiveHybrid::MatchedTicket tk{};
+        Dx12Hybrid::Lease dummy_lease{};
+        model.engine.sync_wp_tracker.reset();
+        model.engine.set_white_point_boost(1.35f);
+        model.engine.sync_wp_cfg = {1, 100};
+        if (!gpu.capture_matched_slot(tex.Get(), 1, 10.0, 0.0, nullptr, 0, tk))
+            throw std::runtime_error("capture_matched_slot(vk, prime) failed");
+        gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
+        const float primed_wp = model.engine.sync_wp_tracker.evaluate(
+            model.engine.u_delta1.data(), eng.grid_w(), eng.grid_h(),
+            eng.off_x(), eng.off_y(), eng.fit_w(), eng.fit_h(),
+            model.engine.sync_wp_cfg, 10.0);
+        const int armed_wp_milli = std::clamp(int(std::lround(primed_wp * 1000.0f)), 700, 1500);
+        const float armed_wp = float(armed_wp_milli) * 0.001f;
+
+        if (ion_lift_active) {
+            vk->arm_ion_slot(0, 1.0f / armed_wp, eng.nr_style(), eng.nr_tone(), eng.nr_structure(), eng.has_custom_conditioning());
+        }
+        if (!gpu.capture_matched_slot(tex.Get(), 2, 26.6, 0.0, nullptr, 0, tk))
+            throw std::runtime_error("capture_matched_slot(vk) failed");
+        gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
+
+        uint64_t ion_u16_diffs = 0;
+        if (ion_lift_active) {
+            std::vector<uint16_t> cpu_in(eng.in_elems());
+            eng.set_white_point_scale(armed_wp);
+            eng.run_front_from_proxy_nocopy(eng.slot(0), model.engine.u_delta1, cpu_in.data(), pool);
+            const uint16_t* gpu_in = model.hex.unified_graphs[size_t(gidx)].ion_in_ring_u16[0];
+            for (size_t i = 0; i < cpu_in.size(); ++i) {
+                if (gpu_in[i] != cpu_in[i]) ++ion_u16_diffs;
+            }
+        }
+
+        double proxy_max_diff = 0.0, proxy_rms = 0.0;
+        if (foveate) {
+            std::vector<float> cpu_prx;
+            if (hdr) eng.downsample_proxy_rgba16f(src.data(), pitch, cpu_prx, hdr_p.inv_white_scale, pool);
+            else eng.downsample_proxy(src.data(), pitch, cpu_prx, pool);
+            double psq = 0.0;
+            for (size_t i = 0; i < cpu_prx.size(); ++i) {
+                const double d = std::fabs(double(cpu_prx[i]) - double(model.engine.u_delta1[i]));
+                proxy_max_diff = std::max(proxy_max_diff, d);
+                psq += d * d;
+            }
+            proxy_rms = std::sqrt(psq / double(std::max<size_t>(1, cpu_prx.size())));
+        }
+
+        double pack_ms = 0, qnn_ms = 0, dec_ms = 0, comp_ms = 0;
+        std::atomic<uint64_t> npu_calls{0};
+        bool fp16_written = false;
+        bool ion_lift_used = false;
+        __fp16* fp16_dst = gpu.matched_slot_fp16_write_ptr(tk, true);
+        const int out_gidx = model.engine.run_unified_infer_sync(
+            eff_pidx, src.data(), W, H, pitch, 0.0f, pool,
+            pack_ms, qnn_ms, dec_ms, npu_calls,
+            nullptr, nullptr, nullptr, nullptr,
+            false, false, nullptr, hdr ? &hdr_p : nullptr, true, fp16_dst, &fp16_written,
+            ion_lift_active ? 0 : -1, armed_wp_milli, true, &ion_lift_used);
+        if (fp16_written) gpu.commit_matched_slot_packed(tk);
+        else gpu.pack_matched_slot(tk, model.engine.unified_engines[size_t(out_gidx)]->slot(0).edit_grid,
+                                   model.engine.unified_engines[size_t(out_gidx)]->slot(0).proxy, true);
+
+        const float scale = 1.35f;
+        gpu.draw_matched_slot(nullptr, tk, scale, true, true, nullptr, 1, false, 0, 0, 0);
+        if (!vk->present(nullptr, {}, {}, nullptr, false))
+            throw std::runtime_error("vk->present(vk_sync) failed");
+        const void* vk_out = vk->checked_output();
+        if (!vk_out) throw std::runtime_error("vk->checked_output null");
+
+        std::vector<uint8_t> cpu_out(size_t(H) * size_t(pitch));
+        overlay_extras::OverlayPostView pv{};
+        pv.hud_guard = true;
+        pv.surface_lock = 1;
+        model.engine.compose_unified_sync(out_gidx, src.data(), pitch, cpu_out.data(), pitch,
+                                          255.0f, 1.35f, true, pool, comp_ms, 0, &pv, hdr ? &hdr_p : nullptr);
+
+        double sq = 0.0, max_err = 0.0, eff_sq = 0.0;
+        size_t cnt = 0;
+        if (hdr) {
+            const auto* vp = static_cast<const __fp16*>(vk_out);
+            const auto* cp = reinterpret_cast<const __fp16*>(cpu_out.data());
+            const auto* sp = reinterpret_cast<const __fp16*>(src.data());
+            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
+                for (int c = 0; c < 3; ++c) {
+                    const double a = double(float(vp[i + c])) * double(hdr_p.inv_white_scale);
+                    const double b = double(float(cp[i + c])) * double(hdr_p.inv_white_scale);
+                    const double s = double(float(sp[i + c])) * double(hdr_p.inv_white_scale);
+                    const double d = std::fabs(a - b);
+                    sq += d * d;
+                    max_err = std::max(max_err, d);
+                    eff_sq += (b - s) * (b - s);
+                    ++cnt;
+                }
+            }
+        } else {
+            const auto* vp = static_cast<const uint8_t*>(vk_out);
+            const auto* cp = cpu_out.data();
+            const auto* sp = src.data();
+            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
+                for (int c = 0; c < 3; ++c) {
+                    const double a = double(vp[i + c]) / 255.0;
+                    const double b = double(cp[i + c]) / 255.0;
+                    const double s = double(sp[i + c]) / 255.0;
+                    const double d = std::fabs(a - b);
+                    sq += d * d;
+                    max_err = std::max(max_err, d);
+                    eff_sq += (b - s) * (b - s);
+                    ++cnt;
+                }
+            }
+        }
+        const double rms = std::sqrt(sq / double(std::max<size_t>(1, cnt)));
+        const double eff_rms = std::sqrt(eff_sq / double(std::max<size_t>(1, cnt)));
+        const bool ok = (rms < (hdr ? 0.0025 : 0.004)) && (max_err < 0.025) && (eff_rms > 0.005) &&
+                        (!foveate || (proxy_max_diff < 0.01 && proxy_rms < 0.001)) &&
+                        (!ion_lift_active || (ion_lift_used && ion_u16_diffs == 0));
+        return Json{
+            {"case", name}, {"hdr", hdr}, {"foveate", foveate}, {"preset", pr.id},
+            {"grid", std::to_string(gw) + "x" + std::to_string(gh)},
+            {"ion_lift_active", ion_lift_active}, {"ion_lift_used", ion_lift_used},
+            {"ion_u16_diffs", ion_u16_diffs}, {"wp_milli", model.engine.live_sync_wp_milli},
+            {"conditioned", model.engine.recurrence.enabled}, {"pack_ms", pack_ms},
+            {"qnn_ms", qnn_ms}, {"rms", rms}, {"max_err", max_err},
+            {"effect_rms", eff_rms}, {"proxy_max_diff", proxy_max_diff}, {"proxy_rms", proxy_rms}, {"passed", ok}
+        };
+    };
+
+    Json cases = Json::array();
+    cases.push_back(run_case("hdr_uniform", p384, true, false));
+    cases.push_back(run_case("sdr_uniform", p384, false, false));
+    cases.push_back(run_case("hdr_foveated_512_to_384", p512, true, true));
+
+    bool all_ok = true;
+    for (const auto& c : cases) all_ok = all_ok && c.value("passed", false);
+    if (out_rep) *out_rep = Json{{"passed", all_ok}, {"cases", cases}};
+    return all_ok;
+#endif
+}
+
 void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool quiet_logs) {
     // Keep CPU worker below game render/simulation priority so live games stay butter-smooth.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -9274,6 +9560,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             "hexagon",npu_ver,npu_driver,description) && npu_ver>=qnn_dep_check::Ver4{30,0,230,10000};
         bool gpu_ok=qnn_dep_check::query_best_class_driver(L"{4d36e968-e325-11ce-bfc1-08002be10318}",
             "adreno",gpu_ver,gpu_driver,description) && gpu_ver>=qnn_dep_check::Ver4{32,0,181,0};
+        if (!st.simulate_driver.empty()) {
+            gpu_driver = st.simulate_driver;
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            if (std::sscanf(gpu_driver.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+                gpu_ver = qnn_dep_check::Ver4{a, b, c, d};
+            } else {
+                gpu_ver = qnn_dep_check::Ver4{0, 0, 0, 0};
+            }
+            gpu_ok = gpu_ver >= qnn_dep_check::Ver4{32, 0, 181, 0};
+        }
         hexen::FeatureProfile profile{model->hex.detected_htp_arch,false,npu_ok,false};
         st.allow_sparse_motion=profile.sparse_motion();
         if(!st.motion_bundle.empty() && !profile.sparse_motion()) {
@@ -10172,7 +10468,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         (st.output==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) ||
                         !wants_stall() || st.dx12_failed)) request_overlap=false;
                     if(player_route && (!st.sync_mode || !st.enabled || st.monitor_mode || !hexen::wants_opaque(st.output.load()) ||
-                        st.output==hexen::Output::Dx11 || st.output==hexen::Output::Vulkan || st.dx12_failed || sync_interpolate)) request_match=false;
+                        st.output==hexen::Output::Dx11 ||
+                        (st.output==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) ||
+                        st.dx12_failed || sync_interpolate)) request_match=false;
                     const bool want_vk_3buf_now = wants_vk_3buf();
                     if (player_route!=request_match || overlap!=request_overlap || readback.stall!=wants_stall() ||
                         sync_interpolate!=wants_midpoints() || want_vk_3buf_now!=want_vk_3buf) {
@@ -11673,16 +11971,77 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 st.capture_first_post_resume_bgra.load() || st.record_samples.load() || latch_still_mode;
                             const bool history_active_cur = sync_family>=0 &&
                                 (neural::settings(sync_family,neural::command[sync_family].load()).variant!=0);
-                            if (!tested_x2 && st.sync_selfcheck && st.sync_mode.load(std::memory_order_relaxed) &&
+                            const bool sync_check_eligible =
+                                !tested_x2 && st.sync_mode.load(std::memory_order_relaxed) &&
                                 st.enabled.load(std::memory_order_relaxed) && st.sync_player &&
-                                !st.dx12_failed.load(std::memory_order_relaxed) &&
-                                (policy == hexen::Output::Auto || policy == hexen::Output::Dx12) &&
                                 !sync_interpolate && target_window && (want_hdr || st.sync_sdr) &&
                                 st.fast_npu_lift.load(std::memory_order_relaxed) &&
                                 !st.legacy_bridge.load(std::memory_order_relaxed) && !st.legacy_async_copy.load(std::memory_order_relaxed) &&
                                 st.split_mode.load(std::memory_order_relaxed) != 5 &&
                                 !st.split_present && !st.present_mailbox && !post_extras_cur &&
-                                requested_passes(false) == 1 && sync_preset_ok && sync_pure_ok && sync_grid_ok) {
+                                requested_passes(false) == 1 && sync_preset_ok && sync_pure_ok && sync_grid_ok;
+                            bool vk_sync_verified_cur = false;
+                            if (st.auto_vk_sync.load(std::memory_order_relaxed) && !tested_x2 &&
+                                st.vk_apex_available.load(std::memory_order_relaxed) &&
+                                !st.vk_failed.load(std::memory_order_relaxed) &&
+                                policy == hexen::Output::Auto) {
+                                const uint32_t htp_a = model ? model->hex.detected_htp_arch : 0u;
+                                const std::string vk_sc_key = hexen::vk_check::make_vk_selfcheck_key(
+                                    gpu_driver, selfcheck_build_id, htp_a);
+                                bool vk_sc_found = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(st.lock);
+                                    const auto it = st.vk_sync_selfcheck_cache.find(vk_sc_key);
+                                    if (it != st.vk_sync_selfcheck_cache.end()) {
+                                        vk_sc_found = true;
+                                        vk_sync_verified_cur = it->second;
+                                    }
+                                }
+                                // Run once per (driver + build + HTP arch) on X2-90 + V81 only; leave X1 manual.
+                                // Both passes and failures are cached, so a saved failure is never rerun.
+                                if (!vk_sc_found && sync_check_eligible && x2_v81_adapter) {
+                                    pipe.flush();
+                                    bool vk_sc_ok = false;
+                                    std::string vk_sc_detail;
+                                    st.vk_sync_selfcheck_runs.fetch_add(1, std::memory_order_relaxed);
+                                    if (st.force_vk_sync_selfcheck_fail.load(std::memory_order_relaxed)) {
+                                        vk_sc_ok = false;
+                                        vk_sc_detail = "forced failure (--force-vk-sync-selfcheck-fail)";
+                                    } else {
+                                        try {
+                                            Json vk_sc_rep;
+                                            vk_sc_ok = run_verify_vk_sync_core(*model, &vk_sc_rep);
+                                            if (!vk_sc_ok) vk_sc_detail = "parity case failed";
+                                        } catch (const std::exception& vex) {
+                                            vk_sc_ok = false;
+                                            vk_sc_detail = vex.what();
+                                        }
+                                    }
+                                    engine.configure(cw, ch);
+                                    engine.set_foveation(sync_index, true, requested_passes(false), sync_focus);
+                                    engine.recurrence.reset();
+                                    engine.last_sync_input = {};
+                                    {
+                                        std::lock_guard<std::mutex> lk(st.lock);
+                                        st.vk_sync_selfcheck_cache[vk_sc_key] = vk_sc_ok;
+                                    }
+                                    save_overlay_prefs(st);
+                                    vk_sync_verified_cur = vk_sc_ok;
+                                    if (!quiet_logs) {
+                                        std::fprintf(stderr,
+                                                     "[vk-sync] Self-check %s for key=%s%s%s\n",
+                                                     vk_sc_ok ? "PASSED" : "FAILED",
+                                                     vk_sc_key.c_str(),
+                                                     vk_sc_detail.empty() ? "" : ": ",
+                                                     vk_sc_detail.c_str());
+                                        std::fflush(stderr);
+                                    }
+                                }
+                            }
+                            if (sync_check_eligible && st.sync_selfcheck && !vk_sync_verified_cur &&
+                                !st.dx12_failed.load(std::memory_order_relaxed) &&
+                                (policy == hexen::Output::Auto || policy == hexen::Output::Dx12 ||
+                                 (policy == hexen::Output::Vulkan && st.vk_failed.load(std::memory_order_relaxed)))) {
                                 const std::string sc_preset_id = engine.working(eff_sync_index).id;
                                 {
                                     std::lock_guard<std::mutex> lk(st.lock);
@@ -11733,17 +12092,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                             }
                             const bool sync_selfcheck_ok = !tested_x2 && st.sync_selfcheck && selfcheck_checked_cur && selfcheck_passed_cur;
-                            bool vk_sync_verified_cur = false;
-                            if (st.auto_vk_sync.load(std::memory_order_relaxed) && !tested_x2) {
-                                const uint32_t htp_a = model ? model->hex.detected_htp_arch : 0u;
-                                const std::string vk_sc_key = hexen::vk_check::make_vk_selfcheck_key(
-                                    gpu_driver, selfcheck_build_id, htp_a);
-                                std::lock_guard<std::mutex> lk(st.lock);
-                                const auto it = st.vk_sync_selfcheck_cache.find(vk_sc_key);
-                                if (it != st.vk_sync_selfcheck_cache.end() && it->second) {
-                                    vk_sync_verified_cur = true;
-                                }
-                            }
                             hexen::pipeline::MatchedSyncGate sync_gate{};
                             sync_gate.sync_player = st.sync_player;
                             sync_gate.tested_hardware = tested_x2;
@@ -15866,10 +16214,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const bool is_sync = st.sync_mode.load(std::memory_order_relaxed);
                         const bool can_dx12_fallback =
                             !st.dx12_failed.load(std::memory_order_relaxed) &&
-                            st.allow_auto_output.load(std::memory_order_relaxed) &&
+                            (st.allow_auto_output.load(std::memory_order_relaxed) || (is_sync && st.sync_selfcheck)) &&
                             !st.monitor_mode.load(std::memory_order_relaxed) &&
                             (is_sync
-                                ? (st.sync_player && st.output.load(std::memory_order_relaxed) == hexen::Output::Auto)
+                                ? (st.sync_player &&
+                                   (st.output.load(std::memory_order_relaxed) == hexen::Output::Auto ||
+                                    st.output.load(std::memory_order_relaxed) == hexen::Output::Vulkan))
                                 : (st.release_overlap && wants_stall() && st.native_mode.load(std::memory_order_relaxed)));
                         const auto vdec = st.vk_recovery.handle_runtime_fault(
                             rec_ex.what(), is_npu_ex, site_is_vk_init, can_dx12_fallback, now_ms(), gen_now);
@@ -23320,260 +23670,11 @@ int run_verify_vk_sync(const fs::path& hexagon_dir, const fs::path& out_json) {
     std::cout << Json{{"passed", false}, {"error", "HEXEN_VK_APEX disabled"}}.dump(2) << "\n";
     return 1;
 #else
-    WNDCLASSEXW oc{};
-    oc.cbSize = sizeof(oc);
-    oc.lpfnWndProc = DefWindowProcW;
-    oc.hInstance = GetModuleHandleW(nullptr);
-    oc.lpszClassName = L"UniversalHexagonVkSyncVerifyWnd";
-    RegisterClassExW(&oc);
-    constexpr int W = 1280, H = 720;
-    HWND hw = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, oc.lpszClassName, L"HexEnVkSyncVerify", WS_POPUP,
-        0, 0, W, H, nullptr, nullptr, oc.hInstance, nullptr);
-    if (!hw) throw std::runtime_error("CreateWindowExW failed in --verify-vk-sync");
-
-    ComPtr<ID3D11Device> d3d11;
-    ComPtr<ID3D11DeviceContext> ctx11;
-    hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                               D3D11_SDK_VERSION, &d3d11, nullptr, &ctx11),
-             "D3D11CreateDevice(vk_sync)");
-
     OverlayState st;
     st.use_prefs = false;
-    WorkerModel model(hexagon_dir, st, W, H);
-    if (!model.hex.is_unified || !model.hex.is_teacher)
-        throw std::runtime_error("--verify-vk-sync requires unified teacher bundle");
-    returnal_fast::ThreadPool pool(4);
-    model.engine.configure(W, H);
-
-    auto find_preset = [&](const std::string& id) -> int {
-        for (int i = 0; i < int(model.hex.unified_presets.size()); ++i)
-            if (model.hex.unified_presets[size_t(i)].id == id) return i;
-        return 0;
-    };
-    const int p384 = find_preset("1x_384");
-    const int p512 = find_preset("1x_512");
-
-    auto run_case = [&](const char* name, int req_pidx, bool hdr, bool foveate) -> Json {
-        model.engine.configure(W, H);
-        foveated::Settings fs_cfg = foveate ? foveated::Settings(true, 60, 60, 0, 0) : foveated::Settings{};
-        model.engine.set_foveation(req_pidx, true, 1, fs_cfg);
-        const int eff_pidx = (model.engine.foveated_preset >= 0) ? model.engine.foveated_preset : req_pidx;
-        const auto& pr = model.engine.working(eff_pidx);
-        const int gidx = pr.pass1_idx;
-        auto& eng = *model.engine.unified_engines[size_t(gidx)];
-        const int gw = eng.grid_w(), gh = eng.grid_h();
-
-        hexen::vk_apex::Config cfg{};
-        cfg.hdr = hdr;
-        cfg.single_submit = false;
-        cfg.use_qcom_box = !foveate;
-        cfg.use_tile_memory = true;
-        cfg.use_fifo_latest = true;
-        cfg.use_host_image_copy = true;
-        cfg.skip_ready_sem = true;
-        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, gw, gh, cfg, true, 2, nullptr, nullptr, {});
-        const auto warp = foveated::make_gpu_warp(model.engine.focus_plan, 0, 0, gw, gh, false);
-        vk->set_foveation(warp);
-        HybridStats hs{};
-        LiveHybrid gpu(d3d11.Get(), ctx11.Get(), hs, false, nullptr, nullptr, 0, 0, gw, gh,
-                       hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM, vk.get());
-        const hexen_hdr::HdrSurfaceParams hdr_p = hexen_hdr::HdrSurfaceParams::from_nits(240.0f);
-        gpu.configure(W, H, 0, 0, eff_pidx, 0, 1, hdr ? hdr_p.sdr_white_scale : 1.0f);
-        gpu.set_foveation(warp);
-
-        // Configure Zero-Copy GPU -> Hexagon ION Lift inside Vulkan Matched Sync.
-        bool ion_lift_active = false;
-        if (eng.is_pure() && model.hex.ensure_ion_in_ring(gidx)) {
-            const auto& gslot = model.hex.unified_graphs[size_t(gidx)];
-            AsyncVk::IonLiftSpec ispec{};
-            ispec.lift_f16_1024b = eng.lift_weights_f16();
-            ispec.noise_f16 = eng.noise_f16();
-            ispec.grid_w = uint32_t(eng.grid_w());
-            ispec.grid_h = uint32_t(eng.grid_h());
-            ispec.field_w = uint32_t(eng.field_w());
-            ispec.field_h = uint32_t(eng.field_h());
-            ispec.y_offset = 0;
-            ispec.in_scale = eng.in_scale();
-            ispec.in_zp = float(eng.in_zp());
-            ispec.slot_count = gslot.ion_in_ring_count;
-            for (int si = 0; si < ispec.slot_count; ++si)
-                ispec.ion_ptrs[si] = gslot.ion_in_ring_u16[size_t(si)];
-            ispec.ion_bytes = gslot.in_bytes;
-            ion_lift_active = vk->configure_ion_lift(ispec);
-        }
-
-        const size_t bpp = hdr ? 8u : 4u;
-        const int pitch = W * int(bpp);
-        std::vector<uint8_t> src(size_t(H) * size_t(pitch));
-        for (int y = 0; y < H; ++y) {
-            for (int x = 0; x < W; ++x) {
-                const float u = float(x) / float(W), v = float(y) / float(H);
-                const float r = std::clamp(0.10f + 0.65f * u + 0.15f * std::sin(u * 14.0f) * std::cos(v * 9.0f), 0.02f, 0.96f);
-                const float g = std::clamp(0.12f + 0.55f * v + 0.14f * std::cos(u * 11.0f + v * 7.0f), 0.02f, 0.96f);
-                const float b = std::clamp(0.14f + 0.45f * (1.0f - u) + 0.12f * std::sin(v * 13.0f), 0.02f, 0.96f);
-                if (hdr) {
-                    auto* p = reinterpret_cast<__fp16*>(src.data() + size_t(y) * size_t(pitch) + size_t(x) * 8u);
-                    p[0] = __fp16(r * hdr_p.sdr_white_scale);
-                    p[1] = __fp16(g * hdr_p.sdr_white_scale);
-                    p[2] = __fp16(b * hdr_p.sdr_white_scale);
-                    p[3] = __fp16(1.0f);
-                } else {
-                    auto* p = src.data() + size_t(y) * size_t(pitch) + size_t(x) * 4u;
-                    p[0] = uint8_t(std::clamp(int(std::lround(b * 255.0f)), 0, 255));
-                    p[1] = uint8_t(std::clamp(int(std::lround(g * 255.0f)), 0, 255));
-                    p[2] = uint8_t(std::clamp(int(std::lround(r * 255.0f)), 0, 255));
-                    p[3] = 255u;
-                }
-            }
-        }
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA sd{src.data(), UINT(pitch), 0};
-        ComPtr<ID3D11Texture2D> tex;
-        hr_check(d3d11->CreateTexture2D(&td, &sd, &tex), "CreateTexture2D(vk_sync)");
-
-        LiveHybrid::MatchedTicket tk{};
-        Dx12Hybrid::Lease dummy_lease{};
-        model.engine.sync_wp_tracker.reset();
-        model.engine.set_white_point_boost(1.35f);
-        model.engine.sync_wp_cfg = {1, 100};
-        // Frame 1: capture proxy and prime Auto White Point tracker (simulating real live startup).
-        if (!gpu.capture_matched_slot(tex.Get(), 1, 10.0, 0.0, nullptr, 0, tk))
-            throw std::runtime_error("capture_matched_slot(vk, prime) failed");
-        gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
-        const float primed_wp = model.engine.sync_wp_tracker.evaluate(
-            model.engine.u_delta1.data(), eng.grid_w(), eng.grid_h(),
-            eng.off_x(), eng.off_y(), eng.fit_w(), eng.fit_h(),
-            model.engine.sync_wp_cfg, 10.0);
-        const int armed_wp_milli = std::clamp(int(std::lround(primed_wp * 1000.0f)), 700, 1500);
-        const float armed_wp = float(armed_wp_milli) * 0.001f;
-
-        // Frame 2: arm Zero-Copy GPU->Hexagon ION Lift at the live Auto WP and verify bit-exactness + output parity!
-        if (ion_lift_active) {
-            vk->arm_ion_slot(0, 1.0f / armed_wp, eng.nr_style(), eng.nr_tone(), eng.nr_structure(), eng.has_custom_conditioning());
-        }
-        if (!gpu.capture_matched_slot(tex.Get(), 2, 26.6, 0.0, nullptr, 0, tk))
-            throw std::runtime_error("capture_matched_slot(vk) failed");
-        gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
-
-        uint64_t ion_u16_diffs = 0;
-        if (ion_lift_active) {
-            std::vector<uint16_t> cpu_in(eng.in_elems());
-            eng.set_white_point_scale(armed_wp);
-            eng.run_front_from_proxy_nocopy(eng.slot(0), model.engine.u_delta1, cpu_in.data(), pool);
-            const uint16_t* gpu_in = model.hex.unified_graphs[size_t(gidx)].ion_in_ring_u16[0];
-            for (size_t i = 0; i < cpu_in.size(); ++i) {
-                if (gpu_in[i] != cpu_in[i]) ++ion_u16_diffs;
-            }
-        }
-
-        double proxy_max_diff = 0.0, proxy_rms = 0.0;
-        if (foveate) {
-            std::vector<float> cpu_prx;
-            if (hdr) eng.downsample_proxy_rgba16f(src.data(), pitch, cpu_prx, hdr_p.inv_white_scale, pool);
-            else eng.downsample_proxy(src.data(), pitch, cpu_prx, pool);
-            double psq = 0.0;
-            for (size_t i = 0; i < cpu_prx.size(); ++i) {
-                const double d = std::fabs(double(cpu_prx[i]) - double(model.engine.u_delta1[i]));
-                proxy_max_diff = std::max(proxy_max_diff, d);
-                psq += d * d;
-            }
-            proxy_rms = std::sqrt(psq / double(std::max<size_t>(1, cpu_prx.size())));
-        }
-
-        double pack_ms = 0, qnn_ms = 0, dec_ms = 0, comp_ms = 0;
-        std::atomic<uint64_t> npu_calls{0};
-        bool fp16_written = false;
-        bool ion_lift_used = false;
-        __fp16* fp16_dst = gpu.matched_slot_fp16_write_ptr(tk, true);
-        const int out_gidx = model.engine.run_unified_infer_sync(
-            eff_pidx, src.data(), W, H, pitch, 0.0f, pool,
-            pack_ms, qnn_ms, dec_ms, npu_calls,
-            nullptr, nullptr, nullptr, nullptr,
-            false, false, nullptr, hdr ? &hdr_p : nullptr, true, fp16_dst, &fp16_written,
-            ion_lift_active ? 0 : -1, armed_wp_milli, true, &ion_lift_used);
-        if (fp16_written) gpu.commit_matched_slot_packed(tk);
-        else gpu.pack_matched_slot(tk, model.engine.unified_engines[size_t(out_gidx)]->slot(0).edit_grid,
-                                   model.engine.unified_engines[size_t(out_gidx)]->slot(0).proxy, true);
-
-        const float scale = 1.35f;
-        gpu.draw_matched_slot(nullptr, tk, scale, true, true, nullptr, 1, false, 0, 0, 0);
-        if (!vk->present(nullptr, {}, {}, nullptr, false))
-            throw std::runtime_error("vk->present(vk_sync) failed");
-        const void* vk_out = vk->checked_output();
-        if (!vk_out) throw std::runtime_error("vk->checked_output null");
-
-        std::vector<uint8_t> cpu_out(size_t(H) * size_t(pitch));
-        overlay_extras::OverlayPostView pv{};
-        pv.hud_guard = true;
-        pv.surface_lock = 1;
-        model.engine.compose_unified_sync(out_gidx, src.data(), pitch, cpu_out.data(), pitch,
-                                          255.0f, 1.35f, true, pool, comp_ms, 0, &pv, hdr ? &hdr_p : nullptr);
-
-        double sq = 0.0, max_err = 0.0, eff_sq = 0.0;
-        size_t cnt = 0;
-        if (hdr) {
-            const auto* vp = static_cast<const __fp16*>(vk_out);
-            const auto* cp = reinterpret_cast<const __fp16*>(cpu_out.data());
-            const auto* sp = reinterpret_cast<const __fp16*>(src.data());
-            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
-                for (int c = 0; c < 3; ++c) {
-                    const double a = double(float(vp[i + c])) * double(hdr_p.inv_white_scale);
-                    const double b = double(float(cp[i + c])) * double(hdr_p.inv_white_scale);
-                    const double s = double(float(sp[i + c])) * double(hdr_p.inv_white_scale);
-                    const double d = std::fabs(a - b);
-                    sq += d * d;
-                    max_err = std::max(max_err, d);
-                    eff_sq += (b - s) * (b - s);
-                    ++cnt;
-                }
-            }
-        } else {
-            const auto* vp = static_cast<const uint8_t*>(vk_out);
-            const auto* cp = cpu_out.data();
-            const auto* sp = src.data();
-            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
-                for (int c = 0; c < 3; ++c) {
-                    const double a = double(vp[i + c]) / 255.0;
-                    const double b = double(cp[i + c]) / 255.0;
-                    const double s = double(sp[i + c]) / 255.0;
-                    const double d = std::fabs(a - b);
-                    sq += d * d;
-                    max_err = std::max(max_err, d);
-                    eff_sq += (b - s) * (b - s);
-                    ++cnt;
-                }
-            }
-        }
-        const double rms = std::sqrt(sq / double(std::max<size_t>(1, cnt)));
-        const double eff_rms = std::sqrt(eff_sq / double(std::max<size_t>(1, cnt)));
-        const bool ok = (rms < (hdr ? 0.0025 : 0.004)) && (max_err < 0.025) && (eff_rms > 0.005) &&
-                        (!foveate || (proxy_max_diff < 0.01 && proxy_rms < 0.001)) &&
-                        (!ion_lift_active || (ion_lift_used && ion_u16_diffs == 0));
-        return Json{
-            {"case", name}, {"hdr", hdr}, {"foveate", foveate}, {"preset", pr.id},
-            {"grid", std::to_string(gw) + "x" + std::to_string(gh)},
-            {"ion_lift_active", ion_lift_active}, {"ion_lift_used", ion_lift_used},
-            {"ion_u16_diffs", ion_u16_diffs}, {"wp_milli", model.engine.live_sync_wp_milli},
-            {"conditioned", model.engine.recurrence.enabled}, {"pack_ms", pack_ms},
-            {"qnn_ms", qnn_ms}, {"rms", rms}, {"max_err", max_err},
-            {"effect_rms", eff_rms}, {"proxy_max_diff", proxy_max_diff}, {"proxy_rms", proxy_rms}, {"passed", ok}
-        };
-    };
-
-    Json cases = Json::array();
-    cases.push_back(run_case("hdr_uniform", p384, true, false));
-    cases.push_back(run_case("sdr_uniform", p384, false, false));
-    cases.push_back(run_case("hdr_foveated_512_to_384", p512, true, true));
-    DestroyWindow(hw);
-
-    bool all_ok = true;
-    for (const auto& c : cases) all_ok = all_ok && c.value("passed", false);
-    Json rep = {{"passed", all_ok}, {"cases", cases}};
+    WorkerModel model(hexagon_dir, st, 1280, 720);
+    Json rep;
+    const bool all_ok = run_verify_vk_sync_core(model, &rep);
     if (!out_json.empty()) {
         if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
         std::ofstream f(out_json);
@@ -23945,6 +24046,9 @@ int wmain(int argc, wchar_t** argv) {
     bool has_auto_arg = false;
     int xray_mode = 0;
     bool use_prefs = true;
+    fs::path custom_prefs_path;
+    std::string simulate_driver;
+    bool force_vk_sync_selfcheck_fail = false;
     int split_mode = 0;
     bool has_split_arg = false;
     std::string init_preset;
@@ -24742,6 +24846,9 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--snapshot-dir") snapshot_dir = need();
             else if (arg == L"--no-prefs") use_prefs = false;
+            else if (arg == L"--prefs-file") { custom_prefs_path = fs::path(need()); use_prefs = true; }
+            else if (arg == L"--simulate-driver") { simulate_driver = utf8_from_wide(need()); }
+            else if (arg == L"--force-vk-sync-selfcheck-fail") { force_vk_sync_selfcheck_fail = true; }
             else if (arg == L"--split") {
                 const std::string sm = to_lower_ascii(utf8_from_wide(need()));
                 if (sm == "off" || sm == "0") split_mode = 0;
@@ -25135,7 +25242,11 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("--refresh-window requires --readback-stall and --session-log");
         st.readback_whole=readback_whole;
         st.readback_profile=readback_profile;
-        st.prefs_path = fs::path("results") / "universal_hexagon_overlay" / "overlay_prefs.json";
+        st.prefs_path = custom_prefs_path.empty()
+            ? (fs::path("results") / "universal_hexagon_overlay" / "overlay_prefs.json")
+            : custom_prefs_path;
+        st.simulate_driver = simulate_driver;
+        st.force_vk_sync_selfcheck_fail.store(force_vk_sync_selfcheck_fail);
         const hexen::FeatureProfile startup{qnn_dep_check::detect_effective_host_htp_arch()};
         int boost_idx = startup.initial_boost_index();
         if (!has_boost_arg) {
@@ -25511,7 +25622,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_pickup=vk_pickup;
         st.vk_late=vk_late;
         st.vk_ion_lift=vk_ion_lift;
-        if(sync_trace && (use_prefs || !sync_mode || session_log_path.empty() ||
+        if(sync_trace && ((use_prefs && custom_prefs_path.empty()) || !sync_mode || session_log_path.empty() ||
                           session_seconds<=0 || session_seconds>90))
             throw std::runtime_error("Sync tracing requires --sync --no-prefs and a session of at most 90 seconds");
         if(sync_matched && (st.output!=hexen::Output::Dx12 || direct_wgc || reference_dx12 || sync_frame_gen || opaque_flush ||

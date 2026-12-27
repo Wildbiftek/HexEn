@@ -236,14 +236,13 @@ inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
     if (!g.sync_player)
         return "Matched Sync disabled for this session";
     const bool wants_vk = (g.output == Output::Vulkan);
+    const bool vk_usable = g.vk_available && !g.vk_failed;
     const bool auto_vk = (g.output == Output::Auto && g.auto_vk_sync &&
-                          g.vk_available && !g.vk_failed && (g.tested_hardware || g.vk_sync_verified));
-    if (wants_vk) {
-        if (!g.vk_available)
-            return "Vulkan 1.4 Apex unavailable on this GPU/driver";
-        if (g.vk_failed)
-            return "Vulkan failed; using CPU Sync (or reset renderer)";
-    } else if (!auto_vk) {
+                          vk_usable && (g.tested_hardware || g.vk_sync_verified));
+    if (wants_vk && !g.vk_available) {
+        return "Vulkan 1.4 Apex unavailable on this GPU/driver";
+    }
+    if (!(wants_vk && vk_usable) && !auto_vk) {
         if (!g.tested_hardware) {
             if (g.selfcheck_enabled) {
                 if (g.selfcheck_checked && !g.selfcheck_passed)
@@ -255,8 +254,10 @@ inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
             }
         }
         if (g.dx12_failed)
-            return "DX12 failed; using CPU Sync (or reset renderer)";
-        if (g.output != Output::Auto && g.output != Output::Dx12)
+            return wants_vk
+                ? "Vulkan and DX12 failed; using CPU Sync (or reset renderer)"
+                : "DX12 failed; using CPU Sync (or reset renderer)";
+        if (g.output != Output::Auto && g.output != Output::Dx12 && !(wants_vk && g.vk_failed))
             return "Matched Sync needs Auto, DX12 or Vulkan output";
     }
     if (g.sync_frame_gen)

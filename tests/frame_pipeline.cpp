@@ -193,7 +193,24 @@ static void check_matched_sync_blocker() {
     check_blocked([](MatchedSyncGate& g) { g.dx12_failed = true; }, "DX12 failed");
     check_blocked([](MatchedSyncGate& g) { g.output = Output::Dx11; }, "Auto, DX12 or Vulkan");
     check_blocked([](MatchedSyncGate& g) { g.output = Output::Vulkan; g.vk_available = false; }, "Vulkan 1.4 Apex unavailable");
-    check_blocked([](MatchedSyncGate& g) { g.output = Output::Vulkan; g.vk_available = true; g.vk_failed = true; }, "Vulkan failed");
+    // Explicit Output::Vulkan faulting in Sync MUST cascade Vulkan -> DX12 Sync -> CPU Sync!
+    {
+        MatchedSyncGate g = eligible();
+        g.output = Output::Vulkan;
+        g.vk_available = true;
+        g.vk_failed = true;
+        g.dx12_failed = false;
+        assert(!matched_sync_prefers_vk(g));
+        assert(matched_sync_blocker(g) == nullptr); // DX12 Sync takes over!
+        g.tested_hardware = false;
+        g.selfcheck_enabled = true;
+        g.selfcheck_checked = true;
+        g.selfcheck_passed = true;
+        assert(matched_sync_blocker(g) == nullptr); // Unknown driver with DX12 selfcheck also falls back to DX12 Sync!
+        g.dx12_failed = true;
+        const char* both = matched_sync_blocker(g);
+        assert(both != nullptr && std::string_view(both).find("Vulkan and DX12 failed") != std::string_view::npos);
+    }
     {
         MatchedSyncGate g = eligible();
         g.output = Output::Vulkan;
