@@ -190,6 +190,11 @@ void test_pacer_cadence_power_and_contention() {
         if (i < 7) expect(!p.allow() && p.veto == VkSlipPacer::Veto::Cooldown, "cooldown frames must veto");
         else expect(p.allow(), "must recover after 2 cooldown frames");
     }
+
+    // 6. On-time fill at idle DCVS clock (6.8 ms GPU, no overlap on 33.3 ms interval) must NOT trigger cooldown!
+    pacer.reset();
+    pacer.observe_fill_complete(6.8, 6.8, 33.333, false);
+    expect(pacer.debt == 0 && pacer.cooldown == 0, "on-time fill must keep debt=0 and cooldown=0");
 }
 
 } // namespace

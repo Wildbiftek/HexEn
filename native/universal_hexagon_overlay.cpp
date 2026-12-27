@@ -12063,6 +12063,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
                                         st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
+                                        st.framewarp_configured.store(
+                                            vk && vk->framewarp_active() &&
+                                            st.vk_framewarp.load(std::memory_order_relaxed) &&
+                                            st.framewarp_enabled.load(std::memory_order_relaxed) &&
+                                            !want_vk_sync && st.local_motion.load(std::memory_order_relaxed) &&
+                                            !engine.focus_plan.active() &&
+                                            st.active_rate() == hexen::Rate::Full,
+                                            std::memory_order_relaxed);
                                         site_is_vk_init = false;
                                         vk->stopRequested = [&st]() { return st.stop.load(std::memory_order_acquire); };
                                         vk->stallCallback = [&st, ov_hwnd, &first_present_committed](bool hidden) {
@@ -14944,6 +14952,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hr_check(borrowed.release(),"Return Slipstream WGC input");
                             close_winrt(frame);
                         } else if (vk && vk->framewarp_active() && st.vk_framewarp.load(std::memory_order_relaxed) &&
+                                   st.framewarp_enabled.load(std::memory_order_relaxed) &&
+                                   !st.sync_mode.load(std::memory_order_relaxed) &&
+                                   st.local_motion.load(std::memory_order_relaxed) &&
+                                   !engine.focus_plan.active() && st.active_rate() == hexen::Rate::Full &&
                                    phr == S_OK && !npu_hold_off() && first_present_committed && !recording &&
                                    !split_mode_cur && !capture_is_monitor_space && captured_source_ms > 0.0 &&
                                    gen == st.target_generation.load() && st.should_capture.load() &&
@@ -14957,9 +14969,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const double dt_src = (prev_src > 0.0) ? (captured_source_ms - prev_src) : 0.0;
                                 const bool prev_fill_busy = !vk->fill_draw_done();
                                 if (vk_slip.fill_in_flight) {
+                                    // now_ms() - fill_submit_ms includes waiting for the next real frame to arrive
+                                    // (~19 ms at 30 FPS even when the fill finished in 1 ms!). Only charge elapsed
+                                    // wall time when the fill actually overlapped the next real frame.
+                                    const double fill_gpu = vk->last_fill_gpu_ms();
+                                    const double fill_wall = prev_fill_busy ? (now_ms() - vk_slip.fill_submit_ms) : fill_gpu;
                                     vk_slip.pacer.observe_fill_complete(
-                                        vk->last_fill_gpu_ms(), now_ms() - vk_slip.fill_submit_ms,
-                                        vk_slip.fill_source_dt, prev_fill_busy);
+                                        fill_gpu, fill_wall, vk_slip.fill_source_dt, prev_fill_busy);
                                     vk_slip.fill_in_flight = false;
                                 }
                                 double period = 0.0, remaining = 0.0;
@@ -14991,7 +15007,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                         vk_slip.pacer.steady >= 1 && vk_slip.pacer.steady < 4);
                                 if (!plan.allow() && !warm_only) {
                                     switch (plan.veto) {
-                                        case hexen::vk_slip::VkSlipPacer::Veto::Power:    ++vfs.veto_power; vk_slip.field.reset(); break;
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Power: {
+                                            ++vfs.veto_power;
+                                            const auto ph = slipstream::Governor::hold(
+                                                st.live_ac.load(std::memory_order_relaxed), pwatts, pstamp, now_ms(), hot);
+                                            st.framewarp_power_hold.store(int(ph), std::memory_order_relaxed);
+                                            vk_slip.field.reset();
+                                            break;
+                                        }
                                         case hexen::vk_slip::VkSlipPacer::Veto::Cadence:  ++vfs.veto_cadence; vk_slip.field.reset(); break;
                                         case hexen::vk_slip::VkSlipPacer::Veto::Cooldown: ++vfs.veto_cooldown; break;
                                         case hexen::vk_slip::VkSlipPacer::Veto::RealBusy: ++vfs.veto_real_busy; vk_slip.field.reset(); break;
@@ -15093,6 +15116,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (t_sub > plan.cutoff_ms) { ++vfs.veto_cutoff; return; }
                                 if (wgc_preempted(0)) return;
                                 if (st.stop.load(std::memory_order_acquire) || !st.enabled.load(std::memory_order_relaxed) ||
+                                    !st.framewarp_enabled.load(std::memory_order_relaxed) ||
                                     st.split_mode.load(std::memory_order_relaxed) != 0 ||
                                     gen != st.target_generation.load(std::memory_order_relaxed)) return;
                                 if (!vk->real_draw_done(cur_vk_slot) || !vk->fill_draw_done()) {
@@ -15118,6 +15142,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 double fill_gpu = 0.0;
                                 if (vk->present_fill(wf, &fill_gpu)) {
                                     ++vfs.fills_presented;
+                                    st.framewarp_power_hold.store(int(slipstream::Governor::Ready), std::memory_order_relaxed);
+                                    st.last_warp_ms.store(now_ms(), std::memory_order_relaxed);
                                     if (field_res.uniform) ++vfs.uniform_fills;
                                     if (field_res.separate_layers) ++vfs.layer_fills;
                                     if (field_res.has_hold_mask) ++vfs.hold_mask_fills;
@@ -26039,8 +26065,15 @@ int wmain(int argc, wchar_t** argv) {
             hooks.can_framewarp=[&st] { return st.framewarp_supported.load(); };
             hooks.framewarp=[&st] { return st.framewarp_enabled.load(); };
             hooks.framewarp_status=[&st]() -> std::string {
-                if(!st.overlap_active || !st.local_motion) return "Needs Overlap and Local motion";
-                if(!st.framewarp_configured) return "Needs Full rate and a 2x or >=512 preset";
+                if (st.vk_active.load(std::memory_order_relaxed)) {
+                    if (!st.vk_framewarp.load(std::memory_order_relaxed))
+                        return "Enable --vk-framewarp for Vulkan Framewarp";
+                    if (st.sync_mode.load(std::memory_order_relaxed) || !st.local_motion.load(std::memory_order_relaxed))
+                        return "Needs Async Vulkan and Local motion";
+                } else {
+                    if(!st.overlap_active || !st.local_motion) return "Needs Overlap and Local motion";
+                    if(!st.framewarp_configured) return "Needs Full rate and a 2x or >=512 preset";
+                }
                 const double stamp=st.power_sample_ms.load();
                 const double watts=st.live_soc_watts.load();
                 const bool hot=st.thermal_guard && st.thermal_state.load()==int(overlay_extras::ThermalState::Hot);
