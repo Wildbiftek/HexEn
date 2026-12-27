@@ -234,7 +234,27 @@ Measured **unlocked, AC** on the real shipping `universal_hexagon_overlay.exe` (
 - **Shipping `dx12_opt` (`BeginRenderPass` + `csFlow` + cached RTVs + batched barriers)** delivered the highest contended Display FPS (**`36.83 FPS`, `+5.2%`**) and Fresh/s (**`25.32/s`, `+2.7%`**), cut producer CPU **`-24.6%`** (`2.24 -> 1.69 ms`), trimmed correction age **`-10.4 ms`**, and kept unloaded SoC power **`-2.5 W` lower than Vulkan** (`22.89 W` vs `25.42 W`).
 - **`--vk-adaptive-contention` (WITHOUT `--vk-high`) is the standout Vulkan optimization:** zero false triggers unloaded (`T907/0/0`, `99.7%` Zero-Copy ION Lift, `56.5 ms` Age95), while under 100% 3D contention it engages Tier 2 in 5 frames to boost Vulkan from `31.52 -> 35.38 FPS (+12.2%)`, `22.53 -> 24.42 fresh/s (+8.4%)`, and achieve the **lowest correction age of any backend (`164.79 ms`, `-21.2 ms` fresher than `dx12_opt`)** with tighter display gaps (`78.18 ms` vs `84.94 ms`).
 - **Live-DWM Discovery on `--vk-high`:** Although `VK_QUEUE_GLOBAL_PRIORITY_HIGH (512)` boosted offscreen Vulkan throughput `+13–20%`, in live Mode-8 it **regressed** both `vk_default` (`31.52 -> 29.88 FPS`, `Gap95 80.2 -> 96.9 ms`) and `vk_adapt` (`35.38 -> 32.86 FPS`, `Age95 164.8 -> 192.6 ms`) because a high-priority overlay queue contends with `dwm.exe`'s own Node-0 desktop composition queue. Keep `--vk-high` strictly opt-in diagnostic and **do not promote** it.
-- *Live real-game Mode-8 validation (e.g. Clair Obscur) remains the gate before promoting `--vk-adaptive-contention` on by default or changing the `Auto` renderer from DX12 Overlap.*
+
+### F. Real-Game AC Validation: *Clair Obscur: Expedition 33* (`2880×1800` HDR, `unlocked, AC`, mirrored ×2)
+
+Measured live on *Clair Obscur: Expedition 33* (`2880×1800` HDR, UE5 DX12, ~28 FPS, `unlocked, AC`, `scripts/bench_clair_obscur_ac.py`, 16 s/arm × 2 mirrored rounds; native no-overlay baseline = `46.27 W` SoC / `18.85 W` GPU / `81.38 W` System):
+
+| Arm (*Clair Obscur*, `unlocked, AC`, mirrored ×2) | DispFPS (r0 / r1) | GameFPS | Fresh/s (r0 / r1) | Gap p95 | Age p95 | Pickup p50 / p95 | ION % | SoC W | GPU W | NPU W |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`dx12_opt_320_384` (`2x_320_384`, R30 Test 1)** | **`29.01`** (`29.24 / 28.78`) | **`29.32`** | **`26.86`** (`26.87 / 26.85`) | **`47.4 ms`** | **`65.1 ms`** | — | `0%` | **`48.45 W`** | `19.57 W` | **`2.13 W`** |
+| `dx12_legacy_640` (pre-opt DX12, `--no-framewarp`) | `27.42` (`25.72 / 29.11`) | `27.86` | `21.82` (`21.06 / 22.58`) | `51.1 ms` | `85.4 ms` | — | `0%` | `49.51 W` | `19.04 W` | `2.90 W` |
+| **`dx12_opt_640` (NEW shipping DX12: `BeginRenderPass` + `csFlow`)** | `27.47` (`26.59 / 28.34`) | `27.72` | `22.00` (`21.75 / 22.25`) | `50.6 ms` | **`77.1 ms`** | **`5.7 / 21.4 ms`** | `0%` | `50.11 W` | `19.11 W` | `2.97 W` |
+| `vk_default_640` (Vulkan 1.4 Apex default) | `26.16` (`24.69 / 27.62`) | `26.16` | `20.11` (`17.84 / 22.37`) | `63.3 ms` | `141.2 ms` | `23.7 / 66.5 ms` | **`99.0%`** | `49.58 W` | `19.13 W` | `2.66 W` |
+| `vk_adapt_640` (`--vk-adaptive-contention`, Tier 2 `T13/0/841`) | `26.58` (`26.14 / 27.02`) | `26.58` | `20.58` (`19.95 / 21.20`) | `54.9 ms` | `172.2 ms` | `55.5 / 106.2 ms` | `1.4%` | `49.14 W` | **`18.90 W`** | `2.50 W` |
+
+- **Opt-in single-round checks (14 s):** `dx12_opt_dj_640` (`--dx12-defer-join --dx12-host-grid`) hit `27.16 FPS / 22.91 fresh/s / 49.6 ms Gap95 / 100.0 ms Age95 / 51.07 W`; `vk_gmem_640` (`--vk-piggyback-proxy`) hit `26.42 FPS / 19.07 fresh/s / 64.3 ms Gap95 / 217.4 ms Age95 / 50.15 W`.
+- **R31 Test 2 (`--flow-steps=record` & `--flow-steps=gpu --flow-catchup`, `gpu_qcom_v1`):**
+  - `vk_flow_record`: **`98.94%`** step acceptance (`1,403,342 / 1,418,400` tiles) and **`99.04%`** chain color-check pass rate (`1,132,149 / 1,143,092` proposals) across `394` real-game frames (`vkGpu total = 1.675 ms`).
+  - `vk_flow_gpu_catchup`: **`95.50%`** step acceptance, **`95.79%`** chain color-check pass rate (`203` multilayer triggers), `27.51 FPS / 21.25 fresh/s / 58.3 ms Gap95`, `flow = 0.164 ms` (vs `0.163 ms` without catchup).
+- **Definitive Real-Game Verdict:**
+  1. **Keep `Auto` -> DX12 Overlap (`dx12_opt`):** On a real heavy UE5 DX12 game (~28 FPS / 35 ms frame), DX12 Overlap's **WDDM Node 4 Async Compute** proxy delivers `5.7 ms` median NPU pickup vs Vulkan's `23.7 ms` on shared Node 0 — yielding **`+1.31 FPS`, `+9.4% fresh/s`, `-20%` tighter Gap p95 (`50.6 vs 63.3 ms`), and nearly 2× fresher correction age (`77.1 vs 141.2 ms`)**. Meanwhile our new `BeginRenderPass` + `csFlow` cut DX12 Age p95 by `-8.3 ms` (`85.4 -> 77.1 ms`) in *Clair Obscur*.
+  2. **`--vk-adaptive-contention` improves Vulkan's FPS (`+1.6%`), Fresh/s (`+2.3%`), Gap p95 (`-8.4 ms`, `63.3 -> 54.9 ms`), and power (`-0.44 W` SoC / `-0.23 W` GPU)**, but Tier 2 piggybacking costs `+31 ms` Age p95 at 28 FPS (`141.2 -> 172.2 ms`) because 1 frame = 36 ms. Keep opt-in (or investigate capping low-FPS games at Tier 1 NEON offload without Tier 2 piggyback!).
+  3. **R30 Test 1 (`1x_640` vs `2x_320_384`):** `1x_640` achieved **`81.9%`** of `2x_320_384`'s corrections/s (`22.00` vs `26.86/s`; rule `>=85%`), **`+12.0 ms`** Age p95 (`77.1` vs `65.1 ms`; passes `<=20 ms`), and **`+1.66 W`** SoC (`50.11` vs `48.45 W`; rule `<=1.5 W`), trading `-1.60` game FPS for higher `640×360` spatial detail. Reported for user decision — default unchanged.
 
 ---
 
