@@ -23678,6 +23678,11 @@ int wmain(int argc, wchar_t** argv) {
     int split_mode = 0;
     bool has_split_arg = false;
     std::string init_preset;
+    bool has_foveate_arg = false;
+    foveated::Settings cli_focus{};
+    bool has_neural_history_arg = false;
+    int cli_neural_history_pct = -1;
+    int cli_look_preset = -1;
     foveated::Settings replay_focus{};
     fs::path replay_reference;
     auto replay_pan_recovery=pan::Mode::Off;
@@ -24406,6 +24411,47 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--nr-tone") { nr_tone = std::clamp(std::stof(need()), 0.50f, 1.35f); has_nr_tone_arg = true; }
             else if (arg == L"--nr-structure") { nr_structure = std::clamp(std::stof(need()), 0.50f, 1.35f); has_nr_structure_arg = true; }
             else if (arg == L"--nr-style") nr_style = std::clamp(std::stof(need()), -0.08f, 0.08f);
+            else if (arg == L"--foveate") {
+                const std::string fm = to_lower_ascii(utf8_from_wide(need()));
+                cli_focus = foveated::Settings{};
+                if (fm == "off" || fm == "0" || fm == "false") {
+                    cli_focus.enabled = false;
+                } else if (fm == "on" || fm == "1" || fm == "true" || fm == "step") {
+                    cli_focus.enabled = true;
+                    cli_focus.single = foveated::Single::Step;
+                } else if (fm == "384") {
+                    cli_focus.enabled = true;
+                    cli_focus.single = foveated::Single::Grid384;
+                } else if (fm == "320") {
+                    cli_focus.enabled = true;
+                    cli_focus.single = foveated::Single::Grid320;
+                } else {
+                    const auto* end = std::end(foveated::policies);
+                    const auto* mode = std::find(std::begin(foveated::policies), end, fm);
+                    if (mode == end || fm == "off") {
+                        throw std::runtime_error("Invalid --foveate (use off, step, 384, 320, first, balanced, dense, both, mixed, or fast)");
+                    }
+                    cli_focus.enabled = true;
+                    cli_focus.pair = static_cast<foveated::Pair>(mode - std::begin(foveated::policies));
+                }
+                has_foveate_arg = true;
+            }
+            else if (arg == L"--neural-history") {
+                const std::string nh = to_lower_ascii(utf8_from_wide(need()));
+                if (nh == "off" || nh == "0" || nh == "false") cli_neural_history_pct = 0;
+                else if (nh == "on" || nh == "true") cli_neural_history_pct = 50;
+                else cli_neural_history_pct = std::clamp(std::stoi(nh), 0, 100);
+                has_neural_history_arg = true;
+            }
+            else if (arg == L"--look-preset") {
+                const std::string lp = to_lower_ascii(utf8_from_wide(need()));
+                int idx = -1;
+                for (int li = 0; li < int(hexen::look::kPresets.size()); ++li) {
+                    if (lp == hexen::look::kPresets[size_t(li)].id) { idx = li; break; }
+                }
+                if (idx < 0) throw std::runtime_error("Invalid --look-preset (use standard, natural, or cinematic)");
+                cli_look_preset = idx;
+            }
             else if (arg == L"--hud-guard") { hud_guard = true; has_hud_arg = true; }
             else if (arg == L"--no-hud-guard") { hud_guard = false; has_hud_arg = true; }
             else if (arg == L"--benchmark-calibration") benchmark_calibration = true;
@@ -24909,6 +24955,29 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
             } catch (...) {}
+        }
+
+        if (has_foveate_arg) {
+            cli_focus.normalize();
+            st.foveation.store(cli_focus);
+        }
+        if (has_neural_history_arg) {
+            const bool on = cli_neural_history_pct > 0;
+            const int pct = on ? std::clamp(cli_neural_history_pct, 1, 100) : 25;
+            for (auto& slot : st.history.family) {
+                slot.enabled = on;
+                slot.percent = pct;
+            }
+        }
+        if (cli_look_preset >= 0 && cli_look_preset < int(hexen::look::kPresets.size())) {
+            const auto& lp = hexen::look::kPresets[size_t(cli_look_preset)];
+            if (!has_nr_tone_arg) nr_tone = hexen::look::pct_to_float(lp.tone_pct, hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+            if (!has_nr_structure_arg) nr_structure = hexen::look::pct_to_float(lp.structure_pct, hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
+            if (!has_boost_arg) {
+                boost_idx = lp.boost_idx;
+                boost = kBoostCycle[size_t(boost_idx)];
+            }
+            st.image.store(lp.image);
         }
 
         st.restore_history(st.history);
