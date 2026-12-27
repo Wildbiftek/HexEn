@@ -201,10 +201,10 @@ static void check_matched_sync_blocker() {
         g.allow_sdr = true;
         assert(matched_sync_blocker(g) == nullptr);
     }
-    check_blocked([](MatchedSyncGate& g) { g.auto_preset = true; }, "Auto preset");
-    check_blocked([](MatchedSyncGate& g) { g.calibrated_preset = true; }, "Auto preset");
     {
         MatchedSyncGate g = eligible();
+        g.auto_preset = true;
+        g.calibrated_preset = true;
         g.image_active = true;
         g.history_active = true;
         g.split_mode = 1;

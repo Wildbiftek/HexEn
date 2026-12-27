@@ -57,6 +57,7 @@
 #endif
 #include "coop_link.hpp"
 #include "borderless_autolock.hpp"
+#include "gpu_auto_hysteresis.hpp"
 #include "submission_window.hpp"
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -8468,6 +8469,7 @@ struct WorkerModel {
     AnyStudentEngine engine;
 
     pipeline::Governor governor;
+    hexen::auto_hysteresis::GpuPresetHysteresis cal_hysteresis;
     int power_source=255;
     double next_power_check=0;
 
@@ -8496,8 +8498,18 @@ struct WorkerModel {
                 st.native_mode.load(),!sync && st.local_motion.load(),st.temporal_reprojection});
         } else governor.reset();
         if (choice && !(st.calibrated_focus.load()==choice->focus)) st.calibrated_focus.store(choice->focus);
+        const int prev_cal = st.calibrated_idx.load();
         const int next=choice ? choice->preset : -1;
-        if (st.calibrated_idx.load()!=next) st.calibrated_idx.store(next);
+        if (prev_cal != next) {
+            if (next < 0) {
+                cal_hysteresis.reset();
+                st.calibrated_idx.store(-1);
+            } else if (!st.hybrid_active.load(std::memory_order_relaxed) || prev_cal < 0 ||
+                       cal_hysteresis.allow_switch(now_ms(), prev_cal, next, true, next > prev_cal, false)) {
+                if (prev_cal < 0) cal_hysteresis.note_manual_commit(next, now_ms());
+                st.calibrated_idx.store(next);
+            }
+        }
         {
             std::lock_guard<std::mutex> g(st.lock);
             st.calibrated_objective = governor.loaded() ? governor.objective() : "";
@@ -9056,6 +9068,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         };
         update_fallback_gop(model->hex, model->engine);
         overlay_extras::AutoPresetGovernor auto_gov;
+        hexen::auto_hysteresis::GpuPresetHysteresis gpu_auto_hyst;
         overlay_extras::ThermalPacingGovernor thermal_gov;
         thermal_gov.set_htp_arch(model->hex.detected_htp_arch);
         overlay_extras::SyncThermalPacer sync_thermal_pacer;
@@ -11515,7 +11528,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !st.dx12_failed.load(std::memory_order_relaxed) &&
                                 (policy == hexen::Output::Auto || policy == hexen::Output::Dx12) &&
                                 !sync_interpolate && target_window && (want_hdr || st.sync_sdr) &&
-                                !st.auto_preset.load(std::memory_order_relaxed) && st.calibrated_idx.load(std::memory_order_relaxed) < 0 &&
                                 st.fast_npu_lift.load(std::memory_order_relaxed) &&
                                 !st.legacy_bridge.load(std::memory_order_relaxed) && !st.legacy_async_copy.load(std::memory_order_relaxed) &&
                                 st.split_mode.load(std::memory_order_relaxed) != 5 &&
@@ -12027,8 +12039,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             unsupported="switch Upscaler to RGB-JBU (Ctrl+Alt+F7) for GPU output";
                                         else if (!st.enabled.load() || requested_passes(false)!=1 ||
                                                  st.legacy_async_copy.load() ||
-                                                 st.split_present || st.calibrated_idx.load()>=0)
-                                            unsupported="use manual Native Async with one capture device";
+                                                 st.split_present)
+                                            unsupported="use Native Async with one capture device";
                                         else if (st.split_mode.load()==5)
                                             unsupported="turn off Loupe (Ctrl+Alt+C) for GPU output";
                                         else if (focus.enabled || focus.preview || focus.outline ||
@@ -12887,7 +12899,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             !PostMessageW(st.overlay_hwnd, WM_OVERLAY_SAMPLE_POWER, 0, 0))
                             st.power_pending.store(false, std::memory_order_release);
                         if (mode_switched && last > 0.0 && (t_frame0 - last) < 3000.0) {
-                            const bool sync_step_down_avail = (cur_thermal_mode == 1) && !matched_route &&
+                            const bool sync_step_down_avail = (cur_thermal_mode == 1) &&
                                 st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
                                 overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, active_preset_cur);
                             evaluate_thermal_guard(t_frame0, thermal_gov.ema_qnn_ms, 0.0, 0,
@@ -14173,11 +14185,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (auto_now != prev_auto_preset_state) {
                                 prev_auto_preset_state = auto_now;
                                 auto_gov.reset();
+                                gpu_auto_hyst.reset();
                             }
                             if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording && !view_only_recompose) {
                                 const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, false,
                                                                     avg_qnn, avg_tot, tp1);
-                                if (nxt_p >= 0 && nxt_p != active_preset_cur) {
+                                if (nxt_p >= 0 && nxt_p != active_preset_cur &&
+                                    gpu_auto_hyst.allow_switch(tp1, active_preset_cur, nxt_p, gpu_frame, nxt_p > active_preset_cur, false)) {
                                     st.active_preset_idx.store(nxt_p, std::memory_order_release);
                                     st.set_toast("Auto -> " + hex.unified_presets[size_t(nxt_p)].short_label);
                                     log_status(st, "Auto-Cadence Governor stepped preset");
@@ -15419,7 +15433,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             st.live_total_ms.store(avg_tot, std::memory_order_relaxed);
                         }
                         st.live_is_dxgi.store(active_is_dxgi, std::memory_order_relaxed);
-                        const bool sync_step_down_avail = !matched_route &&
+                        const bool sync_step_down_avail =
                             st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
                             overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, active_preset_cur);
                         evaluate_thermal_guard(tp1, sync_work.mean_ms() > 0.0 ? sync_work.mean_ms() : avg_qnn,
@@ -15429,13 +15443,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (auto_now != prev_auto_preset_state) {
                             prev_auto_preset_state = auto_now;
                             auto_gov.reset();
+                            gpu_auto_hyst.reset();
                         }
                         if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording) {
                             const bool sync_hot_step = st.thermal_guard.load(std::memory_order_relaxed) &&
                                 st.sync_thermal_action && thermal_gov.state == overlay_extras::ThermalState::Hot;
                             const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, true,
                                                                 avg_qnn, avg_proc, tp1, false, sync_hot_step);
-                            if (nxt_p >= 0 && nxt_p != active_preset_cur) {
+                            if (nxt_p >= 0 && nxt_p != active_preset_cur &&
+                                gpu_auto_hyst.allow_switch(tp1, active_preset_cur, nxt_p, gpu_frame, nxt_p > active_preset_cur, sync_hot_step)) {
                                 st.active_preset_idx.store(nxt_p, std::memory_order_release);
                                 if (sync_hot_step && sess_enabled) ++sess_tel.sync_thermal_preset_steps;
                                 st.set_toast((sync_hot_step ? "Thermal Hot -> " : "Auto -> ") +
