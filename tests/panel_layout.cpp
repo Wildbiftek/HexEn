@@ -1309,7 +1309,8 @@ int wmain(int argc,wchar_t** argv) {
     PanelHooks live;
     live.folded_strips=3;
     live.lens_feed=&feed;
-    bool warp_on=true, warp_available=true, enabled=true;
+    bool warp_on=true, warp_available=true, enabled=true, need_lock=false;
+    int lock_clicks=0;
     live.can_framewarp=[&]{return warp_available;};
     live.framewarp=[&]{return warp_on;};
     live.toggle_framewarp=[&]{warp_on=!warp_on;};
@@ -1319,6 +1320,8 @@ int wmain(int argc,wchar_t** argv) {
     live.set_renderer=[&](auto o){route=o;};
     live.active_output=[&] {return std::string(single?"DX11  CPU / padded":"DX11  Hybrid / opaque DXGI");};
     live.renderer_reason=[&] {return std::string(single?"Switch to Native Async and a manual 320 to 384 pair for DX12.":"");};
+    live.needs_window_lock=[&]{return need_lock;};
+    live.lock_game_window=[&]{++lock_clicks; need_lock=false;};
     live.effect_rate=[&]{return updates;};
     live.set_rate=[&](auto r){updates=r;};
     live.get_sync=[&]{return single;};
@@ -1383,6 +1386,15 @@ int wmain(int argc,wchar_t** argv) {
     assert(frame_gen && updates==hexen::Rate::AdaptiveHalf);
     click("System");render("Renderer");click("DX12");
     assert(route==hexen::Output::Dx12);
+    need_lock=true; render("RendererNeedLock");
+    assert(p.find_button("Lock game window",tile));
+    click("Lock game window");
+    assert(lock_clicks==1 && !need_lock);
+    render("RendererLocked");
+    assert(!p.find_button("Lock game window",tile));
+    need_lock=true; click("Compatible"); render("RendererCompatNoLock");
+    assert(!p.find_button("Lock game window",tile));
+    need_lock=false; click("DX12");
     click("Compact");render("Small");
     if(argc==2) PanelProbe::render_with_ticker(p, std::filesystem::path(argv[1]) / "CompactTicker.png", 0, false);
     click("Diagnostics");render("FromCompact");

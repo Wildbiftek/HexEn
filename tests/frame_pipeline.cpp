@@ -203,7 +203,11 @@ static void check_matched_sync_blocker() {
     }
     check_blocked([](MatchedSyncGate& g) { g.auto_preset = true; }, "Auto preset");
     check_blocked([](MatchedSyncGate& g) { g.calibrated_preset = true; }, "Auto preset");
-    check_blocked([](MatchedSyncGate& g) { g.image_active = true; }, "Image controls");
+    {
+        MatchedSyncGate g = eligible();
+        g.image_active = true;
+        assert(matched_sync_blocker(g) == nullptr);
+    }
     check_blocked([](MatchedSyncGate& g) { g.history_active = true; }, "Neural History");
     check_blocked([](MatchedSyncGate& g) { g.split_mode = 1; }, "Split View");
     check_blocked([](MatchedSyncGate& g) { g.split_mode = 5; }, "Loupe");

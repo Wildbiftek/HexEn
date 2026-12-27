@@ -778,6 +778,9 @@ class PipelineTests(unittest.TestCase):
     def test_fse_standdown(self):
         self.compile_and_run("fse_standdown")
 
+    def test_borderless_autolock(self):
+        self.compile_and_run("borderless_autolock")
+
     def test_vk_selfcheck(self):
         self.compile_and_run("vk_selfcheck")
 

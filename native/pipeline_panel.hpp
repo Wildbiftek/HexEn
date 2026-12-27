@@ -819,19 +819,33 @@ void paint_dashboard(HDC screen) {
                                hooks_.set_renderer(renderer);
                            }, ok && bool(hooks_.set_renderer));
                 }
-                std::string reason = hooks_.renderer_reason ? hooks_.renderer_reason() : "";
-                RECT explanation{414, y + 2, 765, y + 46};
-                SelectObject(dc, fonts[0]);
-                SetTextColor(dc, muted);
-                DrawTextW(
-                    dc,
-                    to_wide(reason.empty()
-                                ? (req == O::Vulkan
-                                       ? "Vulkan 1.4 Apex uses on-chip GMEM, QCOM Box, and Zero-Copy ION."
-                                       : "Overlap starts Hexagon work while DX12 waits for a free slot.")
-                                : reason).c_str(),
-                    -1, &explanation, DT_WORDBREAK | DT_NOPREFIX);
-                y += 48;
+                const bool need_lock =
+                    (req != O::Compatible) && hooks_.needs_window_lock && hooks_.needs_window_lock();
+                if (need_lock && hooks_.lock_game_window) {
+                    const bool hot = link(413, y, 354, 44, "Lock game window", hooks_.lock_game_window);
+                    box(413, y, 354, 44, green, hot ? white : lime, 13);
+                    label(426, y + 4, 290, 18, "Lock game window", 2, lime);
+                    label(426, y + 22, 290, 18,
+                          req == O::Vulkan ? "Monitor capture blocks Vulkan  ·  Click or Ctrl+Alt+F6"
+                                           : "Monitor capture blocks DX12  ·  Click or Ctrl+Alt+F6",
+                          0, muted);
+                    label(723, y, 41, 44, "›", 3, lime, DT_CENTER);
+                    y += 48;
+                } else {
+                    std::string reason = hooks_.renderer_reason ? hooks_.renderer_reason() : "";
+                    RECT explanation{414, y + 2, 765, y + 46};
+                    SelectObject(dc, fonts[0]);
+                    SetTextColor(dc, muted);
+                    DrawTextW(
+                        dc,
+                        to_wide(reason.empty()
+                                    ? (req == O::Vulkan
+                                           ? "Vulkan 1.4 Apex uses on-chip GMEM, QCOM Box, and Zero-Copy ION."
+                                           : "Overlap starts Hexagon work while DX12 waits for a free slot.")
+                                    : reason).c_str(),
+                        -1, &explanation, DT_WORDBREAK | DT_NOPREFIX);
+                    y += 48;
+                }
                 more("Capture and presentation timing", K::Capture);
                 option("Share CPU", "Reduce pressure on emulated games",
                        hooks_.get_share_cpu && hooks_.get_share_cpu(), K::ShareCpu);

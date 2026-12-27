@@ -1054,7 +1054,7 @@ struct LiveHybrid {
     }
 
     void pack_matched_slot(MatchedTicket& tk, const std::vector<float>& rgb, const std::vector<float>& proxy_rgb,
-                           bool upload) {
+                           bool upload, overlay_extras::ImageTuning image = {}) {
         const size_t cells = size_t(grid2_w) * grid2_h;
         if (rgb.size() != cells * 3 || proxy_rgb.size() != cells * 3 ||
             ((!dx || !dx->resident_guide) && (edit.data.size() != 4 * cells || guide.data.size() != 4 * cells)))
@@ -1065,18 +1065,49 @@ struct LiveHybrid {
         BYTE* dst = dx->ring[tk.slot].write;
         const bool slot_upload = upload && dst && !dx->grid_ring && dx->grid_pitch == UINT(grid2_w) * 8u;
         auto* e = slot_upload ? reinterpret_cast<__fp16*>(dst) : edit.data.data();
+        const bool tuned = image.active();
+        if (tuned) tune_scratch.resize(size_t(grid2_w) * 4u + 32u);
         if (dx->resident_guide) {
             if (!slot_upload) throw std::runtime_error("Missing matched edit upload");
-            for (size_t i = 0; i < cells; i += 4) {
-                const auto v = vld3q_f32(rgb.data() + 3 * i);
-                float16x4x4_t out{};
-                for (int c = 0; c < 3; c++) out.val[c] = vcvt_f16_f32(v.val[c]);
-                vst4_f16(e + 4 * i, out);
+            if (tuned) {
+                for (int y = 0; y < grid2_h; ++y) {
+                    const float* g_row = proxy_rgb.data() + size_t(y) * size_t(grid2_w) * 3u;
+                    universal_teacher::UniversalTeacherEngine::tune_edit_row(
+                        rgb.data(), g_row, nullptr, grid2_w, grid2_h, y, image, tune_scratch.data());
+                    const float* e_row = tune_scratch.data();
+                    __fp16* dst_row = e + size_t(y) * size_t(grid2_w) * 4u;
+                    for (int x = 0; x < grid2_w; x += 4) {
+                        const auto v = vld3q_f32(e_row + 3 * x);
+                        float16x4x4_t out{};
+                        for (int c = 0; c < 3; c++) out.val[c] = vcvt_f16_f32(v.val[c]);
+                        vst4_f16(dst_row + 4 * x, out);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < cells; i += 4) {
+                    const auto v = vld3q_f32(rgb.data() + 3 * i);
+                    float16x4x4_t out{};
+                    for (int c = 0; c < 3; c++) out.val[c] = vcvt_f16_f32(v.val[c]);
+                    vst4_f16(e + 4 * i, out);
+                }
             }
         } else {
             auto* g = slot_upload ? reinterpret_cast<__fp16*>(dst + dx->grid_bytes) : guide.data.data();
-            for (size_t i = 0; i < cells; i += 4)
-                pack_four(rgb.data() + 3 * i, proxy_rgb.data() + 3 * i, vdup_n_f16(1.f), e + 4 * i, g + 4 * i);
+            if (tuned) {
+                for (int y = 0; y < grid2_h; ++y) {
+                    const float* g_row = proxy_rgb.data() + size_t(y) * size_t(grid2_w) * 3u;
+                    universal_teacher::UniversalTeacherEngine::tune_edit_row(
+                        rgb.data(), g_row, nullptr, grid2_w, grid2_h, y, image, tune_scratch.data());
+                    const float* e_row = tune_scratch.data();
+                    for (int x = 0; x < grid2_w; x += 4) {
+                        const size_t pos = size_t(y) * size_t(grid2_w) + size_t(x);
+                        pack_four(e_row + 3 * x, g_row + 3 * x, vdup_n_f16(1.f), e + 4 * pos, g + 4 * pos);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < cells; i += 4)
+                    pack_four(rgb.data() + 3 * i, proxy_rgb.data() + 3 * i, vdup_n_f16(1.f), e + 4 * i, g + 4 * i);
+            }
         }
         tk.packed = slot_upload;
         packed_upload = slot_upload;

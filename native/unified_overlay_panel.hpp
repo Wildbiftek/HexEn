@@ -156,6 +156,8 @@ struct PanelHooks {
     std::function<void()> toggle_output, switch_player;
     std::function<void(hexen::Output)> set_renderer;
     std::function<std::string()> renderer_reason;
+    std::function<bool()> needs_window_lock;
+    std::function<void()> lock_game_window;
     std::function<void(hexen::Rate)> set_rate;
     std::function<int()> camera_fov;
     std::function<void()> cycle_camera;

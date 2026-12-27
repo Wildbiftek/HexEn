@@ -212,6 +212,7 @@ SOURCES = [
     NATIVE_DIR / "effect_cadence.hpp",
     NATIVE_DIR / "frame_pipeline.hpp",
     NATIVE_DIR / "fse_standdown.hpp",
+    NATIVE_DIR / "borderless_autolock.hpp",
     NATIVE_DIR / "coop_link.hpp",
     NATIVE_DIR / "coop_alignment.hpp",
     NATIVE_DIR / "pipeline_panel.hpp",

@@ -56,6 +56,7 @@
 #include "vulkan_apex.hpp"
 #endif
 #include "coop_link.hpp"
+#include "borderless_autolock.hpp"
 #include "submission_window.hpp"
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -3250,6 +3251,9 @@ struct OverlayState {
     int session_seconds = 0;
 
     std::atomic<bool> monitor_mode{false};
+    std::atomic<bool> user_chose_monitor{false};
+    std::atomic<bool> auto_locked_window{false};
+    bool explicit_cli_monitor = false;
     std::atomic<uint64_t> target_generation{1};
 
     // Unified 1x + 2x Ladder, Model Family Switcher, & Live Interactive Control Panel state
@@ -4294,6 +4298,109 @@ bool needs_topmost_raise(HWND ov, HWND panel_hw) {
     return find_topmost_blocker(ov, panel_hw) != nullptr;
 }
 
+bool make_autolock_candidate(HWND h, HWND ov, DWORD self_pid, HMONITOR pref_mon, HWND fg,
+                             hexen::autolock::WindowCandidate& out) {
+    if (!h || h == ov || !IsWindowVisible(h) || IsIconic(h)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid || pid == self_pid) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    RECT wr{};
+    if (!GetWindowRect(h, &wr)) return false;
+    HMONITOR hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return false;
+    const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+    const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    const std::string exe_lower = overlay_extras::resolve_hwnd_exe_lower(h, self_pid);
+
+    out = {};
+    out.id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+    out.pid = static_cast<uint32_t>(pid);
+    out.visible = true;
+    out.minimized = false;
+    out.cloaked = false;
+    out.is_shell = is_system_shell_topmost(h);
+    out.is_tool_window = (ex & WS_EX_TOOLWINDOW) != 0;
+    out.has_caption = (style & WS_CAPTION) == WS_CAPTION;
+    out.is_system_exe = hexen::autolock::is_system_shell_exe(exe_lower);
+    out.is_foreground = (h == fg);
+    out.on_preferred_monitor = (!pref_mon || hm == pref_mon);
+    out.window_rect = {wr.left, wr.top, wr.right, wr.bottom};
+    out.monitor_rect = {mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom};
+    out.work_rect = {mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom};
+    return true;
+}
+
+HWND find_borderless_game_window(OverlayState& st) {
+    HWND ov = nullptr;
+    HMONITOR pref_mon = nullptr;
+    {
+        std::lock_guard<std::mutex> g(st.lock);
+        ov = st.overlay_hwnd;
+        pref_mon = st.tracked_display ? st.tracked_display : st.target_monitor;
+    }
+    const DWORD self_pid = GetCurrentProcessId();
+    HWND fg = GetForegroundWindow();
+    std::vector<hexen::autolock::WindowCandidate> z_order;
+    z_order.reserve(32);
+    for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        hexen::autolock::WindowCandidate c{};
+        if (make_autolock_candidate(h, ov, self_pid, pref_mon, fg, c)) {
+            z_order.push_back(c);
+        }
+    }
+    const uint64_t picked = hexen::autolock::pick_borderless_candidate(z_order, static_cast<uint32_t>(self_pid));
+    return picked ? reinterpret_cast<HWND>(static_cast<uintptr_t>(picked)) : nullptr;
+}
+
+bool try_autolock_borderless_window(OverlayState& st, hexen::autolock::Trigger trigger) {
+    hexen::autolock::TriggerInput in{};
+    in.trigger = trigger;
+    in.monitor_mode = st.monitor_mode.load(std::memory_order_acquire);
+    in.wgc_monitor_fallback = st.wgc_using_monitor_fallback.load(std::memory_order_relaxed);
+    in.active_is_dxgi = st.live_is_dxgi.load(std::memory_order_relaxed) ||
+                        (st.capture_mode.load(std::memory_order_relaxed) == int(CaptureBackend::Dxgi));
+    in.user_chose_monitor = st.user_chose_monitor.load(std::memory_order_relaxed);
+    in.wants_gpu_output = hexen::wants_gpu(st.output.load(std::memory_order_relaxed));
+    in.allow_auto_output = st.allow_auto_output.load(std::memory_order_relaxed);
+    in.explicit_cli_monitor = st.explicit_cli_monitor;
+    if (!hexen::autolock::should_autolock(in)) return false;
+
+    HWND found = find_borderless_game_window(st);
+    if (!found || !IsWindow(found)) return false;
+
+    {
+        std::lock_guard<std::mutex> g(st.lock);
+        st.target_hwnd = found;
+        st.target_monitor = nullptr;
+        st.title_match_lower.clear();
+    }
+    st.monitor_mode.store(false, std::memory_order_release);
+    st.wgc_using_monitor_fallback.store(false, std::memory_order_relaxed);
+    st.user_chose_monitor.store(false, std::memory_order_release);
+    st.auto_locked_window.store(trigger != hexen::autolock::Trigger::LockButton, std::memory_order_release);
+    if ((trigger == hexen::autolock::Trigger::RendererSelect ||
+         trigger == hexen::autolock::Trigger::LockButton) &&
+        st.capture_mode.load(std::memory_order_relaxed) == int(CaptureBackend::Dxgi)) {
+        st.capture_mode.store(int(CaptureBackend::Auto), std::memory_order_release);
+    }
+    st.invalidate_capture();
+    std::string title = window_title_utf8(found);
+    while (!title.empty() && (title.back() == ' ' || title.back() == '\t')) title.pop_back();
+    if (title.empty()) title = overlay_extras::resolve_hwnd_exe_lower(found, GetCurrentProcessId());
+    if (title.size() > 36) title = title.substr(0, 33) + "...";
+    st.set_toast(title.empty() ? "Locked onto borderless game" : ("Locked onto " + title), 2800.0);
+    std::fprintf(stderr, "[overlay] Auto-locked borderless window HWND=%llu \"%s\"\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(found)),
+                 title.c_str());
+    std::fflush(stderr);
+    return true;
+}
+
 void sync_overlay_window(OverlayState& st) {
     HWND ov = nullptr;
     HWND target = nullptr;
@@ -4301,7 +4408,7 @@ void sync_overlay_window(OverlayState& st) {
     std::string title_needle;
     HWND last_bl = nullptr;
     HWND last_ew = nullptr;
-    const bool mon_mode = st.monitor_mode.load(std::memory_order_acquire);
+    bool mon_mode = st.monitor_mode.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> g(st.lock);
         ov = st.overlay_hwnd;
@@ -4312,6 +4419,64 @@ void sync_overlay_window(OverlayState& st) {
         last_ew = st.last_elev_warn_hwnd;
     }
     if (!ov) return;
+    // If an auto-locked borderless game window closed, stand down cleanly instead of staying
+    // bound to a dead HWND or enhancing the plain Windows desktop.
+    if (!mon_mode && target && !IsWindow(target) && title_needle.empty() &&
+        st.auto_locked_window.load(std::memory_order_acquire)) {
+        HMONITOR fallback_mon = st.tracked_display ? st.tracked_display : get_monitor_by_index(0);
+        {
+            std::lock_guard<std::mutex> g(st.lock);
+            st.target_hwnd = nullptr;
+            st.target_monitor = fallback_mon;
+        }
+        target = nullptr;
+        mon = fallback_mon;
+        mon_mode = true;
+        st.monitor_mode.store(true, std::memory_order_release);
+        st.auto_locked_window.store(false, std::memory_order_release);
+        st.user_chose_monitor.store(false, std::memory_order_release);
+        if (st.enabled.exchange(false, std::memory_order_acq_rel)) {
+            st.set_toast("Game closed — HexEn standing by", 2600.0);
+            st.tray.refresh();
+        }
+        st.invalidate_capture();
+    }
+    // If HexEn is active in non-explicit Whole Display and a borderless fullscreen game takes
+    // focus, auto-lock onto it so DX12 Overlap / Vulkan 1.4 Apex can engage without Ctrl+Alt+F6.
+    if (mon_mode && !st.explicit_cli_monitor && !st.user_chose_monitor.load(std::memory_order_relaxed) &&
+        st.enabled.load(std::memory_order_relaxed) && st.allow_auto_output.load(std::memory_order_relaxed) &&
+        hexen::wants_gpu(st.output.load(std::memory_order_relaxed)) &&
+        !st.live_is_dxgi.load(std::memory_order_relaxed) &&
+        st.capture_mode.load(std::memory_order_relaxed) != int(CaptureBackend::Dxgi) &&
+        !is_exclusive_fullscreen_active()) {
+        HWND fg_cand = GetForegroundWindow();
+        hexen::autolock::WindowCandidate cand{};
+        if (fg_cand && make_autolock_candidate(fg_cand, ov, GetCurrentProcessId(),
+                                               st.tracked_display ? st.tracked_display : mon, fg_cand, cand) &&
+            hexen::autolock::is_borderless_fullscreen(cand)) {
+            {
+                std::lock_guard<std::mutex> g(st.lock);
+                st.target_hwnd = fg_cand;
+                st.target_monitor = nullptr;
+                st.title_match_lower.clear();
+            }
+            target = fg_cand;
+            mon = nullptr;
+            mon_mode = false;
+            st.monitor_mode.store(false, std::memory_order_release);
+            st.wgc_using_monitor_fallback.store(false, std::memory_order_relaxed);
+            st.auto_locked_window.store(true, std::memory_order_release);
+            st.invalidate_capture();
+            std::string title = window_title_utf8(fg_cand);
+            while (!title.empty() && (title.back() == ' ' || title.back() == '\t')) title.pop_back();
+            if (title.size() > 36) title = title.substr(0, 33) + "...";
+            st.set_toast(title.empty() ? "Locked onto borderless game" : ("Locked onto " + title), 2800.0);
+            std::fprintf(stderr, "[overlay] Auto-locked foreground borderless window HWND=%llu \"%s\"\n",
+                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fg_cand)),
+                         title.c_str());
+            std::fflush(stderr);
+        }
+    }
     if (mon_mode) {
         MONITORINFO info{sizeof(info)};
         if (!mon || !GetMonitorInfoW(mon,&info)) {
@@ -4639,6 +4804,8 @@ void capture_action(OverlayState& st, HexEnTray::Action action) {
         st.target_hwnd = nullptr;
         st.title_match_lower.clear();
         st.monitor_mode.store(true);
+        st.user_chose_monitor.store(true, std::memory_order_release);
+        st.auto_locked_window.store(false, std::memory_order_release);
     } else if (action == HexEnTray::AutoCapture) st.capture_mode.store(int(CaptureBackend::Auto));
     else if (action == HexEnTray::WindowsCapture) st.capture_mode.store(int(CaptureBackend::Wgc));
     else if (action == HexEnTray::Duplication) st.capture_mode.store(int(CaptureBackend::Dxgi));
@@ -4713,6 +4880,9 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         { std::lock_guard<std::mutex> g(st->lock);
                           st->target_hwnd = fg; st->target_monitor = nullptr; st->title_match_lower.clear(); }
                         st->monitor_mode.store(false);
+                        st->wgc_using_monitor_fallback.store(false, std::memory_order_relaxed);
+                        st->user_chose_monitor.store(false, std::memory_order_release);
+                        st->auto_locked_window.store(false, std::memory_order_release);
                         st->invalidate_capture();
                         sync_overlay_window(*st);
                     }
@@ -4780,6 +4950,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->fse_paused_pid = 0;
                     st->fse_clear_streak = 0;
                     st->enabled.store(next, std::memory_order_release);
+                    if (next) try_autolock_borderless_window(*st, hexen::autolock::Trigger::EffectEnable);
                     st->tray.refresh();
                     sync_overlay_window(*st);
                     st->notify_worker();
@@ -4822,6 +4993,8 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->target_monitor = mon;
                         }
                         st->monitor_mode.store(true);
+                        st->user_chose_monitor.store(true, std::memory_order_release);
+                        st->auto_locked_window.store(false, std::memory_order_release);
                         st->target_generation.fetch_add(1);
                         sync_overlay_window(*st);
                         st->notify_worker();
@@ -4835,6 +5008,9 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->title_match_lower.clear();
                         }
                         st->monitor_mode.store(false);
+                        st->wgc_using_monitor_fallback.store(false, std::memory_order_relaxed);
+                        st->user_chose_monitor.store(false, std::memory_order_release);
+                        st->auto_locked_window.store(false, std::memory_order_release);
                         st->target_generation.fetch_add(1);
                         sync_overlay_window(*st);
                         st->notify_worker();
@@ -10632,7 +10808,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !(st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
                                   st.sync_thermal_stride_active.load(std::memory_order_relaxed)) &&
                                 st.native_mode.load(std::memory_order_relaxed) &&
-                                st.split_mode.load(std::memory_order_relaxed) == 0 && !st.image.load().active() &&
+                                st.split_mode.load(std::memory_order_relaxed) == 0 &&
                                 pending_next.gen == st.target_generation.load() &&
                                 pending_next.family_idx == loaded_family_idx &&
                                 pending_next.preset_idx == requested_preset(false);
@@ -11337,7 +11513,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 (policy == hexen::Output::Auto || policy == hexen::Output::Dx12) &&
                                 !sync_interpolate && target_window && (want_hdr || st.sync_sdr) &&
                                 !st.auto_preset.load(std::memory_order_relaxed) && st.calibrated_idx.load(std::memory_order_relaxed) < 0 &&
-                                !st.image.load().active() && st.fast_npu_lift.load(std::memory_order_relaxed) &&
+                                st.fast_npu_lift.load(std::memory_order_relaxed) &&
                                 !st.legacy_bridge.load(std::memory_order_relaxed) && !st.legacy_async_copy.load(std::memory_order_relaxed) &&
                                 !history_active_cur && st.split_mode.load(std::memory_order_relaxed) == 0 &&
                                 !st.split_present && !st.present_mailbox && !post_extras_cur &&
@@ -12529,7 +12705,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (gpu_frame) {
                         // UI state can change during capture. Drop the input
                         // instead of sending a missing map to CPU composition.
-                        if (lens_only || !use_native || (sync_now!=matched_route) || (matched_route && (pv.image.active() || split_mode_cur)) || recording || split_mode_cur==5 || xray_mode_cur ||
+                        if (lens_only || !use_native || (sync_now!=matched_route) || (matched_route && split_mode_cur) || recording || split_mode_cur==5 || xray_mode_cur ||
                             passes!=1 || dispatched_preset!=gpu->preset ||
                             cur_cfg_key.foveation.enabled || engine.foveated_preset>=0 ||
                             (gpu->is_hdr() && hdr_params.sdr_white_scale!=gpu->white) ||
@@ -14729,7 +14905,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             engine.set_white_point_boost(boost);
                             engine.sync_wp_cfg = {wp_mode_cur, wp_pct_cur};
                             try {
-                                __fp16* matched_fp16 = gpu_frame
+                                __fp16* matched_fp16 = (gpu_frame && !pv.image.active())
                                     ? gpu->matched_slot_fp16_write_ptr(cur_ticket, st.sync_upload || player_route)
                                     : nullptr;
                                 const bool use_sync_overlap = st.sync_overlap && matched_route && gpu_frame && dx12 &&
@@ -14892,8 +15068,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             comp_ms=0;
                             last_sync_out_gidx=-1;
                         } else if(gpu_frame) {
-                            if(reuse_sync_edit || out_gidx<0 || pv.image.active() || split_mode_cur)
-                                throw std::runtime_error("Matched Sync lost its correction or changed image settings");
+                            if(reuse_sync_edit || out_gidx<0 || split_mode_cur)
+                                throw std::runtime_error("Matched Sync lost its correction or changed split mode");
                             const double pack_gpu=now_ms();
                             auto& out_e=*engine.unified_engines.at(size_t(out_gidx));
                             auto& slot=out_e.slot(0);
@@ -14903,7 +15079,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (fp16_written) {
                                 gpu->commit_matched_slot_packed(cur_ticket);
                             } else {
-                                gpu->pack_matched_slot(cur_ticket, slot.edit_grid, slot.proxy, st.sync_upload || player_route);
+                                gpu->pack_matched_slot(cur_ticket, slot.edit_grid, slot.proxy, st.sync_upload || player_route, pv.image);
                             }
                             comp_ms=now_ms()-pack_gpu;
                         } else if (sync_npu_passthrough) {
@@ -24127,6 +24303,7 @@ int wmain(int argc, wchar_t** argv) {
                                  hdr_mode, hdr_white_nits_override);
         }
 
+        const bool explicit_cli_monitor = monitor_mode;
         if (!monitor_mode && !target_hwnd && !active_mode && title_match.empty()) {
             monitor_mode = true;
         }
@@ -24840,6 +25017,7 @@ int wmain(int argc, wchar_t** argv) {
         st.temporal.store(temporal);
         st.passes.store(passes);
         st.monitor_mode.store(monitor_mode);
+        st.explicit_cli_monitor = explicit_cli_monitor;
         st.title_match_lower = to_lower_ascii(title_match);
         st.init_preset_id = init_preset;
         st.show_panel.store(show_menu);
@@ -24910,6 +25088,7 @@ int wmain(int argc, wchar_t** argv) {
                 st.fse_paused_pid = 0;
                 st.fse_clear_streak = 0;
                 st.enabled.store(v, std::memory_order_release);
+                if (v) try_autolock_borderless_window(st, hexen::autolock::Trigger::EffectEnable);
                 st.tray.refresh();
                 sync_overlay_window(st);
                 st.notify_worker();
@@ -25025,8 +25204,41 @@ int wmain(int argc, wchar_t** argv) {
                     st.overlap_recovery_policy.reset_for_renderer_selection();
                 }
                 st.vk_recovery.reset_for_selection();
-                st.invalidate_capture();
+                const bool locked = (p != hexen::Output::Compatible) &&
+                    try_autolock_borderless_window(st, hexen::autolock::Trigger::RendererSelect);
+                if (locked) {
+                    sync_overlay_window(st);
+                    st.notify_worker();
+                } else {
+                    st.invalidate_capture();
+                }
                 save_overlay_prefs(st);
+            };
+            hooks.needs_window_lock = [&st]() {
+                const auto why = st.hybrid_blocker.load(std::memory_order_relaxed);
+                const bool blocker_mon = (why != nullptr) && (std::strstr(why, "borderless window") != nullptr);
+                return hexen::autolock::needs_window_lock_action(
+                    st.allow_auto_output.load(std::memory_order_relaxed),
+                    hexen::wants_gpu(st.output.load(std::memory_order_relaxed)),
+                    st.monitor_mode.load(std::memory_order_relaxed),
+                    st.wgc_using_monitor_fallback.load(std::memory_order_relaxed),
+                    st.live_is_dxgi.load(std::memory_order_relaxed) ||
+                        (st.capture_mode.load(std::memory_order_relaxed) == int(CaptureBackend::Dxgi)),
+                    blocker_mon);
+            };
+            hooks.lock_game_window = [&st]() {
+                st.dx12_failed = false;
+                st.vk_failed = false;
+                if (try_autolock_borderless_window(st, hexen::autolock::Trigger::LockButton)) {
+                    sync_overlay_window(st);
+                    st.notify_worker();
+                    return;
+                }
+                if (st.capture_mode.load(std::memory_order_relaxed) == int(CaptureBackend::Dxgi)) {
+                    st.capture_mode.store(int(CaptureBackend::Auto), std::memory_order_release);
+                }
+                st.user_chose_monitor.store(false, std::memory_order_release);
+                capture_action(st, HexEnTray::LockGame);
             };
             hooks.can_vulkan=[&st] { return st.vk_apex_available.load(std::memory_order_relaxed); };
             hooks.renderer_reason=[&st] {
