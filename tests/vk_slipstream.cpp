@@ -195,6 +195,39 @@ void test_pacer_cadence_power_and_contention() {
     pacer.reset();
     pacer.observe_fill_complete(6.8, 6.8, 33.333, false);
     expect(pacer.debt == 0 && pacer.cooldown == 0, "on-time fill must keep debt=0 and cooldown=0");
+
+    // 7. Refresh-phase-aware 30->60 Hz placement: snaps submission AHEAD of v_mid by fill_gpu_p75 + latch,
+    //    while strictly staying >= v_real + 0.5 ms so the fill NEVER displaces the real frame!
+    {
+        VkSlipPacer rp;
+        for (int k = 0; k < 8; ++k) {
+            rp.observe_real_gpu(1.4, 2.2);        // ~0.8 ms queue overhead
+            rp.observe_fill_complete(5.0, 5.8, 33.3333, false); // 5.0 ms GPU fill
+        }
+        for (int i = 0; i < 6; ++i) {
+            const double t = 5000.0 + i * 33.3333;
+            const double present = t + 2.0;
+            const double now = t + 2.1;
+            const double rem = 2.9; // next_vblank = now + 2.9 = t + 5.0 (real finishes at t+3.4 + 1.5 = t+4.9 <= v0!)
+            auto p = rp.evaluate(t, present, now, period, 1, 28.0, t, false, false, false, rem);
+            if (i >= 4) {
+                expect(p.allow() && p.phase_aligned, "refresh-phase 30->60 Hz must admit & align");
+                const double v_real = t + 5.0;
+                const double v_mid = v_real + 2.0 * period; // t + 21.6666
+                expect(std::fabs(p.real_vblank_ms - v_real) < 0.05, "v_real snapped to v0");
+                expect(std::fabs(p.target_vblank_ms - v_mid) < 0.05, "v_mid snapped to v2 (+16.67ms)");
+                expect(p.due_ms >= v_real + 0.5, "submit strictly after v_real so real frame cannot be displaced");
+                // Estimated completion (due_ms + 5.0 + 0.8) must land before v_mid - 1.5!
+                expect(p.due_ms + 5.8 <= v_mid - 1.4, "fill completes before v_mid DWM latch");
+                expect(p.cutoff_ms < v_mid - 5.0, "pre-acquire cutoff protects v_mid deadline");
+            }
+        }
+        // If now_ms is already past mid_cutoff (too late to make v_mid), must abort cleanly BEFORE acquire!
+        const double t_late = 5000.0 + 6 * 33.3333;
+        auto p_late = rp.evaluate(t_late, t_late + 2.0, t_late + 18.0, period, 1, 28.0, t_late, false, false, false, 3.67);
+        expect(!p_late.allow() && (p_late.veto == VkSlipPacer::Veto::Phase || p_late.veto == VkSlipPacer::Veto::Budget),
+               "missed v_mid phase window must abort pre-acquire");
+    }
 }
 
 } // namespace

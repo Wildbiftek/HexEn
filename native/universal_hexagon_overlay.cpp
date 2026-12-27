@@ -3198,6 +3198,8 @@ struct OverlayState {
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     std::atomic<bool> vk_framewarp{false}; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
     std::atomic<bool> vk_framewarp_foveate{false}; // Step 7: Allow Vulkan Framewarp with 2x Async foveation (uniform grid2; off by default)
+    std::atomic<int> vk_framewarp_last_veto{int(hexen::vk_slip::VkSlipPacer::Veto::Cadence)};
+    std::atomic<uint64_t> vk_framewarp_fills_session{0};
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
@@ -7677,6 +7679,7 @@ struct SessionTelemetry {
         uint64_t veto_real_busy = 0;
         uint64_t veto_budget = 0;
         uint64_t veto_motion = 0;
+        uint64_t veto_phase = 0;
         uint64_t veto_fence = 0;
         uint64_t veto_cutoff = 0;
         uint64_t uniform_fills = 0;
@@ -8290,6 +8293,7 @@ struct SessionTelemetry {
                 {"veto_real_busy", vk_fw.veto_real_busy},
                 {"veto_budget", vk_fw.veto_budget},
                 {"veto_motion", vk_fw.veto_motion},
+                {"veto_phase", vk_fw.veto_phase},
                 {"veto_fence", vk_fw.veto_fence},
                 {"veto_cutoff", vk_fw.veto_cutoff},
                 {"uniform_fills", vk_fw.uniform_fills},
@@ -15794,7 +15798,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const auto plan = vk_slip.pacer.evaluate(
                                     captured_source_ms, tp1, now_ms(), period,
                                     st.live_ac.load(std::memory_order_relaxed), pwatts, pstamp, hot,
-                                    prev_fill_busy);
+                                    prev_fill_busy, false, remaining);
+                                st.vk_framewarp_last_veto.store(int(plan.veto), std::memory_order_relaxed);
 
                                 auto wgc_preempted = [&](DWORD wait_ms) -> bool {
                                     const DWORD wr = WaitForSingleObject(wgc.signal->handle, wait_ms);
@@ -15834,6 +15839,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_slip.pacer.observe_real_gpu(
                                                 vk->last_real_draw_gpu_ms(),
                                                 std::max(0.0, now_ms() - vk_real_submit_t0));
+                                            break;
+                                        }
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Phase: {
+                                            ++vfs.veto_phase;
+                                            const int cur_vk_slot = gpu ? gpu->vk_slot : -1;
+                                            if (vk->real_draw_done(cur_vk_slot)) {
+                                                vk_slip.pacer.observe_real_gpu(
+                                                    vk->last_real_draw_gpu_ms(),
+                                                    std::max(0.0, now_ms() - vk_real_submit_t0));
+                                            }
                                             break;
                                         }
                                         default: break;
@@ -15898,6 +15913,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     cw, ch, captured_source_ms, true);
                                 if (!field_res.valid()) {
                                     ++vfs.veto_motion;
+                                    st.vk_framewarp_last_veto.store(int(hexen::vk_slip::VkSlipPacer::Veto::Motion), std::memory_order_relaxed);
                                     return;
                                 }
 
@@ -15962,6 +15978,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (vk->present_fill(wf, &fill_gpu)) {
                                     const double t_fill_done = now_ms();
                                     ++vfs.fills_presented;
+                                    st.vk_framewarp_fills_session.fetch_add(1, std::memory_order_relaxed);
+                                    st.vk_framewarp_last_veto.store(int(hexen::vk_slip::VkSlipPacer::Veto::Ready), std::memory_order_relaxed);
                                     if (sess_tel.lifecycle.enabled) {
                                         hexen::lifecycle::Record flr{};
                                         flr.source_seq = sess_tel.lifecycle_source_seq;

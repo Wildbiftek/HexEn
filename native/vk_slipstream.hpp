@@ -368,8 +368,9 @@ private:
     uint32_t last_rows_ = 0;
 };
 
-// WDDM Node-0 contention & cadence governor for Vulkan Slipstream fills.
-// Prevents the r25 failure mode (fills overrunning on Node 0 and inflating real-frame latency).
+// WDDM Node-0 contention, refresh-phase & cadence governor for Vulkan Slipstream fills.
+// Snaps midpoint fill submission onto the live DWM display refresh lattice so fills
+// complete before the intermediate vblank without ever displacing the real frame.
 struct VkSlipPacer {
     enum class Veto : int {
         Ready = 0,
@@ -379,19 +380,40 @@ struct VkSlipPacer {
         RealBusy = 4,
         Budget = 5,
         Motion = 6,
-        Count = 7,
+        Phase = 7,
+        Count = 8,
     };
+
+    static const char* veto_label(Veto v) {
+        switch (v) {
+            case Veto::Ready:    return "Active";
+            case Veto::Power:    return "Power/Thermal limit";
+            case Veto::Cadence:  return "Awaiting steady cadence";
+            case Veto::Cooldown: return "Cooling down after overrun";
+            case Veto::RealBusy: return "Protecting real frame";
+            case Veto::Budget:   return "GPU contention budget";
+            case Veto::Motion:   return "Awaiting suitable pan";
+            case Veto::Phase:    return "Refresh phase window missed";
+            default:             return "Standby";
+        }
+    }
 
     struct Plan {
         Veto veto = Veto::Cadence;
-        double due_ms = 0.0;        // target midpoint submission timestamp (now_ms scale)
-        double cutoff_ms = 0.0;     // hard deadline beyond which fill is skipped
+        double due_ms = 0.0;           // target midpoint submission timestamp (now_ms scale)
+        double cutoff_ms = 0.0;        // hard pre-acquire abort deadline beyond which fill is skipped
         double fill_budget_ms = 0.0;
+        double target_vblank_ms = 0.0; // targeted intermediate display vblank (0 if phase unavailable)
+        double real_vblank_ms = 0.0;   // estimated real-frame scanout vblank (0 if phase unavailable)
+        bool phase_aligned = false;
         int ticks = 0;
         slipstream::PowerGate::Hold power_hold = slipstream::PowerGate::Ready;
 
         bool allow() const { return veto == Veto::Ready; }
     };
+
+    static constexpr int kRingSize = 16;
+    static constexpr double kDwmLatchMarginMs = 1.5;
 
     slipstream::PowerGate power_gate{};
     bool strict_power = true;
@@ -406,6 +428,12 @@ struct VkSlipPacer {
     double fill_gpu_ewma_ms = 1.2;
     bool has_service_sample = false;
     bool has_fill_sample = false;
+    std::array<double, kRingSize> fill_gpu_ring{};
+    int fill_gpu_count = 0;
+    int fill_gpu_head = 0;
+    std::array<double, kRingSize> queue_wait_ring{};
+    int queue_wait_count = 0;
+    int queue_wait_head = 0;
 
     void reset() {
         prev_source_ms = 0.0;
@@ -413,6 +441,23 @@ struct VkSlipPacer {
         steady = 0;
         cooldown = 0;
         debt = 0;
+    }
+
+    static double ring_pct(const std::array<double, kRingSize>& ring, int count, double q, double fallback) {
+        if (count <= 0) return fallback;
+        std::array<double, kRingSize> tmp{};
+        const int n = std::min(count, kRingSize);
+        for (int i = 0; i < n; ++i) tmp[size_t(i)] = ring[size_t(i)];
+        std::sort(tmp.begin(), tmp.begin() + n);
+        const int idx = std::clamp(int(std::ceil(q * double(n))) - 1, 0, n - 1);
+        return tmp[size_t(idx)];
+    }
+
+    double fill_gpu_p50_ms() const { return ring_pct(fill_gpu_ring, fill_gpu_count, 0.50, fill_gpu_ewma_ms); }
+    double fill_gpu_p75_ms() const { return ring_pct(fill_gpu_ring, fill_gpu_count, 0.75, fill_gpu_ewma_ms); }
+    double queue_overhead_p50_ms() const {
+        const double ewma_q = std::max(0.0, real_service_ewma_ms - real_gpu_ewma_ms);
+        return ring_pct(queue_wait_ring, queue_wait_count, 0.50, ewma_q);
     }
 
     void observe_real_gpu(double gpu_ms, double service_ms) {
@@ -428,6 +473,10 @@ struct VkSlipPacer {
                 const double a = (service_ms > real_service_ewma_ms) ? 0.55 : 0.25;
                 real_service_ewma_ms += a * (service_ms - real_service_ewma_ms);
             }
+            const double qwait = std::max(0.0, service_ms - real_gpu_ewma_ms);
+            queue_wait_ring[size_t(queue_wait_head)] = qwait;
+            queue_wait_head = (queue_wait_head + 1) % kRingSize;
+            if (queue_wait_count < kRingSize) ++queue_wait_count;
         }
     }
 
@@ -440,10 +489,13 @@ struct VkSlipPacer {
                 const double a = (fill_gpu_ms > fill_gpu_ewma_ms) ? 0.50 : 0.25;
                 fill_gpu_ewma_ms += a * (fill_gpu_ms - fill_gpu_ewma_ms);
             }
+            fill_gpu_ring[size_t(fill_gpu_head)] = fill_gpu_ms;
+            fill_gpu_head = (fill_gpu_head + 1) % kRingSize;
+            if (fill_gpu_count < kRingSize) ++fill_gpu_count;
         }
         const bool overrun = overlapped_next_real ||
                              (fill_wall_ms > std::min(0.45 * source_dt_ms, source_dt_ms - 4.0)) ||
-                             (fill_gpu_ms > 9.0);
+                             (fill_gpu_ms > 10.5);
         if (overrun) {
             debt = std::min(4, debt + 1);
             cooldown = std::max(cooldown, 1 << debt); // 2, 4, 8, 16 real frames
@@ -459,12 +511,13 @@ struct VkSlipPacer {
 
     double estimated_fill_budget_ms() const {
         const double queue_overhead = std::max(0.0, real_service_ewma_ms - real_gpu_ewma_ms);
-        return std::max(2.5, fill_gpu_ewma_ms + queue_overhead + 2.0);
+        return std::max(2.5, std::max(fill_gpu_ewma_ms, fill_gpu_p75_ms()) + queue_overhead + 2.0);
     }
 
     Plan evaluate(double source_ms, double present_ms, double now_ms, double display_period_ms,
                   int ac, double soc_watts, double power_stamp_ms, bool hot,
-                  bool prev_fill_still_busy, bool bypass_power_for_lab = false) {
+                  bool prev_fill_still_busy, bool bypass_power_for_lab = false,
+                  double display_remaining_ms = -1.0) {
         Plan p{};
         const double dt = (prev_source_ms > 0.0) ? (source_ms - prev_source_ms) : 0.0;
         prev_source_ms = source_ms;
@@ -515,14 +568,54 @@ struct VkSlipPacer {
             return p;
         }
 
-        // Compute midpoint target using Slipstream's exact deadline rule.
-        const double due = slipstream::deadline(source_ms, present_ms, dt, display_period_ms);
         const double budget = estimated_fill_budget_ms();
         const double next_source_est = source_ms + dt;
+        p.fill_budget_ms = budget;
+
+        // Refresh-phase-aware midpoint placement: snap fill completion ahead of the exact
+        // intermediate DWM refresh boundary (v_mid = v_real + (ticks/2)*period), while
+        // strictly submitting AFTER v_real has latched the real frame so a fill can never
+        // displace a real frame under FIFO_LATEST_READY.
+        if (display_remaining_ms >= 0.0 && display_remaining_ms <= display_period_ms * 1.25 && n >= 3) {
+            const double next_vblank = now_ms + display_remaining_ms;
+            const double real_finish_est = present_ms + std::max(real_gpu_ewma_ms, 1.0);
+            const double k_real = std::max(0.0, std::ceil((real_finish_est + kDwmLatchMarginMs - next_vblank) / display_period_ms));
+            const double v_real = next_vblank + k_real * display_period_ms;
+            const int mid_steps = (n >= 4) ? (n / 2) : 2; // 30->60 Hz: +2 refreshes (16.67 ms); 40 Hz @ 120: +2
+            const double v_mid = v_real + double(mid_steps) * display_period_ms;
+            const double est_exec = std::max(1.2, fill_gpu_p75_ms() + queue_overhead_p50_ms());
+            const double target_complete = v_mid - kDwmLatchMarginMs;
+            const double earliest_safe = v_real + 0.5;
+            const double ideal_submit = target_complete - est_exec;
+            const double mid_cutoff = target_complete - std::max(1.0, fill_gpu_p50_ms());
+            const double next_real_cutoff = next_source_est - budget - 1.5;
+
+            p.real_vblank_ms = v_real;
+            p.target_vblank_ms = v_mid;
+            p.phase_aligned = true;
+            p.due_ms = std::max(earliest_safe, ideal_submit);
+            p.cutoff_ms = std::min(mid_cutoff + 1.0, next_real_cutoff);
+
+            // Abort cleanly before vkAcquireNextImageKHR if the fill cannot finish inside
+            // (v_real + 0.5 .. v_mid - 1.5) or risks colliding with the next real capture.
+            if (earliest_safe + est_exec > target_complete + 0.75 || now_ms > p.cutoff_ms) {
+                p.veto = (next_source_est - std::max(now_ms, p.due_ms) < (budget + 1.5))
+                    ? Veto::Budget : Veto::Phase;
+                return p;
+            }
+            if ((next_source_est - std::max(now_ms, p.due_ms)) < (budget + 1.5)) {
+                p.veto = Veto::Budget;
+                return p;
+            }
+            p.veto = Veto::Ready;
+            return p;
+        }
+
+        // Legacy fallback when display vblank phase is unavailable (or ticks == 2).
+        const double due = slipstream::deadline(source_ms, present_ms, dt, display_period_ms);
         const double cutoff = std::min(due + 2.5, next_source_est - budget - 1.5);
         p.due_ms = due;
         p.cutoff_ms = cutoff;
-        p.fill_budget_ms = budget;
 
         // If Node-0 queue service time + fill cost cannot finish safely before next real capture, veto!
         if (now_ms > cutoff || (next_source_est - std::max(now_ms, due)) < (budget + 1.5)) {
