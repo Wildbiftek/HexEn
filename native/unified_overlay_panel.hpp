@@ -94,6 +94,8 @@ struct PanelTelemetry {
     std::string toast_text;
     std::string calibrated_objective;
     std::string calibrated_fallback_reason;
+    std::string pipeline_renderer;
+    bool framewarp_filling = false;
 };
 
 // The ticker is persistent. Opening the panel chooses preview or full screen.
@@ -1510,7 +1512,7 @@ private:
                 std::to_string(s.preview)+std::to_string(s.outline)+std::to_string(s.width)+
                 std::to_string(s.height)+"|"+std::to_string(s.x)+"|"+std::to_string(s.y);
         }
-        signature += "|" + tel.capture_status;
+        signature += "|" + tel.capture_status + "|" + tel.pipeline_renderer + (tel.framewarp_filling ? "|fw" : "");
         signature+="|page"+std::to_string(int(page_))+"|"+std::to_string(model_page_);
         if (!mini_mode_ && (compact_ || page_==BtnKind::Tools) && hooks_.get_history) {
             const auto p=hooks_.get_history();
@@ -1778,8 +1780,18 @@ private:
                     presets_[lens_preset(presets_,cur_p)].short_label.c_str() : "Preview");
             else if (!is_on) std::snprintf(stats,sizeof(stats),"Effect paused    /    %s",is_sync?"Sync":"Async");
             else if (tel.fps<.05) std::snprintf(stats,sizeof(stats),"Idle    /    %s%s",tel.capture_status.c_str(),tel.hdr_active?"  HDR":"");
-            else std::snprintf(stats,sizeof(stats),"%s%s   Overlay %.0f FPS   NPU %.1f ms   Disp %.1f ms",
-                               tiled || is_sync?"Sync":"Async",tel.hdr_active?" HDR":"",tel.fps,tel.npu_ms,tel.total_ms);
+            else {
+                const char* ren = !tel.pipeline_renderer.empty() ? tel.pipeline_renderer.c_str()
+                                                                 : (tiled || is_sync ? "Sync" : "Async");
+                const char* fw_tag = tel.framewarp_filling ? " · FW" : "";
+                if (tel.soc_watts >= 0.0) {
+                    std::snprintf(stats,sizeof(stats),"%s%s · %.0fHz -> NPU %.1fms -> %.1fms%s · %.1fW",
+                                  ren, tel.hdr_active?" HDR":"", tel.fps, tel.npu_ms, tel.total_ms, fw_tag, tel.soc_watts);
+                } else {
+                    std::snprintf(stats,sizeof(stats),"%s%s · %.0fHz -> NPU %.1fms -> Disp %.1fms%s",
+                                  ren, tel.hdr_active?" HDR":"", tel.fps, tel.npu_ms, tel.total_ms, fw_tag);
+                }
+            }
             keycap(dc,{12,68+grip_h,panel_w_-12,91+grip_h},RGB(5,16,21),0,true);
             text({16,68+grip_h,panel_w_-16,91+grip_h},to_wide(tel.toast_text.empty()?stats:tel.toast_text),
                  font_body_,tel.toast_text.empty()?RGB(147,238,187):RGB(255,201,115),DT_CENTER);

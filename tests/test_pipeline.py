@@ -967,6 +967,19 @@ class PipelineTests(unittest.TestCase):
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
+    def test_soc_governor(self):
+        if os.name != "nt":
+            self.skipTest("ARM64 host compiler check")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file():
+            self.skipTest("native compiler unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "soc_governor.exe"
+            subprocess.run([COMPILER, "-std=c++17", "-O2", "-static", "-Inative",
+                            "tests/soc_governor.cpp", "-o", exe],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=60)
+
     def test_vk_queue_contention_probe(self):
         if os.name != "nt":
             self.skipTest("Adreno Vulkan queue contention probe requires Windows ARM64")

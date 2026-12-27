@@ -135,6 +135,7 @@ using Json = nlohmann::json;
 #include "overlay_idle.hpp"
 #include "gpu_readback.hpp"
 #include "frame_lifecycle.hpp"
+#include "soc_governor.hpp"
 
 #include <algorithm>
 #include <random>
@@ -3200,6 +3201,7 @@ struct OverlayState {
     std::atomic<bool> vk_framewarp_foveate{false}; // Step 7: Allow Vulkan Framewarp with 2x Async foveation (uniform grid2; off by default)
     std::atomic<int> vk_framewarp_last_veto{int(hexen::vk_slip::VkSlipPacer::Veto::Cadence)};
     std::atomic<uint64_t> vk_framewarp_fills_session{0};
+    std::atomic<int> vk_contention_tier{0};
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
@@ -13380,8 +13382,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         if (st.vk_adaptive_contention.load(std::memory_order_relaxed)) {
                                             vk->set_dynamic_single_submit(dec.use_single_submit && !want_dx_in);
                                             adaptive_offload_lift = dec.offload_ion_lift || want_dx_in;
+                                            st.vk_contention_tier.store(int(dec.tier), std::memory_order_relaxed);
                                         } else {
                                             adaptive_offload_lift = want_dx_in;
+                                            st.vk_contention_tier.store(0, std::memory_order_relaxed);
                                         }
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
                                     } else if (vk && dx_in_mode == hexen::vk_input::Mode::On) {
@@ -15799,6 +15803,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     captured_source_ms, tp1, now_ms(), period,
                                     st.live_ac.load(std::memory_order_relaxed), pwatts, pstamp, hot,
                                     prev_fill_busy, false, remaining);
+                                // Cross-governor Priority 1 (soc_governor): protect real frames under Adreno
+                                // Node-0 saturation by suppressing optional Vulkan Framewarp fills while
+                                // vk_contention_policy is in Tier 1/2 offload.
+                                if (plan.allow() &&
+                                    st.vk_contention_tier.load(std::memory_order_relaxed) >= int(hexen::vk_contention::Tier::OffloadLift)) {
+                                    ++vfs.veto_budget;
+                                    st.vk_framewarp_last_veto.store(int(hexen::vk_slip::VkSlipPacer::Veto::Budget), std::memory_order_relaxed);
+                                    return;
+                                }
                                 st.vk_framewarp_last_veto.store(int(plan.veto), std::memory_order_relaxed);
 
                                 auto wgc_preempted = [&](DWORD wait_ms) -> bool {
@@ -26824,42 +26837,32 @@ int wmain(int argc, wchar_t** argv) {
             hooks.can_framewarp=[&st] { return st.framewarp_supported.load(); };
             hooks.framewarp=[&st] { return st.framewarp_enabled.load(); };
             hooks.framewarp_status=[&st]() -> std::string {
-                if (st.vk_active.load(std::memory_order_relaxed)) {
-                    if (!st.vk_framewarp.load(std::memory_order_relaxed))
-                        return "Enable --vk-framewarp for Vulkan Framewarp";
-                    if (st.sync_mode.load(std::memory_order_relaxed) || !st.local_motion.load(std::memory_order_relaxed))
-                        return "Needs Async Vulkan and Local motion";
-                    if (!st.framewarp_configured.load(std::memory_order_relaxed))
-                        return (st.live_focus().enabled && !st.vk_framewarp_foveate.load(std::memory_order_relaxed))
-                            ? "Paused while Foveation is active"
-                            : "Needs Full rate and a uniform output grid";
-                } else {
-                    if(!st.overlap_active || !st.local_motion) return "Needs Overlap and Local motion";
-                    if(!st.framewarp_configured) return st.live_focus().enabled
-                        ? "Paused while Foveation is active"
-                        : "Needs Full rate and a 2x or >=512 preset";
-                }
-                const double stamp=st.power_sample_ms.load();
-                const double watts=st.live_soc_watts.load();
-                const bool hot=st.thermal_guard && st.thermal_state.load()==int(overlay_extras::ThermalState::Hot);
-                using Guard=slipstream::Governor;
-                const int latched=st.framewarp_power_hold.load(std::memory_order_relaxed);
-                Guard::Hold h=Guard::hold(st.live_ac,watts,stamp,now_ms(),hot);
-                if(latched>=0 && latched<int(Guard::Ready)) {
-                    if(h==Guard::Rearm) h=Guard::Hold(latched);
-                } else if(h==Guard::Rearm) {
-                    h=Guard::Ready;
-                }
-                switch(h) {
-                case Guard::Supply: return "Waiting for AC power";
-                case Guard::Telemetry: return "Waiting for SoC power reading";
-                case Guard::Thermal: return "Paused by thermal guard";
-                case Guard::Ceiling: return "Paused at 45 W SoC limit";
-                case Guard::Rearm: return "Cooling below 42 W";
-                case Guard::Ready: break;
-                }
-                if(st.last_warp_ms.load()>now_ms()-500) return "Filling spare refreshes";
-                return "Needs a steady 30 FPS pan at 120 Hz";
+                hexen::soc_governor::Snapshot snap{};
+                snap.vk_active = st.vk_active.load(std::memory_order_relaxed);
+                snap.dx12_overlap_active = st.overlap_active.load(std::memory_order_relaxed);
+                snap.sync_mode = st.sync_mode.load(std::memory_order_relaxed);
+                snap.local_motion = st.local_motion.load(std::memory_order_relaxed);
+                snap.full_rate = (st.active_rate() == hexen::Rate::Full);
+                snap.foveation_active = st.live_focus().enabled;
+                snap.output_grid_warped = snap.foveation_active && !st.framewarp_configured.load(std::memory_order_relaxed);
+                snap.vk_framewarp_flag = st.vk_framewarp.load(std::memory_order_relaxed);
+                snap.vk_framewarp_foveate_flag = st.vk_framewarp_foveate.load(std::memory_order_relaxed);
+                snap.framewarp_enabled = st.framewarp_enabled.load(std::memory_order_relaxed);
+                snap.framewarp_configured = st.framewarp_configured.load(std::memory_order_relaxed);
+                snap.ac_line = st.live_ac.load(std::memory_order_relaxed);
+                snap.soc_watts = st.live_soc_watts.load(std::memory_order_relaxed);
+                snap.power_sample_ms = st.power_sample_ms.load(std::memory_order_relaxed);
+                snap.now_ms = now_ms();
+                snap.thermal_guard = st.thermal_guard.load(std::memory_order_relaxed);
+                snap.thermal_state = st.thermal_state.load(std::memory_order_relaxed);
+                snap.power_hold_latched = st.framewarp_power_hold.load(std::memory_order_relaxed);
+                snap.vk_contention_tier = static_cast<hexen::vk_contention::Tier>(
+                    st.vk_contention_tier.load(std::memory_order_relaxed));
+                snap.vk_last_veto = static_cast<hexen::vk_slip::VkSlipPacer::Veto>(
+                    st.vk_framewarp_last_veto.load(std::memory_order_relaxed));
+                snap.last_warp_ms = st.last_warp_ms.load(std::memory_order_relaxed);
+                snap.session_fills_submitted = st.vk_framewarp_fills_session.load(std::memory_order_relaxed);
+                return hexen::soc_governor::arbitrate(snap).framewarp_status;
             };
             hooks.toggle_framewarp=[&st] {
                 st.saved_framewarp=!st.framewarp_enabled.load();
@@ -27136,6 +27139,12 @@ int wmain(int argc, wchar_t** argv) {
                 t.battery = st.live_battery.load(std::memory_order_relaxed);
                 t.is_dxgi = st.live_is_dxgi.load(std::memory_order_relaxed);
                 t.zero_copy_ion = st.live_zero_copy_ion.load(std::memory_order_relaxed);
+                t.pipeline_renderer = st.vk_active.load(std::memory_order_relaxed)
+                    ? (st.sync_mode.load(std::memory_order_relaxed) ? "VK Sync" : "VK")
+                    : (st.overlap_active.load(std::memory_order_relaxed)
+                        ? "DX12"
+                        : (st.dx12_active.load(std::memory_order_relaxed) ? "DX12 Sync" : "CPU"));
+                t.framewarp_filling = (st.last_warp_ms.load(std::memory_order_relaxed) > now_ms() - 500.0);
                 t.family_switching = st.family_switching.load(std::memory_order_relaxed);
                 t.capture_denied = st.capture_denied.load(std::memory_order_relaxed);
                 t.capture_status = st.capture_status();
