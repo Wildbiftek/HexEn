@@ -1116,7 +1116,8 @@ struct LiveHybrid {
 
     void draw_matched_slot(IDXGISwapChain1* chain, const MatchedTicket& tk, float scale, bool hud,
                            bool corrected, ID3D12Resource* offscreen_rt = nullptr,
-                           int lock_mode = 0, bool continuous = false) {
+                           int lock_mode = 0, bool continuous = false,
+                           int split_x = 0, int split_mode = 0) {
         if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
             dx->ring[tk.slot].proxy != tk.proxy_fence || (corrected && dx->resident_guide && !tk.packed))
             throw std::runtime_error("Stale matched correction");
@@ -1128,7 +1129,7 @@ struct LiveHybrid {
                    Alignment{0, 0, scale, 1, 0, 0, lock_mode, reg}, corrected, false,
                    corrected ? e : nullptr, (corrected && !dx->resident_guide) ? g : nullptr,
                    false, nullptr, corrected ? ++grid_version : 0,
-                   0, 0, nullptr, tk.slot, tk.proxy_fence, offscreen_rt);
+                   split_x, split_mode, nullptr, tk.slot, tk.proxy_fence, offscreen_rt);
         count_matched(corrected, slot_ptr != nullptr);
     }
     void count_matched(bool corrected,bool slot) {

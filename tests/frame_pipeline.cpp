@@ -206,10 +206,12 @@ static void check_matched_sync_blocker() {
     {
         MatchedSyncGate g = eligible();
         g.image_active = true;
+        g.history_active = true;
+        g.split_mode = 1;
+        assert(matched_sync_blocker(g) == nullptr);
+        g.split_mode = 4;
         assert(matched_sync_blocker(g) == nullptr);
     }
-    check_blocked([](MatchedSyncGate& g) { g.history_active = true; }, "Neural History");
-    check_blocked([](MatchedSyncGate& g) { g.split_mode = 1; }, "Split View");
     check_blocked([](MatchedSyncGate& g) { g.split_mode = 5; }, "Loupe");
     check_blocked([](MatchedSyncGate& g) { g.post_extras = true; }, "Foveation");
     check_blocked([](MatchedSyncGate& g) { g.family_ok = false; }, "Preset A or B");

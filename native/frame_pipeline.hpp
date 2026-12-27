@@ -239,10 +239,6 @@ inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
         return "Matched Sync needs Windows HDR (16-bit FP16)";
     if (g.auto_preset || g.calibrated_preset)
         return "turn off Auto preset for Matched Sync";
-    if (g.history_active)
-        return "turn off Neural History for Matched Sync";
-    if (g.split_mode >= 1 && g.split_mode <= 4)
-        return "turn off Split View for Matched Sync";
     if (g.split_mode == 5 || g.post_extras)
         return "turn off Foveation, Loupe, X-Ray and recording";
     if (!g.family_ok)

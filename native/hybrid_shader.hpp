@@ -549,7 +549,7 @@ float4 reconstruct(int2 p) {
 #else
     float3 base=image.Load(int3(p+origin,0)).rgb;
 #endif
-#if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
+#if defined(HEXEN_LIVE)
     if(splitMode>=1 && splitMode<=4 && splitX>0 && splitX<outputSize.x) {
         if(p.x==splitX-1)
             return hdrMode ? float4(float3(.007,.009,.015)*white,1)

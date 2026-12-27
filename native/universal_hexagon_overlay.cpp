@@ -2528,12 +2528,14 @@ struct AnyStudentEngine {
         auto& nt=recurrence;
         const bool conditioned=nt.begin(hex.unified_preset_tag=="preset-a",pidx,false,nt.frame,nt.at,
                                          e1.is_pure() && e2.is_pure() && !pr.is_tile_ref,pair);
+        const bool has_matched_proxy = matched && e1.is_pure() && e2.is_pure() &&
+                                       e1.fast_npu_lift() && e2.fast_npu_lift() && !legacy_bridge;
         const bool can_reuse = !conditioned && allow_reuse && e1.is_pure() && e2.is_pure() &&
                                e1.fast_npu_lift() && e2.fast_npu_lift() && !legacy_bridge;
         const double front_start = now_ms();
         reused_sync_first_only = false;
         int cur_wp_milli = 1000;
-        if(matched && (!can_reuse || u_delta1.size()!=size_t(e1.grid_w())*e1.grid_h()*3 ||
+        if(matched && (!has_matched_proxy || u_delta1.size()!=size_t(e1.grid_w())*e1.grid_h()*3 ||
                        (mixed && u_next_hi.size()!=size_t(e2.grid_w())*e2.grid_h()*3)))
             throw std::runtime_error("Incompatible matched proxy");
         // Matched capture unpacked directly into both scratch grids.
@@ -2635,7 +2637,8 @@ struct AnyStudentEngine {
         } else {
             if (power) power->activate(hex, pr);
             e1.promote_slot_proxy_to_history(S1);
-            if (hdr) e1.downsample_proxy_rgba16f(src_bgra, pitch, S1.proxy, hdr->inv_white_scale, pool);
+            if (matched) S1.proxy.swap(u_delta1);
+            else if (hdr) e1.downsample_proxy_rgba16f(src_bgra, pitch, S1.proxy, hdr->inv_white_scale, pool);
             else e1.downsample_proxy(src_bgra, pitch, S1.proxy, pool);
             const float wp_s = sync_wp_tracker.evaluate(
                 S1.proxy.data(), e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
@@ -2697,7 +2700,7 @@ struct AnyStudentEngine {
             e1.decode_raw_delta_grid(S1, out1, u_delta1, pool);
             e2.promote_slot_proxy_to_history(S2);
             if (same_pair) u_proxy_hi.swap(S1.proxy);
-            else if (can_reuse) u_proxy_hi.swap(u_next_hi);
+            else if (can_reuse || matched) u_proxy_hi.swap(u_next_hi);
             else if (hdr) e2.downsample_proxy_rgba16f(src_bgra, pitch, u_proxy_hi, hdr->inv_white_scale, pool);
             else e2.downsample_proxy(src_bgra, pitch, u_proxy_hi, pool);
             e2.apply_delta_and_lift_pass2(S2, u_delta1,
@@ -10808,7 +10811,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !(st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action &&
                                   st.sync_thermal_stride_active.load(std::memory_order_relaxed)) &&
                                 st.native_mode.load(std::memory_order_relaxed) &&
-                                st.split_mode.load(std::memory_order_relaxed) == 0 &&
+                                st.split_mode.load(std::memory_order_relaxed) != 5 &&
                                 pending_next.gen == st.target_generation.load() &&
                                 pending_next.family_idx == loaded_family_idx &&
                                 pending_next.preset_idx == requested_preset(false);
@@ -11515,7 +11518,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 !st.auto_preset.load(std::memory_order_relaxed) && st.calibrated_idx.load(std::memory_order_relaxed) < 0 &&
                                 st.fast_npu_lift.load(std::memory_order_relaxed) &&
                                 !st.legacy_bridge.load(std::memory_order_relaxed) && !st.legacy_async_copy.load(std::memory_order_relaxed) &&
-                                !history_active_cur && st.split_mode.load(std::memory_order_relaxed) == 0 &&
+                                st.split_mode.load(std::memory_order_relaxed) != 5 &&
                                 !st.split_present && !st.present_mailbox && !post_extras_cur &&
                                 requested_passes(false) == 1 && sync_preset_ok && sync_pure_ok && sync_grid_ok) {
                                 const std::string sc_preset_id = hex.unified_presets[size_t(sync_index)].id;
@@ -12705,7 +12708,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (gpu_frame) {
                         // UI state can change during capture. Drop the input
                         // instead of sending a missing map to CPU composition.
-                        if (lens_only || !use_native || (sync_now!=matched_route) || (matched_route && split_mode_cur) || recording || split_mode_cur==5 || xray_mode_cur ||
+                        if (lens_only || !use_native || (sync_now!=matched_route) || recording || split_mode_cur==5 || xray_mode_cur ||
                             passes!=1 || dispatched_preset!=gpu->preset ||
                             cur_cfg_key.foveation.enabled || engine.foveated_preset>=0 ||
                             (gpu->is_hdr() && hdr_params.sdr_white_scale!=gpu->white) ||
@@ -15068,8 +15071,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             comp_ms=0;
                             last_sync_out_gidx=-1;
                         } else if(gpu_frame) {
-                            if(reuse_sync_edit || out_gidx<0 || split_mode_cur)
-                                throw std::runtime_error("Matched Sync lost its correction or changed split mode");
+                            if(reuse_sync_edit || out_gidx<0 || split_mode_cur==5)
+                                throw std::runtime_error("Matched Sync lost its correction or entered Loupe");
                             const double pack_gpu=now_ms();
                             auto& out_e=*engine.unified_engines.at(size_t(out_gidx));
                             auto& slot=out_e.slot(0);
@@ -15255,7 +15258,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #endif
                         gpu->legacy_hud = pv.legacy_hud;
                         gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
-                                               nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify);
+                                               nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify,
+                                               split_x, split_mode_cur);
                         if(dx12->shared_input) ++sess_tel.sync_shared_frames;
                         if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
                         if (sess_enabled) {
@@ -23286,7 +23290,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
-    bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=false, verify_sync_sdr=false, verify_vk_selfcheck=false;
+    bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false;
     bool sync_thermal_action=true;
     fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
@@ -23665,6 +23669,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--sync-selfcheck") sync_selfcheck=true;
             else if (arg == L"--no-sync-selfcheck") sync_selfcheck=false;
             else if (arg == L"--sync-sdr") sync_sdr=true;
+            else if (arg == L"--no-sync-sdr") sync_sdr=false;
             else if (arg == L"--sync-thermal-action") sync_thermal_action=true;
             else if (arg == L"--no-sync-thermal-action") sync_thermal_action=false;
             else if (arg == L"--verify-sync-overlap") {
