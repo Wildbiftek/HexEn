@@ -3161,7 +3161,7 @@ struct OverlayState {
     std::atomic<double> elastic_source_period_ms{0.0};
     std::atomic<bool> thermal_share_cpu{false};
     std::atomic<bool> thermal_cadence{false};
-    std::atomic<bool> thermal_relative_caps{false};
+    std::atomic<bool> thermal_relative_caps{true};
     std::atomic<bool> gpu_antiflicker{true};  // Elapsed-time motion-compensated anti-flicker (DX12 & Vulkan; --no-gpu-antiflicker to opt out)
     std::atomic<int> flow_steps_mode{3};      // 0=off, 1=record, 2=cpu, 3=gpu (default gpu on Vulkan; DX12 unchanged)
     std::atomic<bool> flow_catchup{true};     // Step 5: Vulkan GPU measured +-2 catch-up (default on for Vulkan)
@@ -23634,7 +23634,7 @@ int wmain(int argc, wchar_t** argv) {
     bool has_nr_tone_arg = false, has_nr_structure_arg = false;
     bool thermal_guard = true;
     bool thermal_cadence = false;
-    bool thermal_relative_caps = false;
+    bool thermal_relative_caps = true;
     bool gpu_antiflicker = true;
     hexen::flow_steps::Mode flow_steps_mode = hexen::flow_steps::Mode::Gpu;
     bool flow_catchup = true;

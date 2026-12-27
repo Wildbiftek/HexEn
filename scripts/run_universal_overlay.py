@@ -868,7 +868,7 @@ def main() -> int:
     ap.add_argument("--thermal-guard", action=argparse.BooleanOptionalAction, default=None,
                     help="Thermally aware SoC & Hexagon V81 Duty-Cycle/cadence guard (default: on)")
     ap.add_argument("--thermal-relative-caps", action=argparse.BooleanOptionalAction, default=None,
-                    help="Scale Warm/Hot NPU rate caps relative to the preset's baseline NPU time (85%%/65%%, default: off)")
+                    help="Scale Warm/Hot NPU rate caps relative to the preset's baseline NPU time (85%%/65%%, default: on)")
     ap.add_argument("--gpu-antiflicker", action=argparse.BooleanOptionalAction, default=None,
                     help="Elapsed-time motion-compensated edit-grid anti-flicker filter for DX12 Overlap and Vulkan (default: on)")
     ap.add_argument("--flow-steps", choices=["off", "record", "cpu", "gpu"], default=None,
