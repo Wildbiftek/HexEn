@@ -895,6 +895,38 @@ class PipelineTests(unittest.TestCase):
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=120)
 
+    def test_vk_foveate_area_bench(self):
+        if os.name != "nt":
+            self.skipTest("Adreno Vulkan foveated area box-filter test requires Windows ARM64")
+        from scripts.run_universal_overlay import COMPILER, OUT_DIR
+        from scripts import async_vulkan as avk
+        from scripts.vulkan_live import discover_vulkan_include
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        vk_inc = discover_vulkan_include()
+        if not vk_inc:
+            self.skipTest("Vulkan headers not installed")
+        spv_dir = OUT_DIR / "vk_apex_spv"
+        proxy_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_proxy.comp"
+        proxy_hdr = spv_dir / "vkApexProxyBox.hpp"
+        if not proxy_hdr.is_file() or proxy_src.stat().st_mtime > proxy_hdr.stat().st_mtime:
+            avk.apex_shaders(spv_dir)
+        with tempfile.TemporaryDirectory() as folder:
+            vk_obj = Path(folder) / "vulkan_apex.o"
+            exe = Path(folder) / "vk_foveate_area_bench.exe"
+            common = [
+                COMPILER, "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE",
+                "-march=armv8.6-a+fp16+dotprod+i8mm",
+                "-DHEXEN_ASYNC_VK", "-DHEXEN_VK_APEX",
+                "-Inative", f"-I{spv_dir}", f"-I{vk_inc}",
+            ]
+            subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([*common, "-static", "tests/vk_foveate_area_bench.cpp", vk_obj, "-o", exe,
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=120)
+
     def test_motion_chain_accuracy_smoke(self):
         if os.name != "nt":
             self.skipTest("ARM64 NEON motion test")

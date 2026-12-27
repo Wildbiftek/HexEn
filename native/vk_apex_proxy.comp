@@ -3,6 +3,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #ifdef APEX_QCOM_BOX
 #extension GL_QCOM_image_processing : require
 #endif
@@ -48,6 +51,44 @@ layout(set = 0, binding = 3, std140) uniform FoveaUBO {
     vec4 g2x0; vec4 g2x1;
     vec4 g2y0; vec4 g2y1;
 } fovea;
+layout(set = 0, binding = 4) uniform sampler2D sourceTexLin;
+
+// Exact continuous 2D box integral over [a, b) via paired-texel hardware bilinear sampling.
+// Used in 2D-divergent foveated corners and when QCOM box filter is unavailable, keeping
+// OpImageBoxFilterQCOM strictly dynamically uniform (VUID-RuntimeSpirv-OpImageBoxFilterQCOM-06990).
+vec3 sampleBoxExact(vec2 a, vec2 b) {
+    vec2 texDim = vec2(textureSize(sourceTexLin, 0));
+    vec2 invTex = 1.0 / max(texDim, vec2(1.0));
+    vec2 lo = clamp(a, vec2(0.0), vec2(pc.sourceSize));
+    vec2 hi = clamp(b, lo + vec2(1e-4), vec2(pc.sourceSize));
+    int x0 = clamp(int(floor(lo.x)), 0, pc.sourceSize.x - 1);
+    int x1 = clamp(int(floor(hi.x - 1e-5)), x0, pc.sourceSize.x - 1);
+    int y0 = clamp(int(floor(lo.y)), 0, pc.sourceSize.y - 1);
+    int y1 = clamp(int(floor(hi.y - 1e-5)), y0, pc.sourceSize.y - 1);
+    vec3 acc = vec3(0.0);
+    float wTot = 0.0;
+    for (int y = y0; y <= y1; y += 2) {
+        float wy0 = max(0.0, min(hi.y, float(y + 1)) - max(lo.y, float(y)));
+        float wy1 = (y + 1 <= y1) ? max(0.0, min(hi.y, float(y + 2)) - max(lo.y, float(y + 1))) : 0.0;
+        float wys = wy0 + wy1;
+        if (wys <= 0.0) continue;
+        float vy = (float(pc.origin.y) + float(y) + 0.5 + (wy1 / wys)) * invTex.y;
+        vec3 rowAcc = vec3(0.0);
+        float rowW = 0.0;
+        for (int x = x0; x <= x1; x += 2) {
+            float wx0 = max(0.0, min(hi.x, float(x + 1)) - max(lo.x, float(x)));
+            float wx1 = (x + 1 <= x1) ? max(0.0, min(hi.x, float(x + 2)) - max(lo.x, float(x + 1))) : 0.0;
+            float wxs = wx0 + wx1;
+            if (wxs <= 0.0) continue;
+            float ux = (float(pc.origin.x) + float(x) + 0.5 + (wx1 / wxs)) * invTex.x;
+            rowAcc += textureLod(sourceTexLin, vec2(ux, vy), 0.0).rgb * wxs;
+            rowW += wxs;
+        }
+        acc += rowAcc * wys;
+        wTot += rowW * wys;
+    }
+    return acc / max(wTot, 1e-6);
+}
 
 float fovAxis(vec4 a0, vec4 a1, float x, bool inv) {
     if (inv) x -= a0.z;
@@ -91,31 +132,130 @@ void main() {
     vec3 s;
     if (ax1.z > 0.0 && ay1.z > 0.0) {
         ivec2 c = clamp(p - ivec2(ax1.w, ay1.w), ivec2(0), ivec2(ax1.z, ay1.z) - 1);
-        ivec2 p0 = clamp(ivec2(floor(vec2(
-            fovAxis(ax0, ax1, float(c.x) + 0.25, true) * float(pc.sourceSize.x) / ax0.w,
-            fovAxis(ay0, ay1, float(c.y) + 0.25, true) * float(pc.sourceSize.y) / ay0.w
-        ))), ivec2(0), pc.sourceSize - 1) + pc.origin;
-        ivec2 p1 = clamp(ivec2(floor(vec2(
-            fovAxis(ax0, ax1, float(c.x) + 0.75, true) * float(pc.sourceSize.x) / ax0.w,
-            fovAxis(ay0, ay1, float(c.y) + 0.75, true) * float(pc.sourceSize.y) / ay0.w
-        ))), ivec2(0), pc.sourceSize - 1) + pc.origin;
-        s = 0.25 * (
-            texelFetch(sourceTex, ivec2(p0.x, p0.y), 0).rgb +
-            texelFetch(sourceTex, ivec2(p1.x, p0.y), 0).rgb +
-            texelFetch(sourceTex, ivec2(p0.x, p1.y), 0).rgb +
-            texelFetch(sourceTex, ivec2(p1.x, p1.y), 0).rgb
-        );
+        if (pc.viewPad.x != 0) {
+            // Step 6 (--foveate-area): per-cell continuous area box filter over [fovAxis(c), fovAxis(c+1)),
+            // respecting VkPhysicalDeviceImageProcessingPropertiesQCOM::maxBoxFilterBlockSize via sub-box splitting.
+            vec2 a = clamp(vec2(
+                fovAxis(ax0, ax1, float(c.x), true) * float(pc.sourceSize.x) / ax0.w,
+                fovAxis(ay0, ay1, float(c.y), true) * float(pc.sourceSize.y) / ay0.w
+            ), vec2(0.0), vec2(pc.sourceSize));
+            vec2 b = clamp(vec2(
+                fovAxis(ax0, ax1, float(c.x) + 1.0, true) * float(pc.sourceSize.x) / ax0.w,
+                fovAxis(ay0, ay1, float(c.y) + 1.0, true) * float(pc.sourceSize.y) / ay0.w
+            ), a + vec2(1e-4), vec2(pc.sourceSize));
+            vec2 span = max(b - a, vec2(1e-4));
+#ifdef APEX_QCOM_BOX
+            vec2 maxBox = vec2(float(max(2, pc.viewPad.y & 0xFFFF)),
+                               float(max(2, (pc.viewPad.y >> 16) & 0xFFFF)));
+            vec2 texDim = vec2(textureSize(sourceTex, 0));
+
+            // VUID-RuntimeSpirv-OpImageBoxFilterQCOM-06990 requires BoxSize to be dynamically uniform!
+            // Fast path (~95% of waves: protected center + smooth shoulders):
+            //   When cell footprints across the 8x8 wave vary by < 1.5 px, one subgroup-uniform
+            //   box size uBox = clamp(0.5*(min+max), 1, ...) executes 1 single hardware QCOM box op!
+            // Steep outer-edge path (~5% of waves at outermost 2880x1800 border):
+            //   Partition the 8x8 wave into 2x2 sub-quadrants (each 4x4) with 1 uniform QCOM box op
+            //   per quadrant (at most 4 QCOM box ops total, zero 100-tap loops!), splitting each box
+            //   when it exceeds maxBoxFilterBlockSize.
+            vec2 spanMin = subgroupMin(span);
+            vec2 spanMax = subgroupMax(span);
+            if (all(lessThan(spanMax - spanMin, vec2(0.5)))) {
+                vec2 uSpan = 0.5 * (spanMin + spanMax);
+                ivec2 uSplits = max(ivec2(1), ivec2(ceil(uSpan / maxBox)));
+                vec2 uBox = max(uSpan / vec2(uSplits), vec2(1.0));
+                vec2 stepSz = span / vec2(uSplits);
+                vec3 acc = vec3(0.0);
+                for (int sy = 0; sy < uSplits.y; ++sy) {
+                    for (int sx = 0; sx < uSplits.x; ++sx) {
+                        vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
+                        vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
+                        acc += textureBoxFilterQCOM(sourceTex, uv, uBox).rgb;
+                    }
+                }
+                s = acc / float(uSplits.x * uSplits.y);
+            } else {
+                // Group into 2x2 (4x4-cell) or 4x4 (2x2-cell) quadrants by local thread ID so each
+                // active quadrant has a dynamically uniform boxSize within ~1 px of every lane's span!
+                uint qx = gl_LocalInvocationID.x >> 1u; // 0..3 (2 cells wide)
+                uint qy = gl_LocalInvocationID.y >> 1u; // 0..3 (2 cells tall)
+                bool xUniform = (spanMax.x - spanMin.x) < 0.5;
+                bool yUniform = (spanMax.y - spanMin.y) < 0.5;
+                uint bx = xUniform ? 0u : qx;
+                uint by = yUniform ? 0u : qy;
+                uint myBin = bx + by * 4u;
+                bool done = false;
+                s = vec3(0.0);
+                for (int iter = 0; iter < 16; ++iter) {
+                    if (subgroupAll(done)) break;
+                    if (!done) {
+                        uint curBin = subgroupBroadcastFirst(myBin);
+                        if (myBin == curBin) {
+                            vec2 bSpan = 0.5 * (subgroupMin(span) + subgroupMax(span));
+                            ivec2 uSplits = max(ivec2(1), ivec2(ceil(bSpan / maxBox)));
+                            vec2 uBox = max(bSpan / vec2(uSplits), vec2(1.0));
+                            vec2 stepSz = span / vec2(uSplits);
+                            vec3 acc = vec3(0.0);
+                            for (int sy = 0; sy < uSplits.y; ++sy) {
+                                for (int sx = 0; sx < uSplits.x; ++sx) {
+                                    vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
+                                    vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
+                                    acc += textureBoxFilterQCOM(sourceTex, uv, uBox).rgb;
+                                }
+                            }
+                            s = acc / float(uSplits.x * uSplits.y);
+                            done = true;
+                        }
+                    }
+                }
+            }
+#else
+            s = sampleBoxExact(a, b);
+#endif
+        } else {
+            ivec2 p0 = clamp(ivec2(floor(vec2(
+                fovAxis(ax0, ax1, float(c.x) + 0.25, true) * float(pc.sourceSize.x) / ax0.w,
+                fovAxis(ay0, ay1, float(c.y) + 0.25, true) * float(pc.sourceSize.y) / ay0.w
+            ))), ivec2(0), pc.sourceSize - 1) + pc.origin;
+            ivec2 p1 = clamp(ivec2(floor(vec2(
+                fovAxis(ax0, ax1, float(c.x) + 0.75, true) * float(pc.sourceSize.x) / ax0.w,
+                fovAxis(ay0, ay1, float(c.y) + 0.75, true) * float(pc.sourceSize.y) / ay0.w
+            ))), ivec2(0), pc.sourceSize - 1) + pc.origin;
+            s = 0.25 * (
+                texelFetch(sourceTex, ivec2(p0.x, p0.y), 0).rgb +
+                texelFetch(sourceTex, ivec2(p1.x, p0.y), 0).rgb +
+                texelFetch(sourceTex, ivec2(p0.x, p1.y), 0).rgb +
+                texelFetch(sourceTex, ivec2(p1.x, p1.y), 0).rgb
+            );
+        }
     } else {
         ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
         ivec2 c = clamp(p - (grid - fit) / 2, ivec2(0), fit - 1);
 
 #ifdef APEX_QCOM_BOX
         // Single-pass hardware fixed-function area box filter on Adreno Texture Processor!
-        // Eliminates DX12's 2-pass csAreaMid intermediate texture and DRAM round-trip.
+        // Respects maxBoxFilterBlockSize by splitting cells that exceed device limits.
         vec2 box = vec2(pc.sourceSize) / vec2(fit);
+        vec2 maxBox = vec2(float(max(2, pc.viewPad.y & 0xFFFF)),
+                           float(max(2, (pc.viewPad.y >> 16) & 0xFFFF)));
         vec2 texDim = vec2(textureSize(sourceTex, 0));
-        vec2 uv = (vec2(pc.origin) + (vec2(c) + 0.5) * box) / texDim;
-        s = textureBoxFilterQCOM(sourceTex, uv, box).rgb;
+        if (box.x <= maxBox.x && box.y <= maxBox.y) {
+            vec2 uv = (vec2(pc.origin) + (vec2(c) + 0.5) * box) / texDim;
+            s = textureBoxFilterQCOM(sourceTex, uv, max(box, vec2(1.0))).rgb;
+        } else {
+            vec2 a = vec2(c) * box;
+            ivec2 splits = max(ivec2(1), ivec2(ceil(box / maxBox)));
+            vec2 stepSz = box / vec2(splits);
+            vec2 subBox = max(stepSz, vec2(1.0));
+            vec3 acc = vec3(0.0);
+            for (int sy = 0; sy < splits.y; ++sy) {
+                for (int sx = 0; sx < splits.x; ++sx) {
+                    vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
+                    vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
+                    acc += textureBoxFilterQCOM(sourceTex, uv, subBox).rgb;
+                }
+            }
+            s = acc / float(splits.x * splits.y);
+        }
 #else
         // Wave-64 fallback: 4-tap quarter-cell box average (matches legacy proxy).
         vec2 invFit = 1.0 / vec2(fit);

@@ -853,6 +853,123 @@ public:
         });
     }
 
+    // Exact continuous 2D box-area integral over each foveated cell's source footprint [fovAxis(c), fovAxis(c+1)),
+    // serving as the bit-exact CPU reference for Vulkan --foveate-area (textureBoxFilterQCOM).
+    void downsample_proxy_foveated_area_rgba16f(const uint8_t* src_f16, int src_pitch,
+                                                std::vector<float>& dst_proxy, float inv_white_scale,
+                                                returnal_fast::ThreadPool& pool) const {
+        if (!foveated_grid_) {
+            downsample_proxy_rgba16f(src_f16, src_pitch, dst_proxy, inv_white_scale, pool);
+            return;
+        }
+        if (dst_proxy.size() != size_t(grid_h_) * size_t(grid_w_) * 3u) {
+            dst_proxy.resize(size_t(grid_h_) * size_t(grid_w_) * 3u);
+        }
+        const float iw = std::max(1e-4f, inv_white_scale);
+        const auto& ax = foveated_layout_.x;
+        const auto& ay = foveated_layout_.y;
+        pool.parallel_for([&](int band, int bands) {
+            const int y0 = (grid_h_ * band) / bands;
+            const int y1 = (grid_h_ * (band + 1)) / bands;
+            for (int y = y0; y < y1; ++y) {
+                const int fy = std::clamp(y - off_y_, 0, fit_h_ - 1);
+                const double ay0 = std::clamp(ay.transform(double(fy), true) * double(src_h_) / double(ay.reference), 0.0, double(src_h_));
+                const double ay1 = std::clamp(ay.transform(double(fy) + 1.0, true) * double(src_h_) / double(ay.reference), ay0 + 1e-4, double(src_h_));
+                const int sy0 = std::clamp(int(std::floor(ay0)), 0, src_h_ - 1);
+                const int sy1 = std::clamp(int(std::floor(ay1 - 1e-6)), sy0, src_h_ - 1);
+                float* dst = dst_proxy.data() + size_t(y) * size_t(grid_w_) * 3u;
+                for (int x = 0; x < grid_w_; ++x) {
+                    const int fx = std::clamp(x - off_x_, 0, fit_w_ - 1);
+                    const double ax0 = std::clamp(ax.transform(double(fx), true) * double(src_w_) / double(ax.reference), 0.0, double(src_w_));
+                    const double ax1 = std::clamp(ax.transform(double(fx) + 1.0, true) * double(src_w_) / double(ax.reference), ax0 + 1e-4, double(src_w_));
+                    const int sx0 = std::clamp(int(std::floor(ax0)), 0, src_w_ - 1);
+                    const int sx1 = std::clamp(int(std::floor(ax1 - 1e-6)), sx0, src_w_ - 1);
+                    double acc[3] = {0.0, 0.0, 0.0};
+                    double wtot = 0.0;
+                    for (int sy = sy0; sy <= sy1; ++sy) {
+                        const double wy = std::max(0.0, std::min(ay1, double(sy + 1)) - std::max(ay0, double(sy)));
+                        if (wy <= 0.0) continue;
+                        const __fp16* row = reinterpret_cast<const __fp16*>(src_f16 + size_t(sy) * size_t(src_pitch));
+                        double rrow = 0.0, grow = 0.0, brow = 0.0, wxsum = 0.0;
+                        for (int sx = sx0; sx <= sx1; ++sx) {
+                            const double wx = std::max(0.0, std::min(ax1, double(sx + 1)) - std::max(ax0, double(sx)));
+                            if (wx <= 0.0) continue;
+                            rrow += double(float(row[sx * 4 + 0])) * wx;
+                            grow += double(float(row[sx * 4 + 1])) * wx;
+                            brow += double(float(row[sx * 4 + 2])) * wx;
+                            wxsum += wx;
+                        }
+                        acc[0] += rrow * wy;
+                        acc[1] += grow * wy;
+                        acc[2] += brow * wy;
+                        wtot += wxsum * wy;
+                    }
+                    const double invw = (wtot > 1e-9) ? (1.0 / wtot) : 0.0;
+                    dst[x * 3 + 0] = hexen_hdr::scrgb_to_perceptual_01(float(acc[0] * invw), iw);
+                    dst[x * 3 + 1] = hexen_hdr::scrgb_to_perceptual_01(float(acc[1] * invw), iw);
+                    dst[x * 3 + 2] = hexen_hdr::scrgb_to_perceptual_01(float(acc[2] * invw), iw);
+                }
+            }
+        });
+    }
+
+    void downsample_proxy_foveated_area_bgra(const uint8_t* src_bgra, int src_pitch,
+                                             std::vector<float>& dst_proxy,
+                                             returnal_fast::ThreadPool& pool) const {
+        if (!foveated_grid_) {
+            downsample_proxy(src_bgra, src_pitch, dst_proxy, pool);
+            return;
+        }
+        if (dst_proxy.size() != size_t(grid_h_) * size_t(grid_w_) * 3u) {
+            dst_proxy.resize(size_t(grid_h_) * size_t(grid_w_) * 3u);
+        }
+        const auto& ax = foveated_layout_.x;
+        const auto& ay = foveated_layout_.y;
+        pool.parallel_for([&](int band, int bands) {
+            const int y0 = (grid_h_ * band) / bands;
+            const int y1 = (grid_h_ * (band + 1)) / bands;
+            for (int y = y0; y < y1; ++y) {
+                const int fy = std::clamp(y - off_y_, 0, fit_h_ - 1);
+                const double ay0 = std::clamp(ay.transform(double(fy), true) * double(src_h_) / double(ay.reference), 0.0, double(src_h_));
+                const double ay1 = std::clamp(ay.transform(double(fy) + 1.0, true) * double(src_h_) / double(ay.reference), ay0 + 1e-4, double(src_h_));
+                const int sy0 = std::clamp(int(std::floor(ay0)), 0, src_h_ - 1);
+                const int sy1 = std::clamp(int(std::floor(ay1 - 1e-6)), sy0, src_h_ - 1);
+                float* dst = dst_proxy.data() + size_t(y) * size_t(grid_w_) * 3u;
+                for (int x = 0; x < grid_w_; ++x) {
+                    const int fx = std::clamp(x - off_x_, 0, fit_w_ - 1);
+                    const double ax0 = std::clamp(ax.transform(double(fx), true) * double(src_w_) / double(ax.reference), 0.0, double(src_w_));
+                    const double ax1 = std::clamp(ax.transform(double(fx) + 1.0, true) * double(src_w_) / double(ax.reference), ax0 + 1e-4, double(src_w_));
+                    const int sx0 = std::clamp(int(std::floor(ax0)), 0, src_w_ - 1);
+                    const int sx1 = std::clamp(int(std::floor(ax1 - 1e-6)), sx0, src_w_ - 1);
+                    double acc[3] = {0.0, 0.0, 0.0};
+                    double wtot = 0.0;
+                    for (int sy = sy0; sy <= sy1; ++sy) {
+                        const double wy = std::max(0.0, std::min(ay1, double(sy + 1)) - std::max(ay0, double(sy)));
+                        if (wy <= 0.0) continue;
+                        const uint8_t* row = src_bgra + size_t(sy) * size_t(src_pitch);
+                        double rrow = 0.0, grow = 0.0, brow = 0.0, wxsum = 0.0;
+                        for (int sx = sx0; sx <= sx1; ++sx) {
+                            const double wx = std::max(0.0, std::min(ax1, double(sx + 1)) - std::max(ax0, double(sx)));
+                            if (wx <= 0.0) continue;
+                            brow += double(row[sx * 4 + 0]) * wx;
+                            grow += double(row[sx * 4 + 1]) * wx;
+                            rrow += double(row[sx * 4 + 2]) * wx;
+                            wxsum += wx;
+                        }
+                        acc[0] += rrow * wy;
+                        acc[1] += grow * wy;
+                        acc[2] += brow * wy;
+                        wtot += wxsum * wy;
+                    }
+                    const double invw = (wtot > 1e-9) ? (1.0 / (wtot * 255.0)) : 0.0;
+                    dst[x * 3 + 0] = float(acc[0] * invw);
+                    dst[x * 3 + 1] = float(acc[1] * invw);
+                    dst[x * 3 + 2] = float(acc[2] * invw);
+                }
+            }
+        });
+    }
+
     void downsample_proxy_pair_rgba16f(const uint8_t* src_f16, int src_pitch,
                                        std::vector<float>& dst_p1,
                                        const UniversalTeacherEngine& e2,

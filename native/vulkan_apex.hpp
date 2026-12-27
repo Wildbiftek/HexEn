@@ -45,6 +45,8 @@ struct Caps {
 
     // Adreno-exclusive VK_QCOM_* silicon extensions
     bool qcom_box_filter = false;
+    uint32_t qcom_max_box_w = 0;
+    uint32_t qcom_max_box_h = 0;
     bool qcom_block_match = false;
     bool qcom_r8_block_match = false;
     bool qcom_block_match2 = false;
@@ -63,6 +65,8 @@ struct Caps {
 struct Config {
     bool hdr = true;                // true = R16G16B16A16_SFLOAT scRGB, false = B8G8R8A8_UNORM SDR
     bool use_qcom_box = true;       // Single-pass hardware TP textureBoxFilterQCOM area proxy
+    bool foveate_area = false;      // Step 6: Per-cell QCOM box-area filter for foveated grids (off by default)
+    uint32_t override_max_box_size = 0; // Test-only cap on maxBoxFilterBlockSize to verify sub-box splitting
     bool use_tile_memory = true;    // Bind transient compact/flow images into Adreno GMEM heap 2
     bool compact_in_tile_memory = true; // Place compactImg in GMEM when single_submit (false keeps UBWC DEVICE_LOCAL)
     bool single_submit = false;     // true = fuse proxy+flow+reconstruct in 1 submit (full GMEM for compact+flow)

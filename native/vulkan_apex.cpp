@@ -167,6 +167,7 @@ struct ApexRenderer final : AsyncVk {
     VkCommandPool computePool = VK_NULL_HANDLE;
     VkPipelineCache pipeCache = VK_NULL_HANDLE;
     VkSampler boxSampler = VK_NULL_HANDLE;
+    VkSampler linSampler = VK_NULL_HANDLE;
 
     // Zero descriptor pools: pure VK_KHR_push_descriptor layouts!
     VkDescriptorSetLayout proxySetLayout = VK_NULL_HANDLE;
@@ -1201,11 +1202,12 @@ struct ApexRenderer final : AsyncVk {
 
         // Push descriptors (zero descriptor pool / zero vkUpdateDescriptorSets!)
         VkDescriptorImageInfo srcInfo{boxSampler, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo srcLinInfo{linSampler, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo umaInfo{s.umaProxy.buf, 0, VK_WHOLE_SIZE};
         VkDescriptorBufferInfo fovInfo{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
 
-        VkWriteDescriptorSet writes[4]{};
+        VkWriteDescriptorSet writes[5]{};
         writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
                      (caps.qcom_box_filter && cfg.use_qcom_box)
                          ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1216,11 +1218,22 @@ struct ApexRenderer final : AsyncVk {
                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &umaInfo, nullptr};
         writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
                      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &fovInfo, nullptr};
+        writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcLinInfo, nullptr, nullptr};
 
         const uint32_t qBase = uint32_t(slotIdx) * 12u;
+        Frame pf = f;
+        pf.pad[0] = cfg.foveate_area ? 1 : 0;
+        const uint32_t rawMaxW = caps.qcom_max_box_w ? caps.qcom_max_box_w : 64u;
+        const uint32_t rawMaxH = caps.qcom_max_box_h ? caps.qcom_max_box_h : 64u;
+        const uint32_t effMaxW = std::clamp<uint32_t>(
+            cfg.override_max_box_size ? std::min(rawMaxW, cfg.override_max_box_size) : rawMaxW, 2u, 65535u);
+        const uint32_t effMaxH = std::clamp<uint32_t>(
+            cfg.override_max_box_size ? std::min(rawMaxH, cfg.override_max_box_size) : rawMaxH, 2u, 65535u);
+        pf.pad[1] = int((effMaxW & 0xFFFFu) | ((effMaxH & 0xFFFFu) << 16));
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe);
-        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 4, writes);
-        vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 5, writes);
+        vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &pf);
         if (queryPool && (direct || ionLiftReady)) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 0u);
         }
@@ -1650,10 +1663,11 @@ struct ApexRenderer final : AsyncVk {
             VkPhysicalDeviceIDProperties ident{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
             VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &ident};
             VkPhysicalDeviceVulkan11Properties v11p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &drv};
-            VkPhysicalDeviceTileMemoryHeapPropertiesQCOM tmhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_PROPERTIES_QCOM, &v11p};
+            VkPhysicalDeviceImageProcessingPropertiesQCOM ipp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_PROPERTIES_QCOM, &v11p};
+            VkPhysicalDeviceTileMemoryHeapPropertiesQCOM tmhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_PROPERTIES_QCOM, &ipp};
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT emhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT, &tmhp};
             VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                           cfg.base_tier ? static_cast<void*>(&v11p) : static_cast<void*>(&emhp)};
+                                           cfg.base_tier ? static_cast<void*>(&ipp) : static_cast<void*>(&emhp)};
             vkGetPhysicalDeviceProperties2(d, &p2);
             if (p2.properties.vendorID == 0x5143 && ident.deviceLUIDValid &&
                 std::memcmp(ident.deviceLUID, &adDesc.AdapterLuid, 8) == 0 &&
@@ -1664,6 +1678,8 @@ struct ApexRenderer final : AsyncVk {
                 caps.device_name = p2.properties.deviceName;
                 caps.driver_info = drv.driverInfo;
                 caps.subgroup_size = v11p.subgroupSize;
+                caps.qcom_max_box_w = ipp.maxBoxFilterBlockSize.width;
+                caps.qcom_max_box_h = ipp.maxBoxFilterBlockSize.height;
                 caps.qcom_tile_submit_boundary = !cfg.base_tier && (tmhp.queueSubmitBoundary != 0);
                 caps.host_ptr_alignment = cfg.base_tier ? 4096u : emhp.minImportedHostPointerAlignment;
                 tickMs = double(p2.properties.limits.timestampPeriod) * 1e-6;
@@ -2133,6 +2149,16 @@ struct ApexRenderer final : AsyncVk {
             sciBox.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             vk_check(vkCreateSampler(dev, &sciBox, nullptr, &boxSampler), "vkCreateSampler(QCOM box)");
         }
+        {
+            VkSamplerCreateInfo sciLin{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sciLin.magFilter = VK_FILTER_LINEAR;
+            sciLin.minFilter = VK_FILTER_LINEAR;
+            sciLin.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sciLin.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sciLin.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sciLin.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            vk_check(vkCreateSampler(dev, &sciLin, nullptr, &linSampler), "vkCreateSampler(linear)");
+        }
 
         auto makePushLayout = [&](const VkDescriptorSetLayoutBinding* bindings, uint32_t count,
                                   VkShaderStageFlags pcStages, VkDescriptorSetLayout& setL, VkPipelineLayout& pipeL) {
@@ -2150,13 +2176,14 @@ struct ApexRenderer final : AsyncVk {
 
         // Proxy compute pipeline (QCOM box filter or fallback)
         const bool useBox = caps.qcom_box_filter && cfg.use_qcom_box;
-        VkDescriptorSetLayoutBinding proxyB[4]{
+        VkDescriptorSetLayoutBinding proxyB[5]{
             {0, useBox ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        makePushLayout(proxyB, 4, VK_SHADER_STAGE_COMPUTE_BIT, proxySetLayout, proxyPipeLayout);
+        makePushLayout(proxyB, 5, VK_SHADER_STAGE_COMPUTE_BIT, proxySetLayout, proxyPipeLayout);
 
         // Zero-Copy Adreno -> Hexagon ION Lift compute pipeline (4 push descriptors, 48-byte LiftPC)
         {
@@ -2474,13 +2501,14 @@ struct ApexRenderer final : AsyncVk {
         if (outCaps) *outCaps = caps;
         std::fprintf(stderr,
             "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
-            "baseTier=%d pushKHR=%d qcomBox=%d flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            "baseTier=%d pushKHR=%d qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
             activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" : "FIFO",
             caps.high_priority_active ? "HIGH" : "MEDIUM",
-            int(baseTier), int(caps.push_descriptor_khr), int(useBox), int(flowStepsActive), int(flowCatchupActive),
+            int(baseTier), int(caps.push_descriptor_khr), int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
+            int(flowStepsActive), int(flowCatchupActive),
             int(cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE),
             hexen::vk_input::mode_name(cfg.dx12_input_mode),
             inputProducer ? hexen::vk_input::readback_name(inputProducer->readback_path()) : "none",
@@ -2556,6 +2584,7 @@ struct ApexRenderer final : AsyncVk {
             if (drawSetLayout) vkDestroyDescriptorSetLayout(dev, drawSetLayout, nullptr);
             if (warpSetLayout) vkDestroyDescriptorSetLayout(dev, warpSetLayout, nullptr);
             if (boxSampler) vkDestroySampler(dev, boxSampler, nullptr);
+            if (linSampler) vkDestroySampler(dev, linSampler, nullptr);
             if (pipeCache) vkDestroyPipelineCache(dev, pipeCache, nullptr);
             if (queryPool) vkDestroyQueryPool(dev, queryPool, nullptr);
             if (tileMem) vkFreeMemory(dev, tileMem, nullptr);
@@ -2822,7 +2851,7 @@ struct ApexRenderer final : AsyncVk {
             fdesc.hdr = cfg.hdr;
             fdesc.white = inputWhite;
             fdesc.useAreaBox = (caps.qcom_box_filter && cfg.use_qcom_box);
-            fdesc.foveateArea = false;
+            fdesc.foveateArea = cfg.foveate_area;
             fdesc.fovea = foveaState;
             fdesc.captureFenceValue = captureSeq;
             fdesc.skipWaitIfSignaled = cfg.dx12_skip_capture_wait;
@@ -3832,6 +3861,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     hexen::vk_apex::Config cfg{};
     cfg.hdr = !trial.fieldLazy; // fieldLazy repurposed as SDR hint when passed via Apex wrapper
     cfg.use_qcom_box = true;
+    cfg.foveate_area = trial.foveateArea;
     cfg.use_tile_memory = true;
     cfg.single_submit = trial.piggybackProxy;
     cfg.high_priority = trial.high;

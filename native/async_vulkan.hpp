@@ -39,6 +39,7 @@ struct AsyncVk {
         bool flowCatchup=false; // Step 5: Measured +-2 GPU catch-up search
         bool vkBaseTier=false;  // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier
         bool vkFramewarp=false; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
+        bool foveateArea=false; // Step 6: Per-cell QCOM box-area filter for foveated input (off by default)
         hexen::vk_input::Mode dx12InputMode = hexen::vk_input::Mode::Off; // Step 4: DX12 Compute -> Vulkan Draw (off by default)
         hexen::vk_input::ReadbackPath dx12Readback = hexen::vk_input::ReadbackPath::CopyReadback;
         bool dx12SkipCaptureWait = true;

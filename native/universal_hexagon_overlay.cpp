@@ -3499,6 +3499,7 @@ struct OverlayState {
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, vk_sync_overlap=false, sync_selfcheck=true, sync_sdr=true;
+    bool foveate_area=false;
     bool sync_thermal_action=true;
     hexen::sync::SyncSelfCheckCache selfcheck_cache;
     std::atomic<uint64_t> proxy_batches{0}, inline_batches{0}, worker_wakes{0};
@@ -8433,6 +8434,7 @@ struct SessionTelemetry {
                 {"preset_steps",sync_thermal_preset_steps}}},
             {"sync_sdr", st.sync_sdr},
             {"sync_selfcheck", st.sync_selfcheck},
+            {"foveate_area", st.foveate_area},
             {"present_sync_interval", ((st.present_mailbox || (st.opaque_immediate && opaque_frames>0)) &&
                                        (!st.sync_mode.load(std::memory_order_relaxed) || st.sync_matched)) ? 0 : 1},
             {"config", {
@@ -9177,7 +9179,8 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
     const int p384 = find_preset("1x_384");
     const int p512 = find_preset("1x_512");
 
-    auto run_case = [&](const char* name, int req_pidx, bool hdr, bool foveate) -> Json {
+    auto run_case = [&](const char* name, int req_pidx, bool hdr, bool foveate,
+                        bool foveate_area = false, uint32_t override_max_box = 0) -> Json {
         model.engine.configure(W, H);
         foveated::Settings fs_cfg = foveate ? foveated::Settings(true, 60, 60, 0, 0) : foveated::Settings{};
         model.engine.set_foveation(req_pidx, true, 1, fs_cfg);
@@ -9190,12 +9193,15 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         hexen::vk_apex::Config cfg{};
         cfg.hdr = hdr;
         cfg.single_submit = false;
-        cfg.use_qcom_box = !foveate;
+        cfg.use_qcom_box = !foveate || foveate_area;
+        cfg.foveate_area = foveate && foveate_area;
+        cfg.override_max_box_size = override_max_box;
         cfg.use_tile_memory = true;
         cfg.use_fifo_latest = true;
         cfg.use_host_image_copy = true;
         cfg.skip_ready_sem = true;
-        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, gw, gh, cfg, true, 2, nullptr, nullptr, {});
+        hexen::vk_apex::Caps vcaps{};
+        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, gw, gh, cfg, true, 2, nullptr, nullptr, {}, &vcaps);
         const auto warp = foveated::make_gpu_warp(model.engine.focus_plan, 0, 0, gw, gh, false);
         vk->set_foveation(warp);
         HybridStats hs{};
@@ -9294,8 +9300,13 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         double proxy_max_diff = 0.0, proxy_rms = 0.0;
         if (foveate) {
             std::vector<float> cpu_prx;
-            if (hdr) eng.downsample_proxy_rgba16f(src.data(), pitch, cpu_prx, hdr_p.inv_white_scale, pool);
-            else eng.downsample_proxy(src.data(), pitch, cpu_prx, pool);
+            if (foveate_area) {
+                if (hdr) eng.downsample_proxy_foveated_area_rgba16f(src.data(), pitch, cpu_prx, hdr_p.inv_white_scale, pool);
+                else eng.downsample_proxy_foveated_area_bgra(src.data(), pitch, cpu_prx, pool);
+            } else {
+                if (hdr) eng.downsample_proxy_rgba16f(src.data(), pitch, cpu_prx, hdr_p.inv_white_scale, pool);
+                else eng.downsample_proxy(src.data(), pitch, cpu_prx, pool);
+            }
             double psq = 0.0;
             for (size_t i = 0; i < cpu_prx.size(); ++i) {
                 const double d = std::fabs(double(cpu_prx[i]) - double(model.engine.u_delta1[i]));
@@ -9375,7 +9386,9 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
                         (!foveate || (proxy_max_diff < 0.01 && proxy_rms < 0.001)) &&
                         (!ion_lift_active || (ion_lift_used && ion_u16_diffs == 0));
         return Json{
-            {"case", name}, {"hdr", hdr}, {"foveate", foveate}, {"preset", pr.id},
+            {"case", name}, {"hdr", hdr}, {"foveate", foveate}, {"foveate_area", foveate_area},
+            {"qcom_max_box", {vcaps.qcom_max_box_w, vcaps.qcom_max_box_h}},
+            {"override_max_box", override_max_box}, {"preset", pr.id},
             {"grid", std::to_string(gw) + "x" + std::to_string(gh)},
             {"ion_lift_active", ion_lift_active}, {"ion_lift_used", ion_lift_used},
             {"ion_u16_diffs", ion_u16_diffs}, {"wp_milli", model.engine.live_sync_wp_milli},
@@ -9388,7 +9401,9 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
     Json cases = Json::array();
     cases.push_back(run_case("hdr_uniform", p384, true, false));
     cases.push_back(run_case("sdr_uniform", p384, false, false));
-    cases.push_back(run_case("hdr_foveated_512_to_384", p512, true, true));
+    cases.push_back(run_case("hdr_foveated_512_to_384", p512, true, true, false));
+    cases.push_back(run_case("hdr_foveated_area_512_to_384", p512, true, true, true));
+    cases.push_back(run_case("hdr_foveated_area_split4", p512, true, true, true, 4u));
 
     // Step 5 verification: 6-frame multi-slot overlapped Vulkan Sync + ticketed ION ring
     // (captures next frame on idle Vulkan slot + free ION slot while current frame executes on HTP).
@@ -12692,6 +12707,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_trial_cfg.vkBaseTier = st.vk_base_tier.load(std::memory_order_relaxed);
                                             vk_trial_cfg.vkFramewarp = vfw;
                                         }
+                                        vk_trial_cfg.foveateArea = st.foveate_area;
                                         vk_trial_cfg.dx12InputMode = static_cast<hexen::vk_input::Mode>(
                                             st.vk_dx12_input_mode.load(std::memory_order_relaxed));
                                         vk_trial_cfg.dx12Readback = static_cast<hexen::vk_input::ReadbackPath>(
@@ -24010,6 +24026,7 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
         {"device_name", caps.device_name},
         {"driver_info", caps.driver_info},
         {"qcom_box_filter", caps.qcom_box_filter},
+        {"qcom_max_box_size", {caps.qcom_max_box_w, caps.qcom_max_box_h}},
         {"qcom_tile_memory_heap", caps.qcom_tile_memory_heap},
         {"host_image_copy", caps.host_image_copy},
         {"unified_image_layouts", caps.unified_image_layouts},
@@ -24445,6 +24462,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, vk_sync_overlap=false, verify_sync_overlap=false;
+    bool foveate_area=false;
     bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false, verify_vk_sync=false;
     bool sync_thermal_action=true;
     fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out, verify_vk_sync_out;
@@ -24852,6 +24870,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-sync-overlap") sync_overlap=false;
             else if (arg == L"--vk-sync-overlap") vk_sync_overlap=true;
             else if (arg == L"--no-vk-sync-overlap") vk_sync_overlap=false;
+            else if (arg == L"--foveate-area") foveate_area=true;
+            else if (arg == L"--no-foveate-area") foveate_area=false;
             else if (arg == L"--sync-selfcheck") sync_selfcheck=true;
             else if (arg == L"--no-sync-selfcheck") sync_selfcheck=false;
             else if (arg == L"--sync-sdr") sync_sdr=true;
@@ -26083,6 +26103,7 @@ int wmain(int argc, wchar_t** argv) {
         st.sync_cadence=sync_cadence;
         st.sync_overlap=sync_overlap;
     st.vk_sync_overlap=vk_sync_overlap;
+    st.foveate_area=foveate_area;
         st.sync_selfcheck=sync_selfcheck;
         st.sync_sdr=sync_sdr;
         st.sync_thermal_action=sync_thermal_action;
