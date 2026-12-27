@@ -142,6 +142,10 @@ struct Leg {
 struct Plan {
     Leg first,second;
     bool active() const { return first.warped(); }
+    // True only when the final output/display grid (second pass if 2x, else first) is warped.
+    // In 2x Async foveation (First / Balanced / Dense), grid1 is foveated for Pass 1 on HTP
+    // while grid2 (and thus flow, short-steps, and reconstruction) stays 100% uniform.
+    bool output_warped() const { return second.graph>=0 ? second.warped() : first.warped(); }
     bool shared() const { return first.graph>=0 && first.graph==second.graph; }
 };
 

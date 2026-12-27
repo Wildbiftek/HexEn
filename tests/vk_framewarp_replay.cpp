@@ -217,7 +217,8 @@ void sample_src(const std::vector<uint8_t>& buf, int w, int h, bool hdr, int x, 
 }
 
 void run_parity_suite(HWND hwnd, ID3D11Device* d3d11, ID3D11DeviceContext* ctx,
-                      int w, int h, bool hdr, bool baseTier, const char* label) {
+                      int w, int h, bool hdr, bool baseTier, const char* label,
+                      int g1w = 0, int g1h = 0, bool foveateG1 = false) {
     const int gw = 640, gh = 360;
     hexen::vk_apex::Config cfg{};
     cfg.hdr = hdr;
@@ -236,9 +237,21 @@ void run_parity_suite(HWND hwnd, ID3D11Device* d3d11, ID3D11DeviceContext* ctx,
     AsyncVk::DirectStats dstats{};
     AsyncVk::Trial tr{};
     auto vk = hexen::vk_apex::make_vulkan_apex(
-        hwnd, d3d11, w, h, 0, 0, gw, gh, cfg, /*verify=*/true, /*lane=*/1,
+        hwnd, d3d11, w, h, g1w, g1h, gw, gh, cfg, /*verify=*/true, /*lane=*/1,
         nullptr, &dstats, tr, &caps);
     require(vk->framewarp_active(), std::string(label) + ": framewarp_active() must be true");
+    if (foveateG1 && g1w > 0 && g1h > 0) {
+        foveated::Plan plan{};
+        foveated::Settings fs{true, 60, 60, 0, 0, 0, 0, foveated::Pair::Balanced};
+        plan.first.graph = 1;
+        plan.first.density = 3; // 512x288 -> 384x224
+        require(plan.first.map.build(w, h, 512, 288, g1w, g1h, fs, /*dense=*/true),
+                std::string(label) + ": foveated g1 layout build failed");
+        plan.second.graph = 4; // uniform 640x360
+        require(plan.active() && !plan.output_warped(),
+                std::string(label) + ": 2x Async foveation must have active()=true and output_warped()=false");
+        vk->set_foveation(foveated::make_gpu_warp(plan, g1w, g1h, gw, gh, /*mixed_pair=*/true));
+    }
     vk->inputWhite = hdr ? 1.6f : 1.0f;
 
     D3D11_TEXTURE2D_DESC td{};
@@ -263,6 +276,7 @@ void run_parity_suite(HWND hwnd, ID3D11Device* d3d11, ID3D11DeviceContext* ctx,
     AsyncVk::Frame f{};
     f.width = w; f.height = h; f.outWidth = w; f.outHeight = h;
     f.action = 0; f.hdr = hdr ? 1 : 0; f.white = hdr ? 1.6f : 1.0f;
+    f.firstW = g1w; f.firstH = g1h;
     f.gridW = gw; f.gridH = gh;
     vk->capture(srcTex.Get(), 0, 0, nullptr, {});
     vk->render(f, guide.data(), zeroEdit.data(), 1);
@@ -591,6 +605,7 @@ int main() {
 
     std::printf("=== STEP 5A: PIXEL-EXACT OFFSCREEN REPLAY (ADRENO X2-90) ===\n");
     run_parity_suite(hwnd, dev.Get(), ctx.Get(), 801, 511, true, false, "HDR_801x511_vk14");
+    run_parity_suite(hwnd, dev.Get(), ctx.Get(), 801, 511, true, false, "HDR_801x511_2x_fov_g1", 384, 224, true);
     SetWindowPos(hwnd, nullptr, -32000, -32000, 960, 540, SWP_NOZORDER | SWP_NOACTIVATE);
     run_parity_suite(hwnd, dev.Get(), ctx.Get(), 960, 540, false, false, "SDR_960x540_vk14");
     SetWindowPos(hwnd, nullptr, -32000, -32000, 801, 511, SWP_NOZORDER | SWP_NOACTIVATE);

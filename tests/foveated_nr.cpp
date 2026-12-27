@@ -72,10 +72,22 @@ int main() {
         auto async=plan_pair(presets,size,7,2880,1800,s,false);
         const bool supported=mode==Pair::First || mode==Pair::Balanced || mode==Pair::Dense;
         assert(async.active()==supported);
+        // Step 7: output_warped() is false for 2x Async foveation (pass-2 output grid is uniform),
+        // and true for 2x Both/Mixed/Fast where pass-2 is also foveated.
         if (supported) {
             assert(async.first.graph==sync.first.graph && async.first.density==sync.first.density);
-            assert(!async.shared() && !async.second.warped());
+            assert(!async.shared() && !async.second.warped() && !async.output_warped());
             assert(async.second.graph==presets[7].pass2_idx);
+        } else if (sync.active()) {
+            assert(sync.second.warped() && sync.output_warped());
+        }
+        // Single-pass plan with warped first leg (second.graph < 0) has output_warped() == true.
+        {
+            Plan p1{};
+            p1.first.graph = 1; p1.first.density = 2;
+            assert(p1.active() && p1.output_warped());
+            Plan p0{};
+            assert(!p0.active() && !p0.output_warped());
         }
         assert(!plan_pair(presets,size,0,2880,1800,s,false).active()); // 1x
         assert(!plan_pair(presets,size,6,2880,1800,s,false).active()); // tile

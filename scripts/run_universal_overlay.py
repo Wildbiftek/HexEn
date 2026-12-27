@@ -885,6 +885,8 @@ def main() -> int:
                     help="Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (hides 1.4/ip2/tileHeap/extHost; default: off)")
     ap.add_argument("--vk-framewarp", action=argparse.BooleanOptionalAction, default=None,
                     help="Experimental zero-history Vulkan Slipstream midpoint Framewarp fed by QCOM v1 flow steps (default: off)")
+    ap.add_argument("--vk-framewarp-foveate", action=argparse.BooleanOptionalAction, default=None,
+                    help="Allow Vulkan Framewarp with 2x Async foveation (uniform pass-2 output grid; default: off)")
     ap.add_argument("--vk-high", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
@@ -1375,6 +1377,8 @@ def main() -> int:
         cmd.append("--vk-base-tier" if args.vk_base_tier else "--no-vk-base-tier")
     if args.vk_framewarp is not None:
         cmd.append("--vk-framewarp" if args.vk_framewarp else "--no-vk-framewarp")
+    if args.vk_framewarp_foveate is not None:
+        cmd.append("--vk-framewarp-foveate" if args.vk_framewarp_foveate else "--no-vk-framewarp-foveate")
     if args.vk_high:
         cmd.append("--vk-high")
     if args.vk_adaptive_contention is not None:

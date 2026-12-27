@@ -3196,6 +3196,7 @@ struct OverlayState {
     std::atomic<bool> flow_catchup{true};     // Step 5: Vulkan GPU measured +-2 catch-up (default on for Vulkan)
     std::atomic<bool> vk_base_tier{false}; // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier (off by default)
     std::atomic<bool> vk_framewarp{false}; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
+    std::atomic<bool> vk_framewarp_foveate{false}; // Step 7: Allow Vulkan Framewarp with 2x Async foveation (uniform grid2; off by default)
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
@@ -5331,6 +5332,7 @@ struct DisplayAlignment {
     bool flow_catchup = true;
     bool vk_base_tier = false;
     bool vk_framewarp = false;
+    bool vk_framewarp_foveate = false;
     bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
     bool auto_vk_sync = false;
@@ -8200,6 +8202,7 @@ struct SessionTelemetry {
             {"flow_catchup",st.flow_catchup.load()},
             {"vk_base_tier",st.vk_base_tier.load()},
             {"vk_framewarp",st.vk_framewarp.load()},
+            {"vk_framewarp_foveate",st.vk_framewarp_foveate.load()},
             {"thermal_stride",st.thermal_stride.load()},
             {"elastic_sync",st.elastic_sync.load()},
             {"thermal_state",overlay_extras::thermal_state_label(static_cast<overlay_extras::ThermalState>(st.thermal_state.load()))},
@@ -12726,12 +12729,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
                                         st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
+                                        const bool vk_fw_fovea_ok = st.vk_framewarp_foveate.load(std::memory_order_relaxed)
+                                            ? !engine.focus_plan.output_warped()
+                                            : !engine.focus_plan.active();
                                         st.framewarp_configured.store(
                                             vk && vk->framewarp_active() &&
                                             st.vk_framewarp.load(std::memory_order_relaxed) &&
                                             st.framewarp_enabled.load(std::memory_order_relaxed) &&
                                             !want_vk_sync && st.local_motion.load(std::memory_order_relaxed) &&
-                                            !engine.focus_plan.active() &&
+                                            vk_fw_fovea_ok &&
                                             st.active_rate() == hexen::Rate::Full,
                                             std::memory_order_relaxed);
                                         site_is_vk_init = false;
@@ -15661,7 +15667,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                    st.framewarp_enabled.load(std::memory_order_relaxed) &&
                                    !st.sync_mode.load(std::memory_order_relaxed) &&
                                    st.local_motion.load(std::memory_order_relaxed) &&
-                                   !engine.focus_plan.active() && st.active_rate() == hexen::Rate::Full &&
+                                   (st.vk_framewarp_foveate.load(std::memory_order_relaxed)
+                                        ? !engine.focus_plan.output_warped()
+                                        : !engine.focus_plan.active()) &&
+                                   st.active_rate() == hexen::Rate::Full &&
                                    phr == S_OK && !npu_hold_off() && first_present_committed && !recording &&
                                    !split_mode_cur && !capture_is_monitor_space && captured_source_ms > 0.0 &&
                                    gen == st.target_generation.load() && st.should_capture.load() &&
@@ -15707,6 +15716,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     return true;
                                 };
 
+                                const double vk_real_submit_t0 = tp0 + comp_ms;
                                 // Collect the real frame's short-step field even during cadence warmup (steady 1..3)
                                 // so VkSlipField already has two comparable intervals ready on frame 4!
                                 const bool warm_only = (plan.veto == hexen::vk_slip::VkSlipPacer::Veto::Cadence &&
@@ -15724,7 +15734,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         case hexen::vk_slip::VkSlipPacer::Veto::Cadence:  ++vfs.veto_cadence; vk_slip.field.reset(); break;
                                         case hexen::vk_slip::VkSlipPacer::Veto::Cooldown: ++vfs.veto_cooldown; break;
                                         case hexen::vk_slip::VkSlipPacer::Veto::RealBusy: ++vfs.veto_real_busy; vk_slip.field.reset(); break;
-                                        case hexen::vk_slip::VkSlipPacer::Veto::Budget:   ++vfs.veto_budget; break;
+                                        case hexen::vk_slip::VkSlipPacer::Veto::Budget: {
+                                            ++vfs.veto_budget;
+                                            // Keep real_service_ewma_ms live during Budget veto (WGC-preemptable!)
+                                            // so a one-time cold spike can never latch Veto::Budget permanently.
+                                            const int cur_vk_slot = gpu ? gpu->vk_slot : -1;
+                                            const double probe_until = now_ms() + 12.0;
+                                            while (!vk->real_draw_done(cur_vk_slot)) {
+                                                if (now_ms() >= probe_until || wgc_preempted(1)) return;
+                                            }
+                                            vk_slip.pacer.observe_real_gpu(
+                                                vk->last_real_draw_gpu_ms(),
+                                                std::max(0.0, now_ms() - vk_real_submit_t0));
+                                            break;
+                                        }
                                         default: break;
                                     }
                                     return;
@@ -15749,12 +15772,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if (wgc_preempted(0)) return;
                                     if (now_ms() >= plan.cutoff_ms) {
                                         ++vfs.veto_fence;
-                                        vk_slip.pacer.observe_real_gpu(vk->last_real_draw_gpu_ms(), now_ms() - tp0);
+                                        vk_slip.pacer.observe_real_gpu(
+                                            vk->last_real_draw_gpu_ms(),
+                                            std::max(0.0, now_ms() - vk_real_submit_t0));
                                         return;
                                     }
                                     if (wgc_preempted(1)) return;
                                 }
-                                const double real_service = std::max(0.0, now_ms() - tp0);
+                                const double real_service = std::max(0.0, now_ms() - vk_real_submit_t0);
                                 vk_slip.pacer.observe_real_gpu(vk->last_real_draw_gpu_ms(), real_service);
                                 if (sess_enabled && vfs.real_service_ms.size() < 20000) {
                                     vfs.real_service_ms.push_back(real_service);
@@ -24435,6 +24460,7 @@ int wmain(int argc, wchar_t** argv) {
     bool flow_catchup = true;
     bool vk_base_tier = false;
     bool vk_framewarp = false;
+    bool vk_framewarp_foveate = false;
     bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
     hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Off;
@@ -24741,6 +24767,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-base-tier") vk_base_tier = false;
             else if (arg == L"--vk-framewarp") vk_framewarp = true;
             else if (arg == L"--no-vk-framewarp") vk_framewarp = false;
+            else if (arg == L"--vk-framewarp-foveate") vk_framewarp_foveate = true;
+            else if (arg == L"--no-vk-framewarp-foveate") vk_framewarp_foveate = false;
             else if (arg == L"--vk-adaptive-contention") vk_adaptive_contention = true;
             else if (arg == L"--no-vk-adaptive-contention") vk_adaptive_contention = false;
             else if (arg == L"--vk-sync-ion-lift") vk_sync_ion_lift = true;
@@ -25846,6 +25874,7 @@ int wmain(int argc, wchar_t** argv) {
         st.flow_catchup.store(flow_catchup);
         st.vk_base_tier.store(vk_base_tier);
         st.vk_framewarp.store(vk_framewarp);
+        st.vk_framewarp_foveate.store(vk_framewarp_foveate);
         st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.vk_sync_ion_lift.store(vk_sync_ion_lift);
         st.vk_dx12_input_mode.store(int(vk_dx12_input_mode));
@@ -26639,9 +26668,15 @@ int wmain(int argc, wchar_t** argv) {
                         return "Enable --vk-framewarp for Vulkan Framewarp";
                     if (st.sync_mode.load(std::memory_order_relaxed) || !st.local_motion.load(std::memory_order_relaxed))
                         return "Needs Async Vulkan and Local motion";
+                    if (!st.framewarp_configured.load(std::memory_order_relaxed))
+                        return (st.live_focus().enabled && !st.vk_framewarp_foveate.load(std::memory_order_relaxed))
+                            ? "Paused while Foveation is active"
+                            : "Needs Full rate and a uniform output grid";
                 } else {
                     if(!st.overlap_active || !st.local_motion) return "Needs Overlap and Local motion";
-                    if(!st.framewarp_configured) return "Needs Full rate and a 2x or >=512 preset";
+                    if(!st.framewarp_configured) return st.live_focus().enabled
+                        ? "Paused while Foveation is active"
+                        : "Needs Full rate and a 2x or >=512 preset";
                 }
                 const double stamp=st.power_sample_ms.load();
                 const double watts=st.live_soc_watts.load();
