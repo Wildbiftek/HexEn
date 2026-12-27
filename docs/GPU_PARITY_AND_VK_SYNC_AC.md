@@ -29,6 +29,10 @@ Target: `dx11_capture` `2880×1800` `60 FPS` HDR-FP16 & SDR-BGRA8 (`results/prob
 
 Target: *Clair Obscur: Expedition 33* (`2880×1800` Borderless HDR-FP16, GPU saturated at `~19.5 W`, `SoC ~50–53 W`; `results/probes/overnight_ac/summary_full_run1.json`, `7/7` Async GPU arms **PASS**, `0` DX11 CPU fallbacks, `0` Vulkan faults).
 
+> **Scope & Benchmark Status Note:**
+> - **Async foveation applies only to `2×` mixed presets** (pass 1 foveated, pass 2 uniform so Async motion alignment and scene rejection keep a uniform output grid). The default **`1x_640`** Async preset gets nothing from foveation; `1×` foveation is Sync-only (`1x_512 → 1x_448` in Section 1 above).
+> - The `2x_512_640` rows below were captured before `--thermal-relative-caps` became default in r31 (`97fdb5a`), lasted `12 s` per arm, and ran uniform-first. A mirrored `30 s`/arm ABBA repeat on AC (with `--thermal-relative-caps` ON vs OFF, plus `1x_640` on a 60 FPS Hot game) is queued to replace these numbers and verify real Hot-band SoC watt savings.
+
 | Arm (*Clair Obscur* Async HDR) | Renderer | Grid (Selected → Working) | Disp / Game FPS | Fresh/s | Age p50 / p95 (ms) | Gap p95 (ms) | QNN (ms) | GPU / NPU / SoC (W) | GPU Frames (`dx11=0`) |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
 | DX12 Async `2x_512_640` Uniform | DX12 Overlap | `2x_512_640` | `26.3 / 26.5` | `21.5` | `86.4 / 115.3` | `52.1` | `36.0` | `19.51 / 3.99 / 53.28` | `dx12=371` |

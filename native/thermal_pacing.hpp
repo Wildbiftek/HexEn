@@ -39,6 +39,135 @@ struct ThermalPacingDecision {
     double cap_npu_hz = 0.0;      // 0 = uncapped
     int cap_frame_stride = 1;     // 1 = every game frame, 2 = every 2nd game frame (integer cadence)
     int recommended_poll_us = -1; // -1 = keep preset/default polling
+    bool relative_cap_reverted = false; // true on tick when Async Hot relative cap reverted to 45 Hz (<2 W saved)
+};
+
+// Rolling median-before vs median-after SoC watt-savings guard.
+// Shared by Async relative Hot cap and Sync Hot 1/2 stride so a single noisy
+// telemetry sample cannot falsely satisfy the >= 2 W savings requirement.
+struct MedianWattSavingsGuard {
+    static constexpr double kMinWattSavingsW = 2.0;
+    static constexpr double kVerifyWindowMs = 10000.0;   // 10 s window to verify >= 2 W median drop
+    static constexpr double kCooldownMs = 300000.0;      // 5 min wait before retrying after revert
+    static constexpr double kPreMaxAgeMs = 15000.0;      // drop stale pre-throttle samples older than 15 s
+    static constexpr size_t kPreCap = 6;
+    static constexpr size_t kDuringCap = 16;
+
+    struct Sample {
+        double t_ms = 0.0;
+        double watts = 0.0;
+    };
+
+    uint64_t reverted_count = 0;
+
+    static double median_of(std::vector<double> vals) {
+        if (vals.empty()) return -1.0;
+        std::sort(vals.begin(), vals.end());
+        const size_t n = vals.size();
+        return (n & 1u) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    }
+
+    void reset() {
+        pre_.clear();
+        during_.clear();
+        active_ = false;
+        verified_ = false;
+        baseline_median_w_ = -1.0;
+        engaged_ms_ = -1.0;
+        cooldown_until_ms_ = -1.0;
+        last_watts_ = -1.0;
+    }
+
+    void clear_pre() {
+        pre_.clear();
+    }
+
+    void deactivate() {
+        active_ = false;
+        verified_ = false;
+        baseline_median_w_ = -1.0;
+        engaged_ms_ = -1.0;
+        during_.clear();
+    }
+
+    bool active() const { return active_; }
+    bool verified() const { return verified_; }
+    double baseline_median_w() const { return baseline_median_w_; }
+
+    bool in_cooldown(double now_ms_val) const {
+        return now_ms_val > 0.0 && cooldown_until_ms_ > 0.0 && now_ms_val < cooldown_until_ms_;
+    }
+
+    void observe_pre(double now_ms_val, double soc_watts) {
+        if (!std::isfinite(soc_watts) || soc_watts <= 0.5) return;
+        last_watts_ = soc_watts;
+        if (now_ms_val > 0.0) {
+            pre_.erase(std::remove_if(pre_.begin(), pre_.end(), [&](const Sample& s) {
+                return s.t_ms > 0.0 && (now_ms_val - s.t_ms) > kPreMaxAgeMs;
+            }), pre_.end());
+        }
+        if (pre_.size() == kPreCap) pre_.erase(pre_.begin());
+        pre_.push_back({now_ms_val, soc_watts});
+    }
+
+    void begin(double now_ms_val, double fallback_watts = -1.0) {
+        std::vector<double> vals;
+        vals.reserve(pre_.size());
+        for (const auto& s : pre_) {
+            if (now_ms_val <= 0.0 || s.t_ms <= 0.0 || (now_ms_val - s.t_ms) <= kPreMaxAgeMs) {
+                vals.push_back(s.watts);
+            }
+        }
+        double base = median_of(vals);
+        if (base <= 0.5) {
+            if (std::isfinite(fallback_watts) && fallback_watts > 0.5) base = fallback_watts;
+            else if (std::isfinite(last_watts_) && last_watts_ > 0.5) base = last_watts_;
+        }
+        baseline_median_w_ = base;
+        engaged_ms_ = (now_ms_val > 0.0) ? now_ms_val : -1.0;
+        during_.clear();
+        active_ = true;
+        verified_ = false;
+    }
+
+    // Returns true if the active throttle should be reverted (< 2 W median savings over 10 s).
+    bool observe_active(double now_ms_val, double soc_watts) {
+        if (!active_ || !std::isfinite(soc_watts) || soc_watts <= 0.5) return false;
+        last_watts_ = soc_watts;
+        if (baseline_median_w_ <= 0.5) {
+            baseline_median_w_ = soc_watts;
+            if (engaged_ms_ < 0.0 && now_ms_val > 0.0) engaged_ms_ = now_ms_val;
+            return false;
+        }
+        if (engaged_ms_ < 0.0 && now_ms_val > 0.0) {
+            engaged_ms_ = now_ms_val;
+        }
+        if (verified_) return false;
+        if (during_.size() == kDuringCap) during_.erase(during_.begin());
+        during_.push_back(soc_watts);
+        if (engaged_ms_ < 0.0 || now_ms_val <= 0.0 || (now_ms_val - engaged_ms_) < kVerifyWindowMs) {
+            return false;
+        }
+        const double during_med = median_of(during_);
+        if (during_med > 0.5 && (baseline_median_w_ - during_med) >= kMinWattSavingsW) {
+            verified_ = true;
+            return false;
+        }
+        deactivate();
+        cooldown_until_ms_ = now_ms_val + kCooldownMs;
+        ++reverted_count;
+        return true;
+    }
+
+private:
+    std::vector<Sample> pre_;
+    std::vector<double> during_;
+    bool active_ = false;
+    bool verified_ = false;
+    double baseline_median_w_ = -1.0;
+    double engaged_ms_ = -1.0;
+    double cooldown_until_ms_ = -1.0;
+    double last_watts_ = -1.0;
 };
 
 struct ThermalCadenceGate {
@@ -101,6 +230,7 @@ struct ThermalPacingGovernor {
     int cool_streak = 0;
     bool duty_regressed = false;
     bool relative_rate_caps = true; // default ON (--no-thermal-relative-caps opt-out): 85% Warm / 65% Hot of preset max rate
+    MedianWattSavingsGuard async_rel_guard{};
 
     static constexpr double kWarmRelativeFrac = 0.85;
     static constexpr double kHotRelativeFrac = 0.65;
@@ -126,6 +256,7 @@ struct ThermalPacingGovernor {
         duty_regressed = false;
         state = ThermalState::Cool;
         last_transition_ms = -1e9;
+        async_rel_guard.reset();
     }
 
     void select_preset(int preset_idx) {
@@ -159,7 +290,8 @@ struct ThermalPacingGovernor {
         if (fresh && full) observe_qnn(preset, ms);
     }
 
-    ThermalPacingDecision evaluate(double now_ms_val, double soc_watts, int ac_status, double last_qnn_ms) {
+    ThermalPacingDecision evaluate(double now_ms_val, double soc_watts, int ac_status, double last_qnn_ms,
+                                   bool is_sync = false) {
         const bool on_battery = (ac_status == 0);
         const bool has_watts = (soc_watts > 0.5);
         const double creep = (cold_qnn_ms > 1.0 && baseline_samples >= 12) ? (ema_qnn_ms / cold_qnn_ms) : 1.0;
@@ -227,12 +359,30 @@ struct ThermalPacingGovernor {
         if (state == ThermalState::Hot) {
             d.want_share_cpu = true;
             d.want_duty_cycle = true;
-            d.cap_npu_hz = relative_rate_caps
-                ? compute_relative_cap_hz(ref_qnn_ms, kHotRelativeFrac, 45.0)
-                : 45.0;
+            const double rel_hot_hz = compute_relative_cap_hz(ref_qnn_ms, kHotRelativeFrac, 45.0);
+            const bool rel_stricter = relative_rate_caps && !is_sync && (rel_hot_hz < 44.99);
+            if (rel_stricter && !async_rel_guard.in_cooldown(now_ms_val)) {
+                if (!async_rel_guard.active()) {
+                    if (has_watts) async_rel_guard.observe_pre(now_ms_val, soc_watts);
+                    async_rel_guard.begin(now_ms_val, has_watts ? soc_watts : -1.0);
+                    d.cap_npu_hz = rel_hot_hz;
+                } else if (async_rel_guard.observe_active(now_ms_val, soc_watts)) {
+                    d.cap_npu_hz = 45.0;
+                    d.relative_cap_reverted = true;
+                } else {
+                    d.cap_npu_hz = rel_hot_hz;
+                }
+            } else {
+                if (async_rel_guard.active()) async_rel_guard.deactivate();
+                if (!is_sync && has_watts && want_hot) async_rel_guard.observe_pre(now_ms_val, soc_watts);
+                d.cap_npu_hz = relative_rate_caps ? (rel_stricter ? 45.0 : rel_hot_hz) : 45.0;
+            }
             d.cap_frame_stride = 2;
             d.recommended_poll_us = 0;
         } else if (state == ThermalState::Warm) {
+            if (async_rel_guard.active()) async_rel_guard.deactivate();
+            if (!is_sync && has_watts && want_hot) async_rel_guard.observe_pre(now_ms_val, soc_watts);
+            else if (!want_hot) async_rel_guard.clear_pre();
             d.want_share_cpu = true;
             d.want_duty_cycle = true;
             d.cap_npu_hz = relative_rate_caps
@@ -241,6 +391,8 @@ struct ThermalPacingGovernor {
             d.cap_frame_stride = 1;
             d.recommended_poll_us = 250;
         } else {
+            if (async_rel_guard.active()) async_rel_guard.deactivate();
+            if (!want_hot) async_rel_guard.clear_pre();
             d.want_share_cpu = false;
             d.want_duty_cycle = !duty_regressed && (last_qnn_ms > 0.1 && last_qnn_ms <= power_profile.duty_qnn_max_ms);
             d.cap_npu_hz = 0.0;
@@ -392,47 +544,29 @@ struct SyncThermalPacer {
         last_ts_ms_ = 0.0;
         stride_active_ = false;
         frames_since_take_ = 0;
-        baseline_watts_ = -1.0;
-        stride_engaged_ms_ = -1.0;
-        min_watts_during_stride_ = 1e9;
-        saw_valid_watts_during_stride_ = false;
-        savings_verified_ = false;
-        cooldown_until_ms_ = -1.0;
+        last_soc_watts_ = -1.0;
+        watt_guard_.reset();
     }
 
     bool in_ineffective_cooldown(double now_ms_val) const {
-        return now_ms_val > 0.0 && cooldown_until_ms_ > 0.0 && now_ms_val < cooldown_until_ms_;
+        return watt_guard_.in_cooldown(now_ms_val);
     }
 
     // Feed live SoC watts periodically (e.g. every 2 s from evaluate_thermal_guard).
+    // Uses rolling medians before vs during the 10 s window so a single noisy low
+    // sample cannot falsely verify >= 2 W savings.
     // Returns true if active Sync 1/2 halving was reverted because it failed to save >= 2 W within 10 s.
     bool observe_soc_watts(double now_ms_val, double soc_watts) {
         if (!std::isfinite(soc_watts) || soc_watts <= 0.5) return false;
         last_soc_watts_ = soc_watts;
-        if (!stride_active_) return false;
-        if (baseline_watts_ <= 0.5) {
-            baseline_watts_ = soc_watts;
-            if (stride_engaged_ms_ < 0.0) stride_engaged_ms_ = now_ms_val;
+        if (!stride_active_) {
+            watt_guard_.observe_pre(now_ms_val, soc_watts);
             return false;
         }
-        if (stride_engaged_ms_ < 0.0) {
-            stride_engaged_ms_ = now_ms_val;
-        }
-        saw_valid_watts_during_stride_ = true;
-        min_watts_during_stride_ = std::min(min_watts_during_stride_, soc_watts);
-        if ((baseline_watts_ - min_watts_during_stride_) >= kMinWattSavingsW) {
-            savings_verified_ = true;
-            return false;
-        }
-        if (!savings_verified_ && (now_ms_val - stride_engaged_ms_) >= kVerifySavingsWindowMs) {
+        if (watt_guard_.observe_active(now_ms_val, soc_watts)) {
             stride_active_ = false;
             frames_since_take_ = 0;
-            baseline_watts_ = -1.0;
-            stride_engaged_ms_ = -1.0;
-            min_watts_during_stride_ = 1e9;
-            saw_valid_watts_during_stride_ = false;
-            cooldown_until_ms_ = now_ms_val + kIneffectiveCooldownMs;
-            ++reverted_for_low_savings;
+            reverted_for_low_savings = watt_guard_.reverted_count;
             return true;
         }
         return false;
@@ -489,16 +623,13 @@ struct SyncThermalPacer {
         if (!action_enabled || state != ThermalState::Hot) {
             stride_active_ = false;
             frames_since_take_ = 0;
-            baseline_watts_ = -1.0;
-            stride_engaged_ms_ = -1.0;
-            min_watts_during_stride_ = 1e9;
-            saw_valid_watts_during_stride_ = false;
-            savings_verified_ = false;
+            watt_guard_.deactivate();
             return {};
         }
         if (auto_can_step_down || in_ineffective_cooldown(now_ms_val)) {
             stride_active_ = false;
             frames_since_take_ = 0;
+            watt_guard_.deactivate();
             return {false, 1, false, 0};
         }
         const bool next_stride = would_stride(false, now_ms_val);
@@ -506,20 +637,12 @@ struct SyncThermalPacer {
         stride_active_ = next_stride;
         if (!stride_active_) {
             frames_since_take_ = 0;
-            baseline_watts_ = -1.0;
-            stride_engaged_ms_ = -1.0;
-            min_watts_during_stride_ = 1e9;
-            saw_valid_watts_during_stride_ = false;
-            savings_verified_ = false;
+            watt_guard_.deactivate();
             return {false, 1, false, 0};
         }
         if (engaged_now) {
             frames_since_take_ = 2;
-            baseline_watts_ = last_soc_watts_;
-            stride_engaged_ms_ = (now_ms_val > 0.0) ? now_ms_val : -1.0;
-            min_watts_during_stride_ = 1e9;
-            saw_valid_watts_during_stride_ = false;
-            savings_verified_ = false;
+            watt_guard_.begin(now_ms_val, last_soc_watts_);
         }
         if (using_cadence_lock) {
             frames_since_take_ = 0;
@@ -539,11 +662,6 @@ private:
     bool stride_active_ = false;
     uint64_t frames_since_take_ = 0;
     double last_soc_watts_ = -1.0;
-    double baseline_watts_ = -1.0;
-    double stride_engaged_ms_ = -1.0;
-    double min_watts_during_stride_ = 1e9;
-    bool saw_valid_watts_during_stride_ = false;
-    bool savings_verified_ = false;
-    double cooldown_until_ms_ = -1.0;
+    MedianWattSavingsGuard watt_guard_{};
 };
 } // namespace overlay_extras

@@ -9755,7 +9755,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int ac_now = fresh ? st.live_ac.load() : -1;
                     thermal_gov.relative_rate_caps = st.thermal_relative_caps.load(std::memory_order_relaxed);
                     const auto td = thermal_gov.evaluate(tp1, watts, ac_now,
-                        st.thermal_fresh ? thermal_gov.ema_qnn_ms : avg_qnn);
+                        st.thermal_fresh ? thermal_gov.ema_qnn_ms : avg_qnn, is_sync);
+                    if (!is_sync && td.relative_cap_reverted) {
+                        st.set_toast("Thermal guard: Async relative cap reverted to 45 Hz (<2 W saved, 5m cooldown)", 3500.0);
+                    }
                     if (is_sync && sync_thermal_pacer.observe_soc_watts(tp1, watts)) {
                         st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
                         st.set_toast("Thermal guard: Sync 1/2 reverted (<2 W saved, 5m cooldown)", 3500.0);

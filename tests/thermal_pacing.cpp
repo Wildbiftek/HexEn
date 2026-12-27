@@ -236,5 +236,61 @@ int main() {
         auto d_keep = ps.evaluate_capture(true, ThermalState::Hot, false, false, 0, 326000.0);
         assert(d_keep.stride_active);
     }
+
+    // Step 1b (r32): Median-before vs median-after noise rejection in BOTH Sync and Async!
+    // A single noisy low sample (44.0 W) surrounded by ~49.2 W samples must NOT falsely pass >= 2 W.
+    {
+        SyncThermalPacer pnoise;
+        for (int i = 0; i < 13; ++i) pnoise.observe_source_stamps({1000.0 + i * 16.6667}, 1000.0 + i * 16.6667);
+        pnoise.observe_soc_watts(1000.0, 50.0);
+        pnoise.observe_soc_watts(2000.0, 50.2);
+        auto dn = pnoise.evaluate_capture(true, ThermalState::Hot, false, false, 0, 2000.0);
+        assert(dn.stride_active);
+        // Noisy dip at 4000 ms (44.0 W) followed by 49.2, 49.4, 49.3, 49.5 -> median 49.3 (0.8 W < 2 W) -> MUST revert!
+        assert(!pnoise.observe_soc_watts(4000.0, 44.0));
+        assert(!pnoise.observe_soc_watts(6000.0, 49.2));
+        assert(!pnoise.observe_soc_watts(8000.0, 49.4));
+        assert(!pnoise.observe_soc_watts(10000.0, 49.3));
+        assert(pnoise.observe_soc_watts(12000.0, 49.5));
+        assert(pnoise.reverted_for_low_savings == 1);
+    }
+
+    // Step 1b (r32): Async Hot relative cap watt-savings guard (2 W median, 10 s window, 5 min cooldown -> fallback 45 Hz).
+    // Also confirms pre-Hot Cool samples (15 W) do NOT poison the Hot baseline median!
+    {
+        ThermalPacingGovernor ga;
+        ga.reset(0);
+        for (int i = 0; i < 12; ++i) ga.observe_qnn(0, 31.0); // 2x_512_640 -> 65% Hot = ~20.97 Hz (< 45 Hz)
+        // Sit Cool at 15 W first (must NOT poison Hot baseline!)
+        assert(ga.evaluate(1000.0, 15.0, 1, 31.0).state == ThermalState::Cool);
+        assert(ga.evaluate(3000.0, 15.0, 1, 31.0).state == ThermalState::Cool);
+        // Ramp into Hot at 52.0 W (streak 1 -> Warm, streak 2 -> Hot -> relative cap ~20.97 Hz engages)
+        assert(ga.evaluate(6000.0, 52.0, 1, 31.0).state == ThermalState::Warm);
+        auto d_hot0 = ga.evaluate(10000.0, 52.0, 1, 31.0);
+        assert(d_hot0.state == ThermalState::Hot && d_hot0.cap_npu_hz < 22.0 && !d_hot0.relative_cap_reverted);
+        // One noisy 47.0 W sample amidst 51.5 W readings -> median 51.5 W (0.5 W drop < 2 W) -> revert to 45 Hz at t=20000!
+        assert(ga.evaluate(12000.0, 47.0, 1, 31.0).cap_npu_hz < 22.0);
+        assert(ga.evaluate(14000.0, 51.5, 1, 31.0).cap_npu_hz < 22.0);
+        assert(ga.evaluate(16000.0, 51.6, 1, 31.0).cap_npu_hz < 22.0);
+        assert(ga.evaluate(18000.0, 51.4, 1, 31.0).cap_npu_hz < 22.0);
+        auto d_rev = ga.evaluate(20000.0, 51.5, 1, 31.0);
+        assert(d_rev.state == ThermalState::Hot && d_rev.cap_npu_hz == 45.0 && d_rev.relative_cap_reverted);
+        assert(ga.async_rel_guard.reverted_count == 1);
+        assert(ga.async_rel_guard.in_cooldown(20001.0));
+        // During 5-min cooldown, stays on legacy 45 Hz cap
+        auto d_cd = ga.evaluate(150000.0, 52.0, 1, 31.0);
+        assert(d_cd.state == ThermalState::Hot && d_cd.cap_npu_hz == 45.0 && !d_cd.relative_cap_reverted);
+        // After 5 min (20000 + 300000 = 320000), retries relative cap using fresh Hot baseline (52.0 W)!
+        ga.evaluate(318000.0, 52.0, 1, 31.0);
+        auto d_retry = ga.evaluate(321000.0, 52.0, 1, 31.0);
+        assert(d_retry.state == ThermalState::Hot && d_retry.cap_npu_hz < 22.0 && !d_retry.relative_cap_reverted);
+        // Real >= 2.0 W median savings (52.0 -> 49.0 W) keeps relative cap active past 10 s!
+        assert(ga.evaluate(323000.0, 49.2, 1, 31.0).cap_npu_hz < 22.0);
+        assert(ga.evaluate(327000.0, 48.9, 1, 31.0).cap_npu_hz < 22.0);
+        auto d_ok = ga.evaluate(332000.0, 49.0, 1, 31.0);
+        assert(d_ok.state == ThermalState::Hot && d_ok.cap_npu_hz < 22.0 && !d_ok.relative_cap_reverted);
+        assert(ga.async_rel_guard.verified());
+        assert(ga.async_rel_guard.reverted_count == 1);
+    }
     return 0;
 }

@@ -601,7 +601,7 @@ To keep updating the display while the NPU works, try **Preset B · 2× 512** wi
 
 For fast motion, start with **Preset B**. In a 120 Hz synthetic pan test, A Balanced skipped the correction on about 29% of display ticks because the source had moved too far. B Balanced skipped none.
 
-**Step**, **Balanced** and **Dense** work in Async where the ladder supports them. Both-pass modes pause in Async and resume in Sync. Local motion is independent of foveation and pauses in Sync. **Pin settings** saves the choices. [Equal-grid study](docs/COMPOSITOR.md#equal-grid-fidelity-study) · [Motion measurements](docs/ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation)
+**Step**, **Balanced** and **Dense** work in Async **only on `2×` presets** (compressing pass 1 while keeping the final pass 2 grid uniform for motion alignment). Single-pass (`1×`) presets — including the default **`1x_640`** — do not use foveation in Async and get nothing from it; switch to **Sync** to use `1×` foveation (e.g. `1x_512 → 1x_448`). Both-pass modes also pause in Async and resume in Sync. Local motion is independent of foveation and pauses in Sync. **Pin settings** saves the choices. [Equal-grid study](docs/COMPOSITOR.md#equal-grid-fidelity-study) · [Motion measurements](docs/ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation)
 
 ## Pass inspector
 
