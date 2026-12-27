@@ -3108,7 +3108,7 @@ struct FrameSample {
     double mean_abs_delta = 0.0;
     int width = 0;
     int height = 0;
-    bool native_mode = false;
+    bool native_mode = true;
     bool monitor_mode = false;
     double bridge_ms = 0.0;
     double bridge_interp_ms = 0.0;
@@ -3153,7 +3153,7 @@ struct OverlayState {
     int warp_transfer=0;
     std::atomic<bool> should_capture{false};
     std::atomic<bool> dcomp_ready{false};
-    std::atomic<bool> native_mode{false};
+    std::atomic<bool> native_mode{true};
     std::atomic<bool> always_visible{false};
     std::atomic<int> strength_pct{100};
     std::atomic<int> boost_idx{0};
@@ -9930,7 +9930,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         !wants_stall() || st.dx12_failed)) request_overlap=false;
                     if(player_route && (!st.sync_mode || !st.enabled || st.monitor_mode || !hexen::wants_opaque(st.output.load()) ||
                         st.output==hexen::Output::Dx11 || st.output==hexen::Output::Vulkan || st.dx12_failed || sync_interpolate)) request_match=false;
-                    if (player_route!=request_match || overlap!=request_overlap || readback.stall!=wants_stall() || sync_interpolate!=wants_midpoints()) {
+                    const bool want_vk_3buf_now = st.vk_zero && (st.vk_requested || st.output.load() == hexen::Output::Vulkan);
+                    if (player_route!=request_match || overlap!=request_overlap || readback.stall!=wants_stall() ||
+                        sync_interpolate!=wants_midpoints() || want_vk_3buf_now!=want_vk_3buf) {
                         // Frame-latency flags are fixed at swap-chain creation.
                         // Rebind graphics on the owner thread, keeping QNN resident.
                         pipe.flush();
@@ -11668,8 +11670,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #ifdef HEXEN_ASYNC_VK
 #ifdef HEXEN_VK_APEX
                                 const bool vk_fmt_ok =
-                                    (want_hdr && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-                                    (!want_hdr && td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+                                    (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                                    (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+                                const bool vk_want_hdr = (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
                                 const bool want_vk = (policy == hexen::Output::Vulkan || st.vk_requested) &&
                                     st.vk_apex_available.load(std::memory_order_relaxed);
                                 const bool eligible = want_vk && !st.vk_failed.load(std::memory_order_relaxed) &&
@@ -11700,10 +11703,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         admission.reset();
                                         display_observer.stop();
                                         probe_media.Reset();
-                                        if(dcomp_visual) {
-                                            dcomp_visual->SetContent(nullptr);
-                                            dcomp_dev->Commit();
-                                        }
+                                        if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                                        if (dcomp_target) dcomp_target->SetRoot(nullptr);
+                                        if (dcomp_dev) dcomp_dev->Commit();
+                                        dcomp_visual.Reset();
+                                        dcomp_target.Reset();
                                         swapchain.Reset();
                                         staging.Reset();
                                         readbacks.invalidate();
@@ -11717,7 +11721,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         site_is_vk_init = st.vk_recovery.is_vk_init_phase();
                                         auto vk_trial_cfg = st.vk_trial;
 #ifdef HEXEN_VK_APEX
-                                        vk_trial_cfg.fieldLazy = !want_hdr;
+                                        vk_trial_cfg.fieldLazy = !vk_want_hdr;
                                         {
                                             const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                                 st.flow_steps_mode.load(std::memory_order_relaxed));
@@ -11791,9 +11795,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         ++sess_tel.hybrid.vk_rebuilds;
 #ifdef HEXEN_VK_APEX
                                         opaque_chain = true;
-                                        swapchain_want_hdr = swapchain_is_hdr = want_hdr;
+                                        swapchain_want_hdr = swapchain_is_hdr = vk_want_hdr;
                                         dx12_chain = false;
-                                        st.live_hdr_active = want_hdr;
+                                        st.live_hdr_active = vk_want_hdr;
                                         pipe.reset_ion_ring(-1);
                                         const int vk_pidx = requested_preset(false);
                                         if (st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
@@ -11883,18 +11887,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         g2_h = engine.unified_engines[size_t(out_pidx)]->grid_h();
                                         if (g2_w<=0 || g2_h<=0 || (g2_w % 8) || (mixed_pair && (g1_w<=0 || g1_h<=0 || (g1_w % 8))))
                                             unsupported="grid dimensions require 8-cell alignment";
-                                        else if (active_is_dxgi || capture_is_monitor_space || !frame || cw<g2_w || ch<g2_h ||
-                                                 !eligible_window_fmt)
+                                        else if (active_is_dxgi || capture_is_monitor_space || wgc_monitor_fallback)
+                                            unsupported="needs borderless window capture (not monitor capture)";
+                                        else if (!frame || cw<g2_w || ch<g2_h || !eligible_window_fmt)
                                             unsupported="requires HDR FP16 or SDR BGRA8 Window WGC";
+                                        else if (!st.native_mode.load())
+                                            unsupported="switch Upscaler to RGB-JBU (Ctrl+Alt+F7) for GPU output";
                                         else if (!st.enabled.load() || requested_passes(false)!=1 ||
-                                                 !st.native_mode.load() || st.legacy_async_copy.load() ||
+                                                 st.legacy_async_copy.load() ||
                                                  st.split_present || st.calibrated_idx.load()>=0)
                                             unsupported="use manual Native Async with one capture device";
+                                        else if (st.split_mode.load()==5)
+                                            unsupported="turn off Loupe (Ctrl+Alt+C) for GPU output";
                                         else if (focus.enabled || focus.preview || focus.outline ||
-                                                 st.split_mode.load()==5 || st.xray_mode.load() ||
+                                                 st.xray_mode.load() ||
                                                  st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
                                                  st.record_samples.load() || latch_still_mode)
-                                            unsupported="turn off Foveation, Loupe, X-Ray and recording";
+                                            unsupported="turn off Foveation, X-Ray and recording";
                                     }
                                 }
                                 if (unsupported == nullptr && st.sync_mode.load() && (st.sync_matched || probe_sync)) {
@@ -24384,7 +24393,8 @@ int wmain(int argc, wchar_t** argv) {
         st.folded_strips.store(unified_panel::startup_folds(saved_folds, start_on));
         st.startup_bypass=!start_on;
         st.enabled.store(start_on);
-        st.native_mode.store(hybrid && !has_native_arg ? true : native_mode);
+        const bool force_gpu_native = !has_native_arg && (hybrid || renderer == hexen::Output::Vulkan || renderer == hexen::Output::Dx12);
+        st.native_mode.store(force_gpu_native ? true : native_mode);
         st.sync_mode.store(sync_mode);
         st.mini_panel.store(mini_panel);
         if (compact_panel) st.compact_panel.store(true);
@@ -25048,6 +25058,11 @@ int wmain(int argc, wchar_t** argv) {
             hooks.set_renderer=[&st](hexen::Output p) {
                 if(!st.allow_auto_output && p!=hexen::Output::Compatible) return;
                 if(p==hexen::Output::Vulkan && !st.vk_apex_available.load(std::memory_order_relaxed)) return;
+                if((p==hexen::Output::Vulkan || p==hexen::Output::Dx12 || p==hexen::Output::Auto) &&
+                   !st.native_mode.load(std::memory_order_relaxed)) {
+                    st.native_mode.store(true, std::memory_order_release);
+                    st.set_toast(std::string("Enabled RGB-JBU for ") + hexen::output_name(p), 2600.0);
+                }
                 st.saved_renderer=p;
                 st.output=p;
                 st.dx12_failed=false;

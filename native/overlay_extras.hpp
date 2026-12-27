@@ -519,7 +519,7 @@ struct AppProfileEntry {
     int strength_pct = 100;
     int boost_idx = 0;
     float boost = 1.0f;
-    bool native_mode = false;
+    bool native_mode = true;
     bool sync_mode = false;
     int deadline_hz = -1; // Older profiles inherit the global setting.
     bool hud_guard = false;
@@ -583,7 +583,7 @@ struct AppProfileEntry {
         e.strength_pct = std::clamp(j.value("strength_pct", 100), 10, 100);
         e.boost_idx = std::clamp(j.value("boost_idx", 0), 0, 3);
         e.boost = std::clamp(j.value("boost", 1.0f), 0.25f, 3.0f);
-        e.native_mode = j.value("native_mode", false);
+        e.native_mode = j.value("native_mode", true);
         e.sync_mode = j.value("sync_mode", false);
         e.deadline_hz = saved_deadline_hz(j.value("npu_deadline_hz", -1), -1);
         e.hud_guard = j.value("hud_guard", false);

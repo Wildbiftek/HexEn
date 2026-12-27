@@ -1857,15 +1857,30 @@ struct ApexRenderer final : AsyncVk {
         //    takeover that kicks games like Resident Evil 3 out of fullscreen into windowed mode!)
         {
             RECT client{};
-            if (!IsWindowVisible(hwnd) &&
-                (!GetClientRect(hwnd, &client) || client.right != int(width) || client.bottom != int(height))) {
+            if (!GetClientRect(hwnd, &client) || client.right != int(width) || client.bottom != int(height)) {
+                const UINT visFlags = IsWindowVisible(hwnd) ? 0u : SWP_HIDEWINDOW;
                 SetWindowPos(hwnd, nullptr, 0, 0, int(width), int(height),
-                             SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                             SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | visFlags);
                 const auto deadline = GetTickCount64() + 150;
                 while (GetTickCount64() < deadline &&
                        (!GetClientRect(hwnd, &client) || client.right != int(width) || client.bottom != int(height))) {
                     Sleep(1);
                 }
+            }
+        }
+        VkSurfaceCapabilitiesKHR surfCaps{};
+        const bool haveSurfCaps =
+            (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &surfCaps) == VK_SUCCESS);
+        uint32_t minImgs = 3;
+        VkExtent2D swapExtent{width, height};
+        if (haveSurfCaps) {
+            minImgs = std::max(minImgs, surfCaps.minImageCount);
+            if (surfCaps.maxImageCount > 0) minImgs = std::min(minImgs, surfCaps.maxImageCount);
+            if (surfCaps.minImageExtent.width > 0 && surfCaps.maxImageExtent.width >= surfCaps.minImageExtent.width) {
+                swapExtent.width = std::clamp(swapExtent.width, surfCaps.minImageExtent.width, surfCaps.maxImageExtent.width);
+            }
+            if (surfCaps.minImageExtent.height > 0 && surfCaps.maxImageExtent.height >= surfCaps.minImageExtent.height) {
+                swapExtent.height = std::clamp(swapExtent.height, surfCaps.minImageExtent.height, surfCaps.maxImageExtent.height);
             }
         }
         uint32_t pmc = 0;
@@ -1894,10 +1909,10 @@ struct ApexRenderer final : AsyncVk {
         if (caps.present_id2) sc.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
         if (caps.present_wait2) sc.flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
         sc.surface = surface;
-        sc.minImageCount = 3;
+        sc.minImageCount = minImgs;
         sc.imageFormat = swapFmt;
         sc.imageColorSpace = swapSpace;
-        sc.imageExtent = {width, height};
+        sc.imageExtent = swapExtent;
         sc.imageArrayLayers = 1;
         sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (verifyMode ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
         sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
