@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import display_confirm as dc
 from scripts import fidelity_control as fc
 from scripts import run_universal_overlay as ruo
 from scripts.benchmark_sustained_session import TelemetrySampler, window_power
@@ -261,13 +262,17 @@ def run_arm(
     seconds: int,
     warmup_seconds: int,
     expect_foveated: bool,
+    use_presentmon: bool = False,
+    trace_lifecycle: bool = False,
 ) -> dict:
     if not ct.windll.user32.IsWindow(ct.c_void_p(hwnd)):
         raise RuntimeError(f"Target window HWND={hwnd} disappeared before {tag}")
 
     log_json = work_dir / f"{tag}.json"
     stderr_log = work_dir / f"{tag}.stderr.log"
+    pm_csv = work_dir / f"{tag}.presentmon.csv"
     log_json.unlink(missing_ok=True)
+    pm_csv.unlink(missing_ok=True)
 
     cmd = [
         str(overlay_exe),
@@ -285,6 +290,8 @@ def run_arm(
         "--session-seconds", str(seconds),
         "--session-log", str(log_json),
     ]
+    if trace_lifecycle:
+        cmd.append("--trace-lifecycle")
     if mode == "async":
         cmd.append("--local-motion")
     else:
@@ -292,13 +299,21 @@ def run_arm(
     cmd.extend(extra_args)
 
     t0 = time.monotonic()
-    with stderr_log.open("wb") as errf:
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=errf,
-                              timeout=seconds + warmup_seconds + 90)
+    pm_err: str | None = None
+    if use_presentmon:
+        rc_code, pm_err = dc.launch_overlay_with_presentmon(
+            cmd, cwd=ROOT, env=env, stderr_path=stderr_log, presentmon_csv=pm_csv,
+            seconds=seconds + warmup_seconds, timeout=seconds + warmup_seconds + 90,
+        )
+    else:
+        with stderr_log.open("wb") as errf:
+            proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=errf,
+                                  timeout=seconds + warmup_seconds + 90)
+            rc_code = proc.returncode
     elapsed = time.monotonic() - t0
-    if proc.returncode != 0:
+    if rc_code != 0:
         tail = stderr_log.read_text(encoding="utf-8", errors="ignore")[-1200:]
-        raise RuntimeError(f"overlay exited {proc.returncode} on {tag}:\n{tail}")
+        raise RuntimeError(f"overlay exited {rc_code} on {tag}:\n{tail}")
 
     time.sleep(0.5)
     sess = json.loads(log_json.read_text(encoding="utf-8"))
@@ -362,20 +377,61 @@ def run_arm(
         "occluded": int(cnt.get("present_occluded") or 0),
     }
 
-    issues: list[str] = []
-    if presentation == "dx12" and (dx12_frames <= 0 or row["dx12_failed"]):
-        issues.append(f"DX12_FALLBACK(dx12={dx12_frames},cpu={cpu_frames},failed={row['dx12_failed']})")
-    if presentation == "vulkan" and (vk_frames <= 0 or row["vk_failed"] or row["vk_faults"] > 0):
-        issues.append(f"VK_FALLBACK(vk={vk_frames},cpu={cpu_frames},failed={row['vk_failed']},faults={row['vk_faults']})")
-    if expect_foveated and (not row["foveation_enabled"] or not row["foveated_preset"] or row["foveated_preset"] == row["preset"]):
-        issues.append(f"FOVEATION_INACTIVE(en={row['foveation_enabled']},work={row['foveated_preset']})")
-    row["issues"] = issues
+    pm_summary: dict | None = None
+    if use_presentmon:
+        qwin = sess.get("qpc_window")
+        qfreq = sess.get("qpc_frequency")
+        fw_stats = sess.get("vk_framewarp_stats") or {}
+        if pm_err:
+            pm_summary = {"status": "unavailable", "reason": pm_err}
+        elif qwin and len(qwin) == 2 and qfreq:
+            pm_summary = dc.parse_presentmon_csv(
+                pm_csv,
+                qpc_window=(int(qwin[0]), int(qwin[1])),
+                qpc_frequency=int(qfreq),
+                expected_duration_s=dur,
+                expected_real_presents=presents,
+                submitted_fills=int(fw_stats.get("fills_presented") or 0),
+            )
+        else:
+            pm_summary = {"status": "unavailable", "reason": "Session JSON missing qpc_window/qpc_frequency"}
 
-    status = "PASS" if not issues else f"WARN:{','.join(issues)}"
+    validity = dc.evaluate_run_validity(
+        expected_presentation=presentation,
+        dx12_frames=dx12_frames,
+        vk_frames=vk_frames,
+        cpu_frames=cpu_frames,
+        dx12_failed=row["dx12_failed"],
+        vk_failed=row["vk_failed"],
+        vk_faults=row["vk_faults"],
+        occluded=row["occluded"],
+        expect_foveated=expect_foveated,
+        foveation_enabled=row["foveation_enabled"],
+        preset=row["preset"],
+        foveated_preset=row["foveated_preset"],
+        require_power=True,
+        soc_w=row["soc_w"],
+        require_presentmon=use_presentmon,
+        pm_summary=pm_summary,
+    )
+    row["validity"] = validity
+    row["issues"] = list(validity["failures"]) + list(validity["inconclusive"])
+    if pm_summary is not None:
+        row["presentmon"] = pm_summary
+    row.update(dc.enrich_energy_and_display_age(row, pm_summary))
+
+    status = validity["status"] if validity["status"] == "VALID" else f"{validity['status']}:{','.join(row['issues'])}"
+    pm_str = ""
+    if pm_summary and pm_summary.get("status") == "measured":
+        pm_str = (
+            f" | PM disp={pm_summary.get('displayed_fps')}fps "
+            f"drop={pm_summary.get('superseded_dropped')} "
+            f"J/disp={row.get('joules_per_confirmed_display')}"
+        )
     print(
         f"  [{status}] {tag:<22} | fresh {row['fresh_s']:5.2f}/s | age50/95 {row['age_p50_ms']:5.1f}/{row['age_p95_ms']:5.1f}ms "
         f"| gap95 {row['gap_p95_ms']:5.1f}ms | game {row['game_fps']:5.1f} | SoC {row['soc_w']}W GPU {row['gpu_w']}W NPU {row['npu_w']}W "
-        f"| th={row['thermal_state']} dxIn={row['vk_dx12_submits']} ov={row['sync_overlapped']}",
+        f"| th={row['thermal_state']} dxIn={row['vk_dx12_submits']} ov={row['sync_overlapped']}{pm_str}",
         flush=True,
     )
     return row
@@ -502,6 +558,10 @@ def main() -> int:
     ap.add_argument("--step5-preset", default="2x_320_384",
                     help="Preset for Step 5 Clair Obscur Vulkan Sync Overlap check (default: 2x_320_384)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "results" / "probes" / "r32_live_ac")
+    ap.add_argument("--presentmon", action=argparse.BooleanOptionalAction, default=True,
+                    help="Attach PresentMon display confirmation to each overlay arm (default: on if installed)")
+    ap.add_argument("--trace-lifecycle", action="store_true",
+                    help="Enable --trace-lifecycle per-stage critical-path breakdown on each arm")
     ap.add_argument("--dry-run", action="store_true", help="Print full mirrored schedule and exit without launching")
     args = ap.parse_args()
 
@@ -529,6 +589,8 @@ def main() -> int:
         overlay_exe = ruo.build_overlay()
     env = fc.sdk_htp_environment(fc.resolve_runtime_sdk()[0])
 
+    use_pm = bool(args.presentmon and dc.presentmon_available())
+    print(f"PresentMon display confirmation: {'ACTIVE' if use_pm else 'OFF/UNAVAILABLE'}", flush=True)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     sampler = TelemetrySampler(interval_s=0.5, native_exe=overlay_exe)
     sampler.start()
@@ -578,6 +640,7 @@ def main() -> int:
                     overlay_exe, env, sampler, args.out_dir, hwnd,
                     tag, grp, mode, pres, preset, extra,
                     args.seconds, args.warmup_seconds, exp_fov,
+                    use_presentmon=use_pm, trace_lifecycle=args.trace_lifecycle,
                 )
                 row["phase"] = pid
                 phase_rows.append(row)
