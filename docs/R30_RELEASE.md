@@ -264,7 +264,7 @@ and [`docs/R32_BRIGHT_LIGHTING_AND_HUD_GUARD.md`](R32_BRIGHT_LIGHTING_AND_HUD_GU
 
 ## Verification & Download
 
-- **Portable ZIP:** `HexEn-Portable-20261226-r30-zero-copy-chain-win-arm64.zip`
-- **SHA-256:** *(stamped at build)*
+- **Portable ZIP:** `HexEn-Portable-20261226-r30-zero-copy-chain-win-arm64.zip` (`14.73 MiB`, `15,446,017` bytes)
+- **SHA-256:** `5bfb2630f3214207922713e331e3e95a92a06b24c26ad67eed0f801b6552b4d2`
 - **Tested runtime:** Windows 11 ARM64 (`28000`), Adreno X2-90 (`32.0.187.1`, Vulkan `1.4.351`), Hexagon V81 (`30.0.230.10000`), QAIRT `2.53.0.261127`.
 - **Automated suite:** `756/756` unit tests PASS, `10/10` portable packaging tests PASS, `verify_project_health` PASS, `dx12_replay` (`0` diffs), `--verify-sync-selfcheck` PASS, `--verify-vk-selfcheck` PASS.
