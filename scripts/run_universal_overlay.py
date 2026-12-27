@@ -883,6 +883,8 @@ def main() -> int:
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & dynamic single-submit (default: off)")
+    ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
+                    help="Opt-in Zero-Copy GPU->Hexagon ION lift inside Vulkan 1.4 Matched Sync (default: off)")
     ap.add_argument("--dx12-compute-flow", action=argparse.BooleanOptionalAction, default=None,
                     help="Run DX12 Overlap residual motion flow in compute (csFlow) instead of graphics RTV pass (default: on)")
     ap.add_argument("--dx12-render-pass", action=argparse.BooleanOptionalAction, default=None,
@@ -1365,6 +1367,8 @@ def main() -> int:
         cmd.append("--vk-high")
     if args.vk_adaptive_contention is not None:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
+    if args.vk_sync_ion_lift is not None:
+        cmd.append("--vk-sync-ion-lift" if args.vk_sync_ion_lift else "--no-vk-sync-ion-lift")
     if args.dx12_compute_flow is not None:
         cmd.append("--dx12-compute-flow" if args.dx12_compute_flow else "--no-dx12-compute-flow")
     if args.dx12_render_pass is not None:

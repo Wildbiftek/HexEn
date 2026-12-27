@@ -1353,8 +1353,10 @@ public:
         return true;
     }
 
-    void execute_unified_graph(int gidx, uint16_t* in_u16, uint32_t in_bytes, uint16_t* out_u16, uint32_t out_bytes) {
-        (void)execute_unified_graph_abortable(gidx, in_u16, in_bytes, out_u16, out_bytes, []() { return false; });
+    void execute_unified_graph(int gidx, uint16_t* in_u16, uint32_t in_bytes,
+                               uint16_t* out_u16, uint32_t out_bytes, int ion_in_slot = -1) {
+        (void)execute_unified_graph_abortable(gidx, in_u16, in_bytes, out_u16, out_bytes,
+                                              []() { return false; }, ion_in_slot);
     }
 
     bool execute_unified_graph_async_probe(int gidx, uint16_t* in_u16, uint32_t in_bytes,
@@ -2499,8 +2501,13 @@ struct AnyStudentEngine {
                                const hexen_hdr::HdrSurfaceParams* hdr = nullptr,
                                bool matched = false,
                                __fp16* matched_fp16_dst = nullptr,
-                               bool* out_fp16_written = nullptr) {
+                               bool* out_fp16_written = nullptr,
+                               int pre_lifted_ion_slot = -1,
+                               int pre_lifted_wp_milli = 1000,
+                               bool pre_lifted_cond_match = true,
+                               bool* out_used_pre_lifted = nullptr) {
         if (out_fp16_written) *out_fp16_written = false;
+        if (out_used_pre_lifted) *out_used_pre_lifted = false;
         const int pidx = std::clamp(preset_idx, 0, int(hex.unified_presets.size()) - 1);
         const auto& pr = working(pidx);
         if (matched && pr.is_tile_ref) throw std::runtime_error("Matched Sync does not support tiles");
@@ -2638,10 +2645,22 @@ struct AnyStudentEngine {
             // Only mixed pairs retain pass one's U16 output in a separate graph slot.
             // A changed fine grid still requires the bridge, pass two and temporal decode.
             reused_sync_first_only = mixed && first_hit;
+        }
+        bool use_pre_lifted_ion = false;
+        if (can_reuse) {
             if (!reused_sync_first_only) {
                 e1.promote_slot_proxy_to_history(S1);
                 S1.proxy.swap(u_delta1);
-                e1.run_front_from_proxy_nocopy(S1, S1.proxy, in1, pool);
+                if (matched && pre_lifted_ion_slot >= 0 && pre_lifted_cond_match &&
+                    std::abs(pre_lifted_wp_milli - cur_wp_milli) <= 5 && !conditioned) {
+                    if (pre_lifted_wp_milli != cur_wp_milli) {
+                        set_white_point_scale(float(pre_lifted_wp_milli) * 0.001f);
+                        cur_wp_milli = pre_lifted_wp_milli;
+                    }
+                    use_pre_lifted_ion = true;
+                } else {
+                    e1.run_front_from_proxy_nocopy(S1, S1.proxy, in1, pool);
+                }
             }
         } else {
             if (power) power->activate(hex, pr);
@@ -2658,15 +2677,24 @@ struct AnyStudentEngine {
             live_sync_wp_milli = cur_wp_milli;
             if(conditioned) {
                 e1.conditioned_front(S1,S1.proxy,S1.proxy,in1,pool,nt.pass[0]);
+            } else if (matched && pre_lifted_ion_slot >= 0 && pre_lifted_cond_match &&
+                       std::abs(pre_lifted_wp_milli - cur_wp_milli) <= 5) {
+                if (pre_lifted_wp_milli != cur_wp_milli) {
+                    set_white_point_scale(float(pre_lifted_wp_milli) * 0.001f);
+                    cur_wp_milli = pre_lifted_wp_milli;
+                }
+                use_pre_lifted_ion = true;
             } else {
                 e1.run_front_core(S1, in1, pool);
             }
         }
+        if (use_pre_lifted_ion && out_used_pre_lifted) *out_used_pre_lifted = true;
         if (!pr.is_2x || pr.pass2_idx < 0) {
             const double t0 = front_start;
             const double t1 = now_ms();
             hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
-                                      out1, uint32_t(e1.out_elems() * 2));
+                                      out1, uint32_t(e1.out_elems() * 2),
+                                      use_pre_lifted_ion ? pre_lifted_ion_slot : -1);
             if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright, cur_tone_milli, cur_struct_milli};
             npu_calls.fetch_add(1, std::memory_order_relaxed);
             const double t2 = now_ms();
@@ -2692,7 +2720,8 @@ struct AnyStudentEngine {
             hex.reused_first_only.fetch_add(1, std::memory_order_relaxed);
         } else {
             hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
-                                      out1, uint32_t(e1.out_elems() * 2));
+                                      out1, uint32_t(e1.out_elems() * 2),
+                                      use_pre_lifted_ion ? pre_lifted_ion_slot : -1);
             npu_calls.fetch_add(1, std::memory_order_relaxed);
         }
         const double t2 = now_ms();
@@ -3430,6 +3459,7 @@ struct OverlayState {
     std::atomic<bool> vk_failed{false};
     std::atomic<bool> vk_active{false};
     std::atomic<bool> vk_ion_active{false};
+    std::atomic<bool> vk_sync_ion_lift{false}; // Opt-in GPU->HTP ION lift in Vulkan Sync (default OFF: +3 ms DCVS map cost on serial Sync critical path)
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
     // Literal strings only. The UI reads this without taking the capture lock.
@@ -5288,6 +5318,7 @@ struct DisplayAlignment {
     bool vk_base_tier = false;
     bool vk_framewarp = false;
     bool vk_adaptive_contention = false;
+    bool vk_sync_ion_lift = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool flow_steps_gpu_used = false;
@@ -5681,6 +5712,16 @@ struct AsyncTeacherRunner {
 
     bool commit_ion_ready_locked(hexen::vk_ion::SlotToken tok, int gidx) {
         return ion_ring.commit_ready(tok, gidx);
+    }
+
+    hexen::vk_ion::SlotToken commit_and_take_ion_for_htp(hexen::vk_ion::SlotToken tok, int gidx,
+                                                         int& out_gidx, int& out_wp_milli) {
+        out_gidx = -1;
+        out_wp_milli = 1000;
+        if (!tok.valid()) return {};
+        std::lock_guard<std::mutex> guard(mu);
+        if (!ion_ring.commit_ready(tok, gidx)) return {};
+        return ion_ring.take_for_htp(out_gidx, out_wp_milli);
     }
 
     AsyncVk::Pickup arm_pickup(OverlayState& st, const LiveHybrid& gpu) {
@@ -8234,6 +8275,7 @@ struct SessionTelemetry {
                 {"real_service_ms_p95", percentile(vk_fw.real_service_ms, 0.95)},
             } : Json(nullptr)},
             {"vk_adaptive_contention", st.vk_adaptive_contention.load()},
+            {"vk_sync_ion_lift", st.vk_sync_ion_lift.load()},
             {"vk_high_priority_active", st.vk_high_priority_active.load()},
             {"vk_contention_stats", st.vk_adaptive_contention.load() ? Json{
                 {"enabled", true},
@@ -10755,6 +10797,27 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     bool cadence_took_frame = false;
                     overlap_tracker.finish_active();
                     LiveHybrid::MatchedTicket cur_ticket{};
+#ifdef HEXEN_VK_APEX
+                    struct SyncIonLease {
+                        AsyncTeacherRunner* runner = nullptr;
+                        hexen::vk_ion::SlotToken tok{};
+                        bool in_htp = false;
+                        int gidx = -1;
+                        int wp_milli = 1000;
+                        float tone = 1.0f;
+                        float structure = 1.0f;
+                        void release() {
+                            if (runner && tok.valid()) {
+                                if (in_htp) runner->release_ion_htp(tok);
+                                else runner->release_ion_write(tok);
+                            }
+                            tok = {};
+                            in_htp = false;
+                            gidx = -1;
+                        }
+                        ~SyncIonLease() { release(); }
+                    } sync_ion_lease{&pipe};
+#endif
                     bool overlap_promoted = false;
                     D3D11_TEXTURE2D_DESC promoted_td{};
                     int promoted_cw = 0, promoted_ch = 0, promoted_cx = 0, promoted_cy = 0;
@@ -12028,7 +12091,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         st.live_hdr_active = vk_want_hdr;
                                         pipe.reset_ion_ring(-1);
                                         const int vk_pidx = (engine.foveated_preset >= 0) ? engine.foveated_preset : requested_preset(false);
-                                        if (!want_vk_sync && st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
+                                        if ((!want_vk_sync || st.vk_sync_ion_lift.load(std::memory_order_relaxed)) &&
+                                            st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
                                             vk_pidx < int(hex.unified_presets.size())) {
                                             const int lift_gidx = engine.working(vk_pidx).pass1_idx;
                                             auto& lift_e = *engine.unified_engines[size_t(lift_gidx)];
@@ -12447,8 +12511,45 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         continue;
                                     }
                                 } else if (active_matched_sync) {
+#ifdef HEXEN_VK_APEX
+                                    sync_ion_lease.release();
+                                    if (vk && vk->ion_lift_active() && !history_active_cur && hex.is_unified &&
+                                        eff_sync_index >= 0 && eff_sync_index < int(hex.unified_presets.size()) &&
+                                        !engine.working(eff_sync_index).is_tile_ref) {
+                                        const int target_gidx = engine.working(eff_sync_index).pass1_idx;
+                                        const int cur_ion_gidx = pipe.ion_ring_gidx_snapshot();
+                                        if (cur_ion_gidx >= 0 && cur_ion_gidx == target_gidx &&
+                                            cur_ion_gidx < int(engine.unified_engines.size())) {
+                                            auto& lift_e = *engine.unified_engines[size_t(cur_ion_gidx)];
+                                            const int wm_now = st.white_point_mode.load(std::memory_order_relaxed);
+                                            const int wp_milli = (wm_now == 0)
+                                                ? 1000
+                                                : (wm_now == 2)
+                                                    ? std::clamp(st.white_point_pct.load(std::memory_order_relaxed) * 10, 700, 1500)
+                                                    : std::clamp(st.live_wp_milli.load(std::memory_order_relaxed), 700, 1500);
+                                            const auto tok = pipe.acquire_ion_write(wp_milli);
+                                            if (tok.valid()) {
+                                                const float live_tone = st.nr_tone.load(std::memory_order_relaxed);
+                                                const float live_struct = st.nr_structure.load(std::memory_order_relaxed);
+                                                const bool live_custom = lift_e.has_custom_conditioning() ||
+                                                    std::fabs(live_tone - 1.0f) > 1e-4f || std::fabs(live_struct - 1.0f) > 1e-4f;
+                                                vk->arm_ion_token(tok, 1.0f / (float(wp_milli) * 0.001f),
+                                                                  st.nr_style, live_tone, live_struct, live_custom);
+                                                sync_ion_lease.tok = tok;
+                                                sync_ion_lease.in_htp = false;
+                                                sync_ion_lease.gidx = cur_ion_gidx;
+                                                sync_ion_lease.wp_milli = wp_milli;
+                                                sync_ion_lease.tone = live_tone;
+                                                sync_ion_lease.structure = live_struct;
+                                            }
+                                        }
+                                    }
+#endif
                                     if (!gpu->capture_matched_slot(src_tex.Get(), sync_id, t_frame0, capture_lead,
                                             vk ? nullptr : &borrowed, vk ? 0u : overlap_tracker.in_use_mask(), cur_ticket)) {
+#ifdef HEXEN_VK_APEX
+                                        sync_ion_lease.release();
+#endif
                                         close_winrt(frame);
                                         continue;
                                     }
@@ -12541,6 +12642,27 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         close_winrt(frame);
                                     }
                                     gpu->await_matched_slot(cur_ticket, borrowed, engine.u_delta1, engine.u_next_hi, &pool);
+#ifdef HEXEN_VK_APEX
+                                    if (vk && sync_ion_lease.tok.valid()) {
+                                        const auto done_tok = vk->completed_ion_token(cur_ticket.slot);
+                                        if (done_tok.valid() && done_tok == sync_ion_lease.tok) {
+                                            int htp_gidx = -1;
+                                            int htp_wp_milli = 1000;
+                                            const auto htp_tok = pipe.commit_and_take_ion_for_htp(
+                                                done_tok, sync_ion_lease.gidx, htp_gidx, htp_wp_milli);
+                                            if (htp_tok.valid()) {
+                                                sync_ion_lease.tok = htp_tok;
+                                                sync_ion_lease.in_htp = true;
+                                                sync_ion_lease.gidx = htp_gidx;
+                                                sync_ion_lease.wp_milli = htp_wp_milli;
+                                            } else {
+                                                sync_ion_lease.release();
+                                            }
+                                        } else {
+                                            sync_ion_lease.release();
+                                        }
+                                    }
+#endif
 #ifdef HEXEN_ASYNC_VK
                                     if(audit_sync && !vk) {
                                         if(gpu->has_first()) gpu->first=engine.u_delta1;
@@ -15155,13 +15277,39 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     join_guard.active = false;
                                     sync_npu_thread.wait();
                                 } else {
+                                int sync_ion_slot = -1;
+                                int sync_ion_wp = 1000;
+                                bool sync_ion_cond_ok = false;
+                                bool used_sync_ion = false;
+#ifdef HEXEN_VK_APEX
+                                if (vk && sync_ion_lease.in_htp && sync_ion_lease.tok.valid() &&
+                                    !is_4k_tile && sync_ion_lease.gidx == engine.working(pidx).pass1_idx &&
+                                    sync_ion_lease.gidx >= 0 && sync_ion_lease.gidx < int(engine.unified_engines.size())) {
+                                    const auto& e1_chk = *engine.unified_engines[size_t(sync_ion_lease.gidx)];
+                                    sync_ion_cond_ok =
+                                        (std::fabs(sync_ion_lease.tone - e1_chk.nr_tone()) < 1e-5f) &&
+                                        (std::fabs(sync_ion_lease.structure - e1_chk.nr_structure()) < 1e-5f) &&
+                                        (std::fabs(st.nr_style - e1_chk.nr_style()) < 1e-5f);
+                                    if (sync_ion_cond_ok) {
+                                        sync_ion_slot = sync_ion_lease.tok.slot;
+                                        sync_ion_wp = sync_ion_lease.wp_milli;
+                                    }
+                                }
+#endif
                                 out_gidx = engine.run_unified_infer_sync(
                                     pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
                                     pack_ms, qnn_ms, dec_ms, st.npu_calls,
                                     nullptr, nullptr, nullptr, nullptr,
                                     st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
                                     frame_is_hdr ? &hdr_params : nullptr, gpu_frame,
-                                    matched_fp16, &fp16_written);
+                                    matched_fp16, &fp16_written,
+                                    sync_ion_slot, sync_ion_wp, sync_ion_cond_ok, &used_sync_ion);
+#ifdef HEXEN_VK_APEX
+                                if (used_sync_ion) {
+                                    pipe.ion_lifted_frames.fetch_add(1, std::memory_order_relaxed);
+                                }
+                                sync_ion_lease.release();
+#endif
                                 }
                                 st.live_wp_pct.store(engine.live_sync_wp_pct, std::memory_order_relaxed);
                                 st.live_wp_milli.store(engine.live_sync_wp_milli, std::memory_order_relaxed);
@@ -23169,6 +23317,27 @@ int run_verify_vk_sync(const fs::path& hexagon_dir, const fs::path& out_json) {
         gpu.configure(W, H, 0, 0, eff_pidx, 0, 1, hdr ? hdr_p.sdr_white_scale : 1.0f);
         gpu.set_foveation(warp);
 
+        // Configure Zero-Copy GPU -> Hexagon ION Lift inside Vulkan Matched Sync.
+        bool ion_lift_active = false;
+        if (eng.is_pure() && model.hex.ensure_ion_in_ring(gidx)) {
+            const auto& gslot = model.hex.unified_graphs[size_t(gidx)];
+            AsyncVk::IonLiftSpec ispec{};
+            ispec.lift_f16_1024b = eng.lift_weights_f16();
+            ispec.noise_f16 = eng.noise_f16();
+            ispec.grid_w = uint32_t(eng.grid_w());
+            ispec.grid_h = uint32_t(eng.grid_h());
+            ispec.field_w = uint32_t(eng.field_w());
+            ispec.field_h = uint32_t(eng.field_h());
+            ispec.y_offset = 0;
+            ispec.in_scale = eng.in_scale();
+            ispec.in_zp = float(eng.in_zp());
+            ispec.slot_count = gslot.ion_in_ring_count;
+            for (int si = 0; si < ispec.slot_count; ++si)
+                ispec.ion_ptrs[si] = gslot.ion_in_ring_u16[size_t(si)];
+            ispec.ion_bytes = gslot.in_bytes;
+            ion_lift_active = vk->configure_ion_lift(ispec);
+        }
+
         const size_t bpp = hdr ? 8u : 4u;
         const int pitch = W * int(bpp);
         std::vector<uint8_t> src(size_t(H) * size_t(pitch));
@@ -23203,9 +23372,38 @@ int run_verify_vk_sync(const fs::path& hexagon_dir, const fs::path& out_json) {
 
         LiveHybrid::MatchedTicket tk{};
         Dx12Hybrid::Lease dummy_lease{};
+        model.engine.sync_wp_tracker.reset();
+        model.engine.set_white_point_boost(1.35f);
+        model.engine.sync_wp_cfg = {1, 100};
+        // Frame 1: capture proxy and prime Auto White Point tracker (simulating real live startup).
         if (!gpu.capture_matched_slot(tex.Get(), 1, 10.0, 0.0, nullptr, 0, tk))
+            throw std::runtime_error("capture_matched_slot(vk, prime) failed");
+        gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
+        const float primed_wp = model.engine.sync_wp_tracker.evaluate(
+            model.engine.u_delta1.data(), eng.grid_w(), eng.grid_h(),
+            eng.off_x(), eng.off_y(), eng.fit_w(), eng.fit_h(),
+            model.engine.sync_wp_cfg, 10.0);
+        const int armed_wp_milli = std::clamp(int(std::lround(primed_wp * 1000.0f)), 700, 1500);
+        const float armed_wp = float(armed_wp_milli) * 0.001f;
+
+        // Frame 2: arm Zero-Copy GPU->Hexagon ION Lift at the live Auto WP and verify bit-exactness + output parity!
+        if (ion_lift_active) {
+            vk->arm_ion_slot(0, 1.0f / armed_wp, eng.nr_style(), eng.nr_tone(), eng.nr_structure(), eng.has_custom_conditioning());
+        }
+        if (!gpu.capture_matched_slot(tex.Get(), 2, 26.6, 0.0, nullptr, 0, tk))
             throw std::runtime_error("capture_matched_slot(vk) failed");
         gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
+
+        uint64_t ion_u16_diffs = 0;
+        if (ion_lift_active) {
+            std::vector<uint16_t> cpu_in(eng.in_elems());
+            eng.set_white_point_scale(armed_wp);
+            eng.run_front_from_proxy_nocopy(eng.slot(0), model.engine.u_delta1, cpu_in.data(), pool);
+            const uint16_t* gpu_in = model.hex.unified_graphs[size_t(gidx)].ion_in_ring_u16[0];
+            for (size_t i = 0; i < cpu_in.size(); ++i) {
+                if (gpu_in[i] != cpu_in[i]) ++ion_u16_diffs;
+            }
+        }
 
         double proxy_max_diff = 0.0, proxy_rms = 0.0;
         if (foveate) {
@@ -23223,15 +23421,15 @@ int run_verify_vk_sync(const fs::path& hexagon_dir, const fs::path& out_json) {
 
         double pack_ms = 0, qnn_ms = 0, dec_ms = 0, comp_ms = 0;
         std::atomic<uint64_t> npu_calls{0};
-        model.engine.set_white_point_boost(1.35f);
-        model.engine.sync_wp_cfg = {1, 100};
         bool fp16_written = false;
+        bool ion_lift_used = false;
         __fp16* fp16_dst = gpu.matched_slot_fp16_write_ptr(tk, true);
         const int out_gidx = model.engine.run_unified_infer_sync(
             eff_pidx, src.data(), W, H, pitch, 0.0f, pool,
             pack_ms, qnn_ms, dec_ms, npu_calls,
             nullptr, nullptr, nullptr, nullptr,
-            false, false, nullptr, hdr ? &hdr_p : nullptr, true, fp16_dst, &fp16_written);
+            false, false, nullptr, hdr ? &hdr_p : nullptr, true, fp16_dst, &fp16_written,
+            ion_lift_active ? 0 : -1, armed_wp_milli, true, &ion_lift_used);
         if (fp16_written) gpu.commit_matched_slot_packed(tk);
         else gpu.pack_matched_slot(tk, model.engine.unified_engines[size_t(out_gidx)]->slot(0).edit_grid,
                                    model.engine.unified_engines[size_t(out_gidx)]->slot(0).proxy, true);
@@ -23288,10 +23486,14 @@ int run_verify_vk_sync(const fs::path& hexagon_dir, const fs::path& out_json) {
         const double rms = std::sqrt(sq / double(std::max<size_t>(1, cnt)));
         const double eff_rms = std::sqrt(eff_sq / double(std::max<size_t>(1, cnt)));
         const bool ok = (rms < (hdr ? 0.0025 : 0.004)) && (max_err < 0.025) && (eff_rms > 0.005) &&
-                        (!foveate || (proxy_max_diff < 0.01 && proxy_rms < 0.001));
+                        (!foveate || (proxy_max_diff < 0.01 && proxy_rms < 0.001)) &&
+                        (!ion_lift_active || (ion_lift_used && ion_u16_diffs == 0));
         return Json{
             {"case", name}, {"hdr", hdr}, {"foveate", foveate}, {"preset", pr.id},
             {"grid", std::to_string(gw) + "x" + std::to_string(gh)},
+            {"ion_lift_active", ion_lift_active}, {"ion_lift_used", ion_lift_used},
+            {"ion_u16_diffs", ion_u16_diffs}, {"wp_milli", model.engine.live_sync_wp_milli},
+            {"conditioned", model.engine.recurrence.enabled}, {"pack_ms", pack_ms},
             {"qnn_ms", qnn_ms}, {"rms", rms}, {"max_err", max_err},
             {"effect_rms", eff_rms}, {"proxy_max_diff", proxy_max_diff}, {"proxy_rms", proxy_rms}, {"passed", ok}
         };
@@ -23641,6 +23843,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_base_tier = false;
     bool vk_framewarp = false;
     bool vk_adaptive_contention = false;
+    bool vk_sync_ion_lift = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
     bool partition_cut_abort = true;
@@ -23939,6 +24142,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-framewarp") vk_framewarp = false;
             else if (arg == L"--vk-adaptive-contention") vk_adaptive_contention = true;
             else if (arg == L"--no-vk-adaptive-contention") vk_adaptive_contention = false;
+            else if (arg == L"--vk-sync-ion-lift") vk_sync_ion_lift = true;
+            else if (arg == L"--no-vk-sync-ion-lift") vk_sync_ion_lift = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
             else if (arg == L"--no-legacy-bright") { legacy_bright = false; legacy_bright_explicit = false; }
             else if (arg == L"--partition-cut-abort") partition_cut_abort = true;
@@ -25007,6 +25212,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_base_tier.store(vk_base_tier);
         st.vk_framewarp.store(vk_framewarp);
         st.vk_adaptive_contention.store(vk_adaptive_contention);
+        st.vk_sync_ion_lift.store(vk_sync_ion_lift);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
         st.legacy_hud.store(legacy_bright);

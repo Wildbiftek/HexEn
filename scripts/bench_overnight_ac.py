@@ -182,8 +182,10 @@ def run_arm(
         elif isinstance(stages.get("npu"), dict):
             qnn_ms = float(stages["npu"].get("p50") or 0.0)
 
+    pack_p50 = float((stages.get("pack") or {}).get("p50") or 0.0)
     comp_p50 = float((stages.get("compose") or {}).get("p50") or 0.0)
     pres_p50 = float((stages.get("present") or {}).get("p50") or 0.0)
+    vk_ion_lifted = int(ah.get("vk_ion_lifted_frames") or 0)
 
     row = {
         "tag": tag,
@@ -210,8 +212,10 @@ def run_arm(
         "age_p50_ms": round(float(ov.get("correction_age_p50_ms") or 0.0), 2),
         "age_p95_ms": round(float(ov.get("correction_age_p95_ms") or 0.0), 2),
         "qnn_ms": round(qnn_ms, 2),
+        "pack_p50_ms": round(pack_p50, 3),
         "compose_p50_ms": round(comp_p50, 2),
         "present_p50_ms": round(pres_p50, 2),
+        "vk_ion_lifted": vk_ion_lifted,
         "dx12_frames": dx12_frames,
         "vk_frames": vk_frames,
         "dx11_frames": dx11_frames,
@@ -241,8 +245,8 @@ def run_arm(
         f"  [{status}] {tag:<22} | {mode:5s} {presentation:6s} | {row['preset']:>6s}->{row['foveated_preset'] or '-':<6s} "
         f"| disp {row['disp_fps']:5.1f} game {row['game_fps']:5.1f} fresh {row['fresh_s']:5.1f}/s "
         f"| age50/95 {row['age_p50_ms']:5.1f}/{row['age_p95_ms']:5.1f} gap95 {row['gap_p95_ms']:5.1f} "
-        f"| qnn {row['qnn_ms']:4.1f}ms | SoC {row['soc_w']}W GPU {row['gpu_w']}W NPU {row['npu_w']}W "
-        f"| dx12={dx12_frames} vk={vk_frames} dx11={dx11_frames} res={resident_draws}",
+        f"| qnn {row['qnn_ms']:4.1f}ms pack {row['pack_p50_ms']:.2f}ms | SoC {row['soc_w']}W GPU {row['gpu_w']}W NPU {row['npu_w']}W "
+        f"| dx12={dx12_frames} vk={vk_frames} dx11={dx11_frames} res={resident_draws} ion={vk_ion_lifted}",
         flush=True,
     )
     return row
