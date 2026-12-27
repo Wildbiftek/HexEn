@@ -9770,7 +9770,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                sync == o.sync && cfg.same_geometry(o.cfg);
                     }
                 } last_fov_sync{};
-                bool opaque_chain=false,dx12_chain=false;
+                bool opaque_chain=false,dx12_chain=false,vk_is_sync=false;
                 auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h, bool want_hdr,
                                                         DXGI_FORMAT src_fmt, bool opaque, bool gpu_output) {
                     if (src_fmt == DXGI_FORMAT_UNKNOWN) src_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -11630,6 +11630,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sync_gate.selfcheck_checked = selfcheck_checked_cur;
                             sync_gate.selfcheck_passed = selfcheck_passed_cur;
                             sync_gate.dx12_failed = st.dx12_failed.load(std::memory_order_relaxed);
+                            sync_gate.vk_available = st.vk_apex_available.load(std::memory_order_relaxed);
+                            sync_gate.vk_failed = st.vk_failed.load(std::memory_order_relaxed);
                             sync_gate.output = policy;
                             sync_gate.enabled = st.enabled.load(std::memory_order_relaxed);
                             sync_gate.sync_frame_gen = sync_interpolate;
@@ -11653,6 +11655,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sync_gate.passes = requested_passes(false);
                             const char* sync_blocker = hexen::pipeline::matched_sync_blocker(sync_gate);
                             const bool probe_sync = st.sync_mode && (sync_blocker == nullptr);
+                            const bool want_vk_sync = probe_sync && (policy == hexen::Output::Vulkan) &&
+                                !st.vk_failed.load(std::memory_order_relaxed) &&
+                                st.vk_apex_available.load(std::memory_order_relaxed);
                             const bool normal_output=st.enabled && (!st.sync_mode || sync_interpolate || matched_route || probe_sync) && !st.split_present &&
                                 !st.record_samples && !latch_still_mode && !st.legacy_async_copy;
                             DWORD affinity=0;
@@ -11664,7 +11669,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const auto eff_policy = hexen::resilience::effective_output_with_vk_fallback(
                                     policy, st.vk_failed.load(std::memory_order_relaxed));
                                 bool exact=hexen::exact_window(eff_policy,gpu_output,target_window,normal_output,
-                                    !st.present_mailbox && (readback.queue==2 || (readback.queue==1 &&
+                                    !st.present_mailbox && (readback.queue==2 || (eff_policy==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) || (readback.queue==1 &&
                                         direct_capture && (player_route || eff_policy==hexen::Output::Dx12) && !st.dx12_failed)),
                                     excluded,opaque_failed);
                                 const hexen::pipeline::Renderer route{eff_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
@@ -11861,17 +11866,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const bool want_vk = (policy == hexen::Output::Vulkan || st.vk_requested) &&
                                     st.vk_apex_available.load(std::memory_order_relaxed);
                                 const bool eligible = want_vk && !st.vk_failed.load(std::memory_order_relaxed) &&
-                                    !use12 && !dx12 && !st.sync_mode && exact && excluded && gpu_output && vk_fmt_ok;
+                                    !use12 && !dx12 && (!st.sync_mode || want_vk_sync) && exact && excluded && gpu_output && vk_fmt_ok;
 #else
                                 const bool vk_fmt_ok = want_hdr && td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
                                 const bool eligible=st.vk_requested && !st.vk_failed.load(std::memory_order_relaxed) && !use12 && !dx12 &&
                                     policy==hexen::Output::Dx11 && exact && excluded && gpu_output && vk_fmt_ok;
 #endif
                                 if(vk && (!eligible || !gpu || cw!=cur_w || ch!=cur_h ||
+                                     vk_is_sync != want_vk_sync ||
                                      !gpu->matches_layout(g1_w,g1_h,g2_w,g2_h,td.Format))) {
                                     gpu.reset();
                                     vk.reset();
                                     vk_slip.reset();
+                                    vk_is_sync = false;
 #ifdef HEXEN_ASYNC_VK
                                     pipe.reset_ion_ring(-1);
 #endif
@@ -11903,11 +11910,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_w=cw; cur_h=ch; staging_fmt=td.Format;
                                         model->engine.configure(cw,ch);
                                         st.vk_active=true;
+                                        vk_is_sync = want_vk_sync;
                                         site_is_vk_init = st.vk_recovery.is_vk_init_phase();
                                         auto vk_trial_cfg = st.vk_trial;
 #ifdef HEXEN_VK_APEX
                                         vk_trial_cfg.fieldLazy = !vk_want_hdr;
-                                        {
+                                        if (want_vk_sync) {
+                                            // Sync ALWAYS splits proxy submit #1 -> synchronous Hexagon V81 -> resident-guide draw submit #2.
+                                            vk_trial_cfg.piggybackProxy = false;
+                                            vk_trial_cfg.flowSteps = false;
+                                            vk_trial_cfg.flowCatchup = false;
+                                            vk_trial_cfg.vkFramewarp = false;
+                                            vk_trial_cfg.vkBaseTier = st.vk_base_tier.load(std::memory_order_relaxed);
+                                        } else {
                                             const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                                 st.flow_steps_mode.load(std::memory_order_relaxed));
                                             const bool fc = st.flow_catchup.load(std::memory_order_relaxed);
@@ -11985,7 +12000,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         st.live_hdr_active = vk_want_hdr;
                                         pipe.reset_ion_ring(-1);
                                         const int vk_pidx = (engine.foveated_preset >= 0) ? engine.foveated_preset : requested_preset(false);
-                                        if (st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
+                                        if (!want_vk_sync && st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
                                             vk_pidx < int(hex.unified_presets.size())) {
                                             const int lift_gidx = engine.working(vk_pidx).pass1_idx;
                                             auto& lift_e = *engine.unified_engines[size_t(lift_gidx)];
@@ -12108,10 +12123,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     !unsupported && !hybrid_failed, excluded && !st.present_mailbox && !opaque_failed,
                                     st.dx12_failed.load()};
                                 request_overlap=candidate.overlap(st.release_overlap && wants_stall(),readback.queue);
-                                request_match=probe_sync && candidate.dx12();
-                                if(probe_sync && !request_match && !unsupported) {
+                                request_match=probe_sync && candidate.dx12() && !want_vk_sync;
+                                if(probe_sync && !request_match && !want_vk_sync && !unsupported) {
                                     // Never run the asynchronous DX11 path for a Sync input.
-                                    unsupported="Matched Sync needs protected DX12 window output";
+                                    unsupported="Matched Sync needs protected DX12 or Vulkan window output";
                                     st.hybrid_blocker=unsupported;
                                 }
                                 if (st.sync_trace && st.sync_player && !logged_match) {
@@ -12259,6 +12274,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             st.hybrid_active=gpu_frame;
                             st.dx12_active=dx12_chain && gpu_frame;
                             st.overlap_active=overlap && dx12_chain && gpu_frame;
+                            const bool active_vk_sync = gpu_frame && bool(vk) && want_vk_sync && st.sync_mode.load(std::memory_order_relaxed);
+                            const bool active_matched_sync = matched_route || active_vk_sync;
                             if (matched_route && (!gpu_frame || !dx12_chain || !dx12 || bool(dx12->interop)!=(player_route || st.direct_wgc) ||
                                 (!swapchain_is_hdr && !st.sync_sdr) ||
 #ifdef HEXEN_SCANOUT_LAB
@@ -12281,7 +12298,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     continue;
                                 }
                                 if (sess_enabled) copy_at=now_ms();
-                                if (!matched_route && st.dx12_work==Dx12Hybrid::Work::Full) {
+                                if (!active_matched_sync && st.dx12_work==Dx12Hybrid::Work::Full) {
                                     const auto& pair=engine.working(gpu->preset);
                                     const bool mixed_pair=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                                     const int out_pidx=(pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
@@ -12401,11 +12418,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         overlap_tracker.reset();
                                         continue;
                                     }
-                                } else if (matched_route) {
+                                } else if (active_matched_sync) {
                                     if (!gpu->capture_matched_slot(src_tex.Get(), sync_id, t_frame0, capture_lead,
-                                            &borrowed, overlap_tracker.in_use_mask(), cur_ticket)) {
+                                            vk ? nullptr : &borrowed, vk ? 0u : overlap_tracker.in_use_mask(), cur_ticket)) {
                                         close_winrt(frame);
                                         continue;
+                                    }
+                                    if (vk) {
+                                        src_tex.Reset();
+                                        vk->hold([lease = frame]() { close_winrt(lease); }, wgc.buffers);
+                                        frame.Reset();
                                     }
                                 } else {
 #ifdef HEXEN_VK_APEX
@@ -12481,21 +12503,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                 }
                                 const double submitted_at = overlap_promoted ? promoted_submitted_at : now_ms();
-                                if(matched_route) {
-                                    if(!borrowed.owner) {
+                                if(active_matched_sync) {
+                                    if(!vk && !borrowed.owner) {
                                         src_tex.Reset();
                                         close_winrt(frame);
                                     }
                                     gpu->await_matched_slot(cur_ticket, borrowed, engine.u_delta1, engine.u_next_hi, &pool);
 #ifdef HEXEN_ASYNC_VK
-                                    if(audit_sync) {
+                                    if(audit_sync && !vk) {
                                         if(gpu->has_first()) gpu->first=engine.u_delta1;
                                         gpu->second=gpu->has_first()?engine.u_next_hi:engine.u_delta1;
                                     }
 #endif
                                 }
                                 staged_source=gpu->last;
-                                mapped_at=last_frame_ms=matched_route ? now_ms() : submitted_at;
+                                mapped_at=last_frame_ms=active_matched_sync ? now_ms() : submitted_at;
                                 stage.copy=copy_at?submitted_at-copy_at:0;
                                 if (dx12 && dx12->adaptive_input && !overlap_promoted) sync_input.observe(t_frame0, mapped_at);
                                 stage.map=mapped_at-submitted_at;
@@ -12766,7 +12788,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (gpu_frame) {
                         // UI state can change during capture. Drop the input
                         // instead of sending a missing map to CPU composition.
-                        if (lens_only || !use_native || (sync_now!=matched_route) || recording || split_mode_cur==5 ||
+                        const bool cur_matched_sync = matched_route || (bool(vk) && vk_is_sync);
+                        if (lens_only || !use_native || (sync_now!=cur_matched_sync) || recording || split_mode_cur==5 ||
                             passes!=1 || dispatched_preset!=gpu->preset ||
                             cur_cfg_key.foveation.preview || cur_cfg_key.foveation.outline ||
                             (gpu->is_hdr() && hdr_params.sdr_white_scale!=gpu->white) ||
@@ -15306,29 +15329,30 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     } else midpoint_history.reset();
                     const double sync_admit=st.sync_trace ? now_ms() : 0;
                     const double cad_admit_begin = cadence_took_frame ? now_ms() : 0.0;
-                    if (!lens_only && !using_test_synth) admission.acquire(sess_enabled,sess_tel.start_ms,true);
+                    const bool sync_use_vk = gpu_frame && bool(vk);
+                    if (!lens_only && !using_test_synth && !sync_use_vk) admission.acquire(sess_enabled,sess_tel.start_ms,true);
                     const double cad_admit_wait = cadence_took_frame ? std::max(0.0, now_ms() - cad_admit_begin) : 0.0;
                     if (opaque_chain && (gen!=st.target_generation.load() ||
-                        !st.should_capture || !st.enabled || (!matched_route && !wants_midpoints()))) continue;
+                        !st.should_capture || !st.enabled || (!matched_route && !sync_use_vk && !wants_midpoints()))) continue;
                     const double tp0 = now_ms();
                     if(gpu_frame) {
 #ifdef HEXEN_ASYNC_VK
-                        if(audit_sync) dx12->audit.input=borrowed.owner ? borrowed.image.Get() :
+                        if(audit_sync && dx12) dx12->audit.input=borrowed.owner ? borrowed.image.Get() :
                             dx12->ring[dx12->pending].base.Get();
 #endif
                         gpu->legacy_hud = pv.legacy_hud;
                         gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
                                                nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify,
                                                split_x, split_mode_cur, xray_mode_cur);
-                        if(dx12->shared_input) ++sess_tel.sync_shared_frames;
-                        if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
-                        if (sess_enabled) {
+                        if(dx12 && dx12->shared_input) ++sess_tel.sync_shared_frames;
+                        if(dx12 && dx12->draw_fit) ++sess_tel.sync_draw_frames;
+                        if (sess_enabled && dx12) {
                             sess_tel.sync_overlap_frames = overlap_tracker.overlapped_frames;
                             sess_tel.sync_overlap_replaced = overlap_tracker.replaced_pending;
                             sess_tel.sync_overlap_busy = overlap_tracker.busy_skips;
                         }
 #ifdef HEXEN_ASYNC_VK
-                        if(audit_sync) {
+                        if(audit_sync && dx12) {
                             if(dx12->retired()<dx12->serial) {
                                 HANDLE signal=dx12->notify_draw(dx12->serial);
                                 if(!signal || WaitForSingleObject(signal,500)!=WAIT_OBJECT_0 ||
@@ -15344,7 +15368,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hr_check(borrowed.release(),"Return matched WGC input");
                             close_winrt(frame);
                         }
-                        overlap_tracker.finish_active();
+                        if (dx12) overlap_tracker.finish_active();
                     } else if (!lens_only && !using_test_synth) {
                         ComPtr<ID3D11Texture2D> back;
                         hr_check(swapchain->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())), "GetBuffer(0)");
@@ -15354,11 +15378,43 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const bool flip_now=gpu_frame && (st.sync_matched && st.opaque_immediate);
                     HRESULT phr=S_OK;
                     const double cad_before_present = cadence_took_frame ? now_ms() : 0.0;
-                    if (!lens_only && !using_test_synth)
+                    if (sync_use_vk) {
+#ifdef HEXEN_ASYNC_VK
+                        if (!vk->present(nullptr, {}, {}, nullptr, false)) {
+                            gpu.reset();
+                            vk.reset();
+                            vk_slip.reset();
+                            vk_is_sync = false;
+                            pipe.reset_ion_ring(-1);
+                            st.vk_active = false;
+                            st.vk_ion_active = false;
+                            st.vk_recovery.stalled_hidden = false;
+                            first_present_committed = false;
+                            st.dcomp_ready = false;
+                            PostMessageW(ov_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                            pipe.flush();
+                            int rebuild_delay_ms = 0;
+                            if (!st.vk_recovery.try_record_present_rebuild(now_ms(), &rebuild_delay_ms)) {
+                                st.vk_active.store(true, std::memory_order_release);
+                                throw std::runtime_error("Vulkan Sync present rebuild limit exceeded (3 in 60s)");
+                            }
+                            if (rebuild_delay_ms > 0) {
+                                const int slices = std::max(1, (rebuild_delay_ms + 24) / 25);
+                                for (int sl = 0; sl < slices && !st.stop.load(std::memory_order_acquire); ++sl) {
+                                    Sleep(25);
+                                }
+                            }
+                            continue;
+                        }
+                        st.vk_recovery.note_healthy_present(now_ms(), true);
+                        phr = S_OK;
+#endif
+                    } else if (!lens_only && !using_test_synth) {
                         phr=swapchain->Present1((recording || flip_now) ? 0u : cadence_sync_interval, 0, &present_params);
+                    }
                     // Record inside this source's Present bracket. No extra command list or CPU wait.
                     if (gpu_frame && dx12 && dx12->trace) dx12->trace->present();
-                    if (!lens_only && !using_test_synth) admission.presented();
+                    if (!lens_only && !using_test_synth && !sync_use_vk) admission.presented();
                     if (phr==S_OK && opaque_chain) ++sess_tel.opaque_frames;
                     if (phr!=S_OK || admission.recovering) midpoint_history.reset();
                     if (sync_interpolate && admission.recovering) protect_real_until=now_ms()+500;
@@ -15426,7 +15482,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (sess_enabled) {
                         if (phr==S_OK && st.calibrated_idx.load()>=0) ++sess_tel.calibrated_frames[active_preset_tag];
                         if (phr==S_OK) record_stages(tp0,tp1,comp_ms,total_ms);
-                        if(player_route && gpu_frame && phr==S_OK) sess_tel.ran_player_sync=true;
+                        if((player_route || sync_use_vk) && gpu_frame && phr==S_OK) sess_tel.ran_player_sync=true;
                         if(st.sync_trace && sync_now && phr==S_OK && copy_at && !lens_only && sess_tel.sync_frames.size()<90000) {
                             sess_tel.sync_frames.push_back({double(sync_id),captured_source_ms,
                                 t_frame0,mapped_at,present_at,tp1,stage.wait,stage.acquire,stage.copy,stage.map,
@@ -23007,6 +23063,222 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
     return res.passed ? 0 : 1;
 }
 
+int run_verify_vk_sync(const fs::path& hexagon_dir, const fs::path& out_json) {
+#ifndef HEXEN_VK_APEX
+    (void)hexagon_dir; (void)out_json;
+    std::cout << Json{{"passed", false}, {"error", "HEXEN_VK_APEX disabled"}}.dump(2) << "\n";
+    return 1;
+#else
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = DefWindowProcW;
+    oc.hInstance = GetModuleHandleW(nullptr);
+    oc.lpszClassName = L"UniversalHexagonVkSyncVerifyWnd";
+    RegisterClassExW(&oc);
+    constexpr int W = 1280, H = 720;
+    HWND hw = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, oc.lpszClassName, L"HexEnVkSyncVerify", WS_POPUP,
+        0, 0, W, H, nullptr, nullptr, oc.hInstance, nullptr);
+    if (!hw) throw std::runtime_error("CreateWindowExW failed in --verify-vk-sync");
+
+    ComPtr<ID3D11Device> d3d11;
+    ComPtr<ID3D11DeviceContext> ctx11;
+    hr_check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                               D3D11_SDK_VERSION, &d3d11, nullptr, &ctx11),
+             "D3D11CreateDevice(vk_sync)");
+
+    OverlayState st;
+    st.use_prefs = false;
+    WorkerModel model(hexagon_dir, st, W, H);
+    if (!model.hex.is_unified || !model.hex.is_teacher)
+        throw std::runtime_error("--verify-vk-sync requires unified teacher bundle");
+    returnal_fast::ThreadPool pool(4);
+    model.engine.configure(W, H);
+
+    auto find_preset = [&](const std::string& id) -> int {
+        for (int i = 0; i < int(model.hex.unified_presets.size()); ++i)
+            if (model.hex.unified_presets[size_t(i)].id == id) return i;
+        return 0;
+    };
+    const int p384 = find_preset("1x_384");
+    const int p512 = find_preset("1x_512");
+
+    auto run_case = [&](const char* name, int req_pidx, bool hdr, bool foveate) -> Json {
+        model.engine.configure(W, H);
+        foveated::Settings fs_cfg = foveate ? foveated::Settings(true, 60, 60, 0, 0) : foveated::Settings{};
+        model.engine.set_foveation(req_pidx, true, 1, fs_cfg);
+        const int eff_pidx = (model.engine.foveated_preset >= 0) ? model.engine.foveated_preset : req_pidx;
+        const auto& pr = model.engine.working(eff_pidx);
+        const int gidx = pr.pass1_idx;
+        auto& eng = *model.engine.unified_engines[size_t(gidx)];
+        const int gw = eng.grid_w(), gh = eng.grid_h();
+
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = hdr;
+        cfg.single_submit = false;
+        cfg.use_qcom_box = !foveate;
+        cfg.use_tile_memory = true;
+        cfg.use_fifo_latest = true;
+        cfg.use_host_image_copy = true;
+        cfg.skip_ready_sem = true;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, gw, gh, cfg, true, 2, nullptr, nullptr, {});
+        const auto warp = foveated::make_gpu_warp(model.engine.focus_plan, 0, 0, gw, gh, false);
+        vk->set_foveation(warp);
+        HybridStats hs{};
+        LiveHybrid gpu(d3d11.Get(), ctx11.Get(), hs, false, nullptr, nullptr, 0, 0, gw, gh,
+                       hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM, vk.get());
+        const hexen_hdr::HdrSurfaceParams hdr_p = hexen_hdr::HdrSurfaceParams::from_nits(240.0f);
+        gpu.configure(W, H, 0, 0, eff_pidx, 0, 1, hdr ? hdr_p.sdr_white_scale : 1.0f);
+        gpu.set_foveation(warp);
+
+        const size_t bpp = hdr ? 8u : 4u;
+        const int pitch = W * int(bpp);
+        std::vector<uint8_t> src(size_t(H) * size_t(pitch));
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const float u = float(x) / float(W), v = float(y) / float(H);
+                const float r = std::clamp(0.10f + 0.65f * u + 0.15f * std::sin(u * 14.0f) * std::cos(v * 9.0f), 0.02f, 0.96f);
+                const float g = std::clamp(0.12f + 0.55f * v + 0.14f * std::cos(u * 11.0f + v * 7.0f), 0.02f, 0.96f);
+                const float b = std::clamp(0.14f + 0.45f * (1.0f - u) + 0.12f * std::sin(v * 13.0f), 0.02f, 0.96f);
+                if (hdr) {
+                    auto* p = reinterpret_cast<__fp16*>(src.data() + size_t(y) * size_t(pitch) + size_t(x) * 8u);
+                    p[0] = __fp16(r * hdr_p.sdr_white_scale);
+                    p[1] = __fp16(g * hdr_p.sdr_white_scale);
+                    p[2] = __fp16(b * hdr_p.sdr_white_scale);
+                    p[3] = __fp16(1.0f);
+                } else {
+                    auto* p = src.data() + size_t(y) * size_t(pitch) + size_t(x) * 4u;
+                    p[0] = uint8_t(std::clamp(int(std::lround(b * 255.0f)), 0, 255));
+                    p[1] = uint8_t(std::clamp(int(std::lround(g * 255.0f)), 0, 255));
+                    p[2] = uint8_t(std::clamp(int(std::lround(r * 255.0f)), 0, 255));
+                    p[3] = 255u;
+                }
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd{src.data(), UINT(pitch), 0};
+        ComPtr<ID3D11Texture2D> tex;
+        hr_check(d3d11->CreateTexture2D(&td, &sd, &tex), "CreateTexture2D(vk_sync)");
+
+        LiveHybrid::MatchedTicket tk{};
+        Dx12Hybrid::Lease dummy_lease{};
+        if (!gpu.capture_matched_slot(tex.Get(), 1, 10.0, 0.0, nullptr, 0, tk))
+            throw std::runtime_error("capture_matched_slot(vk) failed");
+        gpu.await_matched_slot(tk, dummy_lease, model.engine.u_delta1, model.engine.u_next_hi, &pool);
+
+        double proxy_max_diff = 0.0, proxy_rms = 0.0;
+        if (foveate) {
+            std::vector<float> cpu_prx;
+            if (hdr) eng.downsample_proxy_rgba16f(src.data(), pitch, cpu_prx, hdr_p.inv_white_scale, pool);
+            else eng.downsample_proxy(src.data(), pitch, cpu_prx, pool);
+            double psq = 0.0;
+            for (size_t i = 0; i < cpu_prx.size(); ++i) {
+                const double d = std::fabs(double(cpu_prx[i]) - double(model.engine.u_delta1[i]));
+                proxy_max_diff = std::max(proxy_max_diff, d);
+                psq += d * d;
+            }
+            proxy_rms = std::sqrt(psq / double(std::max<size_t>(1, cpu_prx.size())));
+        }
+
+        double pack_ms = 0, qnn_ms = 0, dec_ms = 0, comp_ms = 0;
+        std::atomic<uint64_t> npu_calls{0};
+        model.engine.set_white_point_boost(1.35f);
+        model.engine.sync_wp_cfg = {1, 100};
+        bool fp16_written = false;
+        __fp16* fp16_dst = gpu.matched_slot_fp16_write_ptr(tk, true);
+        const int out_gidx = model.engine.run_unified_infer_sync(
+            eff_pidx, src.data(), W, H, pitch, 0.0f, pool,
+            pack_ms, qnn_ms, dec_ms, npu_calls,
+            nullptr, nullptr, nullptr, nullptr,
+            false, false, nullptr, hdr ? &hdr_p : nullptr, true, fp16_dst, &fp16_written);
+        if (fp16_written) gpu.commit_matched_slot_packed(tk);
+        else gpu.pack_matched_slot(tk, model.engine.unified_engines[size_t(out_gidx)]->slot(0).edit_grid,
+                                   model.engine.unified_engines[size_t(out_gidx)]->slot(0).proxy, true);
+
+        const float scale = 1.35f;
+        gpu.draw_matched_slot(nullptr, tk, scale, true, true, nullptr, 1, false, 0, 0, 0);
+        if (!vk->present(nullptr, {}, {}, nullptr, false))
+            throw std::runtime_error("vk->present(vk_sync) failed");
+        const void* vk_out = vk->checked_output();
+        if (!vk_out) throw std::runtime_error("vk->checked_output null");
+
+        std::vector<uint8_t> cpu_out(size_t(H) * size_t(pitch));
+        overlay_extras::OverlayPostView pv{};
+        pv.hud_guard = true;
+        pv.surface_lock = 1;
+        model.engine.compose_unified_sync(out_gidx, src.data(), pitch, cpu_out.data(), pitch,
+                                          255.0f, 1.35f, true, pool, comp_ms, 0, &pv, hdr ? &hdr_p : nullptr);
+
+        double sq = 0.0, max_err = 0.0, eff_sq = 0.0;
+        size_t cnt = 0;
+        if (hdr) {
+            const auto* vp = static_cast<const __fp16*>(vk_out);
+            const auto* cp = reinterpret_cast<const __fp16*>(cpu_out.data());
+            const auto* sp = reinterpret_cast<const __fp16*>(src.data());
+            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
+                for (int c = 0; c < 3; ++c) {
+                    const double a = double(float(vp[i + c])) * double(hdr_p.inv_white_scale);
+                    const double b = double(float(cp[i + c])) * double(hdr_p.inv_white_scale);
+                    const double s = double(float(sp[i + c])) * double(hdr_p.inv_white_scale);
+                    const double d = std::fabs(a - b);
+                    sq += d * d;
+                    max_err = std::max(max_err, d);
+                    eff_sq += (b - s) * (b - s);
+                    ++cnt;
+                }
+            }
+        } else {
+            const auto* vp = static_cast<const uint8_t*>(vk_out);
+            const auto* cp = cpu_out.data();
+            const auto* sp = src.data();
+            for (size_t i = 0; i < size_t(W) * size_t(H) * 4u; i += 4u) {
+                for (int c = 0; c < 3; ++c) {
+                    const double a = double(vp[i + c]) / 255.0;
+                    const double b = double(cp[i + c]) / 255.0;
+                    const double s = double(sp[i + c]) / 255.0;
+                    const double d = std::fabs(a - b);
+                    sq += d * d;
+                    max_err = std::max(max_err, d);
+                    eff_sq += (b - s) * (b - s);
+                    ++cnt;
+                }
+            }
+        }
+        const double rms = std::sqrt(sq / double(std::max<size_t>(1, cnt)));
+        const double eff_rms = std::sqrt(eff_sq / double(std::max<size_t>(1, cnt)));
+        const bool ok = (rms < (hdr ? 0.0025 : 0.004)) && (max_err < 0.025) && (eff_rms > 0.005) &&
+                        (!foveate || (proxy_max_diff < 0.01 && proxy_rms < 0.001));
+        return Json{
+            {"case", name}, {"hdr", hdr}, {"foveate", foveate}, {"preset", pr.id},
+            {"grid", std::to_string(gw) + "x" + std::to_string(gh)},
+            {"qnn_ms", qnn_ms}, {"rms", rms}, {"max_err", max_err},
+            {"effect_rms", eff_rms}, {"proxy_max_diff", proxy_max_diff}, {"proxy_rms", proxy_rms}, {"passed", ok}
+        };
+    };
+
+    Json cases = Json::array();
+    cases.push_back(run_case("hdr_uniform", p384, true, false));
+    cases.push_back(run_case("sdr_uniform", p384, false, false));
+    cases.push_back(run_case("hdr_foveated_512_to_384", p512, true, true));
+    DestroyWindow(hw);
+
+    bool all_ok = true;
+    for (const auto& c : cases) all_ok = all_ok && c.value("passed", false);
+    Json rep = {{"passed", all_ok}, {"cases", cases}};
+    if (!out_json.empty()) {
+        if (out_json.has_parent_path()) fs::create_directories(out_json.parent_path());
+        std::ofstream f(out_json);
+        f << rep.dump(2) << "\n";
+    }
+    std::cout << rep.dump(2) << "\n";
+    return all_ok ? 0 : 1;
+#endif
+}
+
 } // namespace
 
 // Direct double-click startup. Resolve from the executable, even when a
@@ -23352,9 +23624,9 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=false, verify_sync_overlap=false;
-    bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false;
+    bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false, verify_vk_sync=false;
     bool sync_thermal_action=true;
-    fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out;
+    fs::path verify_sync_overlap_out, verify_sync_selfcheck_out, verify_sync_sdr_out, verify_vk_selfcheck_out, verify_vk_sync_out;
     int dx12_area_proxy_override = -1, framewarp_override = -1;
     bool identity_align_skip = false, slack_eco = false;
     double align_cap_ms = 3.8;
@@ -23749,6 +24021,10 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--verify-vk-selfcheck") {
                 verify_vk_selfcheck = true;
                 if (i + 1 < argc && argv[i + 1][0] != L'-') verify_vk_selfcheck_out = fs::path(argv[++i]);
+            }
+            else if (arg == L"--verify-vk-sync") {
+                verify_vk_sync = true;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') verify_vk_sync_out = fs::path(argv[++i]);
             }
             else if (arg == L"--no-sync-frame-gen") sync_frame_gen=false;
             else if (arg == L"--effect-prediction") predict_effect=true;
@@ -24268,6 +24544,11 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (verify_vk_selfcheck) {
             return run_verify_vk_selfcheck(hexagon_dir.empty() ? tray_default_bundle() : hexagon_dir, verify_vk_selfcheck_out);
+        }
+        if (verify_vk_sync) {
+            const auto bd = hexagon_dir.empty() ? tray_default_bundle() : hexagon_dir;
+            if (bd.empty()) throw std::runtime_error("Required: --config <hexagon_worker_dir> for --verify-vk-sync");
+            return run_verify_vk_sync(bd, verify_vk_sync_out);
         }
         if (stress_family_switches > 0) {
             if (hexagon_dir.empty()) hexagon_dir = tray_default_bundle();
@@ -25324,15 +25605,18 @@ int wmain(int argc, wchar_t** argv) {
                         if (!reason.empty()) return reason;
                         return std::string("Vulkan failed   ·   select Vulkan again to retry.");
                     }
-                    if (st.sync_mode.load(std::memory_order_relaxed))
-                        return std::string("Vulkan 1.4 Apex requires Async mode   ·   using Sync fallback.");
-                    if (st.vk_active.load(std::memory_order_relaxed))
+                    if (st.vk_active.load(std::memory_order_relaxed)) {
+                        if (st.sync_mode.load(std::memory_order_relaxed))
+                            return std::string("Vulkan 1.4 Apex Matched Sync active   ·   QCOM Box + Resident Guide + FIFO_LATEST_READY.");
                         return st.vk_ion_active.load(std::memory_order_relaxed)
                             ? std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Zero-Copy ION.")
                             : std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + FIFO_LATEST_READY.");
+                    }
                     auto why=st.hybrid_blocker.load();
                     if (why) return std::string("Vulkan unavailable   ·   ")+why;
-                    return std::string("Vulkan 1.4 Apex   ·   waiting for eligible Async window.");
+                    return st.sync_mode.load(std::memory_order_relaxed)
+                        ? std::string("Vulkan 1.4 Apex   ·   waiting for eligible Sync window.")
+                        : std::string("Vulkan 1.4 Apex   ·   waiting for eligible Async window.");
                 }
                 if (st.overlap_recovery_enabled.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -25356,7 +25640,8 @@ int wmain(int argc, wchar_t** argv) {
                 if (!st.enabled || !st.should_capture || !st.dcomp_ready)
                     return std::string("Waiting for picture");
                 std::string active=st.vk_active
-                    ?(st.vk_ion_active.load(std::memory_order_relaxed) ? "Vulkan 1.4 Apex  ION  " : "Vulkan 1.4 Apex  ")
+                    ?(st.sync_mode ? "Vulkan 1.4 Matched Sync  "
+                                   : (st.vk_ion_active.load(std::memory_order_relaxed) ? "Vulkan 1.4 Apex  ION  " : "Vulkan 1.4 Apex  "))
                     :st.overlap_active?"DX12 Overlap  ":st.dx12_active?(st.sync_mode?"DX12 Matched Sync  ":"DX12  "):"DX11  ";
                 active+=hexen::active_output(st.hybrid_active,st.opaque_active);
                 if (st.sync_mode && st.sync_frame_gen) active+="   Frame gen";

@@ -191,7 +191,20 @@ static void check_matched_sync_blocker() {
         assert(matched_sync_blocker(g) == nullptr);
     }
     check_blocked([](MatchedSyncGate& g) { g.dx12_failed = true; }, "DX12 failed");
-    check_blocked([](MatchedSyncGate& g) { g.output = Output::Dx11; }, "Auto or DX12");
+    check_blocked([](MatchedSyncGate& g) { g.output = Output::Dx11; }, "Auto, DX12 or Vulkan");
+    check_blocked([](MatchedSyncGate& g) { g.output = Output::Vulkan; g.vk_available = false; }, "Vulkan 1.4 Apex unavailable");
+    check_blocked([](MatchedSyncGate& g) { g.output = Output::Vulkan; g.vk_available = true; g.vk_failed = true; }, "Vulkan failed");
+    {
+        MatchedSyncGate g = eligible();
+        g.output = Output::Vulkan;
+        g.vk_available = true;
+        g.tested_hardware = false;
+        g.dx12_failed = true;
+        assert(matched_sync_blocker(g) == nullptr);
+        g.hdr = false;
+        g.allow_sdr = true;
+        assert(matched_sync_blocker(g) == nullptr);
+    }
     check_blocked([](MatchedSyncGate& g) { g.sync_frame_gen = true; }, "Frame Gen");
     check_blocked([](MatchedSyncGate& g) { g.target_window = false; }, "Window WGC");
     check_blocked([](MatchedSyncGate& g) { g.hdr = false; }, "Windows HDR");

@@ -927,6 +927,28 @@ struct LiveHybrid {
     bool capture_matched_slot(ID3D11Texture2D* input, uint64_t id, double stamp, double capture_lead,
                               Dx12Hybrid::Lease* lease, UINT in_use_mask, MatchedTicket& out) {
         out = {};
+        if (vk) {
+            if (!id) throw std::runtime_error("Matched capture needs source id");
+            vk->inputWhite = white;
+            const int slot_idx = vk->capture(input, cx, cy, nullptr, {});
+            if (slot_idx < 0) {
+                ++stats.vk_busy;
+                return false;
+            }
+            vk_slot = slot_idx;
+            ring[slot_idx].stamp = 0;
+            ring[slot_idx].motion_stamp = 0.0;
+            out.slot = slot_idx;
+            out.source_id = id;
+            out.proxy_fence = uint64_t(slot_idx + 1);
+            out.stamp = stamp;
+            out.lead = capture_lead;
+            out.packed = false;
+            sampled_at = stamp;
+            dx_lead = capture_lead;
+            if (!vk->direct) ++stats.copies;
+            return true;
+        }
         if (!dx || !dx->split_proxy || !id) throw std::runtime_error("Matched capture needs split DX12 proxy");
         if (!dx->begin(input, cx, cy, lease, 0, 0, in_use_mask)) {
             ++stats.dx12_pressure;
@@ -1002,6 +1024,24 @@ struct LiveHybrid {
 
     void await_matched_slot(const MatchedTicket& tk, const Dx12Hybrid::Lease& lease,
                             std::vector<float>& low_out, std::vector<float>& high_out) {
+        if (vk) {
+            void* mapped = vk->await_proxy(tk.slot, 500);
+            if (!mapped) throw std::runtime_error("Vulkan matched proxy timed out");
+            const size_t pitch = size_t(compact_w) * 8u;
+            if (has_first()) {
+                low_out.resize(size_t(grid1_w) * grid1_h * 3);
+                unpack_matched_rows(mapped, pitch, grid1_w, 0, grid1_h, low_out.data());
+            }
+            auto& output = has_first() ? high_out : low_out;
+            output.resize(size_t(grid2_w) * grid2_h * 3);
+            unpack_matched_rows(static_cast<const BYTE*>(mapped) + size_t(grid1_h) * pitch,
+                                pitch, grid2_w, 0, grid2_h, output.data());
+            matched_fence = tk.proxy_fence;
+            matched_source = tk.source_id;
+            last = tk.stamp;
+            ++stats.mapped;
+            return;
+        }
         const auto& slot = prepare_matched_slot(tk, lease);
         if (has_first()) {
             low_out.resize(size_t(grid1_w) * grid1_h * 3);
@@ -1021,6 +1061,36 @@ struct LiveHybrid {
                                     size_t(grid2_w) * size_t(grid2_h);
         if (!pool || pool->size() <= 1 || total_pixels < 220000) {
             await_matched_slot(tk, lease, low_out, high_out);
+            return;
+        }
+        if (vk) {
+            void* mapped = vk->await_proxy(tk.slot, 500);
+            if (!mapped) throw std::runtime_error("Vulkan matched proxy timed out");
+            const size_t pitch = size_t(compact_w) * 8u;
+            const bool first_grid = has_first();
+            if (first_grid) low_out.resize(size_t(grid1_w) * grid1_h * 3);
+            auto& output = first_grid ? high_out : low_out;
+            output.resize(size_t(grid2_w) * grid2_h * 3);
+            const BYTE* base2 = static_cast<const BYTE*>(mapped) + size_t(grid1_h) * pitch;
+            const int total_h = (first_grid ? grid1_h : 0) + grid2_h;
+            pool->parallel_for([&](int band, int bands) {
+                const int gy0 = (total_h * band) / bands;
+                const int gy1 = (total_h * (band + 1)) / bands;
+                if (first_grid) {
+                    const int lo0 = gy0;
+                    const int lo1 = std::min(gy1, grid1_h);
+                    if (lo0 < lo1) unpack_matched_rows(mapped, pitch, grid1_w, lo0, lo1, low_out.data());
+                    const int hi0 = std::max(0, gy0 - grid1_h);
+                    const int hi1 = gy1 - grid1_h;
+                    if (hi0 < hi1) unpack_matched_rows(base2, pitch, grid2_w, hi0, hi1, high_out.data());
+                } else {
+                    unpack_matched_rows(base2, pitch, grid2_w, gy0, gy1, output.data());
+                }
+            });
+            matched_fence = tk.proxy_fence;
+            matched_source = tk.source_id;
+            last = tk.stamp;
+            ++stats.mapped;
             return;
         }
         const auto& slot = prepare_matched_slot(tk, lease);
@@ -1047,7 +1117,13 @@ struct LiveHybrid {
         finish_matched_slot(tk, slot);
     }
 
-    __fp16* matched_slot_fp16_write_ptr(const MatchedTicket& tk, bool upload) const {
+    __fp16* matched_slot_fp16_write_ptr(const MatchedTicket& tk, bool upload) {
+        if (vk) {
+            if (tk.slot < 0 || tk.slot >= 3 || !tk.source_id) return nullptr;
+            const size_t need = size_t(grid2_w) * size_t(grid2_h) * 4u;
+            if (edit.data.size() != need) edit.data.resize(need);
+            return edit.data.data();
+        }
         if (!upload || !dx || !dx->resident_guide || dx->grid_ring ||
             dx->grid_pitch != UINT(grid2_w) * 8u ||
             tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
@@ -1057,6 +1133,14 @@ struct LiveHybrid {
     }
 
     void commit_matched_slot_packed(MatchedTicket& tk) {
+        if (vk) {
+            if (tk.slot < 0 || tk.slot >= 3 || !tk.source_id)
+                throw std::runtime_error("Missing Vulkan matched upload slot");
+            tk.packed = true;
+            packed_upload = false;
+            packed_source = tk.source_id;
+            return;
+        }
         if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
             dx->ring[tk.slot].proxy != tk.proxy_fence || !dx->ring[tk.slot].write)
             throw std::runtime_error("Missing matched upload slot");
@@ -1068,6 +1152,40 @@ struct LiveHybrid {
     void pack_matched_slot(MatchedTicket& tk, const std::vector<float>& rgb, const std::vector<float>& proxy_rgb,
                            bool upload, overlay_extras::ImageTuning image = {}) {
         const size_t cells = size_t(grid2_w) * grid2_h;
+        if (vk) {
+            if (rgb.size() != cells * 3 || proxy_rgb.size() != cells * 3 || tk.slot < 0 || tk.slot >= 3 || !tk.source_id)
+                throw std::runtime_error("Wrong Vulkan matched correction size");
+            if (edit.data.size() != 4 * cells) edit.data.resize(4 * cells);
+            auto* e = edit.data.data();
+            const bool tuned = image.active();
+            if (tuned) {
+                tune_scratch.resize(size_t(grid2_w) * 4u + 32u);
+                for (int y = 0; y < grid2_h; ++y) {
+                    const float* g_row = proxy_rgb.data() + size_t(y) * size_t(grid2_w) * 3u;
+                    universal_teacher::UniversalTeacherEngine::tune_edit_row(
+                        rgb.data(), g_row, nullptr, grid2_w, grid2_h, y, image, tune_scratch.data());
+                    const float* e_row = tune_scratch.data();
+                    __fp16* dst_row = e + size_t(y) * size_t(grid2_w) * 4u;
+                    for (int x = 0; x < grid2_w; x += 4) {
+                        const auto v = vld3q_f32(e_row + 3 * x);
+                        float16x4x4_t out{};
+                        for (int c = 0; c < 3; c++) out.val[c] = vcvt_f16_f32(v.val[c]);
+                        vst4_f16(dst_row + 4 * x, out);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < cells; i += 4) {
+                    const auto v = vld3q_f32(rgb.data() + 3 * i);
+                    float16x4x4_t out{};
+                    for (int c = 0; c < 3; c++) out.val[c] = vcvt_f16_f32(v.val[c]);
+                    vst4_f16(e + 4 * i, out);
+                }
+            }
+            tk.packed = true;
+            packed_upload = false;
+            packed_source = tk.source_id;
+            return;
+        }
         if (rgb.size() != cells * 3 || proxy_rgb.size() != cells * 3 ||
             ((!dx || !dx->resident_guide) && (edit.data.size() != 4 * cells || guide.data.size() != 4 * cells)))
             throw std::runtime_error("Wrong matched correction size");
@@ -1130,6 +1248,23 @@ struct LiveHybrid {
                            bool corrected, ID3D12Resource* offscreen_rt = nullptr,
                            int lock_mode = 0, bool continuous = false,
                            int split_x = 0, int split_mode = 0, int xray_mode = 0) {
+        if (vk) {
+            if (tk.slot < 0 || tk.slot >= 3 || !tk.source_id || (corrected && !tk.packed))
+                throw std::runtime_error("Stale Vulkan matched correction");
+            const int xray_bits = (std::clamp(xray_mode, 0, 2) & 3) << 6;
+            const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0) | ((hud && legacy_hud) ? 32 : 0) | xray_bits | 256;
+            AsyncVk::Frame f{width, height, width, height, corrected ? 7 : 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1,
+                             0.0f, 0.0f, scale, 1.0f, 0, 0, lock_mode, reg,
+                             grid1_w, grid1_h, grid2_w, grid2_h, split_x, split_mode, {0, 0}};
+            vk->render(f, nullptr, corrected ? edit.data.data() : nullptr, corrected ? ++grid_version : 0);
+            if (!corrected) ++stats.unedited;
+            ++stats.resident_draws;
+            matched_source = packed_source = 0;
+            ++stats.submitted;
+            ++stats.frames;
+            ++stats.vk_frames;
+            return;
+        }
         if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
             dx->ring[tk.slot].proxy != tk.proxy_fence || (corrected && dx->resident_guide && !tk.packed))
             throw std::runtime_error("Stale matched correction");

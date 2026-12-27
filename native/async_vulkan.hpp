@@ -118,6 +118,7 @@ struct AsyncVk {
     using MakeGrid=std::function<void(ID3D11RenderTargetView*,ID3D11Texture2D*)>;
     virtual int capture(ID3D11Texture2D*,int,int,const ReferenceSlots* reference,const MakeGrid& makeGrid)=0;
     virtual void* completed(int slot)=0;
+    virtual void* await_proxy(int /*slot*/, uint64_t /*timeout_ms*/ = 500) { return nullptr; }
     // Render thread only, after capture() verified the slot's retirement.
     struct Grids { void* guide; void* edit; };
     virtual Grids pack_target(uint64_t version,Grids scratch)=0;

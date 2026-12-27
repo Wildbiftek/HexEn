@@ -1249,30 +1249,36 @@ struct ApexRenderer final : AsyncVk {
             vkCmdPipelineBarrier2(cmd, &hdep);
         }
 
-        // If host_image_copy is not active, copy staged guide/edit into tiled images
-        if (!(caps.host_image_copy && cfg.use_host_image_copy) && pendingGuide && pendingEdit && pendingVersion != s.uploadedVersion) {
-            std::memcpy(s.gridStage.mapped, pendingGuide, gridBytes);
+        // If host_image_copy is not active, copy staged guide/edit into tiled images (edit-only when resident guide!)
+        if (!(caps.host_image_copy && cfg.use_host_image_copy) && pendingEdit && pendingVersion != s.uploadedVersion) {
+            const bool copyGuide = (pendingGuide != nullptr);
+            if (copyGuide) std::memcpy(s.gridStage.mapped, pendingGuide, gridBytes);
             std::memcpy(static_cast<uint8_t*>(s.gridStage.mapped) + gridBytes, pendingEdit, gridBytes);
             VkImageMemoryBarrier2 tb[2]{};
-            for (int k = 0; k < 2; ++k) {
-                auto& gimg = (k == 0) ? s.guideImg : s.editImg;
-                tb[k] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-                tb[k].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-                tb[k].dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-                tb[k].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                tb[k].oldLayout = gimg.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
-                tb[k].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                tb[k].image = gimg.image;
-                tb[k].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            uint32_t tbc = 0;
+            auto pushInit = [&](ImageObj& gimg) {
+                tb[tbc] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                tb[tbc].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+                tb[tbc].dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                tb[tbc].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                tb[tbc].oldLayout = gimg.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                tb[tbc].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                tb[tbc].image = gimg.image;
+                tb[tbc].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 gimg.initialized = true;
-            }
+                ++tbc;
+            };
+            if (copyGuide) pushInit(s.guideImg);
+            pushInit(s.editImg);
             VkDependencyInfo tdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            tdep.imageMemoryBarrierCount = 2; tdep.pImageMemoryBarriers = tb;
+            tdep.imageMemoryBarrierCount = tbc; tdep.pImageMemoryBarriers = tb;
             vkCmdPipelineBarrier2(cmd, &tdep);
             VkBufferImageCopy reg{};
             reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             reg.imageExtent = {grid2W, grid2H, 1};
-            vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.guideImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+            if (copyGuide) {
+                vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.guideImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+            }
             reg.bufferOffset = gridBytes;
             vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.editImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
             VkMemoryBarrier2 postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1284,6 +1290,33 @@ struct ApexRenderer final : AsyncVk {
             pdep.memoryBarrierCount = 1; pdep.pMemoryBarriers = &postCopy;
             vkCmdPipelineBarrier2(cmd, &pdep);
             s.uploadedVersion = pendingVersion;
+        }
+        // Ensure any bound sampled image that was skipped (e.g. resident-guide Sync or passthrough) is in GENERAL layout.
+        {
+            VkImageMemoryBarrier2 initBars[3]{};
+            uint32_t ibc = 0;
+            auto ensureGen = [&](ImageObj& im) {
+                if (im.initialized || !im.image) return;
+                initBars[ibc] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                initBars[ibc].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+                initBars[ibc].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                initBars[ibc].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                initBars[ibc].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                initBars[ibc].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                initBars[ibc].image = im.image;
+                initBars[ibc].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                im.initialized = true;
+                ++ibc;
+            };
+            ensureGen(s.guideImg);
+            ensureGen(s.editImg);
+            if (!s.hasFlowTs) ensureGen(s.flowImg);
+            if (ibc > 0) {
+                VkDependencyInfo idep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                idep.imageMemoryBarrierCount = ibc;
+                idep.pImageMemoryBarriers = initBars;
+                vkCmdPipelineBarrier2(cmd, &idep);
+            }
         }
 
         // Residual motion refinement pass (16x16 tiles) -> writes directly into GMEM flowImg!
@@ -2688,6 +2721,28 @@ struct ApexRenderer final : AsyncVk {
         return s.umaProxy.mapped;
     }
 
+    void* await_proxy(int slotIdx, uint64_t timeout_ms = 500) override {
+        if (slotIdx < 0 || slotIdx >= 3) return nullptr;
+        auto& s = slots[slotIdx];
+        if (!s.proxyTicket) return nullptr;
+        uint64_t val = 0;
+        if (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) != VK_SUCCESS) return nullptr;
+        if (val < s.proxyTicket) {
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &s.proxyTicket};
+            const uint64_t ns = std::max<uint64_t>(1ull, timeout_ms) * 1000000ull;
+            VkResult wr = vkWaitSemaphores(dev, &wi, ns);
+            if (wr == VK_ERROR_DEVICE_LOST) {
+                throw std::runtime_error("vkWaitSemaphores(await_proxy) failed (VK_ERROR_DEVICE_LOST)");
+            }
+            if (wr != VK_SUCCESS) return nullptr;
+        }
+        invalidateHostReads(s.umaProxy);
+        if (s.ionSlot >= 0 && s.ionSlot < ionSlotCount) {
+            invalidateHostReads(ionOutBufs[size_t(s.ionSlot)]);
+        }
+        return s.umaProxy.mapped;
+    }
+
     Grids pack_target(uint64_t, Grids scratchGrids) override {
         return scratchGrids;
     }
@@ -2805,12 +2860,12 @@ struct ApexRenderer final : AsyncVk {
         // Allow late selection of the freshest NPU correction right after WSI admission!
         if (select) select();
 
-        // Direct Vulkan 1.4 Host Image Copy (vkCopyMemoryToImage) for tiled guide & edit (zero staging!)
+        // Direct Vulkan 1.4 Host Image Copy (vkCopyMemoryToImage) for tiled guide & edit (edit-only when resident guide!)
         s.uploadCpuMs = 0.0;
         bool hostGridsUpdated = false;
-        if (caps.host_image_copy && cfg.use_host_image_copy && pendingGuide && pendingEdit && pendingVersion != s.uploadedVersion) {
+        if (caps.host_image_copy && cfg.use_host_image_copy && pendingEdit && pendingVersion != s.uploadedVersion) {
             const double tu0 = nowMs();
-            uploadGridHost(s.guideImg, pendingGuide);
+            if (pendingGuide) uploadGridHost(s.guideImg, pendingGuide);
             uploadGridHost(s.editImg, pendingEdit);
             s.uploadCpuMs = nowMs() - tu0;
             s.uploadedVersion = pendingVersion;

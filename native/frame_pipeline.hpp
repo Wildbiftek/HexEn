@@ -193,6 +193,8 @@ struct MatchedSyncGate {
     bool selfcheck_checked = false;
     bool selfcheck_passed = false;
     bool dx12_failed = false;
+    bool vk_available = false;
+    bool vk_failed = false;
     Output output = Output::Auto;
     bool enabled = true;
     bool sync_frame_gen = false;
@@ -221,20 +223,28 @@ inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
         return "Effect is off";
     if (!g.sync_player)
         return "Matched Sync disabled for this session";
-    if (!g.tested_hardware) {
-        if (g.selfcheck_enabled) {
-            if (g.selfcheck_checked && !g.selfcheck_passed)
-                return "Matched Sync self-check failed on this GPU/driver";
-            if (!g.selfcheck_passed)
-                return "Matched Sync needs Adreno X2-90 + Hexagon V81 self-check";
-        } else {
-            return "Matched Sync needs tested Adreno X2-90 driver 32.0.187.1 with Hexagon V81";
+    const bool wants_vk = (g.output == Output::Vulkan);
+    if (wants_vk) {
+        if (!g.vk_available)
+            return "Vulkan 1.4 Apex unavailable on this GPU/driver";
+        if (g.vk_failed)
+            return "Vulkan failed; using CPU Sync (or reset renderer)";
+    } else {
+        if (!g.tested_hardware) {
+            if (g.selfcheck_enabled) {
+                if (g.selfcheck_checked && !g.selfcheck_passed)
+                    return "Matched Sync self-check failed on this GPU/driver";
+                if (!g.selfcheck_passed)
+                    return "Matched Sync needs Adreno X2-90 + Hexagon V81 self-check";
+            } else {
+                return "Matched Sync needs tested Adreno X2-90 driver 32.0.187.1 with Hexagon V81";
+            }
         }
+        if (g.dx12_failed)
+            return "DX12 failed; using CPU Sync (or reset renderer)";
+        if (g.output != Output::Auto && g.output != Output::Dx12)
+            return "Matched Sync needs Auto, DX12 or Vulkan output";
     }
-    if (g.dx12_failed)
-        return "DX12 failed; using CPU Sync (or reset renderer)";
-    if (g.output != Output::Auto && g.output != Output::Dx12)
-        return "Matched Sync needs Auto or DX12 output";
     if (g.sync_frame_gen)
         return "turn off Sync Frame Gen for Matched Sync";
     if (!g.target_window)

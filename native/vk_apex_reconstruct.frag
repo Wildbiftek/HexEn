@@ -258,10 +258,13 @@ void main() {
     float16_t visible = 0.0hf;
 
     // 4-tap Joint Bilateral Upsample in native FP16 registers (2x Adreno ALU rate).
+    bool residentGuide = (pc.regional & 256) != 0;
     [[unroll]] for (int k = 0; k < 4; ++k) {
         ivec2 q = ivec2(k & 1, k >> 1);
         ivec2 uv = min(start + q, grid - 1);
-        f16vec4 saved = f16vec4(texelFetch(tiledGuide, uv, 0));
+        f16vec4 saved = residentGuide
+            ? f16vec4(texelFetch(compactImg, ivec2(uv.x, uv.y + yOff), 0).rgb, 1.0hf)
+            : f16vec4(texelFetch(tiledGuide, uv, 0));
         f16vec3 diff = (nativeP16 - saved.rgb) * 7.4161985hf;
         float16_t pmax = max(max(max(nativeP16.x, nativeP16.y), nativeP16.z),
                              max(max(saved.x, saved.y), saved.z));
@@ -323,7 +326,9 @@ void main() {
                     : ivec2(((ak & 1) != 0) ? awide.x : -awide.x, ((ak & 2) != 0) ? awide.y : -awide.y);
                 ivec2 auv = clamp(start + aoff, ivec2(0), grid - 1);
                 f16vec3 ae = f16vec3(texelFetch(tiledEdit, auv, 0).rgb);
-                f16vec4 ag = f16vec4(texelFetch(tiledGuide, auv, 0));
+                f16vec4 ag = residentGuide
+                    ? f16vec4(texelFetch(compactImg, ivec2(auv.x, auv.y + yOff), 0).rgb, 1.0hf)
+                    : f16vec4(texelFetch(tiledGuide, auv, 0));
                 ambSum += ae;
                 if ((pc.regional & 16) == 0 && ag.a > 0.5hf) {
                     f16vec3 dcol = abs(nativeP16 - ag.rgb);
