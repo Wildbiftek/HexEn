@@ -220,19 +220,21 @@ def dxgi_stats(ticks, game_path, pid, hz, start, end):
 
 def build_surface_player():
     """Keep both optional SDKs and the experimental executable outside the release build."""
-    from scripts.async_vulkan import COMPILER, OUT, ROOT, discover_vulkan_include, overlay, shaders
+    from scripts.async_vulkan import COMPILER, ROOT, apex_shaders, discover_vulkan_include, overlay
     from scripts.composition_lab import SDK
     headers=discover_vulkan_include()
     if not headers or not all((SDK/f).is_file() for f in ("Presentation.h","PresentationTypes.h")):
         raise RuntimeError("Install the Vulkan and composition lab headers first")
-    shaders()
+    spv_dir = overlay.OUT_DIR / "vk_apex_spv"
+    spv_dir.mkdir(parents=True, exist_ok=True)
+    apex_shaders(spv_dir)
     directory=ROOT/"results"/"sync-surface"
     directory.mkdir(parents=True,exist_ok=True)
     args=overlay.overlay_compile_command(COMPILER,ROOT/"native/universal_hexagon_overlay.cpp",
                                          directory/"surface.exe")
-    args.insert(args.index("-o"),str(ROOT/"native/async_vulkan.cpp"))
-    subprocess.run(args+["-DHEXEN_SCANOUT_LAB","-DHEXEN_ASYNC_VK","-DUNICODE","-D_UNICODE",
-                         "-I"+str(SDK),"-I"+str(headers),"-I"+str(OUT)],check=True,timeout=300)
+    args.insert(args.index("-o"),str(ROOT/"native/vulkan_apex.cpp"))
+    subprocess.run(args+["-DHEXEN_SCANOUT_LAB","-DHEXEN_ASYNC_VK","-DHEXEN_VK_APEX","-DUNICODE","-D_UNICODE",
+                         "-I"+str(SDK),"-I"+str(headers),"-I"+str(spv_dir)],check=True,timeout=300)
 
 
 def surface_clock():

@@ -126,8 +126,6 @@ using Json = nlohmann::json;
 #include "hdr_pipeline.hpp"
 #include "returnal_fast_pool.hpp"
 #include "sync_midpoint.hpp"
-#include "universal_v7_engine.hpp"
-#include "universal_v8_engine.hpp"
 #include "universal_teacher_engine.hpp"
 #include "unified_overlay_panel.hpp"
 #include "overlay_extras.hpp"
@@ -1848,8 +1846,6 @@ struct FramePower {
 struct AnyStudentEngine {
     neural::Sequence recurrence;
     HexagonSession& hex;
-    std::unique_ptr<universal_overlay::UniversalEngine> v7;
-    std::unique_ptr<universal_v8::UniversalV8Engine> v8;
     std::unique_ptr<universal_teacher::UniversalTeacherEngine> teacher;
     std::vector<std::unique_ptr<universal_teacher::UniversalTeacherEngine>> unified_engines;
     std::unique_ptr<universal_teacher::UniversalTeacherEngine> ref4k_canvas;
@@ -1938,10 +1934,8 @@ struct AnyStudentEngine {
             }
         } else if (hex.is_teacher) {
             teacher = std::make_unique<universal_teacher::UniversalTeacherEngine>(hex.model_dir);
-        } else if (hex.is_v8) {
-            v8 = std::make_unique<universal_v8::UniversalV8Engine>();
         } else {
-            v7 = std::make_unique<universal_overlay::UniversalEngine>(hex.out_ch);
+            throw std::runtime_error("Legacy pre-teacher Student V6/V7/V8 bundles have been retired; use a unified Preset B or Preset A model bundle.");
         }
     }
 
@@ -1960,8 +1954,6 @@ struct AnyStudentEngine {
         if (hex.is_unified) {
             for (auto& e : unified_engines) e->configure(w, h);
         } else if (teacher) teacher->configure(w, h);
-        else if (v8) v8->configure(w, h);
-        else v7->configure(w, h);
     }
 
     int last_w = 0, last_h = 0;
@@ -2110,8 +2102,6 @@ struct AnyStudentEngine {
         if (hex.is_unified) {
             for (auto& e : unified_engines) e->reset_temporal();
         } else if (teacher) teacher->reset_temporal();
-        else if (v8) v8->reset_temporal();
-        else v7->reset_temporal();
     }
 
     void set_temporal_sigmoid_skip(bool v) {
@@ -2779,37 +2769,15 @@ struct AnyStudentEngine {
     }
 
     void pack_bgra_any(const std::uint8_t* src_bgra, int w, int h, int pitch,
-                       std::uint16_t* packed_u16, std::uint16_t* s2d_u16,
+                       std::uint16_t* packed_u16, std::uint16_t* /*s2d_u16*/,
                        returnal_fast::ThreadPool& pool) {
         if (teacher) teacher->pack_bgra_any(src_bgra, w, h, pitch, packed_u16, pool);
-        else if (v8) v8->pack_bgra_any(src_bgra, w, h, pitch, packed_u16, s2d_u16, pool);
-        else v7->pack_bgra_any(src_bgra, w, h, pitch, packed_u16, s2d_u16, pool);
     }
 
-    void decode_and_stabilize(const std::uint16_t* out_u16, float scale, int zp,
-                              const std::uint16_t* s2d_u16, float temporal_strength,
+    void decode_and_stabilize(const std::uint16_t* out_u16, float /*scale*/, int /*zp*/,
+                              const std::uint16_t* /*s2d_u16*/, float temporal_strength,
                               returnal_fast::ThreadPool& pool) {
         if (teacher) teacher->decode_and_stabilize(out_u16, temporal_strength, pool);
-        else if (v8) v8->decode_and_stabilize(out_u16, scale, zp, s2d_u16, temporal_strength, pool);
-        else v7->decode_and_stabilize(out_u16, scale, zp, s2d_u16, temporal_strength, pool);
-    }
-
-    void apply_non_teacher_post_view(const std::uint8_t* src_bgra, int src_pitch,
-                                     std::uint8_t* dst_bgra, int dst_pitch,
-                                     returnal_fast::ThreadPool& pool, int split_x,
-                                     const overlay_extras::OverlayPostView* post_view) const {
-        if (!post_view || last_w <= 0 || last_h <= 0) return;
-        if (!post_view->has_post_pass() && (split_x <= 0 || split_x >= last_w)) return;
-        pool.parallel_for([&](int band, int bands) {
-            const int y0 = (last_h * band) / bands;
-            const int y1 = (last_h * (band + 1)) / bands;
-            for (int y = y0; y < y1; ++y) {
-                post_view->apply_row_neon(y, last_w,
-                                          src_bgra + size_t(y) * size_t(src_pitch),
-                                          dst_bgra + size_t(y) * size_t(dst_pitch),
-                                          split_x);
-            }
-        });
     }
 
     void compose_fast(const std::uint8_t* src_bgra, int src_pitch,
@@ -2817,13 +2785,6 @@ struct AnyStudentEngine {
                       float strength_scale, float boost, returnal_fast::ThreadPool& pool, int split_x = 0,
                       const overlay_extras::OverlayPostView* post_view = nullptr) {
         if (teacher) teacher->compose_fast(src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, pool, split_x, post_view);
-        else if (v8) {
-            v8->compose_fast_768(src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, pool);
-            apply_non_teacher_post_view(src_bgra, src_pitch, dst_bgra, dst_pitch, pool, split_x, post_view);
-        } else {
-            v7->compose_fast_640(src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, pool);
-            apply_non_teacher_post_view(src_bgra, src_pitch, dst_bgra, dst_pitch, pool, split_x, post_view);
-        }
     }
 
     void compose_native_full(const std::uint8_t* src_bgra, int src_pitch,
@@ -2831,13 +2792,6 @@ struct AnyStudentEngine {
                              float strength_scale, float boost, returnal_fast::ThreadPool& pool, int split_x = 0,
                              const overlay_extras::OverlayPostView* post_view = nullptr) const {
         if (teacher) teacher->compose_native_full(src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, pool, split_x, post_view);
-        else if (v8) {
-            v8->compose_native_full(src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, pool);
-            apply_non_teacher_post_view(src_bgra, src_pitch, dst_bgra, dst_pitch, pool, split_x, post_view);
-        } else {
-            v7->compose_native_full(src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, pool);
-            apply_non_teacher_post_view(src_bgra, src_pitch, dst_bgra, dst_pitch, pool, split_x, post_view);
-        }
     }
 };
 
@@ -4216,7 +4170,6 @@ void discover_model_families(const fs::path& initial_dir,
             std::sort(mdirs.begin(), mdirs.end());
             for (const auto& mp : mdirs) try_add(mp);
         }
-        try_add(fs::path("results") / "student_v8_apex_worker_r3" / "hexagon", "Student V8");
     }
     const int init_i = try_add(initial_dir);
     out_active_idx = (init_i >= 0) ? init_i : 0;

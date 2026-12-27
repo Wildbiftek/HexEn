@@ -229,8 +229,6 @@ SOURCES = [
     NATIVE_DIR / "qnn_ion_shm.hpp",
     NATIVE_DIR / "qnn_partition.hpp",
     NATIVE_DIR / "qnn_dep_check.hpp",
-    NATIVE_DIR / "universal_v7_engine.hpp",
-    NATIVE_DIR / "universal_v8_engine.hpp",
     NATIVE_DIR / "universal_teacher_engine.hpp",
     NATIVE_DIR / "local_motion.hpp",
     NATIVE_DIR / "flow_steps.hpp",

@@ -802,7 +802,7 @@ void paint_dashboard(HDC screen) {
                 const auto req = hooks_.output ? hooks_.output() : O::Auto;
                 title("Graphics backend", "Active    " + out,
                       "Requested    " + std::string(hexen::output_name(req)));
-                for (auto renderer : {O::Auto, O::Dx12, O::Vulkan, O::Dx11, O::Compatible}) {
+                for (auto renderer : {O::Auto, O::Dx12, O::Vulkan, O::Compatible}) {
                     const bool vk_ok = !hooks_.can_vulkan || hooks_.can_vulkan();
                     bool ok =
                         renderer == O::Compatible ? true
@@ -814,7 +814,6 @@ void paint_dashboard(HDC screen) {
                            : renderer == O::Auto           ? "Recommended   ·   Overlap when eligible"
                            : renderer == O::Dx12           ? "Overlap   ·   SDR or HDR window"
                            : renderer == O::Vulkan         ? "Apex 1.4   ·   GMEM + Zero-Copy ION"
-                           : renderer == O::Dx11           ? "Hybrid on eligible windows"
                                                            : "CPU reconstruction   ·   Padded DX11",
                            req == renderer, K::Navigate, 0, [this, renderer] {
                                hooks_.set_renderer(renderer);
