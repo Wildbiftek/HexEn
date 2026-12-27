@@ -9761,6 +9761,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     std::fflush(stderr);
                 };
 
+                struct FovSyncKey {
+                    int w = 0, h = 0, sel = -1, passes = 1;
+                    bool sync = false;
+                    foveated::Settings cfg{};
+                    bool operator==(const FovSyncKey& o) const {
+                        return w == o.w && h == o.h && sel == o.sel && passes == o.passes &&
+                               sync == o.sync && cfg.same_geometry(o.cfg);
+                    }
+                } last_fov_sync{};
                 bool opaque_chain=false,dx12_chain=false;
                 auto ensure_swapchain_and_staging = [&](HWND ov_hwnd, int w, int h, bool want_hdr,
                                                         DXGI_FORMAT src_fmt, bool opaque, bool gpu_output) {
@@ -10558,7 +10567,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         return gpu && gpu->wake && gpu->wake_queue && pipe.started && hex.is_unified &&
                             hexen::wants_gpu(st.output.load()) && st.enabled && !st.sync_mode && !st.record_samples &&
                             gpu->generation==gen && gpu->family==loaded_family_idx &&
-                            requested_preset(false)==gpu->preset && !st.selftest_latch_still_frame &&
+                            ((engine.foveated_preset>=0 ? engine.foveated_preset : requested_preset(false))==gpu->preset) && !st.selftest_latch_still_frame &&
                             gen==st.target_generation.load() && st.should_capture && wgc.signal && !wgc.signal->closed.load();
                     };
                     auto prepare_proxy=[&](bool slot,Dx12Hybrid::Slot* scoring=nullptr) {
@@ -10567,7 +10576,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         stats.slot_wakes+=slot;
                         if (!proxy_eligible()) return;
                         const double start=slot ? now_ms() : 0;
-                        const auto& pair=hex.unified_presets[gpu->preset];
+                        const auto& pair=engine.working(gpu->preset);
                         const bool mixed_pair=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                         const int out_pidx=(pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
                         if (gpu->poll(mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
@@ -11493,12 +11502,43 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                   hex.unified_preset_tag=="preset-b"?1:-1;
                             const int sync_index=requested_preset(false);
                             const auto sync_focus=st.live_focus();
+                            const bool sync_mode_now = st.sync_mode.load(std::memory_order_relaxed);
+                            const int sync_passes_now = requested_passes(false);
+                            if (hex.is_unified) {
+                                if (engine.last_w != cw || engine.last_h != ch) {
+                                    pipe.flush();
+                                    engine.configure(cw, ch);
+                                    last_fov_sync = {};
+                                }
+                                const FovSyncKey want_fov{cw, ch, sync_index, sync_passes_now, sync_mode_now, sync_focus};
+                                if (!(want_fov == last_fov_sync)) {
+                                    if (engine.foveated_preset >= 0 ||
+                                        (sync_focus.enabled && (sync_mode_now || foveated::first_only(sync_focus.pair)))) {
+                                        pipe.flush();
+                                        engine.set_foveation(sync_index, sync_mode_now, sync_passes_now, sync_focus);
+                                        last_sync_out_gidx = -1;
+                                    }
+                                    {
+                                        std::lock_guard<std::mutex> lock(st.lock);
+                                        st.focus_width = cw;
+                                        st.focus_height = ch;
+                                        st.pair_grids = engine.working_label;
+                                        st.pair_center = engine.density_label;
+                                        st.protected_center = engine.protected_center();
+                                        st.pair_id = st.pair_grids.empty() ? "" : engine.working_pair.id;
+                                        st.pair_gop = st.pair_grids.empty() ? 0. : engine.working_pair.gop;
+                                        st.foveated_preset.store(engine.foveated_preset);
+                                    }
+                                    last_fov_sync = want_fov;
+                                }
+                            }
+                            const int eff_sync_index = (engine.foveated_preset >= 0) ? engine.foveated_preset : sync_index;
                             bool sync_preset_ok=false, sync_pure_ok=false, sync_grid_ok=false;
-                            if (hex.is_unified && hex.is_teacher && sync_index>=0 &&
-                                sync_index<int(hex.unified_presets.size()) &&
-                                !hex.unified_presets[size_t(sync_index)].is_tile_ref &&
-                                hex.unified_presets[size_t(sync_index)].pass1_idx>=0) {
-                                const auto& sp=hex.unified_presets[size_t(sync_index)];
+                            if (hex.is_unified && hex.is_teacher && eff_sync_index>=0 &&
+                                eff_sync_index<int(hex.unified_presets.size()) &&
+                                !engine.working(eff_sync_index).is_tile_ref &&
+                                engine.working(eff_sync_index).pass1_idx>=0) {
+                                const auto& sp=engine.working(eff_sync_index);
                                 const bool smp=sp.is_2x && sp.pass2_idx>=0 && sp.pass2_idx!=sp.pass1_idx;
                                 const int sop=(sp.is_2x && sp.pass2_idx>=0) ? sp.pass2_idx : sp.pass1_idx;
                                 if (sop>=0 && sop<int(engine.unified_engines.size()) &&
@@ -11518,7 +11558,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             bool selfcheck_checked_cur = false;
                             bool selfcheck_passed_cur = false;
-                            const bool post_extras_cur = sync_focus.enabled || sync_focus.preview || sync_focus.outline ||
+                            const bool post_extras_cur = sync_focus.preview || sync_focus.outline ||
                                 st.snapshot_requested.load() ||
                                 st.capture_first_post_resume_bgra.load() || st.record_samples.load() || latch_still_mode;
                             const bool history_active_cur = sync_family>=0 &&
@@ -11533,7 +11573,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 st.split_mode.load(std::memory_order_relaxed) != 5 &&
                                 !st.split_present && !st.present_mailbox && !post_extras_cur &&
                                 requested_passes(false) == 1 && sync_preset_ok && sync_pure_ok && sync_grid_ok) {
-                                const std::string sc_preset_id = hex.unified_presets[size_t(sync_index)].id;
+                                const std::string sc_preset_id = engine.working(eff_sync_index).id;
                                 {
                                     std::lock_guard<std::mutex> lk(st.lock);
                                     if (const auto* hit = st.selfcheck_cache.find(gpu_driver, selfcheck_build_id, sc_preset_id)) {
@@ -11636,6 +11676,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     out_fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
                                 const bool player_warp=st.framewarp_supported && st.framewarp_enabled &&
                                     use12 && overlap && direct_capture && !st.sync_mode && st.local_motion &&
+                                    !engine.focus_plan.active() &&
                                     st.active_rate()==hexen::Rate::Full && warp_fmt_ok &&
                                     cw>=320 && ch>=256 && g2_w>=160 && g2_h>=96 && (g1_h+g2_h)>=288;
                                 st.framewarp_configured=player_warp;
@@ -11943,10 +11984,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         dx12_chain = false;
                                         st.live_hdr_active = vk_want_hdr;
                                         pipe.reset_ion_ring(-1);
-                                        const int vk_pidx = requested_preset(false);
+                                        const int vk_pidx = (engine.foveated_preset >= 0) ? engine.foveated_preset : requested_preset(false);
                                         if (st.vk_ion_lift && hex.is_unified && vk_pidx >= 0 &&
                                             vk_pidx < int(hex.unified_presets.size())) {
-                                            const int lift_gidx = hex.unified_presets[size_t(vk_pidx)].pass1_idx;
+                                            const int lift_gidx = engine.working(vk_pidx).pass1_idx;
                                             auto& lift_e = *engine.unified_engines[size_t(lift_gidx)];
                                             if (lift_e.is_pure() && hex.ensure_ion_in_ring(lift_gidx)) {
                                                 const auto& gslot = hex.unified_graphs[size_t(lift_gidx)];
@@ -12002,6 +12043,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (hexen::wants_gpu(policy) || gpu) {
                                 const int index=requested_preset(false);
+                                const int eff_index=(engine.foveated_preset>=0) ? engine.foveated_preset : index;
                                 auto& hs=sess_tel.hybrid;
                                 const auto focus=st.live_focus();
                                 const char* unsupported=nullptr;
@@ -12012,13 +12054,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 else if (st.sync_mode.load() && !st.sync_matched) {
                                     unsupported = sync_blocker;
                                 }
-                                else if (!hex.is_unified || !hex.is_teacher || index<0 ||
-                                         index>=int(hex.unified_presets.size()) ||
-                                         hex.unified_presets[index].is_tile_ref ||
-                                         hex.unified_presets[index].pass1_idx<0)
+                                else if (!hex.is_unified || !hex.is_teacher || eff_index<0 ||
+                                         eff_index>=int(hex.unified_presets.size()) ||
+                                         engine.working(eff_index).is_tile_ref ||
+                                         engine.working(eff_index).pass1_idx<0)
                                     unsupported="requires non-tiled unified teacher preset";
                                 else {
-                                    const auto& pair = hex.unified_presets[index];
+                                    const auto& pair = engine.working(eff_index);
                                     mixed_pair = pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                                     out_pidx = (pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
                                     if (out_pidx<0 || out_pidx>=int(engine.unified_engines.size()) ||
@@ -12043,15 +12085,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             unsupported="use Native Async with one capture device";
                                         else if (st.split_mode.load()==5)
                                             unsupported="turn off Loupe (Ctrl+Alt+C) for GPU output";
-                                        else if (focus.enabled || focus.preview || focus.outline ||
+                                        else if (focus.preview || focus.outline ||
                                                  st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
                                                  st.record_samples.load() || latch_still_mode)
-                                            unsupported="turn off Foveation and recording";
+                                            unsupported="turn off Foveation preview/outline and recording";
                                     }
                                 }
                                 if (unsupported == nullptr && st.sync_mode.load() && (st.sync_matched || probe_sync)) {
                                     // Compute Matched Sync grid extents on the fast path when sync_blocker passed.
-                                    const auto& pair = hex.unified_presets[index];
+                                    const auto& pair = engine.working(eff_index);
                                     mixed_pair = pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                                     out_pidx = (pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
                                     g1_w = mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)]->grid_w() : 0;
@@ -12128,7 +12170,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         has_valid_staging=false;
                                         gpu.reset();
                                     }
-                                    if (!gpu || !gpu->matches(cw,ch,cx,cy,index,loaded_family_idx,gen,scale)) {
+                                    if (!gpu || !gpu->matches(cw,ch,cx,cy,eff_index,loaded_family_idx,gen,scale)) {
                                         pipe.flush();
                                         readbacks.invalidate();
                                         prev_src_sig.clear();
@@ -12137,7 +12179,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             if (!gpu) gpu=std::make_unique<LiveHybrid>(device.Get(),ctx.Get(),hs,
                                                 st.hybrid_check,hexen::wants_opaque(policy) ? &warm_shaders : nullptr,
                                                 dx12.get(),g1_w,g1_h,g2_w,g2_h,td.Format,vk.get());
-                                            gpu->configure(cw,ch,cx,cy,index,loaded_family_idx,gen,scale);
+                                            gpu->configure(cw,ch,cx,cy,eff_index,loaded_family_idx,gen,scale);
+                                            gpu->set_foveation(foveated::make_gpu_warp(engine.focus_plan, g1_w, g1_h, g2_w, g2_h, mixed_pair));
                                             gpu->gpu_antiflicker = st.gpu_antiflicker.load(std::memory_order_relaxed);
                                             {
                                                 const auto fsm = static_cast<hexen::flow_steps::Mode>(
@@ -12197,6 +12240,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         }
                                     }
                                     gpu_frame=!hybrid_failed;
+                                    if (gpu_frame && gpu) {
+                                        const auto gpu_fov = foveated::make_gpu_warp(engine.focus_plan, g1_w, g1_h, g2_w, g2_h, mixed_pair);
+                                        if (!(gpu->active_fovea == gpu_fov)) gpu->set_foveation(gpu_fov);
+                                    }
                                 }
                                 if (!gpu_frame) {
                                     if (opaque_chain && !staging) configure_output(false);
@@ -12235,7 +12282,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                                 if (sess_enabled) copy_at=now_ms();
                                 if (!matched_route && st.dx12_work==Dx12Hybrid::Work::Full) {
-                                    const auto& pair=hex.unified_presets[gpu->preset];
+                                    const auto& pair=engine.working(gpu->preset);
                                     const bool mixed_pair=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                                     const int out_pidx=(pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
                                     gpu->poll(mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
@@ -12721,7 +12768,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         // instead of sending a missing map to CPU composition.
                         if (lens_only || !use_native || (sync_now!=matched_route) || recording || split_mode_cur==5 ||
                             passes!=1 || dispatched_preset!=gpu->preset ||
-                            cur_cfg_key.foveation.enabled || engine.foveated_preset>=0 ||
+                            cur_cfg_key.foveation.preview || cur_cfg_key.foveation.outline ||
                             (gpu->is_hdr() && hdr_params.sdr_white_scale!=gpu->white) ||
                             gen!=st.target_generation.load()) {
                             gpu->source.Reset();
@@ -13088,7 +13135,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             // match it against an older alignment grid. Its input timeline
                             // must have completed for the producer to publish that effect.
                             if(late && st.vk_pickup && cur_eff && cur_eff->capture_ms>gpu->last) {
-                                const auto& pair=hex.unified_presets[gpu->preset];
+                                const auto& pair=engine.working(gpu->preset);
                                 const bool mixed=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                                 gpu->vk_input_stamp(true);
                                 gpu->poll(mixed ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,

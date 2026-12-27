@@ -784,6 +784,9 @@ class PipelineTests(unittest.TestCase):
     def test_gpu_auto_hysteresis(self):
         self.compile_and_run("gpu_auto_hysteresis")
 
+    def test_gpu_foveation_math(self):
+        self.compile_and_run("gpu_foveation_math")
+
     def test_vk_selfcheck(self):
         self.compile_and_run("vk_selfcheck")
 

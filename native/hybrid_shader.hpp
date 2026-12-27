@@ -84,6 +84,19 @@ cbuffer GridView : register(b2) {
     int2 grid1; int2 grid2;
     int splitX; int splitMode; int2 viewPad;
 };
+cbuffer FoveaCB : register(b4) {
+    float4 fov1x0; float4 fov1x1;
+    float4 fov1y0; float4 fov1y1;
+    float4 fov2x0; float4 fov2x1;
+    float4 fov2y0; float4 fov2y1;
+};
+float fovAxis(float4 a0, float4 a1, float x, bool inv) {
+    if (inv) x -= a0.z;
+    float edge = clamp(x, a0.x, a0.y);
+    float d = x - edge;
+    float k = (d < 0.0) ? a1.x : a1.y;
+    return edge + d / (1.0 + (inv ? -k : k) * abs(d)) + (inv ? 0.0 : a0.z);
+}
 Texture2D<float4> currentProxy:register(t3);
 #else
 static const int2 origin=int2(0,0);
@@ -125,9 +138,23 @@ float4 proxy(int2 p) {
     }
     int2 bound=sourceSize*grid.yx;
     int2 fit=min(grid,(bound+sourceSize.yx/2)/sourceSize.yx);
-    p=clamp(p-(grid-fit)/2,0,fit-1);
-    int2 a=((p*4+1)*sourceSize)/(fit*4);
-    int2 b=((p*4+3)*sourceSize)/(fit*4);
+    int2 a, b;
+#if !defined(HEXEN_ASYNC_VK) && defined(HEXEN_LIVE)
+    float4 ax0=first?fov1x0:fov2x0, ax1=first?fov1x1:fov2x1;
+    float4 ay0=first?fov1y0:fov2y0, ay1=first?fov1y1:fov2y1;
+    if(ax1.z>0.0 && ay1.z>0.0) {
+        int2 c=clamp(p-int2(ax1.w,ay1.w),int2(0,0),int2(ax1.z,ay1.z)-1);
+        a=clamp(int2(floor(float2(fovAxis(ax0,ax1,c.x+.25,true)*sourceSize.x/ax0.w,
+                                  fovAxis(ay0,ay1,c.y+.25,true)*sourceSize.y/ay0.w))),int2(0,0),sourceSize-1);
+        b=clamp(int2(floor(float2(fovAxis(ax0,ax1,c.x+.75,true)*sourceSize.x/ax0.w,
+                                  fovAxis(ay0,ay1,c.y+.75,true)*sourceSize.y/ay0.w))),int2(0,0),sourceSize-1);
+    } else
+#endif
+    {
+        p=clamp(p-(grid-fit)/2,0,fit-1);
+        a=((p*4+1)*sourceSize)/(fit*4);
+        b=((p*4+3)*sourceSize)/(fit*4);
+    }
     a+=origin; b+=origin;
 #ifdef HEXEN_ASYNC_VK
     float3 top=sourceAt(a).rgb+sourceAt(int2(b.x,a.y)).rgb;
@@ -186,6 +213,21 @@ float4 areaProxy(int2 p) {
         p.y-=grid1.y;
         if(p.x>=grid2.x || p.y>=grid2.y) return 0;
     }
+#if !defined(HEXEN_ASYNC_VK) && defined(HEXEN_LIVE)
+    float4 fax0=first?fov1x0:fov2x0, fax1=first?fov1x1:fov2x1;
+    float4 fay0=first?fov1y0:fov2y0, fay1=first?fov1y1:fov2y1;
+    if(fax1.z>0.0 && fay1.z>0.0) {
+        int2 c=clamp(p-int2(fax1.w,fay1.w),int2(0,0),int2(fax1.z,fay1.z)-1);
+        int2 a=clamp(int2(floor(float2(fovAxis(fax0,fax1,c.x+.25,true)*sourceSize.x/fax0.w,
+                                       fovAxis(fay0,fay1,c.y+.25,true)*sourceSize.y/fay0.w))),int2(0,0),sourceSize-1)+origin;
+        int2 b=clamp(int2(floor(float2(fovAxis(fax0,fax1,c.x+.75,true)*sourceSize.x/fax0.w,
+                                       fovAxis(fay0,fay1,c.y+.75,true)*sourceSize.y/fay0.w))),int2(0,0),sourceSize-1)+origin;
+        float3 top=image.Load(int3(a,0)).rgb+image.Load(int3(b.x,a.y,0)).rgb;
+        float3 bottom=image.Load(int3(a.x,b.y,0)).rgb+image.Load(int3(b,0)).rgb;
+        float3 fs=(top+bottom)*.25;
+        return float4(hdrMode?percept(fs):fs,1);
+    }
+#endif
     int2 bound=sourceSize*grid.yx;
     int2 fit=min(grid,(bound+sourceSize.yx/2)/sourceSize.yx);
     p=clamp(p-(grid-fit)/2,0,fit-1);
@@ -570,10 +612,21 @@ float4 reconstruct(int2 p) {
     int2 fit=min(grid,(sourceSize*grid.yx+sourceSize.yx/2)/sourceSize.yx);
 #endif
 #ifdef HEXEN_SLIP_CAMERA
-    float2 coord=(grid-fit)/2+(projected+.5)*(float2(fit)/sourceSize)-.5;
+    float2 screenPt = projected;
 #else
-    float2 coord=(grid-fit)/2+(p+.5)*(float2(fit)/sourceSize)-.5;
+    float2 screenPt = float2(p);
 #endif
+    float2 coord;
+#if !defined(HEXEN_ASYNC_VK) && defined(HEXEN_LIVE)
+    if (fov2x1.z > 0.0 && fov2y1.z > 0.0) {
+        coord = float2(fov2x1.w, fov2y1.w) +
+                float2(fovAxis(fov2x0, fov2x1, (screenPt.x + .5) * fov2x0.w / sourceSize.x, false),
+                       fovAxis(fov2y0, fov2y1, (screenPt.y + .5) * fov2y0.w / sourceSize.y, false)) - .5;
+    } else
+#endif
+    {
+        coord = (grid - fit) / 2 + (screenPt + .5) * (float2(fit) / sourceSize) - .5;
+    }
 #if defined(HEXEN_LIVE) && !defined(HEXEN_SYNC_DRAW)
     int2 cell=clamp(int2(floor(coord+.5)),0,grid-1);
     coord-=displacement;

@@ -42,6 +42,20 @@ layout(set = 0, binding = 0) uniform texture2D sourceTex;
 #endif
 layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D compactOut;
 layout(set = 0, binding = 2, std430) writeonly buffer UmaGrid { uvec2 umaPixels[]; };
+layout(set = 0, binding = 3, std140) uniform FoveaUBO {
+    vec4 g1x0; vec4 g1x1;
+    vec4 g1y0; vec4 g1y1;
+    vec4 g2x0; vec4 g2x1;
+    vec4 g2y0; vec4 g2y1;
+} fovea;
+
+float fovAxis(vec4 a0, vec4 a1, float x, bool inv) {
+    if (inv) x -= a0.z;
+    float edge = clamp(x, a0.x, a0.y);
+    float d = x - edge;
+    float k = (d < 0.0) ? a1.x : a1.y;
+    return edge + d / (1.0 + (inv ? -k : k) * abs(d)) + (inv ? 0.0 : a0.z);
+}
 
 f16vec3 perceptF16(vec3 v, float invWhite) {
     vec3 x = max(v * invWhite, vec3(0.0));
@@ -70,30 +84,53 @@ void main() {
         if (p.x >= pc.grid2.x || p.y >= pc.grid2.y) return;
     }
 
-    ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
-    ivec2 c = clamp(p - (grid - fit) / 2, ivec2(0), fit - 1);
+    vec4 ax0 = first ? fovea.g1x0 : fovea.g2x0;
+    vec4 ax1 = first ? fovea.g1x1 : fovea.g2x1;
+    vec4 ay0 = first ? fovea.g1y0 : fovea.g2y0;
+    vec4 ay1 = first ? fovea.g1y1 : fovea.g2y1;
+    vec3 s;
+    if (ax1.z > 0.0 && ay1.z > 0.0) {
+        ivec2 c = clamp(p - ivec2(ax1.w, ay1.w), ivec2(0), ivec2(ax1.z, ay1.z) - 1);
+        ivec2 p0 = clamp(ivec2(floor(vec2(
+            fovAxis(ax0, ax1, float(c.x) + 0.25, true) * float(pc.sourceSize.x) / ax0.w,
+            fovAxis(ay0, ay1, float(c.y) + 0.25, true) * float(pc.sourceSize.y) / ay0.w
+        ))), ivec2(0), pc.sourceSize - 1) + pc.origin;
+        ivec2 p1 = clamp(ivec2(floor(vec2(
+            fovAxis(ax0, ax1, float(c.x) + 0.75, true) * float(pc.sourceSize.x) / ax0.w,
+            fovAxis(ay0, ay1, float(c.y) + 0.75, true) * float(pc.sourceSize.y) / ay0.w
+        ))), ivec2(0), pc.sourceSize - 1) + pc.origin;
+        s = 0.25 * (
+            texelFetch(sourceTex, ivec2(p0.x, p0.y), 0).rgb +
+            texelFetch(sourceTex, ivec2(p1.x, p0.y), 0).rgb +
+            texelFetch(sourceTex, ivec2(p0.x, p1.y), 0).rgb +
+            texelFetch(sourceTex, ivec2(p1.x, p1.y), 0).rgb
+        );
+    } else {
+        ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
+        ivec2 c = clamp(p - (grid - fit) / 2, ivec2(0), fit - 1);
 
 #ifdef APEX_QCOM_BOX
-    // Single-pass hardware fixed-function area box filter on Adreno Texture Processor!
-    // Eliminates DX12's 2-pass csAreaMid intermediate texture and DRAM round-trip.
-    vec2 box = vec2(pc.sourceSize) / vec2(fit);
-    vec2 texDim = vec2(textureSize(sourceTex, 0));
-    vec2 uv = (vec2(pc.origin) + (vec2(c) + 0.5) * box) / texDim;
-    vec3 s = textureBoxFilterQCOM(sourceTex, uv, box).rgb;
+        // Single-pass hardware fixed-function area box filter on Adreno Texture Processor!
+        // Eliminates DX12's 2-pass csAreaMid intermediate texture and DRAM round-trip.
+        vec2 box = vec2(pc.sourceSize) / vec2(fit);
+        vec2 texDim = vec2(textureSize(sourceTex, 0));
+        vec2 uv = (vec2(pc.origin) + (vec2(c) + 0.5) * box) / texDim;
+        s = textureBoxFilterQCOM(sourceTex, uv, box).rgb;
 #else
-    // Wave-64 fallback: 4-tap quarter-cell box average (matches legacy proxy).
-    vec2 invFit = 1.0 / vec2(fit);
-    vec2 a = (vec2(c) + 0.25) * invFit * vec2(pc.sourceSize);
-    vec2 b = (vec2(c) + 0.75) * invFit * vec2(pc.sourceSize);
-    ivec2 p0 = clamp(ivec2(a), ivec2(0), pc.sourceSize - 1) + pc.origin;
-    ivec2 p1 = clamp(ivec2(b), ivec2(0), pc.sourceSize - 1) + pc.origin;
-    vec3 s = 0.25 * (
-        texelFetch(sourceTex, ivec2(p0.x, p0.y), 0).rgb +
-        texelFetch(sourceTex, ivec2(p1.x, p0.y), 0).rgb +
-        texelFetch(sourceTex, ivec2(p0.x, p1.y), 0).rgb +
-        texelFetch(sourceTex, ivec2(p1.x, p1.y), 0).rgb
-    );
+        // Wave-64 fallback: 4-tap quarter-cell box average (matches legacy proxy).
+        vec2 invFit = 1.0 / vec2(fit);
+        vec2 a = (vec2(c) + 0.25) * invFit * vec2(pc.sourceSize);
+        vec2 b = (vec2(c) + 0.75) * invFit * vec2(pc.sourceSize);
+        ivec2 p0 = clamp(ivec2(a), ivec2(0), pc.sourceSize - 1) + pc.origin;
+        ivec2 p1 = clamp(ivec2(b), ivec2(0), pc.sourceSize - 1) + pc.origin;
+        s = 0.25 * (
+            texelFetch(sourceTex, ivec2(p0.x, p0.y), 0).rgb +
+            texelFetch(sourceTex, ivec2(p1.x, p0.y), 0).rgb +
+            texelFetch(sourceTex, ivec2(p0.x, p1.y), 0).rgb +
+            texelFetch(sourceTex, ivec2(p1.x, p1.y), 0).rgb
+        );
 #endif
+    }
 
     f16vec3 outRgb = (pc.hdrMode != 0) ? perceptF16(s, 1.0 / max(pc.white, 1e-4)) : f16vec3(clamp(s, 0.0, 1.0));
     vec4 v4 = vec4(vec3(outRgb), 1.0);

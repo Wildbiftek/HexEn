@@ -33,6 +33,12 @@ layout(set = 0, binding = 1) uniform texture2D tiledGuide;
 layout(set = 0, binding = 2) uniform texture2D tiledEdit;
 layout(set = 0, binding = 3) uniform texture2D compactImg;
 layout(set = 0, binding = 4) uniform texture2D flowImg;
+layout(set = 0, binding = 6, std140) uniform FoveaUBO {
+    vec4 g1x0; vec4 g1x1;
+    vec4 g1y0; vec4 g1y1;
+    vec4 g2x0; vec4 g2x1;
+    vec4 g2y0; vec4 g2y1;
+} fovea;
 #ifdef APEX_SLIP_WARP
 layout(set = 0, binding = 5, std140) uniform WarpUBO {
     uvec4 shifts[4];       // 15 packed Q6 int16 (dx, dy) half-step shifts + 1 pad
@@ -144,6 +150,14 @@ vec3 invCurve(vec3 p) {
     return p * p * (0.758 + 0.242 * p);
 }
 
+float fovAxis(vec4 a0, vec4 a1, float x, bool inv) {
+    if (inv) x -= a0.z;
+    float edge = clamp(x, a0.x, a0.y);
+    float d = x - edge;
+    float k = (d < 0.0) ? a1.x : a1.y;
+    return edge + d / (1.0 + (inv ? -k : k) * abs(d)) + (inv ? 0.0 : a0.z);
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
 #ifdef APEX_SLIP_WARP
@@ -197,12 +211,20 @@ void main() {
     f16vec3 nativeP16 = f16vec3(nativeP);
 
 #ifdef APEX_SLIP_WARP
-    vec2 coord = vec2(grid - fit) * 0.5 + (projected + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
+    vec2 screenPt = projected;
 #else
     ivec2 grid = pc.grid2;
     ivec2 fit = min(grid, (pc.sourceSize * grid.yx + pc.sourceSize.yx / 2) / pc.sourceSize.yx);
-    vec2 coord = vec2(grid - fit) * 0.5 + (vec2(p) + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
+    vec2 screenPt = vec2(p);
 #endif
+    vec2 coord;
+    if (fovea.g2x1.z > 0.0 && fovea.g2y1.z > 0.0) {
+        coord = vec2(fovea.g2x1.w, fovea.g2y1.w) +
+                vec2(fovAxis(fovea.g2x0, fovea.g2x1, (screenPt.x + 0.5) * fovea.g2x0.w / float(pc.sourceSize.x), false),
+                     fovAxis(fovea.g2y0, fovea.g2y1, (screenPt.y + 0.5) * fovea.g2y0.w / float(pc.sourceSize.y), false)) - 0.5;
+    } else {
+        coord = vec2(grid - fit) * 0.5 + (screenPt + 0.5) * (vec2(fit) / vec2(pc.sourceSize)) - 0.5;
+    }
 
     ivec2 cell = clamp(ivec2(floor(coord + 0.5)), ivec2(0), grid - 1);
     coord -= pc.displacement;

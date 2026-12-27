@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace foveated {
@@ -226,6 +227,69 @@ int resolve(const Presets& presets,const Engines& engines,int selected,bool sync
     if (best<0) return -1;
     Grid small=size(presets[best].pass1_idx);
     return layout.build(w,h,large.w,large.h,small.w,small.h,s,false,fixed) ? best : -1;
+}
+
+// GPU constant-buffer representation of up to two foveated legs (Pass-1 grid1 and Output grid2).
+// Mirrors Axis::transform() in float32 for DX12 (b4) and Vulkan (FoveaUBO).
+struct GpuAxis {
+    float left = 0.0f, right = 0.0f, translation = 0.0f, reference = 0.0f;
+    float kl = 0.0f, kr = 0.0f, work = 0.0f, off = 0.0f;
+    bool active() const { return work > 0.0f && reference > 0.0f; }
+};
+struct GpuWarp {
+    GpuAxis g1_x{}, g1_y{};
+    GpuAxis g2_x{}, g2_y{};
+    bool any() const { return g1_x.active() || g2_x.active(); }
+    bool operator==(const GpuWarp& o) const {
+        return std::memcmp(this, &o, sizeof(*this)) == 0;
+    }
+};
+static_assert(sizeof(GpuAxis) == 32);
+static_assert(sizeof(GpuWarp) == 128);
+
+inline float gpu_eval_axis(const GpuAxis& a, float x, bool inverse) {
+    if (inverse) x -= a.translation;
+    const float edge = std::clamp(x, a.left, a.right);
+    const float d = x - edge;
+    const float k = (d < 0.0f) ? a.kl : a.kr;
+    return edge + d / (1.0f + (inverse ? -k : k) * std::fabs(d)) + (inverse ? 0.0f : a.translation);
+}
+
+inline GpuAxis pack_gpu_axis(const Axis& a, int grid_dim) {
+    GpuAxis out{};
+    if (a.work <= 0 || a.reference <= 0) return out;
+    out.left = float(a.left);
+    out.right = float(a.right);
+    out.translation = float(a.translation);
+    out.reference = float(a.reference);
+    out.kl = float(a.kl);
+    out.kr = float(a.kr);
+    out.work = float(a.work);
+    out.off = float((grid_dim - a.work) / 2);
+    return out;
+}
+
+inline GpuWarp make_gpu_warp(const Plan& plan, int g1_w, int g1_h, int g2_w, int g2_h, bool mixed_pair) {
+    GpuWarp w{};
+    if (!plan.active()) return w;
+    if (!mixed_pair) {
+        // 1x foveation or same-grid 2x foveation (grid1 unused; grid2 carries the sole working grid).
+        const Leg& leg = (plan.second.graph >= 0 && plan.second.warped()) ? plan.second : plan.first;
+        if (leg.warped()) {
+            w.g2_x = pack_gpu_axis(leg.map.x, g2_w);
+            w.g2_y = pack_gpu_axis(leg.map.y, g2_h);
+        }
+        return w;
+    }
+    if (plan.first.warped() && g1_w > 0 && g1_h > 0) {
+        w.g1_x = pack_gpu_axis(plan.first.map.x, g1_w);
+        w.g1_y = pack_gpu_axis(plan.first.map.y, g1_h);
+    }
+    if (plan.second.warped() && g2_w > 0 && g2_h > 0) {
+        w.g2_x = pack_gpu_axis(plan.second.map.x, g2_w);
+        w.g2_y = pack_gpu_axis(plan.second.map.y, g2_h);
+    }
+    return w;
 }
 
 } // namespace foveated

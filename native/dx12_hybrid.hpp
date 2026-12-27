@@ -2,6 +2,7 @@
 #include "dx12_queue_trace.hpp"
 #include "submission_window.hpp"
 #include "slipstream.hpp"
+#include "foveated_nr.hpp"
 // Native FP16 DX12 Hybrid renderer. The default imports owned crops.
 // In the timed 11on12 trial WGC and rendering share a single direct queue.
 struct Dx12Hybrid {
@@ -92,6 +93,9 @@ struct Dx12Hybrid {
     ComPtr<ID3D12RootSignature> compute_root, hold_root;
     ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso, flow_pso;
     Resource hold_mask;
+    Resource fovea_cb;
+    BYTE* fovea_mapped = nullptr;
+    foveated::GpuWarp fovea_state{};
     UINT mid_srv_base = 0, hold_srv_base = 0, flow_uav_base = 0;
     // Compute writes scratch. Direct reads it before the next fenced reuse.
     Resource scratch;
@@ -453,7 +457,7 @@ struct Dx12Hybrid {
     void pipeline(ID3DBlob *vs, ID3DBlob *ps, ID3DBlob *final_ps, ID3DBlob *camera_ps) {
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
         D3D12_DESCRIPTOR_RANGE hold_range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, 0};
-        D3D12_ROOT_PARAMETER param[6]{};
+        D3D12_ROOT_PARAMETER param[7]{};
         for (UINT i = 0; i < 3; i++) {
             param[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             param[i].Constants = {i, 0, 8};
@@ -468,12 +472,16 @@ struct Dx12Hybrid {
         param[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         param[5].DescriptorTable={1,&hold_range};
         param[5].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        const UINT fov_idx = camera ? 6u : 4u;
+        param[fov_idx].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        param[fov_idx].Descriptor = {4, 0};
+        param[fov_idx].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         constexpr auto kGfxRootFlags = D3D12_ROOT_SIGNATURE_FLAGS(
             D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS);
-        D3D12_ROOT_SIGNATURE_DESC rs{camera?6u:4u, param, 0, nullptr, kGfxRootFlags};
+        D3D12_ROOT_SIGNATURE_DESC rs{fov_idx + 1u, param, 0, nullptr, kGfxRootFlags};
         ComPtr<ID3DBlob> data, error;
         check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &data, &error), "serialize");
         check(
@@ -522,7 +530,7 @@ struct Dx12Hybrid {
             {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,resolve?5u:(uma_proxy?2u:1u),0,0,0},
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1u,5u,0,0},
             {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1u,2u,0,0}};
-        D3D12_ROOT_PARAMETER params[7]{};
+        D3D12_ROOT_PARAMETER params[8]{};
         for (UINT n=0;n<3;++n) {
             params[n].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[n].Constants={n,0,8};
@@ -537,6 +545,9 @@ struct Dx12Hybrid {
             params[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[6].DescriptorTable={1,&ranges[3]};
         }
+        const UINT fov_idx = area_mid ? 7u : 5u;
+        params[fov_idx].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[fov_idx].Descriptor = {4, 0};
         D3D12_STATIC_SAMPLER_DESC samp{};
         samp.Filter=D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         samp.AddressU=samp.AddressV=samp.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -548,7 +559,7 @@ struct Dx12Hybrid {
             D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS);
-        D3D12_ROOT_SIGNATURE_DESC rs{area_mid?7u:5u,params,area_mid?1u:0u,area_mid?&samp:nullptr, kCsRootFlags};
+        D3D12_ROOT_SIGNATURE_DESC rs{fov_idx+1u,params,area_mid?1u:0u,area_mid?&samp:nullptr, kCsRootFlags};
         ComPtr<ID3DBlob> blob,err;
         check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&err),"compute root");
         check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),
@@ -770,6 +781,8 @@ struct Dx12Hybrid {
                 }
             }
         }
+        fovea_cb = buffer(256, true, &fovea_mapped);
+        if (fovea_mapped) std::memset(fovea_mapped, 0, 256);
         for (UINT i = 0; i < slots; ++i) {
             auto &s = ring[i];
             if (!interop) {
@@ -1261,6 +1274,11 @@ struct Dx12Hybrid {
             cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         }
     }
+    void set_foveation(const foveated::GpuWarp& w) {
+        if (w == fovea_state) return;
+        fovea_state = w;
+        if (fovea_mapped) std::memcpy(fovea_mapped, &fovea_state, sizeof(fovea_state));
+    }
     template <class Settings, class Pose>
     void dispatch_area_proxy(ID3D12GraphicsCommandList* cmd, UINT i, Settings params, Pose pose,
                              D3D12_RESOURCE_STATES final_compact_state) {
@@ -1288,6 +1306,7 @@ struct Dx12Hybrid {
         cmd->SetComputeRootDescriptorTable(4, u0);
         cmd->SetComputeRootDescriptorTable(5, t5);
         cmd->SetComputeRootDescriptorTable(6, u2);
+        cmd->SetComputeRootConstantBufferView(7u, fovea_cb->GetGPUVirtualAddress());
         auto tr = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
             D3D12_RESOURCE_BARRIER b{};
             b.Transition = {r, 0, before, after};
@@ -1353,6 +1372,7 @@ struct Dx12Hybrid {
             table=srv->GetGPUDescriptorHandleForHeapStart();
             table.ptr+=si*(15*slots+2*i);
             cmd->SetComputeRootDescriptorTable(4,table);
+            cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
             auto transition=[&](D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
                 D3D12_RESOURCE_BARRIER b{};
                 b.Transition={s.compact.Get(),0,before,after};
@@ -1469,6 +1489,7 @@ struct Dx12Hybrid {
             b.ptr+=si*output;
             cmd->SetComputeRootDescriptorTable(3,a);
             cmd->SetComputeRootDescriptorTable(4,b);
+            cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
             cmd->Dispatch((w+7)/8,(h+7)/8,1);
         };
         if (refine) {
@@ -1657,6 +1678,7 @@ struct Dx12Hybrid {
             cmd->SetGraphicsRootDescriptorTable(5,hsrv);
         }
         cmd->SetGraphicsRootDescriptorTable(3,table);
+        cmd->SetGraphicsRootConstantBufferView(camera ? 6u : 4u, fovea_cb->GetGPUVirtualAddress());
         const bool in_rp = begin_discard_pass(s, rt);
         cmd->DrawInstanced(3,1,0,0);
         end_discard_pass(s, in_rp);
@@ -1800,6 +1822,7 @@ struct Dx12Hybrid {
                 cmd->SetGraphicsRootDescriptorTable(5,hsrv);
             }
             cmd->SetGraphicsRootDescriptorTable(3, table);
+            cmd->SetGraphicsRootConstantBufferView(camera ? 6u : 4u, fovea_cb->GetGPUVirtualAddress());
             const bool in_rp = begin_discard_pass(s, rt_h);
             cmd->DrawInstanced(3, 1, 0, 0);
             end_discard_pass(s, in_rp);
@@ -1937,6 +1960,7 @@ struct Dx12Hybrid {
             auto uav_h = base_gpu; uav_h.ptr += si * (flow_uav_base + i);
             cmd->SetComputeRootDescriptorTable(3, srv_h);
             cmd->SetComputeRootDescriptorTable(4, uav_h);
+            cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
             cmd->Dispatch((flow_w + 7u) / 8u, (flow_h + 7u) / 8u, 1);
             D3D12_RESOURCE_BARRIER fb[2]{
                 tr_bar(s.flow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read),

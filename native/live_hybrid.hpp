@@ -339,7 +339,7 @@ struct LiveHybrid {
     HybridStats& stats;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3D11Buffer> params, alignment, grid_view;
+    ComPtr<ID3D11Buffer> params, alignment, grid_view, fovea_buf;
     Tex compact, owned, flow;
     Target flow_target;
     View flow_view;
@@ -431,6 +431,14 @@ struct LiveHybrid {
     int width = 0, height = 0, cx = 0, cy = 0, preset = -1, family = -1;
     uint64_t generation = 0, grid_version = 0;
     overlay_extras::ImageTuning uploaded_image{};
+    foveated::GpuWarp active_fovea{};
+    void set_foveation(const foveated::GpuWarp& w) {
+        if (dx) dx->set_foveation(w);
+        if (vk) vk->set_foveation(w);
+        if (fovea_buf && !(w == active_fovea))
+            ctx->UpdateSubresource(fovea_buf.Get(), 0, nullptr, &w, 0, 0);
+        active_fovea = w;
+    }
     float white = 0;
     bool verify = false, ready = false, offered = false, worker_owned=false;
     bool gpu_antiflicker = false;
@@ -625,6 +633,9 @@ struct LiveHybrid {
         hr_check(device->CreateBuffer(&b, nullptr, &params), "Hybrid parameters");
         hr_check(device->CreateBuffer(&b, nullptr, &alignment), "Hybrid alignment");
         hr_check(device->CreateBuffer(&b, nullptr, &grid_view), "Hybrid grid view");
+        b.ByteWidth = sizeof(foveated::GpuWarp);
+        hr_check(device->CreateBuffer(&b, nullptr, &fovea_buf), "Hybrid fovea");
+        ctx->UpdateSubresource(fovea_buf.Get(), 0, nullptr, &active_fovea, 0, 0);
         compact = texture(compact_w, compact_h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
         hr_check(device->CreateRenderTargetView(compact.Get(), nullptr, &compact_target),
                  "Hybrid proxy target");
@@ -695,6 +706,7 @@ struct LiveHybrid {
         ctx->UpdateSubresource(grid_view.Get(), 0, nullptr, &gv, 0, 0);
         ID3D11Buffer* cb[] = {params.Get(), alignment.Get(), grid_view.Get()};
         ctx->PSSetConstantBuffers(0, 3, cb);
+        if (fovea_buf) ctx->PSSetConstantBuffers(4, 1, fovea_buf.GetAddressOf());
         ctx->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
         D3D11_VIEWPORT vp{0, 0, float(w), float(h + (action == 1 || action == 2 ? 0 : 2)), 0, 1};
         ctx->RSSetViewports(1, &vp);

@@ -7,6 +7,7 @@
 #include <vector>
 #include "vk_correction_pacing.hpp"
 #include "vk_ion_ring.hpp"
+#include "foveated_nr.hpp"
 
 // Worker-thread only. VK headers and loader stay out of the release build.
 struct AsyncVk {
@@ -152,6 +153,7 @@ struct AsyncVk {
     virtual bool configure_ion_lift(const IonLiftSpec&) { return false; }
     virtual void clear_ion_lift() {}
     virtual bool ion_lift_active() const { return false; }
+    virtual void set_foveation(const foveated::GpuWarp&) {}
     struct IonMemoryInfo {
         bool ext_external_memory_host = false;
         uint64_t required_alignment = 4096;

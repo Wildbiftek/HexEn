@@ -273,6 +273,8 @@ struct ApexRenderer final : AsyncVk {
     VkFence fillFence = VK_NULL_HANDLE;
     VkSemaphore fillImageAvail = VK_NULL_HANDLE;
     BufferObj fillUbo;
+    BufferObj foveaUbo;
+    foveated::GpuWarp foveaState{};
     int fillSlot = -1;
     bool hasFillTs = false;
     bool lastVerifyWasFill = false;
@@ -1137,8 +1139,9 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo srcInfo{boxSampler, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo umaInfo{s.umaProxy.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo fovInfo{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
 
-        VkWriteDescriptorSet writes[3]{};
+        VkWriteDescriptorSet writes[4]{};
         writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
                      (caps.qcom_box_filter && cfg.use_qcom_box)
                          ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1147,10 +1150,12 @@ struct ApexRenderer final : AsyncVk {
                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr};
         writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &umaInfo, nullptr};
+        writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+                     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &fovInfo, nullptr};
 
         const uint32_t qBase = uint32_t(slotIdx) * 12u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe);
-        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 3, writes);
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 4, writes);
         vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
         if (queryPool && (direct || ionLiftReady)) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 0u);
@@ -1388,15 +1393,17 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet dw[5]{
+        VkDescriptorBufferInfo dFov{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
+        VkWriteDescriptorSet dw[6]{
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dSrc, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dGui, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dEdt, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dCmp, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dFlw, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dFov, nullptr},
         };
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe);
-        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipeLayout, 0, 5, dw);
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipeLayout, 0, 6, dw);
         vkCmdPushConstants(cmd, drawPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Frame), &f);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
@@ -2018,12 +2025,13 @@ struct ApexRenderer final : AsyncVk {
 
         // Proxy compute pipeline (QCOM box filter or fallback)
         const bool useBox = caps.qcom_box_filter && cfg.use_qcom_box;
-        VkDescriptorSetLayoutBinding proxyB[3]{
+        VkDescriptorSetLayoutBinding proxyB[4]{
             {0, useBox ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        makePushLayout(proxyB, 3, VK_SHADER_STAGE_COMPUTE_BIT, proxySetLayout, proxyPipeLayout);
+        makePushLayout(proxyB, 4, VK_SHADER_STAGE_COMPUTE_BIT, proxySetLayout, proxyPipeLayout);
 
         // Zero-Copy Adreno -> Hexagon ION Lift compute pipeline (4 push descriptors, 48-byte LiftPC)
         {
@@ -2065,25 +2073,27 @@ struct ApexRenderer final : AsyncVk {
         makePushLayout(flowCB, 6, VK_SHADER_STAGE_COMPUTE_BIT, flowCatchupSetLayout, flowCatchupPipeLayout);
 
         // Fragment reconstruct pipeline (VK_KHR_dynamic_rendering)
-        VkDescriptorSetLayoutBinding drawB[5]{
+        VkDescriptorSetLayoutBinding drawB[6]{
             {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
-        makePushLayout(drawB, 5, VK_SHADER_STAGE_FRAGMENT_BIT, drawSetLayout, drawPipeLayout);
+        makePushLayout(drawB, 6, VK_SHADER_STAGE_FRAGMENT_BIT, drawSetLayout, drawPipeLayout);
 
         if (cfg.enable_framewarp) {
-            VkDescriptorSetLayoutBinding warpB[6]{
+            VkDescriptorSetLayoutBinding warpB[7]{
                 {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             };
-            makePushLayout(warpB, 6, VK_SHADER_STAGE_FRAGMENT_BIT, warpSetLayout, warpPipeLayout);
+            makePushLayout(warpB, 7, VK_SHADER_STAGE_FRAGMENT_BIT, warpSetLayout, warpPipeLayout);
         }
 
         // Create compute pipelines
@@ -2295,6 +2305,12 @@ struct ApexRenderer final : AsyncVk {
         flowStatsBuf = makeBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
         if (flowStatsBuf.mapped) std::memset(flowStatsBuf.mapped, 0, 16);
 
+        foveaUbo = makeBuffer(sizeof(foveated::GpuWarp), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, false);
+        if (foveaUbo.mapped) {
+            std::memset(foveaUbo.mapped, 0, sizeof(foveated::GpuWarp));
+            flushHostWrites(foveaUbo);
+        }
+
         if (cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE) {
             fillUbo = makeBuffer(sizeof(WarpFill), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, false);
             if (fillUbo.mapped) std::memset(fillUbo.mapped, 0, sizeof(WarpFill));
@@ -2347,6 +2363,7 @@ struct ApexRenderer final : AsyncVk {
             vkDeviceWaitIdle(dev);
             flowStepsEngine.destroy();
             clear_ion_lift();
+            destroyBuffer(foveaUbo);
             destroyBuffer(fillUbo);
             if (fillFence) vkDestroyFence(dev, fillFence, nullptr);
             if (fillImageAvail) vkDestroySemaphore(dev, fillImageAvail, nullptr);
@@ -3028,6 +3045,16 @@ struct ApexRenderer final : AsyncVk {
 
     bool ion_lift_active() const override { return ionLiftReady; }
 
+    void set_foveation(const foveated::GpuWarp& w) override {
+        if (w == foveaState) return;
+        if (dev) vkDeviceWaitIdle(dev);
+        foveaState = w;
+        if (foveaUbo.mapped) {
+            std::memcpy(foveaUbo.mapped, &foveaState, sizeof(foveaState));
+            flushHostWrites(foveaUbo);
+        }
+    }
+
     IonMemoryInfo ion_memory_info() const override {
         IonMemoryInfo info{};
         info.ext_external_memory_host = caps.external_memory_host;
@@ -3242,18 +3269,20 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo dUbo{fillUbo.buf, 0, sizeof(WarpFill)};
-        VkWriteDescriptorSet dw[6]{
+        VkDescriptorBufferInfo dFov{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
+        VkWriteDescriptorSet dw[7]{
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dSrc, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dGui, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dEdt, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dCmp, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dFlw, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dUbo, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dFov, nullptr},
         };
         Frame ff = lastDrawnFrame;
         ff.splitMode = 0; // Never draw split divider on fill frames.
         vkCmdBindPipeline(fillCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, warpPipe);
-        vkCmdPushDescriptorSet(fillCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, warpPipeLayout, 0, 6, dw);
+        vkCmdPushDescriptorSet(fillCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, warpPipeLayout, 0, 7, dw);
         vkCmdPushConstants(fillCmd, warpPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Frame), &ff);
         vkCmdDraw(fillCmd, 3, 1, 0, 0);
         vkCmdEndRendering(fillCmd);
