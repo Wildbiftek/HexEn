@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include "async_vulkan.hpp"
+#include "vk_input_producer.hpp"
 
 namespace hexen::vk_apex {
 
@@ -75,6 +76,9 @@ struct Config {
     bool enable_flow_catchup = false; // Step 5: Measured +-2 catch-up search using 0..2 short steps (off by default)
     bool base_tier = false;           // Step 6: Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (off by default)
     bool enable_framewarp = false;    // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
+    hexen::vk_input::Mode dx12_input_mode = hexen::vk_input::Mode::Off; // Step 4: DX12 compute proxy -> Vulkan draw (off by default)
+    hexen::vk_input::ReadbackPath dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
+    bool dx12_skip_capture_wait = true;
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).

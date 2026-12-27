@@ -3460,6 +3460,9 @@ struct OverlayState {
     std::atomic<bool> vk_active{false};
     std::atomic<bool> vk_ion_active{false};
     std::atomic<bool> vk_sync_ion_lift{false}; // Opt-in GPU->HTP ION lift in Vulkan Sync (default OFF: +3 ms DCVS map cost on serial Sync critical path)
+    std::atomic<int> vk_dx12_input_mode{0};    // Step 4: 0=off (pure Vulkan), 1=auto (Tier >= 1), 2=on
+    std::atomic<int> vk_dx12_readback{0};      // 0=copy (DEFAULT UAV + READBACK), 1=direct (CUSTOM L0 UAV)
+    std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
@@ -7678,6 +7681,8 @@ struct SessionTelemetry {
         std::vector<double> real_service_ms;
     } vk_fw;
     hexen::vk_contention::Stats vk_cont_stats{};
+    hexen::vk_input::Stats vk_dx12_input_stats{};
+    bool vk_dx12_input_active = false;
     std::vector<double> input_ages,publication_delays,request_ages;
     // The edit may come from an earlier frame. Charge the wait on its own
     // source, including reuse, instead of adding unrelated percentiles.
@@ -8301,6 +8306,18 @@ struct SessionTelemetry {
                 {"tier2_fps_blocked", vk_cont_stats.tier2_fps_blocked},
                 {"peak_wait_ewma_ms", vk_cont_stats.peak_wait_ewma_ms},
             } : Json(nullptr)},
+            {"vk_dx12_input", {
+                {"mode", hexen::vk_input::mode_name(static_cast<hexen::vk_input::Mode>(st.vk_dx12_input_mode.load()))},
+                {"readback", hexen::vk_input::readback_name(static_cast<hexen::vk_input::ReadbackPath>(st.vk_dx12_readback.load()))},
+                {"skip_wait", st.vk_dx12_skip_wait.load()},
+                {"active", vk_dx12_input_active},
+                {"submits", vk_dx12_input_stats.submits},
+                {"waits_skipped", vk_dx12_input_stats.waits_skipped},
+                {"waits_issued", vk_dx12_input_stats.waits_issued},
+                {"timeouts", vk_dx12_input_stats.timeouts},
+                {"last_gpu_ms", vk_dx12_input_stats.last_gpu_ms},
+                {"last_service_ms", vk_dx12_input_stats.last_service_ms},
+            }},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                 const auto& p = st.overlap_recovery_policy;
@@ -12412,6 +12429,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_trial_cfg.vkBaseTier = st.vk_base_tier.load(std::memory_order_relaxed);
                                             vk_trial_cfg.vkFramewarp = vfw;
                                         }
+                                        vk_trial_cfg.dx12InputMode = static_cast<hexen::vk_input::Mode>(
+                                            st.vk_dx12_input_mode.load(std::memory_order_relaxed));
+                                        vk_trial_cfg.dx12Readback = static_cast<hexen::vk_input::ReadbackPath>(
+                                            st.vk_dx12_readback.load(std::memory_order_relaxed));
+                                        vk_trial_cfg.dx12SkipCaptureWait =
+                                            st.vk_dx12_skip_wait.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -12909,8 +12932,25 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                 } else if (active_matched_sync) {
 #ifdef HEXEN_VK_APEX
+                                    const auto dx_in_mode = static_cast<hexen::vk_input::Mode>(
+                                        st.vk_dx12_input_mode.load(std::memory_order_relaxed));
+                                    if (vk && dx_in_mode == hexen::vk_input::Mode::Auto) {
+                                        const double draw_svc = vk->last_draw_service_ms();
+                                        const double gpu_est = vk->last_real_draw_gpu_ms();
+                                        const auto dec = (draw_svc > 0.0)
+                                            ? vk_cont_policy.observe(draw_svc, gpu_est, false, 0.0)
+                                            : vk_cont_policy.current(false);
+                                        vk->set_dx12_input_active(dec.tier >= hexen::vk_contention::Tier::OffloadLift);
+                                        sess_tel.vk_cont_stats = vk_cont_policy.stats();
+                                    } else if (vk && dx_in_mode == hexen::vk_input::Mode::On) {
+                                        vk->set_dx12_input_active(true);
+                                    }
+                                    if (vk && dx_in_mode != hexen::vk_input::Mode::Off) {
+                                        sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
+                                        sess_tel.vk_dx12_input_active = vk->dx12_input_active();
+                                    }
                                     sync_ion_lease.release();
-                                    if (vk && vk->ion_lift_active() && !history_active_cur && hex.is_unified &&
+                                    if (vk && vk->ion_lift_active() && !vk->dx12_input_active() && !history_active_cur && hex.is_unified &&
                                         eff_sync_index >= 0 && eff_sync_index < int(hex.unified_presets.size()) &&
                                         !engine.working(eff_sync_index).is_tile_ref) {
                                         const int target_gidx = engine.working(eff_sync_index).pass1_idx;
@@ -12958,7 +12998,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 } else {
 #ifdef HEXEN_VK_APEX
                                     bool adaptive_offload_lift = false;
-                                    if (vk && st.vk_adaptive_contention.load(std::memory_order_relaxed)) {
+                                    const auto dx_in_mode = static_cast<hexen::vk_input::Mode>(
+                                        st.vk_dx12_input_mode.load(std::memory_order_relaxed));
+                                    if (vk && (st.vk_adaptive_contention.load(std::memory_order_relaxed) ||
+                                               dx_in_mode == hexen::vk_input::Mode::Auto)) {
                                         const double cur_src_ts = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
                                         double inst_game_fps = 0.0;
                                         if (vk_cont_prev_src_ms > 0.0 && cur_src_ts > vk_cont_prev_src_ms) {
@@ -12966,17 +13009,35 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             if (dt >= 0.5 && dt <= 500.0) inst_game_fps = 1000.0 / dt;
                                         }
                                         vk_cont_prev_src_ms = cur_src_ts;
-                                        const double svc = vk->last_proxy_service_ms();
+                                        const bool using_dx_in = vk->dx12_input_active();
                                         const bool was_single = vk->dynamic_single_submit_active();
-                                        const double gpu_est = was_single
+                                        const double svc = using_dx_in ? vk->last_draw_service_ms() : vk->last_proxy_service_ms();
+                                        const double gpu_est = (using_dx_in || was_single)
                                             ? vk->last_real_draw_gpu_ms()
                                             : (0.20 + vk->last_ion_lift_gpu_ms());
                                         const auto dec = (svc > 0.0)
                                             ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps)
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
-                                        vk->set_dynamic_single_submit(dec.use_single_submit);
-                                        adaptive_offload_lift = dec.offload_ion_lift;
+                                        const bool want_dx_in = (dx_in_mode == hexen::vk_input::Mode::On) ||
+                                            (dx_in_mode == hexen::vk_input::Mode::Auto &&
+                                             dec.tier >= hexen::vk_contention::Tier::OffloadLift);
+                                        if (dx_in_mode != hexen::vk_input::Mode::Off) {
+                                            vk->set_dx12_input_active(want_dx_in);
+                                            sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
+                                            sess_tel.vk_dx12_input_active = vk->dx12_input_active();
+                                        }
+                                        if (st.vk_adaptive_contention.load(std::memory_order_relaxed)) {
+                                            vk->set_dynamic_single_submit(dec.use_single_submit && !want_dx_in);
+                                            adaptive_offload_lift = dec.offload_ion_lift || want_dx_in;
+                                        } else {
+                                            adaptive_offload_lift = want_dx_in;
+                                        }
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
+                                    } else if (vk && dx_in_mode == hexen::vk_input::Mode::On) {
+                                        vk->set_dx12_input_active(true);
+                                        adaptive_offload_lift = true;
+                                        sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
+                                        sess_tel.vk_dx12_input_active = vk->dx12_input_active();
                                     }
                                     hexen::vk_ion::SlotToken armed_ion_tok{};
                                     const int cur_ion_gidx = (!adaptive_offload_lift && vk && vk->ion_lift_active()) ? pipe.ion_ring_gidx_snapshot() : -1;
@@ -24022,6 +24083,9 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_framewarp = false;
     bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
+    hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Off;
+    hexen::vk_input::ReadbackPath vk_dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
+    bool vk_dx12_skip_wait = true;
     bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -24326,6 +24390,22 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-adaptive-contention") vk_adaptive_contention = false;
             else if (arg == L"--vk-sync-ion-lift") vk_sync_ion_lift = true;
             else if (arg == L"--no-vk-sync-ion-lift") vk_sync_ion_lift = false;
+            else if (arg == L"--vk-dx12-input" || arg.rfind(L"--vk-dx12-input=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-dx12-input" ? need() : std::wstring(arg.substr(16))));
+                if (v == "off") vk_dx12_input_mode = hexen::vk_input::Mode::Off;
+                else if (v == "auto") vk_dx12_input_mode = hexen::vk_input::Mode::Auto;
+                else if (v == "on") vk_dx12_input_mode = hexen::vk_input::Mode::On;
+                else throw std::runtime_error("Expected --vk-dx12-input off|auto|on");
+            }
+            else if (arg == L"--vk-dx12-readback" || arg.rfind(L"--vk-dx12-readback=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-dx12-readback" ? need() : std::wstring(arg.substr(19))));
+                if (v == "copy") vk_dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
+                else if (v == "direct") vk_dx12_readback = hexen::vk_input::ReadbackPath::DirectCpuVisible;
+                else throw std::runtime_error("Expected --vk-dx12-readback copy|direct");
+            }
+            else if (arg == L"--vk-dx12-no-skip-wait") vk_dx12_skip_wait = false;
             else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
             else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
@@ -25409,6 +25489,9 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_framewarp.store(vk_framewarp);
         st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.vk_sync_ion_lift.store(vk_sync_ion_lift);
+        st.vk_dx12_input_mode.store(int(vk_dx12_input_mode));
+        st.vk_dx12_readback.store(int(vk_dx12_readback));
+        st.vk_dx12_skip_wait.store(vk_dx12_skip_wait);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);

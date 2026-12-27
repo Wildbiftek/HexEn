@@ -7,6 +7,7 @@
 #include <vector>
 #include "vk_correction_pacing.hpp"
 #include "vk_ion_ring.hpp"
+#include "vk_input_producer.hpp"
 #include "foveated_nr.hpp"
 
 // Worker-thread only. VK headers and loader stay out of the release build.
@@ -38,6 +39,9 @@ struct AsyncVk {
         bool flowCatchup=false; // Step 5: Measured +-2 GPU catch-up search
         bool vkBaseTier=false;  // Step 6: Imitate Vulkan 1.3 + QCOM ip1 base tier
         bool vkFramewarp=false; // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
+        hexen::vk_input::Mode dx12InputMode = hexen::vk_input::Mode::Off; // Step 4: DX12 Compute -> Vulkan Draw (off by default)
+        hexen::vk_input::ReadbackPath dx12Readback = hexen::vk_input::ReadbackPath::CopyReadback;
+        bool dx12SkipCaptureWait = true;
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -209,6 +213,10 @@ struct AsyncVk {
     virtual bool dynamic_single_submit_active() const { return false; }
     virtual bool high_priority_active() const { return false; }
     virtual double last_proxy_service_ms() const { return 0.0; }
+    virtual double last_draw_service_ms() const { return 0.0; }
+    virtual void set_dx12_input_active(bool /*enable*/) {}
+    virtual bool dx12_input_active() const { return false; }
+    virtual hexen::vk_input::Stats dx12_input_stats() const { return {}; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);
 #ifdef HEXEN_ASYNC_VK

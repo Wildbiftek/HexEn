@@ -193,6 +193,8 @@ SOURCES = [
     NATIVE_DIR / "gpu_antiflicker.hpp",
     NATIVE_DIR / "async_vulkan.hpp",
     NATIVE_DIR / "vk_ion_ring.hpp",
+    NATIVE_DIR / "vk_input_producer.hpp",
+    NATIVE_DIR / "vk_dx12_input_producer.hpp",
     NATIVE_DIR / "vk_recovery.hpp",
     NATIVE_DIR / "vk_selfcheck.hpp",
     NATIVE_DIR / "vulkan_apex.hpp",
