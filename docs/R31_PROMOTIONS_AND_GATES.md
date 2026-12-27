@@ -33,3 +33,36 @@ Run from the HexEn repository root on unlocked AC power with the game window ope
 # Test C (Optional — 60 FPS game in Sync while Hot >= 48 W SoC, e.g. RE3 / Skyrim / KCD 2):
 .\.venv\Scripts\python.exe -m scripts.bench_r31_live_gates --only c --title "<60FPSGame>" --c-seconds 20
 ```
+
+## Live Clair Obscur AC Gate Results (`2880×1800` Borderless HDR, `unlocked, AC`)
+
+Measured via `python -m scripts.bench_r31_live_gates --only all --title "Clair Obscur" --seconds 16 --test-vk-sync-ion`:
+
+### Test A — Heavy-3D Sync Gate (`1x_384` + Neural History 50% ABBA & Foveated `1x_512→448`)
+
+| Arm | Fresh/s | Age p50 / p95 | Gap p95 | QNN p50 | SoC / GPU W | Faults |
+|---|---:|---:|---:|---:|---:|---:|
+| **DX12 Matched Sync (`1x_384` NH50, mean 2x)** | **27.29/s** | **12.3 / 14.5 ms** | **53.5 ms** | 9.1 ms | 51.15 / 19.18 W | 0 |
+| Vulkan 1.4 Matched Sync (`1x_384` NH50, mean 2x) | 25.32/s | 20.9 / 67.6 ms | 86.2 ms | 9.1 ms | 51.03 / 18.82 W | 0 |
+| **DX12 Matched Sync (`1x_512→448` Foveated)** | **27.3/s** | **14.2 / 16.1 ms** | **51.8 ms** | 10.8 ms | 51.95 / 19.19 W | 0 |
+| Vulkan 1.4 Matched Sync (`1x_512→448` Foveated) | 25.4/s | 21.5 / 67.6 ms | 86.3 ms | 10.8 ms | 51.82 / 18.88 W | 0 |
+| Vulkan Sync `1x_384` `--no-vk-sync-ion-lift` | 26.1/s | 22.1 / 68.5 ms | 85.5 ms | 9.1 ms | 51.66 / 18.92 W | 0 |
+| Vulkan Sync `1x_384` `--vk-sync-ion-lift` (418/419 ION) | 26.0/s | 20.9 / 67.6 ms | 83.9 ms | 9.1 ms | 51.40 / 18.94 W | 0 |
+
+- **Verdict: HOLD `--auto-vk-sync` default OFF.** DX12 Matched Sync's Node-1 async compute proxy avoids Node-0 3D contention completely (`Age95 14.5 ms` vs Vulkan `67.6 ms`, `Gap95 53.5 ms` vs `86.2 ms`, `+7.8%` fresh/s). Vulkan Sync remains selectable explicitly (and via `--auto-vk-sync` for light 60 FPS scenes where Vulkan wins `57.0` vs `55.9 fresh/s` and `Age95 16.6` vs `20.2 ms`).
+
+### Test B1 — Vulkan Tier-1 Contention Gate (`Async 1x_640` ABBA, ~27 FPS Heavy 3D)
+
+| Arm (mean 2x ABBA) | DispFPS | Fresh/s | Age p95 | Gap p95 | Tier-2 Frames / Blocked | SoC W |
+|---|---:|---:|---:|---:|---:|---:|
+| Vulkan `--no-vk-adaptive-contention` | 26.41 | 22.35/s | 136.4 ms | 61.6 ms | n/a | 54.25 W |
+| **Vulkan `--vk-adaptive-contention` (r31 default ON)** | **26.88 (+1.8%)** | **23.05/s (+3.1%)** | **111.9 ms (-24.5 ms)** | **51.2 ms (-10.4 ms)** | **0 / 853 blocked** | 54.69 W |
+
+- **Verdict: PASS — confirmed default ON for Vulkan.** The `>= 40 FPS` harmonic-`dt` gate blocked all `853` Tier-2 escalations and flipped the prior `+31 ms` Age95 regression into a **`-24.5 ms` Age95 win** and **`-10.4 ms` Gap95 win**.
+
+### Test B2 — Vulkan Framewarp PowerGate Check (`Clair Obscur`, `55.1 W` SoC)
+
+- `--no-vk-framewarp`: `27.1 FPS`, `Age95 112.0 ms`, `Gap95 49.6 ms`, `SoC 54.76 W`, `fills=0`.
+- `--vk-framewarp`: `27.0 FPS`, `Age95 111.7 ms`, `Gap95 50.5 ms`, `SoC 55.13 W`, `fills=0`, `fail=0`, `faults=0`.
+- **Verdict: PowerGate safety confirmed (>45 W ceiling held fills cleanly at 0 with zero overhead).** Still needs a `< 40 W` SoC 30–40 FPS scene for live eyeball fill check before considering default ON; kept default OFF.
+
