@@ -856,6 +856,28 @@ float4 reconstruct(int2 p) {
         }
         if(protect>0) relit=lerp(relit,base,.88*protect);
     }
+    int xray=(regional>>6)&3;
+    [branch] if(xray==1) {
+        if(hdrMode) {
+            float3 xd=(relit-base)/max(white,1e-4);
+            relit=clamp(.214+xd*4.,0.,1.5)*white;
+        } else {
+            relit=saturate((128./255.)+(relit-base)*4.);
+        }
+    } else if(xray==2) {
+        if(hdrMode) {
+            float invW=1./max(white,1e-4);
+            float sil=clamp(dot(base,float3(.2126,.7152,.0722))*invW*.08,0.,.40);
+            float dl=dot(relit-base,float3(.25,.50,.25))*invW;
+            float ao=saturate(-dl*8.), bn=saturate(dl*8.);
+            relit=(sil.xxx+ao*float3(.03,.55,1.)+bn*float3(1.,.45,.04))*white;
+        } else {
+            float sil=.22*dot(base,float3(.299,.587,.114));
+            float dl=dot(relit-base,float3(.25,.50,.25))*(255./16.);
+            float ao=saturate(-dl), bn=saturate(dl);
+            relit=saturate(sil.xxx+ao*float3(25./255.,190./255.,1.)+bn*float3(1.,175./255.,30./255.));
+        }
+    }
 #endif
     return action==7 ? float4(relit,1) : float4(relit-base,0);
 }

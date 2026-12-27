@@ -11506,7 +11506,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             bool selfcheck_checked_cur = false;
                             bool selfcheck_passed_cur = false;
                             const bool post_extras_cur = sync_focus.enabled || sync_focus.preview || sync_focus.outline ||
-                                st.xray_mode.load() || st.snapshot_requested.load() ||
+                                st.snapshot_requested.load() ||
                                 st.capture_first_post_resume_bgra.load() || st.record_samples.load() || latch_still_mode;
                             const bool history_active_cur = sync_family>=0 &&
                                 (neural::settings(sync_family,neural::command[sync_family].load()).variant!=0);
@@ -12032,10 +12032,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         else if (st.split_mode.load()==5)
                                             unsupported="turn off Loupe (Ctrl+Alt+C) for GPU output";
                                         else if (focus.enabled || focus.preview || focus.outline ||
-                                                 st.xray_mode.load() ||
                                                  st.snapshot_requested.load() || st.capture_first_post_resume_bgra.load() ||
                                                  st.record_samples.load() || latch_still_mode)
-                                            unsupported="turn off Foveation, X-Ray and recording";
+                                            unsupported="turn off Foveation and recording";
                                     }
                                 }
                                 if (unsupported == nullptr && st.sync_mode.load() && (st.sync_matched || probe_sync)) {
@@ -12708,7 +12707,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (gpu_frame) {
                         // UI state can change during capture. Drop the input
                         // instead of sending a missing map to CPU composition.
-                        if (lens_only || !use_native || (sync_now!=matched_route) || recording || split_mode_cur==5 || xray_mode_cur ||
+                        if (lens_only || !use_native || (sync_now!=matched_route) || recording || split_mode_cur==5 ||
                             passes!=1 || dispatched_preset!=gpu->preset ||
                             cur_cfg_key.foveation.enabled || engine.foveated_preset>=0 ||
                             (gpu->is_hdr() && hdr_params.sdr_white_scale!=gpu->white) ||
@@ -13776,7 +13775,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 boost*strength/255.f,pv.surface_lock,st.regional_motion,hud_guard_cur,
                                                 now_ms(),elastic_ctrl.source_period_ms(),
                                                 front_ms+hex_ms+back_ms,local_motion,scanout_view,swapchain.Get(),
-                                                pv.image,split_mode_cur,split_x);
+                                                pv.image,split_mode_cur,split_x,xray_mode_cur);
                             };
                             const bool mark_gate=st.gate_ms>=0 && async_readback && readback.stall &&
                                 (!st.gate_pressure || readbacks.limited()) && readbacks.allow_upload(st.gate_load);
@@ -13812,7 +13811,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(borrowed.owner && dx12 && dx12->slip && !dx12->split_proxy && !npu_hold_off())
                                         ++sess_tel.hybrid.slip_fused;
                                     hold_slip=!npu_hold_off() && borrowed.owner && dx12 && dx12->slip && !dx12->bypass_warp && !dx12->camera_shadow && first_present_committed &&
-                                        !recording && !split_mode_cur && !capture_is_monitor_space && admission.event;
+                                        !recording && !split_mode_cur && !xray_mode_cur && !capture_is_monitor_space && admission.event;
                                     if(!hold_slip) hr_check(borrowed.release(),"Return WGC input");
                                     // Diagnostic D3D11 reference still samples the WGC surface
                                     // when the late callback records the comparison draw.
@@ -15259,7 +15258,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         gpu->legacy_hud = pv.legacy_hud;
                         gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
                                                nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify,
-                                               split_x, split_mode_cur);
+                                               split_x, split_mode_cur, xray_mode_cur);
                         if(dx12->shared_input) ++sess_tel.sync_shared_frames;
                         if(dx12->draw_fit) ++sess_tel.sync_draw_frames;
                         if (sess_enabled) {

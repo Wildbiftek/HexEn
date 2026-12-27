@@ -401,5 +401,30 @@ void main() {
         }
     }
 
+    int xray = (pc.regional >> 6) & 3;
+    if (xray == 1) {
+        if (pc.hdrMode != 0) {
+            vec3 xd = (relit - base) * invWhite;
+            relit = clamp(vec3(0.214) + xd * 4.0, 0.0, 1.5) * pc.white;
+        } else {
+            relit = clamp(vec3(128.0 / 255.0) + (relit - base) * 4.0, 0.0, 1.0);
+        }
+    } else if (xray == 2) {
+        if (pc.hdrMode != 0) {
+            float sil = clamp(dot(base, vec3(0.2126, 0.7152, 0.0722)) * invWhite * 0.08, 0.0, 0.40);
+            float dl = dot(relit - base, vec3(0.25, 0.50, 0.25)) * invWhite;
+            float ao = clamp(-dl * 8.0, 0.0, 1.0);
+            float bn = clamp( dl * 8.0, 0.0, 1.0);
+            relit = (vec3(sil) + ao * vec3(0.03, 0.55, 1.0) + bn * vec3(1.0, 0.45, 0.04)) * pc.white;
+        } else {
+            float sil = 0.22 * dot(base, vec3(0.299, 0.587, 0.114));
+            float dl = dot(relit - base, vec3(0.25, 0.50, 0.25)) * (255.0 / 16.0);
+            float ao = clamp(-dl, 0.0, 1.0);
+            float bn = clamp( dl, 0.0, 1.0);
+            relit = clamp(vec3(sil) + ao * vec3(25.0 / 255.0, 190.0 / 255.0, 1.0)
+                                    + bn * vec3(1.0, 175.0 / 255.0, 30.0 / 255.0), 0.0, 1.0);
+        }
+    }
+
     outColor = (pc.action == 7) ? vec4(relit, 1.0) : vec4(relit - base, 0.0);
 }

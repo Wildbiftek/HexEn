@@ -1117,14 +1117,15 @@ struct LiveHybrid {
     void draw_matched_slot(IDXGISwapChain1* chain, const MatchedTicket& tk, float scale, bool hud,
                            bool corrected, ID3D12Resource* offscreen_rt = nullptr,
                            int lock_mode = 0, bool continuous = false,
-                           int split_x = 0, int split_mode = 0) {
+                           int split_x = 0, int split_mode = 0, int xray_mode = 0) {
         if (!dx || tk.slot < 0 || tk.slot >= int(dx->slots) || !tk.source_id ||
             dx->ring[tk.slot].proxy != tk.proxy_fence || (corrected && dx->resident_guide && !tk.packed))
             throw std::runtime_error("Stale matched correction");
         const BYTE* slot_ptr = (corrected && tk.packed) ? dx->ring[tk.slot].write : nullptr;
         const void* e = slot_ptr ? slot_ptr : static_cast<const void*>(edit.data.data());
         const void* g = (slot_ptr && !dx->resident_guide) ? (slot_ptr + dx->grid_bytes) : static_cast<const void*>(guide.data.data());
-        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0) | ((hud && legacy_hud) ? 32 : 0);
+        const int xray_bits = (std::clamp(xray_mode, 0, 2) & 3) << 6;
+        const int reg = (hud ? 2 : 0) | (continuous ? 8 : 0) | ((hud && legacy_hud) ? 32 : 0) | xray_bits;
         dx->render(chain, Settings{width, height, width, height, 0, is_hdr() ? 1 : 0, is_hdr() ? white : 1.f, 1},
                    Alignment{0, 0, scale, 1, 0, 0, lock_mode, reg}, corrected, false,
                    corrected ? e : nullptr, (corrected && !dx->resident_guide) ? g : nullptr,
@@ -1584,7 +1585,7 @@ struct LiveHybrid {
     void finish(ID3D11Texture2D* back, const universal_teacher::PublishedEffect* effect, Match& match,
                 float strength, int lock, bool regions, bool hud, double now, double period,
                 double work=0, bool local_motion=false, Target target={},IDXGISwapChain1* chain=nullptr,
-                overlay_extras::ImageTuning image={}, int split_mode=0, int split_x=0) {
+                overlay_extras::ImageTuning image={}, int split_mode=0, int split_x=0, int xray_mode=0) {
         if (!dx && !vk && !target)
             hr_check(device->CreateRenderTargetView(back, nullptr, &target), "Hybrid output");
         const bool cont_mode = !verify && !compare_output;
@@ -1714,8 +1715,9 @@ struct LiveHybrid {
         bool cropped = source.Get() == owned_view.Get();
         const int cont_flags = cont_mode ? (8 + (match.ambient_only ? 16 : 0)) : 0;
         const int leg_hud_flag = (hud && legacy_hud) ? 32 : 0;
+        const int xray_bits = (std::clamp(xray_mode, 0, 2) & 3) << 6;
         Alignment pose{float(match.dx)+match.sub_dx,float(match.dy)+match.sub_dy,strength*match.weight,
-                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)+cont_flags+leg_hud_flag};
+                       age_weight,cropped?0:cx,cropped?0:cy,lock,int(regions)+2*int(hud)+cont_flags+leg_hud_flag+xray_bits};
         const bool refine=match.accept && !match.ambient_only && regions && local_motion && sampled_at>last;
         if(refine) ++stats.refinements;
         if(vk) {

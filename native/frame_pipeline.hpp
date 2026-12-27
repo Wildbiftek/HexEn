@@ -240,7 +240,7 @@ inline constexpr const char* matched_sync_blocker(const MatchedSyncGate& g) {
     if (g.auto_preset || g.calibrated_preset)
         return "turn off Auto preset for Matched Sync";
     if (g.split_mode == 5 || g.post_extras)
-        return "turn off Foveation, Loupe, X-Ray and recording";
+        return "turn off Foveation, Loupe and recording";
     if (!g.family_ok)
         return "Matched Sync needs Preset A or B (non-tiled unified)";
     if (!g.pure_proxy)
