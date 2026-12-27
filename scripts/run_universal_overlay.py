@@ -214,6 +214,7 @@ SOURCES = [
     NATIVE_DIR / "fse_standdown.hpp",
     NATIVE_DIR / "borderless_autolock.hpp",
     NATIVE_DIR / "gpu_auto_hysteresis.hpp",
+    NATIVE_DIR / "look_presets.hpp",
     NATIVE_DIR / "coop_link.hpp",
     NATIVE_DIR / "coop_alignment.hpp",
     NATIVE_DIR / "pipeline_panel.hpp",

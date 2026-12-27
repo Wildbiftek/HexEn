@@ -31,13 +31,17 @@ struct LastNpuInput {
     int boost_milli = 1000;
     bool wp_active = false;
     bool legacy_bright = false;
+    int tone_milli = 1000;
+    int structure_milli = 1000;
 
     bool matches(int next, uint64_t current, const std::vector<float>& previous,
                  const std::vector<float>& input, int cur_wp_milli = 1000,
                  int cur_boost_milli = 1000, bool cur_wp_active = false,
-                 bool cur_legacy_bright = false) const {
+                 bool cur_legacy_bright = false,
+                 int cur_tone_milli = 1000, int cur_structure_milli = 1000) const {
         return preset >= 0 && preset == next && execution == current && wp_milli == cur_wp_milli &&
                wp_active == cur_wp_active && legacy_bright == cur_legacy_bright &&
+               tone_milli == cur_tone_milli && structure_milli == cur_structure_milli &&
                (!wp_active || boost_milli == cur_boost_milli) &&
                !input.empty() && previous.size() == input.size() &&
                std::memcmp(previous.data(), input.data(), input.size() * sizeof(float)) == 0;

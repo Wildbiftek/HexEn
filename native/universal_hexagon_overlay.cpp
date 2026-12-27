@@ -1889,10 +1889,11 @@ struct AnyStudentEngine {
         bool matches(const overlay_extras::LastNpuInput& key, int preset, uint64_t execution,
                      const std::vector<float>& first, const std::vector<float>& last,
                      bool mixed, int wp_milli = 1000, int boost_milli = 1000,
-                     bool wp_active = false, bool legacy_bright = false) const {
+                     bool wp_active = false, bool legacy_bright = false,
+                     int tone_milli = 1000, int struct_milli = 1000) const {
             return remaining &&
-                   (!mixed || key.matches(preset, execution, coarse, first, wp_milli, boost_milli, wp_active, legacy_bright)) &&
-                   key.matches(preset, execution, base, last, wp_milli, boost_milli, wp_active, legacy_bright);
+                   (!mixed || key.matches(preset, execution, coarse, first, wp_milli, boost_milli, wp_active, legacy_bright, tone_milli, struct_milli)) &&
+                   key.matches(preset, execution, base, last, wp_milli, boost_milli, wp_active, legacy_bright, tone_milli, struct_milli);
         }
 
         // Retain only the unfiltered correction. Neither a temporal edit nor a published
@@ -2554,6 +2555,8 @@ struct AnyStudentEngine {
         const bool cur_wp_active = (sync_wp_cfg.mode != 0);
         const int cur_boost_milli = e1.white_point_boost_milli();
         const bool cur_leg_bright = e1.legacy_bright();
+        const int cur_tone_milli = int(std::lround(double(e1.nr_tone()) * 1000.0));
+        const int cur_struct_milli = int(std::lround(double(e1.nr_structure()) * 1000.0));
         set_white_point_active(cur_wp_active);
         if(can_reuse) {
             const float wp_s = sync_wp_tracker.evaluate(
@@ -2569,6 +2572,8 @@ struct AnyStudentEngine {
             last_sync_input.wp_milli==cur_wp_milli &&
             last_sync_input.wp_active==cur_wp_active &&
             last_sync_input.legacy_bright==cur_leg_bright &&
+            last_sync_input.tone_milli==cur_tone_milli &&
+            last_sync_input.structure_milli==cur_struct_milli &&
             (!cur_wp_active || last_sync_input.boost_milli==cur_boost_milli);
         if (!same_context) recent.invalidate();
         if (recent.swapped) {
@@ -2581,13 +2586,16 @@ struct AnyStudentEngine {
         if (can_reuse) {
             const bool first_hit = e2.has_prev() &&
                 last_sync_input.matches(pidx, hex.execution_serial, S1.proxy, u_delta1,
-                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
+                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright,
+                                        cur_tone_milli, cur_struct_milli);
             const bool primary = first_hit && (!mixed ||
                 last_sync_input.matches(pidx, hex.execution_serial, S2.proxy, u_next_hi,
-                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright));
+                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright,
+                                        cur_tone_milli, cur_struct_milli));
             const bool returning = !primary && recent.matches(last_sync_input, pidx, hex.execution_serial,
                                                                u_delta1, mixed ? u_next_hi : u_delta1, mixed,
-                                                               cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
+                                                               cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright,
+                                                               cur_tone_milli, cur_struct_milli);
             if (primary || returning) {
                 e2.materialize_slot_proxy_history(S2);
                 if (!pair) e1.materialize_slot_proxy_history(S1);
@@ -2659,7 +2667,7 @@ struct AnyStudentEngine {
             const double t1 = now_ms();
             hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
                                       out1, uint32_t(e1.out_elems() * 2));
-            if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright};
+            if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright, cur_tone_milli, cur_struct_milli};
             npu_calls.fetch_add(1, std::memory_order_relaxed);
             const double t2 = now_ms();
             if(conditioned) nt.pass[0].publish(e1,S1.proxy,S1.proxy,out1,pool);
@@ -2720,7 +2728,7 @@ struct AnyStudentEngine {
 
         if(conditioned) nt.pass[1].publish(e2,u_proxy_hi,S2.proxy,out2,pool);
         e2.decode_pass2_total_edit(S2, u_proxy_hi, out2, temporal, pool, matched_fp16_dst, out_fp16_written);
-        if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright};
+        if (can_reuse) last_sync_input = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright, cur_tone_milli, cur_struct_milli};
         const double t5 = now_ms();
 
         const double p1_ms = t1 - t0;
@@ -3200,8 +3208,8 @@ struct OverlayState {
     std::atomic<int> live_wp_pct{100};
     std::atomic<int> live_wp_milli{1000};
     float nr_style = 0.0f;                 // lab CLI [-0.08..+0.08]
-    float nr_tone = 1.0f;                  // CLI [0.50..1.35]
-    float nr_structure = 1.0f;             // CLI [0.50..1.35]
+    std::atomic<float> nr_tone{1.0f};      // Live [0.50..1.35]
+    std::atomic<float> nr_structure{1.0f}; // Live [0.50..1.35]
     hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto;
     std::atomic<overlay_extras::ImageTuning> image{overlay_extras::ImageTuning{}};
     std::atomic<foveated::Settings> foveation{foveated::Settings{}};
@@ -3721,6 +3729,8 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.surface_lock = std::clamp(st.surface_lock.load(std::memory_order_relaxed), 0, 2);
     e.white_point_mode = std::clamp(st.white_point_mode.load(std::memory_order_relaxed), 0, 2);
     e.white_point_pct = std::clamp(st.white_point_pct.load(std::memory_order_relaxed), 70, 150);
+    e.nr_tone_pct = hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed), hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+    e.nr_structure_pct = hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed), hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
     e.hdr_mode = std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2);
     e.history = st.history;
     e.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
@@ -3759,6 +3769,8 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     st.surface_lock.store(std::clamp(prof.surface_lock, 0, 2), std::memory_order_release);
     st.white_point_mode.store(std::clamp(prof.white_point_mode, 0, 2), std::memory_order_release);
     st.white_point_pct.store(std::clamp(prof.white_point_pct, 70, 150), std::memory_order_release);
+    st.nr_tone.store(hexen::look::pct_to_float(prof.nr_tone_pct, hexen::look::kMinTonePct, hexen::look::kMaxTonePct), std::memory_order_release);
+    st.nr_structure.store(hexen::look::pct_to_float(prof.nr_structure_pct, hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct), std::memory_order_release);
     if (!st.hdr_override_cli) st.hdr_mode.store(std::clamp(prof.hdr_mode, 0, 2), std::memory_order_release);
     st.restore_history(prof.history);
     st.auto_preset.store(prof.auto_preset, std::memory_order_release);
@@ -3858,6 +3870,8 @@ void save_overlay_prefs(OverlayState& st) {
             {"surface_lock", st.surface_lock.load(std::memory_order_relaxed)},
             {"white_point_mode", st.white_point_mode.load(std::memory_order_relaxed)},
             {"white_point_pct", st.white_point_pct.load(std::memory_order_relaxed)},
+            {"nr_tone_pct", hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed), hexen::look::kMinTonePct, hexen::look::kMaxTonePct)},
+            {"nr_structure_pct", hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed), hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct)},
             {"hdr_mode", hexen_hdr::hdr_mode_key(static_cast<hexen_hdr::HdrMode>(std::clamp(st.hdr_mode.load(std::memory_order_relaxed), 0, 2)))},
             {"neural_history", st.history.to_json()},
             {"auto_preset", st.auto_preset.load(std::memory_order_relaxed)},
@@ -6435,6 +6449,9 @@ struct AsyncTeacherRunner {
                     if (local_p1.size() >= size_t(e1.grid_w()) * size_t(e1.grid_h()) * 3u) {
                         st.screen_env.update_from_proxy_rgb3(local_p1.data(), e1.grid_w(), e1.grid_h());
                     }
+                    eng.set_nr_conditioning(st.nr_style,
+                                            st.nr_tone.load(std::memory_order_relaxed),
+                                            st.nr_structure.load(std::memory_order_relaxed));
                     eng.set_legacy_bright(cur_leg_bright, cur_leg_deadband);
                     eng.set_white_point_active(cur_wp_active);
                     eng.set_white_point_boost(cur_boost);
@@ -6442,6 +6459,8 @@ struct AsyncTeacherRunner {
                     st.live_wp_pct.store(int(std::lround(wp_s * 100.0f)), std::memory_order_relaxed);
                     const int cur_wp_milli = e1.white_point_milli();
                     const int cur_boost_milli = e1.white_point_boost_milli();
+                    const int cur_tone_milli = int(std::lround(double(e1.nr_tone()) * 1000.0));
+                    const int cur_struct_milli = int(std::lround(double(e1.nr_structure()) * 1000.0));
                     st.live_wp_milli.store(cur_wp_milli, std::memory_order_relaxed);
                     const auto& previous = output.prev_published();
                     // S1.proxy may be overwritten by the second lift. Keep the
@@ -6452,6 +6471,8 @@ struct AsyncTeacherRunner {
                                       prior.wp_milli == cur_wp_milli &&
                                       prior.wp_active == cur_wp_active &&
                                       prior.legacy_bright == cur_leg_bright &&
+                                      prior.tone_milli == cur_tone_milli &&
+                                      prior.structure_milli == cur_struct_milli &&
                                       (!cur_wp_active || prior.boost_milli == cur_boost_milli);
                     if (!same) {
                         recent.invalidate();
@@ -6460,13 +6481,16 @@ struct AsyncTeacherRunner {
                     const auto* resident = held_key ? held_key.get() : previous.get();
                     const bool first_hit = same && prior.matches(pidx, hex.execution_serial,
                                             mixed ? S1.proxy : resident->proxy, local_p1,
-                                            cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
+                                            cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright,
+                                            cur_tone_milli, cur_struct_milli);
                     const bool primary = first_hit && (!mixed ||
                         prior.matches(pidx, hex.execution_serial, resident->proxy, baseline,
-                                      cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright));
+                                      cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright,
+                                      cur_tone_milli, cur_struct_milli));
                     const bool returning = !primary && recent.matches(prior, pidx, hex.execution_serial,
                                                                         local_p1, baseline, mixed,
-                                                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright);
+                                                                        cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright,
+                                                                        cur_tone_milli, cur_struct_milli);
                     const bool repeat = primary || returning;
                     if (!repeat && (recent.remaining || recent.repeated)) {
                         auto& slot = output.slot(0);
@@ -6857,7 +6881,7 @@ struct AsyncTeacherRunner {
                     prior = {};
                     if (cacheable && output.prev_published().get() == wip.get()) {
                         if (mixed && !repeat) S1.proxy.swap(local_p1);
-                        prior = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright};
+                        prior = {pidx, hex.execution_serial, cur_wp_milli, cur_boost_milli, cur_wp_active, cur_leg_bright, cur_tone_milli, cur_struct_milli};
                     }
                     const CpuTimesMs step_cpu1 = get_thread_cpu_times_ms();
                     const double step_prod_cpu_ms = std::max(0.0, step_cpu1.total() - step_cpu0.total());
@@ -8368,8 +8392,8 @@ struct SessionTelemetry {
                 {"os_hdr_enabled", st.os_hdr_enabled.load(std::memory_order_relaxed)},
                 {"sdr_white_nits", st.hdr_white_nits_override > 0.0f ? int(std::lround(st.hdr_white_nits_override)) : st.os_sdr_white_nits.load(std::memory_order_relaxed)},
                 {"pass1_slipstream", st.pass1_slipstream.load(std::memory_order_relaxed)},
-                {"nr_tone", st.nr_tone},
-                {"nr_structure", st.nr_structure},
+                {"nr_tone", st.nr_tone.load(std::memory_order_relaxed)},
+                {"nr_structure", st.nr_structure.load(std::memory_order_relaxed)},
                 {"nr_style", st.nr_style},
                 {"pair_policy", st.pair_policy == hexen::PairPolicy::Predictive ? "predictive" :
                                 st.pair_policy == hexen::PairPolicy::Cadence ? "cadence" :
@@ -8529,7 +8553,9 @@ struct WorkerModel {
         const bool live_stabilize = !st.sync_verify && !st.hybrid_check;
         engine.set_area_proxy(live_stabilize);
         engine.set_anti_flicker_temporal(live_stabilize);
-        engine.set_nr_conditioning(st.nr_style, st.nr_tone, st.nr_structure);
+        engine.set_nr_conditioning(st.nr_style,
+                                   st.nr_tone.load(std::memory_order_relaxed),
+                                   st.nr_structure.load(std::memory_order_relaxed));
         if (st.npu_inject_active.load(std::memory_order_relaxed)) {
             hex.before_exec_hook = [&st, hptr = &hex](const char* op) {
                 const uint64_t local_calls = hptr->exec_calls_since_load.load(std::memory_order_relaxed);
@@ -9597,11 +9623,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     foveated::Settings foveation{};
                     bool lens_only=false,lens_open=false;
                     uint64_t history_command=0;
+                    int nr_tone_milli = 1000, nr_structure_milli = 1000;
                     bool same_infer_cfg(const FrameConfigKey& o) const {
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
                                passes == o.passes && sync == o.sync && history_command==o.history_command &&
                                wp_mode == o.wp_mode && (wp_mode != 2 || wp_pct == o.wp_pct) &&
                                (wp_mode == 0 || boost_idx == o.boost_idx) &&
+                               nr_tone_milli == o.nr_tone_milli && nr_structure_milli == o.nr_structure_milli &&
                                hdr_active == o.hdr_active && (!hdr_active || hdr_white_nits == o.hdr_white_nits) &&
                                foveation.same_geometry(o.foveation);
                     }
@@ -12454,9 +12482,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const float wp_f = float(wp_milli) * 0.001f;
                                         armed_ion_tok = pipe.acquire_ion_write(wp_milli);
                                         if (armed_ion_tok.valid()) {
+                                            const float live_tone = st.nr_tone.load(std::memory_order_relaxed);
+                                            const float live_struct = st.nr_structure.load(std::memory_order_relaxed);
+                                            const bool live_custom = lift_e.has_custom_conditioning() ||
+                                                std::fabs(live_tone - 1.0f) > 1e-4f || std::fabs(live_struct - 1.0f) > 1e-4f;
                                             vk->arm_ion_token(armed_ion_tok, 1.0f / wp_f,
-                                                              lift_e.nr_style(), lift_e.nr_tone(), lift_e.nr_structure(),
-                                                              lift_e.has_custom_conditioning());
+                                                              lift_e.nr_style(), live_tone, live_struct,
+                                                              live_custom);
                                         }
                                     }
 #endif
@@ -12734,7 +12766,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         pv.surface_lock, wp_mode_cur, wp_pct_cur,
                         eff_white_nits_i, frame_is_hdr,
                         use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open,
-                        neural::command[hex.unified_preset_tag=="preset-a"?0:1].load()
+                        neural::command[hex.unified_preset_tag=="preset-a"?0:1].load(),
+                        int(std::lround(double(st.nr_tone.load(std::memory_order_relaxed)) * 1000.0)),
+                        int(std::lround(double(st.nr_structure.load(std::memory_order_relaxed)) * 1000.0))
                     };
                     if (pipe.host_rate.clock.previous &&
                         (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || !local_motion || gpu_frame ||
@@ -14986,6 +15020,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (st.panel_ptr) st.panel_ptr->repaint();
                             }
                             engine.recurrence.at=t_frame0;
+                            engine.set_nr_conditioning(st.nr_style,
+                                                       st.nr_tone.load(std::memory_order_relaxed),
+                                                       st.nr_structure.load(std::memory_order_relaxed));
                             engine.set_legacy_bright(st.legacy_bright.load(std::memory_order_relaxed),
                                                      st.legacy_bright_explicit.load(std::memory_order_relaxed));
                             engine.set_white_point_boost(boost);
@@ -19281,8 +19318,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     st.pass1_slipstream.store(pass1_slipstream);
     st.force_pass1_slipstream = pass1_slipstream;
     st.slack_eco = slack_eco;
-    st.nr_tone = nr_tone;
-    st.nr_structure = nr_structure;
+    st.nr_tone.store(nr_tone, std::memory_order_release);
+    st.nr_structure.store(nr_structure, std::memory_order_release);
     st.nr_style = nr_style;
     st.pair_policy = pair_policy;
     if (!sync_mode || selected.is_tile_ref) deadline_hz = 0;
@@ -23594,6 +23631,7 @@ int wmain(int argc, wchar_t** argv) {
     bool has_hdr_arg = false;
     float hdr_white_nits_override = 0.0f;
     float nr_tone = 1.0f, nr_structure = 1.0f, nr_style = 0.0f;
+    bool has_nr_tone_arg = false, has_nr_structure_arg = false;
     bool thermal_guard = true;
     bool thermal_cadence = false;
     bool thermal_relative_caps = false;
@@ -24365,8 +24403,8 @@ int wmain(int argc, wchar_t** argv) {
                 if (n < 80.0f || n > 480.0f) throw std::runtime_error("--hdr-white-nits must be 80..480");
                 hdr_white_nits_override = n;
             }
-            else if (arg == L"--nr-tone") nr_tone = std::clamp(std::stof(need()), 0.50f, 1.35f);
-            else if (arg == L"--nr-structure") nr_structure = std::clamp(std::stof(need()), 0.50f, 1.35f);
+            else if (arg == L"--nr-tone") { nr_tone = std::clamp(std::stof(need()), 0.50f, 1.35f); has_nr_tone_arg = true; }
+            else if (arg == L"--nr-structure") { nr_structure = std::clamp(std::stof(need()), 0.50f, 1.35f); has_nr_structure_arg = true; }
             else if (arg == L"--nr-style") nr_style = std::clamp(std::stof(need()), -0.08f, 0.08f);
             else if (arg == L"--hud-guard") { hud_guard = true; has_hud_arg = true; }
             else if (arg == L"--no-hud-guard") { hud_guard = false; has_hud_arg = true; }
@@ -24836,6 +24874,14 @@ int wmain(int argc, wchar_t** argv) {
                         white_point_mode = std::clamp(pj.value("white_point_mode", white_point_mode), 0, 2);
                         white_point_pct = std::clamp(pj.value("white_point_pct", white_point_pct), 70, 150);
                     }
+                    if (!has_nr_tone_arg && pj.contains("nr_tone_pct")) {
+                        nr_tone = hexen::look::pct_to_float(pj.value("nr_tone_pct", 100),
+                                                            hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+                    }
+                    if (!has_nr_structure_arg && pj.contains("nr_structure_pct")) {
+                        nr_structure = hexen::look::pct_to_float(pj.value("nr_structure_pct", 100),
+                                                                 hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
+                    }
                     // prefs_version 2 -> 3 anti-flicker migration: promote legacy white_point_mode=0
                     // to Auto (1) and turn off unstable >=75% Preset B U8 recurrent feedback.
                     if (loaded_prefs_ver < 3) {
@@ -24928,8 +24974,8 @@ int wmain(int argc, wchar_t** argv) {
         st.hdr_mode.store(std::clamp(hdr_mode, 0, 2));
         st.hdr_white_nits_override = hdr_white_nits_override;
         st.hdr_override_cli = has_hdr_arg;
-        st.nr_tone = nr_tone;
-        st.nr_structure = nr_structure;
+        st.nr_tone.store(nr_tone, std::memory_order_release);
+        st.nr_structure.store(nr_structure, std::memory_order_release);
         st.nr_style = nr_style;
         st.pair_policy = pair_policy;
         st.auto_preset.store(auto_preset);
@@ -25819,10 +25865,59 @@ int wmain(int argc, wchar_t** argv) {
                 st.set_toast(hdr_mode_toast_text(st));
                 log_status(st, "Cycled HDR Mode (UI)");
             };
+            hooks.get_nr_tone = [&st]() {
+                return hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed),
+                                                 hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+            };
+            hooks.set_nr_tone = [&st](int pct) {
+                const int c = hexen::look::clamp_tone_pct(pct);
+                st.nr_tone.store(hexen::look::pct_to_float(c, hexen::look::kMinTonePct, hexen::look::kMaxTonePct),
+                                 std::memory_order_release);
+                st.notify_worker();
+            };
+            hooks.get_nr_structure = [&st]() {
+                return hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed),
+                                                 hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
+            };
+            hooks.set_nr_structure = [&st](int pct) {
+                const int c = hexen::look::clamp_structure_pct(pct);
+                st.nr_structure.store(hexen::look::pct_to_float(c, hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct),
+                                      std::memory_order_release);
+                st.notify_worker();
+            };
+            hooks.get_look_preset = [&st]() {
+                const int tn = hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed),
+                                                         hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+                const int sn = hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed),
+                                                         hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
+                return hexen::look::match_preset(tn, sn, st.boost_idx.load(std::memory_order_relaxed), st.image.load());
+            };
+            hooks.cycle_look_preset = [&st]() {
+                const int tn = hexen::look::float_to_pct(st.nr_tone.load(std::memory_order_relaxed),
+                                                         hexen::look::kMinTonePct, hexen::look::kMaxTonePct);
+                const int sn = hexen::look::float_to_pct(st.nr_structure.load(std::memory_order_relaxed),
+                                                         hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct);
+                const int cur = hexen::look::match_preset(tn, sn, st.boost_idx.load(std::memory_order_relaxed), st.image.load());
+                const int nxt = hexen::look::next_preset_index(cur);
+                const auto& p = hexen::look::kPresets[size_t(nxt)];
+                st.nr_tone.store(hexen::look::pct_to_float(p.tone_pct, hexen::look::kMinTonePct, hexen::look::kMaxTonePct),
+                                 std::memory_order_release);
+                st.nr_structure.store(hexen::look::pct_to_float(p.structure_pct, hexen::look::kMinStructurePct, hexen::look::kMaxStructurePct),
+                                      std::memory_order_release);
+                st.boost_idx.store(p.boost_idx, std::memory_order_release);
+                st.boost.store(kBoostCycle[size_t(p.boost_idx)], std::memory_order_release);
+                st.image.store(p.image);
+                save_overlay_prefs(st);
+                st.notify_worker();
+                st.set_toast(std::string("Look preset: ") + p.name);
+                log_status(st, (std::string("Applied Look Preset ") + p.name).c_str());
+            };
             hooks.reset_image_extras = [&st]() {
                 st.white_point_mode.store(0, std::memory_order_release);
                 st.white_point_pct.store(100, std::memory_order_release);
                 st.live_wp_pct.store(100, std::memory_order_relaxed);
+                st.nr_tone.store(1.0f, std::memory_order_release);
+                st.nr_structure.store(1.0f, std::memory_order_release);
                 st.surface_lock.store(1, std::memory_order_release);
                 st.notify_worker();
             };

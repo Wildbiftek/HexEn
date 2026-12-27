@@ -20,6 +20,7 @@
 #include <vector>
 #include "overlay_idle.hpp"
 #include "foveated_nr.hpp"
+#include "look_presets.hpp"
 #include "overlay_post_view.hpp"
 #include "overlay_tray.hpp"
 #include "panel_strips.hpp"
@@ -203,6 +204,12 @@ struct PanelHooks {
     std::function<void(int)> set_white_point_pct;
     std::function<int()> get_hdr_mode;
     std::function<void()> cycle_hdr_mode;
+    std::function<int()> get_nr_tone;
+    std::function<void(int)> set_nr_tone;
+    std::function<int()> get_nr_structure;
+    std::function<void(int)> set_nr_structure;
+    std::function<int()> get_look_preset;
+    std::function<void()> cycle_look_preset;
     std::function<void()> reset_image_extras;
     std::function<int()> get_xray;
     std::function<void()> cycle_xray;
@@ -837,10 +844,13 @@ private:
             const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard","Paper white"};
             const int params[]={0,1,2,3,4,9};
             for(int i=0;i<6;++i) {
-                add(BtnKind::Slider,labels[i],0,inner_w,params[i],25);
-                y+=28;
+                add(BtnKind::Slider,labels[i],0,inner_w,params[i],22);
+                y+=24;
             }
-            y+=5;
+            cell(BtnKind::Slider,"Tone",0,2,10,23);
+            cell(BtnKind::Slider,"Structure",1,2,11,23);
+            y+=25;
+            y+=3;
             cell(BtnKind::CycleHdr,"HDR",0,3,0,25);
             cell(BtnKind::CycleWhitePoint,"White point",1,3,0,25);
             cell(BtnKind::CycleSurfaceLock,"Surface lock",2,3,0,25);
@@ -1328,16 +1338,17 @@ private:
     }
 
     static int slider_max(int param,foveated::Settings s) {
-        if (param==9) return 135;
+        if (param==9 || param==10 || param==11) return 135;
         if (param>=7) return foveated::Settings::limit(param==7?s.width:s.height);
         if (param>=5) return 75;
         return param==0 || param==4 ? 100 : 150;
     }
     static int slider_min(int param,int hi) {
         if (param==9) return 75;
+        if (param==10 || param==11) return 50;
         return param>=7 ? -hi : param>=5 ? 20 : param==0 ? 10 : 0;
     }
-    int track_left(const Button& b) const { if(dashboard()) return b.rc.left; return b.rc.left + ((b.param>=5 && b.param<=8) ? 58 : compact_ ? 66 : 112); }
+    int track_left(const Button& b) const { if(dashboard()) return b.rc.left; return b.rc.left + (((b.param>=5 && b.param<=8) || b.param==10 || b.param==11) ? 62 : compact_ ? 66 : 112); }
     void update_drag(int x) {
         if (drag_<0 || drag_>=int(buttons_.size())) return;
         const auto& b=buttons_[size_t(drag_)];
@@ -1350,7 +1361,7 @@ private:
         const auto& b=buttons_[i];
         if (b.kind!=BtnKind::Slider) return;
         if (b.param>=5 && b.param<=8 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
-        constexpr int defaults[]={100,100,100,100,0,60,60,0,0,100};
+        constexpr int defaults[]={100,100,100,100,0,60,60,0,0,100,100,100};
         apply_slider(b,defaults[b.param]);
         if (b.param>=5 && b.param<=8 && hooks_.set_foveation) hooks_.set_foveation(pending_focus_);
         if (hooks_.save_settings) hooks_.save_settings();
@@ -1361,6 +1372,10 @@ private:
             else if (hooks_.set_strength) hooks_.set_strength(value);
         } else if (b.param==9) {
             if (hooks_.set_white_point_pct) hooks_.set_white_point_pct(value);
+        } else if (b.param==10) {
+            if (hooks_.set_nr_tone) hooks_.set_nr_tone(value);
+        } else if (b.param==11) {
+            if (hooks_.set_nr_structure) hooks_.set_nr_structure(value);
         } else if (b.param>=5 && b.param<=8) {
             if (b.param==5) pending_focus_.width=value;
             if (b.param==6) pending_focus_.height=value;
@@ -1520,9 +1535,12 @@ private:
             const int sl = hooks_.get_surface_lock ? hooks_.get_surface_lock() : 1;
             const auto wp = hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
             const int hm = hooks_.get_hdr_mode ? hooks_.get_hdr_mode() : 0;
+            const int nt = hooks_.get_nr_tone ? hooks_.get_nr_tone() : 100;
+            const int ns = hooks_.get_nr_structure ? hooks_.get_nr_structure() : 100;
             signature += "|sl" + std::to_string(sl) + "|wp" + std::to_string(wp.first) + "." +
                          std::to_string(wp.second) + "." + std::to_string(tel.effective_white_point_pct) + "." +
                          std::to_string(tel.effective_white_point_milli) +
+                         "|nr" + std::to_string(nt) + "." + std::to_string(ns) +
                          "|hdr" + std::to_string(hm) + "." + std::to_string(int(tel.hdr_active)) + "." +
                          std::to_string(int(tel.os_hdr_enabled)) + "." + std::to_string(tel.sdr_white_nits);
         }
@@ -1937,7 +1955,9 @@ private:
                 const auto wp_s=hooks_.get_white_point ? hooks_.get_white_point() : std::pair<int,int>{0, 100};
                 const int wp_disp = (wp_s.first == 1) ? std::clamp(tel.effective_white_point_pct, 75, 135)
                                                       : std::clamp(wp_s.second, 75, 135);
-                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights,focus.width,focus.height,focus.x,focus.y,wp_disp};
+                const int tone_disp = hooks_.get_nr_tone ? hexen::look::clamp_tone_pct(hooks_.get_nr_tone()) : 100;
+                const int struct_disp = hooks_.get_nr_structure ? hexen::look::clamp_structure_pct(hooks_.get_nr_structure()) : 100;
+                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights,focus.width,focus.height,focus.x,focus.y,wp_disp,tone_disp,struct_disp};
                 const int v=values[b.param], maxval=slider_max(b.param,focus), minval=slider_min(b.param,maxval);
                 const int left=track_left(b), right=b.rc.right-48, cy=(b.rc.top+b.rc.bottom)/2;
                 const int x=left+MulDiv(v-minval,right-left,maxval-minval);
@@ -1945,7 +1965,7 @@ private:
                 fill_round(dc,b.rc,5,active?RGB(32,48,65):RGB(22,31,44),RGB(53,69,89));
                 fill_round(dc,{left,cy-2,right,cy+2},2,RGB(68,83,101),RGB(68,83,101));
                 if (x>left) fill_round(dc,{left,cy-2,x,cy+2},2,RGB(94,184,242),RGB(94,184,242));
-                if (maxval==150 || b.param==9) {
+                if (maxval==150 || b.param==9 || b.param==10 || b.param==11) {
                     int tick=left+MulDiv(100-minval,right-left,maxval-minval);
                     fill_round(dc,{tick-1,cy-5,tick+1,cy+5},1,RGB(135,210,184),RGB(135,210,184));
                 }

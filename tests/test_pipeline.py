@@ -787,6 +787,9 @@ class PipelineTests(unittest.TestCase):
     def test_gpu_foveation_math(self):
         self.compile_and_run("gpu_foveation_math")
 
+    def test_look_presets(self):
+        self.compile_and_run("look_presets")
+
     def test_vk_selfcheck(self):
         self.compile_and_run("vk_selfcheck")
 

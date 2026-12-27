@@ -1154,11 +1154,13 @@ int wmain(int argc,wchar_t** argv) {
         assert(p.find_sync_checkbox_rect(same) && EqualRect(&sync,&same));
         assert(p.panel_height()==height && height<=542);
         if (std::string(name)=="Image") {
-            RECT hb{}, wb{}, sb{}, pw{};
+            RECT hb{}, wb{}, sb{}, pw{}, tn{}, st{};
             assert(p.find_button("HDR", hb));
             assert(p.find_button("White point", wb));
             assert(p.find_button("Surface lock", sb));
             assert(p.find_button("Paper white", pw));
+            assert(p.find_button("Tone", tn));
+            assert(p.find_button("Structure", st));
             const auto sig0 = p.debug_paint_signature();
             click("HDR"); assert(hdr_mode_val == 1);
             assert(p.debug_paint_signature() != sig0);

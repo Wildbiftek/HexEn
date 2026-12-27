@@ -694,19 +694,27 @@ void paint_dashboard(HDC screen) {
             case S::Compare:
             case S::Reconstruct: {
                 title("Image", "Drag a slider to adjust. Right-click to reset it.",
-                      "Extra image controls may require CPU reconstruction.");
+                      "Look presets, lighting and tone run live on GPU and CPU.");
                 auto t = hooks_.get_image ? hooks_.get_image() : overlay_extras::ImageTuning{};
-                slider(414, 246, 350, 0, strength, "Strength");
-                slider(414, 296, 350, 1, t.lighting, "Lighting");
-                slider(414, 346, 350, 2, t.color, "Color");
-                slider(414, 396, 350, 3, t.detail, "Detail");
-                slider(414, 446, 350, 4, t.highlights, "Highlights");
-                y = 501;
+                slider(414, 238, 350, 0, strength, "Strength");
+                slider(414, 281, 350, 1, t.lighting, "Lighting");
+                slider(414, 324, 350, 2, t.color, "Color");
+                slider(414, 367, 350, 3, t.detail, "Detail");
+                slider(414, 410, 350, 4, t.highlights, "Highlights");
+                y = 458;
+                const int tone_v = hooks_.get_nr_tone ? hooks_.get_nr_tone() : 100;
+                const int struct_v = hooks_.get_nr_structure ? hooks_.get_nr_structure() : 100;
+                const int look_idx = hooks_.get_look_preset ? hooks_.get_look_preset() : 0;
+                option(std::string("Look preset   ·   ") + hexen::look::preset_name(look_idx),
+                       hexen::look::preset_subtitle(look_idx, tone_v, struct_v),
+                       look_idx > 0, K::Navigate, 0,
+                       [this] { if (hooks_.cycle_look_preset) hooks_.cycle_look_preset(); },
+                       bool(hooks_.cycle_look_preset));
                 option("Boost", number(hooks_.get_boost ? hooks_.get_boost() : 1) + "×  ·  Click to cycle",
                        false, K::CycleBoost);
                 option("Native reconstruction", "Surface matching with RGB guidance",
                        hooks_.get_native && hooks_.get_native(), K::ToggleNative);
-                more("White point, HUD and image memory", K::Image);
+                more("White point, Tone, Structure & HUD", K::Image);
                 break;
             }
             case S::Model:

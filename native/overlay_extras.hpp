@@ -527,6 +527,8 @@ struct AppProfileEntry {
     int surface_lock = 1;      // 0=Off, 1=Balanced, 2=Strict
     int white_point_mode = 1;  // 0=Off, 1=Auto, 2=Manual
     int white_point_pct = 100; // 70..150
+    int nr_tone_pct = 100;      // 50..135
+    int nr_structure_pct = 100; // 50..135
     int hdr_mode = 0;          // 0=Auto (tracks Windows HDR), 1=ON (16-bit scRGB), 2=OFF (8-bit SDR)
     bool auto_preset = false;
 
@@ -565,6 +567,8 @@ struct AppProfileEntry {
             {"surface_lock", surface_lock},
             {"white_point_mode", white_point_mode},
             {"white_point_pct", white_point_pct},
+            {"nr_tone_pct", nr_tone_pct},
+            {"nr_structure_pct", nr_structure_pct},
             {"hdr_mode", hdr_mode_str(hdr_mode)},
             {"neural_history", history.to_json()},
             {"image", image_json(image)},
@@ -591,6 +595,8 @@ struct AppProfileEntry {
         e.surface_lock = std::clamp(j.value("surface_lock", 1), 0, 2);
         e.white_point_mode = std::clamp(j.value("white_point_mode", 1), 0, 2);
         e.white_point_pct = std::clamp(j.value("white_point_pct", 100), 70, 150);
+        e.nr_tone_pct = std::clamp(j.value("nr_tone_pct", 100), 50, 135);
+        e.nr_structure_pct = std::clamp(j.value("nr_structure_pct", 100), 50, 135);
         e.hdr_mode = parse_hdr_mode_json(j);
         e.history = HistoryPreferences::read(j);
         e.auto_preset = j.value("auto_preset", false);
