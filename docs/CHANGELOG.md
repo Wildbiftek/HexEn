@@ -1,5 +1,12 @@
 # HexEn change log
 
+## [r31 Full-Grid Parity](R31_RELEASE.md) · 2026-12-27
+
+- **Full GPU Feature Parity across DX12 Overlap, DX12 Matched Sync & Vulkan 1.4 Apex:** Add GPU Foveation across all three GPU paths (`−25.4 ms` DX12 / `−41.1 ms` Vulkan Age95 and `+23.2%` fresh/s in *Clair Obscur*), hardware GPU Neural X-Ray (`Delta` & `AO-Bounce Heatmap`), Automatic Quality with GPU preset hysteresis, borderless game auto-lock, and DX12 Matched Sync support for Neural History, Image Tuning, Split View (1–4), and SDR (default ON).
+- **Vulkan 1.4 Apex Matched Sync & Look Presets:** Ship full HDR, SDR, and Foveated Vulkan 1.4 Matched Sync (`57.0 fresh/s` at 60 FPS AC, `--verify-vk-sync` `0` ION diffs), opt-in `--auto-vk-sync` (`Vulkan Sync → DX12 Sync → CPU Sync` fault cascade; DX12 stays `Auto + Sync` default after live *Clair Obscur* ABBA), opt-in `--vk-sync-ion-lift`, live `Standard` / `Natural` / `Cinematic` Look Presets + Tone/Structure sliders, and `--foveate` / `--neural-history` / `--look-preset` CLI flags.
+- **Three AC-proven default-ON promotions (with `--no-*` opt-outs):** Promote `--sync-overlap` (`+22.1%` fresh/s, `−16.6 ms` Age95 on `2x_320_384`), `--thermal-relative-caps` (`85%` Warm / `65%` Hot preset-relative Async caps, `0.00 ms` Cool overhead), and `--vk-adaptive-contention` with a harmonic-`dt` `>= 40 FPS` Tier-2 gate (`+17.4%` FPS / `−19.4 ms` Gap95 under 100% 3D contention, `0` unloaded false triggers, and `−24.5 ms` Age95 / `−10.4 ms` Gap95 in live *Clair Obscur*).
+- **Unified Modern Dashboard & Vulkan Framewarp fix:** Fold every legacy Classic submenu natively into the Modern Dashboard (`Image`, `Quality`, `System`, `Diagnostics`), fix White Point Auto `10.0% → 100.0%` readout, wire opt-in `--vk-framewarp` to obey `Framewarp: Auto`, and fix the fill wall-time cooldown bug (`21 → 259` fills, `28.7 → 50.1 FPS` effective display cadence at `20.7 W` SoC). Existing model bundles work without reconversion.
+
 ## [r30 Zero-Copy Chain](R30_RELEASE.md) · 2026-12-26
 
 - **DX12 Overlap (`Auto` default):** Add native Adreno TBDR Tier-1 `BeginRenderPass(DISCARD)`, Direct-queue compute motion flow (`csFlow`), cached swapchain RTVs, batched `ResourceBarrier` arrays, root-signature visibility flags, `CREATE_NOT_ZEROED`, shader bytecode caching, and opt-in `--dx12-defer-join` / `--dx12-host-grid` (`−26.8%` CPU submit, `−8.3 ms` correction age in *Clair Obscur*, `0` pixel diffs).

@@ -23,46 +23,53 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[GRAND PRIX r30 · ZERO-COPY CHAIN](docs/R30_RELEASE.md)**
+**[GRAND PRIX r31 · FULL-GRID PARITY](docs/R31_RELEASE.md)**
 
-*DX12 TBDR + Compute Motion Flow. Vulkan Direct WGC + QCOM v1 Motion Chain. Elapsed-Time Anti-Flicker. Bright-Area Relighting & `thin8` HUD Guard.*
+*GPU Foveation, Neural X-Ray, Automatic Quality & Look Presets Across Every GPU Path. Vulkan 1.4 Matched Sync. Unified Modern Dashboard. Sync Overlap, Relative Thermal Caps & 40 FPS Harmonic Contention Guard Default ON.*
 
 ```text
-  ░▒▓█  H E X E N   /   STAGE 30   /   ZERO-COPY CHAIN  █▓▒░
+  ░▒▓█  H E X E N   /   STAGE 31   /   FULL-GRID PARITY  █▓▒░
 
-           ◆   ◆   ◆   ◆   ◆              DX12 TBDR + csFlow
-          ⚡  ✦   ⛓️   ✦  ⚡              QCOM v1 MOTION CHAIN
+           ◎   ◈   ⚡   ◈   ◎              GPU FOVEATION + X-RAY
+          ✦   VK 1.4 SYNC   ✦              57.0 FRESH/s (HDR/SDR)
                        __
-          ╔═╗       __/30\____                  ▐▞▞▞▞▞▞▞▞
+          ╔═╗       __/31\____                  ▐▞▞▞▞▞▞▞▞
     ≋≋≋≋  ╚═╩══╤═══╧═══════╧═══╤══▷            ▐▚▚▚▚▚▚▚▚
               (●)             (●)               ▐
   ══════════════════════════════════════════════╪═════════
-      WGC  ⇄  ADRENO  ⇄  ION  ⇄  HEXAGON       ▐  ZERO-COPY CHAIN
+      DX12  ⇄  VULKAN 1.4  ⇄  HEXAGON V81      ▐  FULL-GRID PARITY
 ```
 
-**“Wait — did DX12 Overlap just shift onto native Adreno TBDR render passes and compute motion flow, while Vulkan imported WGC straight off the swapchain AND chained hardware block-match vectors in 0.20 ms?”**
+**“Wait — did GPU Foveation, Neural X-Ray, Automatic Quality, Neural History,
+Split View, Look Presets, AND SDR just unlock across DX12 Overlap, DX12 Matched
+Sync, and Vulkan 1.4 Apex simultaneously — without a single fallback to CPU?”**
 
-**“And did bright skies stop flattening the lighting while the shimmer dropped nearly 80%?”**
+**“And did Vulkan's new 40 FPS harmonic contention gate just slash 24.5 ms of
+correction age in *Clair Obscur* while gaining +17.4% FPS under 100% 3D load,
+all controlled from one unified Modern Dashboard?”**
 
-In **r30 Zero-Copy Chain**, both engines hit a new gear: **DX12 Overlap** (the
-`Auto` default) gains native Adreno TBDR Tier-1 `BeginRenderPass(DISCARD)`,
-Direct-queue compute motion flow (`csFlow`), cached swapchain RTVs, and batched
-barriers (**−26.8% CPU submit**, **−8.3 ms correction age** in *Clair Obscur*,
-`0` pixel diffs). **Vulkan 1.4 Apex** gains **zero-copy Direct WGC import**,
-a ticketed ION ring (`1.5M` stress steps, `0` overlaps), spec-compliant
-external-host coherency + live `GPU → ION → Hexagon V81` self-check, Adreno TP
-L1 reconstruct (`−14.0%` Full-GMEM GPU), non-freezing fault recovery (**3/3
-live in *Clair Obscur***), **QCOM v1 hardware short-step motion chaining & GPU
-catch-up** (`0.20 ms` GPU, **95.8–99.0%** color-check pass rate in *Clair
-Obscur*), opt-in **Zero-History `--vk-framewarp`** and
-**`--vk-adaptive-contention`**, and a live/prefs **Vulkan-to-DX11 fallback
-fix**. Both renderers now ship **elapsed-time anti-flicker (`−79.1%`
-shimmer)**, **unified bright-area White Point + `thin8` Text-Only HUD Guard +
-balanced Surface Lock**, target-scoped **Exclusive Fullscreen stand-down** with
-2-second auto-resume, automatic **Matched Sync self-checks**, and a cleaner
-4-mode Graphics backend picker (**`Auto` · `DX12` · `Vulkan` · `Compatible`**).
+In **r31 Full-Grid Parity**, every renderer and every cockpit control pulls on
+the same rope: **GPU Foveation** (`−25.4 ms` DX12 / `−41.1 ms` Vulkan Age p95
+and `+23.2%` fresh/s in *Clair Obscur*), hardware **GPU Neural X-Ray**
+(`Delta` & `AO-Bounce Heatmap`), **Automatic Quality** with GPU preset
+hysteresis, **Borderless Auto-Lock**, **DX12 Matched Sync** parity (Neural
+History, Image Tuning, Split View 1–4, SDR), **Vulkan 1.4 Apex Matched Sync**
+(`57.0 fresh/s` at 60 FPS AC, `--verify-vk-sync` verified across HDR/SDR/Foveated),
+and live **`Standard` · `Natural` · `Cinematic` Look Presets** + Tone/Structure
+sliders all run natively on the GPU and are folded cleanly into the **Unified
+Modern Dashboard** (zero legacy Classic submenus remaining). Three AC-proven
+upgrades graduate to **default ON** (each with a `--no-*` opt-out):
+**`--sync-overlap`** (`+22.1%` fresh/s, `−16.6 ms` Age p95),
+**`--thermal-relative-caps`** (`85%` Warm / `65%` Hot preset-relative caps,
+`0.00 ms` Cool overhead), and **`--vk-adaptive-contention`** with a harmonic-`dt`
+`>= 40 FPS` Tier-2 gate (`+17.4%` DispFPS / `−19.4 ms` Gap95 under 100% 3D
+contention, `0` unloaded false triggers, and **`−24.5 ms` Age p95 / `−10.4 ms`
+Gap95** in live *Clair Obscur*). Opt-in **`--auto-vk-sync`** (`Vulkan → DX12 →
+CPU` cascade) and bug-fixed **`--vk-framewarp`** (`28.7 → 50.1 FPS` effective
+cadence at `20.7 W` SoC; obeys `Framewarp: Auto` and PowerGate `>45 W`) are
+wired and ready for trials.
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r29 Vulcan Prism](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261225-r29)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r30 Zero-Copy Chain](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261226-r30)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without
