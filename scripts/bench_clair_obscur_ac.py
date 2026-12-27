@@ -469,7 +469,10 @@ def main() -> int:
                 "pass_watts_within_1_5w": (w_delta <= 1.5) if w_delta is not None else None,
             }
         grades["r30_test4_vk_faults_all_clean"] = all(
-            (r["vk_recovery"] and r["vk_recovery"]["total_faults"] >= 1 and (r["dx12_frames"] + r["vk_frames"] + r["dx11_frames"]) > 20)
+            (r["vk_recovery"] and (
+                (r["fault_injected"] == "present_fail" and r["vk_recovery"]["present_rebuilds_total"] >= 1 and r["vk_frames"] > 50)
+                or (r["fault_injected"] != "present_fail" and r["vk_recovery"]["total_faults"] >= 1 and r["dx12_frames"] > 50)
+            ))
             for r in fault_rows
         )
         report["grades"] = grades
