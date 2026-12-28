@@ -514,7 +514,8 @@ public:
                  double rolling_npu_ms, double rolling_proc_ms,
                  double now_ms_val, bool ignore_time_gate = false,
                  bool thermal_hot = false,
-                 double median_source_interval_ms = 0.0) {
+                 double median_source_interval_ms = 0.0,
+                 bool hold_step_down = false) {
         if (rolling_npu_ms <= 0.1) return -1;
         const auto ladder = build_ladder(presets, cur_idx);
         const int pos = find_ladder_pos(ladder, cur_idx);
@@ -537,6 +538,12 @@ public:
             (is_sync ? (rolling_proc_ms > 16.5) : (rolling_npu_ms > async_down_ms));
         if (overloaded) {
             up_streak_ = 0;
+            // In Async mode, do not step down merely because Thermal Guard deliberately slowed NPU cadence.
+            // In Sync mode, Hot step-down is the intended thermal response and is NEVER held.
+            if (!is_sync && hold_step_down) {
+                down_streak_ = 0;
+                return -1;
+            }
             if (pos > 0 && (++down_streak_ >= 1)) {
                 down_streak_ = 0;
                 last_step_ms_ = now_ms_val;
@@ -546,7 +553,7 @@ public:
         }
         down_streak_ = 0;
 
-        if (!(is_sync && thermal_hot) && pos + 1 < int(ladder.size())) {
+        if (!(is_sync && thermal_hot) && !(!is_sync && thermal_hot) && pos + 1 < int(ladder.size())) {
             const int nxt_idx = ladder[size_t(pos + 1)];
             const double g_cur = presets[size_t(cur_idx)].gop;
             const double g_nxt = presets[size_t(nxt_idx)].gop;

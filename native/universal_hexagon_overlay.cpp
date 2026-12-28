@@ -3240,8 +3240,16 @@ struct OverlayState {
     std::atomic<int> thermal_state{0};
     std::atomic<int> thermal_stride{1};
     std::atomic<bool> sync_thermal_stride_active{false};
+    std::atomic<bool> thermal_pacing_active{false};
     std::atomic<double> thermal_cap_hz{0.0};
     std::atomic<int> thermal_poll_us{-1};
+    // Live SoC governor outputs (evaluated once per frame in run_worker and consumed by Framewarp, Auto Quality, and UI).
+    std::atomic<bool> soc_governor_live{false};
+    std::atomic<bool> soc_allow_vk_framewarp{false};
+    std::atomic<bool> soc_hold_auto_step_down{false};
+    std::atomic<bool> soc_thermal_suppresses_extras{false};
+    std::atomic<double> soc_power_reserve_w{-1.0};
+    std::string soc_framewarp_status; // guarded by lock
     overlay_extras::ThermalCadenceGate thermal_cadence_gate;
     double effective_cap_hz() const {
         const double user = max_npu_hz.load(std::memory_order_relaxed);
@@ -8367,6 +8375,14 @@ struct SessionTelemetry {
                     {"unlock_resume_resets", p.unlock_resume_resets},
                 };
             }() : Json(nullptr)},
+            {"soc_governor", Json{
+                {"live", st.soc_governor_live.load(std::memory_order_relaxed)},
+                {"allow_vk_framewarp_fill", st.soc_allow_vk_framewarp.load(std::memory_order_relaxed)},
+                {"hold_auto_preset_step_down", st.soc_hold_auto_step_down.load(std::memory_order_relaxed)},
+                {"thermal_suppresses_extras", st.soc_thermal_suppresses_extras.load(std::memory_order_relaxed)},
+                {"thermal_pacing_active", st.thermal_pacing_active.load(std::memory_order_relaxed)},
+                {"power_reserve_w", st.soc_power_reserve_w.load(std::memory_order_relaxed)},
+            }},
             {"vk_framewarp_stats", st.vk_framewarp.load() ? Json{
                 {"enabled", true},
                 {"opportunities", vk_fw.opportunities},
@@ -10536,12 +10552,58 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     cadence_lock.reset();
                     sync_thermal_pacer.reset();
                     st.sync_thermal_stride_active.store(false, std::memory_order_relaxed);
+                    st.thermal_pacing_active.store(false, std::memory_order_relaxed);
+                };
+                auto evaluate_soc_governor = [&](double now_t, bool is_sync_now) -> hexen::soc_governor::Decision {
+                    hexen::soc_governor::Snapshot snap{};
+                    snap.vk_active = st.vk_active.load(std::memory_order_relaxed);
+                    snap.dx12_overlap_active = st.overlap_active.load(std::memory_order_relaxed);
+                    snap.sync_mode = is_sync_now;
+                    snap.local_motion = st.local_motion.load(std::memory_order_relaxed);
+                    snap.full_rate = (st.active_rate() == hexen::Rate::Full);
+                    snap.foveation_active = model && model->engine.focus_plan.active();
+                    snap.output_grid_warped = model && model->engine.focus_plan.output_warped();
+                    snap.vk_framewarp_flag = st.vk_framewarp.load(std::memory_order_relaxed);
+                    snap.vk_framewarp_foveate_flag = st.vk_framewarp_foveate.load(std::memory_order_relaxed);
+                    snap.framewarp_enabled = st.framewarp_enabled.load(std::memory_order_relaxed);
+                    snap.framewarp_configured = st.framewarp_configured.load(std::memory_order_relaxed);
+                    snap.ac_line = st.live_ac.load(std::memory_order_relaxed);
+                    snap.soc_watts = st.live_soc_watts.load(std::memory_order_relaxed);
+                    snap.power_sample_ms = st.power_sample_ms.load(std::memory_order_relaxed);
+                    snap.now_ms = now_t;
+                    snap.thermal_guard = st.thermal_guard.load(std::memory_order_relaxed);
+                    snap.thermal_state = st.thermal_state.load(std::memory_order_relaxed);
+                    snap.thermal_pacing_active = st.thermal_pacing_active.load(std::memory_order_relaxed);
+                    snap.power_hold_latched = st.framewarp_power_hold.load(std::memory_order_relaxed);
+                    snap.vk_contention_tier = static_cast<hexen::vk_contention::Tier>(
+                        st.vk_contention_tier.load(std::memory_order_relaxed));
+                    snap.vk_last_veto = static_cast<hexen::vk_slip::VkSlipPacer::Veto>(
+                        st.vk_framewarp_last_veto.load(std::memory_order_relaxed));
+                    snap.last_warp_ms = st.last_warp_ms.load(std::memory_order_relaxed);
+                    snap.session_fills_submitted = st.vk_framewarp_fills_session.load(std::memory_order_relaxed);
+                    const auto dec = hexen::soc_governor::arbitrate(snap);
+                    st.soc_allow_vk_framewarp.store(dec.allow_vk_framewarp_fill, std::memory_order_relaxed);
+                    st.soc_hold_auto_step_down.store(dec.hold_auto_preset_step_down, std::memory_order_relaxed);
+                    st.soc_thermal_suppresses_extras.store(dec.thermal_suppresses_extras, std::memory_order_relaxed);
+                    st.soc_power_reserve_w.store(dec.power_reserve_w, std::memory_order_relaxed);
+                    if (snap.vk_active && dec.power_hold >= 0) {
+                        st.framewarp_power_hold.store(dec.power_hold, std::memory_order_relaxed);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(st.lock);
+                        st.soc_framewarp_status = dec.framewarp_status;
+                    }
+                    st.soc_governor_live.store(true, std::memory_order_release);
+                    return dec;
                 };
                 auto evaluate_thermal_guard = [&](double tp1, double avg_qnn, double latest_qnn,
                                                   uint64_t frames_in_window, int preset_cur,
                                                   HexagonSession* hex_ptr, bool is_sync, bool force_immediate,
                                                   bool auto_can_step_down = false) {
-                    if (!st.thermal_guard.load(std::memory_order_relaxed)) return;
+                    if (!st.thermal_guard.load(std::memory_order_relaxed)) {
+                        st.thermal_pacing_active.store(false, std::memory_order_relaxed);
+                        return;
+                    }
                     if (!st.thermal_fresh && avg_qnn > 0.0) thermal_gov.observe_qnn(preset_cur, avg_qnn);
                     if (!force_immediate && last_thermal_sample_ms > 0.0 && (tp1 - last_thermal_sample_ms) < 2000.0) return;
                     last_thermal_sample_ms = tp1;
@@ -10569,6 +10631,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     st.thermal_cap_hz.store(td.cap_npu_hz, std::memory_order_relaxed);
                     st.thermal_stride.store(td.cap_frame_stride, std::memory_order_relaxed);
                     st.thermal_poll_us.store(td.recommended_poll_us, std::memory_order_relaxed);
+                    const bool pacing_now = !is_sync && (
+                        td.cap_npu_hz > 0.5 ||
+                        td.cap_frame_stride > 1 ||
+                        (td.state != overlay_extras::ThermalState::Cool && td.want_duty_cycle));
+                    st.thermal_pacing_active.store(pacing_now, std::memory_order_relaxed);
                     if (!is_sync && hex_ptr) {
                         auto& hs = sess_tel.hybrid;
                         if (st.warp_cap && hs.nominal_samples && thermal_gov.ema_qnn_ms > 23.)
@@ -15475,14 +15542,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         ++log_frames;
                         sum_pack += pack_ms; sum_qnn += qnn_ms; sum_dec += dec_ms;
                         sum_comp += comp_ms; sum_pres += pres_ms; sum_tot += total_ms;
-                        if ((tp1 - last_log_ms) >= 500.0 && log_frames > 0) {
+                        const bool do_500ms_eval = (tp1 - last_log_ms) >= 500.0 && log_frames > 0;
+                        double avg_qnn_win = 0.0, avg_tot_win = 0.0;
+                        if (do_500ms_eval) {
                             const double inv_s = 1.0 / double(log_frames);
-                            const double avg_qnn = sum_qnn * inv_s;
-                            const double avg_tot = sum_tot * inv_s;
-                            st.live_npu_ms.store(avg_qnn, std::memory_order_relaxed);
-                            st.live_total_ms.store(avg_tot, std::memory_order_relaxed);
+                            avg_qnn_win = sum_qnn * inv_s;
+                            avg_tot_win = sum_tot * inv_s;
+                            st.live_npu_ms.store(avg_qnn_win, std::memory_order_relaxed);
+                            st.live_total_ms.store(avg_tot_win, std::memory_order_relaxed);
                             st.live_is_dxgi.store(active_is_dxgi, std::memory_order_relaxed);
-                            evaluate_thermal_guard(tp1, avg_qnn, qnn_ms, log_frames, active_preset_cur, &hex, false, false);
+                            evaluate_thermal_guard(tp1, avg_qnn_win, qnn_ms, log_frames, active_preset_cur, &hex, false, false);
                             const uint64_t cur_pub = pipe.published_effects_atomic.load(std::memory_order_relaxed);
                             const double dt_hz = (tp1 - last_npu_hz_ms) * 0.001;
                             if (dt_hz >= 0.45) {
@@ -15491,6 +15560,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 last_pub_effects = cur_pub;
                                 last_npu_hz_ms = tp1;
                             }
+                        }
+                        // Evaluate unified SoC governor once per frame for Async consumers (Auto Quality + Vulkan Framewarp + UI).
+                        const auto soc_dec = evaluate_soc_governor(tp1, false);
+                        if (do_500ms_eval) {
                             const bool auto_now = st.auto_preset.load(std::memory_order_relaxed);
                             if (auto_now != prev_auto_preset_state) {
                                 prev_auto_preset_state = auto_now;
@@ -15499,8 +15572,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording && !view_only_recompose) {
                                 const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, false,
-                                                                    avg_qnn, avg_tot, tp1, false, false,
-                                                                    async_src_interval.median_ms());
+                                                                    avg_qnn_win, avg_tot_win, tp1, false,
+                                                                    soc_dec.thermal_suppresses_extras,
+                                                                    async_src_interval.median_ms(),
+                                                                    soc_dec.hold_auto_preset_step_down);
                                 if (nxt_p >= 0 && nxt_p != active_preset_cur &&
                                     gpu_auto_hyst.allow_switch(tp1, active_preset_cur, nxt_p, gpu_frame, nxt_p > active_preset_cur, false)) {
                                     st.active_preset_idx.store(nxt_p, std::memory_order_release);
@@ -16029,8 +16104,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     vk_slip.field.reset();
                                     return;
                                 }
-                                const bool hot = st.thermal_guard.load(std::memory_order_relaxed) &&
-                                                 thermal_gov.state == overlay_extras::ThermalState::Hot;
+                                // Obey the unified per-frame SoC governor (Priority 0 thermal/power, Priority 1
+                                // Node-0 contention, Priority 2 compatibility) before scheduling a fill.
+                                if (!soc_dec.allow_vk_framewarp_fill) {
+                                    st.vk_framewarp_last_veto.store(int(soc_dec.vk_block_veto), std::memory_order_relaxed);
+                                    if (soc_dec.vk_block_veto == hexen::vk_slip::VkSlipPacer::Veto::Power) {
+                                        ++vfs.veto_power;
+                                        vk_slip.field.reset();
+                                    } else if (soc_dec.vk_block_veto == hexen::vk_slip::VkSlipPacer::Veto::Budget) {
+                                        ++vfs.veto_budget;
+                                    } else {
+                                        ++vfs.veto_cadence;
+                                        vk_slip.field.reset();
+                                    }
+                                    return;
+                                }
+                                const bool hot = soc_dec.thermal_suppresses_extras;
                                 const double pstamp = st.power_sample_ms.load(std::memory_order_relaxed);
                                 const double pwatts = st.live_soc_watts.load(std::memory_order_relaxed);
                                 const bool vk_strict_fifo = (std::strcmp(vk->active_present_mode_name(), "fifo_latest") != 0);
@@ -16038,15 +16127,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     captured_source_ms, tp1, now_ms(), period,
                                     st.live_ac.load(std::memory_order_relaxed), pwatts, pstamp, hot,
                                     prev_fill_busy, false, remaining, vk_strict_fifo);
-                                // Cross-governor Priority 1 (soc_governor): protect real frames under Adreno
-                                // Node-0 saturation by suppressing optional Vulkan Framewarp fills while
-                                // vk_contention_policy is in Tier 1/2 offload.
-                                if (plan.allow() &&
-                                    st.vk_contention_tier.load(std::memory_order_relaxed) >= int(hexen::vk_contention::Tier::OffloadLift)) {
-                                    ++vfs.veto_budget;
-                                    st.vk_framewarp_last_veto.store(int(hexen::vk_slip::VkSlipPacer::Veto::Budget), std::memory_order_relaxed);
-                                    return;
-                                }
                                 st.vk_framewarp_last_veto.store(int(plan.veto), std::memory_order_relaxed);
 
                                 auto wgc_preempted = [&](DWORD wait_ms) -> bool {
@@ -17008,11 +17088,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.live_total_ms.store(total_ms, std::memory_order_relaxed);
                         st.live_is_dxgi.store(active_is_dxgi, std::memory_order_relaxed);
                     }
-                    if ((tp1 - last_log_ms) >= 500.0 && log_frames > 0) {
+                    const bool do_sync_500ms = (tp1 - last_log_ms) >= 500.0 && log_frames > 0;
+                    double avg_qnn_s = 0.0, avg_proc_s = 0.0;
+                    if (do_sync_500ms) {
                         const double inv_s = 1.0 / double(log_frames);
                         st.live_sync_gop.store(sync_work.mean_gop(),std::memory_order_relaxed);
-                        const double avg_qnn = sum_qnn * inv_s;
-                        const double avg_proc = sum_proc * inv_s;
+                        avg_qnn_s = sum_qnn * inv_s;
+                        avg_proc_s = sum_proc * inv_s;
                         const double avg_tot = sum_tot * inv_s;
                         st.live_npu_hz.store(sync_work.hz(tp1-last_log_ms), std::memory_order_relaxed);
                         if (!view_only_recompose) {
@@ -17023,9 +17105,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const bool sync_step_down_avail =
                             st.auto_preset.load(std::memory_order_relaxed) && hex.is_unified &&
                             overlay_extras::AutoPresetGovernor::has_lighter_preset(hex.unified_presets, active_preset_cur);
-                        evaluate_thermal_guard(tp1, sync_work.mean_ms() > 0.0 ? sync_work.mean_ms() : avg_qnn,
+                        evaluate_thermal_guard(tp1, sync_work.mean_ms() > 0.0 ? sync_work.mean_ms() : avg_qnn_s,
                                                qnn_ms, log_frames, active_preset_cur, &hex, true, false,
                                                sync_step_down_avail);
+                    }
+                    // Evaluate unified SoC governor once per frame in Sync (keeps Hot step-down active!).
+                    const auto soc_dec_sync = evaluate_soc_governor(tp1, true);
+                    if (do_sync_500ms) {
                         const bool auto_now = st.auto_preset.load(std::memory_order_relaxed);
                         if (auto_now != prev_auto_preset_state) {
                             prev_auto_preset_state = auto_now;
@@ -17033,10 +17119,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             gpu_auto_hyst.reset();
                         }
                         if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording) {
-                            const bool sync_hot_step = st.thermal_guard.load(std::memory_order_relaxed) &&
-                                st.sync_thermal_action && thermal_gov.state == overlay_extras::ThermalState::Hot;
+                            const bool sync_hot_step = soc_dec_sync.thermal_suppresses_extras && st.sync_thermal_action;
                             const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, true,
-                                                                avg_qnn, avg_proc, tp1, false, sync_hot_step);
+                                                                avg_qnn_s, avg_proc_s, tp1, false, sync_hot_step,
+                                                                0.0, soc_dec_sync.hold_auto_preset_step_down);
                             if (nxt_p >= 0 && nxt_p != active_preset_cur &&
                                 gpu_auto_hyst.allow_switch(tp1, active_preset_cur, nxt_p, gpu_frame, nxt_p > active_preset_cur, sync_hot_step)) {
                                 st.active_preset_idx.store(nxt_p, std::memory_order_release);
@@ -27171,6 +27257,11 @@ int wmain(int argc, wchar_t** argv) {
             hooks.can_framewarp=[&st] { return st.framewarp_supported.load(); };
             hooks.framewarp=[&st] { return st.framewarp_enabled.load(); };
             hooks.framewarp_status=[&st]() -> std::string {
+                if (st.soc_governor_live.load(std::memory_order_acquire) &&
+                    st.should_capture.load(std::memory_order_relaxed)) {
+                    std::lock_guard<std::mutex> lk(st.lock);
+                    if (!st.soc_framewarp_status.empty()) return st.soc_framewarp_status;
+                }
                 hexen::soc_governor::Snapshot snap{};
                 snap.vk_active = st.vk_active.load(std::memory_order_relaxed);
                 snap.dx12_overlap_active = st.overlap_active.load(std::memory_order_relaxed);
@@ -27189,6 +27280,7 @@ int wmain(int argc, wchar_t** argv) {
                 snap.now_ms = now_ms();
                 snap.thermal_guard = st.thermal_guard.load(std::memory_order_relaxed);
                 snap.thermal_state = st.thermal_state.load(std::memory_order_relaxed);
+                snap.thermal_pacing_active = st.thermal_pacing_active.load(std::memory_order_relaxed);
                 snap.power_hold_latched = st.framewarp_power_hold.load(std::memory_order_relaxed);
                 snap.vk_contention_tier = static_cast<hexen::vk_contention::Tier>(
                     st.vk_contention_tier.load(std::memory_order_relaxed));

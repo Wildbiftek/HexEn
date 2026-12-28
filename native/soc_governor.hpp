@@ -55,13 +55,18 @@ struct Snapshot {
 struct Decision {
     // True when optional Vulkan Framewarp fills are permitted by cross-governor precedence.
     bool allow_vk_framewarp_fill = false;
-    // True when AutoPresetGovernor should pause downward stepping because Thermal Guard
-    // intentionally throttled NPU cadence (avoiding double-penalizing quality).
+    // True when Async AutoPresetGovernor should pause downward stepping because Thermal Guard
+    // intentionally throttled NPU cadence (avoiding double-penalizing quality). Never true in Sync,
+    // where stepping down while Hot is the intended thermal response.
     bool hold_auto_preset_step_down = false;
     // True when Thermal Guard Hot state should pause optional GPU extras.
     bool thermal_suppresses_extras = false;
     // Remaining SoC power headroom below the 45 W Framewarp ceiling (-1 if unknown).
     double power_reserve_w = -1.0;
+    // Effective PowerGate hold state (-1 if compatibility blocked before Priority 0).
+    int power_hold = -1;
+    // Authoritative veto reason when allow_vk_framewarp_fill is false.
+    hexen::vk_slip::VkSlipPacer::Veto vk_block_veto = hexen::vk_slip::VkSlipPacer::Veto::Ready;
     // Authoritative, honest status message for the Modern Dashboard.
     std::string framewarp_status;
 };
@@ -77,21 +82,27 @@ inline Decision arbitrate(const Snapshot& s) {
     const bool hot = s.thermal_guard && (s.thermal_state >= 2);
     d.thermal_suppresses_extras = hot;
 
-    // Prevent AutoPresetGovernor from mistaking deliberate Thermal Guard pacing for slow NPU execution.
-    d.hold_auto_preset_step_down = s.thermal_guard && s.thermal_pacing_active;
+    // Async: prevent AutoPresetGovernor from mistaking deliberate Thermal Guard NPU pacing for slow execution.
+    // Sync: KEEP thermal Hot step-down as the intended thermal response.
+    d.hold_auto_preset_step_down = !s.sync_mode && s.thermal_guard && s.thermal_pacing_active;
+
+    using Veto = hexen::vk_slip::VkSlipPacer::Veto;
 
     // 1. Check renderer / feature compatibility (Priority 2)
     if (s.vk_active) {
         if (!s.vk_framewarp_flag) {
+            d.vk_block_veto = Veto::Cadence;
             d.framewarp_status = "Enable --vk-framewarp for Vulkan Framewarp";
             return d;
         }
         if (s.sync_mode || !s.local_motion) {
+            d.vk_block_veto = Veto::Cadence;
             d.framewarp_status = "Needs Async Vulkan and Local motion";
             return d;
         }
         const bool fov_blocked = s.vk_framewarp_foveate_flag ? s.output_grid_warped : s.foveation_active;
         if (!s.framewarp_configured || fov_blocked || !s.full_rate) {
+            d.vk_block_veto = Veto::Cadence;
             d.framewarp_status = fov_blocked
                 ? "Paused while Foveation is active"
                 : "Needs Full rate and a uniform output grid";
@@ -99,10 +110,12 @@ inline Decision arbitrate(const Snapshot& s) {
         }
     } else {
         if (!s.dx12_overlap_active || !s.local_motion) {
+            d.vk_block_veto = Veto::Cadence;
             d.framewarp_status = "Needs Overlap and Local motion";
             return d;
         }
         if (!s.framewarp_configured) {
+            d.vk_block_veto = Veto::Cadence;
             d.framewarp_status = s.foveation_active
                 ? "Paused while Foveation is active"
                 : "Needs Full rate and a 2x or >=512 preset";
@@ -118,20 +131,26 @@ inline Decision arbitrate(const Snapshot& s) {
     } else if (h == Guard::Rearm) {
         h = Guard::Ready;
     }
+    d.power_hold = int(h);
     switch (h) {
         case Guard::Supply:
+            d.vk_block_veto = Veto::Power;
             d.framewarp_status = "Waiting for AC power";
             return d;
         case Guard::Telemetry:
+            d.vk_block_veto = Veto::Power;
             d.framewarp_status = "Waiting for SoC power reading";
             return d;
         case Guard::Thermal:
+            d.vk_block_veto = Veto::Power;
             d.framewarp_status = "Paused by thermal guard";
             return d;
         case Guard::Ceiling:
+            d.vk_block_veto = Veto::Power;
             d.framewarp_status = "Paused at 45 W SoC limit";
             return d;
         case Guard::Rearm:
+            d.vk_block_veto = Veto::Power;
             d.framewarp_status = "Cooling below 42 W";
             return d;
         case Guard::Ready:
@@ -141,11 +160,15 @@ inline Decision arbitrate(const Snapshot& s) {
     // 3. Priority 1: Real-frame protection under Adreno Node-0 contention (Vulkan)
     if (s.vk_active && s.vk_contention_tier >= hexen::vk_contention::Tier::OffloadLift) {
         d.allow_vk_framewarp_fill = false;
+        d.vk_block_veto = Veto::Budget;
         d.framewarp_status = "GPU-limited (protecting real frames on Node 0)";
         return d;
     }
 
-    d.allow_vk_framewarp_fill = s.vk_active && s.framewarp_enabled;
+    d.allow_vk_framewarp_fill = s.vk_active && s.framewarp_enabled && !d.thermal_suppresses_extras;
+    if (!d.allow_vk_framewarp_fill) {
+        d.vk_block_veto = d.thermal_suppresses_extras ? Veto::Power : Veto::Cadence;
+    }
 
     // 4. Priority 3: Authoritative active / standby status (never claims "confirmed" without ETW/DXGI proof)
     if (s.last_warp_ms > 0.0 && s.last_warp_ms > s.now_ms - 500.0) {

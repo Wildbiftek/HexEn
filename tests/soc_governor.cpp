@@ -1,13 +1,34 @@
-// Host-only unit tests for cross-governor priority arbiter (native/soc_governor.hpp).
+// Host-only unit tests for cross-governor priority arbiter (native/soc_governor.hpp)
+// AND end-to-end real-consumer tests through ThermalPacingGovernor, AutoPresetGovernor,
+// vk_contention::Policy, and VkSlipPacer (Step 6).
 #include "soc_governor.hpp"
+#include "thermal_pacing.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 using namespace hexen::soc_governor;
 using Tier = hexen::vk_contention::Tier;
 using Veto = hexen::vk_slip::VkSlipPacer::Veto;
+
+struct MockPreset {
+    int passes = 1;
+    int width = 384;
+    int height = 224;
+    double gop = 1.0;
+    bool is_tile_ref = false;
+    bool is_2x = false;
+};
+
+static std::vector<MockPreset> mock_presets() {
+    return {
+        {1, 384, 224, 1.00},
+        {1, 512, 288, 1.77},
+        {1, 640, 360, 2.77},
+    };
+}
 
 static Snapshot base_vk_ready() {
     Snapshot s{};
@@ -120,6 +141,120 @@ int main() {
         assert(arbitrate(s).framewarp_status == "Paused while Foveation is active");
     }
 
-    std::printf("[soc_governor] ALL UNIT TESTS PASSED\n");
+    // 7. REAL CONSUMER: ThermalPacingGovernor -> soc_governor::arbitrate -> AutoPresetGovernor (Async)
+    //    Async Auto Quality must NOT step down merely because Thermal Guard slowed NPU cadence!
+    {
+        const auto presets = mock_presets();
+        overlay_extras::ThermalPacingGovernor tgov;
+        tgov.reset();
+        // Drive ThermalPacingGovernor into Warm (44 W AC, 2 consecutive ticks >= 3 s dwell)
+        tgov.evaluate(0.0, 44.0, 1, 21.0, false);
+        tgov.evaluate(3100.0, 44.0, 1, 21.0, false);
+        const auto td = tgov.evaluate(6200.0, 44.0, 1, 21.0, false);
+        assert(td.state == overlay_extras::ThermalState::Warm);
+        const bool pacing_active = (td.cap_npu_hz > 0.5) || (td.cap_frame_stride > 1) ||
+                                   (td.state != overlay_extras::ThermalState::Cool && td.want_duty_cycle);
+        assert(pacing_active);
+
+        auto s = base_vk_ready();
+        s.sync_mode = false;
+        s.thermal_guard = true;
+        s.thermal_state = int(td.state);
+        s.thermal_pacing_active = pacing_active;
+        const auto dec = arbitrate(s);
+        assert(dec.hold_auto_preset_step_down);
+
+        // At 60 FPS (16.67 ms interval), 22.0 ms NPU normally steps 1x_640 down (> 18.2 ms),
+        // but with dec.hold_auto_preset_step_down == true, AutoPresetGovernor MUST hold!
+        overlay_extras::AutoPresetGovernor agov;
+        const int held = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
+                                       /*rolling_npu_ms=*/22.0, /*rolling_proc_ms=*/24.0,
+                                       /*now_ms=*/10000.0, /*ignore_time_gate=*/true,
+                                       /*thermal_hot=*/dec.thermal_suppresses_extras,
+                                       /*median_source_interval_ms=*/16.67,
+                                       /*hold_step_down=*/dec.hold_auto_preset_step_down);
+        assert(held == -1);
+
+        // Once Cool / NOT thermal-pacing, dec.hold_auto_preset_step_down clears and AutoPresetGovernor DOES step down!
+        s.thermal_state = 0;
+        s.thermal_pacing_active = false;
+        const auto dec_cool = arbitrate(s);
+        assert(!dec_cool.hold_auto_preset_step_down);
+        const int stepped = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
+                                          22.0, 24.0, 15000.0, true,
+                                          dec_cool.thermal_suppresses_extras, 16.67,
+                                          dec_cool.hold_auto_preset_step_down);
+        assert(stepped == 1);
+    }
+
+    // 8. REAL CONSUMER: Sync + Thermal Guard Hot MUST KEEP step-down (intended thermal response)!
+    {
+        const auto presets = mock_presets();
+        auto s = base_vk_ready();
+        s.sync_mode = true;
+        s.thermal_guard = true;
+        s.thermal_state = int(overlay_extras::ThermalState::Hot);
+        s.thermal_pacing_active = true; // even if somehow set, Sync never holds step-down
+        const auto dec = arbitrate(s);
+        assert(!dec.hold_auto_preset_step_down);
+        assert(dec.thermal_suppresses_extras);
+
+        overlay_extras::AutoPresetGovernor agov;
+        // Even with fast proc time (11.0 ms < 16.5 ms), Sync Hot must step down!
+        const int stepped = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/true,
+                                          /*rolling_npu_ms=*/9.0, /*rolling_proc_ms=*/11.0,
+                                          /*now_ms=*/20000.0, /*ignore_time_gate=*/true,
+                                          /*thermal_hot=*/dec.thermal_suppresses_extras,
+                                          /*median_source_interval_ms=*/0.0,
+                                          /*hold_step_down=*/dec.hold_auto_preset_step_down);
+        assert(stepped == 1);
+    }
+
+    // 9. REAL CONSUMER: vk_contention::Policy -> soc_governor::arbitrate -> VkSlipPacer Framewarp gate
+    {
+        hexen::vk_contention::Policy cpol;
+        hexen::vk_slip::VkSlipPacer pacer;
+        const double period = 8.3333;
+        // Warm up VkSlipPacer to Ready at 30 FPS on 120 Hz, light load
+        for (int i = 0; i < 6; ++i) {
+            const double t = 1000.0 + i * 33.3333;
+            const auto cdec = cpol.observe(1.2, 0.8, false, 30.0, t);
+            auto s = base_vk_ready();
+            s.now_ms = t + 2.1;
+            s.power_sample_ms = t;
+            s.vk_contention_tier = cdec.tier;
+            const auto sdec = arbitrate(s);
+            assert(sdec.allow_vk_framewarp_fill);
+            const auto plan = pacer.evaluate(t, t + 2.0, t + 2.1, period, 1, 30.0, t,
+                                             sdec.thermal_suppresses_extras, false);
+            if (i >= 4) assert(plan.allow());
+        }
+        // Now inject Node-0 contention into real vk_contention::Policy until it hits Tier::OffloadLift
+        hexen::vk_contention::Decision cdec{};
+        double t_cont = 1300.0;
+        for (int i = 0; i < 40; ++i) {
+            t_cont += 33.3333;
+            cdec = cpol.observe(12.0, 1.0, false, 30.0, t_cont); // 11 ms Node-0 queue wait!
+        }
+        assert(cdec.tier >= Tier::OffloadLift);
+        auto s = base_vk_ready();
+        s.now_ms = t_cont + 2.1;
+        s.power_sample_ms = t_cont;
+        s.vk_contention_tier = cdec.tier;
+        const auto sdec_cont = arbitrate(s);
+        // Governor MUST block Framewarp with Veto::Budget (Priority 1) even though VkSlipPacer is otherwise warmed up!
+        assert(!sdec_cont.allow_vk_framewarp_fill);
+        assert(sdec_cont.vk_block_veto == Veto::Budget);
+
+        // And Hot thermal must block Framewarp with Veto::Power (Priority 0) & thermal_suppresses_extras == true!
+        s.vk_contention_tier = Tier::Light;
+        s.thermal_state = 2;
+        const auto sdec_hot = arbitrate(s);
+        assert(!sdec_hot.allow_vk_framewarp_fill);
+        assert(sdec_hot.thermal_suppresses_extras);
+        assert(sdec_hot.vk_block_veto == Veto::Power);
+    }
+
+    std::printf("[soc_governor] ALL UNIT + REAL-CONSUMER TESTS PASSED\n");
     return 0;
 }
