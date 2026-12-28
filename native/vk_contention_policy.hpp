@@ -268,21 +268,33 @@ private:
 
 // Async DX12-input self-backoff policy (platform-neutral, zero Windows/Vulkan types).
 // Protects games whose GPU workload heavily contends DX12 Node-1 compute (e.g. CryEngine / KCD II
-// at 22 W GPU, where DX12 compute service_ms_p50 hits 8-21 ms and draw miss rate hits 6-14%,
+// at 22 W GPU, where DX12 compute service_ms_p50 hits 8-12 ms and draw miss rate hits 6-14%,
 // costing ~7% game FPS) while staying 100% active on fast DX12-input games (e.g. Clair Obscur,
 // where service_ms_p50 is 1.5-1.7 ms and miss rate is 0.4-1.3%).
+// r35 Step 4: Explicit bounded brief re-probing (about 1.5 s / <= 48 frames) after each backoff
+// window with automatic recovery when healthy and cumulative probe-duty capping (<= 5%).
 struct Dx12BackoffConfig {
     int window_size = 48;                // Rolling frame window (~1.5 s at 33 FPS)
-    int min_window_frames = 48;          // Minimum frames probed before triggering backoff
-    int trigger_streak = 6;              // Consecutive over-limit observations required
+    int min_window_frames = 48;          // Minimum frames probed before initial backoff trigger
+    int trigger_streak = 6;              // Consecutive over-limit observations required during normal Active
     double max_service_p50_ms = 7.5;     // Step aside if rolling DX12 service median >= 7.5 ms
     double max_miss_rate = 0.08;         // Step aside if rolling (late_fb + busy) / attempts >= 8%
-    double initial_backoff_ms = 45000.0; // 45 s Pure Vulkan step-aside on first trigger
-    double max_backoff_ms = 120000.0;    // Exponential backoff cap (45 s -> 90 s -> 120 s)
+    double initial_backoff_ms = 30000.0; // 30 s Pure Vulkan step-aside on first trigger
+    double max_backoff_ms = 90000.0;     // Exponential backoff cap (30 s -> 60 s -> 90 s)
+    int reprobe_min_frames = 24;         // Minimum frames in a brief re-probe (~0.7-1.0 s)
+    int reprobe_max_frames = 48;         // Hard cap on re-probe frames (~1.5 s at 32 FPS)
+    double reprobe_max_ms = 1500.0;      // Hard time cap on a single re-probe (~1.5 s)
+    double max_probe_duty = 0.05;        // Cap cumulative re-probe duty <= 5% when staying backed off
 };
 
 class Dx12ServiceBackoff {
 public:
+    enum class State : int {
+        Active = 0,
+        BackedOff = 1,
+        Reprobing = 2,
+    };
+
     Dx12ServiceBackoff() = default;
     explicit Dx12ServiceBackoff(const Dx12BackoffConfig& cfg) : cfg_(cfg) {}
 
@@ -293,13 +305,20 @@ public:
 
     void reset() {
         clear_window();
+        state_ = State::Active;
         prev_initialized_ = false;
         prev_submits_ = 0;
         prev_late_fb_ = 0;
         prev_busy_ = 0;
         prev_svc_samples_ = 0;
         backed_off_until_ms_ = -1e9;
-        was_backed_off_ = false;
+        first_backoff_ms_ = -1.0;
+        reprobe_start_ms_ = -1.0;
+        reprobe_frames_ = 0;
+        total_reprobe_ms_ = 0.0;
+        total_reprobe_frames_ = 0;
+        total_reprobes_ = 0;
+        reprobe_recoveries_ = 0;
         consecutive_backoffs_ = 0;
         total_backoffs_ = 0;
         last_p50_ms_ = 0.0;
@@ -310,16 +329,24 @@ public:
     // heavy 3D scene gets an immediate fresh probe instead of waiting out a stale backoff.
     void on_load_cleared() {
         clear_window();
+        state_ = State::Active;
         backed_off_until_ms_ = -1e9;
-        was_backed_off_ = false;
+        reprobe_start_ms_ = -1.0;
+        reprobe_frames_ = 0;
         consecutive_backoffs_ = 0;
     }
 
     bool is_backed_off(double now_ms) const {
-        return now_ms < backed_off_until_ms_;
+        return state_ == State::BackedOff && now_ms < backed_off_until_ms_;
     }
 
+    bool is_reprobing() const { return state_ == State::Reprobing; }
+    State state() const { return state_; }
     uint64_t total_backoffs() const { return total_backoffs_; }
+    uint64_t total_reprobes() const { return total_reprobes_; }
+    uint64_t reprobe_recoveries() const { return reprobe_recoveries_; }
+    uint64_t total_reprobe_frames() const { return total_reprobe_frames_; }
+    double total_reprobe_ms() const { return total_reprobe_ms_; }
     int consecutive_backoffs() const { return consecutive_backoffs_; }
     double last_window_p50_ms() const { return last_p50_ms_; }
     double last_window_miss_rate() const { return last_miss_rate_; }
@@ -339,6 +366,28 @@ public:
             return is_backed_off(now_ms);
         }
 
+        if (state_ == State::BackedOff) {
+            if (now_ms < backed_off_until_ms_) {
+                prev_submits_ = submits;
+                prev_late_fb_ = late_fb;
+                prev_busy_ = busy_skips;
+                prev_svc_samples_ = svc_samples;
+                return true;
+            }
+            // Backoff window just expired: open a clean, bounded brief re-probe (1-2 s) and
+            // re-baseline cumulative counters so pre-backoff trailing frames never contaminate it!
+            clear_window();
+            state_ = State::Reprobing;
+            reprobe_start_ms_ = now_ms;
+            reprobe_frames_ = 0;
+            ++total_reprobes_;
+            prev_submits_ = submits;
+            prev_late_fb_ = late_fb;
+            prev_busy_ = busy_skips;
+            prev_svc_samples_ = svc_samples;
+            return false;
+        }
+
         const uint64_t d_sub = submits - prev_submits_;
         const uint64_t d_lfb = late_fb - prev_late_fb_;
         const uint64_t d_busy = busy_skips - prev_busy_;
@@ -347,16 +396,6 @@ public:
         prev_late_fb_ = late_fb;
         prev_busy_ = busy_skips;
         prev_svc_samples_ = svc_samples;
-
-        if (is_backed_off(now_ms)) {
-            was_backed_off_ = true;
-            return true;
-        }
-        if (was_backed_off_) {
-            // Backoff window just expired: start a clean re-probe window.
-            clear_window();
-            was_backed_off_ = false;
-        }
 
         const size_t wcap = size_t(std::max(8, cfg_.window_size));
         if (d_svc > 0 && std::isfinite(last_svc_ms) && last_svc_ms > 0.0 && last_svc_ms < 500.0) {
@@ -383,6 +422,50 @@ public:
             ++miss_write_;
         }
 
+        if (state_ == State::Reprobing) {
+            ++reprobe_frames_;
+            ++total_reprobe_frames_;
+            const int min_rf = std::max(8, cfg_.reprobe_min_frames);
+            const int max_rf = std::max(min_rf, cfg_.reprobe_max_frames);
+            const double elapsed_probe = (reprobe_start_ms_ >= 0.0) ? std::max(0.0, now_ms - reprobe_start_ms_) : 0.0;
+            const bool have_min = (int(miss_ring_.size()) >= min_rf) || (reprobe_frames_ >= min_rf);
+            const bool reached_cap = (reprobe_frames_ >= max_rf) ||
+                                     (cfg_.reprobe_max_ms > 0.0 && elapsed_probe >= cfg_.reprobe_max_ms);
+            if (!have_min && !reached_cap) return false;
+
+            last_miss_rate_ = miss_ring_.empty() ? 0.0 : (double(miss_sum_) / double(miss_ring_.size()));
+            bool svc_over = false;
+            if (svc_ring_.size() >= size_t(std::max(4, min_rf / 2))) {
+                std::vector<double> tmp = svc_ring_;
+                const size_t mid = tmp.size() / 2u;
+                std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+                last_p50_ms_ = tmp[mid];
+                svc_over = (last_p50_ms_ >= cfg_.max_service_p50_ms);
+            }
+            const bool miss_over = (last_miss_rate_ >= cfg_.max_miss_rate);
+            if (svc_over || miss_over) {
+                ++over_streak_;
+                if (reached_cap || over_streak_ >= std::max(1, cfg_.trigger_streak / 2)) {
+                    total_reprobe_ms_ += elapsed_probe;
+                    enter_backoff(now_ms, elapsed_probe);
+                    return true;
+                }
+                return false;
+            }
+            over_streak_ = 0;
+            if (reached_cap) {
+                // Re-probe completed cleanly and stayed healthy -> return to DX12 input!
+                total_reprobe_ms_ += elapsed_probe;
+                state_ = State::Active;
+                reprobe_start_ms_ = -1.0;
+                reprobe_frames_ = 0;
+                consecutive_backoffs_ = 0;
+                ++reprobe_recoveries_;
+                return false;
+            }
+            return false;
+        }
+
         const size_t min_w = size_t(std::max(4, cfg_.min_window_frames));
         if (miss_ring_.size() < min_w) return false;
 
@@ -400,13 +483,7 @@ public:
         if (svc_over || miss_over) {
             ++over_streak_;
             if (over_streak_ >= std::max(1, cfg_.trigger_streak)) {
-                const double scale = std::pow(2.0, double(std::min(consecutive_backoffs_, 4)));
-                const double dur = std::min(cfg_.max_backoff_ms, cfg_.initial_backoff_ms * scale);
-                backed_off_until_ms_ = now_ms + dur;
-                was_backed_off_ = true;
-                ++consecutive_backoffs_;
-                ++total_backoffs_;
-                clear_window();
+                enter_backoff(now_ms, 0.0);
                 return true;
             }
         } else {
@@ -422,6 +499,25 @@ public:
     }
 
 private:
+    void enter_backoff(double now_ms, double last_probe_ms) {
+        if (first_backoff_ms_ < 0.0) first_backoff_ms_ = now_ms;
+        const double scale = std::pow(2.0, double(std::min(consecutive_backoffs_, 4)));
+        double dur = std::min(cfg_.max_backoff_ms, cfg_.initial_backoff_ms * scale);
+        // Bound cumulative re-probe duty <= max_probe_duty (default 5%) by ensuring each
+        // subsequent backoff is at least last_probe_ms / max_probe_duty.
+        if (last_probe_ms > 0.0 && cfg_.max_probe_duty > 0.0 && cfg_.max_probe_duty < 0.5) {
+            const double min_dur_for_duty = last_probe_ms / cfg_.max_probe_duty;
+            if (dur < min_dur_for_duty) dur = std::min(cfg_.max_backoff_ms, min_dur_for_duty);
+        }
+        backed_off_until_ms_ = now_ms + dur;
+        state_ = State::BackedOff;
+        reprobe_start_ms_ = -1.0;
+        reprobe_frames_ = 0;
+        ++consecutive_backoffs_;
+        ++total_backoffs_;
+        clear_window();
+    }
+
     void clear_window() {
         svc_ring_.clear();
         svc_write_ = 0;
@@ -432,6 +528,7 @@ private:
     }
 
     Dx12BackoffConfig cfg_{};
+    State state_ = State::Active;
     std::vector<double> svc_ring_;
     size_t svc_write_ = 0;
     std::vector<uint8_t> miss_ring_;
@@ -444,7 +541,13 @@ private:
     uint64_t prev_busy_ = 0;
     uint64_t prev_svc_samples_ = 0;
     double backed_off_until_ms_ = -1e9;
-    bool was_backed_off_ = false;
+    double first_backoff_ms_ = -1.0;
+    double reprobe_start_ms_ = -1.0;
+    int reprobe_frames_ = 0;
+    double total_reprobe_ms_ = 0.0;
+    uint64_t total_reprobe_frames_ = 0;
+    uint64_t total_reprobes_ = 0;
+    uint64_t reprobe_recoveries_ = 0;
     int consecutive_backoffs_ = 0;
     uint64_t total_backoffs_ = 0;
     double last_p50_ms_ = 0.0;

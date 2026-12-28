@@ -220,12 +220,13 @@ void test_cryengine_jitter_no_tier2_flapping() {
 }
 
 void test_dx12_service_backoff() {
-    // 1. Clair Obscur profile: service ~1.6 ms, ~1.2% miss rate over 1000 frames -> ZERO backoffs!
+    // 1. Clair Obscur profile: service ~1.6 ms, ~1.2% miss rate over 10,000 frames (~6.6 min at 25 FPS)
+    //    -> ZERO backoffs, ZERO re-probes!
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
         double t = 1000.0;
-        for (int i = 0; i < 1000; ++i) {
+        for (int i = 0; i < 10000; ++i) {
             ++sub;
             ++svc_n;
             if (i % 80 == 79) ++lfb; // 1.25% late fallback
@@ -233,11 +234,13 @@ void test_dx12_service_backoff() {
             check(!backed, "Clair Obscur (1.6 ms, 1.25% miss) must NEVER trigger DX12 backoff");
             t += 40.0;
         }
-        check(bo.total_backoffs() == 0, "Zero backoffs on healthy Clair Obscur profile");
+        check(bo.total_backoffs() == 0 && bo.total_reprobes() == 0,
+              "Zero backoffs & re-probes on healthy Clair Obscur profile");
     }
 
-    // 2. KCD II slow-service profile (14 ms service, 10% miss rate): triggers within ~60 frames,
-    //    holds for 45 s, doubles to 90 s on failed re-probe, and resets immediately on Tier-0 load clear.
+    // 2. KCD II persistent contention profile (11 ms service, 10% miss rate):
+    //    triggers within ~1.8 s, holds for 30 s, opens brief ~1.5 s re-probe, backs off to 60 s -> 90 s,
+    //    keeps cumulative probing duty <= 5%, and clears immediately on Tier-0 load clear.
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
@@ -247,31 +250,55 @@ void test_dx12_service_backoff() {
             ++sub;
             ++svc_n;
             if (i % 10 == 0) ++lfb;
-            if (bo.observe(sub, lfb, busy, svc_n, 14.0, t)) {
+            if (bo.observe(sub, lfb, busy, svc_n, 11.0, t)) {
                 triggered_at = i;
                 break;
             }
             t += 30.0;
         }
         check(triggered_at >= 47 && triggered_at <= 60, "KCD II slow profile triggers within ~1.5-1.8 s");
-        check(bo.total_backoffs() == 1 && bo.is_backed_off(t + 44000.0), "Stays backed off for full 45 s");
-        check(!bo.is_backed_off(t + 46000.0), "Re-probe opens after 45 s");
+        check(bo.total_backoffs() == 1 && bo.is_backed_off(t + 29000.0), "Stays backed off for full 30 s");
+        check(!bo.is_backed_off(t + 30500.0), "First re-probe opens after 30 s");
 
-        // Re-probe fails again -> exponential backoff to 90 s
-        t += 46000.0;
+        // Re-probe #1 fails within <= 1.5 s -> exponential backoff to 60 s
+        t += 30500.0;
+        const double rp1_start = t;
         bool second_tripped = false;
         for (int i = 0; i < 80; ++i) {
             ++sub;
             ++svc_n;
             if (i % 10 == 0) ++lfb;
-            if (bo.observe(sub, lfb, busy, svc_n, 12.0, t)) {
+            if (bo.observe(sub, lfb, busy, svc_n, 11.0, t)) {
                 second_tripped = true;
                 break;
             }
             t += 30.0;
         }
-        check(second_tripped && bo.total_backoffs() == 2, "Second failed re-probe backs off");
-        check(bo.is_backed_off(t + 88000.0) && !bo.is_backed_off(t + 91000.0), "Second backoff doubles to 90 s");
+        check(second_tripped && bo.total_backoffs() == 2 && bo.total_reprobes() == 1,
+              "First failed re-probe increments total_reprobes & backs off");
+        check((t - rp1_start) <= 1600.0, "Brief re-probe terminates within ~1.5 s");
+        check(bo.is_backed_off(t + 58000.0) && !bo.is_backed_off(t + 60500.0),
+              "Second backoff doubles to 60 s");
+
+        // Simulate 150 s total elapsed (covering >= 2 re-probes!) and check bounded probing cost (<= 5%)
+        t += 60500.0;
+        bool third_tripped = false;
+        for (int i = 0; i < 80; ++i) {
+            ++sub;
+            ++svc_n;
+            if (i % 10 == 0) ++lfb;
+            if (bo.observe(sub, lfb, busy, svc_n, 11.0, t)) {
+                third_tripped = true;
+                break;
+            }
+            t += 30.0;
+        }
+        check(third_tripped && bo.total_backoffs() == 3 && bo.total_reprobes() == 2,
+              "Second re-probe triggers cleanly inside 150 s window");
+        check(bo.is_backed_off(t + 88000.0) && !bo.is_backed_off(t + 90500.0),
+              "Third backoff hits 90 s cap");
+        const double duty = bo.total_reprobe_ms() / (t - 1000.0);
+        check(duty <= 0.05, "Cumulative re-probe duty stays strictly <= 5%");
 
         // Load cleared (Tier 0) immediately clears backoff so next heavy scene gets a fresh probe!
         bo.on_load_cleared();
@@ -279,7 +306,33 @@ void test_dx12_service_backoff() {
               "on_load_cleared() clears backoff and escalation immediately");
     }
 
-    // 3. High miss rate alone (fast 3.5 ms service, but 12% busy+late misses) also triggers backoff.
+    // 3. Re-probe RECOVERY: after backing off under contention, GPU load eases to healthy 1.8 ms / 0% miss
+    //    -> brief re-probe succeeds within ~1.5 s, returns to Active, and resets escalation!
+    {
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
+        double t = 1000.0;
+        for (int i = 0; i < 80; ++i) {
+            ++sub; ++svc_n;
+            if (bo.observe(sub, lfb, busy, svc_n, 12.0, t)) break;
+            t += 30.0;
+        }
+        check(bo.total_backoffs() == 1, "Initial backoff triggered");
+        // Advance past 30 s backoff; now DX12 compute is healthy (1.8 ms, 0% misses)!
+        t += 31000.0;
+        for (int i = 0; i < 60; ++i) {
+            ++sub; ++svc_n;
+            const bool backed = bo.observe(sub, lfb, busy, svc_n, 1.8, t);
+            check(!backed, "Healthy re-probe must stay active and not re-trip");
+            t += 30.0;
+        }
+        check(bo.state() == hexen::vk_contention::Dx12ServiceBackoff::State::Active,
+              "Healthy brief re-probe returns to Active");
+        check(bo.total_reprobes() == 1 && bo.reprobe_recoveries() == 1 && bo.consecutive_backoffs() == 0,
+              "Healthy re-probe records recovery and resets backoff escalation");
+    }
+
+    // 4. High miss rate alone (fast 3.5 ms service, but 12% busy+late misses) also triggers backoff.
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;

@@ -7771,6 +7771,9 @@ struct SessionTelemetry {
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
     uint64_t vk_dx12_service_backoffs = 0;
+    uint64_t vk_dx12_service_reprobes = 0;
+    uint64_t vk_dx12_service_reprobe_recoveries = 0;
+    uint64_t vk_dx12_service_reprobe_frames = 0;
     bool vk_dx12_service_backed_off = false;
     std::string vk_actual_present_mode;
     AsyncVk::PresentPacingStats vk_present_pacing{};
@@ -8482,6 +8485,9 @@ struct SessionTelemetry {
                 {"auto_on_transitions", vk_dx12_input_stats.auto_on_transitions},
                 {"auto_off_transitions", vk_dx12_input_stats.auto_off_transitions},
                 {"service_backoffs", vk_dx12_service_backoffs},
+                {"service_reprobes", vk_dx12_service_reprobes},
+                {"service_reprobe_recoveries", vk_dx12_service_reprobe_recoveries},
+                {"service_reprobe_frames", vk_dx12_service_reprobe_frames},
                 {"service_backed_off", vk_dx12_service_backed_off},
                 {"last_gpu_ms", vk_dx12_input_stats.last_gpu_ms},
                 {"last_service_ms", vk_dx12_input_stats.last_service_ms},
@@ -13827,6 +13833,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     : vk->dx12_input_stats();
                                             sess_tel.vk_dx12_input_active = dx_in_running;
                                             sess_tel.vk_dx12_service_backoffs = vk_dx12_backoff.total_backoffs();
+                                            sess_tel.vk_dx12_service_reprobes = vk_dx12_backoff.total_reprobes();
+                                            sess_tel.vk_dx12_service_reprobe_recoveries = vk_dx12_backoff.reprobe_recoveries();
+                                            sess_tel.vk_dx12_service_reprobe_frames = vk_dx12_backoff.total_reprobe_frames();
                                             sess_tel.vk_dx12_service_backed_off = dx12_svc_backed_off;
                                         }
                                         if (adapt_on) {
