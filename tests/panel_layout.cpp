@@ -1532,8 +1532,8 @@ int wmain(int argc,wchar_t** argv) {
     click("Return to enhancement");
     assert(returned && !p.find_button("Model",tile));
     p.destroy();
-    // Regression checks for SDF shader X glow, under-gem refraction (X + Loupe bevels),
-    // and single-Loupe nested bezel retraction (when icon asset is present in CWD or resources).
+    // Regression checks for top-left EmblemArt (Effect-ON green-only glow vs Effect-OFF unlit crystal),
+    // under-gem refraction, single-Loupe nested bezel retraction, and HexEnTray green/grey corner dot icons.
     if (EmblemArt::master().ready) {
         ScreenSpecularEnv::Snapshot env{};
         constexpr int W = 96, H = 96, pad = 16;
@@ -1542,38 +1542,91 @@ int wmain(int argc,wchar_t** argv) {
         EmblemArt::UnderPatch patch_c{up_cyan.data(), 64, 64};
         EmblemArt::UnderPatch patch_g{up_gold.data(), 64, 64};
         EmblemArt::render(img_cyan.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
-                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 0.0f}, &patch_c);
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 0.0f, false}, &patch_c);
         EmblemArt::render(img_gold.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
-                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 0.0f}, &patch_g);
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 0.0f, false}, &patch_g);
         EmblemArt::render(img_retract.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
-                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 1.0f}, &patch_c);
-        int halo_px = 0, refr_diff = 0, retract_diff = 0;
+                          EmblemArt::SweepState{-0.22f, 0.08f, 0.2f, 1.0f, false}, &patch_c);
+        int off_halo_px = 0, refr_diff = 0, retract_diff = 0;
+        uint64_t off_green_excess = 0;
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
                 const uint32_t c0 = img_cyan[size_t(y) * W + x];
-                if ((x < pad || x >= W - pad || y < pad || y >= H - pad) && ((c0 >> 24) & 255) > 2) ++halo_px;
+                const int b = c0 & 255, g = (c0 >> 8) & 255, r = (c0 >> 16) & 255, a = (c0 >> 24) & 255;
+                if ((x < pad || x >= W - pad || y < pad || y >= H - pad) && a > 2) ++off_halo_px;
+                if (g > std::max(r, b)) off_green_excess += uint64_t(g - std::max(r, b));
                 if (c0 != img_gold[size_t(y) * W + x]) ++refr_diff;
                 if (c0 != img_retract[size_t(y) * W + x]) ++retract_diff;
             }
         }
-        assert(halo_px > 20 && refr_diff > 40 && retract_diff > 40);
+        // Effect OFF: zero outer glow (neither green nor red), while live refraction & Loupe retract stay intact!
+        assert(off_halo_px == 0 && refr_diff > 40 && retract_diff > 40);
 
-        // Dormant (Effect-ON) X: zero shader glow outside artwork box and strictly darker than active X!
-        std::vector<uint32_t> img_dormant(size_t(W) * H, 0);
-        EmblemArt::render(img_dormant.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
+        // Effect ON (sw.dormant == true, 0% CPU timer): ONLY the green parts glow conspicuously!
+        std::vector<uint32_t> img_on(size_t(W) * H, 0);
+        EmblemArt::render(img_on.data(), W, H, env, 0.25f, pad, EmblemArt::ScreenPos::fallback(),
                           EmblemArt::SweepState{-0.22f, 0.08f, 0.0f, 0.0f, true}, nullptr);
-        int dormant_halo_px = 0;
-        uint64_t sum_active = 0, sum_dormant = 0;
+        int on_green_halo_px = 0, on_red_halo_px = 0;
+        uint64_t on_green_excess = 0;
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
-                const uint32_t ca = img_cyan[size_t(y) * W + x];
-                const uint32_t cd = img_dormant[size_t(y) * W + x];
-                if ((x < pad || x >= W - pad || y < pad || y >= H - pad) && ((cd >> 24) & 255) > 2) ++dormant_halo_px;
-                sum_active += ((ca >> 16) & 255) + ((ca >> 8) & 255) + (ca & 255);
-                sum_dormant += ((cd >> 16) & 255) + ((cd >> 8) & 255) + (cd & 255);
+                const uint32_t c = img_on[size_t(y) * W + x];
+                const int b = c & 255, g = (c >> 8) & 255, r = (c >> 16) & 255, a = (c >> 24) & 255;
+                const bool in_gutter = (x < pad || x >= W - pad || y < pad || y >= H - pad);
+                if (in_gutter && a > 4) {
+                    if (g > r + 4 && g > b) ++on_green_halo_px;
+                    if (r > g + 4) ++on_red_halo_px;
+                }
+                if (g > std::max(r, b)) on_green_excess += uint64_t(g - std::max(r, b));
             }
         }
-        assert(dormant_halo_px == 0 && sum_dormant < sum_active / 2);
+        assert(on_green_halo_px > 40 && on_red_halo_px == 0);
+        assert(on_green_excess > off_green_excess * 4 + 5000);
+
+        // System tray ON vs OFF icon synthesis (both 32x32 HiDPI and 16x16 standard DPI):
+        //   - ON: conspicuous glowing green rings + vivid green bottom-right corner dot
+        //   - OFF: unlit rings (no glow) + matte neutral grey bottom-right corner dot
+        std::vector<uint32_t> tray_src;
+        assert(HexEnTray::load_icon_256(GetModuleHandleW(nullptr), tray_src));
+        for (int dim : {32, 16}) {
+            std::vector<uint32_t> on_bgra, off_bgra;
+            HexEnTray::render_tray_icon_bgra(tray_src.data(), dim, dim, true, on_bgra);
+            HexEnTray::render_tray_icon_bgra(tray_src.data(), dim, dim, false, off_bgra);
+            assert(int(on_bgra.size()) == dim * dim && int(off_bgra.size()) == dim * dim);
+            // Verify HICON roundtrip succeeds for both states
+            HICON hi_on = HexEnTray::create_icon_from_bgra(on_bgra.data(), dim, dim);
+            HICON hi_off = HexEnTray::create_icon_from_bgra(off_bgra.data(), dim, dim);
+            assert(hi_on != nullptr && hi_off != nullptr);
+            DestroyIcon(hi_on);
+            DestroyIcon(hi_off);
+            // Measure overall green dominance (excluding bottom-right dot quadrant) and corner dot color
+            uint64_t on_ring_g = 0, off_ring_g = 0;
+            int on_dot_green_px = 0, off_dot_grey_px = 0, off_dot_green_px = 0;
+            const int q = (dim * 5) / 8;
+            for (int y = 0; y < dim; ++y) {
+                for (int x = 0; x < dim; ++x) {
+                    const uint32_t con = on_bgra[size_t(y) * dim + x];
+                    const uint32_t coff = off_bgra[size_t(y) * dim + x];
+                    auto unpack = [](uint32_t c, int& r, int& g, int& b, int& a) {
+                        b = c & 255; g = (c >> 8) & 255; r = (c >> 16) & 255; a = (c >> 24) & 255;
+                    };
+                    int r1, g1, b1, a1, r0, g0, b0, a0;
+                    unpack(con, r1, g1, b1, a1);
+                    unpack(coff, r0, g0, b0, a0);
+                    if (x >= q && y >= q) {
+                        if (a1 > 200 && g1 > 180 && g1 - std::max(r1, b1) > 60) ++on_dot_green_px;
+                        if (a0 > 200 && g0 > 90 && std::abs(r0 - g0) <= 12 && std::abs(b0 - g0) <= 16) ++off_dot_grey_px;
+                        if (a0 > 200 && g0 - std::max(r0, b0) > 20) ++off_dot_green_px;
+                    } else {
+                        if (a1 > 16 && g1 > std::max(r1, b1)) on_ring_g += uint64_t(g1 - std::max(r1, b1)) * uint64_t(a1) / 255u;
+                        if (a0 > 16 && g0 > std::max(r0, b0)) off_ring_g += uint64_t(g0 - std::max(r0, b0)) * uint64_t(a0) / 255u;
+                    }
+                }
+            }
+            assert(on_dot_green_px >= (dim >= 32 ? 24 : 5));
+            assert(off_dot_grey_px >= (dim >= 32 ? 24 : 5) && off_dot_green_px == 0);
+            assert(on_ring_g > off_ring_g * 5 + uint64_t(dim * 12));
+        }
     }
     // Procedural Loupe bevel, Q6 optics, dormant mode, step_anim bounds, and Flame/Smoke VFX checks
     // (100% self-contained: passes even when executed from an empty temp directory in CI!)

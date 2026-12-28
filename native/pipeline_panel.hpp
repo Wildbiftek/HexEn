@@ -281,18 +281,22 @@ void paint_dashboard(HDC screen) {
     SetDCBrushColor(dc, panel);
     FillRect(dc, &background, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     // Frameless top-left specular shoulder accent along the HUD border where the protruding
-    // glowing-X emblem perches — dynamically tinted by the surrounding screen environment!
+    // emblem perches — catches the conspicuous emerald glow when Effect is ON, unlit slate when OFF!
     // Starts inset at (3, 2)/(2, 3) so the 1px outer rail and corner pixel (1, 1) stay untouched.
     {
         const auto env = hooks_.screen_env ? hooks_.screen_env->read() : ScreenSpecularEnv::Snapshot{};
-        const COLORREF glow_edge = RGB(
-            std::clamp(int(72 + env.top_r * 78 + env.peak_r * 65), 0, 255),
-            std::clamp(int(58 + env.top_g * 68 + env.peak_g * 52), 0, 255),
-            std::clamp(int(64 + env.top_b * 72 + env.peak_b * 52), 0, 255));
-        const COLORREF glow_soft = RGB(
-            std::clamp(int(42 + env.top_r * 44 + env.peak_r * 30), 0, 255),
-            std::clamp(int(40 + env.top_g * 40 + env.peak_g * 26), 0, 255),
-            std::clamp(int(46 + env.top_b * 44 + env.peak_b * 28), 0, 255));
+        const COLORREF glow_edge = p.enabled
+            ? RGB(44, 232, 122)
+            : RGB(
+                std::clamp(int(50 + env.top_r * 30), 0, 255),
+                std::clamp(int(54 + env.top_g * 30), 0, 255),
+                std::clamp(int(62 + env.top_b * 34), 0, 255));
+        const COLORREF glow_soft = p.enabled
+            ? RGB(20, 128, 66)
+            : RGB(
+                std::clamp(int(34 + env.top_r * 20), 0, 255),
+                std::clamp(int(38 + env.top_g * 20), 0, 255),
+                std::clamp(int(44 + env.top_b * 22), 0, 255));
         const int cw = mini_mode_ ? 52 : compact_ ? 48 : hooks_.standalone ? 72 : 114;
         const int ch = mini_mode_ ? 34 : compact_ ? 40 : hooks_.standalone ? 46 : 54;
         line(3, 2, cw, 2, glow_edge, 2);

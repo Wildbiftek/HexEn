@@ -892,6 +892,8 @@ struct EmblemArt {
         float cx_x = float(MP) * 0.5f, cy_x = float(MP) * 0.5f; // exact red-X centroid for nexus
         std::vector<uint32_t> rgba;        // BGRA unpremultiplied padded master (original X & outline cleanly purged!)
         std::vector<float> sdf;            // Exact smooth SDF of the 3D gem-shader X (+outside, -inside)
+        std::vector<float> green_dist;     // Exact 2D Euclidean distance from the green concentric rings (MP space)
+        std::vector<uint8_t> green_mask;   // 0..255 smooth green-ring mask (ignites conspicuously when Effect ON!)
         std::vector<uint8_t> dormant_shade;// Pre-baked matte 3D crystal facet shading for zero-shader Effect-ON mode
         std::vector<uint8_t> chrome;       // 0..255 forged metallic sheared hex setting
         std::vector<uint8_t> hex_frame;    // 0..255 entire nested Loupe hex frame (retracts cleanly on unfold!)
@@ -946,6 +948,8 @@ struct EmblemArt {
         m.ready = true;
         m.rgba.assign(MP * MP, 0u);
         m.sdf.assign(MP * MP, 64.0f);
+        m.green_dist.assign(MP * MP, 128.0f);
+        m.green_mask.assign(MP * MP, 0);
         m.dormant_shade.assign(MP * MP, 0);
         m.chrome.assign(MP * MP, 0);
         m.hex_frame.assign(MP * MP, 0);
@@ -971,6 +975,11 @@ struct EmblemArt {
                 if (a < 8) continue;
                 const bool is_green = (g - std::max(r, b)) > 16;
                 green_buf[i] = is_green ? 1 : 0;
+                if (is_green) {
+                    const float gm = std::clamp(float(g - std::max(r, b)) * (1.0f / 68.0f), 0.0f, 1.0f) *
+                                     std::clamp(float(a) * (1.0f / 180.0f), 0.0f, 1.0f);
+                    m.green_mask[i] = uint8_t(gm * 255.0f + 0.5f);
+                }
 
                 const int red_dom = r - std::max(g, b);
                 const int maxc = std::max({r, g, b});
@@ -1108,10 +1117,11 @@ struct EmblemArt {
             m.art_y0 = float(by0); m.art_y1 = float(by1);
         }
 
-        // 4. Exact 2D Euclidean SDF of the 3D gem-shader X (razor-crisp edges + silky shader bloom!)
+        // 4. Exact 2D Euclidean SDF of the 3D gem-shader X and distance field of the green rings!
         std::vector<float> sdf_out, sdf_in;
         compute_edt_2d(gem_solid, MP, MP, sdf_out);
         compute_edt_2d(gem_inv, MP, MP, sdf_in);
+        compute_edt_2d(green_buf, MP, MP, m.green_dist);
         std::vector<float> raw_sdf(MP * MP, 0.0f), hbuf(MP * MP, 0.0f);
         for (int i = 0; i < MP * MP; ++i) raw_sdf[i] = sdf_out[i] - sdf_in[i];
         for (int y = 0; y < MP; ++y) {
@@ -1282,41 +1292,89 @@ struct EmblemArt {
                 };
 
                 const float sdf = m.sdf[i00] * w00 + m.sdf[i10] * w10 + m.sdf[i01] * w01 + m.sdf[i11] * w11;
-                const float d_out = std::max(0.0f, sdf);
+                const float d_g = m.green_dist[i00] * w00 + m.green_dist[i10] * w10 + m.green_dist[i01] * w01 + m.green_dist[i11] * w11;
+                const float gm = bilerp_u8(m.green_mask);
                 const float ba = bilerp_ch(24);
                 const float xm = std::clamp(0.55f - sdf * 0.85f, 0.0f, 1.0f);
+                const float edge_x = std::clamp(float(std::min(x, w - 1 - x)) / 8.0f, 0.0f, 1.0f);
+                const float bf = edge_x * edge_y;
 
-                // === DORMANT / EFFECT-ON MODE: ZERO SHADERS, ZERO GLOW, EXTINGUISHED OBSIDIAN-RUBY ===
+                // === EFFECT-ON MODE (0% CPU timer): ONLY GREEN PARTS GLOW CONSPICUOUSLY! ===
+                // Crisp unlit obsidian-ruby X & chrome bezel (ZERO red glow) + blazing neon-emerald
+                // concentric rings & silky multi-scale analytical emerald SDF bloom aura!
                 if (sw.dormant) {
-                    if (ba < 0.004f && xm < 0.004f) { out[y * w + x] = 0; continue; }
+                    if (ba < 0.004f && xm < 0.004f && d_g > 150.0f) { out[y * w + x] = 0; continue; }
+                    const float g_tight = fast_exp_neg(d_g * 0.18f);
+                    const float g_mid   = fast_exp_neg(d_g * 0.068f);
+                    const float g_wide  = fast_exp_neg(d_g * 0.038f);
+                    const float g_fade  = std::clamp((135.0f - d_g) * (1.0f / 45.0f), 0.0f, 1.0f);
+                    const float glow_i  = (g_tight * 0.96f + g_mid * 0.78f + g_wide * 0.38f) * g_fade * bf * bf;
+                    const float glow_a  = std::clamp(glow_i * 0.96f, 0.0f, 0.92f);
+                    const float hr = std::clamp(0.08f + 0.38f * g_tight * g_tight, 0.0f, 1.0f);
+                    const float hg = 1.00f;
+                    const float hb = std::clamp(0.32f + 0.28f * g_tight * g_tight, 0.0f, 1.0f);
+
+                    if (ba < 0.004f && xm < 0.004f) {
+                        if (glow_a < 0.004f) { out[y * w + x] = 0; continue; }
+                        const float pr = hr * glow_a, pg = hg * glow_a, pb = hb * glow_a;
+                        out[y * w + x] = (uint32_t(glow_a * 255.0f + 0.5f) << 24) |
+                                         (uint32_t(pr * 255.0f + 0.5f) << 16) |
+                                         (uint32_t(pg * 255.0f + 0.5f) << 8) |
+                                         uint32_t(pb * 255.0f + 0.5f);
+                        continue;
+                    }
+
                     float fr = bilerp_ch(16), fg = bilerp_ch(8), fb = bilerp_ch(0), fa = ba;
                     const float hfm = bilerp_u8(m.hex_frame);
                     if (retract > 0.005f && hfm > 0.02f) {
                         fa *= std::clamp(1.0f - retract * hfm, 0.0f, 1.0f);
                     }
-                    // Extinguish emblem lighting: calm, unlit desaturated obsidian & muted rings
+                    // Crisp dark chrome/obsidian setting flooded inside the cavity by emerald ring light
                     const float lum_bg = 0.299f * fr + 0.587f * fg + 0.114f * fb;
-                    fr = (fr * 0.52f + lum_bg * 0.48f) * 0.46f;
-                    fg = (fg * 0.52f + lum_bg * 0.48f) * 0.46f;
-                    fb = (fb * 0.56f + lum_bg * 0.44f) * 0.49f;
+                    float br = (fr * 0.55f + lum_bg * 0.45f) * 0.66f;
+                    float bg = (fg * 0.55f + lum_bg * 0.45f) * 0.66f;
+                    float bb = (fb * 0.60f + lum_bg * 0.40f) * 0.70f;
+                    const float cavity_glow = (g_tight * 0.72f + g_mid * 0.48f) * (1.0f - xm);
+                    br = std::clamp(br + cavity_glow * 0.16f, 0.0f, 1.0f);
+                    bg = std::clamp(bg + cavity_glow * 1.00f, 0.0f, 1.0f);
+                    bb = std::clamp(bb + cavity_glow * 0.36f, 0.0f, 1.0f);
+
+                    // Ignite ONLY the green concentric rings into vivid neon-emerald / white-lime light!
+                    if (gm > 0.02f) {
+                        const float k = std::clamp(gm * 1.48f, 0.0f, 1.0f);
+                        const float hi = std::clamp(fg * 1.48f, 0.0f, 1.0f);
+                        const float nr = std::clamp(0.28f + 0.64f * hi * hi, 0.0f, 1.0f);
+                        const float ng = 1.00f;
+                        const float nb = std::clamp(0.22f + 0.50f * hi * hi, 0.0f, 1.0f);
+                        br = br * (1.0f - k) + nr * k;
+                        bg = bg * (1.0f - k) + ng * k;
+                        bb = bb * (1.0f - k) + nb * k;
+                    }
+                    fr = br; fg = bg; fb = bb;
 
                     if (xm > 0.01f) {
-                        // Pre-baked matte 3D faceted obsidian-garnet crystal (zero runtime raytracing, zero glow!)
+                        // Crisp unlit 3D faceted obsidian-ruby X (ZERO red glow!) with subtle emerald
+                        // backlight rim only where the X passes directly across the glowing green rings.
                         const float sh = bilerp_u8(m.dormant_shade);
                         const float d_in = std::max(0.0f, -sdf);
-                        const float rim = fast_exp_neg(d_in * 0.65f) * 0.07f;
-                        const float xr = 0.075f + 0.24f * sh + rim * 1.15f;
-                        const float xg = 0.024f + 0.068f * sh + rim * 0.45f;
-                        const float xb = 0.030f + 0.078f * sh + rim * 0.52f;
+                        const float rim = fast_exp_neg(d_in * 0.72f);
+                        const float g_rim = rim * g_tight * 0.24f;
+                        const float xr = std::clamp(0.11f + 0.34f * sh + g_rim * 0.16f, 0.0f, 1.0f);
+                        const float xg = std::clamp(0.024f + 0.058f * sh + g_rim * 0.96f, 0.0f, 1.0f);
+                        const float xb = std::clamp(0.032f + 0.070f * sh + g_rim * 0.36f, 0.0f, 1.0f);
                         fa = fa * (1.0f - xm) + xm;
                         fr = fr * (1.0f - xm) + xr * xm;
                         fg = fg * (1.0f - xm) + xg * xm;
                         fb = fb * (1.0f - xm) + xb * xm;
                     }
-                    const float out_a = std::clamp(fa, 0.0f, 1.0f);
-                    const float out_r = std::clamp(fr, 0.0f, 1.0f) * out_a;
-                    const float out_g = std::clamp(fg, 0.0f, 1.0f) * out_a;
-                    const float out_b = std::clamp(fb, 0.0f, 1.0f) * out_a;
+                    const float pr_fg = std::clamp(fr, 0.0f, 1.0f) * fa;
+                    const float pg_fg = std::clamp(fg, 0.0f, 1.0f) * fa;
+                    const float pb_fg = std::clamp(fb, 0.0f, 1.0f) * fa;
+                    const float inv_fa = 1.0f - fa;
+                    const float out_a = std::clamp(fa + glow_a * inv_fa, 0.0f, 1.0f);
+                    const float out_r = std::clamp(pr_fg + hr * glow_a * inv_fa, 0.0f, out_a);
+                    const float out_g = std::clamp(pg_fg + hg * glow_a * inv_fa, 0.0f, out_a);
+                    const float out_b = std::clamp(pb_fg + hb * glow_a * inv_fa, 0.0f, out_a);
                     out[y * w + x] = (uint32_t(out_a * 255.0f + 0.5f) << 24) |
                                      (uint32_t(out_r * 255.0f + 0.5f) << 16) |
                                      (uint32_t(out_g * 255.0f + 0.5f) << 8) |
@@ -1324,39 +1382,26 @@ struct EmblemArt {
                     continue;
                 }
 
-                const float edge_x = std::clamp(float(std::min(x, w - 1 - x)) / 8.0f, 0.0f, 1.0f);
-                const float bf = edge_x * edge_y;
-
-                // Cleanly skip transparent outer pixels beyond shader glow reach (~55% of canvas!)
-                if (ba < 0.004f && d_out > 38.0f) { out[y * w + x] = 0; continue; }
+                // === EFFECT-OFF MODE: NOT GLOWING (unlit dark-sage green rings, zero outer glow!) ===
+                if (ba < 0.004f && xm < 0.004f) { out[y * w + x] = 0; continue; }
 
                 const float rel_x = (fx - m.gem_cx) * m.gem_inv_rx;
-                // === ANALYTICAL OPTICAL SHADER GLOW ON THE X (EXACT EUCLIDEAN SDF, ZERO BLOTCH!) ===
-                const float r_len = std::max(0.08f, std::hypot(rel_x - nexus_rx, rel_y - nexus_ry));
-                const float dir_boost = 0.84f + 0.34f * std::max(0.0f, ((rel_x - nexus_rx) * key_dir.x + (rel_y - nexus_ry) * key_dir.y) / r_len);
-                const float g_tight = fast_exp_neg(d_out * 0.48f);
-                const float g_mid   = fast_exp_neg(d_out * 0.145f);
-                const float g_wide  = fast_exp_neg(d_out * 0.068f);
-                const float glow_i  = (g_tight * 0.56f + g_mid * 0.34f + g_wide * 0.14f) * dir_boost * glow_power * bf * bf;
-                const float glow_a  = std::clamp(glow_i * 0.92f, 0.0f, 0.84f);
-                const float gr = std::clamp(gr_tint + 0.06f * g_tight, 0.0f, 1.0f);
-                const float gg = std::clamp(gg_tint + 0.24f * g_tight * g_tight, 0.0f, 1.0f);
-                const float gb = std::clamp(gb_tint + 0.08f * g_tight * g_tight, 0.0f, 1.0f);
-
-                // Fast shader-glow-only short-circuit outside the icon/crystal!
-                if (ba < 0.004f && xm < 0.004f) {
-                    if (glow_a < 0.004f) { out[y * w + x] = 0; continue; }
-                    const float pr = gr * glow_a, pg = gg * glow_a, pb = gb * glow_a;
-                    out[y * w + x] = (uint32_t(glow_a * 255.0f + 0.5f) << 24) |
-                                     (uint32_t(pr * 255.0f + 0.5f) << 16) |
-                                     (uint32_t(pg * 255.0f + 0.5f) << 8) |
-                                     uint32_t(pb * 255.0f + 0.5f);
-                    continue;
-                }
+                const float glow_a = 0.0f;
+                const float gr = 0.0f, gg = 0.0f, gb = 0.0f;
+                (void)key_dir; (void)glow_power; (void)gr_tint; (void)gg_tint; (void)gb_tint; (void)bf; (void)nexus_rx; (void)nexus_ry;
 
                 float fr = bilerp_ch(16), fg = bilerp_ch(8), fb = bilerp_ch(0), fa = ba;
                 const float cm = bilerp_u8(m.chrome);
                 const float hfm = bilerp_u8(m.hex_frame);
+
+                // Extinguish the green concentric rings when Effect is OFF (unlit muted dark-sage)
+                if (gm > 0.02f) {
+                    const float k = std::clamp(gm * 1.50f, 0.0f, 1.0f);
+                    const float lum_g = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                    fr = fr * (1.0f - k) + (lum_g * 0.36f) * k;
+                    fg = fg * (1.0f - k) + (lum_g * 0.42f) * k;
+                    fb = fb * (1.0f - k) + (lum_g * 0.36f) * k;
+                }
 
                 // When THE Loupe unfolds out of the top-left logo, smoothly retract its nested sheared-hex bezel!
                 if (retract > 0.005f && hfm > 0.02f) {
@@ -1452,29 +1497,17 @@ struct EmblemArt {
                         lb = 0.03f + e0.z * rf * 0.45f;
                     }
 
-                    // Razor-clean internal crimson bevel rim from exact interior SDF!
+                    // Crisp physical bevel definition on unlit Effect-OFF ruby crystal (no fiery glow!)
                     const float d_in = std::max(0.0f, -sdf);
-                    const float xrim = fast_exp_neg(d_in * 0.65f);
-                    lr += xrim * 0.78f * breathe;
-                    lg += xrim * 0.06f * breathe;
-                    lb += xrim * 0.03f * breathe;
+                    const float xrim = fast_exp_neg(d_in * 0.85f);
+                    lr = lr * 0.72f + xrim * 0.14f;
+                    lg = lg * 0.72f + xrim * 0.03f;
+                    lb = lb * 0.72f + xrim * 0.03f;
+                    (void)breathe;
 
-                    // Pinpoint white-gold diamond starburst at the exact X nexus
-                    const float sdx = rel_x - nexus_rx, sdy = rel_y - nexus_ry;
-                    const float u_s = std::abs(sdx * 0.70710678f + sdy * 0.70710678f);
-                    const float v_s = std::abs(sdx * 0.70710678f - sdy * 0.70710678f);
-                    const float d2c = u_s * u_s + v_s * v_s;
-                    const float core = fast_exp_neg(d2c * 115.0f) * 0.78f * breathe;
-                    const float hot  = fast_exp_neg(d2c * 360.0f) * 2.10f;
-                    const float rays = (fast_exp_neg(u_s * 9.0f + v_s * 115.0f) +
-                                        fast_exp_neg(v_s * 9.0f + u_s * 115.0f)) * 0.92f * breathe;
-                    lr += core * 1.00f + hot * 1.00f + rays * 1.00f;
-                    lg += core * 0.34f + hot * 0.96f + rays * 0.68f;
-                    lb += core * 0.10f + hot * 0.82f + rays * 0.32f;
-
-                    const float xr = std::clamp(lr / (1.0f + lr * 0.42f), 0.0f, 1.0f);
-                    const float xg = std::clamp(lg / (1.0f + lg * 0.42f), 0.0f, 1.0f);
-                    const float xb = std::clamp(lb / (1.0f + lb * 0.42f), 0.0f, 1.0f);
+                    const float xr = std::clamp(lr / (1.0f + lr * 0.48f), 0.0f, 1.0f);
+                    const float xg = std::clamp(lg / (1.0f + lg * 0.48f), 0.0f, 1.0f);
+                    const float xb = std::clamp(lb / (1.0f + lb * 0.48f), 0.0f, 1.0f);
 
                     fa = fa * (1.0f - xm) + xm;
                     fr = fr * (1.0f - xm) + xr * xm;

@@ -4775,6 +4775,7 @@ void sync_overlay_window(OverlayState& st) {
     }
 
     const bool screen=st.enabled.load(std::memory_order_acquire);
+    st.tray.sync_active(screen);
     if (st.panel_ptr) {
         st.panel_ptr->set_effect_active(screen);
         if (screen) st.panel_ptr->fold_for_effect();
