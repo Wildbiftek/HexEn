@@ -916,6 +916,17 @@ def main() -> int:
                         print("\n" + bs.format_comparison_table(base_g, cand_g, c), flush=True)
                     all_summaries[pid]["_paired"] = comps
 
+            # Flush incremental summary after every phase so long unattended runs never lose completed phases.
+            (args.out_dir / "summary.json").write_text(json.dumps({
+                "ac_line": ac,
+                "battery_pct": pct,
+                "seconds_per_arm": args.seconds,
+                "warmup_seconds": args.warmup_seconds,
+                "arms": all_arms,
+                "summaries": all_summaries,
+                "verdicts": evaluate_verdicts(all_summaries),
+            }, indent=2), encoding="utf-8")
+
     finally:
         sampler.stop()
         k32.SetThreadExecutionState(0x80000000)

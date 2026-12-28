@@ -3552,7 +3552,7 @@ struct OverlayState {
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_verify=false,sync_upload=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, vk_sync_overlap=false, sync_selfcheck=true, sync_sdr=true;
-    bool foveate_area=false;
+    bool foveate_area=true; // Default ON whenever foveation is active (--no-foveate-area opt-out)
     bool trace_lifecycle=false;
     bool sync_thermal_action=true;
     hexen::sync::SyncSelfCheckCache selfcheck_cache;
@@ -25087,7 +25087,7 @@ int wmain(int argc, wchar_t** argv) {
     bool sync_clock=false;
     bool sync_trace=false,sync_matched=false,sync_direct=false,sync_verify=false,sync_compute=false,sync_upload=false,sync_player=false,sync_resident=false;
     bool sync_fg_hold4=false, sync_cadence=false, sync_overlap=true, vk_sync_overlap=false, verify_sync_overlap=false;
-    bool foveate_area=false;
+    bool foveate_area=true; // Default ON whenever foveation is active (--no-foveate-area opt-out)
     bool trace_lifecycle=false;
     bool sync_selfcheck=true, verify_sync_selfcheck=false, sync_sdr=true, verify_sync_sdr=false, verify_vk_selfcheck=false, verify_vk_sync=false;
     bool sync_thermal_action=true;
