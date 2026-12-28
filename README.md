@@ -23,49 +23,48 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r32 · PHOTO FINISH](docs/R32_RELEASE.md)**
+**[RELEASE r33 · ZERO DRIFT](docs/R33_RELEASE.md)**
 
-*Display-Confirmed Zero-Drop Vulkan Paced FIFO. Refresh-Phase Framewarp. Hardware QCOM Box-Area Foveation. 3-Slot Vulkan Sync Overlap. FPS-Aware Auto Quality & Unified SoC Governor.*
+*Calibrated GPU Timing. Windows Vulkan `--vk-dx12-input auto` Default ON. Portable Zero-Subgroup `--foveate-area` Default ON. Live 6-Block A/A Verified (`162` Arms). Connected SoC Governor.*
 
 ```text
-  ═══════════════════════════╤═══════════════════════════════════════
-   HEXEN // R32              │  120 Hz PHOTO-FINISH LASER GATE
-   SNAPDRAGON X2 + ADRENO    │
-                             │  [BEFORE] FIFO_LATEST   ▪ ░░ ▪ ░░ ▪   11.6% DROPS
-   CAPTURE ──► HEXAGON ──►   │  [ R32  ] PACED FIFO-2  █  █  █  █  █  0.0% DROPS
-   ADRENO  ──► DISPLAY       │                         ▲ +14.3% CONFIRMED FPS
-                             │                         ▲ -13.3% JOULES / FRAME
-  ═══════════════════════════╧═══════════════════════════════════════
+  // HEXEN R33 · ZERO DRIFT              [CALIBRATED: 0.01 us | 162 LIVE ARMS]
+  ────────────────────────────────────────────────────────────────────────────
+   ASYNC 1x_640  [auto]  ███████████░  -43.3 ms AGE95  |  +3.11 FRESH/s | 0 FAULTS
+   SYNC  1x_384  [auto]  ████████████  -52.8 ms AGE95  | -32.0 ms GAP95 | 0 FAULTS
+   FOVEATE AREA  [ ON ]  ████████████  -92.4% SHIMMER  |  +0.08 ms GPU  | 0 SUBGRP*
+   VULKAN WSI    [w=2 ]  ████████████   -13.8% DROPS   |   0.01 ms WAIT | 36/36 OK
+  ────────────────────────────────────────────────────────────────────────────
+   * Portable zero-subgroup SPIR-V fallback verified on --vk-base-tier
 ```
 
-**Calling a race by the pit-lane radio is easy. Calling it at the finish-line
-laser is where myths die.**
+**Fast telemetry only matters if the clock isn't lying to you.**
 
-In **r32 · Photo Finish**, we wired **PresentMon ETW display confirmation** and
-**calibrated CPU/GPU stage timestamps (`--trace-lifecycle`)** straight into live
-*Clair Obscur: Expedition 33* runs — and eliminated two bottlenecks that normal
-API counters couldn't see. First, switching Vulkan from `FIFO_LATEST_READY` to
-**Paced FIFO (`present_wait2` depth 2, `--vk-present-mode fifo_wait2`)** wiped
-steady-state frame drops from **`11.6% → 0.0%`** in *Clair Obscur* (and
-**`37.0% → 0.0%`** on contended 60 FPS), lifting Pure Vulkan confirmed on-screen
-FPS **`+14.3%`** (`20.54 → 23.47 FPS`, matching DX12 Overlap), posting the
-fastest game FPS on the grid (`22.90`), and cutting energy per confirmed frame
-**`−13.3%`** (`2.491 → 2.159 J/disp`). Second, calibrated stage tracing pinned
-Vulkan Sync's `66.4 ms` proxy tail squarely to WDDM Node-0 serialization —
-keeping **Pure Vulkan clean and untouched by default**, while waving in an
-opt-in **`--vk-dx12-input`** bridge (with FIFO: `20.64 fresh/s`, `86.0 ms`
-age95, `2.140 J/disp`, `49.5 W` in Async `1x_640` and `−70.5 ms` confirmed Sync
-age). Rounding out r32: **refresh-phase-aware Vulkan Framewarp** (`−50%`
-midpoint error, `0` displaced real frames, `−41.7% J/disp`), **2× foveated
-Framewarp** (`--vk-framewarp-foveate`), **`VUID-06990` QCOM box-area foveated
-filtering** (`--foveate-area`, `−92.4%` edge shimmer), **3-slot Vulkan Sync
-Overlap** (`--vk-sync-overlap`, `+34.4%` at 60 FPS), **FPS-aware Automatic
-Quality** (`1x_640` holds at 27–30 FPS), **cached `--auto-vk-sync` self-check
-+ `Vulkan → DX12 → CPU` Sync cascade**, a **unified `SocGovernor` + live
-dashboard pipeline strip**, and an honest revert of `--thermal-relative-caps`
-to default OFF after live Hot AC runs measured `< 0.3 W` savings.
+In **r33 · Zero Drift**, we replaced Vulkan's ~3-frame-late slot-reuse draw
+timer with a platform-neutral **calibrated GPU clock** (`native/vk_clock.hpp`,
+`0.01 µs` dev, timeline-semaphore fallback — dropping idle draw service from
+`45–94 ms` to **`0.33–0.70 ms`** at 24/60/120 FPS), rebuilt benchmarking with
+**1:1 per-frame PresentMon QPC joins** and **6-block A/A `SDC95` confidence
+intervals**, and validated every gain across **162 live 30-second AC arms** on
+*Clair Obscur: Expedition 33* (`2880×1800` HDR). Two proven Vulkan upgrades now
+ship **default ON** with clean opt-outs (while `Auto → DX12 Overlap` and
+`1x_640` stay untouched): **`--vk-dx12-input auto`** on Windows Vulkan (stays
+100% Pure Vulkan at light load, shifts proxy compute to Node 1 under 3D load
+with inline Pure Vulkan fallback on every Async & Sync fault, cutting Async
+`age95` **`−43.3 ms`** / confirmed `cAge95` **`−43.0 ms`** and Sync `age95`
+**`−52.8 ms`** / `gap_p95` **`−32.0 ms`** / **`+1.57`** confirmed FPS at **`0`
+faults & `0` timeouts**; `--vk-dx12-input off` for Pure Vulkan) and
+**`--foveate-area`** (`−92.4%` edge shimmer, `+0.08–0.09 ms` GPU, backed by a
+zero-subgroup-capability SPIR-V fallback verified on `--vk-base-tier`). Rounding
+out r33: **independent Async/Sync Vulkan present modes** (both confirmed on
+`fifo_wait2` with `0.01 ms` Sync wait and a `fifo_fence` fallback), **real-only
+`presentId` pacing + strict-FIFO Framewarp cutoff**, **per-frame `SocGovernor`
+enforcement** across Framewarp and Auto Quality, **transient-safe Vulkan Sync
+self-check caching**, live present-mode dashboard readout, and a confirmed
+6-block `fifo_wait2` Vulkan Async `2x_512_640` foveation win (**`−11.4 ms`**
+`age95`, **`−5.0 ms`** `gap95`, **`−0.47 W`** NPU).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r31 Full-Grid Parity](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261227-r31)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r32 Photo Finish](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261227-r32)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without

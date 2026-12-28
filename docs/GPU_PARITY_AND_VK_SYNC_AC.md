@@ -31,7 +31,20 @@ Target: *Clair Obscur: Expedition 33* (`2880×1800` Borderless HDR-FP16, GPU sat
 
 > **Scope & Repeated Mirrored Benchmark Note (Updated with 30 s ABBA AC Runs):**
 > - **Async foveation applies only to `2×` mixed presets** (pass 1 foveated, pass 2 uniform so Async motion alignment and scene rejection keep a uniform output grid). The default **`1x_640`** Async preset gets nothing from foveation; `1×` foveation is Sync-only (`1x_512 → 1x_448` in Section 1 above).
-> - The `2x_512_640` rows below replace the earlier r31 12 s single-order measurements with repeated **30 s/arm mirrored ABBA** runs on *Clair Obscur* (`results/probes/r32_live_ac/summary.json`, `36/36` arms **VALID** with PresentMon display confirmation, `0` fallbacks, `0` faults, warm SoC `~50–52 W`, `--thermal-relative-caps` OFF). In particular, r31's `−41.1 ms` Vulkan Async foveation gain did **not** reproduce (`94.0/131.8 → 94.5/137.1 ms`) and is withdrawn pending a 6-block `fifo_wait2` live retest (`--phase r33_foveate_retest`).
+> - The `2x_512_640` rows below replace the earlier r31 12 s single-order measurements with repeated **30 s/arm mirrored ABBA** runs on *Clair Obscur* (`results/probes/r32_live_ac/summary.json`, `36/36` arms **VALID** with PresentMon display confirmation, `0` fallbacks, `0` faults, warm SoC `~50–52 W`, `--thermal-relative-caps` OFF). In particular, r31's `−41.1 ms` Vulkan Async foveation gain did **not** reproduce (`94.0/131.8 → 94.5/137.1 ms`) and is withdrawn; a subsequent **r33 6-block `fifo_wait2`** live retest (`results/probes/r33_live_ac/summary.json`, `12/12 VALID`, `--foveate-area` ON) established the true Vulkan `2x_512_640` foveation gain at **`−11.4 ms` `age95` (`149.3 → 136.5 ms`), `−5.0 ms` `gap95` (`67.7 → 62.5 ms`), `−5.8 ms` pickup, and `−0.47 W` NPU** (`fresh_s` and `game_fps` within A/A noise).
+
+### r33 6-Block Interleaved Live AC Calibration & Verification (`fifo_wait2`, `162` Arms)
+
+Calibrated against 6-block A/A noise floors (`SDC95`: Async `fresh 1.62/s`, `age95 8.65 ms`, `cAge95 25.76 ms`, `gap95 4.68 ms`, `game_fps 1.14`; Sync `fresh 1.28/s`, `age95 6.51 ms`, `cAge95 19.69 ms`, `gap95 7.30 ms`, `game_fps 1.44`):
+
+| Phase (`results/probes/r33_live_ac*`, 6×30 s/arm) | Comparison | Validity | Key Statistically Significant Deltas (95% CI & `>= SDC95`) |
+|---|---|---:|---|
+| `r33_dx12in_async_640` *(retest `77b011f`)* | `--vk-dx12-input auto` vs `off` (Async `1x_640`) | `18/18` | `fresh +3.11/s`, `age95 −43.3 ms`, `cAge95 −43.0 ms`, `pickup −19.5 ms`, `J/fresh −0.45`; `game_fps −0.53` (noise); trade-off `gap95 +6.35 ms` |
+| `r33_dx12in_sync_384` *(retest `77b011f`)* | `--vk-dx12-input auto` vs `off` (Sync `1x_384`) | `18/18` | `fresh +1.53/s`, `age95 −52.8 ms`, `cAge95 −21.6 ms`, `gap95 −32.0 ms`, `disp +1.57 FPS`, `J/disp −0.17`; `game_fps +0.40` (noise); `0` regressions |
+| `r33_wsi_async_640` | `fifo_wait2` vs `fifo_latest` (Async `1x_640`) | `18/18` | `drops −13.82%` (`14.1 → 0.2%`), `disp +3.09 FPS`, `J/disp −0.28`; `wait95 = 0.00 ms` |
+| `r33_wsi_sync_384` | `fifo_wait2` vs `fifo_latest` (Sync `1x_384`) | `18/18` | `drops −4.24%` (`4.6 → 0.07%`), `fresh`/`age95`/`game_fps` within noise; `wait95 = 0.01 ms` |
+| `r33_sync_overlap_320_384` | `--vk-sync-overlap` on vs off (`fifo_wait2`) | `18/18` | All primary metrics within noise (`0%` drops, `ov=287`, `gap95 +11.0 ms` directional) — kept opt-in |
+| `r33_foveate_vk_512_640` | `2x_512_640` balanced vs off (`fifo_wait2`) | `12/12` | `age95 −11.4 ms`, `gap95 −5.0 ms`, `pickup −5.8 ms`, `NPU −0.47 W` (`cAge95 −17.6 ms` directional) |
 
 | Arm (*Clair Obscur* Async HDR, 30 s Mirrored ABBA) | Renderer | Grid (Selected → Working) | Fresh/s *(med, spread)* | Age p50 / p95 (ms) | Gap p95 (ms) | Game FPS *(med)* | PM Conf FPS (Drop%) | GPU / NPU / SoC (W) |
 |---|---|---|---:|---:|---:|---:|---:|---:|
