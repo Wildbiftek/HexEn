@@ -74,8 +74,12 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "joules_per_fresh": False,
     "joules_per_confirmed_display": False,
     "npu_pickup_p50_ms": False,
+    "npu_pickup_p95_ms": False,
+    "pace_wait_p50_ms": False,
+    "pace_wait_p95_ms": False,
     "vk_dx12_service_p50_ms": False,
     "vk_dx12_service_p95_ms": False,
+    "dx12_late_draw_rate_pct": False,
     "dx12_wait_p95_ms": False,
     "dx12_wait_max_ms": False,
     "present_wait_p95_ms": False,
@@ -312,10 +316,10 @@ def format_comparison_table(
             continue
         pri = "*" if d.get("is_primary") else ""
         ci = f"[{d['ci95_low']:+.2f}, {d['ci95_high']:+.2f}]" if d["ci95_low"] is not None else "n/a"
-        sdc = f"{d['aa_sdc']:.2f}" if d["aa_sdc"] is not None else "-"
-        a_s = f"{d['a_med']:.2f}" if d["a_med"] is not None else "-"
-        b_s = f"{d['b_med']:.2f}" if d["b_med"] is not None else "-"
-        dm = f"{d['diff_mean']:+.2f}" if d["diff_mean"] is not None else "-"
+        sdc = f"{d['aa_sdc']:.2f}" if d["aa_sdc"] is not None else "n/a"
+        a_s = f"{d['a_med']:.2f}" if d["a_med"] is not None else "n/a"
+        b_s = f"{d['b_med']:.2f}" if d["b_med"] is not None else "n/a"
+        dm = f"{d['diff_mean']:+.2f}" if d["diff_mean"] is not None else "n/a"
         lines.append(
             f"{m:<28} | {pri:<3} | {d['n_pairs']:>2} | {a_s:>9} | {b_s:>9} | {dm:>9} | {ci:<19} | {sdc:>7} | {d['verdict']}"
         )

@@ -293,6 +293,75 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertEqual(stats["long_gap_with_dx12_wait_over_40ms"], 2)
         self.assertGreater(stats["gap_dx12_wait_pearson_r"], 0.99)
 
+    def test_step1_symmetric_dx12_admission_wait_and_na_fields(self):
+        from scripts import bench_r32_live_ac as br
+
+        # DX12 Async session with live_stages_ms.admission_wait recorded -> populates pace_wait & present_wait,
+        # places wait before_capture, and reports None ("n/a") for unmeasured Vulkan-only fields (never 0!).
+        dx12_sess = {
+            "overall": {"duration_s": 30.0, "overlay_presents_ok": 750, "game_fps_avg": 25.0,
+                        "fresh_corrections_per_s": 22.5, "correction_age_p50_ms": 44.0,
+                        "correction_age_p95_ms": 77.0, "overlay_gap_p95_ms": 54.0},
+            "renderer_counts": {"dx12": 750, "cpu": 0},
+            "async_handoff": {"pickup_ms_med": 3.0, "pickup_ms_p95": 5.6},
+            "live_stages_ms": {"admission_wait": {"n": 749, "p50": 0.003, "p95": 39.18}},
+        }
+        row, missing = br.extract_session_metrics(dx12_sess, mode="async", presentation="dx12")
+        self.assertEqual(missing, [])
+        self.assertEqual(row["pace_wait_placement"], "before_capture")
+        self.assertAlmostEqual(row["pace_wait_p50_ms"], 0.003, places=3)
+        self.assertAlmostEqual(row["pace_wait_p95_ms"], 39.18, places=2)
+        self.assertAlmostEqual(row["present_wait_p95_ms"], 39.18, places=2)
+        self.assertAlmostEqual(row["npu_pickup_p50_ms"], 3.0, places=2)
+        self.assertAlmostEqual(row["npu_pickup_p95_ms"], 5.6, places=2)
+        for unmeasured in ("vk_actual_present_mode", "vk_dx12_submits", "dx12_active_share_pct",
+                           "dx12_late_draw_rate_pct", "dx12_service_backoffs", "dx12_service_reprobes",
+                           "vk_dx12_service_p50_ms", "acquire_p95_ms", "dx12_wait_p95_ms"):
+            self.assertIsNone(row[unmeasured], f"DX12 row must report None (n/a) for {unmeasured}, not 0")
+
+        # DX12 without admission_wait -> pace_wait is None ("n/a"), never 0!
+        dx12_no_aw = dict(dx12_sess)
+        dx12_no_aw["live_stages_ms"] = {}
+        row_na, _ = br.extract_session_metrics(dx12_no_aw, mode="async", presentation="dx12")
+        self.assertIsNone(row_na["pace_wait_p50_ms"])
+        self.assertIsNone(row_na["pace_wait_p95_ms"])
+        self.assertEqual(row_na["pace_wait_placement"], "n/a")
+
+        # Vulkan Async session with DX12 input active: active share, late-draw rate, backoffs, re-probes, placement
+        vk_sess = {
+            "overall": {"duration_s": 30.0, "overlay_presents_ok": 1000, "game_fps_avg": 33.0,
+                        "fresh_corrections_per_s": 25.0, "correction_age_p50_ms": 48.0,
+                        "correction_age_p95_ms": 85.0, "overlay_gap_p95_ms": 58.0},
+            "hybrid": {"vk_frames": 1000},
+            "async_handoff": {"pickup_ms_med": 2.9, "pickup_ms_p95": 6.1},
+            "vk_actual_present_mode": "fifo_wait2",
+            "vk_dx12_input": {
+                "mode": "auto", "submits": 500, "waits_skipped": 420,
+                "late_draw_fallbacks": 25, "service_ms_p50": 1.8, "service_ms_p95": 4.2,
+                "gpu_ms_p50": 1.6, "gpu_ms_p95": 3.1,
+                "auto_on_transitions": 2, "auto_off_transitions": 1,
+                "service_backoffs": 1, "service_reprobes": 2,
+            },
+            "vk_present_pacing": {
+                "wait_ms_p50": 0.01, "wait_ms_p95": 12.5, "wait_ms_max": 28.0,
+                "wait_over_5ms": 50, "wait_over_40ms": 0,
+                "acquire_ms_p50": 0.02, "acquire_ms_p95": 0.10, "acquire_ms_max": 0.5,
+                "acquire_over_5ms": 0, "acquire_over_40ms": 0,
+                "dx12_wait_calls": 500, "dx12_wait_ms_p50": 1.4, "dx12_wait_ms_p95": 3.1,
+                "dx12_wait_ms_max": 4.5, "dx12_wait_over_5ms": 0, "dx12_wait_over_40ms": 0,
+            },
+        }
+        vrow, vmiss = br.extract_session_metrics(vk_sess, mode="async", presentation="vulkan")
+        self.assertEqual(vmiss, [])
+        self.assertEqual(vrow["pace_wait_placement"], "after_capture")
+        self.assertAlmostEqual(vrow["dx12_active_share_pct"], 50.0, places=2)
+        self.assertAlmostEqual(vrow["dx12_late_draw_rate_pct"], 5.0, places=2)
+        self.assertEqual(vrow["dx12_service_backoffs"], 1)
+        self.assertEqual(vrow["dx12_service_reprobes"], 2)
+        self.assertAlmostEqual(vrow["npu_pickup_p50_ms"], 2.9, places=2)
+        self.assertAlmostEqual(vrow["npu_pickup_p95_ms"], 6.1, places=2)
+        self.assertEqual(br.fmt_ms_cell(None), "n/a")
+
 
 if __name__ == "__main__":
     unittest.main()

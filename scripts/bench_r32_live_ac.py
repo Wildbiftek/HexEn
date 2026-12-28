@@ -101,39 +101,80 @@ def extract_session_metrics(
     cpu_frames = int((rc or {}).get("cpu") or 0)
 
     # Strict r33 Step 1a key checks (no silent zero on missing keys!)
-    vk_dx12_submits = int(req(dxin, "submits", "vk_dx12_input") or 0)
-    vk_dx12_waits_skipped = int(req(dxin, "waits_skipped", "vk_dx12_input") or 0)
-    vk_dx12_service_p50 = float(req(dxin, "service_ms_p50", "vk_dx12_input") or 0.0)
-    vk_dx12_service_p95 = float(req(dxin, "service_ms_p95", "vk_dx12_input") or 0.0)
-    vk_dx12_auto_on = int(req(dxin, "auto_on_transitions", "vk_dx12_input") or 0)
-    vk_dx12_auto_off = int(req(dxin, "auto_off_transitions", "vk_dx12_input") or 0)
+    vk_dx12_submits: int | None = None
+    vk_dx12_waits_skipped: int | None = None
+    vk_dx12_late_draw_fallbacks: int | None = None
+    vk_dx12_service_p50: float | None = None
+    vk_dx12_service_p95: float | None = None
+    vk_dx12_gpu_p50: float | None = None
+    vk_dx12_gpu_p95: float | None = None
+    vk_dx12_auto_on: int | None = None
+    vk_dx12_auto_off: int | None = None
+    vk_dx12_service_backoffs: int | None = None
+    vk_dx12_service_reprobes: int | None = None
+    vk_dx12_mode_str = str((dxin or {}).get("mode") or "") if isinstance(dxin, dict) else ""
+    if presentation == "vulkan":
+        vk_dx12_submits = int(req(dxin, "submits", "vk_dx12_input") or 0)
+        vk_dx12_waits_skipped = int(req(dxin, "waits_skipped", "vk_dx12_input") or 0)
+        vk_dx12_service_p50 = float(req(dxin, "service_ms_p50", "vk_dx12_input") or 0.0)
+        vk_dx12_service_p95 = float(req(dxin, "service_ms_p95", "vk_dx12_input") or 0.0)
+        vk_dx12_auto_on = int(req(dxin, "auto_on_transitions", "vk_dx12_input") or 0)
+        vk_dx12_auto_off = int(req(dxin, "auto_off_transitions", "vk_dx12_input") or 0)
+        if isinstance(dxin, dict):
+            if dxin.get("late_draw_fallbacks") is not None:
+                vk_dx12_late_draw_fallbacks = int(dxin["late_draw_fallbacks"])
+            if dxin.get("gpu_ms_p50") is not None:
+                vk_dx12_gpu_p50 = float(dxin["gpu_ms_p50"])
+            if dxin.get("gpu_ms_p95") is not None:
+                vk_dx12_gpu_p95 = float(dxin["gpu_ms_p95"])
+            if dxin.get("service_backoffs") is not None:
+                vk_dx12_service_backoffs = int(dxin["service_backoffs"])
+            if dxin.get("service_reprobes") is not None:
+                vk_dx12_service_reprobes = int(dxin["service_reprobes"])
+        if vk_dx12_submits == 0:
+            # Never report 0.0 ms timing when zero DX12 jobs ran; report None ("n/a").
+            vk_dx12_service_p50 = None
+            vk_dx12_service_p95 = None
+            vk_dx12_gpu_p50 = None
+            vk_dx12_gpu_p95 = None
 
-    sync_overlapped = int(req(sync_ov, "overlapped_frames", "sync_overlap") or 0)
+    sync_overlapped: int | None = None
+    if mode == "sync" or "sync_overlap" in sess:
+        ov_raw = req(sync_ov, "overlapped_frames", "sync_overlap")
+        if mode == "sync" and ov_raw is not None:
+            sync_overlapped = int(ov_raw)
 
-    npu_pickup_p50 = 0.0
-    npu_pickup_p95 = 0.0
+    npu_pickup_p50: float | None = None
+    npu_pickup_p95: float | None = None
     if mode == "async":
-        npu_pickup_p50 = float(req(ah, "pickup_ms_med", "async_handoff") or 0.0)
-        npu_pickup_p95 = float(req(ah, "pickup_ms_p95", "async_handoff") or 0.0)
+        p50_raw = req(ah, "pickup_ms_med", "async_handoff")
+        p95_raw = req(ah, "pickup_ms_p95", "async_handoff")
+        if p50_raw is not None:
+            npu_pickup_p50 = float(p50_raw)
+        if p95_raw is not None:
+            npu_pickup_p95 = float(p95_raw)
 
-    vk_actual_present_mode = ""
+    vk_actual_present_mode: str | None = None
     vk_pace = sess.get("vk_present_pacing")
-    present_wait_p50 = 0.0
-    present_wait_p95 = 0.0
-    present_wait_max = 0.0
-    present_wait_over_5ms = 0
-    present_wait_over_40ms = 0
-    acquire_p50 = 0.0
-    acquire_p95 = 0.0
-    acquire_max = 0.0
-    acquire_over_5ms = 0
-    acquire_over_40ms = 0
-    dx12_wait_calls = 0
-    dx12_wait_p50 = 0.0
-    dx12_wait_p95 = 0.0
-    dx12_wait_max = 0.0
-    dx12_wait_over_5ms = 0
-    dx12_wait_over_40ms = 0
+    present_wait_p50: float | None = None
+    present_wait_p95: float | None = None
+    present_wait_max: float | None = None
+    present_wait_over_5ms: int | None = None
+    present_wait_over_40ms: int | None = None
+    pace_wait_placement = "n/a"
+    acquire_p50: float | None = None
+    acquire_p95: float | None = None
+    acquire_max: float | None = None
+    acquire_over_5ms: int | None = None
+    acquire_over_40ms: int | None = None
+    dx12_wait_calls: int | None = None
+    dx12_wait_p50: float | None = None
+    dx12_wait_p95: float | None = None
+    dx12_wait_max: float | None = None
+    dx12_wait_over_5ms: int | None = None
+    dx12_wait_over_40ms: int | None = None
+    extra_args = extra_args or []
+
     if presentation == "vulkan":
         pm_val = req(sess, "vk_actual_present_mode", "root")
         if isinstance(pm_val, str):
@@ -143,22 +184,62 @@ def extract_session_metrics(
         present_wait_max = float(req(vk_pace, "wait_ms_max", "vk_present_pacing") or 0.0)
         present_wait_over_5ms = int(req(vk_pace, "wait_over_5ms", "vk_present_pacing") or 0)
         present_wait_over_40ms = int(req(vk_pace, "wait_over_40ms", "vk_present_pacing") or 0)
+        if isinstance(vk_pace, dict) and vk_pace.get("pace_before_capture") is True:
+            pace_wait_placement = "before_capture"
+        elif sess.get("vk_pace_before_capture") is True or "--vk-pace-before-capture" in extra_args:
+            pace_wait_placement = "before_capture"
+        elif vk_actual_present_mode in ("fifo_latest", "fifo"):
+            pace_wait_placement = "none"
+        else:
+            pace_wait_placement = "after_capture"
         acquire_p50 = float(req(vk_pace, "acquire_ms_p50", "vk_present_pacing") or 0.0)
         acquire_p95 = float(req(vk_pace, "acquire_ms_p95", "vk_present_pacing") or 0.0)
         acquire_max = float(req(vk_pace, "acquire_ms_max", "vk_present_pacing") or 0.0)
         acquire_over_5ms = int(req(vk_pace, "acquire_over_5ms", "vk_present_pacing") or 0)
         acquire_over_40ms = int(req(vk_pace, "acquire_over_40ms", "vk_present_pacing") or 0)
         dx12_wait_calls = int(req(vk_pace, "dx12_wait_calls", "vk_present_pacing") or 0)
-        dx12_wait_p50 = float(req(vk_pace, "dx12_wait_ms_p50", "vk_present_pacing") or 0.0)
-        dx12_wait_p95 = float(req(vk_pace, "dx12_wait_ms_p95", "vk_present_pacing") or 0.0)
-        dx12_wait_max = float(req(vk_pace, "dx12_wait_ms_max", "vk_present_pacing") or 0.0)
-        dx12_wait_over_5ms = int(req(vk_pace, "dx12_wait_over_5ms", "vk_present_pacing") or 0)
-        dx12_wait_over_40ms = int(req(vk_pace, "dx12_wait_over_40ms", "vk_present_pacing") or 0)
+        if dx12_wait_calls > 0:
+            dx12_wait_p50 = float(req(vk_pace, "dx12_wait_ms_p50", "vk_present_pacing") or 0.0)
+            dx12_wait_p95 = float(req(vk_pace, "dx12_wait_ms_p95", "vk_present_pacing") or 0.0)
+            dx12_wait_max = float(req(vk_pace, "dx12_wait_ms_max", "vk_present_pacing") or 0.0)
+            dx12_wait_over_5ms = int(req(vk_pace, "dx12_wait_over_5ms", "vk_present_pacing") or 0)
+            dx12_wait_over_40ms = int(req(vk_pace, "dx12_wait_over_40ms", "vk_present_pacing") or 0)
+        else:
+            # Verify keys exist on Vulkan session logs, but store None ("n/a") when 0 waits occurred.
+            req(vk_pace, "dx12_wait_ms_p50", "vk_present_pacing")
+            req(vk_pace, "dx12_wait_ms_p95", "vk_present_pacing")
+            req(vk_pace, "dx12_wait_ms_max", "vk_present_pacing")
+            req(vk_pace, "dx12_wait_over_5ms", "vk_present_pacing")
+            req(vk_pace, "dx12_wait_over_40ms", "vk_present_pacing")
+    elif presentation == "dx12":
+        # r35 Step 1a: DX12 waits on its frame-latency handle before capture and records
+        # live_stages_ms.admission_wait (or root admission_wait). Never fabricate 0 when absent!
+        ls = sess.get("live_stages_ms")
+        aw = (ls.get("admission_wait") if isinstance(ls, dict) else None) or sess.get("admission_wait")
+        if isinstance(aw, dict) and int(aw.get("n") or 0) > 0:
+            if aw.get("p50") is not None:
+                present_wait_p50 = float(aw["p50"])
+            if aw.get("p95") is not None:
+                present_wait_p95 = float(aw["p95"])
+            pace_wait_placement = "before_capture"
+        else:
+            pace_wait_placement = "n/a"
+
+    dx12_active_share_pct: float | None = None
+    dx12_late_draw_rate_pct: float | None = None
+    if presentation == "vulkan" and vk_dx12_submits is not None:
+        denom_frames = vk_frames if vk_frames > 0 else presents
+        if denom_frames > 0:
+            dx12_active_share_pct = min(100.0, 100.0 * float(vk_dx12_submits) / float(denom_frames))
+        if vk_dx12_submits > 0 and vk_dx12_late_draw_fallbacks is not None:
+            dx12_late_draw_rate_pct = 100.0 * float(vk_dx12_late_draw_fallbacks) / float(vk_dx12_submits)
 
     fills_presented = int((fw_stats or {}).get("fills_presented") or 0) if isinstance(fw_stats, dict) else 0
-    extra_args = extra_args or []
     if "--vk-framewarp" in extra_args and not isinstance(fw_stats, dict):
         missing.append("root.vk_framewarp_stats")
+
+    def _r(val: float | None, ndigits: int) -> float | None:
+        return round(val, ndigits) if val is not None else None
 
     out = {
         "duration_s": round(dur, 2),
@@ -181,31 +262,42 @@ def extract_session_metrics(
         "vk_failed": bool(sess.get("vk_failed")),
         "vk_faults": int((vk_rec or {}).get("total_faults") or 0) if isinstance(vk_rec, dict) else 0,
         "vk_actual_present_mode": vk_actual_present_mode,
+        "vk_dx12_mode": vk_dx12_mode_str if presentation == "vulkan" else None,
         "vk_dx12_submits": vk_dx12_submits,
         "vk_dx12_waits_skipped": vk_dx12_waits_skipped,
-        "vk_dx12_service_p50_ms": round(vk_dx12_service_p50, 2),
-        "vk_dx12_service_p95_ms": round(vk_dx12_service_p95, 2),
+        "vk_dx12_late_draw_fallbacks": vk_dx12_late_draw_fallbacks,
+        "dx12_active_share_pct": _r(dx12_active_share_pct, 2),
+        "dx12_late_draw_rate_pct": _r(dx12_late_draw_rate_pct, 2),
+        "dx12_service_backoffs": vk_dx12_service_backoffs,
+        "dx12_service_reprobes": vk_dx12_service_reprobes,
+        "vk_dx12_service_p50_ms": _r(vk_dx12_service_p50, 2),
+        "vk_dx12_service_p95_ms": _r(vk_dx12_service_p95, 2),
+        "vk_dx12_gpu_p50_ms": _r(vk_dx12_gpu_p50, 2),
+        "vk_dx12_gpu_p95_ms": _r(vk_dx12_gpu_p95, 2),
         "vk_dx12_auto_on": vk_dx12_auto_on,
         "vk_dx12_auto_off": vk_dx12_auto_off,
-        "present_wait_p50_ms": round(present_wait_p50, 3),
-        "present_wait_p95_ms": round(present_wait_p95, 3),
-        "present_wait_max_ms": round(present_wait_max, 3),
+        "pace_wait_placement": pace_wait_placement,
+        "pace_wait_p50_ms": _r(present_wait_p50, 3),
+        "pace_wait_p95_ms": _r(present_wait_p95, 3),
+        "present_wait_p50_ms": _r(present_wait_p50, 3),
+        "present_wait_p95_ms": _r(present_wait_p95, 3),
+        "present_wait_max_ms": _r(present_wait_max, 3),
         "present_wait_over_5ms": present_wait_over_5ms,
         "present_wait_over_40ms": present_wait_over_40ms,
-        "acquire_p50_ms": round(acquire_p50, 3),
-        "acquire_p95_ms": round(acquire_p95, 3),
-        "acquire_max_ms": round(acquire_max, 3),
+        "acquire_p50_ms": _r(acquire_p50, 3),
+        "acquire_p95_ms": _r(acquire_p95, 3),
+        "acquire_max_ms": _r(acquire_max, 3),
         "acquire_over_5ms": acquire_over_5ms,
         "acquire_over_40ms": acquire_over_40ms,
         "dx12_wait_calls": dx12_wait_calls,
-        "dx12_wait_p50_ms": round(dx12_wait_p50, 3),
-        "dx12_wait_p95_ms": round(dx12_wait_p95, 3),
-        "dx12_wait_max_ms": round(dx12_wait_max, 3),
+        "dx12_wait_p50_ms": _r(dx12_wait_p50, 3),
+        "dx12_wait_p95_ms": _r(dx12_wait_p95, 3),
+        "dx12_wait_max_ms": _r(dx12_wait_max, 3),
         "dx12_wait_over_5ms": dx12_wait_over_5ms,
         "dx12_wait_over_40ms": dx12_wait_over_40ms,
         "sync_overlapped": sync_overlapped,
-        "npu_pickup_p50_ms": round(npu_pickup_p50, 2),
-        "npu_pickup_p95_ms": round(npu_pickup_p95, 2),
+        "npu_pickup_p50_ms": _r(npu_pickup_p50, 2),
+        "npu_pickup_p95_ms": _r(npu_pickup_p95, 2),
         "fills_presented": fills_presented,
         "occluded": int((cnt or {}).get("present_occluded") or 0),
     }
@@ -757,15 +849,15 @@ def run_arm(
         expect_fills=exp_fills,
         fills_presented=row["fills_presented"],
         expect_dx12_input=exp_dx12_in,
-        vk_dx12_submits=row["vk_dx12_submits"],
+        vk_dx12_submits=int(row["vk_dx12_submits"] or 0),
         expect_dx12_auto_on=exp_dx12_auto_on,
-        vk_dx12_auto_on=row["vk_dx12_auto_on"],
+        vk_dx12_auto_on=int(row["vk_dx12_auto_on"] or 0),
         expect_dx12_auto_off=exp_dx12_auto_off,
-        vk_dx12_auto_off=row["vk_dx12_auto_off"],
+        vk_dx12_auto_off=int(row["vk_dx12_auto_off"] or 0),
         expect_sync_overlap=exp_sync_ov,
-        sync_overlapped_frames=row["sync_overlapped"],
+        sync_overlapped_frames=int(row["sync_overlapped"] or 0),
         expect_vk_present_mode=exp_vk_pm,
-        actual_vk_present_mode=row["vk_actual_present_mode"],
+        actual_vk_present_mode=row["vk_actual_present_mode"] or "",
         missing_keys=missing_keys,
         require_power=True,
         soc_w=row["soc_w"],
@@ -778,22 +870,32 @@ def run_arm(
         row["presentmon"] = pm_summary
     row.update(dc.enrich_energy_and_display_age(row, pm_summary))
 
+    def _fmt(v, spec: str = "", suffix: str = "") -> str:
+        if v is None:
+            return "n/a"
+        return (f"{v:{spec}}" if spec else str(v)) + suffix
+
     status = validity["status"] if validity["status"] == "VALID" else f"{validity['status']}:{','.join(row['issues'])}"
     pm_str = ""
     if pm_summary and pm_summary.get("status") == "measured":
         pm_str = (
-            f" | PM disp={pm_summary.get('displayed_fps')}fps "
-            f"drop={pm_summary.get('superseded_dropped')} "
-            f"cAge95={row.get('confirmed_age_p95_ms')}ms "
-            f"J/disp={row.get('joules_per_confirmed_display')}"
+            f" | PM disp={_fmt(pm_summary.get('displayed_fps'))}fps "
+            f"drop={_fmt(pm_summary.get('superseded_dropped'))} "
+            f"cAge95={_fmt(row.get('confirmed_age_p95_ms'), '', 'ms')} "
+            f"J/disp={_fmt(row.get('joules_per_confirmed_display'))}"
         )
     print(
         f"  [{status}] {tag:<22} | fresh {row['fresh_s']:5.2f}/s | age50/95 {row['age_p50_ms']:5.1f}/{row['age_p95_ms']:5.1f}ms "
-        f"| gap95 {row['gap_p95_ms']:5.1f}ms | game {row['game_fps']:5.1f} | SoC {row['soc_w']}W GPU {row['gpu_w']}W NPU {row['npu_w']}W "
-        f"| pm={row['vk_actual_present_mode'] or '-'} dxIn={row['vk_dx12_submits']}(svc={row['vk_dx12_service_p50_ms']}/{row['vk_dx12_service_p95_ms']}ms,"
-        f"w={row['dx12_wait_p95_ms']}/{row['dx12_wait_max_ms']}ms,>5={row['dx12_wait_over_5ms']},>40={row['dx12_wait_over_40ms']},"
-        f"on/off={row['vk_dx12_auto_on']}/{row['vk_dx12_auto_off']}) "
-        f"pw95={row['present_wait_p95_ms']}ms acq95={row['acquire_p95_ms']}ms ov={row['sync_overlapped']} pick={row['npu_pickup_p50_ms']}ms{pm_str}",
+        f"| gap95 {row['gap_p95_ms']:5.1f}ms | game {row['game_fps']:5.1f} | SoC {_fmt(row['soc_w'], '', 'W')} GPU {_fmt(row['gpu_w'], '', 'W')} NPU {_fmt(row['npu_w'], '', 'W')} "
+        f"| pm={row['vk_actual_present_mode'] or 'n/a'} pace={row['pace_wait_placement']}({_fmt(row['pace_wait_p50_ms'])}/{_fmt(row['pace_wait_p95_ms'], '', 'ms')}) "
+        f"dxIn={_fmt(row['vk_dx12_submits'])}(share={_fmt(row['dx12_active_share_pct'], '.1f', '%')},"
+        f"late={_fmt(row['dx12_late_draw_rate_pct'], '.1f', '%')},"
+        f"bo={_fmt(row['dx12_service_backoffs'])},rp={_fmt(row['dx12_service_reprobes'])},"
+        f"svc={_fmt(row['vk_dx12_service_p50_ms'])}/{_fmt(row['vk_dx12_service_p95_ms'], '', 'ms')},"
+        f"w={_fmt(row['dx12_wait_p95_ms'])}/{_fmt(row['dx12_wait_max_ms'], '', 'ms')},"
+        f"on/off={_fmt(row['vk_dx12_auto_on'])}/{_fmt(row['vk_dx12_auto_off'])}) "
+        f"acq95={_fmt(row['acquire_p95_ms'], '', 'ms')} ov={_fmt(row['sync_overlapped'])} "
+        f"pick50/95={_fmt(row['npu_pickup_p50_ms'])}/{_fmt(row['npu_pickup_p95_ms'], '', 'ms')}{pm_str}",
         flush=True,
     )
     return row
@@ -812,6 +914,7 @@ def summarize_group(rows: list[dict]) -> dict:
             "n": len(vals),
         }
 
+    placements = sorted({str(r.get("pace_wait_placement") or "n/a") for r in rows})
     return {
         "group": rows[0]["group"],
         "fresh_s": med_spread("fresh_s"),
@@ -819,6 +922,15 @@ def summarize_group(rows: list[dict]) -> dict:
         "age_p95_ms": med_spread("age_p95_ms"),
         "gap_p95_ms": med_spread("gap_p95_ms"),
         "game_fps": med_spread("game_fps"),
+        "pace_wait_p50_ms": med_spread("pace_wait_p50_ms"),
+        "pace_wait_p95_ms": med_spread("pace_wait_p95_ms"),
+        "pace_wait_placement": placements[0] if len(placements) == 1 else ",".join(placements),
+        "npu_pickup_p50_ms": med_spread("npu_pickup_p50_ms"),
+        "npu_pickup_p95_ms": med_spread("npu_pickup_p95_ms"),
+        "dx12_active_share_pct": med_spread("dx12_active_share_pct"),
+        "dx12_late_draw_rate_pct": med_spread("dx12_late_draw_rate_pct"),
+        "dx12_service_backoffs": med_spread("dx12_service_backoffs"),
+        "dx12_service_reprobes": med_spread("dx12_service_reprobes"),
         "soc_w": med_spread("soc_w"),
         "gpu_w": med_spread("gpu_w"),
         "npu_w": med_spread("npu_w"),
@@ -828,7 +940,7 @@ def summarize_group(rows: list[dict]) -> dict:
 
 def fmt_ms_cell(d: dict | None) -> str:
     if not d:
-        return "-"
+        return "n/a"
     return f"{d['med']:.2f} ({d['min']:.2f}..{d['max']:.2f})"
 
 
@@ -838,13 +950,28 @@ def print_phase_summary(phase_id: str, desc: str, phase_rows: list[dict]) -> dic
         by_group.setdefault(r["group"], []).append(r)
     summaries = {g: summarize_group(rs) for g, rs in by_group.items()}
     print(f"\n  Summary [{phase_id}] — {desc}", flush=True)
-    print(f"  {'Group':<22} | {'fresh/s':<19} | {'age50 ms':<19} | {'age95 ms':<19} | {'gap95 ms':<19} | {'game FPS':<19} | {'SoC/GPU/NPU W'}", flush=True)
+    print(
+        f"  {'Group':<20} | {'fresh/s':<17} | {'age50/95 ms':<14} | {'gap95 ms':<17} | {'game FPS':<17} "
+        f"| {'pick50/95 ms':<13} | {'pace50/95 ms (where)':<26} | {'dx12% / late% / bo / rp':<24} | {'SoC/GPU/NPU W'}",
+        flush=True,
+    )
     for g, s in summaries.items():
-        sw = f"{s['soc_w']['med']:.1f}/{s['gpu_w']['med']:.1f}/{s['npu_w']['med']:.1f}" if (s["soc_w"] and s["gpu_w"] and s["npu_w"]) else "-"
+        sw = f"{s['soc_w']['med']:.1f}/{s['gpu_w']['med']:.1f}/{s['npu_w']['med']:.1f}" if (s["soc_w"] and s["gpu_w"] and s["npu_w"]) else "n/a"
+        a50_95 = f"{s['age_p50_ms']['med']:.1f}/{s['age_p95_ms']['med']:.1f}" if (s["age_p50_ms"] and s["age_p95_ms"]) else "n/a"
+        pk = f"{s['npu_pickup_p50_ms']['med']:.1f}/{s['npu_pickup_p95_ms']['med']:.1f}" if (s["npu_pickup_p50_ms"] and s["npu_pickup_p95_ms"]) else "n/a"
+        pw = (
+            f"{s['pace_wait_p50_ms']['med']:.2f}/{s['pace_wait_p95_ms']['med']:.2f} ({s['pace_wait_placement']})"
+            if (s["pace_wait_p50_ms"] and s["pace_wait_p95_ms"])
+            else f"n/a ({s['pace_wait_placement']})"
+        )
+        sh = f"{s['dx12_active_share_pct']['med']:.1f}%" if s["dx12_active_share_pct"] else "n/a"
+        lt = f"{s['dx12_late_draw_rate_pct']['med']:.1f}%" if s["dx12_late_draw_rate_pct"] else "n/a"
+        bo = f"{s['dx12_service_backoffs']['med']:.0f}" if s["dx12_service_backoffs"] else "n/a"
+        rp = f"{s['dx12_service_reprobes']['med']:.0f}" if s["dx12_service_reprobes"] else "n/a"
         print(
-            f"  {g:<22} | {fmt_ms_cell(s['fresh_s']):<19} | {fmt_ms_cell(s['age_p50_ms']):<19} "
-            f"| {fmt_ms_cell(s['age_p95_ms']):<19} | {fmt_ms_cell(s['gap_p95_ms']):<19} "
-            f"| {fmt_ms_cell(s['game_fps']):<19} | {sw}",
+            f"  {g:<20} | {fmt_ms_cell(s['fresh_s']):<17} | {a50_95:<14} "
+            f"| {fmt_ms_cell(s['gap_p95_ms']):<17} | {fmt_ms_cell(s['game_fps']):<17} "
+            f"| {pk:<13} | {pw:<26} | {f'{sh}/{lt}/{bo}/{rp}':<24} | {sw}",
             flush=True,
         )
     return summaries
