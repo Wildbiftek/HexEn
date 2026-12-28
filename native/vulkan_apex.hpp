@@ -104,6 +104,7 @@ struct Config {
     hexen::vk_input::FaultInject dx12_fault_inject = hexen::vk_input::FaultInject::None;
     uint32_t dx12_fault_after_frames = 8;
     uint64_t dx12_test_delay_ms = 0;       // Test-only GPU completion delay on DX12 compute queue (0 in production)
+    uint64_t present_wait_test_delay_ms = 0; // Test-only extra delay during FIFO present wait (0 in production)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).

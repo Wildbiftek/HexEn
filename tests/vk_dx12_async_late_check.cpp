@@ -364,6 +364,263 @@ void measure_include_proxy_cost_2880x1800(ID3D11Device* dev, HWND hwnd) {
     require(latePiggy > 0 && lateLate > 0, "Late arm must exercise includeProxy fallback!");
 }
 
+// r35 Step 2: Verify early DX12 observer arming under real fifo_wait2 (use_fifo_latest=false,
+// present_wait_depth=2) with a delayed present across all 6 cases:
+//   1) ready before present()
+//   2) ready during the present wait (MUST deliver BEFORE vkWaitForPresent2KHR returns!)
+//   3) late at draw (4 ms draw wait + 60 ms DX12 job -> Vulkan includeProxy shares delivered flag)
+//   4) stuck DX12 job (> stuck timeout -> Pure Vulkan keeps delivering 1x/frame)
+//   5) injected DX12 fault (Timeout & DeviceLost -> inline Pure Vulkan fallback, 1x/frame)
+//   6) early return after arming (injectFault(4) simulating OUT_OF_DATE -> safe delivery, reuse & shutdown)
+void test_step2_early_pickup_fifo_wait2(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
+                                        const std::vector<uint16_t>& guide, const std::vector<uint16_t>& edit) {
+    const int W = 640, H = 360, GW = 384, GH = 224;
+    const AsyncVk::Frame fr = make_frame(W, H, GW, GH);
+    LARGE_INTEGER qpf{};
+    QueryPerformanceFrequency(&qpf);
+    auto now_ms = [&]() -> double {
+        LARGE_INTEGER q{};
+        QueryPerformanceCounter(&q);
+        return double(q.QuadPart) * 1000.0 / double(qpf.QuadPart);
+    };
+
+    auto make_w2_cfg = [&](uint64_t dxDelayMs, uint64_t presDelayMs,
+                           hexen::vk_input::FaultInject fi = hexen::vk_input::FaultInject::None,
+                           int fiAfter = 0) {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        cfg.dx12_async_draw_wait_ms = 4;
+        cfg.dx12_stuck_timeout_ms = 180;
+        cfg.dx12_cooldown_ms = 500.0;
+        cfg.dx12_test_delay_ms = dxDelayMs;
+        cfg.present_wait_test_delay_ms = presDelayMs;
+        cfg.dx12_fault_inject = fi;
+        cfg.dx12_fault_after_frames = fiAfter;
+        return cfg;
+    };
+
+    // Case 1: Ready BEFORE present() (sleep 12 ms after capture so ~1.5 ms DX12 job finishes pre-present)
+    {
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, make_w2_cfg(0, 20), false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const int N = 8;
+        std::vector<std::atomic<int>> perFrame(N);
+        for (auto& a : perFrame) a.store(0);
+        int earlyBeforeWaitEnd = 0;
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step2 case1 capture");
+            Sleep(12); // ensure DX12 finishes BEFORE present()!
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            std::atomic<double> delivAt{0.0};
+            const double t0 = now_ms();
+            require(vk->present(wake, [&perFrame, f, &delivAt, &now_ms](const void* p) {
+                require(p != nullptr, "step2 case1 null proxy");
+                perFrame[f].fetch_add(1, std::memory_order_relaxed);
+                delivAt.store(now_ms(), std::memory_order_release);
+            }, {}, nullptr, false), "step2 case1 present");
+            const double t1 = now_ms();
+            if (f >= 2 && (t1 - t0) >= 15.0) {
+                const double td = delivAt.load(std::memory_order_acquire);
+                if (td > 0.0 && td < t1 - 5.0) ++earlyBeforeWaitEnd;
+            }
+        }
+        Sleep(40);
+        vk->drain();
+        CloseHandle(wake);
+        for (int f = 0; f < N; ++f) {
+            require(perFrame[f].load() == 1, "step2 case1: must deliver EXACTLY once per frame!");
+        }
+        std::printf("  [step2 fifo_wait2 ready-before-present] deliveries=%d/%d (exact 1/frame) early_during_wait=%d/%d\n",
+                    N, N, earlyBeforeWaitEnd, N - 2);
+        require(earlyBeforeWaitEnd >= N - 3, "step2 case1: ready-before-present must deliver before present wait finishes!");
+    }
+
+    // Case 2: Ready DURING present wait (20 ms delayed fifo_wait2 present, 4 ms DX12 job)
+    {
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, make_w2_cfg(4, 22), false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const int N = 8;
+        std::vector<std::atomic<int>> perFrame(N);
+        for (auto& a : perFrame) a.store(0);
+        int deliveredDuringWait = 0;
+        double worstPickupFromPresStart = 0.0;
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step2 case2 capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            std::atomic<double> delivAt{0.0};
+            const double t0 = now_ms();
+            require(vk->present(wake, [&perFrame, f, &delivAt, &now_ms](const void* p) {
+                require(p != nullptr, "step2 case2 null proxy");
+                perFrame[f].fetch_add(1, std::memory_order_relaxed);
+                delivAt.store(now_ms(), std::memory_order_release);
+            }, {}, nullptr, false), "step2 case2 present");
+            const double t1 = now_ms();
+            if (f >= 2) {
+                require((t1 - t0) >= 18.0, "step2 case2: fifo_wait2 delayed present must actually wait >= 18 ms!");
+                const double td = delivAt.load(std::memory_order_acquire);
+                if (td > 0.0) {
+                    const double lat = td - t0;
+                    if (lat > worstPickupFromPresStart) worstPickupFromPresStart = lat;
+                    if (td < t1 - 5.0) ++deliveredDuringWait;
+                }
+            }
+        }
+        Sleep(40);
+        vk->drain();
+        CloseHandle(wake);
+        for (int f = 0; f < N; ++f) {
+            require(perFrame[f].load() == 1, "step2 case2: must deliver EXACTLY once per frame!");
+        }
+        std::printf("  [step2 fifo_wait2 ready-during-wait   ] deliveries=%d/%d (exact 1/frame) delivered_during_wait=%d/%d worst_lat=%.2fms\n",
+                    N, N, deliveredDuringWait, N - 2, worstPickupFromPresStart);
+        require(deliveredDuringWait >= N - 3, "step2 case2: DX12 job completing during present wait MUST deliver before wait ends!");
+    }
+
+    // Case 3: Late at draw under fifo_wait2 (60 ms DX12 job, 4 ms draw wait -> includeProxy shares delivered flag!)
+    {
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, make_w2_cfg(60, 12), false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const int N = 10;
+        std::vector<std::atomic<int>> perFrame(N);
+        for (auto& a : perFrame) a.store(0);
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step2 case3 capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(wake, [&perFrame, f](const void* p) {
+                require(p != nullptr, "step2 case3 null proxy");
+                perFrame[f].fetch_add(1, std::memory_order_relaxed);
+            }, {}, nullptr, false), "step2 case3 present");
+            Sleep(10);
+        }
+        Sleep(120);
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        CloseHandle(wake);
+        int deliveredFrames = 0;
+        for (int f = 0; f < N; ++f) {
+            const int c = perFrame[f].load();
+            require(c <= 1, "step2 case3: duplicate delivery detected!");
+            if (c == 1) ++deliveredFrames;
+        }
+        std::printf("  [step2 fifo_wait2 late-at-draw        ] delivered=%d/%d (max 1/frame) late_fb=%llu fallbacks=%llu\n",
+                    deliveredFrames, N, (unsigned long long)st.late_draw_fallbacks, (unsigned long long)st.fallbacks);
+        require(deliveredFrames >= N - 1 && st.late_draw_fallbacks >= 1 && st.fallbacks == 0,
+                "step2 case3: late-at-draw under fifo_wait2 must deliver 1x/frame with 0 cooldowns");
+    }
+
+    // Case 4: Stuck DX12 job under fifo_wait2 (340 ms DX12 job, 180 ms stuck timeout)
+    {
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, make_w2_cfg(340, 10), false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const int N = 14;
+        std::vector<std::atomic<int>> perFrame(N);
+        for (auto& a : perFrame) a.store(0);
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step2 case4 capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(wake, [&perFrame, f](const void* p) {
+                require(p != nullptr, "step2 case4 null proxy");
+                perFrame[f].fetch_add(1, std::memory_order_relaxed);
+            }, {}, nullptr, false), "step2 case4 present");
+            Sleep(12);
+        }
+        Sleep(100);
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        CloseHandle(wake);
+        int deliveredFrames = 0;
+        for (int f = 0; f < N; ++f) {
+            const int c = perFrame[f].load();
+            require(c <= 1, "step2 case4: duplicate delivery on stuck job!");
+            if (c == 1) ++deliveredFrames;
+        }
+        std::printf("  [step2 fifo_wait2 stuck-job           ] delivered=%d/%d (max 1/frame) fallbacks=%llu busy=%llu\n",
+                    deliveredFrames, N, (unsigned long long)st.fallbacks, (unsigned long long)st.busy_skips);
+        require(deliveredFrames >= N - 2 && st.fallbacks >= 1 && !vk->dx12_input_permanently_disabled(),
+                "step2 case4: stuck job under fifo_wait2 failed");
+    }
+
+    // Case 5: Injected faults (Timeout and DeviceLost) under fifo_wait2
+    for (auto fk : {hexen::vk_input::FaultInject::Timeout, hexen::vk_input::FaultInject::DeviceLost}) {
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, make_w2_cfg(0, 10, fk, 3), false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const int N = 8;
+        std::vector<std::atomic<int>> perFrame(N);
+        for (auto& a : perFrame) a.store(0);
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step2 case5 capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(wake, [&perFrame, f](const void* p) {
+                require(p != nullptr, "step2 case5 null proxy");
+                perFrame[f].fetch_add(1, std::memory_order_relaxed);
+            }, {}, nullptr, false), "step2 case5 present");
+            Sleep(10);
+        }
+        Sleep(80);
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        CloseHandle(wake);
+        for (int f = 0; f < N; ++f) {
+            require(perFrame[f].load() == 1, "step2 case5: injected fault must still deliver EXACTLY once per frame!");
+        }
+        std::printf("  [step2 fifo_wait2 fault=%-11s   ] deliveries=%d/%d (exact 1/frame) fallbacks=%llu perm_disabled=%d\n",
+                    fk == hexen::vk_input::FaultInject::Timeout ? "timeout" : "device_lost",
+                    N, N, (unsigned long long)st.fallbacks, int(vk->dx12_input_permanently_disabled()));
+        require(st.fallbacks >= 1, "step2 case5: fault must be recorded");
+        if (fk == hexen::vk_input::FaultInject::DeviceLost) {
+            require(vk->dx12_input_permanently_disabled(), "DeviceLost must permanently disable DX12");
+        } else {
+            require(!vk->dx12_input_permanently_disabled(), "Timeout must NOT permanently disable DX12");
+        }
+    }
+
+    // Case 6: Early return AFTER early arming (simulating OUT_OF_DATE / resize during present wait)
+    {
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, make_w2_cfg(8, 12), false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        std::atomic<bool> triggerEarlyReturn{false};
+        vk->injectFault = [&triggerEarlyReturn](int stage) -> bool {
+            if (stage == 4 && triggerEarlyReturn.exchange(false)) return true;
+            return false;
+        };
+        const int N = 8;
+        std::vector<std::atomic<int>> perFrame(N);
+        for (auto& a : perFrame) a.store(0);
+        std::atomic<int> leasesReleased{0};
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step2 case6 capture");
+            vk->hold_slot(sl, [&leasesReleased]() { leasesReleased.fetch_add(1, std::memory_order_relaxed); }, 3);
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            const bool expectAbort = (f == 3 || f == 6);
+            if (expectAbort) triggerEarlyReturn.store(true);
+            const bool ok = vk->present(wake, [&perFrame, f](const void* p) {
+                require(p != nullptr, "step2 case6 null proxy");
+                perFrame[f].fetch_add(1, std::memory_order_relaxed);
+            }, {}, nullptr, false);
+            require(ok == !expectAbort, "step2 case6 early-return status mismatch");
+            Sleep(16);
+        }
+        Sleep(80);
+        vk->drain();
+        CloseHandle(wake);
+        for (int f = 0; f < N; ++f) {
+            require(perFrame[f].load() == 1, "step2 case6: early-return frame must still deliver EXACTLY once!");
+        }
+        require(leasesReleased.load() == N, "step2 case6: every WGC lease (including early-return frames) must release cleanly!");
+        std::printf("  [step2 fifo_wait2 early-return        ] deliveries=%d/%d (exact 1/frame) leases_released=%d/%d\n",
+                    N, N, leasesReleased.load(), N);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -387,6 +644,9 @@ int main() {
 
         std::printf("\n=== [vk_dx12_async_late_check] 3. 2880x1800 HDR includeProxy Cost ===\n");
         measure_include_proxy_cost_2880x1800(dev.Get(), hwnd);
+
+        std::printf("\n=== [vk_dx12_async_late_check] 4. r35 Step 2 Early Pickup under fifo_wait2 (6 Cases) ===\n");
+        test_step2_early_pickup_fifo_wait2(dev.Get(), hwnd, tex640.Get(), guide384, edit384);
 
         DestroyWindow(hwnd);
         std::printf("\n[vk_dx12_async_late_check] ALL HARDWARE CHECKS PASSED\n");
