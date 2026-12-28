@@ -604,19 +604,20 @@ public:
         return true;
     }
 
-    bool poll(int slotIdx, uint64_t ticket, ProducedSlot& out) override {
+    bool poll(int slotIdx, uint64_t ticket, ProducedSlot& out,
+              bool after_present_wait = false) override {
         if (slotIdx < 0 || slotIdx >= 3 || ticket == 0) return false;
         auto& s = slots_[slotIdx];
         if (s.ticket != ticket) return false;
         const uint64_t completed = doneFence_->GetCompletedValue();
         if (completed == UINT64_MAX) throw DeviceRemovedError("[vk-dx12-input] DX12 device removed");
         if (completed < ticket) return false;
-        fillProduced(slotIdx, out);
+        fillProduced(slotIdx, out, after_present_wait);
         return true;
     }
 
     bool wait(int slotIdx, uint64_t ticket, uint64_t timeout_ms, ProducedSlot& out,
-              bool count_timeout = true) override {
+              bool count_timeout = true, bool after_present_wait = false) override {
         if (slotIdx < 0 || slotIdx >= 3 || ticket == 0) return false;
         auto& s = slots_[slotIdx];
         if (s.ticket != ticket) return false;
@@ -654,7 +655,7 @@ public:
                 }
             }
         }
-        fillProduced(slotIdx, out);
+        fillProduced(slotIdx, out, after_present_wait);
         return true;
     }
 
@@ -674,6 +675,10 @@ public:
 
     void set_test_delay_ms(uint64_t delay_ms) override {
         testDelayMs_.store(delay_ms, std::memory_order_release);
+    }
+
+    void set_force_fallback_timer(bool force) override {
+        forceFallbackTimer_.store(force, std::memory_order_release);
     }
 
     void drain() noexcept override {
@@ -722,22 +727,54 @@ public:
 private:
     static constexpr size_t kMaxTimingSamples = 4096;
 
-    void fillProduced(int slotIdx, ProducedSlot& out) {
+    void fillProduced(int slotIdx, ProducedSlot& out, bool afterPresentWait) {
         auto& s = slots_[slotIdx];
         double gpuMs = 0.0;
+        uint64_t gpuStart = 0;
+        uint64_t gpuEnd = 0;
         if (tsMapped_ && gpuTickMs_ > 0.0) {
-            const uint64_t a = tsMapped_[slotIdx * 2 + 0];
-            const uint64_t b = tsMapped_[slotIdx * 2 + 1];
-            if (b >= a) {
-                const double d = double(b - a) * gpuTickMs_;
+            gpuStart = tsMapped_[slotIdx * 2 + 0];
+            gpuEnd = tsMapped_[slotIdx * 2 + 1];
+            if (gpuEnd >= gpuStart) {
+                const double d = double(gpuEnd - gpuStart) * gpuTickMs_;
                 if (d >= 0.0 && d < 200.0) gpuMs = d;
             }
         }
+        double svcMs = 0.0;
+        bool usedGpuStamp = false;
+        bool validForBackoff = false;
         {
             std::lock_guard<std::mutex> lk(statsMu_);
             if (!s.recordedCompletion) {
                 s.recordedCompletion = true;
-                const double svcMs = std::max(0.0, dx_now_ms() - s.submitWallMs);
+                double doneMs = dx_now_ms();
+                // r35 Step 3: Time the GPU's end timestamp mapped to CPU wall clock via
+                // GetClockCalibration(), NOT the first CPU look (which can lag behind a FIFO present wait).
+                if (!forceFallbackTimer_.load(std::memory_order_acquire) &&
+                    tsMapped_ && gpuTickMs_ > 0.0 && gpuEnd >= gpuStart && gpuEnd != 0) {
+                    UINT64 gpuNow = 0, cpuNow = 0;
+                    if (SUCCEEDED(queue_->GetClockCalibration(&gpuNow, &cpuNow))) {
+                        LARGE_INTEGER qn{}, qf{};
+                        QueryPerformanceCounter(&qn);
+                        QueryPerformanceFrequency(&qf);
+                        const double nowSample = dx_now_ms();
+                        const double calMs =
+                            nowSample - double(qn.QuadPart - LONGLONG(cpuNow)) * 1000.0 / double(qf.QuadPart);
+                        const double endMs = calMs - double(int64_t(gpuNow - gpuEnd)) * gpuTickMs_;
+                        // Allow small cross-domain calibration jitter (+/- 0.75 ms) and clamp into [submitWallMs, doneMs].
+                        if (endMs >= (s.submitWallMs - 0.75) && endMs <= (doneMs + 0.75)) {
+                            doneMs = std::clamp(endMs, s.submitWallMs, doneMs);
+                            usedGpuStamp = true;
+                        }
+                    }
+                }
+                svcMs = std::max(0.0, doneMs - s.submitWallMs);
+                // Fallback CPU first-look samples taken after a FIFO present wait are polluted by
+                // the wait duration and MUST NOT feed Dx12ServiceBackoff or service percentiles!
+                validForBackoff = usedGpuStamp || !afterPresentWait;
+                s.recordedServiceMs = svcMs;
+                s.recordedUsedGpuStamp = usedGpuStamp;
+                s.recordedValidForBackoff = validForBackoff;
                 stats_.last_gpu_ms = gpuMs;
                 if (gpuMs > 0.0) {
                     if (gpuSamples_.size() < kMaxTimingSamples) {
@@ -747,9 +784,17 @@ private:
                     }
                     ++gpuWriteIdx_;
                 }
-                if (svcMs < 500.0) {
+                if (usedGpuStamp) {
+                    ++stats_.service_gpu_stamp_samples;
+                } else {
+                    ++stats_.service_fallback_samples;
+                    if (afterPresentWait) ++stats_.service_fallback_post_wait_samples;
+                }
+                if (validForBackoff && svcMs < 500.0) {
                     stats_.last_service_ms = svcMs;
                     ++stats_.service_samples;
+                    stats_.last_backoff_service_ms = svcMs;
+                    ++stats_.backoff_service_samples;
                     if (serviceSamples_.size() < kMaxTimingSamples) {
                         serviceSamples_.push_back(svcMs);
                     } else {
@@ -757,6 +802,10 @@ private:
                     }
                     ++serviceWriteIdx_;
                 }
+            } else {
+                svcMs = s.recordedServiceMs;
+                usedGpuStamp = s.recordedUsedGpuStamp;
+                validForBackoff = s.recordedValidForBackoff;
             }
         }
         out.slot = slotIdx;
@@ -765,6 +814,9 @@ private:
         out.pitch_bytes = size_t(compactW_) * 8u;
         out.submit_wall_ms = s.submitWallMs;
         out.gpu_exec_ms = gpuMs;
+        out.service_ms = svcMs;
+        out.service_used_gpu_stamp = usedGpuStamp;
+        out.service_valid_for_backoff = validForBackoff;
         out.wait_skipped = s.waitSkipped;
     }
 
@@ -780,6 +832,9 @@ private:
         double submitWallMs = 0.0;
         bool waitSkipped = false;
         bool recordedCompletion = false;
+        double recordedServiceMs = 0.0;
+        bool recordedUsedGpuStamp = false;
+        bool recordedValidForBackoff = false;
     };
 
     void ensureTestDelayFence() {
@@ -846,6 +901,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> doneFence_;
     Microsoft::WRL::ComPtr<ID3D12Fence> testDelayFence_;
     std::atomic<uint64_t> testDelayMs_{0};
+    std::atomic<bool> forceFallbackTimer_{false};
     uint64_t testDelaySeq_ = 0;
     std::mutex testDelayMu_;
     std::condition_variable testDelayCv_;

@@ -81,6 +81,9 @@ struct ProducedSlot {
     size_t pitch_bytes = 0;
     double submit_wall_ms = 0.0;
     double gpu_exec_ms = 0.0;
+    double service_ms = 0.0;
+    bool service_used_gpu_stamp = false;
+    bool service_valid_for_backoff = false;
     bool wait_skipped = false;
 };
 
@@ -94,10 +97,15 @@ struct Stats {
     uint64_t busy_skips = 0;
     uint64_t late_draw_fallbacks = 0;
     uint64_t service_samples = 0;
+    uint64_t service_gpu_stamp_samples = 0;
+    uint64_t service_fallback_samples = 0;
+    uint64_t service_fallback_post_wait_samples = 0;
+    uint64_t backoff_service_samples = 0;
     uint64_t auto_on_transitions = 0;
     uint64_t auto_off_transitions = 0;
     double last_gpu_ms = 0.0;
     double last_service_ms = 0.0;
+    double last_backoff_service_ms = 0.0;
     double service_ms_p50 = 0.0;
     double service_ms_p95 = 0.0;
     double gpu_ms_p50 = 0.0;
@@ -114,11 +122,14 @@ public:
                         uint64_t& out_ticket, bool& out_wait_skipped) = 0;
 
     // Non-blocking poll for completion of (slot, ticket).
-    virtual bool poll(int slot, uint64_t ticket, ProducedSlot& out) = 0;
+    // after_present_wait: true when called after a FIFO present wait; fallback CPU first-look
+    // samples taken after a present wait are counted separately and never feed backoff.
+    virtual bool poll(int slot, uint64_t ticket, ProducedSlot& out,
+                      bool after_present_wait = false) = 0;
 
     // Blocking wait up to timeout_ms for completion of (slot, ticket).
     virtual bool wait(int slot, uint64_t ticket, uint64_t timeout_ms, ProducedSlot& out,
-                      bool count_timeout = true) = 0;
+                      bool count_timeout = true, bool after_present_wait = false) = 0;
 
     // Wait for all in-flight producer work to finish before releasing resources or destroying.
     virtual void drain() noexcept = 0;
@@ -126,8 +137,9 @@ public:
     // Non-blocking job lifetime queries (Step 3: 1 unfinished job cap & safe lease retirement).
     virtual bool has_unfinished_job() const { return false; }
     virtual bool is_ticket_done(uint64_t /*ticket*/) const { return true; }
-    // Test-only artificial GPU completion delay (0 in production).
+    // Test-only artificial GPU completion delay / forced fallback timer (0 / false in production).
     virtual void set_test_delay_ms(uint64_t /*delay_ms*/) {}
+    virtual void set_force_fallback_timer(bool /*force*/) {}
 
     virtual ReadbackPath readback_path() const = 0;
     virtual Stats stats() const = 0;

@@ -8475,6 +8475,10 @@ struct SessionTelemetry {
                 {"busy_skips", vk_dx12_input_stats.busy_skips},
                 {"late_draw_fallbacks", vk_dx12_input_stats.late_draw_fallbacks},
                 {"service_samples", vk_dx12_input_stats.service_samples},
+                {"service_gpu_stamp_samples", vk_dx12_input_stats.service_gpu_stamp_samples},
+                {"service_fallback_samples", vk_dx12_input_stats.service_fallback_samples},
+                {"service_fallback_post_wait_samples", vk_dx12_input_stats.service_fallback_post_wait_samples},
+                {"backoff_service_samples", vk_dx12_input_stats.backoff_service_samples},
                 {"auto_on_transitions", vk_dx12_input_stats.auto_on_transitions},
                 {"auto_off_transitions", vk_dx12_input_stats.auto_off_transitions},
                 {"service_backoffs", vk_dx12_service_backoffs},
@@ -13791,8 +13795,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 have_dx_st_snap = true;
                                                 vk_dx12_backoff.observe(
                                                     dx_st_snap.submits, dx_st_snap.late_draw_fallbacks,
-                                                    dx_st_snap.busy_skips, dx_st_snap.service_samples,
-                                                    dx_st_snap.last_service_ms, t_pol_now);
+                                                    dx_st_snap.busy_skips, dx_st_snap.backoff_service_samples,
+                                                    dx_st_snap.last_backoff_service_ms, t_pol_now);
                                             }
                                         }
                                         const bool dx12_svc_backed_off =

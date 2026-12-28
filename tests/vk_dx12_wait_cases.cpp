@@ -16,11 +16,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "vk_contention_policy.hpp"
 #include "vk_dx12_input_producer.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -264,7 +267,101 @@ int main() {
         }
 
         prod->drain();
-        std::printf("[vk_dx12_wait_cases] ALL 4 WARP CONCURRENCY CASES PASSED\n");
+
+        // --- STEP 3 (WARP): Hold first look back by 0, 8, 15, 20 ms ---
+        // Required: GPU end-timestamp service time stays within 1 ms of the 0 ms baseline at all
+        // hold-backs, and Dx12ServiceBackoff NEVER trips! Also verify post-wait fallback samples
+        // are counted and NEVER feed Dx12ServiceBackoff when GPU timestamps are forced off.
+        {
+            std::printf("  [Step 3 WARP delayed first-look test]\n");
+            auto run_delay = [&](int holdMs, bool forceFallback, bool afterPresentWait,
+                                 double& outSvcP50, uint64_t& outGpuSamples,
+                                 uint64_t& outFbSamples, uint64_t& outFbPostWait,
+                                 uint64_t& outBackoffSamples, uint64_t& outTrips) {
+                auto p = hexen::vk_input::make_dx12_input_producer(
+                    d3d12Dev.Get(), capFence11.Get(), 32, 32,
+                    hexen::vk_input::ReadbackPath::CopyReadback, /*singleInFlight=*/true);
+                p->set_force_fallback_timer(forceFallback);
+                hexen::vk_contention::Dx12ServiceBackoff bo;
+                const int N = 60;
+                // Warm up 3 frames so shader/PSO caches don't skew the 0 ms baseline
+                for (int w = 0; w < 3; ++w) {
+                    uint64_t tk = 0; bool sk = false;
+                    require(p->submit(w % 3, srcTex.Get(), make_desc(0), tk, sk), "step3 warmup submit");
+                    hexen::vk_input::ProducedSlot ps{};
+                    require(p->wait(w % 3, tk, 500, ps), "step3 warmup wait");
+                }
+                auto pMeas = hexen::vk_input::make_dx12_input_producer(
+                    d3d12Dev.Get(), capFence11.Get(), 32, 32,
+                    hexen::vk_input::ReadbackPath::CopyReadback, /*singleInFlight=*/true);
+                pMeas->set_force_fallback_timer(forceFallback);
+                for (int i = 0; i < N; ++i) {
+                    const int slot = i % 3;
+                    uint64_t tk = 0; bool sk = false;
+                    require(pMeas->submit(slot, srcTex.Get(), make_desc(0), tk, sk), "step3 submit");
+                    if (holdMs > 0) Sleep(DWORD(holdMs));
+                    hexen::vk_input::ProducedSlot ps{};
+                    require(pMeas->wait(slot, tk, 500, ps, /*count_timeout=*/true, afterPresentWait),
+                            "step3 wait");
+                    const auto st = pMeas->stats();
+                    bo.observe(st.submits, st.late_draw_fallbacks, st.busy_skips,
+                               st.backoff_service_samples, st.last_backoff_service_ms, now_ms());
+                }
+                const auto st = pMeas->stats();
+                pMeas->drain();
+                p->drain();
+                outSvcP50 = st.service_ms_p50;
+                outGpuSamples = st.service_gpu_stamp_samples;
+                outFbSamples = st.service_fallback_samples;
+                outFbPostWait = st.service_fallback_post_wait_samples;
+                outBackoffSamples = st.backoff_service_samples;
+                outTrips = bo.total_backoffs();
+            };
+
+            double baseP50 = 0.0;
+            for (int hold : {0, 8, 15, 20}) {
+                double p50 = 0.0;
+                uint64_t gpuN = 0, fbN = 0, fbPost = 0, boN = 0, trips = 0;
+                run_delay(hold, /*forceFallback=*/false, /*afterPresentWait=*/(hold > 0),
+                          p50, gpuN, fbN, fbPost, boN, trips);
+                if (hold == 0) baseP50 = p50;
+                std::printf("    hold=%2dms | svc_p50=%.2fms (delta=%+.2fms) gpu_stamps=%llu fb=%llu bo_samples=%llu trips=%llu\n",
+                            hold, p50, p50 - baseP50,
+                            (unsigned long long)gpuN, (unsigned long long)fbN,
+                            (unsigned long long)boN, (unsigned long long)trips);
+                require(gpuN >= 55, "Step 3 WARP: expected GPU clock calibration timestamps to be used");
+                require(std::fabs(p50 - baseP50) <= 1.0,
+                        "Step 3 WARP: service_ms_p50 drifted by > 1.0 ms under delayed first look!");
+                require(trips == 0, "Step 3 WARP: Dx12ServiceBackoff must NOT trip under delayed first look!");
+            }
+
+            // Forced fallback AFTER present wait: must NEVER feed backoff or trip!
+            {
+                double p50 = 0.0;
+                uint64_t gpuN = 0, fbN = 0, fbPost = 0, boN = 0, trips = 0;
+                run_delay(20, /*forceFallback=*/true, /*afterPresentWait=*/true,
+                          p50, gpuN, fbN, fbPost, boN, trips);
+                std::printf("    fallback post-wait 20ms | gpu=%llu fb=%llu fb_post_wait=%llu bo_samples=%llu trips=%llu\n",
+                            (unsigned long long)gpuN, (unsigned long long)fbN,
+                            (unsigned long long)fbPost, (unsigned long long)boN, (unsigned long long)trips);
+                require(gpuN == 0 && fbN == 60 && fbPost == 60, "Step 3 WARP: forced fallback post-wait counters wrong");
+                require(boN == 0 && trips == 0, "Step 3 WARP: post-wait fallback samples MUST NOT feed backoff!");
+            }
+            // Forced fallback PRE-wait (Step 2 early observer): still feeds backoff cleanly without tripping
+            {
+                double p50 = 0.0;
+                uint64_t gpuN = 0, fbN = 0, fbPost = 0, boN = 0, trips = 0;
+                run_delay(0, /*forceFallback=*/true, /*afterPresentWait=*/false,
+                          p50, gpuN, fbN, fbPost, boN, trips);
+                std::printf("    fallback pre-wait   0ms | svc_p50=%.2fms gpu=%llu fb=%llu fb_post_wait=%llu bo_samples=%llu trips=%llu\n",
+                            p50, (unsigned long long)gpuN, (unsigned long long)fbN,
+                            (unsigned long long)fbPost, (unsigned long long)boN, (unsigned long long)trips);
+                require(gpuN == 0 && fbN == 60 && fbPost == 0 && boN == 60 && trips == 0,
+                        "Step 3 WARP: pre-wait fallback samples must still feed backoff cleanly");
+            }
+        }
+
+        std::printf("[vk_dx12_wait_cases] ALL WARP CONCURRENCY + STEP 3 TIMER CASES PASSED\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[vk_dx12_wait_cases] FAILED: %s\n", e.what());

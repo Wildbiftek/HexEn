@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "vulkan_apex.hpp"
+#include "vk_contention_policy.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -621,6 +622,137 @@ void test_step2_early_pickup_fifo_wait2(ID3D11Device* dev, HWND hwnd, ID3D11Text
     }
 }
 
+double test_now_ms() {
+    static LARGE_INTEGER freq = []() { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }();
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    return double(q.QuadPart) * 1000.0 / double(freq.QuadPart);
+}
+
+void test_step3_gpu_timestamp_service_timer(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
+                                            const std::vector<uint16_t>& guide, const std::vector<uint16_t>& edit) {
+    constexpr int W = 640, H = 360, GW = 384, GH = 224;
+    AsyncVk::Frame fr{};
+    fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+    fr.gridW = GW; fr.gridH = GH; fr.hdr = 1; fr.white = 1.0f;
+
+    // 5a: Worst-case delayed first look (wake=nullptr so first DX12 poll happens ONLY after
+    // vkWaitForPresent2KHR + present_wait_test_delay_ms of 0, 8, 15, 20 ms!).
+    double baseSvcP50 = 0.0;
+    uint64_t totalGpuStamps = 0;
+    for (int holdMs : {0, 8, 15, 20}) {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.present_wait_test_delay_ms = uint64_t(holdMs);
+        cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        cfg.dx12_async_draw_wait_ms = 4;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        const int N = 60;
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step3 5a capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(nullptr, {}, {}, nullptr, false), "step3 5a present");
+            const auto st = vk->dx12_input_stats();
+            bo.observe(st.submits, st.late_draw_fallbacks, st.busy_skips,
+                       st.backoff_service_samples, st.last_backoff_service_ms, test_now_ms());
+        }
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        if (holdMs == 0) baseSvcP50 = st.service_ms_p50;
+        totalGpuStamps += st.service_gpu_stamp_samples;
+        std::printf("  [step3 Adreno dx12 hold=%2dms (wake=null)] svc_p50=%.2fms (delta=%+.2fms) gpu_p50=%.2fms "
+                    "gpu_stamps=%llu fb=%llu fb_post=%llu bo_samples=%llu trips=%llu\n",
+                    holdMs, st.service_ms_p50, st.service_ms_p50 - baseSvcP50, st.gpu_ms_p50,
+                    (unsigned long long)st.service_gpu_stamp_samples,
+                    (unsigned long long)st.service_fallback_samples,
+                    (unsigned long long)st.service_fallback_post_wait_samples,
+                    (unsigned long long)st.backoff_service_samples,
+                    (unsigned long long)bo.total_backoffs());
+        require(bo.total_backoffs() == 0, "step3 5a: Dx12ServiceBackoff MUST NOT trip under delayed first look!");
+        if (st.service_gpu_stamp_samples >= 40) {
+            require(std::fabs(st.service_ms_p50 - baseSvcP50) <= 1.0,
+                    "step3 5a: Adreno GPU-stamped service_ms_p50 drifted > 1.0 ms under delayed first look!");
+        }
+    }
+    // Also verify real-wake (Step 2 early observer) at 20 ms present wait works cleanly on Adreno
+    {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.present_wait_test_delay_ms = 20;
+        cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        cfg.dx12_async_draw_wait_ms = 4;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        const int N = 60;
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step3 5a-wake capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(wake, [](const void*) {}, {}, nullptr, false), "step3 5a-wake present");
+            const auto st = vk->dx12_input_stats();
+            bo.observe(st.submits, st.late_draw_fallbacks, st.busy_skips,
+                       st.backoff_service_samples, st.last_backoff_service_ms, test_now_ms());
+        }
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        CloseHandle(wake);
+        std::printf("  [step3 Adreno dx12 hold=20ms (early wake)] svc_p50=%.2fms (delta=%+.2fms) gpu_stamps=%llu fb=%llu bo_samples=%llu trips=%llu\n",
+                    st.service_ms_p50, st.service_ms_p50 - baseSvcP50,
+                    (unsigned long long)st.service_gpu_stamp_samples,
+                    (unsigned long long)st.service_fallback_samples,
+                    (unsigned long long)st.backoff_service_samples,
+                    (unsigned long long)bo.total_backoffs());
+        require(bo.total_backoffs() == 0, "step3 5a-wake: backoff must not trip");
+        require(st.backoff_service_samples >= 50, "step3 5a-wake: early observer must produce clean samples");
+        require(std::fabs(st.service_ms_p50 - baseSvcP50) <= 1.0,
+                "step3 5a-wake: service_ms_p50 drifted > 1.0 ms with 20 ms present wait!");
+    }
+    std::printf("  [step3 Adreno GetClockCalibration summary] total_gpu_stamps=%llu (active=%s)\n",
+                (unsigned long long)totalGpuStamps, totalGpuStamps > 0 ? "YES" : "NO (early observer fallback)");
+
+    // 5b: Pure Vulkan lastProxyServiceMs fallback (!drawClock.valid()) with 20 ms FIFO present wait!
+    // Must stay near true proxy service time (< 8 ms), NEVER inflated by the 20 ms present wait.
+    {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.present_wait_test_delay_ms = 20;
+        cfg.disable_calibrated_timestamps = true;
+        cfg.dx12_input_mode = hexen::vk_input::Mode::Off;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+        require(!vk->draw_timing_calibrated(), "step3 5b: expected calibrated timestamps disabled");
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        std::vector<double> samples;
+        for (int f = 0; f < 30; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step3 5b capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(wake, [](const void*) {}, {}, nullptr, false), "step3 5b present");
+            if (f >= 6) {
+                const double ps = vk->last_proxy_service_ms();
+                if (ps > 0.0) samples.push_back(ps);
+            }
+        }
+        vk->drain();
+        CloseHandle(wake);
+        require(!samples.empty(), "step3 5b: expected lastProxyServiceMs fallback samples");
+        std::sort(samples.begin(), samples.end());
+        const double med = samples[samples.size() / 2];
+        const double p95 = samples[std::min(samples.size() - 1, (samples.size() * 95) / 100)];
+        std::printf("  [step3 Adreno pure-vk !drawClock hold=20ms] proxy_svc_med=%.2fms p95=%.2fms (n=%zu)\n",
+                    med, p95, samples.size());
+        require(med < 8.0, "step3 5b: Pure Vulkan fallback lastProxyServiceMs was inflated by the 20 ms present wait!");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -647,6 +779,9 @@ int main() {
 
         std::printf("\n=== [vk_dx12_async_late_check] 4. r35 Step 2 Early Pickup under fifo_wait2 (6 Cases) ===\n");
         test_step2_early_pickup_fifo_wait2(dev.Get(), hwnd, tex640.Get(), guide384, edit384);
+
+        std::printf("\n=== [vk_dx12_async_late_check] 5. r35 Step 3 Adreno X2-90 GPU Timestamp DX12 Timer & Proxy Fallback ===\n");
+        test_step3_gpu_timestamp_service_timer(dev.Get(), hwnd, tex640.Get(), guide384, edit384);
 
         DestroyWindow(hwnd);
         std::printf("\n[vk_dx12_async_late_check] ALL HARDWARE CHECKS PASSED\n");

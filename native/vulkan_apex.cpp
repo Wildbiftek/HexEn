@@ -524,6 +524,7 @@ struct ApexRenderer final : AsyncVk {
     hexen::vk_ion::SlotToken obsIonToken{};
     std::shared_ptr<Pickup> obsPickup;
     std::shared_ptr<std::atomic<bool>> obsDelivered;
+    bool obsAfterPresentWait = false;
     bool obsQuit = false;
     std::atomic<int> obsReadingSlot{-1};
     std::exception_ptr obsErr;
@@ -1143,7 +1144,8 @@ struct ApexRenderer final : AsyncVk {
                     hexen::vk_input::ProducedSlot ps{};
                     try {
                         dx12Done = inputProducer->wait(front.slot, front.dx12Ticket,
-                                                       std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
+                                                       std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps,
+                                                       /*count_timeout=*/true, /*after_present_wait=*/true);
                         if (!dx12Done) {
                             tripDx12Cooldown(false);
                         }
@@ -3271,7 +3273,8 @@ struct ApexRenderer final : AsyncVk {
                 hexen::vk_input::ProducedSlot ps{};
                 try {
                     dxDone = inputProducer->wait(curSlot, it->dx12Ticket,
-                                                 std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
+                                                 std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps,
+                                                 /*count_timeout=*/true, /*after_present_wait=*/true);
                     if (!dxDone) tripDx12Cooldown(false);
                 } catch (const hexen::vk_input::DeviceRemovedError&) {
                     tripDx12Cooldown(true);
@@ -3683,7 +3686,8 @@ struct ApexRenderer final : AsyncVk {
     void armVkObserver(int slotIdx, uint64_t ticket, uint64_t frameSeq,
                        hexen::vk_ion::SlotToken ionTok, HANDLE wake,
                        std::shared_ptr<Pickup> pickup,
-                       std::shared_ptr<std::atomic<bool>> delivered) {
+                       std::shared_ptr<std::atomic<bool>> delivered,
+                       bool afterPresentWait = false) {
         if (!wake || !ticket) return;
         if (!obsThread.joinable()) {
             DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &obsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
@@ -3694,6 +3698,7 @@ struct ApexRenderer final : AsyncVk {
                         int slot = -1;
                         uint64_t vkTick = 0;
                         uint64_t fseq = 0;
+                        bool afterWait = false;
                         hexen::vk_ion::SlotToken tok{};
                         std::shared_ptr<Pickup> cb;
                         std::shared_ptr<std::atomic<bool>> del;
@@ -3705,6 +3710,7 @@ struct ApexRenderer final : AsyncVk {
                             slot = obsSlot;
                             vkTick = obsRequested;
                             fseq = obsFrameSeq;
+                            afterWait = obsAfterPresentWait;
                             tok = obsIonToken;
                             cb = std::move(obsPickup);
                             del = std::move(obsDelivered);
@@ -3713,7 +3719,9 @@ struct ApexRenderer final : AsyncVk {
                         VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
                         if (wr == VK_TIMEOUT) continue;
                         vk_check(wr, "observer vkWaitSemaphores");
-                        if (!drawClock.valid() && slot >= 0 && slot < 3) {
+                        // r35 Step 3: When !drawClock.valid() (fallback timer), NEVER pollute
+                        // lastProxyServiceMs with a measurement armed AFTER a FIFO present wait!
+                        if (!drawClock.valid() && !afterWait && slot >= 0 && slot < 3) {
                             const double subMs = slots[slot].proxySubmitWallMs;
                             if (subMs > 0.0) {
                                 const double svc = nowMs() - subMs;
@@ -3756,6 +3764,7 @@ struct ApexRenderer final : AsyncVk {
             if (obsWakeEvent) ResetEvent(obsWakeEvent);
             obsSlot = slotIdx;
             obsFrameSeq = frameSeq;
+            obsAfterPresentWait = afterPresentWait;
             obsIonToken = ionTok;
             obsPickup = std::move(pickup);
             obsDelivered = std::move(delivered);
@@ -3915,6 +3924,8 @@ struct ApexRenderer final : AsyncVk {
         bool dx12Ready = false;
         bool dx12FaultTrippedHere = false;
         bool dx12ObserverArmedEarly = false;
+        bool vkObserverArmedEarly = false;
+        bool didPresentWait = false;
         if (s.dx12JobSubmitted) {
             if (s.drawUsesDx12Compact && s.dx12HostPtr) {
                 dx12Ready = true;
@@ -3967,6 +3978,13 @@ struct ApexRenderer final : AsyncVk {
                     dx12ObserverArmedEarly = true;
                 }
             }
+        } else if (wake && s.proxyRecorded && s.proxyTicket > 0) {
+            // r35 Step 3: Also arm Pure Vulkan early-proxy observer BEFORE vkWaitForPresent2KHR so
+            // fallback !drawClock.valid() lastProxyServiceMs timing never includes FIFO present waits
+            // (and Hexagon receives Pure Vulkan early proxies without waiting behind pacing!).
+            armVkObserver(drawSlot, s.proxyTicket, s.frameSeq, s.ionToken, wake, sharedPickup, delivered,
+                          /*afterPresentWait=*/false);
+            vkObserverArmedEarly = true;
         }
 
         // Pace to previous REAL present if FIFO with depth > 0:
@@ -4004,6 +4022,7 @@ struct ApexRenderer final : AsyncVk {
                     }
                 }
                 if (didWait) {
+                    didPresentWait = true;
                     if (cfg.present_wait_test_delay_ms > 0) {
                         Sleep(DWORD(cfg.present_wait_test_delay_ms));
                     }
@@ -4050,10 +4069,11 @@ struct ApexRenderer final : AsyncVk {
                         throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on draw poll");
                     } else if (cfg.dx12_async_draw_wait_ms > 0) {
                         waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, cfg.dx12_async_draw_wait_ms, dx12Ps,
-                                                     /*count_timeout=*/false) &&
+                                                     /*count_timeout=*/false, /*after_present_wait=*/didPresentWait) &&
                                  dx12Ps.host_rgba16f != nullptr;
                     } else {
-                        waitOk = inputProducer->poll(drawSlot, s.dx12InFlightTicket, dx12Ps) &&
+                        waitOk = inputProducer->poll(drawSlot, s.dx12InFlightTicket, dx12Ps,
+                                                     /*after_present_wait=*/didPresentWait) &&
                                  dx12Ps.host_rgba16f != nullptr;
                     }
                 } catch (const hexen::vk_input::DeviceRemovedError& e) {
@@ -4318,8 +4338,9 @@ struct ApexRenderer final : AsyncVk {
         if (wake) {
             if (!dx12ObserverArmedEarly && dx12Ready && s.dx12HostPtr) {
                 armDx12Observer(drawSlot, 0, s.frameSeq, s.dx12HostPtr, wake, sharedPickup, delivered);
-            } else if (s.proxyTicket > 0) {
-                armVkObserver(drawSlot, s.proxyTicket, s.frameSeq, s.ionToken, wake, sharedPickup, delivered);
+            } else if (!vkObserverArmedEarly && s.proxyTicket > 0) {
+                armVkObserver(drawSlot, s.proxyTicket, s.frameSeq, s.ionToken, wake, sharedPickup, delivered,
+                              /*afterPresentWait=*/(!includeProxy && didPresentWait));
             }
         }
 
