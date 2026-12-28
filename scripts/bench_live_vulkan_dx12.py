@@ -53,6 +53,12 @@ UNLOADED_ARMS: list[tuple[str, str, list[str]]] = [
     ("vk_gmem_high", "vk", ["--presentation", "vulkan", "--vk-piggyback-proxy", "--vk-high"]),
 ]
 
+R34_40PLUS_ARMS: list[tuple[str, str, list[str]]] = [
+    ("vk_off_t2", "vk", ["--presentation", "vulkan", "--vk-dx12-input", "off", "--vk-adaptive-contention"]),
+    ("vk_auto_dx12", "vk", ["--presentation", "vulkan", "--vk-dx12-input", "auto", "--vk-adaptive-contention"]),
+    ("dx12_overlap", "dx12", ["--presentation", "dx12", "--no-framewarp"]),
+]
+
 
 def desktop_state() -> tuple[bool, str]:
     u32 = ct.windll.user32
@@ -293,7 +299,7 @@ def print_table(title: str, summary: list[dict]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live Mode-8 DX12 Overlap vs Vulkan 1.4 Apex Mirrored ABBA")
-    ap.add_argument("--suite", choices=("contended", "unloaded", "both", "duel"), default="both")
+    ap.add_argument("--suite", choices=("contended", "unloaded", "both", "duel", "r34_40plus"), default="both")
     ap.add_argument("--warmup-seconds", type=int, default=5, help="Throwaway thermal/DCVS warmup before Round 0")
     ap.add_argument("--seconds", type=int, default=9)
     ap.add_argument("--rounds", type=int, default=2)
@@ -334,6 +340,8 @@ def main() -> int:
             suites_to_run.append(("contended_100pct_dx12_gfx", True, CONTENDED_ARMS))
         if args.suite == "duel":
             suites_to_run.append(("warmed_contended_duel", True, DUEL_ARMS))
+        if args.suite == "r34_40plus":
+            suites_to_run.append(("r34_40plus_contended_60fps", True, R34_40PLUS_ARMS))
         if args.suite in ("unloaded", "both"):
             suites_to_run.append(("unloaded_60fps_hdr", False, UNLOADED_ARMS))
 

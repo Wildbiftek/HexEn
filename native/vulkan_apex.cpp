@@ -218,6 +218,8 @@ struct ApexRenderer final : AsyncVk {
     uint64_t proxySeq = 0;
     uint64_t stepSeq = 0;
     uint64_t drawSeq = 0;
+    bool lastProxyOnGfx = false;
+    bool lastStepOnGfx = false;
     uint64_t presentId = 0;
     uint64_t lastRealPresentId = 0;
     uint64_t prevRealPresentId = 0;
@@ -2758,7 +2760,7 @@ struct ApexRenderer final : AsyncVk {
         const VkImageUsageFlags gridUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
             ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         const VkImageUsageFlags compactUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        const VkImageUsageFlags compactHostUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+        const VkImageUsageFlags compactHostUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
             ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         const bool compactHostUbwc = !(caps.host_image_copy && cfg.use_host_image_copy);
         const VkBufferUsageFlags umaUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -3237,6 +3239,21 @@ struct ApexRenderer final : AsyncVk {
         }
         while (obsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
         while (dx12ObsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
+        // Ensure prior compute-queue proxyCmd / stepCmd for this slot have finished before resetting.
+        if (s.proxyTicket > 0 && proxyDoneSem != VK_NULL_HANDLE) {
+            uint64_t pv = 0;
+            if (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &pv) == VK_SUCCESS && pv < s.proxyTicket) {
+                VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &s.proxyTicket};
+                vk_check(vkWaitSemaphores(dev, &wi, 2000000000ull), "capture(proxyDoneSem)");
+            }
+        }
+        if (s.stepTicket > 0 && stepDoneSem != VK_NULL_HANDLE) {
+            uint64_t sv = 0;
+            if (vkGetSemaphoreCounterValue(dev, stepDoneSem, &sv) == VK_SUCCESS && sv < s.stepTicket) {
+                VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &stepDoneSem, &s.stepTicket};
+                vk_check(vkWaitSemaphores(dev, &wi, 2000000000ull), "capture(stepDoneSem)");
+            }
+        }
         if (s.leaseRelease) { s.leaseRelease(); s.leaseRelease = nullptr; }
 
         // Direct zero-copy WGC import when available (eliminates 41.5 MiB Node-0 CopySubresourceRegion!),
@@ -3378,6 +3395,7 @@ struct ApexRenderer final : AsyncVk {
         // Step 4d: record short step as a 2nd batch in the SAME vkQueueSubmit2 call with its own
         // timeline semaphore (stepDoneSem) so proxyDoneSem fires just as early for Hexagon V81!
         bool runStepBatch = false;
+        const uint64_t prevStepSeq = stepSeq;
         s.stepTicket = 0;
         s.stepProduced = false;
         s.hasStepTs = false;
@@ -3425,13 +3443,22 @@ struct ApexRenderer final : AsyncVk {
                 }
             }
         }
+        const uint64_t prevProxySeq = proxySeq;
         ++proxySeq;
         s.proxyTicket = proxySeq;
 
-        VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-        waitInfo.semaphore = captureSem;
-        waitInfo.value = capVal;
-        waitInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        // Enforce strict cross-queue monotonicity on proxyDoneSem & stepDoneSem (VUID-vkQueueSubmit2-value-03875)
+        // when switching between gfxQueue (includeProxy / Tier-2) and dedicated computeQueue!
+        VkSemaphoreSubmitInfo pWaits[2]{};
+        uint32_t pwc = 0;
+        if (waitCapture) {
+            pWaits[pwc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, captureSem, capVal,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        }
+        if (hasDedicatedCompute && lastProxyOnGfx && prevProxySeq > 0) {
+            pWaits[pwc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, prevProxySeq,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        }
         VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         cmdInfo.commandBuffer = s.proxyCmd;
         VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -3439,6 +3466,9 @@ struct ApexRenderer final : AsyncVk {
         sigInfo.value = proxySeq;
         sigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
+        VkSemaphoreSubmitInfo stepWaitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, prevStepSeq,
+                                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        const bool waitPrevStep = runStepBatch && hasDedicatedCompute && lastStepOnGfx && prevStepSeq > 0;
         VkCommandBufferSubmitInfo stepCmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         stepCmdInfo.commandBuffer = s.stepCmd;
         VkSemaphoreSubmitInfo stepSigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -3448,14 +3478,16 @@ struct ApexRenderer final : AsyncVk {
 
         VkSubmitInfo2 subs[2]{};
         subs[0] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-        subs[0].waitSemaphoreInfoCount = waitCapture ? 1u : 0u;
-        subs[0].pWaitSemaphoreInfos = waitCapture ? &waitInfo : nullptr;
+        subs[0].waitSemaphoreInfoCount = pwc;
+        subs[0].pWaitSemaphoreInfos = pwc ? pWaits : nullptr;
         subs[0].commandBufferInfoCount = 1;
         subs[0].pCommandBufferInfos = &cmdInfo;
         subs[0].signalSemaphoreInfoCount = 1;
         subs[0].pSignalSemaphoreInfos = &sigInfo;
         if (runStepBatch) {
             subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            subs[1].waitSemaphoreInfoCount = waitPrevStep ? 1u : 0u;
+            subs[1].pWaitSemaphoreInfos = waitPrevStep ? &stepWaitInfo : nullptr;
             subs[1].commandBufferInfoCount = 1;
             subs[1].pCommandBufferInfos = &stepCmdInfo;
             subs[1].signalSemaphoreInfoCount = 1;
@@ -3466,6 +3498,8 @@ struct ApexRenderer final : AsyncVk {
         s.proxySubmitHostTick = uint64_t(pQpc.QuadPart);
         s.proxySubmitWallMs = double(pQpc.QuadPart) * qpcMs;
         vk_check(vkQueueSubmit2(computeQueue, runStepBatch ? 2u : 1u, subs, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
+        lastProxyOnGfx = false;
+        if (runStepBatch) lastStepOnGfx = false;
         s.proxyRecorded = true;
         if (direct) ++direct->proxyEarly;
     }
@@ -3977,7 +4011,7 @@ struct ApexRenderer final : AsyncVk {
         lastVerifyWasFill = false;
         recordDrawInto(s.drawCmd, drawSlot, s, swapImages[imgIdx], df, includeProxy, hostGridsUpdated);
 
-        VkSemaphoreSubmitInfo waits[3]{};
+        VkSemaphoreSubmitInfo waits[4]{};
         uint32_t wc = 0;
         waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s.imageAvail, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
         if (includeProxy) {
@@ -4000,6 +4034,11 @@ struct ApexRenderer final : AsyncVk {
             }
             if (waitCap) {
                 waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, captureSem, captureSeq, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+            }
+            const uint64_t prevProxySeq = proxySeq;
+            if (hasDedicatedCompute && !lastProxyOnGfx && prevProxySeq > 0) {
+                waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, prevProxySeq,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
             }
             ++proxySeq;
             s.proxyTicket = proxySeq;
@@ -4047,9 +4086,12 @@ struct ApexRenderer final : AsyncVk {
 
         bool runStepBatch = false;
         VkCommandBufferSubmitInfo stepCbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, s.stepGfxCmd, 0};
+        VkSemaphoreSubmitInfo stepWait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, 0,
+                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         VkSemaphoreSubmitInfo stepSig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, 0,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         if ((includeProxy || dx12StepNeedUma) && flowStepsActive) {
+            const uint64_t prevStepSeq = stepSeq;
             vk_check(vkResetCommandBuffer(s.stepGfxCmd, 0), "ResetCmd(step-single)");
             VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
             vk_check(vkBeginCommandBuffer(s.stepGfxCmd, &sbi), "BeginCmd(step-single)");
@@ -4072,8 +4114,12 @@ struct ApexRenderer final : AsyncVk {
                 recentStepTickets[0] = s.stepTicket;
                 recentStepCount = std::min(2, recentStepCount + 1);
             }
+            const bool waitPrevStep = hasDedicatedCompute && !lastStepOnGfx && prevStepSeq > 0;
+            stepWait.value = prevStepSeq;
             stepSig.value = s.stepTicket;
             subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            subs[1].waitSemaphoreInfoCount = waitPrevStep ? 1u : 0u;
+            subs[1].pWaitSemaphoreInfos = waitPrevStep ? &stepWait : nullptr;
             subs[1].commandBufferInfoCount = 1; subs[1].pCommandBufferInfos = &stepCbs;
             subs[1].signalSemaphoreInfoCount = 1; subs[1].pSignalSemaphoreInfos = &stepSig;
             runStepBatch = true;
@@ -4091,6 +4137,8 @@ struct ApexRenderer final : AsyncVk {
         s.drawSubmitHostTick = uint64_t(subQpc.QuadPart);
         s.drawSubmitWallMs = subWallMs;
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
+        if (includeProxy) lastProxyOnGfx = true;
+        if (runStepBatch) lastStepOnGfx = true;
         s.submitCpuMs = nowMs() - ts0;
         if (useFenceFallback && drawTicket > 0) {
             {
@@ -4697,7 +4745,13 @@ struct ApexRenderer final : AsyncVk {
     }
 
     bool dx12_input_active() const override {
-        return dx12InputActive && bool(inputProducer) && !dx12DisabledFatal.load(std::memory_order_acquire);
+        return dx12InputActive && bool(inputProducer) &&
+               !dx12DisabledFatal.load(std::memory_order_acquire) &&
+               !isDx12InCooldown();
+    }
+
+    bool dx12_input_permanently_disabled() const override {
+        return dx12DisabledFatal.load(std::memory_order_acquire);
     }
 
     hexen::vk_input::Stats dx12_input_stats() const override {

@@ -192,23 +192,26 @@ void test_delayed_jobs(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         Sleep(80);
         const auto pacing = vk->present_pacing_stats();
         const auto st = vk->dx12_input_stats();
-        const bool stillAlive = vk->dx12_input_active(); // cooldown must NOT permanently disable!
+        const bool activeDuringCooldown = vk->dx12_input_active();
+        const bool permDisabled = vk->dx12_input_permanently_disabled();
         vk->drain();
         CloseHandle(wakeEv);
 
         std::printf("  [stuck=340ms] submits=%llu late_fb=%llu busy=%llu fallbacks=%llu cd_skips=%llu | "
-                    "dx12_wait_max=%.3fms | pickups=%llu/%d | not_perm_disabled=%d\n",
+                    "dx12_wait_max=%.3fms | pickups=%llu/%d | active_during_cd=%d perm_disabled=%d\n",
                     (unsigned long long)st.submits, (unsigned long long)st.late_draw_fallbacks,
                     (unsigned long long)st.busy_skips, (unsigned long long)st.fallbacks,
                     (unsigned long long)st.cooldown_skips,
-                    pacing.dx12_wait_ms_max, (unsigned long long)pickups.load(), N, int(stillAlive));
+                    pacing.dx12_wait_ms_max, (unsigned long long)pickups.load(), N,
+                    int(activeDuringCooldown), int(permDisabled));
         require(pacing.dx12_wait_ms_max < 3.0 && pacing.dx12_wait_over_5ms == 0,
                 "Async draw must NOT block on stuck DX12 job!");
         require(st.fallbacks >= 1, "Stuck DX12 job (> 180 ms) must trip cooldown!");
         require(st.busy_skips >= 1, "Subsequent captures while DX12 job is unfinished must skip non-blockingly!");
         require(pickups.load() >= uint64_t(N - 3) && pickups.load() <= uint64_t(N),
                 "NPU must keep receiving Pure Vulkan inputs while DX12 job is stuck!");
-        require(stillAlive, "Stuck job must trip cooldown, NOT permanently disable DX12!");
+        require(!activeDuringCooldown, "dx12_input_active() MUST return false during cooldown (Step 4)!");
+        require(!permDisabled, "Stuck job must trip cooldown, NOT permanently disable DX12!");
     }
 }
 

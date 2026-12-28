@@ -320,10 +320,21 @@ void test_fault_injection(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         require(st.fallbacks >= 1, "expected fallback count >= 1");
         if (kind == hexen::vk_input::FaultInject::Init) {
             require(st.submits == 0 && !vk->dx12_input_active(), "init fault should keep dx12 inactive");
+            // Step 4: after permanent DX12 init failure, dynamic single-submit MUST be allowed!
+            vk->set_dynamic_single_submit(!vk->dx12_input_active());
+            require(vk->dynamic_single_submit_active(), "Step 4: single-submit must activate after DX12 init failure!");
         } else if (kind == hexen::vk_input::FaultInject::Timeout) {
             require(st.timeouts >= 1 && st.cooldown_skips >= 1, "timeout fault should record timeout + cooldown skips");
+            // Step 4: during active cooldown, dx12_input_active() MUST be false so single-submit activates!
+            require(!vk->dx12_input_active() && !vk->dx12_input_permanently_disabled(),
+                    "Step 4: dx12_input_active() must be false during cooldown (not permanently disabled)!");
+            vk->set_dynamic_single_submit(!vk->dx12_input_active());
+            require(vk->dynamic_single_submit_active(), "Step 4: single-submit must activate during DX12 cooldown!");
         } else if (kind == hexen::vk_input::FaultInject::DeviceLost) {
-            require(!vk->dx12_input_active(), "device_lost should disable dx12 producer cleanly");
+            require(!vk->dx12_input_active() && vk->dx12_input_permanently_disabled(),
+                    "device_lost should permanently disable dx12 producer cleanly");
+            vk->set_dynamic_single_submit(!vk->dx12_input_active());
+            require(vk->dynamic_single_submit_active(), "Step 4: single-submit must activate after permanent DX12 device_lost!");
         }
     }
 
@@ -506,6 +517,38 @@ void test_contention_load_on_and_off(ID3D11Device* dev, HWND hwnd, ID3D11Texture
             "auto must return to Pure Vulkan within 2.0 s after load removed!");
 }
 
+void test_step4_fps_routing(ID3D11Device* dev, HWND hwnd) {
+    // Step 4 policy routing check:
+    //   - Heavy load at < 40 FPS (28 FPS): Tier 1 (use_single_submit=false) -> auto engages DX12 input.
+    //   - Heavy load at >= 40 FPS (60 FPS): Tier 2 (use_single_submit=true) -> auto yields to single-submit.
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = true; cfg.use_fifo_latest = false; cfg.present_wait_depth = 2;
+    cfg.dx12_input_mode = hexen::vk_input::Mode::Auto;
+    auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, 640, 360, 0, 0, 384, 224, cfg, false, 0, nullptr, nullptr, {});
+
+    auto run_routing = [&](double fps, bool expectDx12, bool expectSingle) {
+        hexen::vk_contention::Policy pol;
+        pol.configure(hexen::vk_contention::Config{});
+        hexen::vk_contention::Decision dec{};
+        double t = 1000.0;
+        for (int i = 0; i < 40; ++i) {
+            t += (1000.0 / fps);
+            dec = pol.observe(14.0, 1.5, false, fps, t); // 12.5 ms queue wait
+        }
+        const bool wantDx = (dec.tier >= hexen::vk_contention::Tier::OffloadLift) && !dec.use_single_submit;
+        vk->set_dx12_input_active(wantDx);
+        const bool dxRunning = vk->dx12_input_active();
+        vk->set_dynamic_single_submit(dec.use_single_submit && !dxRunning);
+        std::printf("  [step4-fps:%2.0f] tier=%d dx12_running=%d single_submit=%d\n",
+                    fps, int(dec.tier), int(dxRunning), int(vk->dynamic_single_submit_active()));
+        require(dxRunning == expectDx12, "Step 4: unexpected dx12_running state for fps");
+        require(vk->dynamic_single_submit_active() == expectSingle, "Step 4: unexpected single_submit state for fps");
+    };
+    run_routing(28.0, /*expectDx12=*/true, /*expectSingle=*/false);
+    run_routing(60.0, /*expectDx12=*/false, /*expectSingle=*/true);
+    vk->drain();
+}
+
 } // namespace
 
 int main() {
@@ -533,6 +576,9 @@ int main() {
 
         std::printf("\n=== [vk_dx12_auto_check] 3. Contention Activation & <2s Return (fifo_wait2) ===\n");
         test_contention_load_on_and_off(dev.Get(), hwnd, tex720.Get(), guide384, edit384);
+
+        std::printf("\n=== [vk_dx12_auto_check] 4. Step 4 Running-State & 40+ FPS Policy Routing ===\n");
+        test_step4_fps_routing(dev.Get(), hwnd);
 
         DestroyWindow(hwnd);
         std::printf("\n[vk_dx12_auto_check] ALL HARDWARE CHECKS PASSED\n");

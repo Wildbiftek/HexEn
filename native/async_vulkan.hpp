@@ -274,6 +274,7 @@ struct AsyncVk {
     virtual double last_present_start_wall_ms() const { return 0.0; }
     virtual void set_dx12_input_active(bool /*enable*/) {}
     virtual bool dx12_input_active() const { return false; }
+    virtual bool dx12_input_permanently_disabled() const { return false; }
     virtual hexen::vk_input::Stats dx12_input_stats() const { return {}; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);

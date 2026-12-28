@@ -13739,28 +13739,42 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const auto dec = (svc > 0.0)
                                             ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps, now_ms())
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
+                                        const bool adapt_on = st.vk_adaptive_contention.load(std::memory_order_relaxed);
+                                        // Step 4: at >= 40 FPS under heavy load, Tier-2 single-submit beat DX12 input
+                                        // 4/4 rounds on both DispFPS (+1.45%) and rival 3D throughput (+1.88%) at
+                                        // identical fresh/s and age95 (avoiding duplicate proxy work). Let auto yield
+                                        // to single-submit at >= 40 FPS while staying on DX12 input at < 40 FPS (Tier 1)!
+                                        const bool prefer_single_submit = adapt_on && dec.use_single_submit;
                                         const bool want_dx_in = (dx_in_mode == hexen::vk_input::Mode::On) ||
                                             (dx_in_mode == hexen::vk_input::Mode::Auto &&
-                                             dec.tier >= hexen::vk_contention::Tier::OffloadLift);
+                                             dec.tier >= hexen::vk_contention::Tier::OffloadLift &&
+                                             !prefer_single_submit);
                                         if (dx_in_mode != hexen::vk_input::Mode::Off) {
                                             vk->set_dx12_input_active(want_dx_in);
-                                            sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
-                                            sess_tel.vk_dx12_input_active = vk->dx12_input_active();
                                         }
-                                        if (st.vk_adaptive_contention.load(std::memory_order_relaxed)) {
-                                            vk->set_dynamic_single_submit(dec.use_single_submit && !want_dx_in);
-                                            adaptive_offload_lift = dec.offload_ion_lift || want_dx_in;
+                                        // Step 4: use the REAL running state (enabled, not failed, not cooling down),
+                                        // never the wanted flag — so during a cooldown or permanent DX12 failure,
+                                        // single-submit, timing, and ION lift behave as plain Vulkan!
+                                        const bool dx_in_running = vk->dx12_input_active();
+                                        if (dx_in_mode != hexen::vk_input::Mode::Off) {
+                                            sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
+                                            sess_tel.vk_dx12_input_active = dx_in_running;
+                                        }
+                                        if (adapt_on) {
+                                            vk->set_dynamic_single_submit(dec.use_single_submit && !dx_in_running);
+                                            adaptive_offload_lift = dec.offload_ion_lift || dx_in_running;
                                             st.vk_contention_tier.store(int(dec.tier), std::memory_order_relaxed);
                                         } else {
-                                            adaptive_offload_lift = want_dx_in;
+                                            adaptive_offload_lift = dx_in_running;
                                             st.vk_contention_tier.store(0, std::memory_order_relaxed);
                                         }
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
                                     } else if (vk && dx_in_mode == hexen::vk_input::Mode::On) {
                                         vk->set_dx12_input_active(true);
-                                        adaptive_offload_lift = true;
+                                        const bool dx_in_running = vk->dx12_input_active();
+                                        adaptive_offload_lift = dx_in_running;
                                         sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
-                                        sess_tel.vk_dx12_input_active = vk->dx12_input_active();
+                                        sess_tel.vk_dx12_input_active = dx_in_running;
                                     }
                                     if (vk && sess_enabled) {
                                         sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
