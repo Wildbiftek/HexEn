@@ -327,11 +327,22 @@ struct ApexRenderer final : AsyncVk {
     std::atomic<uint64_t> dx12CooldownSkips{0};
     std::atomic<uint64_t> dx12TimeoutsExtra{0};
     std::atomic<uint64_t> dx12LateDrawFallbacks{0};
+    std::mutex dx12CooldownMu;
+    uint64_t dx12LastCooldownTicket = 0;
     uint64_t dx12SubmitAttemptCount = 0;
     uint64_t captureFrameSeq = 0;
     bool dx12FaultInjectedOnce = false;
 
-    void tripDx12Cooldown(bool fatal) {
+    // r35 Step 8: Deduplicate cooldown triggers per DX12 ticket so one stuck job noticed by both
+    // the main-thread poll/retireLeases and dx12ObsThread starts the cooldown and counts ONCE!
+    void tripDx12Cooldown(bool fatal, uint64_t ticket = 0) {
+        std::lock_guard<std::mutex> lk(dx12CooldownMu);
+        if (!fatal && ticket > 0 && ticket == dx12LastCooldownTicket) {
+            return;
+        }
+        if (ticket > 0) {
+            dx12LastCooldownTicket = ticket;
+        }
         dx12Fallbacks.fetch_add(1, std::memory_order_relaxed);
         if (fatal) {
             dx12DisabledFatal.store(true, std::memory_order_release);
@@ -575,7 +586,7 @@ struct ApexRenderer final : AsyncVk {
             } else if (!sl.dx12StuckReported && sl.dx12SubmitWallMs > 0.0 &&
                        (now - sl.dx12SubmitWallMs) >= double(cfg.dx12_stuck_timeout_ms)) {
                 sl.dx12StuckReported = true;
-                tripDx12Cooldown(false);
+                tripDx12Cooldown(false, sl.dx12InFlightTicket);
             }
         }
     }
@@ -1082,30 +1093,65 @@ struct ApexRenderer final : AsyncVk {
         return true;
     }
 
+    // r35 Step 8: Release ANY finished WGC lease in wgcLeases (not just front()), so a single
+    // stuck DX12 job at the front of the queue never blocks completed leases behind it!
     void retireLeases(bool all, int forceSlot = -1, size_t maxKeep = SIZE_MAX, bool allowWait = true) {
         const size_t limit = (maxKeep == SIZE_MAX) ? size_t(wgcCredits) : maxKeep;
-        while (!wgcLeases.empty()) {
-            const auto& front = wgcLeases.front();
-            // Never pop an undrawn active slot's WGC lease unless explicitly forced or draining all!
-            if (!all && !front.drawSubmitted && forceSlot != front.slot) break;
-            VkFence f = (front.slot >= 0 && front.slot < 3) ? slots[front.slot].drawFence : VK_NULL_HANDLE;
-            const bool needFillFence = (fillFence != VK_NULL_HANDLE && front.slot >= 0 && front.slot == fillSlot);
-            bool drawDone = all || (front.drawSubmitted && (!f || vkGetFenceStatus(dev, f) == VK_SUCCESS) &&
-                                    (!needFillFence || vkGetFenceStatus(dev, fillFence) == VK_SUCCESS));
-            bool vkProxyDone = all || (front.proxyTicket == 0);
+        auto checkReady = [&](const WgcLease& lease, bool& drawDone, bool& vkProxyDone, bool& dx12Done) {
+            VkFence f = (lease.slot >= 0 && lease.slot < 3) ? slots[lease.slot].drawFence : VK_NULL_HANDLE;
+            const bool needFillFence = (fillFence != VK_NULL_HANDLE && lease.slot >= 0 && lease.slot == fillSlot);
+            drawDone = all || (lease.drawSubmitted && (!f || vkGetFenceStatus(dev, f) == VK_SUCCESS) &&
+                               (!needFillFence || vkGetFenceStatus(dev, fillFence) == VK_SUCCESS));
+            vkProxyDone = all || (lease.proxyTicket == 0);
             if (!vkProxyDone) {
                 uint64_t val = 0;
-                vkProxyDone = (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) == VK_SUCCESS && val >= front.proxyTicket);
+                vkProxyDone = (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) == VK_SUCCESS && val >= lease.proxyTicket);
             }
-            bool dx12Done = all || (front.dx12Ticket == 0) || !inputProducer || dx12DisabledFatal.load(std::memory_order_acquire);
+            dx12Done = all || (lease.dx12Ticket == 0) || !inputProducer || dx12DisabledFatal.load(std::memory_order_acquire);
             if (!dx12Done) {
-                dx12Done = inputProducer->is_ticket_done(front.dx12Ticket);
+                dx12Done = inputProducer->is_ticket_done(lease.dx12Ticket);
             }
+        };
+
+        // Pass 1: Non-blocking sweep over ALL leases — immediately retire every completed lease!
+        for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
+            if (!all && !it->drawSubmitted && forceSlot != it->slot) {
+                ++it;
+                continue;
+            }
+            bool drawDone = false, vkProxyDone = false, dx12Done = false;
+            checkReady(*it, drawDone, vkProxyDone, dx12Done);
+            if (drawDone && vkProxyDone && dx12Done) {
+                auto fn = std::move(it->close);
+                it = wgcLeases.erase(it);
+                if (fn) fn();
+                if (direct) ++direct->released;
+            } else {
+                ++it;
+            }
+        }
+
+        if (!allowWait || wgcLeases.empty()) return;
+
+        // Pass 2: Blocking retirement only when draining all, matching forceSlot, or above credit limit.
+        // Never release a lease whose DX12 job timed out; skip past it so other eligible leases can still retire!
+        for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
+            if (!all && !it->drawSubmitted && forceSlot != it->slot) {
+                ++it;
+                continue;
+            }
+            const bool needThis = all || (wgcLeases.size() > limit) || (forceSlot >= 0 && it->slot == forceSlot);
+            if (!needThis) {
+                ++it;
+                continue;
+            }
+            bool drawDone = false, vkProxyDone = false, dx12Done = false;
+            checkReady(*it, drawDone, vkProxyDone, dx12Done);
             if (!drawDone || !vkProxyDone || !dx12Done) {
-                const bool mustWait = allowWait && (all || (wgcLeases.size() > limit) || (forceSlot >= 0 && front.slot == forceSlot));
-                if (!mustWait) break;
+                VkFence f = (it->slot >= 0 && it->slot < 3) ? slots[it->slot].drawFence : VK_NULL_HANDLE;
+                const bool needFillFence = (fillFence != VK_NULL_HANDLE && it->slot >= 0 && it->slot == fillSlot);
                 const double t0 = nowMs();
-                if (!drawDone && front.drawSubmitted && f) {
+                if (!drawDone && it->drawSubmitted && f) {
                     VkResult lastRes = VK_SUCCESS;
                     hexen::resilience::VkFenceStallConfig stallCfg{};
                     stallCfg.step_timeout_ns = stallStepNs > 0 ? stallStepNs : 100000000ull;
@@ -1138,37 +1184,39 @@ struct ApexRenderer final : AsyncVk {
                     harvestFillTimestamps();
                     fillSlot = -1;
                 }
-                if (!vkProxyDone && front.proxyTicket > 0) {
-                    uint64_t pt = front.proxyTicket;
+                if (!vkProxyDone && it->proxyTicket > 0) {
+                    uint64_t pt = it->proxyTicket;
                     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
                     vk_check(vkWaitSemaphores(dev, &wi, 2000000000ull), "WGC lease proxy wait");
                     vkProxyDone = true;
                 }
-                if (!dx12Done && front.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+                if (!dx12Done && it->dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
                     hexen::vk_input::ProducedSlot ps{};
                     try {
-                        dx12Done = inputProducer->wait(front.slot, front.dx12Ticket,
+                        dx12Done = inputProducer->wait(it->slot, it->dx12Ticket,
                                                        std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps,
                                                        /*count_timeout=*/true, /*after_present_wait=*/true);
                         if (!dx12Done) {
-                            tripDx12Cooldown(false);
+                            tripDx12Cooldown(false, it->dx12Ticket);
                         }
                     } catch (const hexen::vk_input::DeviceRemovedError&) {
-                        tripDx12Cooldown(true);
+                        tripDx12Cooldown(true, it->dx12Ticket);
                         dx12Done = true;
                     } catch (...) {
-                        tripDx12Cooldown(false);
+                        tripDx12Cooldown(false, it->dx12Ticket);
                     }
                 }
                 if (direct) {
                     direct->waitMs += nowMs() - t0;
                     ++direct->waits;
                 }
-                // Step 3 safety: NEVER release a WGC lease while a timed-out DX12 job is still reading it!
-                if (!all && (!drawDone || !vkProxyDone || !dx12Done)) break;
+                if (!all && (!drawDone || !vkProxyDone || !dx12Done)) {
+                    ++it;
+                    continue;
+                }
             }
-            auto fn = std::move(wgcLeases.front().close);
-            wgcLeases.pop_front();
+            auto fn = std::move(it->close);
+            it = wgcLeases.erase(it);
             if (fn) fn();
             if (direct) ++direct->released;
         }
@@ -3195,13 +3243,14 @@ struct ApexRenderer final : AsyncVk {
                 hexen::vk_input::ProducedSlot ps{};
                 try {
                     dxDone = inputProducer->wait(slotIdx, it->dx12Ticket,
-                                                 std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
-                    if (!dxDone) tripDx12Cooldown(false);
+                                                 std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps,
+                                                 /*count_timeout=*/true, /*after_present_wait=*/true);
+                    if (!dxDone) tripDx12Cooldown(false, it->dx12Ticket);
                 } catch (const hexen::vk_input::DeviceRemovedError&) {
-                    tripDx12Cooldown(true);
+                    tripDx12Cooldown(true, it->dx12Ticket);
                     dxDone = true;
                 } catch (...) {
-                    tripDx12Cooldown(false);
+                    tripDx12Cooldown(false, it->dx12Ticket);
                 }
             }
             if (!dxDone) {
@@ -3225,13 +3274,14 @@ struct ApexRenderer final : AsyncVk {
             bool dxDone = false;
             try {
                 dxDone = inputProducer->wait(slotIdx, s.dx12InFlightTicket,
-                                             std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
-                if (!dxDone) tripDx12Cooldown(false);
+                                             std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps,
+                                             /*count_timeout=*/true, /*after_present_wait=*/true);
+                if (!dxDone) tripDx12Cooldown(false, s.dx12InFlightTicket);
             } catch (const hexen::vk_input::DeviceRemovedError&) {
-                tripDx12Cooldown(true);
+                tripDx12Cooldown(true, s.dx12InFlightTicket);
                 dxDone = true;
             } catch (...) {
-                tripDx12Cooldown(false);
+                tripDx12Cooldown(false, s.dx12InFlightTicket);
             }
             if (dxDone) {
                 s.dx12InFlightTicket = 0;
@@ -3394,12 +3444,12 @@ struct ApexRenderer final : AsyncVk {
                     dxDone = inputProducer->wait(curSlot, it->dx12Ticket,
                                                  std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps,
                                                  /*count_timeout=*/true, /*after_present_wait=*/true);
-                    if (!dxDone) tripDx12Cooldown(false);
+                    if (!dxDone) tripDx12Cooldown(false, it->dx12Ticket);
                 } catch (const hexen::vk_input::DeviceRemovedError&) {
-                    tripDx12Cooldown(true);
+                    tripDx12Cooldown(true, it->dx12Ticket);
                     dxDone = true;
                 } catch (...) {
-                    tripDx12Cooldown(false);
+                    tripDx12Cooldown(false, it->dx12Ticket);
                 }
             }
             if (!dxDone) {
@@ -3691,9 +3741,9 @@ struct ApexRenderer final : AsyncVk {
                     return ps.host_rgba16f;
                 }
             } catch (const hexen::vk_input::DeviceRemovedError&) {
-                tripDx12Cooldown(true);
+                tripDx12Cooldown(true, s.dx12InFlightTicket);
             } catch (...) {
-                tripDx12Cooldown(false);
+                tripDx12Cooldown(false, s.dx12InFlightTicket);
             }
         }
         if (!s.proxyTicket) return nullptr;
@@ -3751,7 +3801,7 @@ struct ApexRenderer final : AsyncVk {
             s.dx12JobSubmitted = false;
             s.dx12HostPtr = nullptr;
             s.proxyRecorded = false;
-            tripDx12Cooldown(fatalLoss);
+            tripDx12Cooldown(fatalLoss, s.dx12InFlightTicket);
             submitPureVulkanProxy(slotIdx);
         }
         if (!s.proxyTicket) return nullptr;
@@ -3939,16 +3989,16 @@ struct ApexRenderer final : AsyncVk {
                                 ok = inputProducer->wait(slot, dxTick, cfg.dx12_stuck_timeout_ms, ps) &&
                                      ps.host_rgba16f != nullptr;
                             } catch (const hexen::vk_input::DeviceRemovedError&) {
-                                tripDx12Cooldown(true);
+                                tripDx12Cooldown(true, dxTick);
                                 proceed = false;
                             } catch (...) {
-                                tripDx12Cooldown(false);
+                                tripDx12Cooldown(false, dxTick);
                                 proceed = false;
                             }
                             if (proceed) {
                                 if (!ok) {
                                     // Job still unfinished after ~250 ms -> real failure -> 5 s cooldown!
-                                    tripDx12Cooldown(false);
+                                    tripDx12Cooldown(false, dxTick);
                                     proceed = false;
                                 } else {
                                     proxyPtr = ps.host_rgba16f;
@@ -4085,7 +4135,7 @@ struct ApexRenderer final : AsyncVk {
                     s.drawUsesDx12Compact = false;
                     s.dx12HostPtr = nullptr;
                     s.proxyRecorded = false;
-                    tripDx12Cooldown(preFatal);
+                    tripDx12Cooldown(preFatal, s.dx12InFlightTicket);
                 }
             }
             if (wake && !dx12FaultTrippedHere && !dx12DisabledFatal.load(std::memory_order_acquire)) {
@@ -4211,7 +4261,7 @@ struct ApexRenderer final : AsyncVk {
                 s.proxyRecorded = false;
                 if (isError) {
                     dx12FaultTrippedHere = true;
-                    tripDx12Cooldown(fatalLoss);
+                    tripDx12Cooldown(fatalLoss, s.dx12InFlightTicket);
                 } else {
                     dx12LateDrawFallbacks.fetch_add(1, std::memory_order_relaxed);
                 }

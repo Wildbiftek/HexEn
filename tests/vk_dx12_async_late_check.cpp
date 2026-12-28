@@ -207,7 +207,7 @@ void test_delayed_jobs(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
                     int(activeDuringCooldown), int(permDisabled));
         require(pacing.dx12_wait_ms_max < 3.0 && pacing.dx12_wait_over_5ms == 0,
                 "Async draw must NOT block on stuck DX12 job!");
-        require(st.fallbacks >= 1, "Stuck DX12 job (> 180 ms) must trip cooldown!");
+        require(st.fallbacks == 1, "Stuck DX12 job (> 180 ms) must trip cooldown EXACTLY ONCE (no double-count)!");
         require(st.busy_skips >= 1, "Subsequent captures while DX12 job is unfinished must skip non-blockingly!");
         require(pickups.load() >= uint64_t(N - 3) && pickups.load() <= uint64_t(N),
                 "NPU must keep receiving Pure Vulkan inputs while DX12 job is stuck!");
@@ -544,8 +544,8 @@ void test_step2_early_pickup_fifo_wait2(ID3D11Device* dev, HWND hwnd, ID3D11Text
         }
         std::printf("  [step2 fifo_wait2 stuck-job           ] delivered=%d/%d (max 1/frame) fallbacks=%llu busy=%llu\n",
                     deliveredFrames, N, (unsigned long long)st.fallbacks, (unsigned long long)st.busy_skips);
-        require(deliveredFrames >= N - 2 && st.fallbacks >= 1 && !vk->dx12_input_permanently_disabled(),
-                "step2 case4: stuck job under fifo_wait2 failed");
+        require(deliveredFrames >= N - 2 && st.fallbacks == 1 && !vk->dx12_input_permanently_disabled(),
+                "step2 case4: stuck job under fifo_wait2 must count cooldown EXACTLY ONCE");
     }
 
     // Case 5: Injected faults (Timeout and DeviceLost) under fifo_wait2
@@ -753,6 +753,90 @@ void test_step3_gpu_timestamp_service_timer(ID3D11Device* dev, HWND hwnd, ID3D11
     }
 }
 
+void test_step8_non_front_lease_retirement(ID3D11Device* dev, HWND hwnd,
+                                           const std::vector<uint16_t>& guide, const std::vector<uint16_t>& edit) {
+    // Use real SHARED_NTHANDLE D3D11 textures + non-null DirectStats so direct WGC leases enter
+    // wgcLeases identically to live gameplay!
+    // Frame 0 submits a stuck DX12 job (450 ms) and holds lease 0 at the front of wgcLeases.
+    // Frames 1..3 run Pure Vulkan (because job 0 is still in flight) and hold leases 1..3 BEHIND lease 0.
+    // Verify retireLeases() releases finished leases 1..3 IMMEDIATELY while lease 0 stays held!
+    constexpr int W = 640, H = 360, GW = 384, GH = 224;
+    AsyncVk::Frame fr{};
+    fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+    fr.gridW = GW; fr.gridH = GH; fr.hdr = 1; fr.white = 1.0f;
+
+    std::vector<ComPtr<ID3D11Texture2D>> wgcPool(4);
+    for (int i = 0; i < 4; ++i) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        std::vector<uint16_t> px(size_t(W) * H * 4u, uint16_t(0x3800u + i * 0x100u));
+        D3D11_SUBRESOURCE_DATA sd{px.data(), UINT(W * 8), 0};
+        require(SUCCEEDED(dev->CreateTexture2D(&td, &sd, &wgcPool[size_t(i)])), "step8 shared WGC tex");
+    }
+
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = true;
+    cfg.use_fifo_latest = true;
+    cfg.present_wait_depth = 0;
+    cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+    cfg.dx12_async_draw_wait_ms = 0;
+    cfg.dx12_stuck_timeout_ms = 180;
+    cfg.dx12_cooldown_ms = 5000.0;
+    cfg.dx12_test_delay_ms = 450;
+    AsyncVk::DirectStats dstats{};
+    auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, &dstats, {});
+
+    constexpr int N = 4;
+    std::atomic<int> releasedMask{0};
+    for (int f = 0; f < N; ++f) {
+        // Mask out slot 0 on frames 1..3 so capture doesn't stall waiting for slot 0's stuck DX12 job!
+        const uint32_t mask = (f == 0) ? 0u : 1u;
+        const int sl = vk->capture_masked(wgcPool[size_t(f)].Get(), 0, 0, nullptr, nullptr, mask);
+        require(sl >= 0, "step8 capture_masked");
+        vk->hold_slot(sl, [&releasedMask, f]() {
+            releasedMask.fetch_or(1 << f, std::memory_order_acq_rel);
+        }, 4);
+        vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+        require(vk->present(nullptr, {}, {}, nullptr, false), "step8 present");
+        Sleep(15);
+    }
+    // Wait ~60 ms for Pure Vulkan draws 1..3 to finish while frame 0's 450 ms DX12 job is STILL running!
+    Sleep(60);
+    vk->beforeCapture();
+    const int maskMid = releasedMask.load(std::memory_order_acquire);
+    int behindReleased = 0;
+    for (int f = 1; f < N; ++f) {
+        if (maskMid & (1 << f)) ++behindReleased;
+    }
+    const bool frontHeldMid = ((maskMid & 1) == 0);
+    // Wait past dx12_stuck_timeout_ms (180 ms) while job 0 (450 ms) is STILL stuck -> poll trips cooldown ONCE!
+    Sleep(150);
+    vk->beforeCapture();
+    // Now let frame 0's 450 ms DX12 job complete and verify lease 0 releases cleanly too!
+    Sleep(300);
+    vk->beforeCapture();
+    const auto st = vk->dx12_input_stats();
+    vk->drain();
+    const int maskEnd = releasedMask.load(std::memory_order_acquire);
+    int totalReleased = 0;
+    for (int f = 0; f < N; ++f) {
+        if (maskEnd & (1 << f)) ++totalReleased;
+    }
+    std::printf("  [step8 non-front retireLeases] imports=%llu front_held_while_stuck=%d behind_released_while_stuck=%d/%d "
+                "total_released=%d/%d fallbacks=%llu\n",
+                (unsigned long long)dstats.imports, int(frontHeldMid), behindReleased, N - 1, totalReleased, N,
+                (unsigned long long)st.fallbacks);
+    require(dstats.imports >= 3, "step8: expected real direct WGC SHARED_NTHANDLE imports");
+    require(frontHeldMid, "step8: front lease 0 must stay held while DX12 job 0 is still running!");
+    require(behindReleased == N - 1, "step8: ALL finished leases BEHIND stuck front lease must retire without blocking!");
+    require(totalReleased == N, "step8: all leases must release cleanly after DX12 job 0 completes!");
+    require(st.fallbacks == 1, "step8: stuck job must trigger cooldown EXACTLY ONCE!");
+}
+
 } // namespace
 
 int main() {
@@ -782,6 +866,9 @@ int main() {
 
         std::printf("\n=== [vk_dx12_async_late_check] 5. r35 Step 3 Adreno X2-90 GPU Timestamp DX12 Timer & Proxy Fallback ===\n");
         test_step3_gpu_timestamp_service_timer(dev.Get(), hwnd, tex640.Get(), guide384, edit384);
+
+        std::printf("\n=== [vk_dx12_async_late_check] 6. r35 Step 8 Non-Front Lease Retirement & Cooldown Dedup ===\n");
+        test_step8_non_front_lease_retirement(dev.Get(), hwnd, guide384, edit384);
 
         DestroyWindow(hwnd);
         std::printf("\n[vk_dx12_async_late_check] ALL HARDWARE CHECKS PASSED\n");
