@@ -23,48 +23,51 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r33 · ZERO DRIFT](docs/R33_RELEASE.md)**
+**[RELEASE r34 · GREEN FLAG](docs/R34_RELEASE.md)**
 
-*Calibrated GPU Timing. Windows Vulkan `--vk-dx12-input auto` Default ON. Portable Zero-Subgroup `--foveate-area` Default ON. Live 6-Block A/A Verified (`162` Arms). Connected SoC Governor.*
+*Two-Engine 174-Arm Live AC Endurance Verified (`0` Faults, `0` Timeouts). Lock-Free DX12 Waits + `4 ms` Async Wait (`gap95` Fixed!) + 40 FPS Anti-Flap Shield. NEW `1x 640+` (`800×450` Effective Center!) Super-Foveation. Blazing Emerald Reactor Glow & Tray Status Dots.*
 
 ```text
-  // HEXEN R33 · ZERO DRIFT              [CALIBRATED: 0.01 us | 162 LIVE ARMS]
-  ────────────────────────────────────────────────────────────────────────────
-   ASYNC 1x_640  [auto]  ███████████░  -43.3 ms AGE95  |  +3.11 FRESH/s | 0 FAULTS
-   SYNC  1x_384  [auto]  ████████████  -52.8 ms AGE95  | -32.0 ms GAP95 | 0 FAULTS
-   FOVEATE AREA  [ ON ]  ████████████  -92.4% SHIMMER  |  +0.08 ms GPU  | 0 SUBGRP*
-   VULKAN WSI    [w=2 ]  ████████████   -13.8% DROPS   |   0.01 ms WAIT | 36/36 OK
-  ────────────────────────────────────────────────────────────────────────────
-   * Portable zero-subgroup SPIR-V fallback verified on --vk-base-tier
+  // HEXEN R34 · GREEN FLAG             [174 LIVE AC ARMS | 2 ENGINES | 0 FAULTS]
+  ───────────────────────────────────────────────────────────────────────────────
+   UE5 ASYNC 640   [w=4ms]  ████████████  -36.6 ms AGE95 | 99.0% HIT | GAP FIXED!
+   UE5 SYNC  384   [auto ]  ████████████  -56.6 ms AGE95 | -36.7 ms GAP95 | +2.1/s
+   CRYENGINE 42FPS [opt2 ]  ████████████  0 REGRESSIONS  | 1/1 FLAP-FREE | BO=1
+   SUPER-FOVEA     [640+ ]  ████████████  800x450 EFF!   | +56% CENTER   | 0 DIFF
+   REACTOR STATUS  [ ON  ]  ████████████  EMERALD GLOW   | GREEN/GREY DOT| 0% CPU
+  ───────────────────────────────────────────────────────────────────────────────
+   Auto -> DX12 Overlap (default) | Windows Vulkan: --vk-dx12-input auto (w=4ms)
 ```
 
-**Fast telemetry only matters if the clock isn't lying to you.**
+**Lights out. Green flag. Full send across TWO game engines — zero stalls, zero timeouts, zero yellow flags.**
 
-In **r33 · Zero Drift**, we replaced Vulkan's ~3-frame-late slot-reuse draw
-timer with a platform-neutral **calibrated GPU clock** (`native/vk_clock.hpp`,
-`0.01 µs` dev, timeline-semaphore fallback — dropping idle draw service from
-`45–94 ms` to **`0.33–0.70 ms`** at 24/60/120 FPS), rebuilt benchmarking with
-**1:1 per-frame PresentMon QPC joins** and **6-block A/A `SDC95` confidence
-intervals**, and validated every gain across **162 live 30-second AC arms** on
-*Clair Obscur: Expedition 33* (`2880×1800` HDR). Two proven Vulkan upgrades now
-ship **default ON** with clean opt-outs (while `Auto → DX12 Overlap` and
-`1x_640` stay untouched): **`--vk-dx12-input auto`** on Windows Vulkan (stays
-100% Pure Vulkan at light load, shifts proxy compute to Node 1 under 3D load
-with inline Pure Vulkan fallback on every Async & Sync fault, cutting Async
-`age95` **`−43.3 ms`** / confirmed `cAge95` **`−43.0 ms`** and Sync `age95`
-**`−52.8 ms`** / `gap_p95` **`−32.0 ms`** / **`+1.57`** confirmed FPS at **`0`
-faults & `0` timeouts**; `--vk-dx12-input off` for Pure Vulkan) and
-**`--foveate-area`** (`−92.4%` edge shimmer, `+0.08–0.09 ms` GPU, backed by a
-zero-subgroup-capability SPIR-V fallback verified on `--vk-base-tier`). Rounding
-out r33: **independent Async/Sync Vulkan present modes** (both confirmed on
-`fifo_wait2` with `0.01 ms` Sync wait and a `fifo_fence` fallback), **real-only
-`presentId` pacing + strict-FIFO Framewarp cutoff**, **per-frame `SocGovernor`
-enforcement** across Framewarp and Auto Quality, **transient-safe Vulkan Sync
-self-check caching**, live present-mode dashboard readout, and a confirmed
-6-block `fifo_wait2` Vulkan Async `2x_512_640` foveation win (**`−11.4 ms`**
-`age95`, **`−5.0 ms`** `gap95`, **`−0.47 W`** NPU).
+In **r34 · Green Flag**, we put Windows Vulkan's default `--vk-dx12-input auto`
+path through **174 live 30-second AC arms** across **Unreal Engine 5** (*Clair
+Obscur: Expedition 33*, `90/90 VALID`) and **CryEngine** (*Kingdom Come:
+Deliverance II*, `84/84 VALID`), eliminating every stall, timeout race, and
+40 FPS boundary flap while keeping **`Auto → DX12 Overlap`** as the Windows
+default (DX12 renderer completely untouched) and **Pure Vulkan
+(`--vk-dx12-input off`)** one flag away. Per-frame wait telemetry solved r33's
+Async `gap95` spike: a new **`4 ms` bounded Async DX12 draw wait
+(`--vk-dx12-async-wait 4`)** lifts the DX12 hit rate to **`99.0%`**, holds
+**`−36.6 ms` `age95` / `−39.1 ms` `cAge95`**, and erases the `gap95` regression
+completely (`0` regressions). Under the hood: **lock-free per-thread DX12 waits**
+(4/4 WARP concurrency Cases `A–D`), **split draw-view vs NPU-job slot lifetimes**
+with safe WGC capture leases and a 1-job in-flight cap, **`[34, 42] FPS` Tier-2
+anti-flap hysteresis + `5 s` dwell + Async `Dx12ServiceBackoff`** (crushing *KCD
+II* flapping `18–21× → 1/1` with `0` regressions while Sync Vulkan gains
+**`+5.24 fresh/s`**, **`+6.04` confirmed FPS**, and **`−0.23 J/disp`**),
+**Cool-baseline Async Auto Quality thermal holds**, fixed dashboard present-mode
+readouts, and Vulkan 1.3 `subgroupSizeControl` (`req=64` + `gl_NumSubgroups != 1u`
+Android/mobile guard). Two fresh driver upgrades top off the podium: **`1x 640+`
+Super-Foveation** (pushes the native `640×360` Hexagon V81 filter to an effective
+**`800×450`** center — **`+56%` center pixels**, reclaiming all 64 letterbox
+columns on 16:10 `2880×1800` for `720×450`, plus a `10.6×` cleaner small-box
+`OpImageBoxFilterQCOM` fix) and a **conspicuous emerald reactor glow +
+green/grey corner dot** on both the system tray icon and protruding top-left HUD
+emblem (`0.00%` CPU timer overhead when ON).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r32 Photo Finish](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261227-r32)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r33 Zero Drift](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261228-r33)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without

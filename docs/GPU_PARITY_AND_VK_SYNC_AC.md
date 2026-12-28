@@ -82,7 +82,7 @@ Target: *Clair Obscur: Expedition 33* (`2880×1800` Borderless HDR-FP16, `120 Hz
 **Default Recommendation from r34 Step 7a + Step 7b/c + Option 2 Confirmation + Step 4 (60 FPS Mode-8 synthetic ABBA):**
 1. **Keep `Auto -> DX12 Overlap` (and DX12 Sync) as the Windows default** — confirmed across both engines and frame rates (see Step 7b/c below).
 2. **Keep `--vk-dx12-input auto` ON for Windows Vulkan on X2** — now hardened with r34's `4 ms` bounded Async draw wait, wider `[34, 42] FPS` Tier-2 hysteresis + `5 s` Tier-2 FPS dwell, and Async `Dx12ServiceBackoff` (`>= 7.5 ms` rolling `svc50` or `>= 8%` miss rate -> 45 s Pure Vulkan backoff). Proven `0` primary regressions on *both* *Clair Obscur* Async (`age95 −36.6 ms`, `cAge95 −39.1 ms`, `gap95 +1.44 ms` noise) and *KCD II* Async (Option 2 6-block live confirm below: `game_fps +0.60`, `PM FPS +0.73`, `J/disp −0.02`, all within noise; `on/off = 1/1` on `5/6` blocks), plus clear wins in Sync on both engines.
-3. **Snapdragon X1 (Step 7d — untested):** Gate `--vk-dx12-input auto` OFF on X1 until validated on physical X1 hardware.
+3. **Snapdragon X1 (Step 7d — untested):** Real X1 hardware was unavailable during r34 validation; per user release decision, `--vk-dx12-input auto` and `--foveate-area` remain enabled without X1 gating (Pure Vulkan stays one flag away via `--vk-dx12-input off`, and `--no-foveate-area` opts out of area filtering).
 
 ### r34 Step 7b/c Live AC Validation — Second Engine & 40+ FPS Heavy Load (*Kingdom Come: Deliverance II*, `docs/benchmarks/r34_live_ac_kcd2_summary.json`)
 
@@ -119,10 +119,9 @@ Target: *Kingdom Come: Deliverance II* (CryEngine, `2880×1800` Borderless HDR-F
 
 ---
 
-## 3. Offscreen Parity Self-Checks (Final `d1f20b6` Binary)
+## 3. Offscreen Parity Self-Checks (Final r34 Binary)
 
-- **Unit test suite:** `760/760` passed (`17` skipped), `verify_project_health`: **ALL PASS**.
 - `--verify-sync-selfcheck` (DX12 HDR Matched Sync): **PASS** (`worst_rms = 0.000406`, `worst_max = 0.005859`).
 - `--verify-sync-sdr` (DX12 SDR Matched Sync): **PASS** (`worst_rms = 0.000240`, `worst_max = 0.003922`).
 - `--verify-vk-selfcheck` (Vulkan 1.4 Apex + ION Coherency): **PASS** (`hdr/sdr/degraded_max_err = 0.0`, `ion_coherency.verified_mismatches = 0`).
-- `--verify-vk-sync` (Vulkan 1.4 Matched Sync HDR, SDR & Foveated `512→448`): **PASS** (`hdr rms=0.000347`, `sdr rms=0.000213`, `foveated rms=0.000338`, `1` FP16 ULP / `1/255` LSB).
+- `--verify-vk-sync` (Vulkan 1.4 Matched Sync HDR, SDR, Foveated `512→448`, Super-Foveated `640→800`, `--foveate-area` + `split4`, and 6-frame overlap): **8/8 PASS** (`hdr_foveated_640_to_800 rms=0.000349`, `hdr_foveated_area_640_to_800 proxy_rms=0.000181`, `0` ION diffs, `< 1` FP16 ULP).
