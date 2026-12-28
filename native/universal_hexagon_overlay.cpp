@@ -3505,7 +3505,11 @@ struct OverlayState {
     std::atomic<bool> vk_active{false};
     std::atomic<bool> vk_ion_active{false};
     std::atomic<bool> vk_sync_ion_lift{false}; // Opt-in GPU->HTP ION lift in Vulkan Sync (default OFF: +3 ms DCVS map cost on serial Sync critical path)
-    std::atomic<int> vk_dx12_input_mode{0};    // Step 4: 0=off (pure Vulkan), 1=auto (Tier >= 1), 2=on
+#ifdef _WIN32
+    std::atomic<int> vk_dx12_input_mode{1};    // Windows Vulkan default: 1=auto (Tier >= 1 DX12 Node-1 compute; --vk-dx12-input off for Pure Vulkan)
+#else
+    std::atomic<int> vk_dx12_input_mode{0};    // Non-Windows default: 0=off (Pure Vulkan)
+#endif
     std::atomic<int> vk_dx12_readback{0};      // 0=copy (DEFAULT UAV + READBACK), 1=direct (CUSTOM L0 UAV)
     std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
     std::atomic<int> vk_dx12_fault_inject{0};  // 0=none, 1=init, 2=timeout, 3=device_lost
@@ -25056,7 +25060,11 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_framewarp_foveate = false;
     bool vk_adaptive_contention = true;
     bool vk_sync_ion_lift = false;
+#ifdef _WIN32
+    hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Auto; // Windows Vulkan default (opt-out: --vk-dx12-input off)
+#else
     hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Off;
+#endif
     hexen::vk_input::ReadbackPath vk_dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
     bool vk_dx12_skip_wait = true;
     hexen::vk_input::FaultInject vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;

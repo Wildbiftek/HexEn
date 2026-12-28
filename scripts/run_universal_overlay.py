@@ -193,6 +193,10 @@ SOURCES = [
     NATIVE_DIR / "gpu_antiflicker.hpp",
     NATIVE_DIR / "async_vulkan.hpp",
     NATIVE_DIR / "vk_ion_ring.hpp",
+    NATIVE_DIR / "vk_clock.hpp",
+    NATIVE_DIR / "vk_contention_policy.hpp",
+    NATIVE_DIR / "soc_governor.hpp",
+    NATIVE_DIR / "frame_lifecycle.hpp",
     NATIVE_DIR / "vk_input_producer.hpp",
     NATIVE_DIR / "vk_dx12_input_producer.hpp",
     NATIVE_DIR / "vk_recovery.hpp",
@@ -801,7 +805,7 @@ def main() -> int:
     ap.add_argument("--vk-sync-overlap", action=argparse.BooleanOptionalAction, default=None,
                     help="Overlap next frame Vulkan GPU proxy + ION lift across 3 slots while Hexagon V81 computes (default: off).")
     ap.add_argument("--foveate-area", action=argparse.BooleanOptionalAction, default=None,
-                    help="Use per-cell QCOM hardware area box filtering for foveated grids on Vulkan (default: off).")
+                    help="Use per-cell QCOM hardware area box filtering for foveated grids on Vulkan (default: on; --no-foveate-area to opt out).")
     ap.add_argument("--sync-selfcheck", action=argparse.BooleanOptionalAction, default=None,
                     help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check (default: on)")
     ap.add_argument("--sync-sdr", action="store_true",
@@ -892,11 +896,19 @@ def main() -> int:
     ap.add_argument("--vk-high", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
     ap.add_argument("--vk-present-mode", choices=["fifo_latest", "fifo", "fifo_wait2", "fifo_wait1"], default=None,
-                    help="Vulkan swapchain present pacing mode (fifo_latest|fifo|fifo_wait2|fifo_wait1; default: fifo_wait2)")
+                    help="Vulkan swapchain present pacing mode for both Async & Sync (fifo_latest|fifo|fifo_wait2|fifo_wait1; default: fifo_wait2)")
+    ap.add_argument("--vk-async-present-mode", choices=["fifo_latest", "fifo", "fifo_wait2", "fifo_wait1"], default=None,
+                    help="Vulkan Async swapchain present pacing mode (default: fifo_wait2)")
+    ap.add_argument("--vk-sync-present-mode", choices=["fifo_latest", "fifo", "fifo_wait2", "fifo_wait1"], default=None,
+                    help="Vulkan Sync swapchain present pacing mode (default: fifo_wait2)")
+    ap.add_argument("--vk-hide-present-wait", action="store_true",
+                    help="Test switch: hide VK_KHR_present_wait/2 to exercise fence-paced FIFO fallback")
     ap.add_argument("--vk-dx12-input", choices=["off", "auto", "on"], default=None,
-                    help="Opt-in Windows DX12 Node-1 compute proxy bridge into Vulkan draw (off|auto|on; default: off / Pure Vulkan)")
+                    help="Windows DX12 Node-1 compute proxy bridge into Vulkan draw (off|auto|on; default: auto on Windows, off for Pure Vulkan)")
     ap.add_argument("--vk-dx12-readback", choices=["copy", "direct"], default=None,
                     help="Readback path for --vk-dx12-input (copy|direct; default: copy)")
+    ap.add_argument("--inject-dx12-input-fault", default=None,
+                    help="Test switch: inject DX12 input fault (init|timeout|device_lost[:after_frames])")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
                     help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
@@ -1393,10 +1405,18 @@ def main() -> int:
         cmd.append("--vk-high")
     if args.vk_present_mode is not None:
         cmd += ["--vk-present-mode", args.vk_present_mode]
+    if args.vk_async_present_mode is not None:
+        cmd += ["--vk-async-present-mode", args.vk_async_present_mode]
+    if args.vk_sync_present_mode is not None:
+        cmd += ["--vk-sync-present-mode", args.vk_sync_present_mode]
+    if args.vk_hide_present_wait:
+        cmd.append("--vk-hide-present-wait")
     if args.vk_dx12_input is not None:
         cmd += ["--vk-dx12-input", args.vk_dx12_input]
     if args.vk_dx12_readback is not None:
         cmd += ["--vk-dx12-readback", args.vk_dx12_readback]
+    if args.inject_dx12_input_fault:
+        cmd += ["--inject-dx12-input-fault", args.inject_dx12_input_fault]
     if args.vk_adaptive_contention is not None:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
     if args.vk_sync_ion_lift is not None:
