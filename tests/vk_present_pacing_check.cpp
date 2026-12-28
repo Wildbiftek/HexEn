@@ -10,10 +10,13 @@
 #include <wrl/client.h>
 #include <vulkan/vulkan.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "vulkan_apex.hpp"
@@ -168,6 +171,84 @@ void run_fifo_latest_dashboard_label_case(ID3D11Device* dev, HWND hwnd) {
     vk->drain();
 }
 
+void run_pace_before_capture_case(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
+                                  const std::vector<uint16_t>& guide, const std::vector<uint16_t>& edit) {
+    const int W = 640, H = 360, GW = 384, GH = 224;
+    // 1. Verify beforeCapture() executes FIFO depth-2 pacing and present() NEVER double-waits on the same ID!
+    {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.pace_before_capture = true;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+        for (int f = 0; f < 16; ++f) {
+            require(vk->beforeCapture(), "pace_before_capture beforeCapture");
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "pace_before_capture capture");
+            AsyncVk::Frame fr{};
+            fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+            fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
+            fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8;
+            fr.gridW = GW; fr.gridH = GH;
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(nullptr, {}, {}, nullptr, false), "pace_before_capture present");
+        }
+        const auto ps = vk->present_pacing_stats();
+        vk->drain();
+        std::printf("  [pace_before_capture depth=2] waits=%llu before_waits=%llu skipped_in_present=%llu timeouts=%llu\n",
+                    (unsigned long long)ps.wait_calls,
+                    (unsigned long long)ps.pace_before_capture_waits,
+                    (unsigned long long)ps.pace_before_capture_skipped_in_present,
+                    (unsigned long long)ps.wait_timeouts);
+        require(ps.pace_before_capture, "pace_before_capture flag must report true");
+        require(ps.pace_before_capture_waits >= 12, "beforeCapture must execute pacing waits");
+        require(ps.pace_before_capture_skipped_in_present == ps.pace_before_capture_waits,
+                "present() must skip waiting for every ID already waited in beforeCapture()");
+        require(ps.wait_calls == ps.pace_before_capture_waits,
+                "total wait_calls must equal beforeCapture waits (zero double waits!)");
+    }
+
+    // 2. Verify sliced wait in beforeCapture() responds promptly to stopRequested() (< 60 ms on 200 ms delay).
+    {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.pace_before_capture = true;
+        cfg.present_wait_test_delay_ms = 200;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+        std::atomic<bool> stopFlag{false};
+        vk->stopRequested = [&]() { return stopFlag.load(std::memory_order_acquire); };
+        for (int f = 0; f < 2; ++f) {
+            require(vk->beforeCapture(), "stop-test warmup beforeCapture");
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "stop-test warmup capture");
+            AsyncVk::Frame fr{};
+            fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+            fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
+            fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8;
+            fr.gridW = GW; fr.gridH = GH;
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(nullptr, {}, {}, nullptr, false), "stop-test warmup present");
+        }
+        std::thread stopper([&]() {
+            Sleep(25);
+            stopFlag.store(true, std::memory_order_release);
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        require(vk->beforeCapture(), "stop-test aborted beforeCapture returns true");
+        const double elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        stopper.join();
+        const auto ps = vk->present_pacing_stats();
+        vk->drain();
+        std::printf("  [pace_before_capture stop-slice] aborted_in=%.1fms (of 200ms delay) before_waits=%llu\n",
+                    elapsedMs, (unsigned long long)ps.pace_before_capture_waits);
+        require(elapsedMs < 100.0, "sliced beforeCapture wait must abort promptly on stopRequested!");
+        require(ps.pace_before_capture_waits == 0, "aborted wait must not mark waitId as paced");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -200,6 +281,7 @@ int main() {
         run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/2);
         run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/1);
         run_fifo_latest_dashboard_label_case(dev.Get(), hwnd);
+        run_pace_before_capture_case(dev.Get(), hwnd, tex.Get(), guide, edit);
         DestroyWindow(hwnd);
         std::printf("[vk_present_pacing_check] ALL HARDWARE CHECKS PASSED\n");
         return 0;

@@ -224,6 +224,10 @@ struct ApexRenderer final : AsyncVk {
     uint64_t lastRealPresentId = 0;
     uint64_t prevRealPresentId = 0;
     uint64_t lastWaitPresentId = 0;
+    uint64_t lastPacedWaitId = 0;
+    uint64_t paceBeforeCaptureWaits = 0;
+    uint64_t paceBeforeCaptureSkippedInPresent = 0;
+    double lastBeforeCaptureWaitMs = 0.0;
     hexen::vk_flow_steps::Engine flowStepsEngine;
     bool flowStepsActive = false;
     bool flowCatchupActive = false;
@@ -2426,6 +2430,13 @@ struct ApexRenderer final : AsyncVk {
         sc.presentMode = activePresentMode;
         sc.clipped = VK_TRUE;
         vk_check(vkCreateSwapchainKHR(dev, &sc, nullptr, &swapchain), "vkCreateSwapchainKHR");
+        // Reset present-ID pacing trackers cleanly on swapchain creation/rebuild (r35 Step 5).
+        presentId = 0;
+        lastRealPresentId = 0;
+        prevRealPresentId = 0;
+        lastWaitPresentId = 0;
+        lastPacedWaitId = 0;
+        lastBeforeCaptureWaitMs = 0.0;
 
         uint32_t scCount = 0;
         vkGetSwapchainImagesKHR(dev, swapchain, &scCount, nullptr);
@@ -3013,10 +3024,118 @@ struct ApexRenderer final : AsyncVk {
         if (dll) FreeLibrary(dll);
     }
 
+    // r35 Step 5: Responsive sliced FIFO present wait (10 ms slices up to 250 ms total),
+    // checking stopRequested() between slices so stop/resize never block. Shared by both
+    // beforeCapture() (when --vk-pace-before-capture is enabled) and present().
+    VkResult waitPresentIdSliced(uint64_t waitId, uint64_t depth, int drawSlotForFence,
+                                 bool& didWait, bool& aborted, double& outWaitMs) {
+        didWait = false;
+        aborted = false;
+        outWaitMs = 0.0;
+        if (waitId == 0u) return VK_SUCCESS;
+        const bool useWait2 = (caps.present_wait2 && pWaitForPresent2);
+        const bool useWait1 = (!useWait2 && caps.present_wait && pWaitForPresent);
+        int fenceSlot = -1;
+        if (!useWait2 && !useWait1) {
+            if (realPresentsCompleted < depth) return VK_SUCCESS;
+            const int targetSlot = (depth == 1u) ? lastDrawnSlot : prevDrawnSlot;
+            if (targetSlot < 0 || targetSlot >= 3 || targetSlot == drawSlotForFence || !slots[targetSlot].drawFence) {
+                return VK_SUCCESS;
+            }
+            fenceSlot = targetSlot;
+        }
+
+        const double tw0 = nowMs();
+        constexpr double kBudgetMs = 250.0;
+        constexpr uint64_t kSliceNs = 10000000ull; // 10 ms slices
+        VkResult wr = VK_SUCCESS;
+        for (;;) {
+            if (stopRequested && stopRequested()) {
+                aborted = true;
+                return VK_SUCCESS;
+            }
+            const double elapsed = nowMs() - tw0;
+            const double remMs = kBudgetMs - elapsed;
+            const uint64_t sliceNs = (remMs <= 0.0)
+                ? 0ull
+                : std::min<uint64_t>(kSliceNs, uint64_t(std::ceil(remMs * 1000000.0)));
+            if (useWait2) {
+                VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, sliceNs};
+                wr = pWaitForPresent2(dev, swapchain, &pw);
+                didWait = true;
+            } else if (useWait1) {
+                wr = pWaitForPresent(dev, swapchain, waitId, sliceNs);
+                didWait = true;
+            } else {
+                wr = vkWaitForFences(dev, 1, &slots[fenceSlot].drawFence, VK_TRUE, sliceNs);
+                didWait = true;
+            }
+            if (wr == VK_SUCCESS) {
+                if (fenceSlot >= 0) harvestTimestamps(fenceSlot);
+                break;
+            }
+            if (wr != VK_TIMEOUT) {
+                break;
+            }
+            if ((nowMs() - tw0) >= kBudgetMs) {
+                break;
+            }
+        }
+        if (didWait && wr == VK_SUCCESS && cfg.present_wait_test_delay_ms > 0) {
+            const double delayEnd = nowMs() + double(cfg.present_wait_test_delay_ms);
+            while (nowMs() < delayEnd) {
+                if (stopRequested && stopRequested()) {
+                    aborted = true;
+                    return VK_SUCCESS;
+                }
+                const double left = delayEnd - nowMs();
+                if (left <= 0.0) break;
+                Sleep(DWORD(std::min<double>(10.0, std::ceil(left))));
+            }
+        }
+        if (didWait) {
+            lastWaitPresentId = waitId;
+            if (fenceSlot >= 0) ++presentFenceFallbackWaits;
+            ++presentWaitCalls;
+            if (wr == VK_TIMEOUT) ++presentWaitTimeouts;
+            outWaitMs = std::max(0.0, nowMs() - tw0);
+            pushRingSample(presentWaitSamples, presentWaitWriteIdx, outWaitMs);
+            if (outWaitMs > presentWaitMaxMs) presentWaitMaxMs = outWaitMs;
+            if (outWaitMs > 5.0) ++presentWaitOver5Ms;
+            if (outWaitMs > 40.0) ++presentWaitOver40Ms;
+        }
+        return wr;
+    }
+
     // AsyncVk interface
     bool beforeCapture() override {
         pollDx12SlotsNonBlocking();
         if (dev) retireLeases(false, -1, SIZE_MAX, false);
+        if (cfg.pace_before_capture &&
+            activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR &&
+            cfg.present_wait_depth > 0 && dev && swapchain) {
+            const uint64_t depth = uint64_t(cfg.present_wait_depth);
+            const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
+            if (waitId > 0u && waitId != lastPacedWaitId) {
+                bool didWait = false;
+                bool aborted = false;
+                double waitMs = 0.0;
+                const VkResult wr = waitPresentIdSliced(waitId, depth, /*drawSlotForFence=*/-1,
+                                                        didWait, aborted, waitMs);
+                if (wr == VK_ERROR_DEVICE_LOST) {
+                    throw std::runtime_error("vkWaitForPresent(beforeCapture) failed (VK_ERROR_DEVICE_LOST)");
+                }
+                if (wr == VK_ERROR_OUT_OF_DATE_KHR || wr == VK_ERROR_SURFACE_LOST_KHR) {
+                    return false;
+                }
+                if (aborted) return true;
+                if (didWait) {
+                    lastPacedWaitId = waitId;
+                    lastBeforeCaptureWaitMs = waitMs;
+                    ++paceBeforeCaptureWaits;
+                }
+            }
+        }
         return true;
     }
 
@@ -3993,55 +4112,34 @@ struct ApexRenderer final : AsyncVk {
         // so pacing against presentId - (depth - 1) would collapse depth=2 to depth=1 or block
         // a real frame on an optional fill at depth=1. Tracking real present IDs keeps depth
         // semantics exact whether fills are active or not.
-        // When neither VK_KHR_present_wait2 nor VK_KHR_present_wait is supported, fall back to
-        // waiting on the real drawFence from `depth` real frames ago.
+        // r35 Step 5: If beforeCapture() ALREADY waited on this exact waitId, never wait again!
         if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && cfg.present_wait_depth > 0) {
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
             const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
             if (waitId > 0u) {
-                VkResult wr = VK_SUCCESS;
-                bool didWait = false;
-                const double tw0 = nowMs();
-                if (caps.present_wait2 && pWaitForPresent2) {
-                    VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, 250000000};
-                    wr = pWaitForPresent2(dev, swapchain, &pw);
-                    didWait = true;
-                    lastWaitPresentId = waitId;
-                } else if (caps.present_wait && pWaitForPresent) {
-                    wr = pWaitForPresent(dev, swapchain, waitId, 250000000);
-                    didWait = true;
-                    lastWaitPresentId = waitId;
-                } else if (realPresentsCompleted >= depth) {
-                    const int targetSlot = (depth == 1u) ? lastDrawnSlot : prevDrawnSlot;
-                    if (targetSlot >= 0 && targetSlot < 3 && targetSlot != drawSlot && slots[targetSlot].drawFence) {
-                        wr = vkWaitForFences(dev, 1, &slots[targetSlot].drawFence, VK_TRUE, 250000000ull);
-                        didWait = true;
-                        ++presentFenceFallbackWaits;
-                        lastWaitPresentId = waitId;
-                        if (wr == VK_SUCCESS) harvestTimestamps(targetSlot);
-                    }
-                }
-                if (didWait) {
-                    didPresentWait = true;
-                    if (cfg.present_wait_test_delay_ms > 0) {
-                        Sleep(DWORD(cfg.present_wait_test_delay_ms));
-                    }
-                    ++presentWaitCalls;
-                    if (wr == VK_TIMEOUT) ++presentWaitTimeouts;
-                    thisPresentWaitMs = std::max(0.0, nowMs() - tw0);
-                    pushRingSample(presentWaitSamples, presentWaitWriteIdx, thisPresentWaitMs);
-                    if (thisPresentWaitMs > presentWaitMaxMs) presentWaitMaxMs = thisPresentWaitMs;
-                    if (thisPresentWaitMs > 5.0) ++presentWaitOver5Ms;
-                    if (thisPresentWaitMs > 40.0) ++presentWaitOver40Ms;
+                if (waitId == lastPacedWaitId) {
+                    ++paceBeforeCaptureSkippedInPresent;
+                    thisPresentWaitMs = lastBeforeCaptureWaitMs;
                     lastPresentWaits.present_wait_ms = thisPresentWaitMs;
-                }
-                if (wr == VK_ERROR_DEVICE_LOST) {
-                    hasPendingDraw = false;
-                    pendingDrawSlot = -1;
-                    throw std::runtime_error("vkWaitForPresent failed (VK_ERROR_DEVICE_LOST)");
-                }
-                if (wr == VK_ERROR_OUT_OF_DATE_KHR || wr == VK_ERROR_SURFACE_LOST_KHR) {
-                    return abortPresent();
+                    lastBeforeCaptureWaitMs = 0.0;
+                } else {
+                    bool didWait = false;
+                    bool aborted = false;
+                    const VkResult wr = waitPresentIdSliced(waitId, depth, drawSlot,
+                                                            didWait, aborted, thisPresentWaitMs);
+                    if (didWait) {
+                        didPresentWait = true;
+                        lastPacedWaitId = waitId;
+                        lastPresentWaits.present_wait_ms = thisPresentWaitMs;
+                    }
+                    if (wr == VK_ERROR_DEVICE_LOST) {
+                        hasPendingDraw = false;
+                        pendingDrawSlot = -1;
+                        throw std::runtime_error("vkWaitForPresent failed (VK_ERROR_DEVICE_LOST)");
+                    }
+                    if (aborted || wr == VK_ERROR_OUT_OF_DATE_KHR || wr == VK_ERROR_SURFACE_LOST_KHR) {
+                        return abortPresent();
+                    }
                 }
             }
         }
@@ -4877,6 +4975,9 @@ struct ApexRenderer final : AsyncVk {
         ps.using_fence_fallback = (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) &&
                                   (cfg.present_wait_depth > 0) &&
                                   !caps.present_wait2 && !caps.present_wait;
+        ps.pace_before_capture = cfg.pace_before_capture;
+        ps.pace_before_capture_waits = paceBeforeCaptureWaits;
+        ps.pace_before_capture_skipped_in_present = paceBeforeCaptureSkippedInPresent;
         return ps;
     }
 
@@ -4968,6 +5069,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.high_priority = trial.high;
     cfg.use_fifo_latest = (trial.vkPresentMode == 0);
     cfg.present_wait_depth = (trial.vkPresentMode == 1) ? 0 : (trial.vkPresentMode == 3 ? 1 : 2);
+    cfg.pace_before_capture = trial.paceBeforeCapture;
     cfg.use_host_image_copy = true;
     cfg.skip_ready_sem = true;
     cfg.enable_flow_steps = trial.flowSteps || trial.flowCatchup || trial.vkFramewarp;

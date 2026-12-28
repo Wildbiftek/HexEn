@@ -903,6 +903,8 @@ def main() -> int:
                     help="Vulkan Sync swapchain present pacing mode (default: fifo_wait2)")
     ap.add_argument("--vk-hide-present-wait", action="store_true",
                     help="Test switch: hide VK_KHR_present_wait/2 to exercise fence-paced FIFO fallback")
+    ap.add_argument("--vk-pace-before-capture", action=argparse.BooleanOptionalAction, default=None,
+                    help="r35 Step 5 experiment: run Vulkan Async FIFO pace wait before draining WGC pool (default: off)")
     ap.add_argument("--vk-dx12-input", choices=["off", "auto", "on"], default=None,
                     help="Windows DX12 Node-1 compute proxy bridge into Vulkan draw (off|auto|on; default: auto on Windows, off for Pure Vulkan)")
     ap.add_argument("--vk-dx12-readback", choices=["copy", "direct"], default=None,
@@ -1411,6 +1413,10 @@ def main() -> int:
         cmd += ["--vk-sync-present-mode", args.vk_sync_present_mode]
     if args.vk_hide_present_wait:
         cmd.append("--vk-hide-present-wait")
+    if args.vk_pace_before_capture is True:
+        cmd.append("--vk-pace-before-capture")
+    elif args.vk_pace_before_capture is False:
+        cmd.append("--no-vk-pace-before-capture")
     if args.vk_dx12_input is not None:
         cmd += ["--vk-dx12-input", args.vk_dx12_input]
     if args.vk_dx12_readback is not None:

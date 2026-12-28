@@ -3527,6 +3527,7 @@ struct OverlayState {
     std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
+    std::atomic<bool> vk_pace_before_capture{false}; // r35 Step 5: Async-only FIFO pace wait before capture (default OFF)
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
@@ -7777,6 +7778,9 @@ struct SessionTelemetry {
     bool vk_dx12_service_backed_off = false;
     std::string vk_actual_present_mode;
     AsyncVk::PresentPacingStats vk_present_pacing{};
+    uint64_t vk_pace_before_newer_frame = 0;
+    uint64_t vk_pace_before_same_frame = 0;
+    uint64_t vk_pace_before_no_frame = 0;
     struct PresentJoinSample {
         int64_t present_qpc = 0;
         double age_at_present_start_ms = -1.0;
@@ -8092,6 +8096,9 @@ struct SessionTelemetry {
         last_join_real_ok_s = -1.0;
         vk_actual_present_mode.clear();
         vk_present_pacing = {};
+        vk_pace_before_newer_frame = 0;
+        vk_pace_before_same_frame = 0;
+        vk_pace_before_no_frame = 0;
         if (active) {
             game_intervals.reserve(90000);
             presents.reserve(90000);
@@ -8548,6 +8555,12 @@ struct SessionTelemetry {
                 {"dx12_wait_over_40ms", vk_present_pacing.dx12_wait_over_40ms},
                 {"present_call_ms_p50", vk_present_pacing.present_call_ms_p50},
                 {"present_call_ms_p95", vk_present_pacing.present_call_ms_p95},
+                {"pace_before_capture", vk_present_pacing.pace_before_capture},
+                {"pace_before_capture_waits", vk_present_pacing.pace_before_capture_waits},
+                {"pace_before_capture_skipped_in_present", vk_present_pacing.pace_before_capture_skipped_in_present},
+                {"pace_before_capture_newer_frame", vk_pace_before_newer_frame},
+                {"pace_before_capture_same_frame", vk_pace_before_same_frame},
+                {"pace_before_capture_no_frame", vk_pace_before_no_frame},
             }},
             {"present_join", [&]() -> Json {
                 Json rows = Json::array();
@@ -12408,24 +12421,33 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     wgc.signal->closed.load()) continue;
                             }
 #ifdef HEXEN_ASYNC_VK
-                            if(vk && vk->trial.pre && st.vk_active && st.enabled && !st.sync_mode) {
-                                // No frame has been dequeued for this iteration. The
-                                // input observer can feed Hexagon throughout the wait.
-                                if(!vk->beforeCapture()) {
+                            bool vk_did_pace_before_capture = false;
+                            double vk_wgc_latest_before_pace = 0.0;
+                            if (vk && (vk->trial.pre || vk->trial.paceBeforeCapture) &&
+                                st.vk_active && st.enabled && !st.sync_mode) {
+                                // No WGC surface is held here. Wait in responsive slices so stop/resize
+                                // stay immediate, then re-check target, generation, and capture state.
+                                vk_wgc_latest_before_pace = wgc.signal ? wgc.signal->latest.load(std::memory_order_relaxed) : 0.0;
+                                const uint64_t pace_before_cnt = vk->present_pacing_stats().pace_before_capture_waits;
+                                if (!vk->beforeCapture()) {
                                     pending_next.clear();
                                     overlap_tracker.reset();
                                     gpu.reset();
                                     vk.reset();
                                     vk_slip.reset();
-                                    st.vk_active=false;
+                                    st.vk_active = false;
                                     st.set_vk_active_present_mode("");
-                                    st.dcomp_ready=false;
-                                    PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
+                                    st.dcomp_ready = false;
+                                    PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                                     pipe.flush();
                                     continue;
                                 }
-                                if(gen!=st.target_generation.load() || !st.should_capture ||
-                                   !st.enabled || wgc.signal->closed.load()) continue;
+                                vk_did_pace_before_capture =
+                                    (vk->present_pacing_stats().pace_before_capture_waits > pace_before_cnt);
+                                if (gen != st.target_generation.load() || !st.should_capture ||
+                                    !st.enabled || st.stop.load() || !wgc.signal || wgc.signal->closed.load()) {
+                                    continue;
+                                }
                             }
 #endif
                             size_t dropped = 0;
@@ -12443,6 +12465,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ? &rel_ts : nullptr,
                                 (sess_enabled || (st.framewarp_supported && st.framewarp_enabled) || st.sync_cadence)
                                 ? &captured_source_ms : nullptr);
+#ifdef HEXEN_ASYNC_VK
+                            if (vk_did_pace_before_capture && sess_enabled) {
+                                const double latest_after = wgc.signal ? wgc.signal->latest.load(std::memory_order_relaxed) : 0.0;
+                                if (!frame) {
+                                    ++sess_tel.vk_pace_before_no_frame;
+                                } else if (dropped > 0 || (vk_wgc_latest_before_pace > 0.0 && latest_after > vk_wgc_latest_before_pace)) {
+                                    ++sess_tel.vk_pace_before_newer_frame;
+                                } else {
+                                    ++sess_tel.vk_pace_before_same_frame;
+                                }
+                            }
+#endif
                             if (st.capture_clock) {
                                 drain_end=now_ms();
                                 const double after=wgc.signal->latest.load();
@@ -13194,6 +13228,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             : st.vk_async_present_mode.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkHidePresentWait =
                                             st.vk_hide_present_wait.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.paceBeforeCapture =
+                                            (!want_vk_sync) && st.vk_pace_before_capture.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -25216,6 +25252,7 @@ int wmain(int argc, wchar_t** argv) {
     int vk_async_present_mode = 2;
     int vk_sync_present_mode = 2;
     bool vk_hide_present_wait = false;
+    bool vk_pace_before_capture = false;
     bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -25590,6 +25627,8 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-sync-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1");
             }
             else if (arg == L"--vk-hide-present-wait") vk_hide_present_wait = true;
+            else if (arg == L"--vk-pace-before-capture") vk_pace_before_capture = true;
+            else if (arg == L"--no-vk-pace-before-capture") vk_pace_before_capture = false;
             else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
             else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
@@ -26693,6 +26732,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_async_present_mode.store(vk_async_present_mode);
         st.vk_sync_present_mode.store(vk_sync_present_mode);
         st.vk_hide_present_wait.store(vk_hide_present_wait);
+        st.vk_pace_before_capture.store(vk_pace_before_capture);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);

@@ -48,6 +48,7 @@ struct AsyncVk {
         uint64_t dx12AsyncDrawWaitMs = 4;
         int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
         bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
+        bool paceBeforeCapture = false; // r35 Step 5: Async-only pace wait before WGC drain (default OFF)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -272,6 +273,9 @@ struct AsyncVk {
         double present_call_ms_p50 = 0.0;
         double present_call_ms_p95 = 0.0;
         bool using_fence_fallback = false;
+        bool pace_before_capture = false;
+        uint64_t pace_before_capture_waits = 0;
+        uint64_t pace_before_capture_skipped_in_present = 0;
     };
     struct LastPresentWaitTimes {
         double dx12_wait_ms = 0.0;

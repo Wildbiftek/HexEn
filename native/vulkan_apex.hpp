@@ -84,6 +84,7 @@ struct Config {
     bool high_priority = false;     // Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME; --vk-high)
     bool use_fifo_latest = false;   // Opt-in VK_PRESENT_MODE_FIFO_LATEST_READY_KHR (default FIFO + present_wait2 depth 2)
     int present_wait_depth = 2;     // When FIFO: 0=no wait, 1=wait(presentId), 2=wait(presentId-1) (DX12 pq=2 parity)
+    bool pace_before_capture = false; // r35 Step 5: Async-only FIFO pace wait before draining WGC pool (default OFF)
     bool use_host_image_copy = true;// vkCopyMemoryToImage direct tiled guide/edit upload
     bool skip_ready_sem = true;     // Skip redundant WDDM external semaphore wait when fence is signaled
     bool wide_refine = false;       // +/-8 residual motion search instead of +/-4
