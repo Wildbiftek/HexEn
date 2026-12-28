@@ -83,6 +83,7 @@ struct Config {
     bool enable_flow_steps = false;   // Step 4: Vulkan QCOM v1 R8 short-step motion engine (off by default)
     bool enable_flow_catchup = false; // Step 5: Measured +-2 catch-up search using 0..2 short steps (off by default)
     bool base_tier = false;           // Step 6: Imitate Snapdragon X1-85 Vulkan 1.3 + QCOM ip1 base tier (off by default)
+    bool disable_calibrated_timestamps = false; // Test switch: force observed-fence draw timing fallback
     bool enable_framewarp = false;    // Option B: Zero-history Vulkan Slipstream Framewarp (off by default)
     hexen::vk_input::Mode dx12_input_mode = hexen::vk_input::Mode::Off; // Step 4: DX12 compute proxy -> Vulkan draw (off by default)
     hexen::vk_input::ReadbackPath dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;

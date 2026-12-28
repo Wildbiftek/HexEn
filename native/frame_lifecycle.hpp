@@ -55,9 +55,11 @@ struct Record {
     double draw_submit_ms = 0.0;    // Overlay draw command buffer submitted
     double present_return_ms = 0.0; // Swapchain Present / vkQueuePresentKHR returned
 
-    // Calibrated GPU execution durations (ms, < 0.0 = unavailable).
+    // Calibrated GPU execution durations and draw queue timing (ms, < 0.0 = unavailable).
     double gpu_proxy_ms = -1.0;
     double gpu_draw_ms = -1.0;
+    double gpu_draw_queue_wait_ms = -1.0;
+    double gpu_draw_service_ms = -1.0;
 
     static double span_ms(double a, double b) {
         return (a > 0.0 && b >= a) ? (b - a) : -1.0;
@@ -131,6 +133,8 @@ struct Summary {
     StageStats npu_exec;
     StageStats post_npu_to_draw;
     StageStats draw_gpu;
+    StageStats draw_queue_wait;
+    StageStats draw_service;
     StageStats present_call;
     StageStats worker_wall;
     StageStats total_age;
@@ -178,7 +182,7 @@ public:
     Summary summarize(bool include_real = true, bool include_fills = false) const {
         Summary out{};
         out.clock_uncertainty_ms = clock_uncertainty_ms;
-        std::vector<double> cap_w, prx_w, prx_g, prx_q, pck, nw, ne, post, drw_g, prs, wrk, tot;
+        std::vector<double> cap_w, prx_w, prx_g, prx_q, pck, nw, ne, post, drw_g, drw_qw, drw_svc, prs, wrk, tot;
         for (const auto& r : records_) {
             ++out.total_records;
             if (r.is_fill) ++out.fill_records;
@@ -198,6 +202,8 @@ public:
             add(ne, r.npu_exec_ms());
             add(post, r.post_npu_to_draw_ms());
             add(drw_g, r.gpu_draw_ms);
+            add(drw_qw, r.gpu_draw_queue_wait_ms);
+            add(drw_svc, r.gpu_draw_service_ms);
             add(prs, r.present_call_ms());
             add(wrk, r.worker_wall_ms());
             add(tot, r.total_age_ms());
@@ -211,6 +217,8 @@ public:
         out.npu_exec = StageStats::from_samples(std::move(ne));
         out.post_npu_to_draw = StageStats::from_samples(std::move(post));
         out.draw_gpu = StageStats::from_samples(std::move(drw_g));
+        out.draw_queue_wait = StageStats::from_samples(std::move(drw_qw));
+        out.draw_service = StageStats::from_samples(std::move(drw_svc));
         out.present_call = StageStats::from_samples(std::move(prs));
         out.worker_wall = StageStats::from_samples(std::move(wrk));
         out.total_age = StageStats::from_samples(std::move(tot));

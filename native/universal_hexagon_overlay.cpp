@@ -8590,6 +8590,8 @@ struct SessionTelemetry {
                         {"npu_exec_ms", stage_j(sm.npu_exec)},
                         {"post_npu_to_draw_ms", stage_j(sm.post_npu_to_draw)},
                         {"draw_gpu_ms", stage_j(sm.draw_gpu)},
+                        {"draw_queue_wait_ms", stage_j(sm.draw_queue_wait)},
+                        {"draw_service_ms", stage_j(sm.draw_service)},
                         {"present_call_ms", stage_j(sm.present_call)},
                         {"worker_wall_ms", stage_j(sm.worker_wall)},
                         {"total_age_ms", stage_j(sm.total_age)},
@@ -15311,6 +15313,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (pg > 0.0) lr.gpu_proxy_ms = pg;
                                 const double dg = vk->last_real_draw_gpu_ms();
                                 if (dg > 0.0) lr.gpu_draw_ms = dg;
+                                const double dqw = vk->last_draw_queue_wait_ms();
+                                if (dqw >= 0.0) lr.gpu_draw_queue_wait_ms = dqw;
+                                const double dsvc = vk->last_draw_service_ms();
+                                if (dsvc > 0.0) lr.gpu_draw_service_ms = dsvc;
                             }
 #endif
                             sess_tel.lifecycle.push(lr);
@@ -16027,18 +16033,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             while (!vk->real_draw_done(cur_vk_slot)) {
                                                 if (now_ms() >= probe_until || wgc_preempted(1)) return;
                                             }
+                                            vk->poll_completed_timestamps();
+                                            const double cal_svc = vk->last_draw_service_ms();
                                             vk_slip.pacer.observe_real_gpu(
                                                 vk->last_real_draw_gpu_ms(),
-                                                std::max(0.0, now_ms() - vk_real_submit_t0));
+                                                (cal_svc > 0.0) ? cal_svc : std::max(0.0, now_ms() - vk_real_submit_t0));
                                             break;
                                         }
                                         case hexen::vk_slip::VkSlipPacer::Veto::Phase: {
                                             ++vfs.veto_phase;
                                             const int cur_vk_slot = gpu ? gpu->vk_slot : -1;
                                             if (vk->real_draw_done(cur_vk_slot)) {
+                                                vk->poll_completed_timestamps();
+                                                const double cal_svc = vk->last_draw_service_ms();
                                                 vk_slip.pacer.observe_real_gpu(
                                                     vk->last_real_draw_gpu_ms(),
-                                                    std::max(0.0, now_ms() - vk_real_submit_t0));
+                                                    (cal_svc > 0.0) ? cal_svc : std::max(0.0, now_ms() - vk_real_submit_t0));
                                             }
                                             break;
                                         }
@@ -16073,7 +16083,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     if (wgc_preempted(1)) return;
                                 }
-                                const double real_service = std::max(0.0, now_ms() - vk_real_submit_t0);
+                                vk->poll_completed_timestamps();
+                                const double cal_svc = vk->last_draw_service_ms();
+                                const double real_service = (cal_svc > 0.0)
+                                    ? cal_svc : std::max(0.0, now_ms() - vk_real_submit_t0);
                                 vk_slip.pacer.observe_real_gpu(vk->last_real_draw_gpu_ms(), real_service);
                                 if (sess_enabled && vfs.real_service_ms.size() < 20000) {
                                     vfs.real_service_ms.push_back(real_service);
@@ -16887,6 +16900,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (pg > 0.0) slr.gpu_proxy_ms = pg;
                                 const double dg = vk->last_real_draw_gpu_ms();
                                 if (dg > 0.0) slr.gpu_draw_ms = dg;
+                                const double dqw = vk->last_draw_queue_wait_ms();
+                                if (dqw >= 0.0) slr.gpu_draw_queue_wait_ms = dqw;
+                                const double dsvc = vk->last_draw_service_ms();
+                                if (dsvc > 0.0) slr.gpu_draw_service_ms = dsvc;
                             }
 #endif
                             sess_tel.lifecycle.push(slr);

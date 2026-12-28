@@ -47,6 +47,8 @@ int main() {
             r.present_return_ms = r.draw_submit_ms + 0.8;
             r.gpu_proxy_ms      = 0.25;
             r.gpu_draw_ms       = 1.10;
+            r.gpu_draw_queue_wait_ms = 0.40;
+            r.gpu_draw_service_ms    = 1.50;
             log.push(r);
         }
         // Add 2 fill records to verify separate real vs fill filtering.
@@ -77,6 +79,8 @@ int main() {
         assert(real.npu_wait.count == 20 && near(real.npu_wait.p50, 0.2));
         assert(real.npu_exec.count == 20 && near(real.npu_exec.p50, 9.0));
         assert(real.post_npu_to_draw.count == 20 && near(real.post_npu_to_draw.p50, 0.4));
+        assert(real.draw_queue_wait.count == 20 && near(real.draw_queue_wait.p50, 0.40));
+        assert(real.draw_service.count == 20 && near(real.draw_service.p50, 1.50));
         assert(real.present_call.count == 20 && near(real.present_call.p50, 0.8));
         assert(real.total_age.count == 20 && near(real.total_age.p50, 12.3) && near(real.total_age.max, 52.3));
 

@@ -228,6 +228,9 @@ struct AsyncVk {
     virtual double last_proxy_service_ms() const { return 0.0; }
     virtual double last_proxy_gpu_ms() const { return 0.0; }
     virtual double last_draw_service_ms() const { return 0.0; }
+    virtual double last_draw_queue_wait_ms() const { return -1.0; }
+    virtual bool draw_timing_calibrated() const { return false; }
+    virtual void poll_completed_timestamps() {}
     virtual const char* active_present_mode_name() const { return "unknown"; }
     virtual int64_t last_present_start_qpc() const { return 0; }
     virtual double last_present_start_wall_ms() const { return 0.0; }
