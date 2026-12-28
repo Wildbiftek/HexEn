@@ -188,6 +188,120 @@ void test_min_dwell_prevents_flapping_and_exits_fast() {
     check(exited_at > entered_at && (exited_at - entered_at) < 2000.0, "Returns to Tier 0 within 2 s after load removed");
 }
 
+void test_cryengine_jitter_no_tier2_flapping() {
+    // Reproduce KCD II CryEngine Async: heavy Node-0 wait (~15 ms), median frame interval 25 ms (40 FPS)
+    // mixed with periodic 66.7 ms spikes (~34 FPS average) over 30 s. Must stay strictly in Tier 1
+    // with ZERO Tier-2 flaps!
+    hexen::vk_contention::Policy pol;
+    double t_ms = 1000.0;
+    const double pattern_dt[] = {25.0, 25.0, 25.0, 25.0, 25.0, 66.7, 25.0, 25.0, 16.7, 50.0};
+    for (int i = 0; i < 1000; ++i) {
+        const double dt = pattern_dt[i % 10];
+        pol.observe(18.0, 2.2, false, 1000.0 / dt, t_ms);
+        t_ms += dt;
+    }
+    check(pol.tier() == hexen::vk_contention::Tier::OffloadLift, "CryEngine ~34 FPS jitter stays in Tier 1");
+    check(pol.stats().frames_tier2 == 0, "CryEngine ~34 FPS jitter must produce zero Tier-2 frames");
+    check(pol.stats().transitions_up == 1 && pol.stats().transitions_down == 0,
+          "CryEngine jitter must have 1 clean Tier-0->1 entry and 0 flaps");
+
+    // Even when FPS genuinely oscillates across [32, 46] every 1.5 s, the 5 s Tier-2 FPS dwell
+    // bounds transitions tightly instead of flapping 20x/30s.
+    hexen::vk_contention::Policy pol2;
+    double t2 = 1000.0;
+    for (int i = 0; i < 1000; ++i) {
+        const bool fast = ((i / 60) % 2) == 0;
+        const double fps = fast ? 46.0 : 31.0;
+        pol2.observe(18.0, 2.2, false, fps, t2);
+        t2 += 1000.0 / fps;
+    }
+    check(pol2.stats().transitions_up + pol2.stats().transitions_down <= 6,
+          "5 s Tier-2 FPS dwell limits rapid cross-boundary oscillation");
+}
+
+void test_dx12_service_backoff() {
+    // 1. Clair Obscur profile: service ~1.6 ms, ~1.2% miss rate over 1000 frames -> ZERO backoffs!
+    {
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
+        double t = 1000.0;
+        for (int i = 0; i < 1000; ++i) {
+            ++sub;
+            ++svc_n;
+            if (i % 80 == 79) ++lfb; // 1.25% late fallback
+            const bool backed = bo.observe(sub, lfb, busy, svc_n, 1.6, t);
+            check(!backed, "Clair Obscur (1.6 ms, 1.25% miss) must NEVER trigger DX12 backoff");
+            t += 40.0;
+        }
+        check(bo.total_backoffs() == 0, "Zero backoffs on healthy Clair Obscur profile");
+    }
+
+    // 2. KCD II slow-service profile (14 ms service, 10% miss rate): triggers within ~60 frames,
+    //    holds for 45 s, doubles to 90 s on failed re-probe, and resets immediately on Tier-0 load clear.
+    {
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
+        double t = 1000.0;
+        int triggered_at = -1;
+        for (int i = 0; i < 100; ++i) {
+            ++sub;
+            ++svc_n;
+            if (i % 10 == 0) ++lfb;
+            if (bo.observe(sub, lfb, busy, svc_n, 14.0, t)) {
+                triggered_at = i;
+                break;
+            }
+            t += 30.0;
+        }
+        check(triggered_at >= 47 && triggered_at <= 60, "KCD II slow profile triggers within ~1.5-1.8 s");
+        check(bo.total_backoffs() == 1 && bo.is_backed_off(t + 44000.0), "Stays backed off for full 45 s");
+        check(!bo.is_backed_off(t + 46000.0), "Re-probe opens after 45 s");
+
+        // Re-probe fails again -> exponential backoff to 90 s
+        t += 46000.0;
+        bool second_tripped = false;
+        for (int i = 0; i < 80; ++i) {
+            ++sub;
+            ++svc_n;
+            if (i % 10 == 0) ++lfb;
+            if (bo.observe(sub, lfb, busy, svc_n, 12.0, t)) {
+                second_tripped = true;
+                break;
+            }
+            t += 30.0;
+        }
+        check(second_tripped && bo.total_backoffs() == 2, "Second failed re-probe backs off");
+        check(bo.is_backed_off(t + 88000.0) && !bo.is_backed_off(t + 91000.0), "Second backoff doubles to 90 s");
+
+        // Load cleared (Tier 0) immediately clears backoff so next heavy scene gets a fresh probe!
+        bo.on_load_cleared();
+        check(!bo.is_backed_off(t + 1000.0) && bo.consecutive_backoffs() == 0,
+              "on_load_cleared() clears backoff and escalation immediately");
+    }
+
+    // 3. High miss rate alone (fast 3.5 ms service, but 12% busy+late misses) also triggers backoff.
+    {
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
+        double t = 1000.0;
+        bool tripped = false;
+        for (int i = 0; i < 80; ++i) {
+            if (i % 8 == 0) {
+                ++busy;
+            } else {
+                ++sub;
+                ++svc_n;
+            }
+            if (bo.observe(sub, lfb, busy, svc_n, 3.5, t)) {
+                tripped = true;
+                break;
+            }
+            t += 30.0;
+        }
+        check(tripped && bo.total_backoffs() == 1, "High miss rate (12.5%) triggers backoff even with 3.5 ms service");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -197,6 +311,8 @@ int main() {
     test_static_single_submit_and_invalid_samples();
     test_fps_tier2_gate_and_unloaded_60hz();
     test_min_dwell_prevents_flapping_and_exits_fast();
+    test_cryengine_jitter_no_tier2_flapping();
+    test_dx12_service_backoff();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }

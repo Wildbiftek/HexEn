@@ -7761,6 +7761,8 @@ struct SessionTelemetry {
     hexen::vk_contention::Stats vk_cont_stats{};
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
+    uint64_t vk_dx12_service_backoffs = 0;
+    bool vk_dx12_service_backed_off = false;
     std::string vk_actual_present_mode;
     AsyncVk::PresentPacingStats vk_present_pacing{};
     struct PresentJoinSample {
@@ -8466,6 +8468,8 @@ struct SessionTelemetry {
                 {"service_samples", vk_dx12_input_stats.service_samples},
                 {"auto_on_transitions", vk_dx12_input_stats.auto_on_transitions},
                 {"auto_off_transitions", vk_dx12_input_stats.auto_off_transitions},
+                {"service_backoffs", vk_dx12_service_backoffs},
+                {"service_backed_off", vk_dx12_service_backed_off},
                 {"last_gpu_ms", vk_dx12_input_stats.last_gpu_ms},
                 {"last_service_ms", vk_dx12_input_stats.last_service_ms},
                 {"service_ms_p50", vk_dx12_input_stats.service_ms_p50},
@@ -10478,6 +10482,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     ~VkSlipState() { if (timer) CloseHandle(timer); }
                 } vk_slip;
                 hexen::vk_contention::Policy vk_cont_policy;
+                hexen::vk_contention::Dx12ServiceBackoff vk_dx12_backoff;
                 double vk_cont_prev_src_ms = 0.0;
                 st.dx12_active=false;
                 st.hybrid_blocker=nullptr;
@@ -13167,6 +13172,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             hexen::vk_contention::Config ccfg{};
                                             ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
                                             vk_cont_policy.configure(ccfg);
+                                            vk_dx12_backoff.reset();
                                             vk_cont_prev_src_ms = 0.0;
                                         }
 #endif
@@ -13753,19 +13759,39 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const double gpu_est = (using_dx_in || was_single)
                                             ? vk->last_real_draw_gpu_ms()
                                             : (0.20 + vk->last_ion_lift_gpu_ms());
+                                        const double t_pol_now = now_ms();
                                         const auto dec = (svc > 0.0)
-                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps, now_ms())
+                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps, t_pol_now)
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
                                         const bool adapt_on = st.vk_adaptive_contention.load(std::memory_order_relaxed);
-                                        // Step 4: at >= 40 FPS under heavy load, Tier-2 single-submit beat DX12 input
-                                        // 4/4 rounds on both DispFPS (+1.45%) and rival 3D throughput (+1.88%) at
-                                        // identical fresh/s and age95 (avoiding duplicate proxy work). Let auto yield
-                                        // to single-submit at >= 40 FPS while staying on DX12 input at < 40 FPS (Tier 1)!
+                                        hexen::vk_input::Stats dx_st_snap{};
+                                        bool have_dx_st_snap = false;
+                                        if (dx_in_mode == hexen::vk_input::Mode::Auto) {
+                                            if (dec.tier == hexen::vk_contention::Tier::Light) {
+                                                vk_dx12_backoff.on_load_cleared();
+                                            } else if (using_dx_in) {
+                                                dx_st_snap = vk->dx12_input_stats();
+                                                have_dx_st_snap = true;
+                                                vk_dx12_backoff.observe(
+                                                    dx_st_snap.submits, dx_st_snap.late_draw_fallbacks,
+                                                    dx_st_snap.busy_skips, dx_st_snap.service_samples,
+                                                    dx_st_snap.last_service_ms, t_pol_now);
+                                            }
+                                        }
+                                        const bool dx12_svc_backed_off =
+                                            (dx_in_mode == hexen::vk_input::Mode::Auto) &&
+                                            vk_dx12_backoff.is_backed_off(t_pol_now);
+                                        // Step 4 + Step 7b/c: at >= 42 FPS under heavy load, Tier-2 single-submit
+                                        // beats DX12 input; and if Async DX12 compute is heavily contended
+                                        // (rolling service p50 >= 7.5 ms or draw miss rate >= 8%, e.g. CryEngine
+                                        // KCD II at 22 W GPU), step aside cleanly to Pure Vulkan instead of
+                                        // losing ~7% game FPS.
                                         const bool prefer_single_submit = adapt_on && dec.use_single_submit;
                                         const bool want_dx_in = (dx_in_mode == hexen::vk_input::Mode::On) ||
                                             (dx_in_mode == hexen::vk_input::Mode::Auto &&
                                              dec.tier >= hexen::vk_contention::Tier::OffloadLift &&
-                                             !prefer_single_submit);
+                                             !prefer_single_submit &&
+                                             !dx12_svc_backed_off);
                                         if (dx_in_mode != hexen::vk_input::Mode::Off) {
                                             vk->set_dx12_input_active(want_dx_in);
                                         }
@@ -13774,8 +13800,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         // single-submit, timing, and ION lift behave as plain Vulkan!
                                         const bool dx_in_running = vk->dx12_input_active();
                                         if (dx_in_mode != hexen::vk_input::Mode::Off) {
-                                            sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
+                                            sess_tel.vk_dx12_input_stats =
+                                                (have_dx_st_snap && dx_in_running == using_dx_in)
+                                                    ? dx_st_snap
+                                                    : vk->dx12_input_stats();
                                             sess_tel.vk_dx12_input_active = dx_in_running;
+                                            sess_tel.vk_dx12_service_backoffs = vk_dx12_backoff.total_backoffs();
+                                            sess_tel.vk_dx12_service_backed_off = dx12_svc_backed_off;
                                         }
                                         if (adapt_on) {
                                             vk->set_dynamic_single_submit(dec.use_single_submit && !dx_in_running);

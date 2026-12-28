@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace hexen::vk_contention {
 
@@ -40,9 +41,10 @@ struct Config {
     int enter_streak = 6;
     int exit_streak = 20;
     double min_dwell_ms = 500.0; // Prevent flapping faster than 2 Hz when now_ms is supplied
-    double tier2_min_fps = 40.0;
-    double tier2_exit_fps = 36.0;
-    double fps_ewma_alpha = 0.20;
+    double tier2_fps_dwell_ms = 5000.0; // Prevent Tier-1 <-> Tier-2 flapping on games hovering near 40 FPS
+    double tier2_min_fps = 42.0; // Require sustained >= 42 FPS to yield Tier-1 DX12 input to Tier-2 single-submit
+    double tier2_exit_fps = 34.0; // Wide 8 FPS hysteresis deadband [34..42] prevents CryEngine-style boundary chatter
+    double fps_ewma_alpha = 0.10; // ~10-frame harmonic interval EWMA resists 25/67 ms frame-time jitter
     bool allow_dynamic_single_submit = true;
 };
 
@@ -93,6 +95,7 @@ public:
         down_streak_ = 0;
         low_fps_streak_ = 0;
         last_transition_ms_ = -1e9;
+        last_tier2_transition_ms_ = -1e9;
     }
 
     void reset_all() {
@@ -144,6 +147,8 @@ public:
         const int exit_n = std::max(1, cfg_.exit_streak);
         const bool dwell_ok = (now_ms < 0.0) || (cfg_.min_dwell_ms <= 0.0) ||
                               ((now_ms - last_transition_ms_) >= cfg_.min_dwell_ms);
+        const bool tier2_dwell_ok = (now_ms < 0.0) || (cfg_.tier2_fps_dwell_ms <= 0.0) ||
+                                    ((now_ms - last_tier2_transition_ms_) >= cfg_.tier2_fps_dwell_ms);
         const double cur_fps = ewma_fps();
         const bool fps_allows_tier2 = !dt_initialized_ || (cur_fps >= cfg_.tier2_min_fps);
         const bool fps_below_exit = dt_initialized_ && (cur_fps < cfg_.tier2_exit_fps);
@@ -157,6 +162,7 @@ public:
                     if (cfg_.allow_dynamic_single_submit && ewma_ >= cfg_.tier2_enter_wait_ms) {
                         if (fps_allows_tier2) {
                             tier_ = Tier::SingleSubmitAndOffload;
+                            if (now_ms >= 0.0) last_tier2_transition_ms_ = now_ms;
                         } else {
                             tier_ = Tier::OffloadLift;
                             ++stats_.tier2_fps_blocked;
@@ -177,11 +183,14 @@ public:
                 if (fps_allows_tier2) {
                     down_streak_ = 0;
                     ++up_streak_;
-                    if (up_streak_ >= enter_n && dwell_ok) {
+                    if (up_streak_ >= enter_n && dwell_ok && tier2_dwell_ok) {
                         tier_ = Tier::SingleSubmitAndOffload;
                         up_streak_ = 0;
                         ++stats_.transitions_up;
-                        if (now_ms >= 0.0) last_transition_ms_ = now_ms;
+                        if (now_ms >= 0.0) {
+                            last_transition_ms_ = now_ms;
+                            last_tier2_transition_ms_ = now_ms;
+                        }
                     }
                 } else {
                     up_streak_ = 0;
@@ -206,12 +215,15 @@ public:
             if (fps_below_exit) {
                 down_streak_ = 0;
                 ++low_fps_streak_;
-                if (low_fps_streak_ >= enter_n && dwell_ok) {
+                if (low_fps_streak_ >= enter_n && dwell_ok && tier2_dwell_ok) {
                     tier_ = Tier::OffloadLift;
                     low_fps_streak_ = 0;
                     ++stats_.transitions_down;
                     ++stats_.tier2_fps_blocked;
-                    if (now_ms >= 0.0) last_transition_ms_ = now_ms;
+                    if (now_ms >= 0.0) {
+                        last_transition_ms_ = now_ms;
+                        last_tier2_transition_ms_ = now_ms;
+                    }
                 }
             } else if (ewma_ <= cfg_.tier2_exit_wait_ms) {
                 low_fps_streak_ = 0;
@@ -220,7 +232,10 @@ public:
                     tier_ = (ewma_ <= cfg_.tier1_exit_wait_ms) ? Tier::Light : Tier::OffloadLift;
                     down_streak_ = 0;
                     ++stats_.transitions_down;
-                    if (now_ms >= 0.0) last_transition_ms_ = now_ms;
+                    if (now_ms >= 0.0) {
+                        last_transition_ms_ = now_ms;
+                        last_tier2_transition_ms_ = now_ms;
+                    }
                 }
             } else {
                 low_fps_streak_ = 0;
@@ -247,7 +262,193 @@ private:
     int down_streak_ = 0;
     int low_fps_streak_ = 0;
     double last_transition_ms_ = -1e9;
+    double last_tier2_transition_ms_ = -1e9;
     Stats stats_{};
+};
+
+// Async DX12-input self-backoff policy (platform-neutral, zero Windows/Vulkan types).
+// Protects games whose GPU workload heavily contends DX12 Node-1 compute (e.g. CryEngine / KCD II
+// at 22 W GPU, where DX12 compute service_ms_p50 hits 8-21 ms and draw miss rate hits 6-14%,
+// costing ~7% game FPS) while staying 100% active on fast DX12-input games (e.g. Clair Obscur,
+// where service_ms_p50 is 1.5-1.7 ms and miss rate is 0.4-1.3%).
+struct Dx12BackoffConfig {
+    int window_size = 48;                // Rolling frame window (~1.5 s at 33 FPS)
+    int min_window_frames = 48;          // Minimum frames probed before triggering backoff
+    int trigger_streak = 6;              // Consecutive over-limit observations required
+    double max_service_p50_ms = 7.5;     // Step aside if rolling DX12 service median >= 7.5 ms
+    double max_miss_rate = 0.08;         // Step aside if rolling (late_fb + busy) / attempts >= 8%
+    double initial_backoff_ms = 45000.0; // 45 s Pure Vulkan step-aside on first trigger
+    double max_backoff_ms = 120000.0;    // Exponential backoff cap (45 s -> 90 s -> 120 s)
+};
+
+class Dx12ServiceBackoff {
+public:
+    Dx12ServiceBackoff() = default;
+    explicit Dx12ServiceBackoff(const Dx12BackoffConfig& cfg) : cfg_(cfg) {}
+
+    void configure(const Dx12BackoffConfig& cfg) {
+        cfg_ = cfg;
+        reset();
+    }
+
+    void reset() {
+        clear_window();
+        prev_initialized_ = false;
+        prev_submits_ = 0;
+        prev_late_fb_ = 0;
+        prev_busy_ = 0;
+        prev_svc_samples_ = 0;
+        backed_off_until_ms_ = -1e9;
+        was_backed_off_ = false;
+        consecutive_backoffs_ = 0;
+        total_backoffs_ = 0;
+        last_p50_ms_ = 0.0;
+        last_miss_rate_ = 0.0;
+    }
+
+    // Call when GPU contention returns to Tier 0 (load removed / scene change) so the next
+    // heavy 3D scene gets an immediate fresh probe instead of waiting out a stale backoff.
+    void on_load_cleared() {
+        clear_window();
+        backed_off_until_ms_ = -1e9;
+        was_backed_off_ = false;
+        consecutive_backoffs_ = 0;
+    }
+
+    bool is_backed_off(double now_ms) const {
+        return now_ms < backed_off_until_ms_;
+    }
+
+    uint64_t total_backoffs() const { return total_backoffs_; }
+    int consecutive_backoffs() const { return consecutive_backoffs_; }
+    double last_window_p50_ms() const { return last_p50_ms_; }
+    double last_window_miss_rate() const { return last_miss_rate_; }
+
+    // Observe cumulative DX12 input producer counters once per Async frame while DX12 input is active.
+    // Returns true if backed off (caller should step aside to Pure Vulkan).
+    bool observe(uint64_t submits, uint64_t late_fb, uint64_t busy_skips,
+                 uint64_t svc_samples, double last_svc_ms, double now_ms) {
+        if (!prev_initialized_ || submits < prev_submits_ || late_fb < prev_late_fb_ ||
+            busy_skips < prev_busy_ || svc_samples < prev_svc_samples_) {
+            clear_window();
+            prev_initialized_ = true;
+            prev_submits_ = submits;
+            prev_late_fb_ = late_fb;
+            prev_busy_ = busy_skips;
+            prev_svc_samples_ = svc_samples;
+            return is_backed_off(now_ms);
+        }
+
+        const uint64_t d_sub = submits - prev_submits_;
+        const uint64_t d_lfb = late_fb - prev_late_fb_;
+        const uint64_t d_busy = busy_skips - prev_busy_;
+        const uint64_t d_svc = svc_samples - prev_svc_samples_;
+        prev_submits_ = submits;
+        prev_late_fb_ = late_fb;
+        prev_busy_ = busy_skips;
+        prev_svc_samples_ = svc_samples;
+
+        if (is_backed_off(now_ms)) {
+            was_backed_off_ = true;
+            return true;
+        }
+        if (was_backed_off_) {
+            // Backoff window just expired: start a clean re-probe window.
+            clear_window();
+            was_backed_off_ = false;
+        }
+
+        const size_t wcap = size_t(std::max(8, cfg_.window_size));
+        if (d_svc > 0 && std::isfinite(last_svc_ms) && last_svc_ms > 0.0 && last_svc_ms < 500.0) {
+            if (svc_ring_.size() < wcap) svc_ring_.push_back(last_svc_ms);
+            else svc_ring_[svc_write_ % wcap] = last_svc_ms;
+            ++svc_write_;
+        }
+
+        const uint64_t misses = d_lfb + d_busy;
+        const uint64_t attempts = std::max(d_sub + d_busy, misses);
+        const uint64_t cap_push = std::min<uint64_t>(attempts, uint64_t(wcap));
+        const uint64_t miss_push = std::min<uint64_t>(misses, cap_push);
+        for (uint64_t i = 0; i < cap_push; ++i) {
+            const uint8_t m = (i < miss_push) ? 1u : 0u;
+            if (miss_ring_.size() < wcap) {
+                miss_ring_.push_back(m);
+                miss_sum_ += m;
+            } else {
+                const size_t idx = miss_write_ % wcap;
+                miss_sum_ -= miss_ring_[idx];
+                miss_ring_[idx] = m;
+                miss_sum_ += m;
+            }
+            ++miss_write_;
+        }
+
+        const size_t min_w = size_t(std::max(4, cfg_.min_window_frames));
+        if (miss_ring_.size() < min_w) return false;
+
+        last_miss_rate_ = double(miss_sum_) / double(miss_ring_.size());
+        bool svc_over = false;
+        if (svc_ring_.size() >= (min_w / 2u)) {
+            std::vector<double> tmp = svc_ring_;
+            const size_t mid = tmp.size() / 2u;
+            std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+            last_p50_ms_ = tmp[mid];
+            svc_over = (last_p50_ms_ >= cfg_.max_service_p50_ms);
+        }
+        const bool miss_over = (last_miss_rate_ >= cfg_.max_miss_rate);
+
+        if (svc_over || miss_over) {
+            ++over_streak_;
+            if (over_streak_ >= std::max(1, cfg_.trigger_streak)) {
+                const double scale = std::pow(2.0, double(std::min(consecutive_backoffs_, 4)));
+                const double dur = std::min(cfg_.max_backoff_ms, cfg_.initial_backoff_ms * scale);
+                backed_off_until_ms_ = now_ms + dur;
+                was_backed_off_ = true;
+                ++consecutive_backoffs_;
+                ++total_backoffs_;
+                clear_window();
+                return true;
+            }
+        } else {
+            over_streak_ = 0;
+            // Clear backoff escalation once a full healthy window completes well below both limits.
+            if (miss_ring_.size() >= wcap &&
+                last_miss_rate_ < (cfg_.max_miss_rate * 0.5) &&
+                (svc_ring_.size() < (min_w / 2u) || last_p50_ms_ < (cfg_.max_service_p50_ms * 0.6))) {
+                consecutive_backoffs_ = 0;
+            }
+        }
+        return false;
+    }
+
+private:
+    void clear_window() {
+        svc_ring_.clear();
+        svc_write_ = 0;
+        miss_ring_.clear();
+        miss_write_ = 0;
+        miss_sum_ = 0;
+        over_streak_ = 0;
+    }
+
+    Dx12BackoffConfig cfg_{};
+    std::vector<double> svc_ring_;
+    size_t svc_write_ = 0;
+    std::vector<uint8_t> miss_ring_;
+    size_t miss_write_ = 0;
+    uint64_t miss_sum_ = 0;
+    int over_streak_ = 0;
+    bool prev_initialized_ = false;
+    uint64_t prev_submits_ = 0;
+    uint64_t prev_late_fb_ = 0;
+    uint64_t prev_busy_ = 0;
+    uint64_t prev_svc_samples_ = 0;
+    double backed_off_until_ms_ = -1e9;
+    bool was_backed_off_ = false;
+    int consecutive_backoffs_ = 0;
+    uint64_t total_backoffs_ = 0;
+    double last_p50_ms_ = 0.0;
+    double last_miss_rate_ = 0.0;
 };
 
 } // namespace hexen::vk_contention
