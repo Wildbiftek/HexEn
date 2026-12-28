@@ -158,6 +158,36 @@ void test_fps_tier2_gate_and_unloaded_60hz() {
     }
 }
 
+void test_min_dwell_prevents_flapping_and_exits_fast() {
+    hexen::vk_contention::Policy pol;
+    double t_ms = 1000.0;
+    const double dt = 16.6667; // 60 FPS
+    // Enter Tier 1 cleanly under sustained contention (~5 ms wait)
+    for (int i = 0; i < 12; ++i) {
+        pol.observe(6.5, 1.5, false, 60.0, t_ms);
+        t_ms += dt;
+    }
+    check(pol.tier() == hexen::vk_contention::Tier::OffloadLift, "Enters Tier 1");
+    const double entered_at = t_ms;
+    // Immediately drop to idle: dwell (500 ms) must prevent exiting before 500 ms!
+    for (int i = 0; i < 22; ++i) { // ~366 ms < 500 ms dwell
+        pol.observe(1.8, 1.5, false, 60.0, t_ms);
+        t_ms += dt;
+    }
+    check(pol.tier() == hexen::vk_contention::Tier::OffloadLift, "Minimum 500 ms dwell prevents premature exit flap");
+    // Continue idle past 500 ms dwell -> must exit cleanly well under 2000 ms!
+    double exited_at = -1.0;
+    for (int i = 0; i < 60; ++i) {
+        pol.observe(1.8, 1.5, false, 60.0, t_ms);
+        if (pol.tier() == hexen::vk_contention::Tier::Light) {
+            exited_at = t_ms;
+            break;
+        }
+        t_ms += dt;
+    }
+    check(exited_at > entered_at && (exited_at - entered_at) < 2000.0, "Returns to Tier 0 within 2 s after load removed");
+}
+
 } // namespace
 
 int main() {
@@ -166,6 +196,7 @@ int main() {
     test_two_tier_ramp_and_hysteresis_recovery();
     test_static_single_submit_and_invalid_samples();
     test_fps_tier2_gate_and_unloaded_60hz();
+    test_min_dwell_prevents_flapping_and_exits_fast();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }

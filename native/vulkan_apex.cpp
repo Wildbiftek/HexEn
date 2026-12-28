@@ -311,6 +311,30 @@ struct ApexRenderer final : AsyncVk {
     bool dynamicSingleSubmit = false;
     std::unique_ptr<hexen::vk_input::InputProducer> inputProducer;
     bool dx12InputActive = false;
+    std::atomic<bool> dx12DisabledFatal{false};
+    double dx12CooldownUntilMs = 0.0;
+    uint64_t dx12Fallbacks = 0;
+    uint64_t dx12CooldownSkips = 0;
+    uint64_t dx12TimeoutsExtra = 0;
+    uint64_t dx12SubmitAttemptCount = 0;
+    bool dx12FaultInjectedOnce = false;
+
+    void tripDx12Cooldown(bool fatal) {
+        ++dx12Fallbacks;
+        if (fatal) {
+            dx12DisabledFatal.store(true, std::memory_order_release);
+            dx12InputActive = false;
+        } else {
+            dx12CooldownUntilMs = nowMs() + std::max(500.0, cfg.dx12_cooldown_ms);
+        }
+    }
+
+    bool shouldInjectDx12Fault(hexen::vk_input::FaultInject kind) {
+        if (cfg.dx12_fault_inject != kind || dx12FaultInjectedOnce) return false;
+        if (dx12SubmitAttemptCount < uint64_t(cfg.dx12_fault_after_frames)) return false;
+        dx12FaultInjectedOnce = true;
+        return true;
+    }
 
     // Direct zero-copy WGC D3D11 -> Vulkan import cache & lease retirement (eliminates 41.5 MiB
     // Node-0 CopySubresourceRegion on live Window WGC HDR/SDR surfaces; falls back cleanly to
@@ -369,8 +393,9 @@ struct ApexRenderer final : AsyncVk {
         bool compactNeedsCopyFromUma = false;
         double drawSubmitWallMs = 0.0;
         uint64_t drawSubmitHostTick = 0;
-        ImageObj compactImg; // GMEM tile heap when single_submit, UBWC device_local when split_submit
-        ImageObj flowImg;    // Always GMEM tile heap when tile_memory_heap active!
+        ImageObj compactImg;     // Pure Vulkan compact proxy (always UBWC / GMEM tile-eligible!)
+        ImageObj compactHostImg; // Dedicated host-upload target only when DX12 input producer is active
+        ImageObj flowImg;        // Always GMEM tile heap when tile_memory_heap active!
         ImageObj guideImg;   // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
         ImageObj editImg;    // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
         BufferObj umaProxy;  // Host-cached UMA or VK_EXT_external_memory_host zero-copy ION proxy output!
@@ -383,6 +408,7 @@ struct ApexRenderer final : AsyncVk {
         VkSemaphore imageAvail = VK_NULL_HANDLE;
         uint64_t proxyTicket = 0;
         double proxySubmitWallMs = 0.0;
+        uint64_t proxySubmitHostTick = 0;
         uint64_t stepTicket = 0;
         uint32_t stepRingSlot = 0;
         uint32_t stepTileCount = 0;
@@ -933,9 +959,14 @@ struct ApexRenderer final : AsyncVk {
                                     (!needFillFence || vkGetFenceStatus(dev, fillFence) == VK_SUCCESS));
             bool proxyDone = all;
             if (!proxyDone) {
-                if (front.dx12Ticket > 0 && inputProducer) {
+                if (front.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
                     hexen::vk_input::ProducedSlot ps{};
-                    proxyDone = inputProducer->poll(front.slot, front.dx12Ticket, ps);
+                    try {
+                        proxyDone = inputProducer->poll(front.slot, front.dx12Ticket, ps);
+                    } catch (...) {
+                        tripDx12Cooldown(true);
+                        proxyDone = true;
+                    }
                 } else if (front.proxyTicket > 0) {
                     uint64_t val = 0;
                     proxyDone = (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) == VK_SUCCESS && val >= front.proxyTicket);
@@ -979,10 +1010,14 @@ struct ApexRenderer final : AsyncVk {
                     harvestFillTimestamps();
                     fillSlot = -1;
                 }
-                if (!proxyDone && front.dx12Ticket > 0 && inputProducer) {
+                if (!proxyDone && front.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
                     hexen::vk_input::ProducedSlot ps{};
-                    if (!inputProducer->wait(front.slot, front.dx12Ticket, 2000, ps)) {
-                        throw std::runtime_error("WGC lease DX12 proxy wait timed out");
+                    try {
+                        if (!inputProducer->wait(front.slot, front.dx12Ticket, std::max<uint64_t>(200ull, cfg.dx12_wait_timeout_ms * 4ull), ps)) {
+                            tripDx12Cooldown(false);
+                        }
+                    } catch (...) {
+                        tripDx12Cooldown(true);
                     }
                 } else if (!proxyDone && front.proxyTicket > 0) {
                     uint64_t pt = front.proxyTicket;
@@ -1202,6 +1237,12 @@ struct ApexRenderer final : AsyncVk {
                 if (proxyMs > 0.0 && proxyMs < 200.0) {
                     lastProxyGpuMs.store(proxyMs, std::memory_order_relaxed);
                 }
+                if (drawClock.valid() && s.proxySubmitHostTick != 0ull) {
+                    const auto pt = drawClock.compute_submit_timing(s.proxySubmitHostTick, pts[0], pts[1]);
+                    if (pt.valid) {
+                        lastProxyServiceMs.store(pt.service_ms, std::memory_order_relaxed);
+                    }
+                }
             }
             if (s.hasIonLiftTs) {
                 uint64_t its[2]{};
@@ -1246,6 +1287,7 @@ struct ApexRenderer final : AsyncVk {
         s.hasTimestamps = false;
         s.hasProxyTs = false;
         s.hasStepTs = false;
+        s.proxySubmitHostTick = 0ull;
         s.drawSubmitHostTick = 0ull;
         s.drawSubmitWallMs = 0.0;
     }
@@ -1414,23 +1456,24 @@ struct ApexRenderer final : AsyncVk {
         if (includeProxy) {
             recordProxyInto(cmd, slotIdx, s, f, gfxFamily);
         } else if (s.compactNeedsCopyFromUma) {
+            ImageObj& dstCompact = (s.dx12ProducedProxy && s.compactHostImg.image) ? s.compactHostImg : s.compactImg;
             VkImageMemoryBarrier2 preCopy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             preCopy.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
             preCopy.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
             preCopy.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            preCopy.oldLayout = s.compactImg.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            preCopy.oldLayout = dstCompact.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
             preCopy.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            preCopy.image = s.compactImg.image;
+            preCopy.image = dstCompact.image;
             preCopy.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VkDependencyInfo preDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             preDep.imageMemoryBarrierCount = 1; preDep.pImageMemoryBarriers = &preCopy;
             vkCmdPipelineBarrier2(cmd, &preDep);
-            s.compactImg.initialized = true;
+            dstCompact.initialized = true;
 
             VkBufferImageCopy creg{};
             creg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             creg.imageExtent = {compactW, compactH, 1};
-            vkCmdCopyBufferToImage(cmd, s.umaProxy.buf, s.compactImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &creg);
+            vkCmdCopyBufferToImage(cmd, s.umaProxy.buf, dstCompact.image, VK_IMAGE_LAYOUT_GENERAL, 1, &creg);
 
             VkMemoryBarrier2 postC{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             postC.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -1542,7 +1585,8 @@ struct ApexRenderer final : AsyncVk {
             fdep.imageMemoryBarrierCount = 1; fdep.pImageMemoryBarriers = &fb;
             vkCmdPipelineBarrier2(cmd, &fdep);
 
-            VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkImageView activeCmpView = (s.dx12ProducedProxy && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
+            VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
@@ -1631,7 +1675,8 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkImageView activeCmpView = (s.dx12ProducedProxy && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
+        VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo dFov{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
         VkWriteDescriptorSet dw[6]{
@@ -2538,29 +2583,44 @@ struct ApexRenderer final : AsyncVk {
         }
 
         // 10. Allocate 3 ring slots (strictly respecting queueSubmitBoundary=0 for GMEM tile heap!)
-        // When --vk-framewarp or --vk-dx12-input is enabled, keep compactImg in persistent DEVICE_LOCAL so
-        // host copy / midpoint fill can access it without violating GMEM queueSubmitBoundary.
+        // Keep s.compactImg 100% UBWC & GMEM-eligible even in --vk-dx12-input auto mode (zero cost
+        // while inactive!). Allocate a tiny separate s.compactHostImg for host-uploaded DX12 frames.
         const bool wantDx12Input = (cfg.dx12_input_mode != hexen::vk_input::Mode::Off);
 #ifdef _WIN32
         if (wantDx12Input) {
-            inputProducer = hexen::vk_input::make_dx12_input_producer(
-                d3d12Dev.Get(), captureFenceD3D.Get(), compactW, compactH, cfg.dx12_readback);
-            dx12InputActive = (cfg.dx12_input_mode == hexen::vk_input::Mode::On) && bool(inputProducer);
+            // Auto mode strictly uses CopyReadback (DirectCpuVisible cost 6-8% game FPS in r32).
+            const auto effReadback = (cfg.dx12_input_mode == hexen::vk_input::Mode::Auto)
+                ? hexen::vk_input::ReadbackPath::CopyReadback
+                : cfg.dx12_readback;
+            try {
+                if (cfg.dx12_fault_inject == hexen::vk_input::FaultInject::Init) {
+                    throw std::runtime_error("[vk-dx12-input] injected init failure");
+                }
+                inputProducer = hexen::vk_input::make_dx12_input_producer(
+                    d3d12Dev.Get(), captureFenceD3D.Get(), compactW, compactH, effReadback);
+                dx12InputActive = (cfg.dx12_input_mode == hexen::vk_input::Mode::On) && bool(inputProducer);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[vk-apex] DX12 input producer init failed (%s); continuing with Pure Vulkan proxy\n", e.what());
+                inputProducer.reset();
+                dx12InputActive = false;
+                dx12DisabledFatal.store(true, std::memory_order_release);
+                ++dx12Fallbacks;
+            }
         }
 #endif
-        const bool compactTileAllowed = !wantDx12Input && !cfg.enable_framewarp && cfg.compact_in_tile_memory &&
+        const bool alwaysDx12 = (cfg.dx12_input_mode == hexen::vk_input::Mode::On) && bool(inputProducer);
+        const bool compactTileAllowed = !alwaysDx12 && !cfg.enable_framewarp && cfg.compact_in_tile_memory &&
                                         (tileMem != VK_NULL_HANDLE) &&
                                         (cfg.single_submit || caps.qcom_tile_submit_boundary);
         const bool flowTileAllowed = !cfg.enable_framewarp && (tileMem != VK_NULL_HANDLE);
         const VkImageUsageFlags gridUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
             ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        const VkImageUsageFlags compactUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-            (wantDx12Input
-                ? ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                : 0u);
-        const bool compactUbwc = !(wantDx12Input && caps.host_image_copy && cfg.use_host_image_copy);
+        const VkImageUsageFlags compactUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        const VkImageUsageFlags compactHostUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+            ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        const bool compactHostUbwc = !(caps.host_image_copy && cfg.use_host_image_copy);
         const VkBufferUsageFlags umaUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            ((wantDx12Input && !(caps.host_image_copy && cfg.use_host_image_copy)) ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
+            ((bool(inputProducer) && !(caps.host_image_copy && cfg.use_host_image_copy)) ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
         const VkDeviceSize umaBytes = VkDeviceSize(compactW) * VkDeviceSize(compactH) * 8u;
 
         for (auto& s : slots) {
@@ -2569,7 +2629,11 @@ struct ApexRenderer final : AsyncVk {
             VkDeviceSize tileOff = 0;
             s.compactImg = makeImage(compactW, compactH, VK_FORMAT_R16G16B16A16_SFLOAT,
                                      compactUsage,
-                                     compactTileAllowed, &tileOff, compactUbwc);
+                                     compactTileAllowed, &tileOff, true);
+            if (inputProducer) {
+                s.compactHostImg = makeImage(compactW, compactH, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                             compactHostUsage, false, nullptr, compactHostUbwc);
+            }
             s.flowImg = makeImage(flowW, flowH, VK_FORMAT_R16G16B16A16_SFLOAT,
                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                   flowTileAllowed, &tileOff, false);
@@ -2704,6 +2768,7 @@ struct ApexRenderer final : AsyncVk {
                 if (s.leaseRelease) s.leaseRelease();
                 destroyImage(s.srcImg);
                 destroyImage(s.compactImg);
+                destroyImage(s.compactHostImg);
                 destroyImage(s.flowImg);
                 destroyImage(s.guideImg);
                 destroyImage(s.editImg);
@@ -2803,9 +2868,9 @@ struct ApexRenderer final : AsyncVk {
                 harvestFillTimestamps();
                 fillSlot = -1;
             }
-            if (it->dx12Ticket > 0 && inputProducer) {
+            if (it->dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
                 hexen::vk_input::ProducedSlot ps{};
-                (void)inputProducer->wait(slotIdx, it->dx12Ticket, 2000, ps);
+                try { (void)inputProducer->wait(slotIdx, it->dx12Ticket, 200, ps); } catch (...) { tripDx12Cooldown(true); }
             } else if (it->proxyTicket > 0) {
                 uint64_t pt = it->proxyTicket;
                 VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
@@ -2816,9 +2881,9 @@ struct ApexRenderer final : AsyncVk {
             if (fn) fn();
             if (direct) ++direct->released;
         }
-        if (s.dx12ProducedProxy && s.dx12Ticket > 0 && inputProducer) {
+        if (s.dx12ProducedProxy && s.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
-            (void)inputProducer->wait(slotIdx, s.dx12Ticket, 500, ps);
+            try { (void)inputProducer->wait(slotIdx, s.dx12Ticket, 200, ps); } catch (...) { tripDx12Cooldown(true); }
         } else if (s.proxyTicket > 0) {
             uint64_t pt = s.proxyTicket;
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
@@ -2941,9 +3006,9 @@ struct ApexRenderer final : AsyncVk {
         // Specifically retire any remaining lease belonging to curSlot without disturbing other active slots.
         for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
             if (it->slot != curSlot) { ++it; continue; }
-            if (it->dx12Ticket > 0 && inputProducer) {
+            if (it->dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
                 hexen::vk_input::ProducedSlot ps{};
-                (void)inputProducer->wait(curSlot, it->dx12Ticket, 2000, ps);
+                try { (void)inputProducer->wait(curSlot, it->dx12Ticket, 200, ps); } catch (...) { tripDx12Cooldown(true); }
             } else if (it->proxyTicket > 0) {
                 uint64_t pt = it->proxyTicket;
                 VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
@@ -2990,41 +3055,59 @@ struct ApexRenderer final : AsyncVk {
         armedIonToken = {};
 
         // Step 4: Optional DX12 Async Compute (WDDM Node 1) input producer (--vk-dx12-input auto|on).
-        // Pure Vulkan path below runs completely unchanged when dx12InputActive is false (default).
-        if (dx12InputActive && inputProducer && s.activeD3d12Src) {
-            hexen::vk_input::FrameDesc fdesc{};
-            fdesc.width = int(width);
-            fdesc.height = int(height);
-            fdesc.originX = s.originX;
-            fdesc.originY = s.originY;
-            fdesc.grid1W = int(grid1W);
-            fdesc.grid1H = int(grid1H);
-            fdesc.grid2W = int(grid2W);
-            fdesc.grid2H = int(grid2H);
-            fdesc.hdr = cfg.hdr;
-            fdesc.white = inputWhite;
-            fdesc.useAreaBox = (caps.qcom_box_filter && cfg.use_qcom_box);
-            fdesc.foveateArea = cfg.foveate_area;
-            fdesc.fovea = foveaState;
-            fdesc.captureFenceValue = captureSeq;
-            fdesc.skipWaitIfSignaled = cfg.dx12_skip_capture_wait;
-            uint64_t dxTicket = 0;
-            bool waitSkipped = false;
-            if (inputProducer->submit(curSlot, s.activeD3d12Src, fdesc, dxTicket, waitSkipped)) {
-                s.dx12ProducedProxy = true;
-                s.dx12Ticket = dxTicket;
-                s.proxyTicket = 0;
-                s.proxyRecorded = true;
-                s.proxySubmitWallMs = nowMs();
-                s.ionSlot = -1;
-                s.ionToken = {};
-                s.hasIonLiftTs = false;
-                s.stepTicket = 0;
-                s.stepProduced = false;
-                s.hasStepTs = false;
-                if (waitSkipped && direct) ++direct->semSkipped;
-                if (direct) ++direct->proxyEarly;
-                return curSlot;
+        // Pure Vulkan path below runs completely unchanged when dx12InputActive is false (default)
+        // or when DX12 producer is in cooldown / failed (seamless per-frame fallback).
+        if (dx12InputActive && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire) && s.activeD3d12Src) {
+            const double nowSubmitMs = nowMs();
+            if (nowSubmitMs < dx12CooldownUntilMs) {
+                ++dx12CooldownSkips;
+            } else {
+                ++dx12SubmitAttemptCount;
+                hexen::vk_input::FrameDesc fdesc{};
+                fdesc.width = int(width);
+                fdesc.height = int(height);
+                fdesc.originX = s.originX;
+                fdesc.originY = s.originY;
+                fdesc.grid1W = int(grid1W);
+                fdesc.grid1H = int(grid1H);
+                fdesc.grid2W = int(grid2W);
+                fdesc.grid2H = int(grid2H);
+                fdesc.hdr = cfg.hdr;
+                fdesc.white = inputWhite;
+                fdesc.useAreaBox = (caps.qcom_box_filter && cfg.use_qcom_box);
+                fdesc.foveateArea = cfg.foveate_area;
+                fdesc.fovea = foveaState;
+                fdesc.captureFenceValue = captureSeq;
+                fdesc.skipWaitIfSignaled = cfg.dx12_skip_capture_wait;
+                uint64_t dxTicket = 0;
+                bool waitSkipped = false;
+                bool submitted = false;
+                try {
+                    if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
+                        throw std::runtime_error("[vk-dx12-input] injected DX12 device_lost on submit");
+                    }
+                    submitted = inputProducer->submit(curSlot, s.activeD3d12Src, fdesc, dxTicket, waitSkipped);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[vk-apex] DX12 input submit fault (%s); falling back to Pure Vulkan\n", e.what());
+                    tripDx12Cooldown(true);
+                    submitted = false;
+                }
+                if (submitted) {
+                    s.dx12ProducedProxy = true;
+                    s.dx12Ticket = dxTicket;
+                    s.proxyTicket = 0;
+                    s.proxyRecorded = true;
+                    s.proxySubmitWallMs = nowSubmitMs;
+                    s.ionSlot = -1;
+                    s.ionToken = {};
+                    s.hasIonLiftTs = false;
+                    s.stepTicket = 0;
+                    s.stepProduced = false;
+                    s.hasStepTs = false;
+                    if (waitSkipped && direct) ++direct->semSkipped;
+                    if (direct) ++direct->proxyEarly;
+                    return curSlot;
+                }
             }
         }
         if (!dynamicSingleSubmit) {
@@ -3139,7 +3222,10 @@ struct ApexRenderer final : AsyncVk {
                 subs[1].signalSemaphoreInfoCount = 1;
                 subs[1].pSignalSemaphoreInfos = &stepSigInfo;
             }
-            s.proxySubmitWallMs = nowMs();
+            LARGE_INTEGER pQpc{};
+            QueryPerformanceCounter(&pQpc);
+            s.proxySubmitHostTick = uint64_t(pQpc.QuadPart);
+            s.proxySubmitWallMs = double(pQpc.QuadPart) * qpcMs;
             vk_check(vkQueueSubmit2(computeQueue, runStepBatch ? 2u : 1u, subs, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
             s.proxyRecorded = true;
             if (direct) ++direct->proxyEarly;
@@ -3150,11 +3236,16 @@ struct ApexRenderer final : AsyncVk {
     void* completed(int slotIdx) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
-        if (s.dx12ProducedProxy && inputProducer) {
+        if (s.dx12ProducedProxy && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
-            if (!inputProducer->poll(slotIdx, s.dx12Ticket, ps)) return nullptr;
-            s.dx12HostPtr = ps.host_rgba16f;
-            return ps.host_rgba16f;
+            try {
+                if (!inputProducer->poll(slotIdx, s.dx12Ticket, ps)) return nullptr;
+                s.dx12HostPtr = ps.host_rgba16f;
+                return ps.host_rgba16f;
+            } catch (...) {
+                tripDx12Cooldown(true);
+                return nullptr;
+            }
         }
         if (!s.proxyTicket) return nullptr;
         uint64_t val = 0;
@@ -3169,11 +3260,19 @@ struct ApexRenderer final : AsyncVk {
     void* await_proxy(int slotIdx, uint64_t timeout_ms = 500) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
-        if (s.dx12ProducedProxy && inputProducer) {
+        if (s.dx12ProducedProxy && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
-            if (!inputProducer->wait(slotIdx, s.dx12Ticket, timeout_ms, ps)) return nullptr;
-            s.dx12HostPtr = ps.host_rgba16f;
-            return ps.host_rgba16f;
+            try {
+                if (!inputProducer->wait(slotIdx, s.dx12Ticket, std::min<uint64_t>(timeout_ms, cfg.dx12_wait_timeout_ms), ps)) {
+                    tripDx12Cooldown(false);
+                    return nullptr;
+                }
+                s.dx12HostPtr = ps.host_rgba16f;
+                return ps.host_rgba16f;
+            } catch (...) {
+                tripDx12Cooldown(true);
+                return nullptr;
+            }
         }
         if (!s.proxyTicket) return nullptr;
         uint64_t val = 0;
@@ -3240,8 +3339,14 @@ struct ApexRenderer final : AsyncVk {
                         }
                         void* proxyPtr = nullptr;
                         if (isDx && inputProducer) {
+                            if (dx12DisabledFatal.load(std::memory_order_acquire)) continue;
                             hexen::vk_input::ProducedSlot ps{};
-                            if (!inputProducer->wait(slot, dxTick, 250, ps)) continue;
+                            try {
+                                if (!inputProducer->wait(slot, dxTick, std::max<uint64_t>(cfg.dx12_wait_timeout_ms, 50ull), ps)) continue;
+                            } catch (...) {
+                                dx12DisabledFatal.store(true, std::memory_order_release);
+                                continue;
+                            }
                             proxyPtr = ps.host_rgba16f;
                             if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
                                 lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
@@ -3252,7 +3357,7 @@ struct ApexRenderer final : AsyncVk {
                             if (wr == VK_TIMEOUT) continue;
                             vk_check(wr, "observer vkWaitSemaphores");
                         }
-                        if (slot >= 0 && slot < 3) {
+                        if (!isDx && !drawClock.valid() && slot >= 0 && slot < 3) {
                             const double subMs = slots[slot].proxySubmitWallMs;
                             if (subMs > 0.0) {
                                 const double svc = nowMs() - subMs;
@@ -3348,6 +3453,46 @@ struct ApexRenderer final : AsyncVk {
             }
         }
 
+        // Step 3: Wait for the DX12 input producer BEFORE vkAcquireNextImageKHR with a short bounded
+        // limit (40 ms default). On timeout or DX12 device loss, fall back inline to the Pure Vulkan
+        // proxy for THIS exact frame with cooldown — never throwing into Vulkan fault recovery!
+        hexen::vk_input::ProducedSlot dx12Ps{};
+        bool dx12Ready = false;
+        if (s.dx12ProducedProxy && inputProducer) {
+            bool waitOk = false;
+            bool fatalLoss = false;
+            if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
+                try {
+                    if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
+                        waitOk = false;
+                        ++dx12TimeoutsExtra;
+                    } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
+                        throw std::runtime_error("[vk-dx12-input] injected DX12 device_lost on wait");
+                    } else {
+                        waitOk = inputProducer->wait(drawSlot, s.dx12Ticket, cfg.dx12_wait_timeout_ms, dx12Ps) &&
+                                 dx12Ps.host_rgba16f != nullptr;
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[vk-apex] DX12 input wait fault (%s); falling back inline to Pure Vulkan\n", e.what());
+                    waitOk = false;
+                    fatalLoss = true;
+                }
+            }
+            if (waitOk) {
+                dx12Ready = true;
+                if (dx12Ps.gpu_exec_ms > 0.0 && dx12Ps.gpu_exec_ms < 200.0) {
+                    lastProxyGpuMs.store(dx12Ps.gpu_exec_ms, std::memory_order_relaxed);
+                }
+                s.dx12HostPtr = dx12Ps.host_rgba16f;
+            } else {
+                s.dx12ProducedProxy = false;
+                s.dx12Ticket = 0;
+                s.dx12HostPtr = nullptr;
+                s.proxyRecorded = false;
+                tripDx12Cooldown(fatalLoss);
+            }
+        }
+
         uint32_t imgIdx = 0;
         VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
         if (acq == VK_ERROR_DEVICE_LOST) {
@@ -3368,27 +3513,20 @@ struct ApexRenderer final : AsyncVk {
         s.uploadCpuMs = 0.0;
         bool hostGridsUpdated = false;
         bool dx12StepNeedUma = false;
-        if (s.dx12ProducedProxy && inputProducer) {
-            hexen::vk_input::ProducedSlot ps{};
-            if (!inputProducer->wait(drawSlot, s.dx12Ticket, 500, ps) || !ps.host_rgba16f) {
-                throw std::runtime_error("[vk-apex] DX12 compute input producer timed out before draw");
-            }
-            if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
-                lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
-            }
-            s.dx12HostPtr = ps.host_rgba16f;
+        if (dx12Ready && s.dx12ProducedProxy && dx12Ps.host_rgba16f) {
             const size_t compactBytes = size_t(compactW) * size_t(compactH) * 8u;
             const double tu0 = nowMs();
+            ImageObj& dstCompact = s.compactHostImg.image ? s.compactHostImg : s.compactImg;
             if (caps.host_image_copy && cfg.use_host_image_copy) {
-                uploadCompactHost(s.compactImg, ps.host_rgba16f);
+                uploadCompactHost(dstCompact, dx12Ps.host_rgba16f);
                 hostGridsUpdated = true;
                 if (flowStepsActive && s.umaProxy.mapped) {
-                    std::memcpy(s.umaProxy.mapped, ps.host_rgba16f, compactBytes);
+                    std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
                     flushHostWrites(s.umaProxy);
                     dx12StepNeedUma = true;
                 }
             } else if (s.umaProxy.mapped) {
-                std::memcpy(s.umaProxy.mapped, ps.host_rgba16f, compactBytes);
+                std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
                 flushHostWrites(s.umaProxy);
                 s.compactNeedsCopyFromUma = true;
                 dx12StepNeedUma = flowStepsActive;
@@ -3523,7 +3661,10 @@ struct ApexRenderer final : AsyncVk {
         LARGE_INTEGER subQpc{};
         QueryPerformanceCounter(&subQpc);
         const double subWallMs = double(subQpc.QuadPart) * qpcMs;
-        if (includeProxy) s.proxySubmitWallMs = subWallMs;
+        if (includeProxy) {
+            s.proxySubmitHostTick = uint64_t(subQpc.QuadPart);
+            s.proxySubmitWallMs = subWallMs;
+        }
         s.drawSubmitHostTick = uint64_t(subQpc.QuadPart);
         s.drawSubmitWallMs = subWallMs;
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
@@ -3884,7 +4025,8 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, s.compactImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkImageView activeCmpView = (s.dx12ProducedProxy && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
+        VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo dUbo{fillUbo.buf, 0, sizeof(WarpFill)};
         VkDescriptorBufferInfo dFov{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
@@ -4048,7 +4190,7 @@ struct ApexRenderer final : AsyncVk {
     }
 
     void set_dx12_input_active(bool enable) override {
-        if (!inputProducer) {
+        if (!inputProducer || dx12DisabledFatal.load(std::memory_order_acquire)) {
             dx12InputActive = false;
             return;
         }
@@ -4067,10 +4209,15 @@ struct ApexRenderer final : AsyncVk {
         dx12InputActive = enable;
     }
 
-    bool dx12_input_active() const override { return dx12InputActive && bool(inputProducer); }
+    bool dx12_input_active() const override {
+        return dx12InputActive && bool(inputProducer) && !dx12DisabledFatal.load(std::memory_order_acquire);
+    }
 
     hexen::vk_input::Stats dx12_input_stats() const override {
         hexen::vk_input::Stats st = inputProducer ? inputProducer->stats() : hexen::vk_input::Stats{};
+        st.timeouts += dx12TimeoutsExtra;
+        st.fallbacks += dx12Fallbacks;
+        st.cooldown_skips += dx12CooldownSkips;
         st.auto_on_transitions = autoOnTransitions;
         st.auto_off_transitions = autoOffTransitions;
         return st;
@@ -4120,6 +4267,8 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.dx12_input_mode = trial.dx12InputMode;
     cfg.dx12_readback = trial.dx12Readback;
     cfg.dx12_skip_capture_wait = trial.dx12SkipCaptureWait;
+    cfg.dx12_fault_inject = trial.dx12FaultInject;
+    cfg.dx12_fault_after_frames = trial.dx12FaultAfterFrames;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

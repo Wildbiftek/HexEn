@@ -39,6 +39,7 @@ struct Config {
     double tier2_exit_wait_ms = 3.2;
     int enter_streak = 6;
     int exit_streak = 20;
+    double min_dwell_ms = 500.0; // Prevent flapping faster than 2 Hz when now_ms is supplied
     double tier2_min_fps = 40.0;
     double tier2_exit_fps = 36.0;
     double fps_ewma_alpha = 0.20;
@@ -91,6 +92,7 @@ public:
         up_streak_ = 0;
         down_streak_ = 0;
         low_fps_streak_ = 0;
+        last_transition_ms_ = -1e9;
     }
 
     void reset_all() {
@@ -115,7 +117,8 @@ public:
     // arrivals (e.g. alternating 8.3 ms / 50 ms = 34.3 FPS) never overestimate FPS via Jensen's inequality.
     // Ignores non-finite, non-positive, or >500 ms outlier samples (e.g., suspend/resume).
     // Passing game_fps <= 0 leaves Tier-2 FPS gating unconstrained (for legacy/unit callers without FPS).
-    Decision observe(double service_ms, double gpu_exec_ms, bool static_single_submit = false, double game_fps = 0.0) {
+    Decision observe(double service_ms, double gpu_exec_ms, bool static_single_submit = false,
+                     double game_fps = 0.0, double now_ms = -1.0) {
         if (std::isfinite(game_fps) && game_fps >= 2.0 && game_fps <= 2000.0) {
             const double dt_ms = 1000.0 / game_fps;
             const double falpha = std::clamp(cfg_.fps_ewma_alpha, 0.05, 1.0);
@@ -139,6 +142,8 @@ public:
 
         const int enter_n = std::max(1, cfg_.enter_streak);
         const int exit_n = std::max(1, cfg_.exit_streak);
+        const bool dwell_ok = (now_ms < 0.0) || (cfg_.min_dwell_ms <= 0.0) ||
+                              ((now_ms - last_transition_ms_) >= cfg_.min_dwell_ms);
         const double cur_fps = ewma_fps();
         const bool fps_allows_tier2 = !dt_initialized_ || (cur_fps >= cfg_.tier2_min_fps);
         const bool fps_below_exit = dt_initialized_ && (cur_fps < cfg_.tier2_exit_fps);
@@ -148,7 +153,7 @@ public:
             low_fps_streak_ = 0;
             if (ewma_ >= cfg_.tier1_enter_wait_ms) {
                 ++up_streak_;
-                if (up_streak_ >= enter_n) {
+                if (up_streak_ >= enter_n && dwell_ok) {
                     if (cfg_.allow_dynamic_single_submit && ewma_ >= cfg_.tier2_enter_wait_ms) {
                         if (fps_allows_tier2) {
                             tier_ = Tier::SingleSubmitAndOffload;
@@ -161,6 +166,7 @@ public:
                     }
                     up_streak_ = 0;
                     ++stats_.transitions_up;
+                    if (now_ms >= 0.0) last_transition_ms_ = now_ms;
                 }
             } else {
                 up_streak_ = 0;
@@ -171,10 +177,11 @@ public:
                 if (fps_allows_tier2) {
                     down_streak_ = 0;
                     ++up_streak_;
-                    if (up_streak_ >= enter_n) {
+                    if (up_streak_ >= enter_n && dwell_ok) {
                         tier_ = Tier::SingleSubmitAndOffload;
                         up_streak_ = 0;
                         ++stats_.transitions_up;
+                        if (now_ms >= 0.0) last_transition_ms_ = now_ms;
                     }
                 } else {
                     up_streak_ = 0;
@@ -184,10 +191,11 @@ public:
             } else if (ewma_ <= cfg_.tier1_exit_wait_ms) {
                 up_streak_ = 0;
                 ++down_streak_;
-                if (down_streak_ >= exit_n) {
+                if (down_streak_ >= exit_n && dwell_ok) {
                     tier_ = Tier::Light;
                     down_streak_ = 0;
                     ++stats_.transitions_down;
+                    if (now_ms >= 0.0) last_transition_ms_ = now_ms;
                 }
             } else {
                 up_streak_ = 0;
@@ -198,19 +206,21 @@ public:
             if (fps_below_exit) {
                 down_streak_ = 0;
                 ++low_fps_streak_;
-                if (low_fps_streak_ >= enter_n) {
+                if (low_fps_streak_ >= enter_n && dwell_ok) {
                     tier_ = Tier::OffloadLift;
                     low_fps_streak_ = 0;
                     ++stats_.transitions_down;
                     ++stats_.tier2_fps_blocked;
+                    if (now_ms >= 0.0) last_transition_ms_ = now_ms;
                 }
             } else if (ewma_ <= cfg_.tier2_exit_wait_ms) {
                 low_fps_streak_ = 0;
                 ++down_streak_;
-                if (down_streak_ >= exit_n) {
+                if (down_streak_ >= exit_n && dwell_ok) {
                     tier_ = (ewma_ <= cfg_.tier1_exit_wait_ms) ? Tier::Light : Tier::OffloadLift;
                     down_streak_ = 0;
                     ++stats_.transitions_down;
+                    if (now_ms >= 0.0) last_transition_ms_ = now_ms;
                 }
             } else {
                 low_fps_streak_ = 0;
@@ -236,6 +246,7 @@ private:
     int up_streak_ = 0;
     int down_streak_ = 0;
     int low_fps_streak_ = 0;
+    double last_transition_ms_ = -1e9;
     Stats stats_{};
 };
 

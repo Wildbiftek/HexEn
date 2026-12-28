@@ -20,6 +20,22 @@ enum class ReadbackPath : int {
     DirectCpuVisible = 1, // Shader writes directly to CPU-visible UMA CUSTOM/L0 UAV buffer
 };
 
+enum class FaultInject : int {
+    None = 0,
+    Init = 1,
+    Timeout = 2,
+    DeviceLost = 3,
+};
+
+inline const char* fault_inject_name(FaultInject f) {
+    switch (f) {
+        case FaultInject::Init:       return "init";
+        case FaultInject::Timeout:    return "timeout";
+        case FaultInject::DeviceLost: return "device_lost";
+        default:                      return "none";
+    }
+}
+
 inline const char* mode_name(Mode m) {
     switch (m) {
         case Mode::Auto: return "auto";
@@ -65,6 +81,8 @@ struct Stats {
     uint64_t waits_skipped = 0;
     uint64_t waits_issued = 0;
     uint64_t timeouts = 0;
+    uint64_t fallbacks = 0;
+    uint64_t cooldown_skips = 0;
     uint64_t service_samples = 0;
     uint64_t auto_on_transitions = 0;
     uint64_t auto_off_transitions = 0;

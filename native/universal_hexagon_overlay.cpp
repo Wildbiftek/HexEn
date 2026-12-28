@@ -3500,6 +3500,8 @@ struct OverlayState {
     std::atomic<int> vk_dx12_input_mode{0};    // Step 4: 0=off (pure Vulkan), 1=auto (Tier >= 1), 2=on
     std::atomic<int> vk_dx12_readback{0};      // 0=copy (DEFAULT UAV + READBACK), 1=direct (CUSTOM L0 UAV)
     std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
+    std::atomic<int> vk_dx12_fault_inject{0};  // 0=none, 1=init, 2=timeout, 3=device_lost
+    std::atomic<uint32_t> vk_dx12_fault_after{8};
     std::atomic<int> vk_present_mode{2};       // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
@@ -8407,6 +8409,8 @@ struct SessionTelemetry {
                 {"waits_skipped", vk_dx12_input_stats.waits_skipped},
                 {"waits_issued", vk_dx12_input_stats.waits_issued},
                 {"timeouts", vk_dx12_input_stats.timeouts},
+                {"fallbacks", vk_dx12_input_stats.fallbacks},
+                {"cooldown_skips", vk_dx12_input_stats.cooldown_skips},
                 {"service_samples", vk_dx12_input_stats.service_samples},
                 {"auto_on_transitions", vk_dx12_input_stats.auto_on_transitions},
                 {"auto_off_transitions", vk_dx12_input_stats.auto_off_transitions},
@@ -12927,6 +12931,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_dx12_readback.load(std::memory_order_relaxed));
                                         vk_trial_cfg.dx12SkipCaptureWait =
                                             st.vk_dx12_skip_wait.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.dx12FaultInject = static_cast<hexen::vk_input::FaultInject>(
+                                            st.vk_dx12_fault_inject.load(std::memory_order_relaxed));
+                                        vk_trial_cfg.dx12FaultAfterFrames =
+                                            st.vk_dx12_fault_after.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkPresentMode =
                                             st.vk_present_mode.load(std::memory_order_relaxed);
                                         vk_slip.reset();
@@ -13437,7 +13445,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const double draw_svc = vk->last_draw_service_ms();
                                         const double gpu_est = vk->last_real_draw_gpu_ms();
                                         const auto dec = (draw_svc > 0.0)
-                                            ? vk_cont_policy.observe(draw_svc, gpu_est, false, 0.0)
+                                            ? vk_cont_policy.observe(draw_svc, gpu_est, false, 0.0, now_ms())
                                             : vk_cont_policy.current(false);
                                         vk->set_dx12_input_active(dec.tier >= hexen::vk_contention::Tier::OffloadLift);
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
@@ -13518,7 +13526,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             ? vk->last_real_draw_gpu_ms()
                                             : (0.20 + vk->last_ion_lift_gpu_ms());
                                         const auto dec = (svc > 0.0)
-                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps)
+                                            ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps, now_ms())
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
                                         const bool want_dx_in = (dx_in_mode == hexen::vk_input::Mode::On) ||
                                             (dx_in_mode == hexen::vk_input::Mode::Auto &&
@@ -24860,6 +24868,8 @@ int wmain(int argc, wchar_t** argv) {
     hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Off;
     hexen::vk_input::ReadbackPath vk_dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
     bool vk_dx12_skip_wait = true;
+    hexen::vk_input::FaultInject vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;
+    uint32_t vk_dx12_fault_after = 8;
     int vk_present_mode = 2; // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     bool auto_vk_sync = false;
     bool legacy_bright = false;
@@ -25185,6 +25195,21 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-dx12-readback copy|direct");
             }
             else if (arg == L"--vk-dx12-no-skip-wait") vk_dx12_skip_wait = false;
+            else if (arg == L"--inject-dx12-input-fault" || arg.rfind(L"--inject-dx12-input-fault=", 0) == 0) {
+                std::string spec = to_lower_ascii(utf8_from_wide(
+                    arg == L"--inject-dx12-input-fault" ? need() : std::wstring(arg.substr(26))));
+                std::string kind = spec;
+                const size_t col = spec.find(':');
+                if (col != std::string::npos) {
+                    kind = spec.substr(0, col);
+                    vk_dx12_fault_after = uint32_t(std::max(0, std::stoi(spec.substr(col + 1))));
+                }
+                if (kind == "init") vk_dx12_fault_inject = hexen::vk_input::FaultInject::Init;
+                else if (kind == "timeout") vk_dx12_fault_inject = hexen::vk_input::FaultInject::Timeout;
+                else if (kind == "device_lost") vk_dx12_fault_inject = hexen::vk_input::FaultInject::DeviceLost;
+                else if (kind == "none" || kind == "off") vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;
+                else throw std::runtime_error("Expected --inject-dx12-input-fault init|timeout|device_lost[:after_frames]");
+            }
             else if (arg == L"--vk-present-mode" || arg.rfind(L"--vk-present-mode=", 0) == 0) {
                 const std::string v = to_lower_ascii(utf8_from_wide(
                     arg == L"--vk-present-mode" ? need() : std::wstring(arg.substr(18))));
@@ -26287,6 +26312,8 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_dx12_input_mode.store(int(vk_dx12_input_mode));
         st.vk_dx12_readback.store(int(vk_dx12_readback));
         st.vk_dx12_skip_wait.store(vk_dx12_skip_wait);
+        st.vk_dx12_fault_inject.store(int(vk_dx12_fault_inject));
+        st.vk_dx12_fault_after.store(vk_dx12_fault_after);
         st.vk_present_mode.store(vk_present_mode);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
