@@ -318,6 +318,43 @@ void test_fault_injection(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
             require(!vk->dx12_input_active(), "device_lost should disable dx12 producer cleanly");
         }
     }
+
+    // Sync path (await_proxy) inline fallback on Timeout & DeviceLost: must NEVER return nullptr or fault!
+    for (auto kind : {hexen::vk_input::FaultInject::Timeout,
+                      hexen::vk_input::FaultInject::DeviceLost}) {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true; cfg.use_fifo_latest = false; cfg.present_wait_depth = 2;
+        cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        cfg.dx12_cooldown_ms = 500.0;
+        cfg.dx12_fault_inject = kind;
+        cfg.dx12_fault_after_frames = 4;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, true, 0, nullptr, nullptr, {});
+        double worstRms = 0.0;
+        for (int f = 0; f < 10; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "sync capture after fault");
+            const void* prx = vk->await_proxy(sl, 500);
+            require(prx != nullptr, "sync await_proxy must fall back inline to Pure Vulkan and NEVER return nullptr!");
+            AsyncVk::Frame fr{};
+            fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+            fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
+            fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8; fr.gridW = GW; fr.gridH = GH;
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(nullptr, {}, {}, nullptr, false), "sync present after inline fallback");
+            const auto* out = static_cast<const uint16_t*>(vk->checked_output());
+            require(out != nullptr, "sync checked_output after inline fallback");
+            const double rms = image_rms_fp16(refPx.data(), out, size_t(W) * H);
+            worstRms = std::max(worstRms, rms);
+            require(rms < 0.003, "sync output diverged after DX12 await_proxy inline fallback!");
+        }
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        std::printf("  [sync-fault:%-10s] PASS | fallbacks=%llu timeouts=%llu cooldown_skips=%llu submits=%llu worst_rms=%.6f\n",
+                    hexen::vk_input::fault_inject_name(kind),
+                    (unsigned long long)st.fallbacks, (unsigned long long)st.timeouts,
+                    (unsigned long long)st.cooldown_skips, (unsigned long long)st.submits, worstRms);
+        require(st.fallbacks >= 1, "expected sync fallback count >= 1");
+    }
 }
 
 void test_inactive_auto_vs_off(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,

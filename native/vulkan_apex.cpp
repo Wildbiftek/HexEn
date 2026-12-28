@@ -391,6 +391,7 @@ struct ApexRenderer final : AsyncVk {
         VkImageView activeSrcView = VK_NULL_HANDLE;
         int originX = 0, originY = 0;
         bool usingDirectWgc = false;
+        uint64_t captureSeq = 0;
         bool dx12ProducedProxy = false;
         uint64_t dx12Ticket = 0;
         void* dx12HostPtr = nullptr;
@@ -3094,6 +3095,7 @@ struct ApexRenderer final : AsyncVk {
         }
         if (direct) ++direct->frames;
 
+        s.captureSeq = captureSeq;
         s.proxyRecorded = false;
         s.dx12ProducedProxy = false;
         s.dx12Ticket = 0;
@@ -3162,126 +3164,133 @@ struct ApexRenderer final : AsyncVk {
             }
         }
         if (!dynamicSingleSubmit) {
-            // Early-proxy submit immediately on dedicated compute (or gfx) queue for lowest NPU offer latency!
-            Frame pf{};
-            pf.width = int(width); pf.height = int(height);
-            pf.outWidth = int(width); pf.outHeight = int(height);
-            pf.hdr = cfg.hdr ? 1 : 0;
-            pf.white = inputWhite;
-            pf.left = s.originX; pf.top = s.originY;
-            pf.firstW = int(grid1W); pf.firstH = int(grid1H);
-            pf.gridW = int(grid2W); pf.gridH = int(grid2H);
-
-            vk_check(vkResetCommandBuffer(s.proxyCmd, 0), "ResetCmd(proxy)");
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
-            if (queryPool) {
-                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 12u, 2);
-                vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 12u + 8u, 2);
-            }
-            if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && compactInTileMem) {
-                VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
-                pCmdBindTileMemoryQCOM(s.proxyCmd, &tbi);
-            }
-            recordProxyInto(s.proxyCmd, curSlot, s, pf, computeFamily);
-            vk_check(vkEndCommandBuffer(s.proxyCmd), "EndCmd(proxy)");
-
-            // Step 4d: record short step as a 2nd batch in the SAME vkQueueSubmit2 call with its own
-            // timeline semaphore (stepDoneSem) so proxyDoneSem fires just as early for Hexagon V81!
-            bool runStepBatch = false;
-            s.stepTicket = 0;
-            s.stepProduced = false;
-            s.hasStepTs = false;
-            if (flowStepsActive) {
-                vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step)");
-                vk_check(vkBeginCommandBuffer(s.stepCmd, &bi), "BeginCmd(step)");
-                const uint32_t qStep = uint32_t(curSlot) * 12u + 10u;
-                if (queryPool && direct) vkCmdResetQueryPool(s.stepCmd, queryPool, qStep, 2);
-                const auto rec = flowStepsEngine.record_from_uma_buffer(
-                    s.stepCmd, s.umaProxy.buf, compactW, grid1H,
-                    (queryPool && direct) ? queryPool : VK_NULL_HANDLE, qStep);
-                vk_check(vkEndCommandBuffer(s.stepCmd), "EndCmd(step)");
-                ++stepSeq;
-                s.stepTicket = stepSeq;
-                s.stepRingSlot = rec.step_slot;
-                s.stepTileCount = rec.tile_count;
-                s.stepProduced = rec.produced_step;
-                s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
-                if (rec.produced_step) {
-                    recentStepSlots[1] = recentStepSlots[0];
-                    recentStepTickets[1] = recentStepTickets[0];
-                    recentStepSlots[0] = rec.step_slot;
-                    recentStepTickets[0] = s.stepTicket;
-                    recentStepCount = std::min(2, recentStepCount + 1);
-                }
-                runStepBatch = true;
-            }
-
-            // --vk-skip-ready-sem optimization (proven -92% proxy_start in R22!):
-            // Skip external cross-API semaphore wait if D3D11 capture fence already reached captureSeq.
-            bool waitCapture = true;
-            if (cfg.skip_ready_sem) {
-                if (s.usingDirectWgc) {
-                    const uint64_t d3dDone = captureFenceD3D->GetCompletedValue();
-                    if (d3dDone == UINT64_MAX) throw std::runtime_error("Capture D3D11 device lost");
-                    if (d3dDone >= captureSeq) {
-                        waitCapture = false;
-                        if (direct) ++direct->semSkipped;
-                    }
-                } else {
-                    uint64_t doneVal = 0;
-                    if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= captureSeq) {
-                        waitCapture = false;
-                        if (direct) ++direct->semSkipped;
-                    }
-                }
-            }
-            ++proxySeq;
-            s.proxyTicket = proxySeq;
-
-            VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-            waitInfo.semaphore = captureSem;
-            waitInfo.value = captureSeq;
-            waitInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-            cmdInfo.commandBuffer = s.proxyCmd;
-            VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-            sigInfo.semaphore = proxyDoneSem;
-            sigInfo.value = proxySeq;
-            sigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-
-            VkCommandBufferSubmitInfo stepCmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-            stepCmdInfo.commandBuffer = s.stepCmd;
-            VkSemaphoreSubmitInfo stepSigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-            stepSigInfo.semaphore = stepDoneSem;
-            stepSigInfo.value = s.stepTicket;
-            stepSigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-
-            VkSubmitInfo2 subs[2]{};
-            subs[0] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-            subs[0].waitSemaphoreInfoCount = waitCapture ? 1u : 0u;
-            subs[0].pWaitSemaphoreInfos = waitCapture ? &waitInfo : nullptr;
-            subs[0].commandBufferInfoCount = 1;
-            subs[0].pCommandBufferInfos = &cmdInfo;
-            subs[0].signalSemaphoreInfoCount = 1;
-            subs[0].pSignalSemaphoreInfos = &sigInfo;
-            if (runStepBatch) {
-                subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-                subs[1].commandBufferInfoCount = 1;
-                subs[1].pCommandBufferInfos = &stepCmdInfo;
-                subs[1].signalSemaphoreInfoCount = 1;
-                subs[1].pSignalSemaphoreInfos = &stepSigInfo;
-            }
-            LARGE_INTEGER pQpc{};
-            QueryPerformanceCounter(&pQpc);
-            s.proxySubmitHostTick = uint64_t(pQpc.QuadPart);
-            s.proxySubmitWallMs = double(pQpc.QuadPart) * qpcMs;
-            vk_check(vkQueueSubmit2(computeQueue, runStepBatch ? 2u : 1u, subs, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
-            s.proxyRecorded = true;
-            if (direct) ++direct->proxyEarly;
+            submitPureVulkanProxy(curSlot);
         }
         return curSlot;
+    }
+
+    void submitPureVulkanProxy(int slotIdx) {
+        if (slotIdx < 0 || slotIdx >= 3) return;
+        auto& s = slots[slotIdx];
+        const uint64_t capVal = s.captureSeq;
+        // Early-proxy submit immediately on dedicated compute (or gfx) queue for lowest NPU offer latency!
+        Frame pf{};
+        pf.width = int(width); pf.height = int(height);
+        pf.outWidth = int(width); pf.outHeight = int(height);
+        pf.hdr = cfg.hdr ? 1 : 0;
+        pf.white = inputWhite;
+        pf.left = s.originX; pf.top = s.originY;
+        pf.firstW = int(grid1W); pf.firstH = int(grid1H);
+        pf.gridW = int(grid2W); pf.gridH = int(grid2H);
+
+        vk_check(vkResetCommandBuffer(s.proxyCmd, 0), "ResetCmd(proxy)");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
+        if (queryPool) {
+            vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(slotIdx) * 12u, 2);
+            vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(slotIdx) * 12u + 8u, 2);
+        }
+        if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && compactInTileMem) {
+            VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
+            pCmdBindTileMemoryQCOM(s.proxyCmd, &tbi);
+        }
+        recordProxyInto(s.proxyCmd, slotIdx, s, pf, computeFamily);
+        vk_check(vkEndCommandBuffer(s.proxyCmd), "EndCmd(proxy)");
+
+        // Step 4d: record short step as a 2nd batch in the SAME vkQueueSubmit2 call with its own
+        // timeline semaphore (stepDoneSem) so proxyDoneSem fires just as early for Hexagon V81!
+        bool runStepBatch = false;
+        s.stepTicket = 0;
+        s.stepProduced = false;
+        s.hasStepTs = false;
+        if (flowStepsActive) {
+            vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step)");
+            vk_check(vkBeginCommandBuffer(s.stepCmd, &bi), "BeginCmd(step)");
+            const uint32_t qStep = uint32_t(slotIdx) * 12u + 10u;
+            if (queryPool && direct) vkCmdResetQueryPool(s.stepCmd, queryPool, qStep, 2);
+            const auto rec = flowStepsEngine.record_from_uma_buffer(
+                s.stepCmd, s.umaProxy.buf, compactW, grid1H,
+                (queryPool && direct) ? queryPool : VK_NULL_HANDLE, qStep);
+            vk_check(vkEndCommandBuffer(s.stepCmd), "EndCmd(step)");
+            ++stepSeq;
+            s.stepTicket = stepSeq;
+            s.stepRingSlot = rec.step_slot;
+            s.stepTileCount = rec.tile_count;
+            s.stepProduced = rec.produced_step;
+            s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
+            if (rec.produced_step) {
+                recentStepSlots[1] = recentStepSlots[0];
+                recentStepTickets[1] = recentStepTickets[0];
+                recentStepSlots[0] = rec.step_slot;
+                recentStepTickets[0] = s.stepTicket;
+                recentStepCount = std::min(2, recentStepCount + 1);
+            }
+            runStepBatch = true;
+        }
+
+        // --vk-skip-ready-sem optimization (proven -92% proxy_start in R22!):
+        // Skip external cross-API semaphore wait if D3D11 capture fence already reached capVal.
+        bool waitCapture = true;
+        if (cfg.skip_ready_sem) {
+            if (s.usingDirectWgc) {
+                const uint64_t d3dDone = captureFenceD3D->GetCompletedValue();
+                if (d3dDone == UINT64_MAX) throw std::runtime_error("Capture D3D11 device lost");
+                if (d3dDone >= capVal) {
+                    waitCapture = false;
+                    if (direct) ++direct->semSkipped;
+                }
+            } else {
+                uint64_t doneVal = 0;
+                if (vkGetSemaphoreCounterValue(dev, captureSem, &doneVal) == VK_SUCCESS && doneVal >= capVal) {
+                    waitCapture = false;
+                    if (direct) ++direct->semSkipped;
+                }
+            }
+        }
+        ++proxySeq;
+        s.proxyTicket = proxySeq;
+
+        VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        waitInfo.semaphore = captureSem;
+        waitInfo.value = capVal;
+        waitInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cmdInfo.commandBuffer = s.proxyCmd;
+        VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        sigInfo.semaphore = proxyDoneSem;
+        sigInfo.value = proxySeq;
+        sigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+        VkCommandBufferSubmitInfo stepCmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        stepCmdInfo.commandBuffer = s.stepCmd;
+        VkSemaphoreSubmitInfo stepSigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        stepSigInfo.semaphore = stepDoneSem;
+        stepSigInfo.value = s.stepTicket;
+        stepSigInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+        VkSubmitInfo2 subs[2]{};
+        subs[0] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        subs[0].waitSemaphoreInfoCount = waitCapture ? 1u : 0u;
+        subs[0].pWaitSemaphoreInfos = waitCapture ? &waitInfo : nullptr;
+        subs[0].commandBufferInfoCount = 1;
+        subs[0].pCommandBufferInfos = &cmdInfo;
+        subs[0].signalSemaphoreInfoCount = 1;
+        subs[0].pSignalSemaphoreInfos = &sigInfo;
+        if (runStepBatch) {
+            subs[1] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            subs[1].commandBufferInfoCount = 1;
+            subs[1].pCommandBufferInfos = &stepCmdInfo;
+            subs[1].signalSemaphoreInfoCount = 1;
+            subs[1].pSignalSemaphoreInfos = &stepSigInfo;
+        }
+        LARGE_INTEGER pQpc{};
+        QueryPerformanceCounter(&pQpc);
+        s.proxySubmitHostTick = uint64_t(pQpc.QuadPart);
+        s.proxySubmitWallMs = double(pQpc.QuadPart) * qpcMs;
+        vk_check(vkQueueSubmit2(computeQueue, runStepBatch ? 2u : 1u, subs, VK_NULL_HANDLE), "vkQueueSubmit2(proxy)");
+        s.proxyRecorded = true;
+        if (direct) ++direct->proxyEarly;
     }
 
     void* completed(int slotIdx) override {
@@ -3313,17 +3322,42 @@ struct ApexRenderer final : AsyncVk {
         auto& s = slots[slotIdx];
         if (s.dx12ProducedProxy && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
+            bool waitOk = false;
+            bool fatalLoss = false;
+            // Sync mode can legitimately see 45-80 ms UE5 spikes on heavy 3D frames; allow up to
+            // 120 ms (bounded by caller timeout_ms) before falling back inline to Pure Vulkan!
+            const uint64_t dxWaitMs = std::min<uint64_t>(
+                timeout_ms, std::max<uint64_t>(cfg.dx12_wait_timeout_ms * 3ull, 120ull));
             try {
-                if (!inputProducer->wait(slotIdx, s.dx12Ticket, std::min<uint64_t>(timeout_ms, cfg.dx12_wait_timeout_ms), ps)) {
-                    tripDx12Cooldown(false);
-                    return nullptr;
+                if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
+                    waitOk = false;
+                    ++dx12TimeoutsExtra;
+                } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
+                    throw std::runtime_error("[vk-dx12-input] injected DX12 device_lost in Sync await_proxy");
+                } else {
+                    waitOk = inputProducer->wait(slotIdx, s.dx12Ticket, dxWaitMs, ps) &&
+                             ps.host_rgba16f != nullptr;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[vk-apex] Sync DX12 input fault (%s); falling back inline to Pure Vulkan\n", e.what());
+                waitOk = false;
+                fatalLoss = true;
+            }
+            if (waitOk) {
+                if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
+                    lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
                 }
                 s.dx12HostPtr = ps.host_rgba16f;
                 return ps.host_rgba16f;
-            } catch (...) {
-                tripDx12Cooldown(true);
-                return nullptr;
             }
+            // Seamless inline Pure Vulkan fallback for THIS exact Sync frame — never return nullptr
+            // or throw into Vulkan fault recovery on a transient DX12 compute stall or device loss!
+            s.dx12ProducedProxy = false;
+            s.dx12Ticket = 0;
+            s.dx12HostPtr = nullptr;
+            s.proxyRecorded = false;
+            tripDx12Cooldown(fatalLoss);
+            submitPureVulkanProxy(slotIdx);
         }
         if (!s.proxyTicket) return nullptr;
         uint64_t val = 0;
@@ -3393,7 +3427,7 @@ struct ApexRenderer final : AsyncVk {
                             if (dx12DisabledFatal.load(std::memory_order_acquire)) continue;
                             hexen::vk_input::ProducedSlot ps{};
                             try {
-                                if (!inputProducer->wait(slot, dxTick, std::max<uint64_t>(cfg.dx12_wait_timeout_ms, 50ull), ps)) continue;
+                                if (!inputProducer->wait(slot, dxTick, std::max<uint64_t>(cfg.dx12_wait_timeout_ms * 3ull, 150ull), ps)) continue;
                             } catch (...) {
                                 dx12DisabledFatal.store(true, std::memory_order_release);
                                 continue;
