@@ -3525,6 +3525,10 @@ struct OverlayState {
     std::map<std::string, bool> vk_sync_selfcheck_cache;
     hexen::vk_check::VkSyncSelfCheckPolicy vk_sync_selfcheck_policy;
     std::string vk_active_present_mode; // guarded by lock; reflects live vk->active_present_mode_name()
+    void set_vk_active_present_mode(const char* mode) {
+        std::lock_guard<std::mutex> lk(lock);
+        vk_active_present_mode = (mode && mode[0]) ? mode : "";
+    }
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
     // Literal strings only. The UI reads this without taking the capture lock.
@@ -10287,6 +10291,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             request_overlap=overlap;
             st.vk_active=false;
             st.vk_ion_active=false;
+            st.set_vk_active_present_mode("");
             st.vk_recovery.stalled_hidden=false;
             st.overlap_active=false;
             bool site_is_dx12_init = false;
@@ -11177,6 +11182,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             pipe.reset_ion_ring(-1);
                             st.vk_active = false;
                             st.vk_ion_active = false;
+                            st.set_vk_active_present_mode("");
                             st.dcomp_ready = false;
                             first_present_committed = false;
                         }
@@ -11256,6 +11262,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.reset_ion_ring(-1);
                                     st.vk_active = false;
                                     st.vk_ion_active = false;
+                                    st.set_vk_active_present_mode("");
                                 }
 #endif
                                 rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h);
@@ -11274,6 +11281,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 pipe.reset_ion_ring(-1);
                                 st.vk_active = false;
                                 st.vk_ion_active = false;
+                                st.set_vk_active_present_mode("");
                             }
 #endif
                             if (rebuild_npu_model_now(cur_w > 0 ? cur_w : last_known_w, cur_h > 0 ? cur_h : last_known_h)) {
@@ -11344,6 +11352,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             gpu.reset();
                             vk.reset();
                             st.vk_active=false;
+                            st.set_vk_active_present_mode("");
                             if (st.fse_standdown.load(std::memory_order_acquire)) {
                                 if (dcomp_visual) dcomp_visual->SetContent(nullptr);
                                 if (dcomp_dev) dcomp_dev->Commit();
@@ -12376,6 +12385,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     vk.reset();
                                     vk_slip.reset();
                                     st.vk_active=false;
+                                    st.set_vk_active_present_mode("");
                                     st.dcomp_ready=false;
                                     PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
                                     pipe.flush();
@@ -12896,6 +12906,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         pipe.reset_ion_ring(-1);
                                         st.vk_active = false;
                                         st.vk_ion_active = false;
+                                        st.set_vk_active_present_mode("");
                                         st.dcomp_ready = false;
                                         first_present_committed = false;
                                     }
@@ -13082,6 +13093,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #endif
                                     st.vk_active=false;
                                     st.vk_ion_active=false;
+                                    st.set_vk_active_present_mode("");
                                     pipe.flush();
                                     st.dcomp_ready=false;
                                     first_present_committed=false;
@@ -13108,10 +13120,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_w=cw; cur_h=ch; staging_fmt=td.Format;
                                         model->engine.configure(cw,ch);
                                         st.vk_active=true;
-                                        {
-                                            std::lock_guard<std::mutex> lk(st.lock);
-                                            st.vk_active_present_mode = vk ? vk->active_present_mode_name() : "";
-                                        }
                                         vk_is_sync = want_vk_sync;
                                         site_is_vk_init = st.vk_recovery.is_vk_init_phase();
                                         auto vk_trial_cfg = st.vk_trial;
@@ -13162,6 +13170,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
                                             st.vk_clocks?&sess_tel.hybrid.vk_clocks:nullptr,st.vk_capture,st.vk_ahead,
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
+                                        // Store live swapchain present mode AFTER make_async_vk() creates vk (r34 Step 6a).
+                                        st.set_vk_active_present_mode(vk ? vk->active_present_mode_name() : "");
                                         st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
                                         const bool vk_fw_fovea_ok = st.vk_framewarp_foveate.load(std::memory_order_relaxed)
                                             ? !engine.focus_plan.output_warped()
@@ -15369,6 +15379,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #endif
                                     st.vk_active=false;
                                     st.vk_ion_active=false;
+                                    st.set_vk_active_present_mode("");
                                     st.vk_recovery.stalled_hidden=false;
                                     first_present_committed=false;
                                     st.dcomp_ready=false;
@@ -17028,6 +17039,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             pipe.reset_ion_ring(-1);
                             st.vk_active = false;
                             st.vk_ion_active = false;
+                            st.set_vk_active_present_mode("");
                             st.vk_recovery.stalled_hidden = false;
                             first_present_committed = false;
                             st.dcomp_ready = false;
@@ -27331,16 +27343,7 @@ int wmain(int argc, wchar_t** argv) {
                             std::lock_guard<std::mutex> lk(st.lock);
                             pm_raw = st.vk_active_present_mode;
                         }
-                        auto pm_label = [](const std::string& m) -> std::string {
-                            if (m == "fifo_latest") return "FIFO_LATEST_READY";
-                            if (m == "fifo")        return "FIFO (wait=0)";
-                            if (m == "fifo_wait1")  return "FIFO (wait=1)";
-                            if (m == "fifo_wait2")  return "FIFO (wait=2)";
-                            if (m == "fifo_fence1") return "FIFO (fence=1)";
-                            if (m == "fifo_fence2") return "FIFO (fence=2)";
-                            return m.empty() ? "FIFO" : m;
-                        };
-                        const std::string pml = pm_label(pm_raw);
+                        const std::string pml = AsyncVk::present_mode_label(pm_raw);
                         if (st.sync_mode.load(std::memory_order_relaxed))
                             return std::string("Vulkan 1.4 Apex Matched Sync active   ·   QCOM Box + Resident Guide + ") + pml + ".";
                         return st.vk_ion_active.load(std::memory_order_relaxed)

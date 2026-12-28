@@ -6,6 +6,7 @@
 #ifdef APEX_QCOM_BOX
 #extension GL_QCOM_image_processing : require
 #ifdef APEX_SUBGROUP_BOX
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -147,65 +148,73 @@ void main() {
             ), a + vec2(1e-4), vec2(pc.sourceSize));
             vec2 span = max(b - a, vec2(1e-4));
 #if defined(APEX_QCOM_BOX) && defined(APEX_SUBGROUP_BOX)
-            vec2 maxBox = vec2(float(max(2, pc.viewPad.y & 0xFFFF)),
-                               float(max(2, (pc.viewPad.y >> 16) & 0xFFFF)));
-            vec2 texDim = vec2(textureSize(sourceTex, 0));
-
-            // VUID-RuntimeSpirv-OpImageBoxFilterQCOM-06990 requires BoxSize to be dynamically uniform!
-            // Fast path (~95% of waves: protected center + smooth shoulders):
-            //   When cell footprints across the 8x8 wave vary by < 1.5 px, one subgroup-uniform
-            //   box size uBox = clamp(0.5*(min+max), 1, ...) executes 1 single hardware QCOM box op!
-            // Steep outer-edge path (~5% of waves at outermost 2880x1800 border):
-            //   Partition the 8x8 wave into 2x2 sub-quadrants (each 4x4) with 1 uniform QCOM box op
-            //   per quadrant (at most 4 QCOM box ops total, zero 100-tap loops!), splitting each box
-            //   when it exceeds maxBoxFilterBlockSize.
-            vec2 spanMin = subgroupMin(span);
-            vec2 spanMax = subgroupMax(span);
-            if (all(lessThan(spanMax - spanMin, vec2(0.5)))) {
-                vec2 uSpan = 0.5 * (spanMin + spanMax);
-                ivec2 uSplits = max(ivec2(1), ivec2(ceil(uSpan / maxBox)));
-                vec2 uBox = max(uSpan / vec2(uSplits), vec2(1.0));
-                vec2 stepSz = span / vec2(uSplits);
-                vec3 acc = vec3(0.0);
-                for (int sy = 0; sy < uSplits.y; ++sy) {
-                    for (int sx = 0; sx < uSplits.x; ++sx) {
-                        vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
-                        vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
-                        acc += textureBoxFilterQCOM(sourceTex, uv, uBox).rgb;
-                    }
-                }
-                s = acc / float(uSplits.x * uSplits.y);
+            // gl_NumSubgroups is workgroup-uniform: if the runtime wave size is smaller than the
+            // 8x8 (64-lane) workgroup (e.g. a mobile/Android GPU ignoring or lacking subgroup size
+            // control), fall back cleanly to the exact continuous box loop so OpImageBoxFilterQCOM
+            // never runs across split subgroups.
+            if (gl_NumSubgroups != 1u) {
+                s = sampleBoxExact(a, b);
             } else {
-                // Group into 2x2 (4x4-cell) or 4x4 (2x2-cell) quadrants by local thread ID so each
-                // active quadrant has a dynamically uniform boxSize within ~1 px of every lane's span!
-                uint qx = gl_LocalInvocationID.x >> 1u; // 0..3 (2 cells wide)
-                uint qy = gl_LocalInvocationID.y >> 1u; // 0..3 (2 cells tall)
-                bool xUniform = (spanMax.x - spanMin.x) < 0.5;
-                bool yUniform = (spanMax.y - spanMin.y) < 0.5;
-                uint bx = xUniform ? 0u : qx;
-                uint by = yUniform ? 0u : qy;
-                uint myBin = bx + by * 4u;
-                bool done = false;
-                s = vec3(0.0);
-                for (int iter = 0; iter < 16; ++iter) {
-                    if (subgroupAll(done)) break;
-                    if (!done) {
-                        uint curBin = subgroupBroadcastFirst(myBin);
-                        if (myBin == curBin) {
-                            vec2 bSpan = 0.5 * (subgroupMin(span) + subgroupMax(span));
-                            ivec2 uSplits = max(ivec2(1), ivec2(ceil(bSpan / maxBox)));
-                            vec2 uBox = max(bSpan / vec2(uSplits), vec2(1.0));
-                            vec2 stepSz = span / vec2(uSplits);
-                            vec3 acc = vec3(0.0);
-                            for (int sy = 0; sy < uSplits.y; ++sy) {
-                                for (int sx = 0; sx < uSplits.x; ++sx) {
-                                    vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
-                                    vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
-                                    acc += textureBoxFilterQCOM(sourceTex, uv, uBox).rgb;
+                vec2 maxBox = vec2(float(max(2, pc.viewPad.y & 0xFFFF)),
+                                   float(max(2, (pc.viewPad.y >> 16) & 0xFFFF)));
+                vec2 texDim = vec2(textureSize(sourceTex, 0));
+
+                // VUID-RuntimeSpirv-OpImageBoxFilterQCOM-06990 requires BoxSize to be dynamically uniform!
+                // Fast path (~95% of waves: protected center + smooth shoulders):
+                //   When cell footprints across the 8x8 wave vary by < 1.5 px, one subgroup-uniform
+                //   box size uBox = clamp(0.5*(min+max), 1, ...) executes 1 single hardware QCOM box op!
+                // Steep outer-edge path (~5% of waves at outermost 2880x1800 border):
+                //   Partition the 8x8 wave into 2x2 sub-quadrants (each 4x4) with 1 uniform QCOM box op
+                //   per quadrant (at most 4 QCOM box ops total, zero 100-tap loops!), splitting each box
+                //   when it exceeds maxBoxFilterBlockSize.
+                vec2 spanMin = subgroupMin(span);
+                vec2 spanMax = subgroupMax(span);
+                if (all(lessThan(spanMax - spanMin, vec2(0.5)))) {
+                    vec2 uSpan = 0.5 * (spanMin + spanMax);
+                    ivec2 uSplits = max(ivec2(1), ivec2(ceil(uSpan / maxBox)));
+                    vec2 uBox = max(uSpan / vec2(uSplits), vec2(1.0));
+                    vec2 stepSz = span / vec2(uSplits);
+                    vec3 acc = vec3(0.0);
+                    for (int sy = 0; sy < uSplits.y; ++sy) {
+                        for (int sx = 0; sx < uSplits.x; ++sx) {
+                            vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
+                            vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
+                            acc += textureBoxFilterQCOM(sourceTex, uv, uBox).rgb;
+                        }
+                    }
+                    s = acc / float(uSplits.x * uSplits.y);
+                } else {
+                    // Group into 2x2 (4x4-cell) or 4x4 (2x2-cell) quadrants by local thread ID so each
+                    // active quadrant has a dynamically uniform boxSize within ~1 px of every lane's span!
+                    uint qx = gl_LocalInvocationID.x >> 1u; // 0..3 (2 cells wide)
+                    uint qy = gl_LocalInvocationID.y >> 1u; // 0..3 (2 cells tall)
+                    bool xUniform = (spanMax.x - spanMin.x) < 0.5;
+                    bool yUniform = (spanMax.y - spanMin.y) < 0.5;
+                    uint bx = xUniform ? 0u : qx;
+                    uint by = yUniform ? 0u : qy;
+                    uint myBin = bx + by * 4u;
+                    bool done = false;
+                    s = vec3(0.0);
+                    for (int iter = 0; iter < 16; ++iter) {
+                        if (subgroupAll(done)) break;
+                        if (!done) {
+                            uint curBin = subgroupBroadcastFirst(myBin);
+                            if (myBin == curBin) {
+                                vec2 bSpan = 0.5 * (subgroupMin(span) + subgroupMax(span));
+                                ivec2 uSplits = max(ivec2(1), ivec2(ceil(bSpan / maxBox)));
+                                vec2 uBox = max(bSpan / vec2(uSplits), vec2(1.0));
+                                vec2 stepSz = span / vec2(uSplits);
+                                vec3 acc = vec3(0.0);
+                                for (int sy = 0; sy < uSplits.y; ++sy) {
+                                    for (int sx = 0; sx < uSplits.x; ++sx) {
+                                        vec2 subCenter = a + (vec2(float(sx), float(sy)) + 0.5) * stepSz;
+                                        vec2 uv = (vec2(pc.origin) + subCenter) / texDim;
+                                        acc += textureBoxFilterQCOM(sourceTex, uv, uBox).rgb;
+                                    }
                                 }
+                                s = acc / float(uSplits.x * uSplits.y);
+                                done = true;
                             }
-                            s = acc / float(uSplits.x * uSplits.y);
-                            done = true;
                         }
                     }
                 }

@@ -29,6 +29,11 @@ struct Caps {
     uint32_t subgroup_size = 0;
     uint32_t subgroup_stages = 0;
     uint32_t subgroup_ops = 0;
+    bool subgroup_size_control = false;
+    uint32_t min_subgroup_size = 0;
+    uint32_t max_subgroup_size = 0;
+    uint32_t required_subgroup_size_stages = 0;
+    uint32_t proxy_required_subgroup_size = 0;
     bool proxy_subgroup_ok = false;
 
     // Low-latency presentation & cross-API zero-copy

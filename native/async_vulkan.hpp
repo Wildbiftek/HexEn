@@ -235,6 +235,15 @@ struct AsyncVk {
     virtual bool draw_timing_calibrated() const { return false; }
     virtual void poll_completed_timestamps() {}
     virtual const char* active_present_mode_name() const { return "unknown"; }
+    static std::string present_mode_label(const std::string& m) {
+        if (m == "fifo_latest") return "FIFO_LATEST_READY";
+        if (m == "fifo")        return "FIFO (wait=0)";
+        if (m == "fifo_wait1")  return "FIFO (wait=1)";
+        if (m == "fifo_wait2")  return "FIFO (wait=2)";
+        if (m == "fifo_fence1") return "FIFO (fence=1)";
+        if (m == "fifo_fence2") return "FIFO (fence=2)";
+        return m.empty() ? "FIFO" : m;
+    }
     struct PresentPacingStats {
         uint64_t wait_calls = 0;
         uint64_t wait_timeouts = 0;

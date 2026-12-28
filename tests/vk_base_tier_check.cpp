@@ -277,20 +277,32 @@ void compare_mode(ID3D11Device* d3d11, bool hdr) {
     const double rms = std::sqrt(sum_sq / double(std::max<uint64_t>(1, total_ch)));
 
     std::printf(
-        "[vk_base_tier] %-3s | full(api=%u.%u subgrp=%u(ok=%d) hostCopy=%d tile=%d uil=%d flr=%d) vs base(api=%u.%u pushKHR=%d subgrpOk=%d hostCopy=%d tile=%d uil=%d flr=%d extHost=%d ip2=%d) | "
+        "[vk_base_tier] %-3s | full(api=%u.%u subgrp=%u(ok=%d,ctrl=%d,min=%u,max=%u,req=%u) hostCopy=%d tile=%d uil=%d flr=%d) vs base(api=%u.%u pushKHR=%d subgrpOk=%d req=%u hostCopy=%d tile=%d uil=%d flr=%d extHost=%d ip2=%d) | "
         "pixel diff_ch=%llu/%llu max=%.6f rms=%.6f | base_steps_vs_CPU mv/acc_diffs=%llu/%zu acc_cost=%llu\n",
         hdr ? "HDR" : "SDR",
         VK_API_VERSION_MAJOR(full.caps.api_version), VK_API_VERSION_MINOR(full.caps.api_version),
         full.caps.subgroup_size, int(full.caps.proxy_subgroup_ok),
+        int(full.caps.subgroup_size_control), full.caps.min_subgroup_size,
+        full.caps.max_subgroup_size, full.caps.proxy_required_subgroup_size,
         int(full.caps.host_image_copy), int(full.caps.qcom_tile_memory_heap),
         int(full.caps.unified_image_layouts), int(full.caps.fifo_latest_ready),
         VK_API_VERSION_MAJOR(base.caps.api_version), VK_API_VERSION_MINOR(base.caps.api_version),
-        int(base.caps.push_descriptor_khr), int(base.caps.proxy_subgroup_ok), int(base.caps.host_image_copy),
+        int(base.caps.push_descriptor_khr), int(base.caps.proxy_subgroup_ok), base.caps.proxy_required_subgroup_size,
+        int(base.caps.host_image_copy),
         int(base.caps.qcom_tile_memory_heap), int(base.caps.unified_image_layouts),
         int(base.caps.fifo_latest_ready), int(base.caps.external_memory_host), int(base.caps.qcom_block_match2),
         (unsigned long long)diff_ch, (unsigned long long)total_ch, max_diff, rms,
         (unsigned long long)mv_diffs, base.gpu_step_tiles.size(), (unsigned long long)acc_cost_diffs);
 
+    if (base.caps.proxy_required_subgroup_size != 0u) {
+        throw std::runtime_error("base_tier must not request subgroup size");
+    }
+    if (full.caps.subgroup_size_control &&
+        ((full.caps.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+        full.caps.max_subgroup_size >= 64u &&
+        full.caps.proxy_required_subgroup_size < 64u) {
+        throw std::runtime_error("full tier must request requiredSubgroupSize >= 64 when subgroupSizeControl supports COMPUTE >= 64");
+    }
     if (max_diff > 0.002 || mv_diffs > 0) {
         throw std::runtime_error("vk_base_tier A/B output or short-step mismatch");
     }

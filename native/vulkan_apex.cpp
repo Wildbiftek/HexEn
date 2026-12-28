@@ -1934,7 +1934,8 @@ struct ApexRenderer final : AsyncVk {
             VkPhysicalDeviceIDProperties ident{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
             VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &ident};
             VkPhysicalDeviceVulkan11Properties v11p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &drv};
-            VkPhysicalDeviceImageProcessingPropertiesQCOM ipp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_PROPERTIES_QCOM, &v11p};
+            VkPhysicalDeviceVulkan13Properties v13p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, &v11p};
+            VkPhysicalDeviceImageProcessingPropertiesQCOM ipp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_PROPERTIES_QCOM, &v13p};
             VkPhysicalDeviceTileMemoryHeapPropertiesQCOM tmhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_PROPERTIES_QCOM, &ipp};
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT emhp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT, &tmhp};
             VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -1951,6 +1952,9 @@ struct ApexRenderer final : AsyncVk {
                 caps.subgroup_size = v11p.subgroupSize;
                 caps.subgroup_stages = v11p.subgroupSupportedStages;
                 caps.subgroup_ops = v11p.subgroupSupportedOperations;
+                caps.min_subgroup_size = v13p.minSubgroupSize;
+                caps.max_subgroup_size = v13p.maxSubgroupSize;
+                caps.required_subgroup_size_stages = v13p.requiredSubgroupSizeStages;
                 caps.qcom_max_box_w = ipp.maxBoxFilterBlockSize.width;
                 caps.qcom_max_box_h = ipp.maxBoxFilterBlockSize.height;
                 caps.qcom_tile_submit_boundary = !cfg.base_tier && (tmhp.queueSubmitBoundary != 0);
@@ -1963,18 +1967,6 @@ struct ApexRenderer final : AsyncVk {
 
         const bool baseTier = cfg.base_tier || (caps.api_version < VK_API_VERSION_1_4);
         caps.base_tier_active = baseTier;
-        // vk_apex_proxy.comp's subgroup foveate-area QCOM box path requires COMPUTE stage,
-        // VOTE|BALLOT|ARITHMETIC ops, and subgroupSize >= 64 so an 8x8 workgroup fits in 1 subgroup
-        // (preserving workgroup-wide dynamic uniformity for OpImageBoxFilterQCOM). Under --vk-base-tier,
-        // explicitly use the non-subgroup proxy build to verify portability.
-        constexpr uint32_t kReqSubgroupOps =
-            VK_SUBGROUP_FEATURE_VOTE_BIT |
-            VK_SUBGROUP_FEATURE_BALLOT_BIT |
-            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-        caps.proxy_subgroup_ok = !baseTier &&
-            ((caps.subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
-            ((caps.subgroup_ops & kReqSubgroupOps) == kReqSubgroupOps) &&
-            (caps.subgroup_size >= 64u);
 
         // 3. Query device extensions & feature structs (strict Vulkan 1.3 + ip1 only in baseTier!)
         uint32_t extCount = 0;
@@ -2007,6 +1999,33 @@ struct ApexRenderer final : AsyncVk {
 
         caps.dynamic_rendering = (v13f.dynamicRendering != 0);
         caps.synchronization2 = (v13f.synchronization2 != 0);
+        caps.subgroup_size_control = (v13f.subgroupSizeControl != 0);
+        // Request a required subgroup size >= 64 on COMPUTE stage where Vulkan 1.3 subgroupSizeControl
+        // supports it (important for Android/mobile drivers whose default subgroup size can vary).
+        // Do NOT set VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: spec VUID-02759
+        // requires local_size_x % subgroupSize == 0, which is invalid for an 8x8 workgroup (local_size_x=8).
+        if (!baseTier && caps.subgroup_size_control &&
+            ((caps.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+            caps.min_subgroup_size > 0u && caps.max_subgroup_size >= 64u) {
+            uint32_t req = std::max<uint32_t>(64u, caps.min_subgroup_size);
+            uint32_t p2 = 64u;
+            while (p2 < req && p2 < caps.max_subgroup_size) p2 <<= 1u;
+            if (p2 >= caps.min_subgroup_size && p2 <= caps.max_subgroup_size) {
+                caps.proxy_required_subgroup_size = p2;
+            }
+        }
+        // vk_apex_proxy.comp's subgroup foveate-area QCOM box path requires COMPUTE stage,
+        // VOTE|BALLOT|ARITHMETIC ops, and subgroupSize >= 64 (requested or reported) so an 8x8
+        // workgroup fits in 1 subgroup (plus an in-shader gl_NumSubgroups != 1u exact fallback).
+        // Under --vk-base-tier, explicitly use the non-subgroup proxy build to verify portability.
+        constexpr uint32_t kReqSubgroupOps =
+            VK_SUBGROUP_FEATURE_VOTE_BIT |
+            VK_SUBGROUP_FEATURE_BALLOT_BIT |
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        caps.proxy_subgroup_ok = !baseTier &&
+            ((caps.subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+            ((caps.subgroup_ops & kReqSubgroupOps) == kReqSubgroupOps) &&
+            ((caps.proxy_required_subgroup_size >= 64u) || (caps.subgroup_size >= 64u));
         caps.shader_float16 = (v12f.shaderFloat16 != 0);
         caps.present_id = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && (pidf.presentId != 0);
         caps.present_wait = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && (pwf.presentWait != 0);
@@ -2178,6 +2197,7 @@ struct ApexRenderer final : AsyncVk {
         VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         en13.dynamicRendering = VK_TRUE;
         en13.synchronization2 = VK_TRUE;
+        en13.subgroupSizeControl = caps.subgroup_size_control ? VK_TRUE : VK_FALSE;
         en13.pNext = pNext; pNext = &en13;
 
         VkPhysicalDeviceVulkan14Features en14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
@@ -2582,11 +2602,19 @@ struct ApexRenderer final : AsyncVk {
                 : (caps.proxy_subgroup_ok
                     ? makeShader(vkApexProxyBox_spv, sizeof(vkApexProxyBox_spv))
                     : makeShader(vkApexProxyBoxNoSubgroup_spv, sizeof(vkApexProxyBoxNoSubgroup_spv)));
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo reqSub{
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+            reqSub.requiredSubgroupSize = caps.proxy_required_subgroup_size;
+            const bool attachReqSub = useBox && caps.proxy_subgroup_ok && (caps.proxy_required_subgroup_size >= 64u);
             VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, pm, "main", nullptr};
+            // Never set VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT (VUID-02759 invalid for local_size_x=8).
+            cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        attachReqSub ? &reqSub : nullptr,
+                        0, VK_SHADER_STAGE_COMPUTE_BIT, pm, "main", nullptr};
             cp.layout = proxyPipeLayout;
             vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &proxyPipe), "vkCreateComputePipelines(proxy)");
             vkDestroyShaderModule(dev, pm, nullptr);
+            cp.stage.pNext = nullptr;
 
             VkShaderModule fm = cfg.wide_refine
                 ? makeShader(vkApexFlowWide_spv, sizeof(vkApexFlowWide_spv))
@@ -2859,13 +2887,13 @@ struct ApexRenderer final : AsyncVk {
                  : (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)")));
         std::fprintf(stderr,
             "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
-            "baseTier=%d pushKHR=%d subgrp=%u(ok=%d) qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            "baseTier=%d pushKHR=%d subgrp=%u(ok=%d,req=%u) qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
             presentLabel,
             caps.high_priority_active ? "HIGH" : "MEDIUM",
-            int(baseTier), int(caps.push_descriptor_khr), caps.subgroup_size, int(caps.proxy_subgroup_ok),
+            int(baseTier), int(caps.push_descriptor_khr), caps.subgroup_size, int(caps.proxy_subgroup_ok), caps.proxy_required_subgroup_size,
             int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
             int(flowStepsActive), int(flowCatchupActive),
             int(cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE),

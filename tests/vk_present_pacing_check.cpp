@@ -143,6 +143,31 @@ void run_fill_present_id_case(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex
     std::printf("  [fill_presentId depth=%d] PASS (real pacing isolated from interleaved fill IDs)\n", depth);
 }
 
+void run_fifo_latest_dashboard_label_case(ID3D11Device* dev, HWND hwnd) {
+    // r34 Step 6a: verify fifo_latest creates cleanly and formats as "FIFO_LATEST_READY"
+    // (and that cleared/empty mode on reset formats as "FIFO").
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = true;
+    cfg.use_fifo_latest = true;
+    cfg.present_wait_depth = 0;
+    hexen::vk_apex::Caps caps{};
+    auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, 640, 360, 0, 0, 384, 224, cfg, false, 0, nullptr, nullptr, {}, &caps);
+    const std::string raw = vk->active_present_mode_name();
+    const std::string lbl = AsyncVk::present_mode_label(raw);
+    std::printf("  [fifo_latest_label] cap=%d raw=%s label=%s\n", int(caps.fifo_latest_ready), raw.c_str(), lbl.c_str());
+    if (caps.fifo_latest_ready) {
+        require(raw == "fifo_latest", "expected raw mode fifo_latest when fifo_latest_ready supported");
+        require(lbl == "FIFO_LATEST_READY", "expected dashboard label FIFO_LATEST_READY for fifo_latest");
+    }
+    require(AsyncVk::present_mode_label("") == "FIFO", "cleared/empty present mode must format as FIFO");
+    require(AsyncVk::present_mode_label("fifo") == "FIFO (wait=0)", "fifo label mismatch");
+    require(AsyncVk::present_mode_label("fifo_wait1") == "FIFO (wait=1)", "fifo_wait1 label mismatch");
+    require(AsyncVk::present_mode_label("fifo_wait2") == "FIFO (wait=2)", "fifo_wait2 label mismatch");
+    require(AsyncVk::present_mode_label("fifo_fence1") == "FIFO (fence=1)", "fifo_fence1 label mismatch");
+    require(AsyncVk::present_mode_label("fifo_fence2") == "FIFO (fence=2)", "fifo_fence2 label mismatch");
+    vk->drain();
+}
+
 } // namespace
 
 int main() {
@@ -174,6 +199,7 @@ int main() {
         run_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*hideWait=*/true,  /*depth=*/1, "fifo_fence1");
         run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/2);
         run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/1);
+        run_fifo_latest_dashboard_label_case(dev.Get(), hwnd);
         DestroyWindow(hwnd);
         std::printf("[vk_present_pacing_check] ALL HARDWARE CHECKS PASSED\n");
         return 0;
