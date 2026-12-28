@@ -285,6 +285,9 @@ void test_fault_injection(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         cfg.dx12_fault_inject = kind;
         cfg.dx12_fault_after_frames = 4;
         auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, true, 0, nullptr, nullptr, {});
+        HANDLE wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        require(wakeEv != nullptr, "CreateEventW(fault wake)");
+        std::atomic<uint64_t> wakePickups{0};
         double worstRms = 0.0;
         for (int f = 0; f < 10; ++f) {
             const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
@@ -294,7 +297,9 @@ void test_fault_injection(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
             fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
             fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8; fr.gridW = GW; fr.gridH = GH;
             vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
-            require(vk->present(nullptr, {}, {}, nullptr, false), "present after fault");
+            require(vk->present(wakeEv, [&wakePickups](const void* p) {
+                if (p) wakePickups.fetch_add(1, std::memory_order_relaxed);
+            }, {}, nullptr, false), "present after fault");
             const auto* out = static_cast<const uint16_t*>(vk->checked_output());
             require(out != nullptr, "checked_output after fault");
             const double luma = image_mean_luma_fp16(out, size_t(W) * H);
@@ -305,10 +310,13 @@ void test_fault_injection(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         }
         const auto st = vk->dx12_input_stats();
         vk->drain();
-        std::printf("  [fault:%-11s] PASS | fallbacks=%llu timeouts=%llu cooldown_skips=%llu submits=%llu worst_rms=%.6f\n",
+        CloseHandle(wakeEv);
+        std::printf("  [fault:%-11s] PASS | fallbacks=%llu timeouts=%llu cooldown_skips=%llu submits=%llu pickups=%llu worst_rms=%.6f\n",
                     hexen::vk_input::fault_inject_name(kind),
                     (unsigned long long)st.fallbacks, (unsigned long long)st.timeouts,
-                    (unsigned long long)st.cooldown_skips, (unsigned long long)st.submits, worstRms);
+                    (unsigned long long)st.cooldown_skips, (unsigned long long)st.submits,
+                    (unsigned long long)wakePickups.load(), worstRms);
+        require(wakePickups.load() >= 6, "real-wake observer must deliver pickups during fault fallback test");
         require(st.fallbacks >= 1, "expected fallback count >= 1");
         if (kind == hexen::vk_input::FaultInject::Init) {
             require(st.submits == 0 && !vk->dx12_input_active(), "init fault should keep dx12 inactive");
@@ -408,6 +416,9 @@ void test_contention_load_on_and_off(ID3D11Device* dev, HWND hwnd, ID3D11Texture
     auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, &ds, {});
     hexen::vk_contention::Policy pol;
     pol.configure(hexen::vk_contention::Config{});
+    HANDLE wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    require(wakeEv != nullptr, "CreateEventW(contention wake)");
+    std::atomic<uint64_t> obsPickups{0};
 
     auto step_frame = [&](int f, double& outProxyQw, double& outDrawQw) {
         const bool usingDx = vk->dx12_input_active();
@@ -425,7 +436,9 @@ void test_contention_load_on_and_off(ID3D11Device* dev, HWND hwnd, ID3D11Texture
         fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
         fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8; fr.gridW = GW; fr.gridH = GH;
         vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
-        require(vk->present(nullptr, {}, {}, nullptr, false), "contention present");
+        require(vk->present(wakeEv, [&obsPickups](const void* p) {
+            if (p) obsPickups.fetch_add(1, std::memory_order_relaxed);
+        }, {}, nullptr, false), "contention present");
         vk->poll_completed_timestamps();
         outProxyQw = std::max(0.0, vk->last_proxy_service_ms() - vk->last_proxy_gpu_ms());
         outDrawQw = vk->last_draw_queue_wait_ms();
@@ -484,8 +497,11 @@ void test_contention_load_on_and_off(ID3D11Device* dev, HWND hwnd, ID3D11Texture
     }
     const auto stCool = vk->dx12_input_stats();
     vk->drain();
-    std::printf("  [contention:cool ] draw_qw_med=%.2fms returned_in=%.0fms auto_off=%llu\n",
-                median_of(coolDqw), tReturned, (unsigned long long)stCool.auto_off_transitions);
+    CloseHandle(wakeEv);
+    std::printf("  [contention:cool ] draw_qw_med=%.2fms returned_in=%.0fms auto_off=%llu obs_pickups=%llu\n",
+                median_of(coolDqw), tReturned, (unsigned long long)stCool.auto_off_transitions,
+                (unsigned long long)obsPickups.load());
+    require(obsPickups.load() >= 40, "real-wake observer must deliver pickups during contention run!");
     require(tReturned >= 0.0 && tReturned <= 2000.0 && stCool.auto_off_transitions >= 1,
             "auto must return to Pure Vulkan within 2.0 s after load removed!");
 }

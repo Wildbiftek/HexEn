@@ -253,8 +253,6 @@ public:
         dx_hr_check(ohr, "OpenSharedHandle(readyFence)");
 
         dx_hr_check(dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&doneFence_)), "CreateFence(done)");
-        wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!wakeEvent_) throw std::runtime_error("[vk-dx12-input] CreateEventW failed");
 
         // Dedicated Async Compute queue -> routes to WDDM Node 1 (independent of 3D game Node 0!)
         D3D12_COMMAND_QUEUE_DESC qd{};
@@ -443,7 +441,6 @@ public:
             }
         }
         if (tsReadback_ && tsMapped_) { tsReadback_->Unmap(0, nullptr); tsMapped_ = nullptr; }
-        if (wakeEvent_) { CloseHandle(wakeEvent_); wakeEvent_ = nullptr; }
     }
 
     bool submit(int slotIdx, void* native_tex, const FrameDesc& desc,
@@ -572,10 +569,10 @@ public:
         s.ticket = ticket;
         s.submitWallMs = submitMs;
         s.waitSkipped = out_wait_skipped;
-        s.recordedCompletion = false;
         out_ticket = ticket;
         {
             std::lock_guard<std::mutex> lk(statsMu_);
+            s.recordedCompletion = false;
             ++stats_.submits;
             if (out_wait_skipped) ++stats_.waits_skipped;
             else if (desc.captureFenceValue > 0) ++stats_.waits_issued;
@@ -601,20 +598,31 @@ public:
         const uint64_t completed = doneFence_->GetCompletedValue();
         if (completed == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
         if (completed < ticket) {
-            std::lock_guard<std::mutex> wlk(waitMu_);
-            const uint64_t recheck = doneFence_->GetCompletedValue();
-            if (recheck == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
-            if (recheck < ticket) {
-                ResetEvent(wakeEvent_);
-                dx_hr_check(doneFence_->SetEventOnCompletion(ticket, wakeEvent_), "SetEventOnCompletion");
-                const DWORD ms = DWORD(std::min<uint64_t>(timeout_ms, 60000ull));
-                const DWORD wr = WaitForSingleObject(wakeEvent_, ms);
-                if (wr == WAIT_TIMEOUT) {
+            // One auto-reset event per waiting thread, no mutex held while blocked,
+            // and fence value re-checked after every wake so a prior timed-out job's
+            // SetEventOnCompletion can never falsely satisfy a newer ticket.
+            struct ThreadEvent {
+                HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                ~ThreadEvent() { if (h) CloseHandle(h); }
+            };
+            thread_local ThreadEvent ev;
+            if (!ev.h) throw std::runtime_error("[vk-dx12-input] CreateEventW(thread_local) failed");
+            ResetEvent(ev.h);
+            const double deadline = dx_now_ms() + double(std::min<uint64_t>(timeout_ms, 60000ull));
+            dx_hr_check(doneFence_->SetEventOnCompletion(ticket, ev.h), "SetEventOnCompletion");
+            for (;;) {
+                const uint64_t v = doneFence_->GetCompletedValue();
+                if (v == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
+                if (v >= ticket) break;
+                const double left = deadline - dx_now_ms();
+                if (left <= 0.0) {
                     std::lock_guard<std::mutex> lk(statsMu_);
                     ++stats_.timeouts;
                     return false;
                 }
-                if (wr != WAIT_OBJECT_0) {
+                const DWORD waitMs = DWORD(std::max(1.0, std::ceil(left)));
+                const DWORD wr = WaitForSingleObject(ev.h, waitMs);
+                if (wr == WAIT_FAILED) {
                     throw std::runtime_error("[vk-dx12-input] WaitForSingleObject failed");
                 }
             }
@@ -625,15 +633,22 @@ public:
 
     void drain() noexcept override {
         if (!doneFence_ || nextTicket_ == 0) return;
+        const uint64_t target = nextTicket_;
         const uint64_t cur = doneFence_->GetCompletedValue();
-        if (cur == UINT64_MAX || cur >= nextTicket_) return;
-        std::lock_guard<std::mutex> wlk(waitMu_);
-        if (wakeEvent_) {
-            ResetEvent(wakeEvent_);
-            if (SUCCEEDED(doneFence_->SetEventOnCompletion(nextTicket_, wakeEvent_))) {
-                WaitForSingleObject(wakeEvent_, 2000);
+        if (cur == UINT64_MAX || cur >= target) return;
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!ev) return;
+        const double deadline = dx_now_ms() + 2000.0;
+        if (SUCCEEDED(doneFence_->SetEventOnCompletion(target, ev))) {
+            for (;;) {
+                const uint64_t v = doneFence_->GetCompletedValue();
+                if (v == UINT64_MAX || v >= target) break;
+                const double left = deadline - dx_now_ms();
+                if (left <= 0.0) break;
+                if (WaitForSingleObject(ev, DWORD(std::max(1.0, std::ceil(left)))) == WAIT_FAILED) break;
             }
         }
+        CloseHandle(ev);
     }
 
     ReadbackPath readback_path() const override { return path_; }
@@ -673,28 +688,30 @@ private:
                 if (d >= 0.0 && d < 200.0) gpuMs = d;
             }
         }
-        if (!s.recordedCompletion) {
-            s.recordedCompletion = true;
-            const double svcMs = std::max(0.0, dx_now_ms() - s.submitWallMs);
+        {
             std::lock_guard<std::mutex> lk(statsMu_);
-            stats_.last_gpu_ms = gpuMs;
-            if (gpuMs > 0.0) {
-                if (gpuSamples_.size() < kMaxTimingSamples) {
-                    gpuSamples_.push_back(gpuMs);
-                } else {
-                    gpuSamples_[gpuWriteIdx_ % kMaxTimingSamples] = gpuMs;
+            if (!s.recordedCompletion) {
+                s.recordedCompletion = true;
+                const double svcMs = std::max(0.0, dx_now_ms() - s.submitWallMs);
+                stats_.last_gpu_ms = gpuMs;
+                if (gpuMs > 0.0) {
+                    if (gpuSamples_.size() < kMaxTimingSamples) {
+                        gpuSamples_.push_back(gpuMs);
+                    } else {
+                        gpuSamples_[gpuWriteIdx_ % kMaxTimingSamples] = gpuMs;
+                    }
+                    ++gpuWriteIdx_;
                 }
-                ++gpuWriteIdx_;
-            }
-            if (svcMs < 500.0) {
-                stats_.last_service_ms = svcMs;
-                ++stats_.service_samples;
-                if (serviceSamples_.size() < kMaxTimingSamples) {
-                    serviceSamples_.push_back(svcMs);
-                } else {
-                    serviceSamples_[serviceWriteIdx_ % kMaxTimingSamples] = svcMs;
+                if (svcMs < 500.0) {
+                    stats_.last_service_ms = svcMs;
+                    ++stats_.service_samples;
+                    if (serviceSamples_.size() < kMaxTimingSamples) {
+                        serviceSamples_.push_back(svcMs);
+                    } else {
+                        serviceSamples_[serviceWriteIdx_ % kMaxTimingSamples] = svcMs;
+                    }
+                    ++serviceWriteIdx_;
                 }
-                ++serviceWriteIdx_;
             }
         }
         out.slot = slotIdx;
@@ -737,8 +754,6 @@ private:
     double gpuTickMs_ = 0.0;
     Slot slots_[3];
     uint64_t nextTicket_ = 0;
-    HANDLE wakeEvent_ = nullptr;
-    std::mutex waitMu_;
     mutable std::mutex statsMu_;
     Stats stats_{};
     std::vector<double> serviceSamples_;

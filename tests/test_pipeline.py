@@ -994,6 +994,22 @@ class PipelineTests(unittest.TestCase):
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
+    def test_vk_dx12_wait_cases(self):
+        if os.name != "nt":
+            self.skipTest("WARP DX12 wait concurrency test requires Windows")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file():
+            self.skipTest("requires native Windows toolchain")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "vk_dx12_wait_cases.exe"
+            subprocess.run(
+                [COMPILER, "-std=c++17", "-O2", "-static", "-DUNICODE", "-D_UNICODE",
+                 "-Inative", "tests/vk_dx12_wait_cases.cpp", "-o", exe,
+                 "-ld3d11", "-ld3d12", "-ldxgi", "-lole32", "-luuid"],
+                cwd=Path(__file__).resolve().parents[1], check=True, timeout=120,
+            )
+            subprocess.run([exe], cwd=folder, check=True, timeout=60)
+
     def test_vk_dx12_auto_check(self):
         if os.name != "nt":
             self.skipTest("Adreno Vulkan DX12-input auto hardening test")
