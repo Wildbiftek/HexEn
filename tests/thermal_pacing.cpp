@@ -28,18 +28,15 @@ int main() {
     assert(d.state == ThermalState::Cool && d.cap_frame_stride == 1 && d.cap_npu_hz == 0.0);
 
     // Enter Warm at >= 37 W -> stride 1 (avoids fractional beat against 30/60 FPS)
-    // Default relative_rate_caps=true: 15.0 ms -> 85% of 66.67 Hz = 56.67 Hz (<= 60 Hz cap).
+    // Default relative_rate_caps=false: legacy fixed 60 Hz Warm / 45 Hz Hot caps.
     d = gov.evaluate(4500.0, 40.0, 1, 15.0);
-    assert(d.state == ThermalState::Warm && d.cap_frame_stride == 1 &&
-           std::abs(d.cap_npu_hz - (1000.0 / 15.0) * 0.85) < 1e-6);
+    assert(d.state == ThermalState::Warm && d.cap_frame_stride == 1 && d.cap_npu_hz == 60.0);
 
     // Enter Hot after 2 samples >= 48 W and dwell >= 3000 ms -> stride 2 (every 2nd game frame)
-    // Default relative_rate_caps=true: 15.0 ms -> 65% of 66.67 Hz = 43.33 Hz (<= 45 Hz cap).
     d = gov.evaluate(6000.0, 49.0, 1, 15.0);
     assert(d.state == ThermalState::Warm); // streak=1 and dwell<3s
     d = gov.evaluate(8000.0, 49.0, 1, 15.0);
-    assert(d.state == ThermalState::Hot && d.cap_frame_stride == 2 &&
-           std::abs(d.cap_npu_hz - (1000.0 / 15.0) * 0.65) < 1e-6);
+    assert(d.state == ThermalState::Hot && d.cap_frame_stride == 2 && d.cap_npu_hz == 45.0);
 
     // Hysteresis holds Hot at 44 W (> 43 W)
     d = gov.evaluate(11500.0, 44.0, 1, 15.0);
@@ -169,11 +166,12 @@ int main() {
     // action_enabled=false remains inert
     assert(pacer.evaluate_capture(false, ThermalState::Hot, false, false).override_poll_us == -1);
 
-    // Step 3a: Relative Async rate caps (default ON, --no-thermal-relative-caps opt-out):
+    // Step 3a / r32 Step 1c: Relative Async rate caps (opt-in --thermal-relative-caps; default OFF after live AC < 2 W Hot savings):
     // 85% Warm / 65% Hot of preset max rate, never above 60 / 45 Hz, and 0 cap overhead while Cool.
     {
         ThermalPacingGovernor g640;
-        assert(g640.relative_rate_caps == true);
+        assert(g640.relative_rate_caps == false);
+        g640.relative_rate_caps = true;
         g640.reset(0);
         // 1x_640 (~21.5 ms -> ~46.51 Hz max): Cool = 0.0 (uncapped), Warm = 39.53 Hz (< 60), Hot = 30.23 Hz (< 45)
         for (int i = 0; i < 12; ++i) g640.observe_qnn(0, 21.5);
@@ -187,7 +185,8 @@ int main() {
 
         // Fast preset 1x_384 (~9.0 ms -> ~111 Hz max): clamped to legacy 60 Hz Warm / 45 Hz Hot caps!
         ThermalPacingGovernor g384;
-        assert(g384.relative_rate_caps == true);
+        assert(g384.relative_rate_caps == false);
+        g384.relative_rate_caps = true;
         g384.reset(1);
         for (int i = 0; i < 12; ++i) g384.observe_qnn(1, 9.0);
         auto dw3 = g384.evaluate(4500.0, 40.0, 1, 9.0);
@@ -196,10 +195,10 @@ int main() {
         auto dh3 = g384.evaluate(8000.0, 49.0, 1, 9.0);
         assert(dh3.state == ThermalState::Hot && dh3.cap_npu_hz == 45.0);
 
-        // Opt-out (--no-thermal-relative-caps -> relative_rate_caps == false) keeps legacy fixed 60 / 45 Hz even at 21.5 ms.
+        // Default (relative_rate_caps == false) keeps legacy fixed 60 / 45 Hz even at 21.5 ms.
         ThermalPacingGovernor gleg;
         gleg.reset(0);
-        gleg.relative_rate_caps = false;
+        assert(gleg.relative_rate_caps == false);
         for (int i = 0; i < 12; ++i) gleg.observe_qnn(0, 21.5);
         auto dwl = gleg.evaluate(4500.0, 40.0, 1, 21.5);
         assert(dwl.state == ThermalState::Warm && dwl.cap_npu_hz == 60.0);
@@ -259,6 +258,7 @@ int main() {
     // Also confirms pre-Hot Cool samples (15 W) do NOT poison the Hot baseline median!
     {
         ThermalPacingGovernor ga;
+        ga.relative_rate_caps = true;
         ga.reset(0);
         for (int i = 0; i < 12; ++i) ga.observe_qnn(0, 31.0); // 2x_512_640 -> 65% Hot = ~20.97 Hz (< 45 Hz)
         // Sit Cool at 15 W first (must NOT poison Hot baseline!)

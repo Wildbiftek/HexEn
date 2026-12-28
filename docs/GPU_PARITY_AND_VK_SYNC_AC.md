@@ -29,19 +29,21 @@ Target: `dx11_capture` `2880×1800` `60 FPS` HDR-FP16 & SDR-BGRA8 (`results/prob
 
 Target: *Clair Obscur: Expedition 33* (`2880×1800` Borderless HDR-FP16, GPU saturated at `~19.5 W`, `SoC ~50–53 W`; `results/probes/overnight_ac/summary_full_run1.json`, `7/7` Async GPU arms **PASS**, `0` DX11 CPU fallbacks, `0` Vulkan faults).
 
-> **Scope & Benchmark Status Note:**
+> **Scope & Repeated Mirrored Benchmark Note (Updated with 30 s ABBA AC Runs):**
 > - **Async foveation applies only to `2×` mixed presets** (pass 1 foveated, pass 2 uniform so Async motion alignment and scene rejection keep a uniform output grid). The default **`1x_640`** Async preset gets nothing from foveation; `1×` foveation is Sync-only (`1x_512 → 1x_448` in Section 1 above).
-> - The `2x_512_640` rows below were captured before `--thermal-relative-caps` became default in r31 (`97fdb5a`), lasted `12 s` per arm, and ran uniform-first. A mirrored `30 s`/arm ABBA repeat on AC (with `--thermal-relative-caps` ON vs OFF, plus `1x_640` on a 60 FPS Hot game) is queued to replace these numbers and verify real Hot-band SoC watt savings.
+> - The `2x_512_640` rows below replace the earlier r31 12 s single-order measurements with repeated **30 s/arm mirrored ABBA** runs on *Clair Obscur* (`results/probes/r32_live_ac/summary.json`, `36/36` arms **VALID** with PresentMon display confirmation, `0` fallbacks, `0` faults, warm SoC `~50–52 W`, `--thermal-relative-caps` OFF).
 
-| Arm (*Clair Obscur* Async HDR) | Renderer | Grid (Selected → Working) | Disp / Game FPS | Fresh/s | Age p50 / p95 (ms) | Gap p95 (ms) | QNN (ms) | GPU / NPU / SoC (W) | GPU Frames (`dx11=0`) |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| DX12 Async `2x_512_640` Uniform | DX12 Overlap | `2x_512_640` | `26.3 / 26.5` | `21.5` | `86.4 / 115.3` | `52.1` | `36.0` | `19.51 / 3.99 / 53.28` | `dx12=371` |
-| **DX12 Async `2x_512_640` Foveated** | DX12 Overlap | `2x_512_640 → 2x_384_640` | `26.6 / 27.0` | **`23.8`** (`+10.7%`) | **`74.3 / 89.9`** (`−25.4 ms` p95) | **`50.5`** | **`30.9`** (`−5.1 ms`) | `19.97 / 4.06 / 53.48` | `dx12=375` |
-| Vulkan Async `2x_512_640` Uniform | Vulkan 1.4 Apex | `2x_512_640` | `23.6 / 23.6` | `17.7` | `114.2 / 189.6` | `72.3` | `36.1` | `19.92 / 3.65 / 51.86` | `vk=333` |
-| **Vulkan Async `2x_512_640` Foveated** | Vulkan 1.4 Apex | `2x_512_640 → 2x_384_640` | **`24.6 / 24.6`** | **`21.8`** (**`+23.2%`**) | **`84.7 / 148.5`** (**`−41.1 ms`** p95) | **`67.8`** | **`31.0`** (`−5.1 ms`) | `19.58 / 3.46 / 51.01` (`−0.85 W`) | `vk=349` |
-| **Vulkan GPU Neural X-Ray (`heatmap`)** | Vulkan 1.4 Apex | `1x_640` | `25.7 / 25.8` | `20.6` | `80.0 / 173.3` | `58.4` | `22.0` | `19.46 / 2.61 / 49.49` | `vk=366` |
-| **DX12 GPU Neural X-Ray (`delta`)** | DX12 Overlap | `1x_640` | `27.9 / 28.3` | `21.8` | `54.2 / 78.5` | `53.1` | `21.8` | `18.96 / 3.06 / 50.02` | `dx12=393` |
-| **Vulkan Cinematic Look + Auto Quality** | Vulkan 1.4 Apex | `1x_640 → 1x_512` (auto) | `24.6 / 24.6` | `15.3` | `71.7 / 138.3` | `66.6` | `14.5` | `19.57 / 1.89 / 49.17` | `vk=348` |
+| Arm (*Clair Obscur* Async HDR, 30 s Mirrored ABBA) | Renderer | Grid (Selected → Working) | Fresh/s *(med, spread)* | Age p50 / p95 (ms) | Gap p95 (ms) | Game FPS *(med)* | PM Conf FPS (Drop%) | GPU / NPU / SoC (W) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| DX12 Async `2x_512_640` Uniform | DX12 Overlap | `2x_512_640` | `18.09` (`16.88..19.30`) | `81.9 / 111.7` | `65.6` | `21.86` | `22.14` (`0.7%`) | `16.9 / 3.8 / 50.9` |
+| **DX12 Async `2x_512_640` Foveated** | DX12 Overlap | `2x_512_640 → 2x_384_640` | `17.52` (`16.67..18.37`) | **`60.2 / 97.3`** (**`−21.7 / −14.4 ms`**) | `65.0` | `21.94` | `22.30` (`0.4%`) | `16.8 / 3.2 / 49.9` (`−1.0 W`) |
+| Vulkan Async `2x_512_640` Uniform | Pure Vulkan 1.4 | `2x_512_640` | `20.84` (`19.81..21.88`) | `94.0 / 131.8` | `65.2` | `22.50` | `19.63` (`14.7%`) | `16.6 / 3.7 / 51.2` |
+| **Vulkan Async `2x_512_640` Foveated** | Pure Vulkan 1.4 | `2x_512_640 → 2x_384_640` | `18.09` (`16.53..19.65`) | `94.5 / 137.1` | `67.7` | `21.52` | `18.55` (`15.4%`) | `16.3 / 3.0 / 49.8` (`−1.4 W`) |
+| DX12 Async `2x_512_640` Bal (`--thermal-relative-caps` OFF → ON) | DX12 Overlap | `2x_512_640 → 2x_384_640` | `18.97 → 19.33` | `60.6/85.3 → 70.4/101.9` (`+16.6 ms` p95) | `58.9 → 59.2` | `24.63 → 24.63` | `25.05 → 25.03` | `51.87 → 51.58 W` (**`+0.29 W` saved < 2 W → default reverted OFF**) |
+| Vulkan Async `2x_512_640` Bal (`--thermal-relative-caps` OFF → ON) | Pure Vulkan 1.4 | `2x_512_640 → 2x_384_640` | `21.76 → 20.45` | `87.4/125.4 → 88.7/131.1` (`+5.7 ms` p95) | `60.8 → 61.7` | `24.17 → 24.20` | `21.06 → 20.77` | `52.35 → 52.10 W` (**`+0.25 W` saved < 2 W → default reverted OFF**) |
+| **Vulkan GPU Neural X-Ray (`heatmap`)** *(12 s r31 check)* | Vulkan 1.4 Apex | `1x_640` | `20.6` | `80.0 / 173.3` | `58.4` | `25.8` | — | `19.5 / 2.6 / 49.5` |
+| **DX12 GPU Neural X-Ray (`delta`)** *(12 s r31 check)* | DX12 Overlap | `1x_640` | `21.8` | `54.2 / 78.5` | `53.1` | `28.3` | — | `19.0 / 3.1 / 50.0` |
+| **Vulkan Cinematic Look + Auto Quality** *(12 s r31 check)* | Vulkan 1.4 Apex | `1x_640 → 1x_512` (auto) | `15.3` | `71.7 / 138.3` | `66.6` | `24.6` | — | `19.6 / 1.9 / 49.2` |
 
 *(Confirmed `p3_vk_cinematic_auto` applied exact `wilsjo2` Cinematic values: `nr_tone = 0.80`, `nr_structure = 0.50`, `image = {lighting: 108, color: 100, detail: 100, highlights: 25}`, and `GpuPresetHysteresis` held `1x_512` stably on Vulkan with `0` oscillation or CPU fallbacks.)*
 

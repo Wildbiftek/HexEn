@@ -141,6 +141,8 @@ int main() {
     for(int i=0;i<30;++i) guard.consumed(1,true,true,15.5);
     assert(guard.baseline_samples==12 && guard.cold_qnn_ms==15.5);
     assert(guard.evaluate(0,25,1,15.5).state==ThermalState::Cool);
+    assert(guard.relative_rate_caps==false);
+    guard.relative_rate_caps=true;
     assert(std::abs(guard.evaluate(2000,21,0,15.5).cap_npu_hz-(1000.0/15.5)*0.85)<1e-6);
     guard.evaluate(4000,29,0,15.5);
     assert(std::abs(guard.evaluate(6000,29,0,15.5).cap_npu_hz-(1000.0/15.5)*0.65)<1e-6);

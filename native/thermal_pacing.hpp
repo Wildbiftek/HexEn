@@ -229,7 +229,7 @@ struct ThermalPacingGovernor {
     int hot_streak = 0;
     int cool_streak = 0;
     bool duty_regressed = false;
-    bool relative_rate_caps = true; // default ON (--no-thermal-relative-caps opt-out): 85% Warm / 65% Hot of preset max rate
+    bool relative_rate_caps = false; // opt-in (--thermal-relative-caps): 85% Warm / 65% Hot of preset max rate (reverted default OFF after r32 live AC showed +0.25-0.29 W Hot savings < 2 W)
     MedianWattSavingsGuard async_rel_guard{};
 
     static constexpr double kWarmRelativeFrac = 0.85;
