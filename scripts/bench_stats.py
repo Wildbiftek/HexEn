@@ -76,6 +76,10 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "npu_pickup_p50_ms": False,
     "vk_dx12_service_p50_ms": False,
     "vk_dx12_service_p95_ms": False,
+    "dx12_wait_p95_ms": False,
+    "dx12_wait_max_ms": False,
+    "present_wait_p95_ms": False,
+    "acquire_p95_ms": False,
 }
 
 ALL_REPORT_METRICS: tuple[str, ...] = tuple(METRIC_HIGHER_IS_BETTER.keys())

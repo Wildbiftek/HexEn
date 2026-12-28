@@ -46,6 +46,21 @@ Calibrated against 6-block A/A noise floors (`SDC95`: Async `fresh 1.62/s`, `age
 | `r33_sync_overlap_320_384` | `--vk-sync-overlap` on vs off (`fifo_wait2`) | `18/18` | All primary metrics within noise (`0%` drops, `ov=287`, `gap95 +11.0 ms` directional) — kept opt-in |
 | `r33_foveate_vk_512_640` | `2x_512_640` balanced vs off (`fifo_wait2`) | `12/12` | `age95 −11.4 ms`, `gap95 −5.0 ms`, `pickup −5.8 ms`, `NPU −0.47 W` (`cAge95 −17.6 ms` directional) |
 
+#### Complete r33 `--vk-dx12-input` Breakdown (`off` vs `auto` vs `on`, `docs/benchmarks/r33_live_ac_dx12in_summary.json`)
+
+Published with matching `(mode, preset)` A/A noise floors applied (`36/36 VALID`, `0` faults, `0` timeouts, `0` fallbacks):
+
+| Arm (`fifo_wait2`, 6×30 s) | Fresh/s *(med)* | Age p95 (ms) | cAge p95 (ms) | Gap p95 (ms) | PM FPS | Game FPS | J/disp | DX12 Svc p50/p95 (ms) | Auto On/Off | PresentWait p95 (ms) | Acquire p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Async `1x_640` `off` | `20.45` | `116.0` | `190.3` | `58.7` | `25.81` | `25.15` | `2.085` | `0.00 / 0.00` | `0 / 0` | `0.003` | `0.021` |
+| Async `1x_640` `auto` | `22.34` | `77.7` | `156.9` | `65.5` | `24.98` | `24.51` | `2.150` | `1.54 / 4.09` | `1 / 0` | `28.290` | `0.144` |
+| Async `1x_640` `on` | `22.21` | `78.3` | `163.7` | `66.9` | `25.12` | `24.50` | `2.138` | `1.57 / 4.82` | `0 / 0` | `30.072` | `0.087` |
+| Sync `1x_384` `off` | `24.17` | `69.8` | `117.8` | `87.6` | `24.64` | `25.42` | `2.088` | `0.00 / 0.00` | `0 / 0` | `0.006` | `0.033` |
+| Sync `1x_384` `auto` | `25.43` | `17.9` | `99.4` | `57.4` | `25.94` | `25.50` | `1.937` | `2.67 / 5.83` | `1 / 0` | `0.007` | `0.050` |
+| Sync `1x_384` `on` | `26.46` | `17.9` | `101.6` | `55.1` | `27.00` | `26.53` | `1.873` | `2.67 / 5.83` | `0 / 0` | `0.007` | `0.054` |
+
+*(Note: in Async `auto`/`on`, `present_wait_p95` jumped from `0.003 ms` in `off` to `28.29–30.07 ms` across blocks 2–6 while Sync remained `0.007 ms`; r34 Step 1a adds per-frame `dx12_wait_ms` vs `present_wait_ms` vs `acquire_ms` logging and gap correlation to separate CPU DX12 wait stalls from depth-2 FIFO pacing.)*
+
 | Arm (*Clair Obscur* Async HDR, 30 s Mirrored ABBA) | Renderer | Grid (Selected → Working) | Fresh/s *(med, spread)* | Age p50 / p95 (ms) | Gap p95 (ms) | Game FPS *(med)* | PM Conf FPS (Drop%) | GPU / NPU / SoC (W) |
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | DX12 Async `2x_512_640` Uniform | DX12 Overlap | `2x_512_640` | `18.09` (`16.88..19.30`) | `81.9 / 111.7` | `65.6` | `21.86` | `22.14` (`0.7%`) | `16.9 / 3.8 / 50.9` |

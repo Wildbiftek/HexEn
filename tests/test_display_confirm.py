@@ -227,6 +227,72 @@ class DisplayConfirmTests(unittest.TestCase):
         table = bs.format_comparison_table("arm_a", "arm_b", comp)
         self.assertIn("REGRESSIONS DETECTED: age_p95_ms", table)
 
+    def test_auto_heavy_load_requires_dx12_activation_and_aa_noise_gating(self):
+        from scripts import bench_r32_live_ac as br
+        from scripts import bench_stats as bs
+
+        # Step 1c: auto arm under heavy load with 0 DX12 submits MUST be INCONCLUSIVE, not VALID
+        v_no_sub = dc.evaluate_run_validity(
+            expected_presentation="vulkan", dx12_frames=0, vk_frames=700, cpu_frames=0,
+            dx12_failed=False, vk_failed=False, vk_faults=0, occluded=0,
+            expect_dx12_input="auto", vk_dx12_submits=0,
+            expect_dx12_auto_on=True, vk_dx12_auto_on=0,
+        )
+        self.assertEqual(v_no_sub["status"], "INCONCLUSIVE")
+        self.assertTrue(any("vk_dx12_submits=0" in s for s in v_no_sub["inconclusive"]))
+        self.assertTrue(any("vk_dx12_auto_on=0" in s for s in v_no_sub["inconclusive"]))
+
+        # Even if auto_on flipped once but 0 submits happened, still INCONCLUSIVE!
+        v_zero_sub = dc.evaluate_run_validity(
+            expected_presentation="vulkan", dx12_frames=0, vk_frames=700, cpu_frames=0,
+            dx12_failed=False, vk_failed=False, vk_faults=0, occluded=0,
+            expect_dx12_input="auto", vk_dx12_submits=0,
+            expect_dx12_auto_on=True, vk_dx12_auto_on=1,
+        )
+        self.assertEqual(v_zero_sub["status"], "INCONCLUSIVE")
+        self.assertTrue(any("vk_dx12_submits=0" in s for s in v_zero_sub["inconclusive"]))
+
+        # Step 1b: same-mode + same-preset A/A noise floor must gate paired_comparison verdicts
+        aa_a = [{"block": i + 1, "gap_p95_ms": 60.0 + (4.0 if i % 2 == 0 else -4.0),
+                 "validity": {"status": "VALID"}} for i in range(6)]
+        aa_b = [{"block": i + 1, "gap_p95_ms": 60.0 + (-4.0 if i % 2 == 0 else 4.0),
+                 "validity": {"status": "VALID"}} for i in range(6)]
+        aa_noise = bs.summarize_aa_noise(aa_a, aa_b, metrics=("gap_p95_ms",))
+        self.assertGreater(aa_noise["gap_p95_ms"]["sdc_95"], 5.0)
+        aa_map = {("async", "1x_640"): aa_noise}
+        self.assertIsNotNone(br.resolve_aa_noise(aa_map, "async", "1x_640"))
+        self.assertIsNone(br.resolve_aa_noise(aa_map, "async", "1x_384"))
+        self.assertIsNone(br.resolve_aa_noise(aa_map, "sync", "1x_640"))
+
+        # +3 ms consistent shift clears a 0-noise CI, but MUST become WITHIN_NOISE once aa_noise is passed!
+        ab_a = [{"block": i + 1, "gap_p95_ms": 60.0, "validity": {"status": "VALID"}} for i in range(6)]
+        ab_b = [{"block": i + 1, "gap_p95_ms": 63.0 + 0.05 * i, "validity": {"status": "VALID"}} for i in range(6)]
+        comp_no_aa = bs.paired_comparison(ab_a, ab_b, mode="async", metrics=("gap_p95_ms",))
+        comp_with_aa = bs.paired_comparison(ab_a, ab_b, mode="async", metrics=("gap_p95_ms",),
+                                            aa_noise=br.resolve_aa_noise(aa_map, "async", "1x_640"))
+        self.assertEqual(comp_no_aa["metrics"]["gap_p95_ms"]["verdict"], "REGRESSED")
+        self.assertEqual(comp_with_aa["metrics"]["gap_p95_ms"]["verdict"], "WITHIN_NOISE")
+
+    def test_wait_gap_correlation_and_thresholds(self):
+        # 20 real frames: 18 normal (gap=33 ms, dx12_wait=1 ms), 2 stalled (gap=95 ms, dx12_wait=45 ms)
+        rows = []
+        for i in range(20):
+            stalled = (i in (7, 15))
+            dxw = 45.0 if stalled else 1.0
+            gap = 95.0 if stalled else 33.3
+            rows.append([10000 + i * 333, 50.0, 0, 0, dxw, 0.01, 0.05, gap])
+        # Also include a fill row which should be ignored
+        rows.append([10500, 40.0, 1, 0, 0.0, 0.0, 0.0, 16.6])
+        stats = dc.analyze_wait_gap_correlation(rows)
+        self.assertEqual(stats["n_frames"], 20)
+        self.assertEqual(stats["dx12_wait_ms"]["over_5ms"], 2)
+        self.assertEqual(stats["dx12_wait_ms"]["over_40ms"], 2)
+        self.assertAlmostEqual(stats["dx12_wait_ms"]["max"], 45.0, places=2)
+        self.assertEqual(stats["long_gap_count"], 2)
+        self.assertEqual(stats["long_gap_with_dx12_wait_over_5ms"], 2)
+        self.assertEqual(stats["long_gap_with_dx12_wait_over_40ms"], 2)
+        self.assertGreater(stats["gap_dx12_wait_pearson_r"], 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()

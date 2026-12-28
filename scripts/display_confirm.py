@@ -471,8 +471,11 @@ def evaluate_run_validity(
     elif expect_dx12_input == "off" and vk_dx12_submits > 0:
         failures.append(f"UNEXPECTED_DX12_INPUT(submits={vk_dx12_submits})")
 
-    if expect_dx12_auto_on and vk_dx12_auto_on <= 0:
-        inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_auto_on=0)")
+    if expect_dx12_auto_on:
+        if vk_dx12_auto_on <= 0:
+            inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_auto_on=0)")
+        if vk_dx12_submits <= 0:
+            inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_submits=0)")
     if expect_dx12_auto_off and vk_dx12_auto_off <= 0:
         inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_auto_off=0)")
 
@@ -560,3 +563,85 @@ def enrich_energy_and_display_age(
         if int(real_gap.get("n") or 0) >= 10 and real_gap.get("p95") is not None:
             out["real_display_gap_p95_ms"] = round(float(real_gap["p95"]), 2)
     return out
+
+
+def analyze_wait_gap_correlation(present_join_rows: list | None) -> dict[str, Any]:
+    """Summarize per-frame DX12 wait, present wait, acquire time, and correlation with long overlay gaps.
+
+    Expects optional extended present_join rows:
+      [present_qpc, age_at_present_start_ms, is_fill, suppressed,
+       dx12_wait_ms, present_wait_ms, acquire_ms, overlay_gap_ms]
+    """
+    dx_vals: list[float] = []
+    pw_vals: list[float] = []
+    acq_vals: list[float] = []
+    pairs: list[tuple[float, float]] = []  # (overlay_gap_ms, dx12_wait_ms)
+
+    for row in (present_join_rows or []):
+        if not isinstance(row, (list, tuple)) or len(row) < 8:
+            continue
+        try:
+            is_fill = int(row[2])
+            dxw = float(row[4])
+            pw = float(row[5])
+            acq = float(row[6])
+            gap = float(row[7])
+        except (TypeError, ValueError):
+            continue
+        if is_fill:
+            continue
+        if not all(math.isfinite(x) and x >= 0.0 for x in (dxw, pw, acq, gap)):
+            continue
+        dx_vals.append(dxw)
+        pw_vals.append(pw)
+        acq_vals.append(acq)
+        if gap > 0.0:
+            pairs.append((gap, dxw))
+
+    def _summarize(vals: list[float]) -> dict[str, Any]:
+        d = _dist(vals)
+        d["over_5ms"] = sum(1 for v in vals if v > 5.0)
+        d["over_40ms"] = sum(1 for v in vals if v > 40.0)
+        return d
+
+    long_gap_count = 0
+    long_gap_dx_over_5ms = 0
+    long_gap_dx_over_40ms = 0
+    long_gap_dx_mean: float | None = None
+    normal_gap_dx_mean: float | None = None
+    gap_p95: float | None = None
+    pearson_r: float | None = None
+
+    if len(pairs) >= 10:
+        gaps_only = sorted(g for g, _ in pairs)
+        gap_p95 = _pct(gaps_only, 0.95)
+        long_dx = [dxw for g, dxw in pairs if gap_p95 is not None and g >= gap_p95]
+        norm_dx = [dxw for g, dxw in pairs if gap_p95 is not None and g < gap_p95]
+        long_gap_count = len(long_dx)
+        long_gap_dx_over_5ms = sum(1 for v in long_dx if v > 5.0)
+        long_gap_dx_over_40ms = sum(1 for v in long_dx if v > 40.0)
+        if long_dx:
+            long_gap_dx_mean = round(sum(long_dx) / len(long_dx), 3)
+        if norm_dx:
+            normal_gap_dx_mean = round(sum(norm_dx) / len(norm_dx), 3)
+        mg = sum(g for g, _ in pairs) / len(pairs)
+        md = sum(d for _, d in pairs) / len(pairs)
+        num = sum((g - mg) * (d - md) for g, d in pairs)
+        den_g = sum((g - mg) ** 2 for g, _ in pairs)
+        den_d = sum((d - md) ** 2 for _, d in pairs)
+        if den_g > 1e-12 and den_d > 1e-12:
+            pearson_r = round(num / math.sqrt(den_g * den_d), 4)
+
+    return {
+        "n_frames": len(dx_vals),
+        "dx12_wait_ms": _summarize(dx_vals),
+        "present_wait_ms": _summarize(pw_vals),
+        "acquire_ms": _summarize(acq_vals),
+        "gap_p95_ms": round(gap_p95, 3) if gap_p95 is not None else None,
+        "long_gap_count": long_gap_count,
+        "long_gap_with_dx12_wait_over_5ms": long_gap_dx_over_5ms,
+        "long_gap_with_dx12_wait_over_40ms": long_gap_dx_over_40ms,
+        "long_gap_dx12_wait_mean_ms": long_gap_dx_mean,
+        "normal_gap_dx12_wait_mean_ms": normal_gap_dx_mean,
+        "gap_dx12_wait_pearson_r": pearson_r,
+    }

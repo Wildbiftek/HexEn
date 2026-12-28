@@ -245,13 +245,31 @@ struct AsyncVk {
         uint64_t last_wait_present_id = 0;
         double wait_ms_p50 = 0.0;
         double wait_ms_p95 = 0.0;
+        double wait_ms_max = 0.0;
+        uint64_t wait_over_5ms = 0;
+        uint64_t wait_over_40ms = 0;
         double acquire_ms_p50 = 0.0;
         double acquire_ms_p95 = 0.0;
+        double acquire_ms_max = 0.0;
+        uint64_t acquire_over_5ms = 0;
+        uint64_t acquire_over_40ms = 0;
+        uint64_t dx12_wait_calls = 0;
+        double dx12_wait_ms_p50 = 0.0;
+        double dx12_wait_ms_p95 = 0.0;
+        double dx12_wait_ms_max = 0.0;
+        uint64_t dx12_wait_over_5ms = 0;
+        uint64_t dx12_wait_over_40ms = 0;
         double present_call_ms_p50 = 0.0;
         double present_call_ms_p95 = 0.0;
         bool using_fence_fallback = false;
     };
+    struct LastPresentWaitTimes {
+        double dx12_wait_ms = 0.0;
+        double present_wait_ms = 0.0;
+        double acquire_ms = 0.0;
+    };
     virtual PresentPacingStats present_pacing_stats() const { return {}; }
+    virtual LastPresentWaitTimes last_present_wait_times() const { return {}; }
     virtual int64_t last_present_start_qpc() const { return 0; }
     virtual double last_present_start_wall_ms() const { return 0.0; }
     virtual void set_dx12_input_active(bool /*enable*/) {}

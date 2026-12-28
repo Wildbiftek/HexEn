@@ -441,12 +441,25 @@ struct ApexRenderer final : AsyncVk {
     uint64_t presentWaitCalls = 0;
     uint64_t presentWaitTimeouts = 0;
     uint64_t presentFenceFallbackWaits = 0;
+    double presentWaitMaxMs = 0.0;
+    uint64_t presentWaitOver5Ms = 0;
+    uint64_t presentWaitOver40Ms = 0;
+    double presentAcquireMaxMs = 0.0;
+    uint64_t presentAcquireOver5Ms = 0;
+    uint64_t presentAcquireOver40Ms = 0;
+    uint64_t dx12WaitCalls = 0;
+    double dx12WaitMaxMs = 0.0;
+    uint64_t dx12WaitOver5Ms = 0;
+    uint64_t dx12WaitOver40Ms = 0;
     std::vector<double> presentWaitSamples;
     std::vector<double> presentAcquireSamples;
+    std::vector<double> dx12WaitSamples;
     std::vector<double> presentCallSamples;
     size_t presentWaitWriteIdx = 0;
     size_t presentAcquireWriteIdx = 0;
+    size_t dx12WaitWriteIdx = 0;
     size_t presentCallWriteIdx = 0;
+    LastPresentWaitTimes lastPresentWaits{};
 
     static void pushRingSample(std::vector<double>& buf, size_t& idx, double val) {
         constexpr size_t kMax = 4096;
@@ -3507,6 +3520,10 @@ struct ApexRenderer final : AsyncVk {
         }
         const int drawSlot = (pendingDrawSlot >= 0 && pendingDrawSlot < 3) ? pendingDrawSlot : curSlot;
         auto& s = slots[drawSlot];
+        lastPresentWaits = {};
+        double thisPresentWaitMs = 0.0;
+        double thisDx12WaitMs = 0.0;
+        double thisAcquireMs = 0.0;
 
         // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
         if (s.proxyRecorded && wake) {
@@ -3550,7 +3567,12 @@ struct ApexRenderer final : AsyncVk {
                 if (didWait) {
                     ++presentWaitCalls;
                     if (wr == VK_TIMEOUT) ++presentWaitTimeouts;
-                    pushRingSample(presentWaitSamples, presentWaitWriteIdx, nowMs() - tw0);
+                    thisPresentWaitMs = std::max(0.0, nowMs() - tw0);
+                    pushRingSample(presentWaitSamples, presentWaitWriteIdx, thisPresentWaitMs);
+                    if (thisPresentWaitMs > presentWaitMaxMs) presentWaitMaxMs = thisPresentWaitMs;
+                    if (thisPresentWaitMs > 5.0) ++presentWaitOver5Ms;
+                    if (thisPresentWaitMs > 40.0) ++presentWaitOver40Ms;
+                    lastPresentWaits.present_wait_ms = thisPresentWaitMs;
                 }
                 if (wr == VK_ERROR_DEVICE_LOST) {
                     hasPendingDraw = false;
@@ -3573,6 +3595,7 @@ struct ApexRenderer final : AsyncVk {
         if (s.dx12ProducedProxy && inputProducer) {
             bool waitOk = false;
             bool fatalLoss = false;
+            const double tdx0 = nowMs();
             if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
                 try {
                     if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
@@ -3590,6 +3613,13 @@ struct ApexRenderer final : AsyncVk {
                     fatalLoss = true;
                 }
             }
+            thisDx12WaitMs = std::max(0.0, nowMs() - tdx0);
+            ++dx12WaitCalls;
+            pushRingSample(dx12WaitSamples, dx12WaitWriteIdx, thisDx12WaitMs);
+            if (thisDx12WaitMs > dx12WaitMaxMs) dx12WaitMaxMs = thisDx12WaitMs;
+            if (thisDx12WaitMs > 5.0) ++dx12WaitOver5Ms;
+            if (thisDx12WaitMs > 40.0) ++dx12WaitOver40Ms;
+            lastPresentWaits.dx12_wait_ms = thisDx12WaitMs;
             if (waitOk) {
                 dx12Ready = true;
                 if (dx12Ps.gpu_exec_ms > 0.0 && dx12Ps.gpu_exec_ms < 200.0) {
@@ -3608,7 +3638,12 @@ struct ApexRenderer final : AsyncVk {
         uint32_t imgIdx = 0;
         const double tacq0 = nowMs();
         VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
-        pushRingSample(presentAcquireSamples, presentAcquireWriteIdx, nowMs() - tacq0);
+        thisAcquireMs = std::max(0.0, nowMs() - tacq0);
+        pushRingSample(presentAcquireSamples, presentAcquireWriteIdx, thisAcquireMs);
+        if (thisAcquireMs > presentAcquireMaxMs) presentAcquireMaxMs = thisAcquireMs;
+        if (thisAcquireMs > 5.0) ++presentAcquireOver5Ms;
+        if (thisAcquireMs > 40.0) ++presentAcquireOver40Ms;
+        lastPresentWaits.acquire_ms = thisAcquireMs;
         if (acq == VK_ERROR_DEVICE_LOST) {
             hasPendingDraw = false;
             pendingDrawSlot = -1;
@@ -4318,14 +4353,30 @@ struct ApexRenderer final : AsyncVk {
         ps.last_wait_present_id = lastWaitPresentId;
         ps.wait_ms_p50 = samplePct(presentWaitSamples, 0.50);
         ps.wait_ms_p95 = samplePct(presentWaitSamples, 0.95);
+        ps.wait_ms_max = presentWaitMaxMs;
+        ps.wait_over_5ms = presentWaitOver5Ms;
+        ps.wait_over_40ms = presentWaitOver40Ms;
         ps.acquire_ms_p50 = samplePct(presentAcquireSamples, 0.50);
         ps.acquire_ms_p95 = samplePct(presentAcquireSamples, 0.95);
+        ps.acquire_ms_max = presentAcquireMaxMs;
+        ps.acquire_over_5ms = presentAcquireOver5Ms;
+        ps.acquire_over_40ms = presentAcquireOver40Ms;
+        ps.dx12_wait_calls = dx12WaitCalls;
+        ps.dx12_wait_ms_p50 = samplePct(dx12WaitSamples, 0.50);
+        ps.dx12_wait_ms_p95 = samplePct(dx12WaitSamples, 0.95);
+        ps.dx12_wait_ms_max = dx12WaitMaxMs;
+        ps.dx12_wait_over_5ms = dx12WaitOver5Ms;
+        ps.dx12_wait_over_40ms = dx12WaitOver40Ms;
         ps.present_call_ms_p50 = samplePct(presentCallSamples, 0.50);
         ps.present_call_ms_p95 = samplePct(presentCallSamples, 0.95);
         ps.using_fence_fallback = (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) &&
                                   (cfg.present_wait_depth > 0) &&
                                   !caps.present_wait2 && !caps.present_wait;
         return ps;
+    }
+
+    LastPresentWaitTimes last_present_wait_times() const override {
+        return lastPresentWaits;
     }
 
     int64_t last_present_start_qpc() const override {

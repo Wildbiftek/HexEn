@@ -117,10 +117,43 @@ def extract_session_metrics(
         npu_pickup_p95 = float(req(ah, "pickup_ms_p95", "async_handoff") or 0.0)
 
     vk_actual_present_mode = ""
+    vk_pace = sess.get("vk_present_pacing")
+    present_wait_p50 = 0.0
+    present_wait_p95 = 0.0
+    present_wait_max = 0.0
+    present_wait_over_5ms = 0
+    present_wait_over_40ms = 0
+    acquire_p50 = 0.0
+    acquire_p95 = 0.0
+    acquire_max = 0.0
+    acquire_over_5ms = 0
+    acquire_over_40ms = 0
+    dx12_wait_calls = 0
+    dx12_wait_p50 = 0.0
+    dx12_wait_p95 = 0.0
+    dx12_wait_max = 0.0
+    dx12_wait_over_5ms = 0
+    dx12_wait_over_40ms = 0
     if presentation == "vulkan":
         pm_val = req(sess, "vk_actual_present_mode", "root")
         if isinstance(pm_val, str):
             vk_actual_present_mode = pm_val
+        present_wait_p50 = float(req(vk_pace, "wait_ms_p50", "vk_present_pacing") or 0.0)
+        present_wait_p95 = float(req(vk_pace, "wait_ms_p95", "vk_present_pacing") or 0.0)
+        present_wait_max = float(req(vk_pace, "wait_ms_max", "vk_present_pacing") or 0.0)
+        present_wait_over_5ms = int(req(vk_pace, "wait_over_5ms", "vk_present_pacing") or 0)
+        present_wait_over_40ms = int(req(vk_pace, "wait_over_40ms", "vk_present_pacing") or 0)
+        acquire_p50 = float(req(vk_pace, "acquire_ms_p50", "vk_present_pacing") or 0.0)
+        acquire_p95 = float(req(vk_pace, "acquire_ms_p95", "vk_present_pacing") or 0.0)
+        acquire_max = float(req(vk_pace, "acquire_ms_max", "vk_present_pacing") or 0.0)
+        acquire_over_5ms = int(req(vk_pace, "acquire_over_5ms", "vk_present_pacing") or 0)
+        acquire_over_40ms = int(req(vk_pace, "acquire_over_40ms", "vk_present_pacing") or 0)
+        dx12_wait_calls = int(req(vk_pace, "dx12_wait_calls", "vk_present_pacing") or 0)
+        dx12_wait_p50 = float(req(vk_pace, "dx12_wait_ms_p50", "vk_present_pacing") or 0.0)
+        dx12_wait_p95 = float(req(vk_pace, "dx12_wait_ms_p95", "vk_present_pacing") or 0.0)
+        dx12_wait_max = float(req(vk_pace, "dx12_wait_ms_max", "vk_present_pacing") or 0.0)
+        dx12_wait_over_5ms = int(req(vk_pace, "dx12_wait_over_5ms", "vk_present_pacing") or 0)
+        dx12_wait_over_40ms = int(req(vk_pace, "dx12_wait_over_40ms", "vk_present_pacing") or 0)
 
     fills_presented = int((fw_stats or {}).get("fills_presented") or 0) if isinstance(fw_stats, dict) else 0
     extra_args = extra_args or []
@@ -154,6 +187,22 @@ def extract_session_metrics(
         "vk_dx12_service_p95_ms": round(vk_dx12_service_p95, 2),
         "vk_dx12_auto_on": vk_dx12_auto_on,
         "vk_dx12_auto_off": vk_dx12_auto_off,
+        "present_wait_p50_ms": round(present_wait_p50, 3),
+        "present_wait_p95_ms": round(present_wait_p95, 3),
+        "present_wait_max_ms": round(present_wait_max, 3),
+        "present_wait_over_5ms": present_wait_over_5ms,
+        "present_wait_over_40ms": present_wait_over_40ms,
+        "acquire_p50_ms": round(acquire_p50, 3),
+        "acquire_p95_ms": round(acquire_p95, 3),
+        "acquire_max_ms": round(acquire_max, 3),
+        "acquire_over_5ms": acquire_over_5ms,
+        "acquire_over_40ms": acquire_over_40ms,
+        "dx12_wait_calls": dx12_wait_calls,
+        "dx12_wait_p50_ms": round(dx12_wait_p50, 3),
+        "dx12_wait_p95_ms": round(dx12_wait_p95, 3),
+        "dx12_wait_max_ms": round(dx12_wait_max, 3),
+        "dx12_wait_over_5ms": dx12_wait_over_5ms,
+        "dx12_wait_over_40ms": dx12_wait_over_40ms,
         "sync_overlapped": sync_overlapped,
         "npu_pickup_p50_ms": round(npu_pickup_p50, 2),
         "npu_pickup_p95_ms": round(npu_pickup_p95, 2),
@@ -229,6 +278,35 @@ def mirrored_schedule(
     return bs.interleaved_blocks_schedule(specs, blocks=blocks)
 
 
+def resolve_aa_noise(
+    aa_map: dict[tuple[str, str], dict],
+    mode: str,
+    preset: str,
+) -> dict | None:
+    """Return matching same-mode, same-preset A/A noise floor dict (never cross-preset)."""
+    return aa_map.get((mode.lower(), preset))
+
+
+def load_aa_noise_map(summary_path: Path) -> dict[tuple[str, str], dict]:
+    """Load (mode, preset) -> A/A noise dict from a saved benchmark summary.json."""
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    out: dict[tuple[str, str], dict] = {}
+    arms_by_phase: dict[str, list[dict]] = {}
+    for arm in data.get("arms") or []:
+        if isinstance(arm, dict) and arm.get("phase"):
+            arms_by_phase.setdefault(str(arm["phase"]), []).append(arm)
+    for pid, sm in (data.get("summaries") or {}).items():
+        if not isinstance(sm, dict) or "_aa_noise" not in sm:
+            continue
+        key = sm.get("_aa_key")
+        if isinstance(key, list) and len(key) == 2:
+            out[(str(key[0]).lower(), str(key[1]))] = sm["_aa_noise"]
+        elif pid in arms_by_phase and arms_by_phase[pid]:
+            a0 = arms_by_phase[pid][0]
+            out[(str(a0.get("mode", "")).lower(), str(a0.get("preset", "")))] = sm["_aa_noise"]
+    return out
+
+
 def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str, str, str, str, str, list[str], bool]]]]:
     """Return ordered list of (phase_id, description, scheduled_arms)."""
     want = set(args.phases)
@@ -261,6 +339,33 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
                  ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
                 ("aa_s_arm2", "sync", "vulkan", "1x_384",
                  ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r34_vs_dx12_async" in want:
+        plan.append((
+            "r34_vs_dx12_async_640",
+            f"r34 Step 7a Async 1x_640 (fifo_wait2): Vulkan off vs Vulkan auto vs DX12 Overlap ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r34_a_vk_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-thermal-relative-caps"], False),
+                ("r34_a_vk_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo_wait2", "--no-thermal-relative-caps"], False),
+                ("r34_a_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r34_vs_dx12_sync" in want:
+        plan.append((
+            "r34_vs_dx12_sync_384",
+            f"r34 Step 7a Sync 1x_384 (fifo_wait2): Vulkan off vs Vulkan auto vs DX12 Sync ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r34_s_vk_off", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
+                ("r34_s_vk_auto", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
+                ("r34_s_dx12", "sync", "dx12", "1x_384", [], False),
             ], blocks=n_blocks),
         ))
 
@@ -523,6 +628,8 @@ def run_arm(
     block_idx: int = 1,
     use_presentmon: bool = False,
     trace_lifecycle: bool = False,
+    expect_heavy_load: bool = True,
+    expect_auto_off: bool = False,
 ) -> dict:
     if not ct.windll.user32.IsWindow(ct.c_void_p(hwnd)):
         raise RuntimeError(f"Target window HWND={hwnd} disappeared before {tag}")
@@ -604,11 +711,14 @@ def run_arm(
     if not row["preset"]:
         row["preset"] = preset
 
+    pjoin = (sess.get("present_join") or {}).get("rows")
+    if pjoin:
+        row["wait_gap_correlation"] = dc.analyze_wait_gap_correlation(pjoin)
+
     pm_summary: dict | None = None
     if use_presentmon:
         qwin = sess.get("qpc_window")
         qfreq = sess.get("qpc_frequency")
-        pjoin = (sess.get("present_join") or {}).get("rows")
         if pm_err:
             pm_summary = {"status": "unavailable", "reason": pm_err}
         elif qwin and len(qwin) == 2 and qfreq:
@@ -624,7 +734,9 @@ def run_arm(
         else:
             pm_summary = {"status": "unavailable", "reason": "Session JSON missing qpc_window/qpc_frequency"}
 
-    exp_dx12_in = _flag_value(extra_args, "--vk-dx12-input", "off" if presentation == "vulkan" else "")
+    exp_dx12_in = _flag_value(extra_args, "--vk-dx12-input", "auto" if presentation == "vulkan" else "")
+    exp_dx12_auto_on = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_heavy_load)
+    exp_dx12_auto_off = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_auto_off)
     exp_vk_pm = _flag_value(extra_args, "--vk-present-mode", "") if presentation == "vulkan" else ""
     exp_sync_ov = ("--vk-sync-overlap" in extra_args) and (mode == "sync")
     exp_fills = ("--vk-framewarp" in extra_args) and (mode == "async")
@@ -646,6 +758,10 @@ def run_arm(
         fills_presented=row["fills_presented"],
         expect_dx12_input=exp_dx12_in,
         vk_dx12_submits=row["vk_dx12_submits"],
+        expect_dx12_auto_on=exp_dx12_auto_on,
+        vk_dx12_auto_on=row["vk_dx12_auto_on"],
+        expect_dx12_auto_off=exp_dx12_auto_off,
+        vk_dx12_auto_off=row["vk_dx12_auto_off"],
         expect_sync_overlap=exp_sync_ov,
         sync_overlapped_frames=row["sync_overlapped"],
         expect_vk_present_mode=exp_vk_pm,
@@ -674,8 +790,10 @@ def run_arm(
     print(
         f"  [{status}] {tag:<22} | fresh {row['fresh_s']:5.2f}/s | age50/95 {row['age_p50_ms']:5.1f}/{row['age_p95_ms']:5.1f}ms "
         f"| gap95 {row['gap_p95_ms']:5.1f}ms | game {row['game_fps']:5.1f} | SoC {row['soc_w']}W GPU {row['gpu_w']}W NPU {row['npu_w']}W "
-        f"| pm={row['vk_actual_present_mode'] or '-'} dxIn={row['vk_dx12_submits']}(p50={row['vk_dx12_service_p50_ms']}ms,skip={row['vk_dx12_waits_skipped']}) "
-        f"ov={row['sync_overlapped']} pick={row['npu_pickup_p50_ms']}ms{pm_str}",
+        f"| pm={row['vk_actual_present_mode'] or '-'} dxIn={row['vk_dx12_submits']}(svc={row['vk_dx12_service_p50_ms']}/{row['vk_dx12_service_p95_ms']}ms,"
+        f"w={row['dx12_wait_p95_ms']}/{row['dx12_wait_max_ms']}ms,>5={row['dx12_wait_over_5ms']},>40={row['dx12_wait_over_40ms']},"
+        f"on/off={row['vk_dx12_auto_on']}/{row['vk_dx12_auto_off']}) "
+        f"pw95={row['present_wait_p95_ms']}ms acq95={row['acquire_p95_ms']}ms ov={row['sync_overlapped']} pick={row['npu_pickup_p50_ms']}ms{pm_str}",
         flush=True,
     )
     return row
@@ -790,8 +908,15 @@ def main() -> int:
     ap.add_argument("--phases", nargs="+", default=["all"],
                     choices=["all", "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
+                             "r34_vs_dx12_async", "r34_vs_dx12_sync",
                              "r33_wsi_async", "r33_wsi_sync", "r33_sync_overlap", "r33_foveate_retest"],
                     help="Phases to run (default: all)")
+    ap.add_argument("--aa-summary", type=Path, default=None,
+                    help="Optional prior same-scene summary.json containing A/A noise floors keyed by (mode, preset)")
+    ap.add_argument("--light-load", action="store_true",
+                    help="Disable expect_dx12_auto_on heavy-load activation check for auto arms")
+    ap.add_argument("--expect-auto-off", action="store_true",
+                    help="Require vk_dx12_auto_off > 0 on auto arms (load-removal validation)")
     ap.add_argument("--blocks", type=int, default=6,
                     help="Number of interleaved paired blocks for r33 phases (default: 6)")
     ap.add_argument("--seconds", type=int, default=30, help="Measured seconds per arm (minimum 30 per spec)")
@@ -846,6 +971,9 @@ def main() -> int:
 
     all_arms: list[dict] = []
     all_summaries: dict[str, dict[str, dict]] = {}
+    aa_noise_by_key: dict[tuple[str, str], dict] = {}
+    if args.aa_summary and args.aa_summary.is_file():
+        aa_noise_by_key.update(load_aa_noise_map(args.aa_summary))
     try:
         need_primary = any(not pid.startswith("step1c_60fps") for pid, _, _ in plan)
         primary_hwnd = 0
@@ -889,6 +1017,8 @@ def main() -> int:
                     tag, grp, mode, pres, preset, extra,
                     args.seconds, args.warmup_seconds, exp_fov,
                     block_idx=blk, use_presentmon=use_pm, trace_lifecycle=args.trace_lifecycle,
+                    expect_heavy_load=not args.light_load,
+                    expect_auto_off=args.expect_auto_off,
                 )
                 row["phase"] = pid
                 phase_rows.append(row)
@@ -901,17 +1031,23 @@ def main() -> int:
             if len(gnames) >= 2:
                 base_g = gnames[0]
                 pmode = phase_rows[0]["mode"]
-                if pid.startswith("r33_aa_"):
+                ppreset = phase_rows[0]["preset"]
+                if pid.startswith("r33_aa_") or pid.startswith("r34_aa_"):
                     aa = bs.summarize_aa_noise(by_grp[base_g], by_grp[gnames[1]])
                     all_summaries[pid]["_aa_noise"] = aa
-                    print(f"\n  A/A Noise Floor (SDC 95%) [{pid}]:", flush=True)
+                    all_summaries[pid]["_aa_key"] = [pmode, ppreset]
+                    aa_noise_by_key[(pmode, ppreset)] = aa
+                    print(f"\n  A/A Noise Floor (SDC 95%) [{pid} | {pmode}/{ppreset}]:", flush=True)
                     for mk in bs.PRIMARY_METRICS.get(pmode, ()):
                         if mk in aa and aa[mk]["n_pairs"] > 0:
                             print(f"    {mk:<28}: mean={aa[mk]['diff_mean']:+.2f} CI=[{aa[mk]['ci95_low']:+.2f}, {aa[mk]['ci95_high']:+.2f}] SDC95={aa[mk]['sdc_95']}", flush=True)
                 else:
+                    matched_aa = resolve_aa_noise(aa_noise_by_key, pmode, ppreset)
                     comps = {}
                     for cand_g in gnames[1:]:
-                        c = bs.paired_comparison(by_grp[base_g], by_grp[cand_g], mode=pmode)
+                        c = bs.paired_comparison(by_grp[base_g], by_grp[cand_g], mode=pmode, aa_noise=matched_aa)
+                        c["aa_noise_applied"] = bool(matched_aa)
+                        c["aa_key"] = [pmode, ppreset]
                         comps[f"{cand_g}_vs_{base_g}"] = c
                         print("\n" + bs.format_comparison_table(base_g, cand_g, c), flush=True)
                     all_summaries[pid]["_paired"] = comps

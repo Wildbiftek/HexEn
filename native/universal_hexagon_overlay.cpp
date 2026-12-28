@@ -7763,9 +7763,14 @@ struct SessionTelemetry {
         double age_at_present_start_ms = -1.0;
         bool is_fill = false;
         bool suppressed = false;
+        double dx12_wait_ms = 0.0;
+        double present_wait_ms = 0.0;
+        double acquire_ms = 0.0;
+        double overlay_gap_ms = 0.0;
     };
     std::vector<PresentJoinSample> present_join_samples;
     uint64_t present_join_dropped = 0;
+    double last_join_real_ok_s = -1.0;
     hexen::lifecycle::Log lifecycle;
     uint64_t lifecycle_source_seq = 0;
     uint64_t lifecycle_corr_seq = 0;
@@ -8065,6 +8070,7 @@ struct SessionTelemetry {
         presents.clear();
         present_join_samples.clear();
         present_join_dropped = 0;
+        last_join_real_ok_s = -1.0;
         vk_actual_present_mode.clear();
         vk_present_pacing = {};
         if (active) {
@@ -8092,12 +8098,15 @@ struct SessionTelemetry {
     }
 
     void record_present_join(int64_t present_qpc, double age_at_present_start_ms,
-                             bool is_fill, bool suppressed) {
+                             bool is_fill, bool suppressed,
+                             double dx12_wait_ms = 0.0, double present_wait_ms = 0.0,
+                             double acquire_ms = 0.0, double overlay_gap_ms = 0.0) {
         if (!active || present_qpc <= 0) return;
         constexpr size_t kMaxJoin = 16384;
         if (present_join_samples.size() < kMaxJoin) {
             present_join_samples.push_back(PresentJoinSample{
-                present_qpc, age_at_present_start_ms, is_fill, suppressed
+                present_qpc, age_at_present_start_ms, is_fill, suppressed,
+                dx12_wait_ms, present_wait_ms, acquire_ms, overlay_gap_ms
             });
         } else {
             ++present_join_dropped;
@@ -8107,7 +8116,8 @@ struct SessionTelemetry {
     void record_present(HRESULT phr, bool is_async, uint64_t disp_seq,
                         double age_ms, double qnn_ms, double comp_ms, double pres_ms,
                         double capture_lead_ms = -1.0, bool suppressed = false,
-                        int64_t present_qpc = 0, double age_at_present_start_ms = -1.0) {
+                        int64_t present_qpc = 0, double age_at_present_start_ms = -1.0,
+                        AsyncVk::LastPresentWaitTimes vk_waits = {}) {
         if (!active) return;
         const bool ok = (phr != DXGI_ERROR_WAS_STILL_DRAWING && phr != DXGI_STATUS_OCCLUDED && SUCCEEDED(phr));
         bool distinct = false;
@@ -8119,15 +8129,23 @@ struct SessionTelemetry {
                 last_presented_disp_seq = disp_seq;
             }
         }
+        const double ts_s = elapsed_s();
+        double gap_ms = 0.0;
+        if (ok) {
+            if (last_join_real_ok_s >= 0.0) gap_ms = std::max(0.0, (ts_s - last_join_real_ok_s) * 1000.0);
+            last_join_real_ok_s = ts_s;
+        }
         presents.push_back(PresentEvent{
-            elapsed_s(), ok, (phr == DXGI_STATUS_OCCLUDED), (phr == DXGI_ERROR_WAS_STILL_DRAWING),
+            ts_s, ok, (phr == DXGI_STATUS_OCCLUDED), (phr == DXGI_ERROR_WAS_STILL_DRAWING),
             distinct, age_ms, qnn_ms, comp_ms, pres_ms, capture_lead_ms, suppressed,
             present_qpc, age_at_present_start_ms, false
         });
         if (ok && present_qpc > 0) {
             record_present_join(present_qpc,
                                 (age_at_present_start_ms >= 0.0) ? age_at_present_start_ms : age_ms,
-                                false, suppressed);
+                                false, suppressed,
+                                vk_waits.dx12_wait_ms, vk_waits.present_wait_ms,
+                                vk_waits.acquire_ms, gap_ms);
         }
     }
 
@@ -8484,8 +8502,20 @@ struct SessionTelemetry {
                 {"present_samples", vk_present_pacing.present_samples},
                 {"wait_ms_p50", vk_present_pacing.wait_ms_p50},
                 {"wait_ms_p95", vk_present_pacing.wait_ms_p95},
+                {"wait_ms_max", vk_present_pacing.wait_ms_max},
+                {"wait_over_5ms", vk_present_pacing.wait_over_5ms},
+                {"wait_over_40ms", vk_present_pacing.wait_over_40ms},
                 {"acquire_ms_p50", vk_present_pacing.acquire_ms_p50},
                 {"acquire_ms_p95", vk_present_pacing.acquire_ms_p95},
+                {"acquire_ms_max", vk_present_pacing.acquire_ms_max},
+                {"acquire_over_5ms", vk_present_pacing.acquire_over_5ms},
+                {"acquire_over_40ms", vk_present_pacing.acquire_over_40ms},
+                {"dx12_wait_calls", vk_present_pacing.dx12_wait_calls},
+                {"dx12_wait_ms_p50", vk_present_pacing.dx12_wait_ms_p50},
+                {"dx12_wait_ms_p95", vk_present_pacing.dx12_wait_ms_p95},
+                {"dx12_wait_ms_max", vk_present_pacing.dx12_wait_ms_max},
+                {"dx12_wait_over_5ms", vk_present_pacing.dx12_wait_over_5ms},
+                {"dx12_wait_over_40ms", vk_present_pacing.dx12_wait_over_40ms},
                 {"present_call_ms_p50", vk_present_pacing.present_call_ms_p50},
                 {"present_call_ms_p95", vk_present_pacing.present_call_ms_p95},
             }},
@@ -8496,11 +8526,16 @@ struct SessionTelemetry {
                         pj.present_qpc,
                         std::round(pj.age_at_present_start_ms * 1000.0) * 0.001,
                         pj.is_fill ? 1 : 0,
-                        pj.suppressed ? 1 : 0
+                        pj.suppressed ? 1 : 0,
+                        std::round(pj.dx12_wait_ms * 1000.0) * 0.001,
+                        std::round(pj.present_wait_ms * 1000.0) * 0.001,
+                        std::round(pj.acquire_ms * 1000.0) * 0.001,
+                        std::round(pj.overlay_gap_ms * 1000.0) * 0.001
                     });
                 }
                 return Json{
-                    {"columns", {"present_qpc", "age_at_present_start_ms", "is_fill", "suppressed"}},
+                    {"columns", {"present_qpc", "age_at_present_start_ms", "is_fill", "suppressed",
+                                 "dx12_wait_ms", "present_wait_ms", "acquire_ms", "overlay_gap_ms"}},
                     {"dropped", present_join_dropped},
                     {"rows", std::move(rows)},
                 };
@@ -15561,9 +15596,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (phr==S_OK && !use_latched_staging_only && pipe.dispatch_ms.size()<20000)
                                 pipe.dispatch_ms.push_back(total_ms);
                             if (phr==S_OK && st.calibrated_idx.load()>=0) ++sess_tel.calibrated_frames[active_preset_tag];
+                            AsyncVk::LastPresentWaitTimes async_vk_waits{};
+#ifdef HEXEN_VK_APEX
+                            if (vk) async_vk_waits = vk->last_present_wait_times();
+#endif
                             sess_tel.record_present(phr, true, pipe.disp_seq, age_ms, qnn_ms, comp_ms, pres_ms,
                                                     pipe.disp_capture_lead_ms, !aligned.accept,
-                                                    async_pres_qpc, age_at_pres_start_ms);
+                                                    async_pres_qpc, age_at_pres_start_ms, async_vk_waits);
                             if (phr==S_OK && !using_test_synth) {
                                 auto& tel=sess_tel;
                                 const auto& event=tel.presents.back();
@@ -17119,8 +17158,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             (sync_pres_start_ms >= t_frame0 && sync_pres_start_ms > 0.0)
                                 ? (sync_pres_start_ms - t_frame0)
                                 : total_ms;
+                        AsyncVk::LastPresentWaitTimes sync_vk_waits{};
+#ifdef HEXEN_VK_APEX
+                        if (sync_use_vk && vk) sync_vk_waits = vk->last_present_wait_times();
+#endif
                         sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms, capture_lead,
-                                                false, sync_pres_qpc_li.QuadPart, sync_age_at_pres_start_ms);
+                                                false, sync_pres_qpc_li.QuadPart, sync_age_at_pres_start_ms,
+                                                sync_vk_waits);
                     }
 
                     if (recording) {
