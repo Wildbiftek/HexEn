@@ -3519,6 +3519,8 @@ struct OverlayState {
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
     std::string simulate_driver;
     std::map<std::string, bool> vk_sync_selfcheck_cache;
+    hexen::vk_check::VkSyncSelfCheckPolicy vk_sync_selfcheck_policy;
+    std::string vk_active_present_mode; // guarded by lock; reflects live vk->active_present_mode_name()
     std::atomic<bool> overlap_active{false};
     hexen::Output saved_renderer=hexen::Output::Auto;
     // Literal strings only. The UI reads this without taking the capture lock.
@@ -10300,6 +10302,57 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 const bool tested_x2=profile.auto_output() && profile.hdr_texture &&
                     npu_ok && (model && model->hex.detected_htp_arch==81) && gpu_ver==qnn_dep_check::Ver4{32,0,187,1} &&
                     std::wstring(capture_adapter.Description).find(L"X2-90")!=std::wstring::npos;
+                // Step 7a: If --auto-vk-sync is enabled on an uncached X2-90+V81 driver, run the
+                // offscreen self-check once right here at idle startup (before the target game loads
+                // the GPU). Only Pass and real ParityFail are persisted; transient exceptions retry
+                // later with a bounded cooldown.
+                if (st.auto_vk_sync.load(std::memory_order_relaxed) && !tested_x2 &&
+                    st.vk_apex_available.load(std::memory_order_relaxed) && x2_v81_adapter && model) {
+                    const uint32_t htp_a = model->hex.detected_htp_arch;
+                    const std::string vk_sc_key = hexen::vk_check::make_vk_selfcheck_key(
+                        gpu_driver, selfcheck_build_id, htp_a);
+                    bool should_precheck = false;
+                    {
+                        std::lock_guard<std::mutex> lk(st.lock);
+                        should_precheck = st.vk_sync_selfcheck_policy.should_run(
+                            st.vk_sync_selfcheck_cache, vk_sc_key, now_ms(), nullptr);
+                    }
+                    if (should_precheck) {
+                        st.vk_sync_selfcheck_runs.fetch_add(1, std::memory_order_relaxed);
+                        hexen::vk_check::VkSyncCheckOutcome outc = hexen::vk_check::VkSyncCheckOutcome::TransientError;
+                        std::string vk_sc_detail;
+                        if (st.force_vk_sync_selfcheck_fail.load(std::memory_order_relaxed)) {
+                            outc = hexen::vk_check::VkSyncCheckOutcome::ParityFail;
+                            vk_sc_detail = "forced failure (--force-vk-sync-selfcheck-fail)";
+                        } else {
+                            try {
+                                Json vk_sc_rep;
+                                const bool ok = run_verify_vk_sync_core(*model, &vk_sc_rep);
+                                outc = ok ? hexen::vk_check::VkSyncCheckOutcome::Pass
+                                          : hexen::vk_check::VkSyncCheckOutcome::ParityFail;
+                                if (!ok) vk_sc_detail = "parity case failed";
+                            } catch (const std::exception& vex) {
+                                outc = hexen::vk_check::VkSyncCheckOutcome::TransientError;
+                                vk_sc_detail = vex.what();
+                            }
+                        }
+                        bool persist_now = false;
+                        {
+                            std::lock_guard<std::mutex> lk(st.lock);
+                            persist_now = st.vk_sync_selfcheck_policy.record_outcome(
+                                st.vk_sync_selfcheck_cache, vk_sc_key, outc, now_ms());
+                        }
+                        if (persist_now) save_overlay_prefs(st);
+                        if (!quiet_logs) {
+                            const char* tag = (outc == hexen::vk_check::VkSyncCheckOutcome::Pass) ? "PASSED" :
+                                (outc == hexen::vk_check::VkSyncCheckOutcome::ParityFail ? "PARITY_FAILED (cached)" :
+                                 "TRANSIENT_ERROR (not cached; will retry)");
+                            std::fprintf(stderr, "[vk-sync] Startup pre-check %s for key=%s%s%s\n",
+                                         tag, vk_sc_key.c_str(), vk_sc_detail.empty() ? "" : ": ", vk_sc_detail.c_str());
+                            std::fflush(stderr);
+                        }
+                    }
+                }
                 st.framewarp_supported=st.framewarp_player && tested_x2;
                 if(!profile.auto_output()) st.output=hexen::Output::Compatible;
                 const auto set_gpu_hint=[](IDXGIDevice1* target, INT requested) {
@@ -12612,32 +12665,32 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const uint32_t htp_a = model ? model->hex.detected_htp_arch : 0u;
                                 const std::string vk_sc_key = hexen::vk_check::make_vk_selfcheck_key(
                                     gpu_driver, selfcheck_build_id, htp_a);
-                                bool vk_sc_found = false;
+                                bool should_run_vk_sc = false;
                                 {
                                     std::lock_guard<std::mutex> lk(st.lock);
-                                    const auto it = st.vk_sync_selfcheck_cache.find(vk_sc_key);
-                                    if (it != st.vk_sync_selfcheck_cache.end()) {
-                                        vk_sc_found = true;
-                                        vk_sync_verified_cur = it->second;
-                                    }
+                                    should_run_vk_sc = st.vk_sync_selfcheck_policy.should_run(
+                                        st.vk_sync_selfcheck_cache, vk_sc_key, now_ms(), &vk_sync_verified_cur);
                                 }
                                 // Run once per (driver + build + HTP arch) on X2-90 + V81 only; leave X1 manual.
-                                // Both passes and failures are cached, so a saved failure is never rerun.
-                                if (!vk_sc_found && sync_check_eligible && x2_v81_adapter) {
+                                // Only Pass and confirmed ParityFail are persisted; transient exceptions/timeouts
+                                // are NOT saved permanently and retry later with a bounded cooldown.
+                                if (should_run_vk_sc && sync_check_eligible && x2_v81_adapter) {
                                     pipe.flush();
-                                    bool vk_sc_ok = false;
+                                    hexen::vk_check::VkSyncCheckOutcome outc = hexen::vk_check::VkSyncCheckOutcome::TransientError;
                                     std::string vk_sc_detail;
                                     st.vk_sync_selfcheck_runs.fetch_add(1, std::memory_order_relaxed);
                                     if (st.force_vk_sync_selfcheck_fail.load(std::memory_order_relaxed)) {
-                                        vk_sc_ok = false;
+                                        outc = hexen::vk_check::VkSyncCheckOutcome::ParityFail;
                                         vk_sc_detail = "forced failure (--force-vk-sync-selfcheck-fail)";
                                     } else {
                                         try {
                                             Json vk_sc_rep;
-                                            vk_sc_ok = run_verify_vk_sync_core(*model, &vk_sc_rep);
-                                            if (!vk_sc_ok) vk_sc_detail = "parity case failed";
+                                            const bool ok = run_verify_vk_sync_core(*model, &vk_sc_rep);
+                                            outc = ok ? hexen::vk_check::VkSyncCheckOutcome::Pass
+                                                      : hexen::vk_check::VkSyncCheckOutcome::ParityFail;
+                                            if (!ok) vk_sc_detail = "parity case failed";
                                         } catch (const std::exception& vex) {
-                                            vk_sc_ok = false;
+                                            outc = hexen::vk_check::VkSyncCheckOutcome::TransientError;
                                             vk_sc_detail = vex.what();
                                         }
                                     }
@@ -12645,16 +12698,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     engine.set_foveation(sync_index, true, requested_passes(false), sync_focus);
                                     engine.recurrence.reset();
                                     engine.last_sync_input = {};
+                                    bool persist_now = false;
                                     {
                                         std::lock_guard<std::mutex> lk(st.lock);
-                                        st.vk_sync_selfcheck_cache[vk_sc_key] = vk_sc_ok;
+                                        persist_now = st.vk_sync_selfcheck_policy.record_outcome(
+                                            st.vk_sync_selfcheck_cache, vk_sc_key, outc, now_ms());
                                     }
-                                    save_overlay_prefs(st);
-                                    vk_sync_verified_cur = vk_sc_ok;
+                                    if (persist_now) save_overlay_prefs(st);
+                                    vk_sync_verified_cur = (outc == hexen::vk_check::VkSyncCheckOutcome::Pass);
                                     if (!quiet_logs) {
+                                        const char* tag = (outc == hexen::vk_check::VkSyncCheckOutcome::Pass) ? "PASSED" :
+                                            (outc == hexen::vk_check::VkSyncCheckOutcome::ParityFail ? "PARITY_FAILED (cached)" :
+                                             "TRANSIENT_ERROR (not cached; will retry)");
                                         std::fprintf(stderr,
                                                      "[vk-sync] Self-check %s for key=%s%s%s\n",
-                                                     vk_sc_ok ? "PASSED" : "FAILED",
+                                                     tag,
                                                      vk_sc_key.c_str(),
                                                      vk_sc_detail.empty() ? "" : ": ",
                                                      vk_sc_detail.c_str());
@@ -13005,6 +13063,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_w=cw; cur_h=ch; staging_fmt=td.Format;
                                         model->engine.configure(cw,ch);
                                         st.vk_active=true;
+                                        {
+                                            std::lock_guard<std::mutex> lk(st.lock);
+                                            st.vk_active_present_mode = vk ? vk->active_present_mode_name() : "";
+                                        }
                                         vk_is_sync = want_vk_sync;
                                         site_is_vk_init = st.vk_recovery.is_vk_init_phase();
                                         auto vk_trial_cfg = st.vk_trial;
@@ -27192,11 +27254,26 @@ int wmain(int argc, wchar_t** argv) {
                         return std::string("Vulkan failed   ·   select Vulkan again to retry.");
                     }
                     if (st.vk_active.load(std::memory_order_relaxed)) {
+                        std::string pm_raw;
+                        {
+                            std::lock_guard<std::mutex> lk(st.lock);
+                            pm_raw = st.vk_active_present_mode;
+                        }
+                        auto pm_label = [](const std::string& m) -> std::string {
+                            if (m == "fifo_latest") return "FIFO_LATEST_READY";
+                            if (m == "fifo")        return "FIFO (wait=0)";
+                            if (m == "fifo_wait1")  return "FIFO (wait=1)";
+                            if (m == "fifo_wait2")  return "FIFO (wait=2)";
+                            if (m == "fifo_fence1") return "FIFO (fence=1)";
+                            if (m == "fifo_fence2") return "FIFO (fence=2)";
+                            return m.empty() ? "FIFO" : m;
+                        };
+                        const std::string pml = pm_label(pm_raw);
                         if (st.sync_mode.load(std::memory_order_relaxed))
-                            return std::string("Vulkan 1.4 Apex Matched Sync active   ·   QCOM Box + Resident Guide + Paced FIFO.");
+                            return std::string("Vulkan 1.4 Apex Matched Sync active   ·   QCOM Box + Resident Guide + ") + pml + ".";
                         return st.vk_ion_active.load(std::memory_order_relaxed)
-                            ? std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Zero-Copy ION.")
-                            : std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Paced FIFO.");
+                            ? (std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Zero-Copy ION + ") + pml + ".")
+                            : (std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + ") + pml + ".");
                     }
                     auto why=st.hybrid_blocker.load();
                     if (why) return std::string("Vulkan unavailable   ·   ")+why;

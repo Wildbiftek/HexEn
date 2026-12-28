@@ -27,6 +27,9 @@ struct Caps {
     bool shader_float16 = false;
     bool shader_subgroup_rotate = false;
     uint32_t subgroup_size = 0;
+    uint32_t subgroup_stages = 0;
+    uint32_t subgroup_ops = 0;
+    bool proxy_subgroup_ok = false;
 
     // Low-latency presentation & cross-API zero-copy
     bool global_priority_supported = false;

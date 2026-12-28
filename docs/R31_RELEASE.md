@@ -6,7 +6,7 @@
   +----------------------------------------------------------+
   |  P1   FULL-GRID PARITY                     LAP   31/31   |
   |                                                          |
-  |     GPU FOVEATION + X-RAY     ->  -41 ms AGE, +23% FRESH |
+  |     GPU FOVEATION + X-RAY     ->  -22 ms DX12 AGE (ABBA) |
   |     VULKAN 1.4 MATCHED SYNC   ->  57.0 FRESH/s (HDR/SDR) |
   |     TIER-1 CONTENTION GATE    ->  -24.5 ms AGE IN GAME   |
   |     SYNC OVERLAP DEFAULT ON   ->  +22.1% FRESH, -17 ms   |
@@ -58,9 +58,12 @@ AC-proven default-ON promotions:
 - **GPU Foveation on All 3 GPU Paths (`9de930d`):**
   - Hardware GPU foveated warp on **DX12 Overlap**, **DX12 Matched Sync**, and
     **Vulkan 1.4 Apex** (`--foveate off|balanced|step`).
-  - **Live *Clair Obscur* Async (`2x_512_640 → 2x_384_640`):** Cut correction
-    age p95 **`−25.4 ms`** on DX12 Overlap and **`−41.1 ms`** on Vulkan Apex
-    while lifting fresh corrections **`+23.2%`**.
+  - **Live *Clair Obscur* Async (`2x_512_640 → 2x_384_640`):** Subsequent 30 s
+    mirrored ABBA validation in r32 (`docs/GPU_PARITY_AND_VK_SYNC_AC.md`)
+    confirmed **`−21.7 / −14.4 ms`** Age50/95 on DX12 Overlap (`−1.0 W` SoC);
+    the earlier 12 s single-order r31 `−41.1 ms` Vulkan Async figure did **not**
+    reproduce under repeated 30 s ABBA (`94.0/131.8 → 94.5/137.1 ms`) and is
+    withdrawn pending a 6-block `fifo_wait2` retest (`r33_foveate_retest`).
 - **DX12 Matched Sync Parity & Borderless Auto-Lock (`9b9add0`, `32cfd0a`):**
   - **Borderless Auto-Lock** automatically locks eligible borderless game
     windows into GPU output without manual window picking.

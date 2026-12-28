@@ -224,13 +224,17 @@ void compare_mode(ID3D11Device* d3d11, bool hdr) {
     const auto full = run_tier(d3d11, hdr, /*base_tier=*/false);
     const auto base = run_tier(d3d11, hdr, /*base_tier=*/true);
 
-    // Verify all 1.4 / X2-only features are truly hidden in base-tier
+    // Verify all 1.4 / X2-only features AND subgroup proxy path are truly hidden in base-tier
     if (!base.caps.base_tier_active || !base.caps.push_descriptor_khr ||
+        base.caps.proxy_subgroup_ok ||
         base.caps.host_image_copy || base.caps.unified_image_layouts ||
         base.caps.qcom_tile_memory_heap || base.caps.qcom_block_match2 ||
         base.caps.external_memory_host || base.caps.fifo_latest_ready ||
         base.caps.present_id2 || base.caps.present_wait2) {
-        throw std::runtime_error("base_tier failed to hide one or more Vulkan 1.4 / X2-only capabilities");
+        throw std::runtime_error("base_tier failed to hide one or more Vulkan 1.4 / X2-only / subgroup capabilities");
+    }
+    if (!full.caps.proxy_subgroup_ok || full.caps.subgroup_size < 64u) {
+        throw std::runtime_error("expected full X2-90 tier to pass subgroup capability & 8x8 workgroup check");
     }
     if (!base.gpu_steps_active || base.gpu_step_tiles.empty() ||
         base.gpu_step_tiles.size() != base.cpu_step_tiles.size()) {
@@ -273,14 +277,15 @@ void compare_mode(ID3D11Device* d3d11, bool hdr) {
     const double rms = std::sqrt(sum_sq / double(std::max<uint64_t>(1, total_ch)));
 
     std::printf(
-        "[vk_base_tier] %-3s | full(api=%u.%u hostCopy=%d tile=%d uil=%d flr=%d) vs base(api=%u.%u pushKHR=%d hostCopy=%d tile=%d uil=%d flr=%d extHost=%d ip2=%d) | "
+        "[vk_base_tier] %-3s | full(api=%u.%u subgrp=%u(ok=%d) hostCopy=%d tile=%d uil=%d flr=%d) vs base(api=%u.%u pushKHR=%d subgrpOk=%d hostCopy=%d tile=%d uil=%d flr=%d extHost=%d ip2=%d) | "
         "pixel diff_ch=%llu/%llu max=%.6f rms=%.6f | base_steps_vs_CPU mv/acc_diffs=%llu/%zu acc_cost=%llu\n",
         hdr ? "HDR" : "SDR",
         VK_API_VERSION_MAJOR(full.caps.api_version), VK_API_VERSION_MINOR(full.caps.api_version),
+        full.caps.subgroup_size, int(full.caps.proxy_subgroup_ok),
         int(full.caps.host_image_copy), int(full.caps.qcom_tile_memory_heap),
         int(full.caps.unified_image_layouts), int(full.caps.fifo_latest_ready),
         VK_API_VERSION_MAJOR(base.caps.api_version), VK_API_VERSION_MINOR(base.caps.api_version),
-        int(base.caps.push_descriptor_khr), int(base.caps.host_image_copy),
+        int(base.caps.push_descriptor_khr), int(base.caps.proxy_subgroup_ok), int(base.caps.host_image_copy),
         int(base.caps.qcom_tile_memory_heap), int(base.caps.unified_image_layouts),
         int(base.caps.fifo_latest_ready), int(base.caps.external_memory_host), int(base.caps.qcom_block_match2),
         (unsigned long long)diff_ch, (unsigned long long)total_ch, max_diff, rms,
@@ -288,6 +293,79 @@ void compare_mode(ID3D11Device* d3d11, bool hdr) {
 
     if (max_diff > 0.002 || mv_diffs > 0) {
         throw std::runtime_error("vk_base_tier A/B output or short-step mismatch");
+    }
+}
+
+void compare_foveated_area_no_subgroup(ID3D11Device* d3d11) {
+    // Verify --foveate-area produces matching proxy pixels across:
+    //   - full tier (vkApexProxyBox_spv, subgroup QCOM box)
+    //   - base tier (vkApexProxyBoxNoSubgroup_spv, zero subgroup SPIR-V capabilities!)
+    constexpr int W = 1280, H = 720, GW = 448, GH = 256;
+    auto run_proxy = [&](bool base_tier) -> std::vector<float> {
+        HWND hw = make_hidden_window(W, H);
+        std::vector<float> out;
+        try {
+            hexen::vk_apex::Config cfg{};
+            cfg.hdr = true;
+            cfg.use_qcom_box = true;
+            cfg.foveate_area = true;
+            cfg.base_tier = base_tier;
+            hexen::vk_apex::Caps caps{};
+            auto vk = hexen::vk_apex::make_vulkan_apex(
+                hw, d3d11, W, H, 0, 0, GW, GH, cfg, /*verify=*/true, /*lane=*/0,
+                nullptr, nullptr, {}, &caps);
+            if (base_tier && caps.proxy_subgroup_ok) {
+                throw std::runtime_error("base_tier must disable subgroup proxy shader");
+            }
+            if (!base_tier && !caps.proxy_subgroup_ok) {
+                throw std::runtime_error("full tier must enable subgroup proxy shader on X2-90");
+            }
+            foveated::Layout lay{};
+            foveated::Settings fset(true, 60, 60, 0, 0);
+            if (!lay.build(W, H, 512, 288, GW, GH, fset, /*dense=*/true, /*fixed_grid=*/false)) {
+                throw std::runtime_error("foveated::Layout::build failed");
+            }
+            foveated::Plan pl{};
+            pl.first.graph = 0;
+            pl.first.density = 1;
+            pl.first.map = lay;
+            vk->set_foveation(foveated::make_gpu_warp(pl, 0, 0, GW, GH, false));
+            auto tex = make_scene_tex(d3d11, W, H, true, 0);
+            int slot = vk->capture(tex.Get(), 0, 0, nullptr, {});
+            if (slot < 0) throw std::runtime_error("foveate-area capture failed");
+            const void* proxy = nullptr;
+            for (int spin = 0; spin < 4000 && !proxy; ++spin) {
+                proxy = vk->completed(slot);
+                if (!proxy) Sleep(1);
+            }
+            if (!proxy) throw std::runtime_error("foveate-area proxy timeout");
+            const auto* fp = reinterpret_cast<const __fp16*>(proxy);
+            out.resize(size_t(GW) * GH * 3u);
+            for (size_t i = 0; i < size_t(GW) * GH; ++i) {
+                out[i * 3 + 0] = float(fp[i * 4 + 0]);
+                out[i * 3 + 1] = float(fp[i * 4 + 1]);
+                out[i * 3 + 2] = float(fp[i * 4 + 2]);
+            }
+            vk->drain();
+        } catch (...) {
+            DestroyWindow(hw);
+            throw;
+        }
+        DestroyWindow(hw);
+        return out;
+    };
+    const auto a = run_proxy(false);
+    const auto b = run_proxy(true);
+    double max_d = 0.0, sum_sq = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = std::fabs(double(a[i]) - double(b[i]));
+        if (d > max_d) max_d = d;
+        sum_sq += d * d;
+    }
+    const double rms = std::sqrt(sum_sq / double(a.size()));
+    std::printf("[vk_base_tier] FOVEATE-AREA subgroup vs no-subgroup | max=%.6f rms=%.6f\n", max_d, rms);
+    if (max_d >= 0.01 || rms >= 0.001) {
+        throw std::runtime_error("foveate-area subgroup vs non-subgroup proxy mismatch");
     }
 }
 
@@ -302,6 +380,7 @@ int main() try {
                                &dev, nullptr, &ctx), "D3D11CreateDevice");
     compare_mode(dev.Get(), /*hdr=*/true);
     compare_mode(dev.Get(), /*hdr=*/false);
+    compare_foveated_area_no_subgroup(dev.Get());
     std::printf("[vk_base_tier] ALL STEP 6 CHECKS PASSED (emulated on X2-90; real Snapdragon X hardware untested)\n");
     return 0;
 } catch (const std::exception& ex) {

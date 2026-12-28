@@ -31,7 +31,7 @@ Target: *Clair Obscur: Expedition 33* (`2880×1800` Borderless HDR-FP16, GPU sat
 
 > **Scope & Repeated Mirrored Benchmark Note (Updated with 30 s ABBA AC Runs):**
 > - **Async foveation applies only to `2×` mixed presets** (pass 1 foveated, pass 2 uniform so Async motion alignment and scene rejection keep a uniform output grid). The default **`1x_640`** Async preset gets nothing from foveation; `1×` foveation is Sync-only (`1x_512 → 1x_448` in Section 1 above).
-> - The `2x_512_640` rows below replace the earlier r31 12 s single-order measurements with repeated **30 s/arm mirrored ABBA** runs on *Clair Obscur* (`results/probes/r32_live_ac/summary.json`, `36/36` arms **VALID** with PresentMon display confirmation, `0` fallbacks, `0` faults, warm SoC `~50–52 W`, `--thermal-relative-caps` OFF).
+> - The `2x_512_640` rows below replace the earlier r31 12 s single-order measurements with repeated **30 s/arm mirrored ABBA** runs on *Clair Obscur* (`results/probes/r32_live_ac/summary.json`, `36/36` arms **VALID** with PresentMon display confirmation, `0` fallbacks, `0` faults, warm SoC `~50–52 W`, `--thermal-relative-caps` OFF). In particular, r31's `−41.1 ms` Vulkan Async foveation gain did **not** reproduce (`94.0/131.8 → 94.5/137.1 ms`) and is withdrawn pending a 6-block `fifo_wait2` live retest (`--phase r33_foveate_retest`).
 
 | Arm (*Clair Obscur* Async HDR, 30 s Mirrored ABBA) | Renderer | Grid (Selected → Working) | Fresh/s *(med, spread)* | Age p50 / p95 (ms) | Gap p95 (ms) | Game FPS *(med)* | PM Conf FPS (Drop%) | GPU / NPU / SoC (W) |
 |---|---|---|---:|---:|---:|---:|---:|---:|

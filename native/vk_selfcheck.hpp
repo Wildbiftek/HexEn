@@ -122,4 +122,68 @@ public:
     void clear() { entries.clear(); }
 };
 
+// Outcome taxonomy for the cached Vulkan Sync self-check (--auto-vk-sync).
+// Only Pass and ParityFail are persisted to disk; TransientError (driver timeout,
+// GPU contention, or transient exception) is never saved permanently and may retry
+// up to kMaxTransientRetries times per session after kRetryCooldownMs.
+enum class VkSyncCheckOutcome {
+    Pass = 0,
+    ParityFail = 1,
+    TransientError = 2,
+};
+
+struct VkSyncCheckRetryState {
+    uint32_t transient_attempts = 0;
+    double last_transient_ms = -1e18;
+};
+
+struct VkSyncSelfCheckPolicy {
+    static constexpr uint32_t kMaxTransientRetries = 2u;
+    static constexpr double kRetryCooldownMs = 15000.0;
+
+    std::map<std::string, VkSyncCheckRetryState> transient_state;
+
+    // Returns true if the check should execute now. Sets *out_cached_pass when a
+    // persisted result already exists (in which case returns false).
+    bool should_run(const std::map<std::string, bool>& persisted_cache,
+                    const std::string& key,
+                    double now_ms,
+                    bool* out_cached_pass = nullptr) const {
+        const auto it = persisted_cache.find(key);
+        if (it != persisted_cache.end()) {
+            if (out_cached_pass) *out_cached_pass = it->second;
+            return false;
+        }
+        if (out_cached_pass) *out_cached_pass = false;
+        const auto tit = transient_state.find(key);
+        if (tit == transient_state.end()) return true;
+        if (tit->second.transient_attempts >= kMaxTransientRetries) return false;
+        return (now_ms - tit->second.last_transient_ms) >= kRetryCooldownMs;
+    }
+
+    // Records the check outcome. Returns true iff persisted_cache was updated and
+    // should be flushed to disk (Pass or ParityFail ONLY — never TransientError).
+    bool record_outcome(std::map<std::string, bool>& persisted_cache,
+                        const std::string& key,
+                        VkSyncCheckOutcome outcome,
+                        double now_ms) {
+        if (outcome == VkSyncCheckOutcome::Pass) {
+            persisted_cache[key] = true;
+            transient_state.erase(key);
+            return true;
+        }
+        if (outcome == VkSyncCheckOutcome::ParityFail) {
+            persisted_cache[key] = false;
+            transient_state.erase(key);
+            return true;
+        }
+        auto& st = transient_state[key];
+        ++st.transient_attempts;
+        st.last_transient_ms = now_ms;
+        return false;
+    }
+
+    void reset_transient() { transient_state.clear(); }
+};
+
 }  // namespace hexen::vk_check

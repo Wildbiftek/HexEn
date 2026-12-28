@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "vkApexProxyBox.hpp"
+#include "vkApexProxyBoxNoSubgroup.hpp"
 #include "vkApexProxyFallback.hpp"
 #include "vkApexIonLift.hpp"
 #include "vkApexFlow.hpp"
@@ -1854,6 +1855,8 @@ struct ApexRenderer final : AsyncVk {
                 caps.device_name = p2.properties.deviceName;
                 caps.driver_info = drv.driverInfo;
                 caps.subgroup_size = v11p.subgroupSize;
+                caps.subgroup_stages = v11p.subgroupSupportedStages;
+                caps.subgroup_ops = v11p.subgroupSupportedOperations;
                 caps.qcom_max_box_w = ipp.maxBoxFilterBlockSize.width;
                 caps.qcom_max_box_h = ipp.maxBoxFilterBlockSize.height;
                 caps.qcom_tile_submit_boundary = !cfg.base_tier && (tmhp.queueSubmitBoundary != 0);
@@ -1866,6 +1869,18 @@ struct ApexRenderer final : AsyncVk {
 
         const bool baseTier = cfg.base_tier || (caps.api_version < VK_API_VERSION_1_4);
         caps.base_tier_active = baseTier;
+        // vk_apex_proxy.comp's subgroup foveate-area QCOM box path requires COMPUTE stage,
+        // VOTE|BALLOT|ARITHMETIC ops, and subgroupSize >= 64 so an 8x8 workgroup fits in 1 subgroup
+        // (preserving workgroup-wide dynamic uniformity for OpImageBoxFilterQCOM). Under --vk-base-tier,
+        // explicitly use the non-subgroup proxy build to verify portability.
+        constexpr uint32_t kReqSubgroupOps =
+            VK_SUBGROUP_FEATURE_VOTE_BIT |
+            VK_SUBGROUP_FEATURE_BALLOT_BIT |
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        caps.proxy_subgroup_ok = !baseTier &&
+            ((caps.subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+            ((caps.subgroup_ops & kReqSubgroupOps) == kReqSubgroupOps) &&
+            (caps.subgroup_size >= 64u);
 
         // 3. Query device extensions & feature structs (strict Vulkan 1.3 + ip1 only in baseTier!)
         uint32_t extCount = 0;
@@ -2468,9 +2483,11 @@ struct ApexRenderer final : AsyncVk {
 
         // Create compute pipelines
         {
-            VkShaderModule pm = useBox
-                ? makeShader(vkApexProxyBox_spv, sizeof(vkApexProxyBox_spv))
-                : makeShader(vkApexProxyFallback_spv, sizeof(vkApexProxyFallback_spv));
+            VkShaderModule pm = !useBox
+                ? makeShader(vkApexProxyFallback_spv, sizeof(vkApexProxyFallback_spv))
+                : (caps.proxy_subgroup_ok
+                    ? makeShader(vkApexProxyBox_spv, sizeof(vkApexProxyBox_spv))
+                    : makeShader(vkApexProxyBoxNoSubgroup_spv, sizeof(vkApexProxyBoxNoSubgroup_spv)));
             VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, pm, "main", nullptr};
             cp.layout = proxyPipeLayout;
@@ -2745,13 +2762,14 @@ struct ApexRenderer final : AsyncVk {
                  : (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)")));
         std::fprintf(stderr,
             "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
-            "baseTier=%d pushKHR=%d qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            "baseTier=%d pushKHR=%d subgrp=%u(ok=%d) qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
             presentLabel,
             caps.high_priority_active ? "HIGH" : "MEDIUM",
-            int(baseTier), int(caps.push_descriptor_khr), int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
+            int(baseTier), int(caps.push_descriptor_khr), caps.subgroup_size, int(caps.proxy_subgroup_ok),
+            int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
             int(flowStepsActive), int(flowCatchupActive),
             int(cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE),
             hexen::vk_input::mode_name(cfg.dx12_input_mode),

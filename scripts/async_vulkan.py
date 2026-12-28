@@ -77,7 +77,8 @@ def apex_shaders(directory):
     directory.mkdir(exist_ok=True, parents=True)
     compiler = ROOT/"tooling/native_toolchain/vulkan_matrix/glslang.exe"
     jobs = [
-        ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX"], "vkApexProxyBox", "vulkan1.3"),
+        ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX", "-DAPEX_SUBGROUP_BOX"], "vkApexProxyBox", "vulkan1.3"),
+        ("native/vk_apex_proxy.comp", ["-DAPEX_QCOM_BOX"], "vkApexProxyBoxNoSubgroup", "vulkan1.3"),
         ("native/vk_apex_proxy.comp", [], "vkApexProxyFallback", "vulkan1.3"),
         ("native/vk_apex_ion_lift.comp", [], "vkApexIonLift", "vulkan1.3"),
         ("native/vk_apex_flow.comp", [], "vkApexFlow", "vulkan1.3"),

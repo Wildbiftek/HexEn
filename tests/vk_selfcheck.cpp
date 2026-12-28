@@ -45,6 +45,44 @@ int main() {
     const auto* got_deg = cache.find("32.0.201.0", "buildA", 81u);
     assert(got_deg && !got_deg->passed && !got_deg->degraded_ok);
 
+    // 6. Step 7a: VkSyncSelfCheckPolicy persists Pass and ParityFail ONLY;
+    //    TransientError (timeout/exception) is NOT persisted and retries with cooldown & cap.
+    {
+        std::map<std::string, bool> disk;
+        VkSyncSelfCheckPolicy pol;
+        const std::string key = make_vk_selfcheck_key("32.0.250.0", "buildX", 81u);
+        bool cached_ok = false;
+
+        // First attempt allowed at t=1000 ms
+        assert(pol.should_run(disk, key, 1000.0, &cached_ok) && !cached_ok);
+        // Transient exception -> MUST NOT persist to disk!
+        assert(!pol.record_outcome(disk, key, VkSyncCheckOutcome::TransientError, 1000.0));
+        assert(disk.find(key) == disk.end());
+        // Within 15 s cooldown -> do not hammer GPU
+        assert(!pol.should_run(disk, key, 5000.0, &cached_ok) && !cached_ok);
+        // After cooldown -> retry #2 allowed
+        assert(pol.should_run(disk, key, 17000.0, &cached_ok) && !cached_ok);
+        // Second transient failure -> still NOT persisted, but retry cap (2) now stops session retries
+        assert(!pol.record_outcome(disk, key, VkSyncCheckOutcome::TransientError, 17000.0));
+        assert(disk.find(key) == disk.end());
+        assert(!pol.should_run(disk, key, 100000.0, &cached_ok) && !cached_ok);
+
+        // Next session (fresh policy, same disk cache): because transient failure wasn't persisted,
+        // it tries again and on Pass persists true!
+        VkSyncSelfCheckPolicy next_session;
+        assert(next_session.should_run(disk, key, 1000.0, &cached_ok) && !cached_ok);
+        assert(next_session.record_outcome(disk, key, VkSyncCheckOutcome::Pass, 1000.0));
+        assert(disk[key] == true);
+        assert(!next_session.should_run(disk, key, 2000.0, &cached_ok) && cached_ok);
+
+        // Real ParityFail IS persisted as false and never retried on the same key!
+        const std::string bad_key = make_vk_selfcheck_key("32.0.251.0", "buildX", 81u);
+        assert(next_session.should_run(disk, bad_key, 1000.0, &cached_ok));
+        assert(next_session.record_outcome(disk, bad_key, VkSyncCheckOutcome::ParityFail, 1000.0));
+        assert(disk.count(bad_key) == 1 && disk[bad_key] == false);
+        assert(!next_session.should_run(disk, bad_key, 999999.0, &cached_ok) && !cached_ok);
+    }
+
     std::printf("[vk_selfcheck] ALL TESTS PASSED\n");
     return 0;
 }
