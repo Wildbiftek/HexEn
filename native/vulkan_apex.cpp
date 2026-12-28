@@ -430,7 +430,33 @@ struct ApexRenderer final : AsyncVk {
 
     int curSlot = 0;
     int pendingDrawSlot = -1;
-    int lastDrawnSlot = 0;
+    int lastDrawnSlot = -1;
+    int prevDrawnSlot = -1;
+    uint64_t realPresentsCompleted = 0;
+    uint64_t presentWaitCalls = 0;
+    uint64_t presentWaitTimeouts = 0;
+    uint64_t presentFenceFallbackWaits = 0;
+    std::vector<double> presentWaitSamples;
+    std::vector<double> presentAcquireSamples;
+    std::vector<double> presentCallSamples;
+    size_t presentWaitWriteIdx = 0;
+    size_t presentAcquireWriteIdx = 0;
+    size_t presentCallWriteIdx = 0;
+
+    static void pushRingSample(std::vector<double>& buf, size_t& idx, double val) {
+        constexpr size_t kMax = 4096;
+        if (!(std::isfinite(val) && val >= 0.0 && val < 2000.0)) return;
+        if (buf.size() < kMax) buf.push_back(val);
+        else buf[idx % kMax] = val;
+        ++idx;
+    }
+
+    static double samplePct(std::vector<double> vals, double q) {
+        if (vals.empty()) return 0.0;
+        std::sort(vals.begin(), vals.end());
+        const size_t i = std::min(vals.size() - 1, size_t(std::ceil(q * double(vals.size()))) - 1);
+        return vals[i];
+    }
     Frame pendingFrame{};
     const void* pendingGuide = nullptr;
     const void* pendingEdit = nullptr;
@@ -1870,8 +1896,8 @@ struct ApexRenderer final : AsyncVk {
         caps.dynamic_rendering = (v13f.dynamicRendering != 0);
         caps.synchronization2 = (v13f.synchronization2 != 0);
         caps.shader_float16 = (v12f.shaderFloat16 != 0);
-        caps.present_id = hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && (pidf.presentId != 0);
-        caps.present_wait = hasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && (pwf.presentWait != 0);
+        caps.present_id = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && (pidf.presentId != 0);
+        caps.present_wait = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && (pwf.presentWait != 0);
         caps.acquire_unmodified = hasExt(VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME);
         caps.image_compression_control = hasExt(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && (iccf.imageCompressionControl != 0);
         caps.swapchain_compression_control = hasExt(VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME) && (iccsf.imageCompressionControlSwapchain != 0);
@@ -1912,8 +1938,8 @@ struct ApexRenderer final : AsyncVk {
             caps.unified_image_layouts = hasExt(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME) && (uilf.unifiedImageLayouts != 0);
             caps.internally_synchronized_queues = hasExt(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME) && (isqf.internallySynchronizedQueues != 0);
             caps.fifo_latest_ready = hasExt(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) && (flrf.presentModeFifoLatestReady != 0);
-            caps.present_id2 = hasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && (pid2f.presentId2 != 0);
-            caps.present_wait2 = hasExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && (pw2f.presentWait2 != 0);
+            caps.present_id2 = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && (pid2f.presentId2 != 0);
+            caps.present_wait2 = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && (pw2f.presentWait2 != 0);
             caps.external_memory_host = hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
             caps.qcom_block_match2 = hasExt(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) && (ip2f.textureBlockMatch2 != 0);
             caps.qcom_gather_linear = hasExt(VK_QCOM_IMAGE_PROCESSING_3_EXTENSION_NAME) && (ip3f.imageGatherLinear != 0);
@@ -2207,7 +2233,8 @@ struct ApexRenderer final : AsyncVk {
         VkSurfaceCapabilitiesKHR surfCaps{};
         const bool haveSurfCaps =
             (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &surfCaps) == VK_SUCCESS);
-        uint32_t minImgs = 3;
+        const bool noPresentWaitExt = !caps.present_wait2 && !caps.present_wait;
+        uint32_t minImgs = (noPresentWaitExt && !cfg.use_fifo_latest && cfg.present_wait_depth == 1) ? 2u : 3u;
         VkExtent2D swapExtent{width, height};
         if (haveSurfCaps) {
             minImgs = std::max(minImgs, surfCaps.minImageCount);
@@ -2706,10 +2733,13 @@ struct ApexRenderer final : AsyncVk {
         }
 
         if (outCaps) *outCaps = caps;
+        const bool fenceFallback = !caps.present_wait2 && !caps.present_wait;
         const char* presentLabel =
             activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" :
             (cfg.present_wait_depth == 0 ? "FIFO(wait=0)" :
-             (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)"));
+             (fenceFallback
+                 ? (cfg.present_wait_depth == 1 ? "FIFO(fence=1)" : "FIFO(fence=2)")
+                 : (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)")));
         std::fprintf(stderr,
             "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
             "baseTier=%d pushKHR=%d qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
@@ -3428,17 +3458,36 @@ struct ApexRenderer final : AsyncVk {
             armObserver(drawSlot, s.proxyTicket, s.dx12ProducedProxy, s.dx12Ticket, s.ionToken, wake, std::move(pickup));
         }
 
-        // Pace to previous present if FIFO with depth > 0 (depth=1 -> wait presentId; depth=2 -> wait presentId-1)
+        // Pace to previous present if FIFO with depth > 0 (depth=1 -> wait presentId; depth=2 -> wait presentId-1).
+        // When neither VK_KHR_present_wait2 nor VK_KHR_present_wait is supported, fall back to
+        // waiting on the drawFence from `depth` frames ago so FIFO backlog never grows unbounded!
         if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && cfg.present_wait_depth > 0) {
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
             if (presentId >= depth) {
                 const uint64_t waitId = presentId - (depth - 1u);
                 VkResult wr = VK_SUCCESS;
+                bool didWait = false;
+                const double tw0 = nowMs();
                 if (caps.present_wait2 && pWaitForPresent2) {
                     VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, 250000000};
                     wr = pWaitForPresent2(dev, swapchain, &pw);
+                    didWait = true;
                 } else if (caps.present_wait && pWaitForPresent) {
                     wr = pWaitForPresent(dev, swapchain, waitId, 250000000);
+                    didWait = true;
+                } else if (realPresentsCompleted >= depth) {
+                    const int targetSlot = (depth == 1u) ? lastDrawnSlot : prevDrawnSlot;
+                    if (targetSlot >= 0 && targetSlot < 3 && targetSlot != drawSlot && slots[targetSlot].drawFence) {
+                        wr = vkWaitForFences(dev, 1, &slots[targetSlot].drawFence, VK_TRUE, 250000000ull);
+                        didWait = true;
+                        ++presentFenceFallbackWaits;
+                        if (wr == VK_SUCCESS) harvestTimestamps(targetSlot);
+                    }
+                }
+                if (didWait) {
+                    ++presentWaitCalls;
+                    if (wr == VK_TIMEOUT) ++presentWaitTimeouts;
+                    pushRingSample(presentWaitSamples, presentWaitWriteIdx, nowMs() - tw0);
                 }
                 if (wr == VK_ERROR_DEVICE_LOST) {
                     hasPendingDraw = false;
@@ -3494,7 +3543,9 @@ struct ApexRenderer final : AsyncVk {
         }
 
         uint32_t imgIdx = 0;
+        const double tacq0 = nowMs();
         VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
+        pushRingSample(presentAcquireSamples, presentAcquireWriteIdx, nowMs() - tacq0);
         if (acq == VK_ERROR_DEVICE_LOST) {
             hasPendingDraw = false;
             pendingDrawSlot = -1;
@@ -3705,10 +3756,14 @@ struct ApexRenderer final : AsyncVk {
             LARGE_INTEGER pq{};
             QueryPerformanceCounter(&pq);
             lastPresentStartQpc.store(pq.QuadPart, std::memory_order_relaxed);
-            lastPresentStartWallMs.store(nowMs(), std::memory_order_relaxed);
+            lastPresentStartWallMs.store(double(pq.QuadPart) * qpcMs, std::memory_order_relaxed);
         }
+        const double tpc0 = nowMs();
         VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
+        pushRingSample(presentCallSamples, presentCallWriteIdx, nowMs() - tpc0);
+        prevDrawnSlot = lastDrawnSlot;
         lastDrawnSlot = drawSlot;
+        ++realPresentsCompleted;
         hasPendingDraw = false;
         pendingDrawSlot = -1;
         if (pr == VK_ERROR_DEVICE_LOST) {
@@ -3719,7 +3774,8 @@ struct ApexRenderer final : AsyncVk {
 
     const void* checked_output() override {
         if (!verifyMode || !verifyReadback.mapped) return nullptr;
-        VkFence wf = (lastVerifyWasFill && fillFence != VK_NULL_HANDLE) ? fillFence : slots[lastDrawnSlot].drawFence;
+        const int checkSlot = (lastDrawnSlot >= 0 && lastDrawnSlot < 3) ? lastDrawnSlot : 0;
+        VkFence wf = (lastVerifyWasFill && fillFence != VK_NULL_HANDLE) ? fillFence : slots[checkSlot].drawFence;
         vk_check(vkWaitForFences(dev, 1, &wf, VK_TRUE, 250000000), "vkWaitForFences(verify)");
         if (lastVerifyWasFill) harvestFillTimestamps();
         invalidateHostReads(verifyReadback);
@@ -3728,7 +3784,8 @@ struct ApexRenderer final : AsyncVk {
     }
 
     const void* checked_box_grid() override {
-        return completed(lastDrawnSlot);
+        const int checkSlot = (lastDrawnSlot >= 0 && lastDrawnSlot < 3) ? lastDrawnSlot : 0;
+        return completed(checkSlot);
     }
 
     std::array<uint64_t, 4> flow_stats() const override {
@@ -4177,8 +4234,30 @@ struct ApexRenderer final : AsyncVk {
     const char* active_present_mode_name() const override {
         if (activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) return "fifo_latest";
         if (cfg.present_wait_depth == 0) return "fifo";
+        const bool fenceFallback = !caps.present_wait2 && !caps.present_wait;
+        if (fenceFallback) {
+            return (cfg.present_wait_depth == 1) ? "fifo_fence1" : "fifo_fence2";
+        }
         if (cfg.present_wait_depth == 1) return "fifo_wait1";
         return "fifo_wait2";
+    }
+
+    PresentPacingStats present_pacing_stats() const override {
+        PresentPacingStats ps{};
+        ps.wait_calls = presentWaitCalls;
+        ps.wait_timeouts = presentWaitTimeouts;
+        ps.fence_fallback_waits = presentFenceFallbackWaits;
+        ps.present_samples = uint64_t(presentCallSamples.size());
+        ps.wait_ms_p50 = samplePct(presentWaitSamples, 0.50);
+        ps.wait_ms_p95 = samplePct(presentWaitSamples, 0.95);
+        ps.acquire_ms_p50 = samplePct(presentAcquireSamples, 0.50);
+        ps.acquire_ms_p95 = samplePct(presentAcquireSamples, 0.95);
+        ps.present_call_ms_p50 = samplePct(presentCallSamples, 0.50);
+        ps.present_call_ms_p95 = samplePct(presentCallSamples, 0.95);
+        ps.using_fence_fallback = (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) &&
+                                  (cfg.present_wait_depth > 0) &&
+                                  !caps.present_wait2 && !caps.present_wait;
+        return ps;
     }
 
     int64_t last_present_start_qpc() const override {
@@ -4263,6 +4342,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.enable_flow_steps = trial.flowSteps || trial.flowCatchup || trial.vkFramewarp;
     cfg.enable_flow_catchup = trial.flowCatchup;
     cfg.base_tier = trial.vkBaseTier;
+    cfg.disable_present_wait = trial.vkHidePresentWait;
     cfg.enable_framewarp = trial.vkFramewarp;
     cfg.dx12_input_mode = trial.dx12InputMode;
     cfg.dx12_readback = trial.dx12Readback;

@@ -46,6 +46,7 @@ struct AsyncVk {
         hexen::vk_input::FaultInject dx12FaultInject = hexen::vk_input::FaultInject::None;
         uint32_t dx12FaultAfterFrames = 8;
         int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
+        bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -234,6 +235,20 @@ struct AsyncVk {
     virtual bool draw_timing_calibrated() const { return false; }
     virtual void poll_completed_timestamps() {}
     virtual const char* active_present_mode_name() const { return "unknown"; }
+    struct PresentPacingStats {
+        uint64_t wait_calls = 0;
+        uint64_t wait_timeouts = 0;
+        uint64_t fence_fallback_waits = 0;
+        uint64_t present_samples = 0;
+        double wait_ms_p50 = 0.0;
+        double wait_ms_p95 = 0.0;
+        double acquire_ms_p50 = 0.0;
+        double acquire_ms_p95 = 0.0;
+        double present_call_ms_p50 = 0.0;
+        double present_call_ms_p95 = 0.0;
+        bool using_fence_fallback = false;
+    };
+    virtual PresentPacingStats present_pacing_stats() const { return {}; }
     virtual int64_t last_present_start_qpc() const { return 0; }
     virtual double last_present_start_wall_ms() const { return 0.0; }
     virtual void set_dx12_input_active(bool /*enable*/) {}

@@ -3503,6 +3503,9 @@ struct OverlayState {
     std::atomic<int> vk_dx12_fault_inject{0};  // 0=none, 1=init, 2=timeout, 3=device_lost
     std::atomic<uint32_t> vk_dx12_fault_after{8};
     std::atomic<int> vk_present_mode{2};       // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
+    std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
+    std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
+    std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
@@ -7740,6 +7743,7 @@ struct SessionTelemetry {
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
     std::string vk_actual_present_mode;
+    AsyncVk::PresentPacingStats vk_present_pacing{};
     struct PresentJoinSample {
         int64_t present_qpc = 0;
         double age_at_present_start_ms = -1.0;
@@ -8048,6 +8052,7 @@ struct SessionTelemetry {
         present_join_samples.clear();
         present_join_dropped = 0;
         vk_actual_present_mode.clear();
+        vk_present_pacing = {};
         if (active) {
             game_intervals.reserve(90000);
             presents.reserve(90000);
@@ -8422,7 +8427,26 @@ struct SessionTelemetry {
                 {"gpu_ms_p95", vk_dx12_input_stats.gpu_ms_p95},
             }},
             {"vk_present_mode", [&]() -> const char* {
-                switch (st.vk_present_mode.load()) {
+                const int m = st.sync_mode.load(std::memory_order_relaxed)
+                    ? st.vk_sync_present_mode.load(std::memory_order_relaxed)
+                    : st.vk_async_present_mode.load(std::memory_order_relaxed);
+                switch (m) {
+                    case 1: return "fifo";
+                    case 2: return "fifo_wait2";
+                    case 3: return "fifo_wait1";
+                    default: return "fifo_latest";
+                }
+            }()},
+            {"vk_async_present_mode", [&]() -> const char* {
+                switch (st.vk_async_present_mode.load(std::memory_order_relaxed)) {
+                    case 1: return "fifo";
+                    case 2: return "fifo_wait2";
+                    case 3: return "fifo_wait1";
+                    default: return "fifo_latest";
+                }
+            }()},
+            {"vk_sync_present_mode", [&]() -> const char* {
+                switch (st.vk_sync_present_mode.load(std::memory_order_relaxed)) {
                     case 1: return "fifo";
                     case 2: return "fifo_wait2";
                     case 3: return "fifo_wait1";
@@ -8430,6 +8454,19 @@ struct SessionTelemetry {
                 }
             }()},
             {"vk_actual_present_mode", vk_actual_present_mode.empty() ? Json(nullptr) : Json(vk_actual_present_mode)},
+            {"vk_present_pacing", {
+                {"using_fence_fallback", vk_present_pacing.using_fence_fallback},
+                {"wait_calls", vk_present_pacing.wait_calls},
+                {"wait_timeouts", vk_present_pacing.wait_timeouts},
+                {"fence_fallback_waits", vk_present_pacing.fence_fallback_waits},
+                {"present_samples", vk_present_pacing.present_samples},
+                {"wait_ms_p50", vk_present_pacing.wait_ms_p50},
+                {"wait_ms_p95", vk_present_pacing.wait_ms_p95},
+                {"acquire_ms_p50", vk_present_pacing.acquire_ms_p50},
+                {"acquire_ms_p95", vk_present_pacing.acquire_ms_p95},
+                {"present_call_ms_p50", vk_present_pacing.present_call_ms_p50},
+                {"present_call_ms_p95", vk_present_pacing.present_call_ms_p95},
+            }},
             {"present_join", [&]() -> Json {
                 Json rows = Json::array();
                 for (const auto& pj : present_join_samples) {
@@ -12935,8 +12972,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_dx12_fault_inject.load(std::memory_order_relaxed));
                                         vk_trial_cfg.dx12FaultAfterFrames =
                                             st.vk_dx12_fault_after.load(std::memory_order_relaxed);
-                                        vk_trial_cfg.vkPresentMode =
-                                            st.vk_present_mode.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkPresentMode = want_vk_sync
+                                            ? st.vk_sync_present_mode.load(std::memory_order_relaxed)
+                                            : st.vk_async_present_mode.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkHidePresentWait =
+                                            st.vk_hide_present_wait.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -13458,6 +13498,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     if (vk && sess_enabled) {
                                         sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
+                                        sess_tel.vk_present_pacing = vk->present_pacing_stats();
                                     }
                                     sync_ion_lease.release();
                                     if (vk && vk->ion_lift_active() && !vk->dx12_input_active() && !history_active_cur && hex.is_unified &&
@@ -13553,6 +13594,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     if (vk && sess_enabled) {
                                         sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
+                                        sess_tel.vk_present_pacing = vk->present_pacing_stats();
                                     }
                                     hexen::vk_ion::SlotToken armed_ion_tok{};
                                     const int cur_ion_gidx = (!adaptive_offload_lift && vk && vk->ion_lift_active()) ? pipe.ion_ring_gidx_snapshot() : -1;
@@ -24871,6 +24913,9 @@ int wmain(int argc, wchar_t** argv) {
     hexen::vk_input::FaultInject vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;
     uint32_t vk_dx12_fault_after = 8;
     int vk_present_mode = 2; // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
+    int vk_async_present_mode = 2;
+    int vk_sync_present_mode = 2;
+    bool vk_hide_present_wait = false;
     bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -25218,7 +25263,28 @@ int wmain(int argc, wchar_t** argv) {
                 else if (v == "fifo_wait2") vk_present_mode = 2;
                 else if (v == "fifo_wait1") vk_present_mode = 3;
                 else throw std::runtime_error("Expected --vk-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1");
+                vk_async_present_mode = vk_present_mode;
+                vk_sync_present_mode = vk_present_mode;
             }
+            else if (arg == L"--vk-async-present-mode" || arg.rfind(L"--vk-async-present-mode=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-async-present-mode" ? need() : std::wstring(arg.substr(24))));
+                if (v == "fifo_latest") vk_async_present_mode = 0;
+                else if (v == "fifo") vk_async_present_mode = 1;
+                else if (v == "fifo_wait2") vk_async_present_mode = 2;
+                else if (v == "fifo_wait1") vk_async_present_mode = 3;
+                else throw std::runtime_error("Expected --vk-async-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1");
+            }
+            else if (arg == L"--vk-sync-present-mode" || arg.rfind(L"--vk-sync-present-mode=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-sync-present-mode" ? need() : std::wstring(arg.substr(23))));
+                if (v == "fifo_latest") vk_sync_present_mode = 0;
+                else if (v == "fifo") vk_sync_present_mode = 1;
+                else if (v == "fifo_wait2") vk_sync_present_mode = 2;
+                else if (v == "fifo_wait1") vk_sync_present_mode = 3;
+                else throw std::runtime_error("Expected --vk-sync-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1");
+            }
+            else if (arg == L"--vk-hide-present-wait") vk_hide_present_wait = true;
             else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
             else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
@@ -26315,6 +26381,9 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_dx12_fault_inject.store(int(vk_dx12_fault_inject));
         st.vk_dx12_fault_after.store(vk_dx12_fault_after);
         st.vk_present_mode.store(vk_present_mode);
+        st.vk_async_present_mode.store(vk_async_present_mode);
+        st.vk_sync_present_mode.store(vk_sync_present_mode);
+        st.vk_hide_present_wait.store(vk_hide_present_wait);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
