@@ -226,6 +226,9 @@ struct ThermalPacingGovernor {
     int baseline_samples = 0;
     double cold_qnn_ms = 0.0;
     double ema_qnn_ms = 0.0;
+    int cool_baseline_samples = 0;
+    double cool_baseline_qnn_ms = 0.0;
+    bool confirmed_cool = false;
     int hot_streak = 0;
     int cool_streak = 0;
     bool duty_regressed = false;
@@ -246,11 +249,22 @@ struct ThermalPacingGovernor {
         power_profile = ThermalPowerProfile::for_htp_arch(arch);
     }
 
+    bool has_cool_baseline() const {
+        return cool_baseline_samples >= 4 && std::isfinite(cool_baseline_qnn_ms) && cool_baseline_qnn_ms > 0.5;
+    }
+
+    double valid_cool_baseline_ms() const {
+        return has_cool_baseline() ? cool_baseline_qnn_ms : 0.0;
+    }
+
     void reset(int preset_idx = -1) {
         tracked_preset = preset_idx;
         baseline_samples = 0;
         cold_qnn_ms = 0.0;
         ema_qnn_ms = 0.0;
+        cool_baseline_samples = 0;
+        cool_baseline_qnn_ms = 0.0;
+        confirmed_cool = false;
         hot_streak = 0;
         cool_streak = 0;
         duty_regressed = false;
@@ -265,6 +279,8 @@ struct ThermalPacingGovernor {
             baseline_samples = 0;
             cold_qnn_ms = 0.0;
             ema_qnn_ms = 0.0;
+            cool_baseline_samples = 0;
+            cool_baseline_qnn_ms = 0.0;
             hot_streak = 0;
             cool_streak = 0;
             duty_regressed = false;
@@ -280,6 +296,14 @@ struct ThermalPacingGovernor {
             ema_qnn_ms = (ema_qnn_ms <= 0.0) ? qnn_ms : (0.75 * ema_qnn_ms + 0.25 * qnn_ms);
         } else {
             ema_qnn_ms = 0.85 * ema_qnn_ms + 0.15 * qnn_ms;
+        }
+        // Only record a Cool-state baseline when evaluate() has confirmed Cool thermal state
+        // (never from Warm/Hot or an unverified Warm/battery startup window).
+        if (state == ThermalState::Cool && confirmed_cool && cool_baseline_samples < 12) {
+            ++cool_baseline_samples;
+            if (cool_baseline_qnn_ms <= 0.0 || qnn_ms < cool_baseline_qnn_ms) {
+                cool_baseline_qnn_ms = qnn_ms;
+            }
         }
     }
 
@@ -353,6 +377,7 @@ struct ThermalPacingGovernor {
 
         ThermalPacingDecision d;
         d.state = state;
+        confirmed_cool = (state == ThermalState::Cool) && !want_warm;
         const double ref_qnn_ms =
             (cold_qnn_ms > 0.5 && baseline_samples >= 4) ? cold_qnn_ms :
             (ema_qnn_ms > 0.5) ? ema_qnn_ms : last_qnn_ms;
@@ -504,6 +529,14 @@ public:
         return find_ladder_pos(ladder, cur_idx) > 0;
     }
 
+    static double async_step_down_limit_ms(double median_source_interval_ms) {
+        if (std::isfinite(median_source_interval_ms) && median_source_interval_ms > 0.0) {
+            const double eff_iv = std::min(median_source_interval_ms, 35.0);
+            return std::max(18.2, 0.85 * eff_iv);
+        }
+        return 18.2;
+    }
+
     // Returns new preset index if a step should happen, or -1 if staying on cur_idx.
     // For Sync mode, rolling_proc_ms must be processing time only (excluding queue/Present waits).
     // For Async mode, optional median_source_interval_ms lets limits track the game's frame rate
@@ -526,11 +559,10 @@ public:
             if (last_step_ms_ > 0.0 && (now_ms_val - last_step_ms_) < 3000.0) return -1;
         }
 
-        double async_down_ms = 18.2;
+        const double async_down_ms = is_sync ? 18.2 : async_step_down_limit_ms(median_source_interval_ms);
         double async_up_ms = 15.0;
         if (!is_sync && std::isfinite(median_source_interval_ms) && median_source_interval_ms > 0.0) {
             const double eff_iv = std::min(median_source_interval_ms, 35.0);
-            async_down_ms = std::max(18.2, 0.85 * eff_iv);
             async_up_ms = std::max(15.0, 0.70 * eff_iv);
         }
 

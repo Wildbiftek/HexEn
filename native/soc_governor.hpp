@@ -43,6 +43,9 @@ struct Snapshot {
     bool thermal_guard = true;
     int thermal_state = 0;            // 0=Cool, 1=Warm, 2=Hot
     bool thermal_pacing_active = false;
+    double cold_qnn_ms = 0.0;         // <= 0 if missing or not captured while Cool
+    bool cold_baseline_from_cool = false; // true iff cold_qnn_ms was sampled in ThermalState::Cool
+    double async_step_down_limit_ms = 18.2; // AutoPresetGovernor::async_step_down_limit_ms(median_interval)
     int power_hold_latched = -1;      // slipstream::Governor::Hold, -1 if none
 
     // Contention & live Framewarp state
@@ -82,9 +85,16 @@ inline Decision arbitrate(const Snapshot& s) {
     const bool hot = s.thermal_guard && (s.thermal_state >= 2);
     d.thermal_suppresses_extras = hot;
 
-    // Async: prevent AutoPresetGovernor from mistaking deliberate Thermal Guard NPU pacing for slow execution.
+    // Async: hold AutoPresetGovernor step-down ONLY when Thermal Guard is actively pacing
+    // AND a verified Cool-state baseline (cold_qnn_ms) fits within the active step-down limit,
+    // proving the slowdown is Thermal Guard's doing (not an inherently heavy preset or Warm start).
     // Sync: KEEP thermal Hot step-down as the intended thermal response.
-    d.hold_auto_preset_step_down = !s.sync_mode && s.thermal_guard && s.thermal_pacing_active;
+    const bool cold_fits_limit = s.cold_baseline_from_cool &&
+        std::isfinite(s.cold_qnn_ms) && s.cold_qnn_ms > 0.1 &&
+        std::isfinite(s.async_step_down_limit_ms) && s.async_step_down_limit_ms > 0.1 &&
+        (s.cold_qnn_ms <= s.async_step_down_limit_ms);
+    d.hold_auto_preset_step_down = !s.sync_mode && s.thermal_guard &&
+        s.thermal_pacing_active && cold_fits_limit;
 
     using Veto = hexen::vk_slip::VkSlipPacer::Veto;
 

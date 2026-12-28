@@ -10668,6 +10668,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     snap.thermal_guard = st.thermal_guard.load(std::memory_order_relaxed);
                     snap.thermal_state = st.thermal_state.load(std::memory_order_relaxed);
                     snap.thermal_pacing_active = st.thermal_pacing_active.load(std::memory_order_relaxed);
+                    snap.cold_qnn_ms = thermal_gov.valid_cool_baseline_ms();
+                    snap.cold_baseline_from_cool = thermal_gov.has_cool_baseline();
+                    snap.async_step_down_limit_ms = overlay_extras::AutoPresetGovernor::async_step_down_limit_ms(
+                        async_src_interval.median_ms());
                     snap.power_hold_latched = st.framewarp_power_hold.load(std::memory_order_relaxed);
                     snap.vk_contention_tier = static_cast<hexen::vk_contention::Tier>(
                         st.vk_contention_tier.load(std::memory_order_relaxed));

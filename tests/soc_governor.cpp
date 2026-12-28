@@ -69,10 +69,21 @@ int main() {
         auto s = base_vk_ready();
         s.thermal_state = 2; // Hot
         s.thermal_pacing_active = true;
+        // Without a Cool-state baseline, Hot does NOT blindly hold Auto Quality step-down.
+        const auto d_nobase = arbitrate(s);
+        assert(!d_nobase.allow_vk_framewarp_fill);
+        assert(d_nobase.thermal_suppresses_extras);
+        assert(!d_nobase.hold_auto_preset_step_down);
+        assert(d_nobase.framewarp_status == "Paused by thermal guard");
+
+        // With a Cool-state baseline fitting the limit (14.0 ms <= 18.2 ms), Hot DOES hold step-down.
+        s.cold_baseline_from_cool = true;
+        s.cold_qnn_ms = 14.0;
+        s.async_step_down_limit_ms = 18.2;
         const auto d = arbitrate(s);
         assert(!d.allow_vk_framewarp_fill);
         assert(d.thermal_suppresses_extras);
-        assert(d.hold_auto_preset_step_down); // prevents AutoPresetGovernor double-penalizing!
+        assert(d.hold_auto_preset_step_down);
         assert(d.framewarp_status == "Paused by thermal guard");
     }
     {
@@ -141,50 +152,153 @@ int main() {
         assert(arbitrate(s).framewarp_status == "Paused while Foveation is active");
     }
 
-    // 7. REAL CONSUMER: ThermalPacingGovernor -> soc_governor::arbitrate -> AutoPresetGovernor (Async)
-    //    Async Auto Quality must NOT step down merely because Thermal Guard slowed NPU cadence!
+    // 7. REAL CONSUMER (r34 Step 5 narrowed hold):
+    //    ThermalPacingGovernor -> soc_governor::arbitrate -> AutoPresetGovernor (Async)
+    //    a) 30 ms preset at 60 FPS while Warm MUST step down (even if sampled while Cool or Warm),
+    //       because 30 ms > 18.2 ms step-down limit and 60/s cap never limits a 33/s preset.
+    //    b) Missing baseline or baseline captured while Warm/battery MUST NOT hold.
+    //    c) Fast preset (14.5 ms sampled while Cool) slowed only by Duty mode to 20.0 ms while Warm
+    //       at 60 FPS MUST still hold (14.5 <= 18.2), then step down once Cool if still > 18.2 ms.
     {
         const auto presets = mock_presets();
-        overlay_extras::ThermalPacingGovernor tgov;
-        tgov.reset();
-        // Drive ThermalPacingGovernor into Warm (44 W AC, 2 consecutive ticks >= 3 s dwell)
-        tgov.evaluate(0.0, 44.0, 1, 21.0, false);
-        tgov.evaluate(3100.0, 44.0, 1, 21.0, false);
-        const auto td = tgov.evaluate(6200.0, 44.0, 1, 21.0, false);
-        assert(td.state == overlay_extras::ThermalState::Warm);
-        const bool pacing_active = (td.cap_npu_hz > 0.5) || (td.cap_frame_stride > 1) ||
-                                   (td.state != overlay_extras::ThermalState::Cool && td.want_duty_cycle);
-        assert(pacing_active);
+        const double limit60 = overlay_extras::AutoPresetGovernor::async_step_down_limit_ms(16.67);
+        assert(std::fabs(limit60 - 18.2) < 1e-6);
 
-        auto s = base_vk_ready();
-        s.sync_mode = false;
-        s.thermal_guard = true;
-        s.thermal_state = int(td.state);
-        s.thermal_pacing_active = pacing_active;
-        const auto dec = arbitrate(s);
-        assert(dec.hold_auto_preset_step_down);
+        // 7a. Heavy 30 ms preset at 60 FPS while Warm (Cool baseline = 30.0 ms > 18.2 ms): MUST step down!
+        {
+            overlay_extras::ThermalPacingGovernor tgov;
+            tgov.reset(/*preset_idx=*/2);
+            // Confirm Cool and collect 6 Cool samples at 30.0 ms
+            tgov.evaluate(0.0, 26.0, 1, 30.0, false);
+            for (int i = 0; i < 6; ++i) tgov.observe_qnn(2, 30.0);
+            assert(tgov.has_cool_baseline());
+            assert(std::fabs(tgov.valid_cool_baseline_ms() - 30.0) < 1e-6);
+            // Enter Warm (44 W AC, or battery)
+            tgov.evaluate(3100.0, 44.0, 1, 30.5, false);
+            const auto td = tgov.evaluate(6200.0, 44.0, 1, 30.5, false);
+            assert(td.state == overlay_extras::ThermalState::Warm);
+            const bool pacing_active = (td.cap_npu_hz > 0.5) || (td.cap_frame_stride > 1) ||
+                                       (td.state != overlay_extras::ThermalState::Cool && td.want_duty_cycle);
+            assert(pacing_active);
 
-        // At 60 FPS (16.67 ms interval), 22.0 ms NPU normally steps 1x_640 down (> 18.2 ms),
-        // but with dec.hold_auto_preset_step_down == true, AutoPresetGovernor MUST hold!
-        overlay_extras::AutoPresetGovernor agov;
-        const int held = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
-                                       /*rolling_npu_ms=*/22.0, /*rolling_proc_ms=*/24.0,
-                                       /*now_ms=*/10000.0, /*ignore_time_gate=*/true,
-                                       /*thermal_hot=*/dec.thermal_suppresses_extras,
-                                       /*median_source_interval_ms=*/16.67,
-                                       /*hold_step_down=*/dec.hold_auto_preset_step_down);
-        assert(held == -1);
+            auto s = base_vk_ready();
+            s.sync_mode = false;
+            s.thermal_guard = true;
+            s.thermal_state = int(td.state);
+            s.thermal_pacing_active = pacing_active;
+            s.cold_qnn_ms = tgov.valid_cool_baseline_ms();
+            s.cold_baseline_from_cool = tgov.has_cool_baseline();
+            s.async_step_down_limit_ms = limit60;
+            const auto dec = arbitrate(s);
+            assert(!dec.hold_auto_preset_step_down);
 
-        // Once Cool / NOT thermal-pacing, dec.hold_auto_preset_step_down clears and AutoPresetGovernor DOES step down!
-        s.thermal_state = 0;
-        s.thermal_pacing_active = false;
-        const auto dec_cool = arbitrate(s);
-        assert(!dec_cool.hold_auto_preset_step_down);
-        const int stepped = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
-                                          22.0, 24.0, 15000.0, true,
-                                          dec_cool.thermal_suppresses_extras, 16.67,
-                                          dec_cool.hold_auto_preset_step_down);
-        assert(stepped == 1);
+            overlay_extras::AutoPresetGovernor agov;
+            const int stepped = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
+                                              /*rolling_npu_ms=*/30.5, /*rolling_proc_ms=*/32.0,
+                                              /*now_ms=*/10000.0, /*ignore_time_gate=*/true,
+                                              /*thermal_hot=*/dec.thermal_suppresses_extras,
+                                              /*median_source_interval_ms=*/16.67,
+                                              /*hold_step_down=*/dec.hold_auto_preset_step_down);
+            assert(stepped == 1);
+        }
+
+        // 7b. Missing baseline or baseline captured while Warm/battery: MUST NOT hold even if 14 ms!
+        {
+            overlay_extras::ThermalPacingGovernor tgov;
+            tgov.reset(/*preset_idx=*/2);
+            // Started immediately on battery (Warm on first evaluate — never confirmed Cool!)
+            const auto td = tgov.evaluate(0.0, 22.0, /*ac_status=*/0, 14.5, false);
+            assert(td.state == overlay_extras::ThermalState::Warm);
+            for (int i = 0; i < 8; ++i) tgov.observe_qnn(2, 14.5);
+            assert(!tgov.has_cool_baseline());
+            assert(tgov.valid_cool_baseline_ms() == 0.0);
+
+            auto s = base_vk_ready();
+            s.sync_mode = false;
+            s.thermal_guard = true;
+            s.thermal_state = int(td.state);
+            s.thermal_pacing_active = true;
+            s.cold_qnn_ms = tgov.valid_cool_baseline_ms();
+            s.cold_baseline_from_cool = tgov.has_cool_baseline();
+            s.async_step_down_limit_ms = limit60;
+            const auto dec = arbitrate(s);
+            assert(!dec.hold_auto_preset_step_down);
+
+            overlay_extras::AutoPresetGovernor agov;
+            const int stepped = agov.evaluate(presets, 2, false, 20.0, 22.0, 12000.0, true,
+                                              dec.thermal_suppresses_extras, 16.67,
+                                              dec.hold_auto_preset_step_down);
+            assert(stepped == 1);
+        }
+
+        // 7c. Fast preset (14.5 ms sampled while Cool) slowed only by Duty mode to 20.0 ms while Warm
+        //     at 60 FPS (18.2 ms limit): MUST STILL HOLD! Once Cool again, > 18.2 ms steps down normally.
+        {
+            overlay_extras::ThermalPacingGovernor tgov;
+            tgov.reset(/*preset_idx=*/2);
+            tgov.evaluate(0.0, 25.0, 1, 14.5, false); // confirms Cool
+            for (int i = 0; i < 6; ++i) tgov.observe_qnn(2, 14.5);
+            assert(tgov.has_cool_baseline());
+            assert(std::fabs(tgov.valid_cool_baseline_ms() - 14.5) < 1e-6);
+
+            // Enter Warm where Duty mode is engaged and slows the fast preset to 20.0 ms
+            tgov.evaluate(3100.0, 44.0, 1, 20.0, false);
+            const auto td = tgov.evaluate(6200.0, 44.0, 1, 20.0, false);
+            assert(td.state == overlay_extras::ThermalState::Warm);
+            assert(td.want_duty_cycle);
+            const bool pacing_active = (td.cap_npu_hz > 0.5) || (td.cap_frame_stride > 1) ||
+                                       (td.state != overlay_extras::ThermalState::Cool && td.want_duty_cycle);
+            assert(pacing_active);
+
+            auto s = base_vk_ready();
+            s.sync_mode = false;
+            s.thermal_guard = true;
+            s.thermal_state = int(td.state);
+            s.thermal_pacing_active = pacing_active;
+            s.cold_qnn_ms = tgov.valid_cool_baseline_ms();
+            s.cold_baseline_from_cool = tgov.has_cool_baseline();
+            s.async_step_down_limit_ms = limit60;
+            const auto dec = arbitrate(s);
+            assert(dec.hold_auto_preset_step_down);
+
+            overlay_extras::AutoPresetGovernor agov;
+            const int held = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
+                                           /*rolling_npu_ms=*/20.0, /*rolling_proc_ms=*/22.0,
+                                           /*now_ms=*/10000.0, /*ignore_time_gate=*/true,
+                                           /*thermal_hot=*/dec.thermal_suppresses_extras,
+                                           /*median_source_interval_ms=*/16.67,
+                                           /*hold_step_down=*/dec.hold_auto_preset_step_down);
+            assert(held == -1);
+
+            // Once Cool / NOT thermal-pacing, hold clears and > 18.2 ms steps down!
+            s.thermal_state = 0;
+            s.thermal_pacing_active = false;
+            const auto dec_cool = arbitrate(s);
+            assert(!dec_cool.hold_auto_preset_step_down);
+            const int stepped = agov.evaluate(presets, /*cur_idx=*/2, /*is_sync=*/false,
+                                              20.0, 22.0, 15000.0, true,
+                                              dec_cool.thermal_suppresses_extras, 16.67,
+                                              dec_cool.hold_auto_preset_step_down);
+            assert(stepped == 1);
+        }
+
+        // 7d. 30 FPS game (33.33 ms interval -> 28.33 ms limit): 22.0 ms Cool baseline fits at 30 FPS
+        //     (holds if slowed to 29.5 ms while Warm), but does NOT fit at 60 FPS (steps down while Warm).
+        {
+            const double limit30 = overlay_extras::AutoPresetGovernor::async_step_down_limit_ms(33.33);
+            assert(limit30 > 28.0 && limit30 < 28.5);
+            auto s = base_vk_ready();
+            s.sync_mode = false;
+            s.thermal_guard = true;
+            s.thermal_state = 1;
+            s.thermal_pacing_active = true;
+            s.cold_qnn_ms = 22.0;
+            s.cold_baseline_from_cool = true;
+            s.async_step_down_limit_ms = limit30;
+            assert(arbitrate(s).hold_auto_preset_step_down);
+            s.async_step_down_limit_ms = limit60;
+            assert(!arbitrate(s).hold_auto_preset_step_down);
+        }
     }
 
     // 8. REAL CONSUMER: Sync + Thermal Guard Hot MUST KEEP step-down (intended thermal response)!
