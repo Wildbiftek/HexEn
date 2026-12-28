@@ -517,7 +517,8 @@ struct VkSlipPacer {
     Plan evaluate(double source_ms, double present_ms, double now_ms, double display_period_ms,
                   int ac, double soc_watts, double power_stamp_ms, bool hot,
                   bool prev_fill_still_busy, bool bypass_power_for_lab = false,
-                  double display_remaining_ms = -1.0) {
+                  double display_remaining_ms = -1.0,
+                  bool strict_fifo = true) {
         Plan p{};
         const double dt = (prev_source_ms > 0.0) ? (source_ms - prev_source_ms) : 0.0;
         prev_source_ms = source_ms;
@@ -572,10 +573,14 @@ struct VkSlipPacer {
         const double next_source_est = source_ms + dt;
         p.fill_budget_ms = budget;
 
+        const double next_real_margin = strict_fifo ? 2.5 : 1.5;
+
         // Refresh-phase-aware midpoint placement: snap fill completion ahead of the exact
         // intermediate DWM refresh boundary (v_mid = v_real + (ticks/2)*period), while
-        // strictly submitting AFTER v_real has latched the real frame so a fill can never
-        // displace a real frame under FIFO_LATEST_READY.
+        // strictly submitting AFTER v_real has latched the real frame. Under FIFO_LATEST_READY
+        // a late fill is superseded; under strict FIFO (the fifo_wait2 default) a late fill
+        // stays queued ahead of the next real frame and would delay it by a full refresh, so
+        // strict_fifo enforces zero slack past mid_cutoff and a wider next-real margin.
         if (display_remaining_ms >= 0.0 && display_remaining_ms <= display_period_ms * 1.25 && n >= 3) {
             const double next_vblank = now_ms + display_remaining_ms;
             const double real_finish_est = present_ms + std::max(real_gpu_ewma_ms, 1.0);
@@ -587,23 +592,23 @@ struct VkSlipPacer {
             const double target_complete = v_mid - kDwmLatchMarginMs;
             const double earliest_safe = v_real + 0.5;
             const double ideal_submit = target_complete - est_exec;
-            const double mid_cutoff = target_complete - std::max(1.0, fill_gpu_p50_ms());
-            const double next_real_cutoff = next_source_est - budget - 1.5;
+            const double mid_cutoff = target_complete - std::max(1.0, strict_fifo ? est_exec : fill_gpu_p50_ms());
+            const double next_real_cutoff = next_source_est - budget - next_real_margin;
 
             p.real_vblank_ms = v_real;
             p.target_vblank_ms = v_mid;
             p.phase_aligned = true;
             p.due_ms = std::max(earliest_safe, ideal_submit);
-            p.cutoff_ms = std::min(mid_cutoff + 1.0, next_real_cutoff);
+            p.cutoff_ms = std::min(mid_cutoff + (strict_fifo ? 0.0 : 1.0), next_real_cutoff);
 
             // Abort cleanly before vkAcquireNextImageKHR if the fill cannot finish inside
             // (v_real + 0.5 .. v_mid - 1.5) or risks colliding with the next real capture.
-            if (earliest_safe + est_exec > target_complete + 0.75 || now_ms > p.cutoff_ms) {
-                p.veto = (next_source_est - std::max(now_ms, p.due_ms) < (budget + 1.5))
+            if (earliest_safe + est_exec > target_complete + (strict_fifo ? 0.0 : 0.75) || now_ms > p.cutoff_ms) {
+                p.veto = (next_source_est - std::max(now_ms, p.due_ms) < (budget + next_real_margin))
                     ? Veto::Budget : Veto::Phase;
                 return p;
             }
-            if ((next_source_est - std::max(now_ms, p.due_ms)) < (budget + 1.5)) {
+            if ((next_source_est - std::max(now_ms, p.due_ms)) < (budget + next_real_margin)) {
                 p.veto = Veto::Budget;
                 return p;
             }
@@ -613,12 +618,12 @@ struct VkSlipPacer {
 
         // Legacy fallback when display vblank phase is unavailable (or ticks == 2).
         const double due = slipstream::deadline(source_ms, present_ms, dt, display_period_ms);
-        const double cutoff = std::min(due + 2.5, next_source_est - budget - 1.5);
+        const double cutoff = std::min(due + (strict_fifo ? 1.5 : 2.5), next_source_est - budget - next_real_margin);
         p.due_ms = due;
         p.cutoff_ms = cutoff;
 
         // If Node-0 queue service time + fill cost cannot finish safely before next real capture, veto!
-        if (now_ms > cutoff || (next_source_est - std::max(now_ms, due)) < (budget + 1.5)) {
+        if (now_ms > cutoff || (next_source_est - std::max(now_ms, due)) < (budget + next_real_margin)) {
             p.veto = Veto::Budget;
             return p;
         }

@@ -92,6 +92,57 @@ void run_case(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
     }
 }
 
+void run_fill_present_id_case(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
+                              const std::vector<uint16_t>& guide, const std::vector<uint16_t>& edit,
+                              int depth) {
+    const int W = 640, H = 360, GW = 384, GH = 224;
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = true;
+    cfg.use_fifo_latest = false;
+    cfg.present_wait_depth = depth;
+    cfg.enable_framewarp = true;
+    cfg.enable_flow_steps = true;
+
+    auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+    require(vk->framewarp_active(), "framewarp must be active for presentId fill test");
+
+    AsyncVk::WarpFill fill{};
+    fill.warp_mask = 0x8000u | 0x10000u | 0x7FFFu; // active | uniform | all 15 regions
+    fill.shifts[0] = (uint32_t(uint16_t(int16_t(64))) & 0xFFFFu); // +1.0 px X
+
+    uint64_t prevRealId = 0, lastRealId = 0;
+    for (int f = 0; f < 6; ++f) {
+        const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+        require(sl >= 0, "fill-case capture");
+        AsyncVk::Frame fr{};
+        fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+        fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
+        fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8;
+        fr.gridW = GW; fr.gridH = GH;
+        vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+        const uint64_t expectedWaitId = (depth == 1) ? lastRealId : prevRealId;
+        require(vk->present(nullptr, {}, {}, nullptr, false), "fill-case real present");
+        const auto psAfterReal = vk->present_pacing_stats();
+        if (expectedWaitId > 0) {
+            require(psAfterReal.last_wait_present_id == expectedWaitId,
+                    "real present must wait on real present ID, never a fill present ID!");
+        }
+        prevRealId = lastRealId;
+        lastRealId = psAfterReal.last_real_present_id;
+        require(lastRealId == psAfterReal.last_present_id, "last_real_present_id tracks real present");
+
+        // Wait for real draw fence, then submit an interleaved fill that advances presentId by +1!
+        for (int spin = 0; spin < 2000 && !vk->real_draw_done(sl); ++spin) Sleep(1);
+        require(vk->present_fill(fill, nullptr), "present_fill must succeed");
+        const auto psAfterFill = vk->present_pacing_stats();
+        require(psAfterFill.last_present_id == lastRealId + 1u, "fill must strictly increment presentId");
+        require(psAfterFill.last_real_present_id == lastRealId, "fill must NOT overwrite last_real_present_id");
+        for (int spin = 0; spin < 2000 && !vk->fill_draw_done(); ++spin) Sleep(1);
+    }
+    vk->drain();
+    std::printf("  [fill_presentId depth=%d] PASS (real pacing isolated from interleaved fill IDs)\n", depth);
+}
+
 } // namespace
 
 int main() {
@@ -121,6 +172,8 @@ int main() {
         run_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*hideWait=*/false, /*depth=*/2, "fifo_wait2");
         run_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*hideWait=*/true,  /*depth=*/2, "fifo_fence2");
         run_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*hideWait=*/true,  /*depth=*/1, "fifo_fence1");
+        run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/2);
+        run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/1);
         DestroyWindow(hwnd);
         std::printf("[vk_present_pacing_check] ALL HARDWARE CHECKS PASSED\n");
         return 0;

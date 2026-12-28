@@ -218,6 +218,9 @@ struct ApexRenderer final : AsyncVk {
     uint64_t stepSeq = 0;
     uint64_t drawSeq = 0;
     uint64_t presentId = 0;
+    uint64_t lastRealPresentId = 0;
+    uint64_t prevRealPresentId = 0;
+    uint64_t lastWaitPresentId = 0;
     hexen::vk_flow_steps::Engine flowStepsEngine;
     bool flowStepsActive = false;
     bool flowCatchupActive = false;
@@ -3458,13 +3461,18 @@ struct ApexRenderer final : AsyncVk {
             armObserver(drawSlot, s.proxyTicket, s.dx12ProducedProxy, s.dx12Ticket, s.ionToken, wake, std::move(pickup));
         }
 
-        // Pace to previous present if FIFO with depth > 0 (depth=1 -> wait presentId; depth=2 -> wait presentId-1).
+        // Pace to previous REAL present if FIFO with depth > 0:
+        //   depth=1 -> wait lastRealPresentId; depth=2 -> wait prevRealPresentId.
+        // Optional Framewarp fills also increment presentId (required by VK_KHR_present_id),
+        // so pacing against presentId - (depth - 1) would collapse depth=2 to depth=1 or block
+        // a real frame on an optional fill at depth=1. Tracking real present IDs keeps depth
+        // semantics exact whether fills are active or not.
         // When neither VK_KHR_present_wait2 nor VK_KHR_present_wait is supported, fall back to
-        // waiting on the drawFence from `depth` frames ago so FIFO backlog never grows unbounded!
+        // waiting on the real drawFence from `depth` real frames ago.
         if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && cfg.present_wait_depth > 0) {
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
-            if (presentId >= depth) {
-                const uint64_t waitId = presentId - (depth - 1u);
+            const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
+            if (waitId > 0u) {
                 VkResult wr = VK_SUCCESS;
                 bool didWait = false;
                 const double tw0 = nowMs();
@@ -3472,15 +3480,18 @@ struct ApexRenderer final : AsyncVk {
                     VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, 250000000};
                     wr = pWaitForPresent2(dev, swapchain, &pw);
                     didWait = true;
+                    lastWaitPresentId = waitId;
                 } else if (caps.present_wait && pWaitForPresent) {
                     wr = pWaitForPresent(dev, swapchain, waitId, 250000000);
                     didWait = true;
+                    lastWaitPresentId = waitId;
                 } else if (realPresentsCompleted >= depth) {
                     const int targetSlot = (depth == 1u) ? lastDrawnSlot : prevDrawnSlot;
                     if (targetSlot >= 0 && targetSlot < 3 && targetSlot != drawSlot && slots[targetSlot].drawFence) {
                         wr = vkWaitForFences(dev, 1, &slots[targetSlot].drawFence, VK_TRUE, 250000000ull);
                         didWait = true;
                         ++presentFenceFallbackWaits;
+                        lastWaitPresentId = waitId;
                         if (wr == VK_SUCCESS) harvestTimestamps(targetSlot);
                     }
                 }
@@ -3742,6 +3753,8 @@ struct ApexRenderer final : AsyncVk {
         }
 
         ++presentId;
+        prevRealPresentId = lastRealPresentId;
+        lastRealPresentId = presentId;
         VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
         VkPresentIdKHR pid1{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -4248,6 +4261,9 @@ struct ApexRenderer final : AsyncVk {
         ps.wait_timeouts = presentWaitTimeouts;
         ps.fence_fallback_waits = presentFenceFallbackWaits;
         ps.present_samples = uint64_t(presentCallSamples.size());
+        ps.last_present_id = presentId;
+        ps.last_real_present_id = lastRealPresentId;
+        ps.last_wait_present_id = lastWaitPresentId;
         ps.wait_ms_p50 = samplePct(presentWaitSamples, 0.50);
         ps.wait_ms_p95 = samplePct(presentWaitSamples, 0.95);
         ps.acquire_ms_p50 = samplePct(presentAcquireSamples, 0.50);

@@ -240,6 +240,9 @@ struct AsyncVk {
         uint64_t wait_timeouts = 0;
         uint64_t fence_fallback_waits = 0;
         uint64_t present_samples = 0;
+        uint64_t last_present_id = 0;
+        uint64_t last_real_present_id = 0;
+        uint64_t last_wait_present_id = 0;
         double wait_ms_p50 = 0.0;
         double wait_ms_p95 = 0.0;
         double acquire_ms_p50 = 0.0;

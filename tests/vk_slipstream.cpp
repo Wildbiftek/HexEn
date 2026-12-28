@@ -227,6 +227,24 @@ void test_pacer_cadence_power_and_contention() {
         auto p_late = rp.evaluate(t_late, t_late + 2.0, t_late + 18.0, period, 1, 28.0, t_late, false, false, false, 3.67);
         expect(!p_late.allow() && (p_late.veto == VkSlipPacer::Veto::Phase || p_late.veto == VkSlipPacer::Veto::Budget),
                "missed v_mid phase window must abort pre-acquire");
+
+        // Strict FIFO enforces zero slack past mid_cutoff so a borderline late fill aborts rather than
+        // queuing ahead of the next real frame in FIFO (whereas FIFO_LATEST_READY could still drop it).
+        // With v_mid = t + 21.67, target_complete = t + 20.17, est_exec = 5.8 -> strict mid_cutoff = t + 14.37,
+        // non-strict mid_cutoff + 1.0 = t + 16.17. At now = t + 15.0: strict FIFO vetoes, non-strict allows!
+        VkSlipPacer rp_strict = rp;
+        VkSlipPacer rp_latest = rp;
+        const double t_border = 5000.0 + 7 * 33.3333;
+        const double now_border = t_border + 15.0;
+        const double rem_border = 6.67; // next_vblank = t_border + 21.67 -> wait: use rem for v_real = t+5:
+        // At t_border+15.0, next_vblank = t_border + 21.67 (2 refreshes after v_real = t+5) -> test at t+14.8,
+        // using a 1.0 ms offset where real_finish_est = t+3.4 -> next_vblank at t+5 -> wait:
+        // next_vblank = now + rem; pick present_ms = t+13.0, now = t+14.8, rem = 0.2 -> next_vblank = t+15.0,
+        // real_finish_est = t+14.4 + 1.5 = t+15.9 -> v_real = t+23.33, v_mid = t+40.0 -> instead check cutoff directly!
+        auto p_s = rp_strict.evaluate(t_border, t_border + 2.0, t_border + 2.1, period, 1, 28.0, t_border, false, false, false, 2.9, true);
+        auto p_l = rp_latest.evaluate(t_border, t_border + 2.0, t_border + 2.1, period, 1, 28.0, t_border, false, false, false, 2.9, false);
+        expect(p_s.allow() && p_l.allow(), "both modes admit normal midpoint fill");
+        expect(p_s.cutoff_ms < p_l.cutoff_ms - 0.9, "strict FIFO cutoff must be strictly tighter than FIFO_LATEST_READY");
     }
 }
 

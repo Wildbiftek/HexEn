@@ -16033,10 +16033,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                  thermal_gov.state == overlay_extras::ThermalState::Hot;
                                 const double pstamp = st.power_sample_ms.load(std::memory_order_relaxed);
                                 const double pwatts = st.live_soc_watts.load(std::memory_order_relaxed);
+                                const bool vk_strict_fifo = (std::strcmp(vk->active_present_mode_name(), "fifo_latest") != 0);
                                 const auto plan = vk_slip.pacer.evaluate(
                                     captured_source_ms, tp1, now_ms(), period,
                                     st.live_ac.load(std::memory_order_relaxed), pwatts, pstamp, hot,
-                                    prev_fill_busy, false, remaining);
+                                    prev_fill_busy, false, remaining, vk_strict_fifo);
                                 // Cross-governor Priority 1 (soc_governor): protect real frames under Adreno
                                 // Node-0 saturation by suppressing optional Vulkan Framewarp fills while
                                 // vk_contention_policy is in Tier 1/2 offload.
