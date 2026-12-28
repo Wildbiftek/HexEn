@@ -5,9 +5,9 @@
 ```text
   // HEXEN R34 · GREEN FLAG             [174 LIVE AC ARMS | 2 ENGINES | 0 FAULTS]
   ───────────────────────────────────────────────────────────────────────────────
-   UE5 ASYNC 640   [w=4ms]  ████████████  -36.6 ms AGE95 | 99.0% HIT | GAP FIXED!
+   UE5 ASYNC 640   [w=4ms]  ████████████  -36.6 ms AGE95 | 99.0% HIT | +1.4ms GAP
    UE5 SYNC  384   [auto ]  ████████████  -56.6 ms AGE95 | -36.7 ms GAP95 | +2.1/s
-   CRYENGINE 42FPS [opt2 ]  ████████████  0 REGRESSIONS  | 1/1 FLAP-FREE | BO=1
+   CRYENGINE 42FPS [opt2 ]  ████████████  AUTO->PURE VK  | 1/1 FLAP-FREE | BO=1
    SUPER-FOVEA     [640+ ]  ████████████  800x450 EFF!   | +56% CENTER   | 0 DIFF
    REACTOR STATUS  [ ON  ]  ████████████  EMERALD GLOW   | GREEN/GREY DOT| 0% CPU
   ───────────────────────────────────────────────────────────────────────────────
@@ -31,32 +31,41 @@ The scoreboard after **174 live 30-second AC arms** (`90/90` UE5 + `84/84`
 CryEngine, **`100%` VALID, `0` Vulkan faults, `0` DX12 timeouts, `0` cooldown
 fallbacks**):
 
-1. **The r33 Async `gap95` Mystery — Solved & Crushed:** Per-frame wait
-   telemetry (`dx12_wait_ms`, `present_wait_ms`, `acquire_ms`) proved the
-   culprit wasn't a long DX12 wait at all — `0 ms` non-blocking polling fell
-   back to `includeProxy` on `gfxQueue` on `92.5%` of frames, colliding with
-   DX12 compute and stalling `vkWaitForPresent2KHR` (`99.1%` of long-gap
-   frames!). Introducing a **`4 ms` bounded Async DX12 draw wait
-   (`--vk-dx12-async-wait 4`, default)** lifts the DX12 hit rate to **`99.0%`**,
-   drops `present_wait_p95` back to **`0.004–0.01 ms`**, preserves the full
-   **`−36.6 ms` `age95` / `−39.1 ms` confirmed `cAge95`** latency win, and erases
-   r33's `+6.35 ms` `gap95` regression completely (`+1.44 ms`, inside noise, **`0`
-   regressions**).
+1. **The r33 Async `gap95` Investigation (Updated in r35 Audit):** Per-frame wait
+   telemetry (`dx12_wait_ms`, `present_wait_ms`, `acquire_ms`) showed that
+   `0 ms` non-blocking polling fell back to `includeProxy` on `gfxQueue` on
+   `92.5%` of frames, colliding with DX12 compute and stalling
+   `vkWaitForPresent2KHR` (`99.1%` of long-gap frames). Introducing a **`4 ms`
+   bounded Async DX12 draw wait (`--vk-dx12-async-wait 4`, default)** lifts the
+   DX12 hit rate to **`99.0%`**, preserves the **`−36.6 ms` `age95` / `−39.1 ms`
+   confirmed `cAge95`** latency win, and reduces `gap95` delta from `+6.35 ms`
+   to `+1.44 [−3.92, +6.79] ms` (*correction:* `INCONCLUSIVE` under r35's fixed
+   `3 ms` limit, not strictly proven fixed — `present_wait_p95 ≈ 29 ms` still
+   triggered in `2/6` `vk_auto` blocks and `1/6` `vk_off` blocks whenever the
+   bimodal high-wait fraction crossed 5%, and `game_fps` was `−1.10 [−2.32,
+   +0.12]`, also `INCONCLUSIVE`).
 2. **Lock-Free DX12 Waits, Split Slot Lifetimes & 40+ FPS Anti-Flap Shield:**
    - Replaced the mutex-serialized wait with a **lock-free per-thread event +
      re-checked fence loop** (passing all 4 adversarial WARP concurrency Cases
      `A–D`), split draw-view vs NPU-job slot state, protected WGC capture leases
      across in-flight DX12 jobs, and capped unfinished DX12 compute at 1 job.
    - CryEngine *KCD II* (`42–48 FPS`) caught a live `18–21×/30 s` Tier-1/Tier-2
-     oscillation across the old 40 FPS boundary plus DX12 compute saturation.
-     Our **Option 2** policy (`[34, 42] FPS` Tier-2 hysteresis, `5 s` Tier-2 FPS
-     dwell, smoother `alpha = 0.10` harmonic FPS EWMA, plus Async
-     `Dx12ServiceBackoff` stepping aside to Pure Vulkan for `45 s` whenever
-     rolling `svc50 >= 7.5 ms` or miss rate `>= 8%`) crushed flapping to **`1/1`**
-     on `5/6` blocks and eliminated every single *KCD II* Async regression
-     (`game_fps +0.60`, `PM FPS +0.73`, `age95 −6.75 ms`, `cAge95 −9.46 ms`,
-     `J/disp −0.02`, **`0` regressions**), while Sync Vulkan gained
-     **`+5.24 fresh/s`**, **`+6.04` confirmed FPS**, and **`−0.23 J/disp`**.
+     oscillation across the old 40 FPS boundary plus elevated late-draw misses
+     (`5.3–10.3%`, with `~7.9 ms` service time on zero-wait `vk_on` blocks;
+     *correction:* r34's `24.6 ms` `svc50` reading was partly inflated by the
+     post-present-wait first-look timer bug fixed in r35, not pure DX12 compute
+     saturation). Our **Option 2** policy (`[34, 42] FPS` Tier-2 hysteresis,
+     `5 s` Tier-2 FPS dwell, smoother `alpha = 0.10` harmonic FPS EWMA, plus
+     Async `Dx12ServiceBackoff`) crushed flapping to **`1/1`** on `5/6` blocks
+     and had **`auto` choose Pure Vulkan** after the initial ~1.5 s probe
+     (`54–74` DX12 submits = `4.4%–6.0%` of frames, because the `45 s` backoff
+     outlasted the `30 s` arm; *correction:* this means `auto` safely stepped
+     aside to Pure Vulkan rather than running DX12 input regression-free). In
+     *KCD II* Sync `1x_384`, `vk_auto` gained **`+5.24 fresh/s`**, **`+6.04`
+     confirmed FPS**, **`−8.7 ms` `gap95`**, and **`−0.23 J/disp`**, at the
+     cost of a **`game_fps` regression (`−1.95 [−3.09, −0.81]`, `REGRESSED`,
+     `43.15 → 42.03` med / `41.20` mean)** — explicitly surfaced here and
+     re-measured in r35.
 3. **NEW · `1x 640+` Super-Foveated Mode (`800×450` Effective Center on Native `640` Filter!):**
    - Push the native `640×360` Hexagon V81 graph *past* 640p in Sync mode with an
      exact `5:4` (`1.25×` linear / **`+56%` center pixel density**) protected
@@ -138,10 +147,12 @@ fallbacks**):
 - **Step 6 — Dashboard Present Mode & Portable Subgroup Size Control (`60db265`):**
   - Stores the active Vulkan present mode **after** `make_async_vk` creation and
     clears on reset so `FIFO_LATEST_READY` displays accurately.
-  - Requests Vulkan 1.3 `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`
-    only when compatible + `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`
-    (`req=64`) when supported, plus a `gl_NumSubgroups != 1u` workgroup-uniform
-    fallback in `vk_apex_proxy.comp` for future Android/mobile GPUs.
+  - Requests Vulkan 1.3 `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`
+    (`req=64`) when `subgroupSizeControl` is supported, plus a
+    `gl_NumSubgroups != 1u` workgroup-uniform fallback in `vk_apex_proxy.comp`
+    for future Android/mobile GPUs. (`VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`
+    is intentionally **not** requested because `VUID-VkPipelineShaderStageCreateInfo-flags-02759`
+    forbids it when `local_size_x = 8` is not a multiple of `subgroupSize = 64`.)
 
 ---
 

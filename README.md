@@ -25,14 +25,14 @@
 
 **[RELEASE r34 · GREEN FLAG](docs/R34_RELEASE.md)**
 
-*Two-Engine 174-Arm Live AC Endurance Verified (`0` Faults, `0` Timeouts). Lock-Free DX12 Waits + `4 ms` Async Wait (`gap95` Fixed!) + 40 FPS Anti-Flap Shield. NEW `1x 640+` (`800×450` Effective Center!) Super-Foveation. Blazing Emerald Reactor Glow & Tray Status Dots.*
+*Two-Engine 174-Arm Live AC Endurance Verified (`0` Faults, `0` Timeouts). Lock-Free DX12 Waits + `4 ms` Async Wait (`−36.6 ms` Age95) + 40 FPS Anti-Flap Shield. NEW `1x 640+` (`800×450` Effective Center!) Super-Foveation. Blazing Emerald Reactor Glow & Tray Status Dots.*
 
 ```text
   // HEXEN R34 · GREEN FLAG             [174 LIVE AC ARMS | 2 ENGINES | 0 FAULTS]
   ───────────────────────────────────────────────────────────────────────────────
-   UE5 ASYNC 640   [w=4ms]  ████████████  -36.6 ms AGE95 | 99.0% HIT | GAP FIXED!
+   UE5 ASYNC 640   [w=4ms]  ████████████  -36.6 ms AGE95 | 99.0% HIT | +1.4ms GAP
    UE5 SYNC  384   [auto ]  ████████████  -56.6 ms AGE95 | -36.7 ms GAP95 | +2.1/s
-   CRYENGINE 42FPS [opt2 ]  ████████████  0 REGRESSIONS  | 1/1 FLAP-FREE | BO=1
+   CRYENGINE 42FPS [opt2 ]  ████████████  AUTO->PURE VK  | 1/1 FLAP-FREE | BO=1
    SUPER-FOVEA     [640+ ]  ████████████  800x450 EFF!   | +56% CENTER   | 0 DIFF
    REACTOR STATUS  [ ON  ]  ████████████  EMERALD GLOW   | GREEN/GREY DOT| 0% CPU
   ───────────────────────────────────────────────────────────────────────────────
@@ -47,16 +47,19 @@ Obscur: Expedition 33*, `90/90 VALID`) and **CryEngine** (*Kingdom Come:
 Deliverance II*, `84/84 VALID`), eliminating every stall, timeout race, and
 40 FPS boundary flap while keeping **`Auto → DX12 Overlap`** as the Windows
 default (DX12 renderer completely untouched) and **Pure Vulkan
-(`--vk-dx12-input off`)** one flag away. Per-frame wait telemetry solved r33's
-Async `gap95` spike: a new **`4 ms` bounded Async DX12 draw wait
-(`--vk-dx12-async-wait 4`)** lifts the DX12 hit rate to **`99.0%`**, holds
-**`−36.6 ms` `age95` / `−39.1 ms` `cAge95`**, and erases the `gap95` regression
-completely (`0` regressions). Under the hood: **lock-free per-thread DX12 waits**
+(`--vk-dx12-input off`)** one flag away. Per-frame wait telemetry diagnosed r33's Async `gap95` spike: a new **`4 ms`
+bounded Async DX12 draw wait (`--vk-dx12-async-wait 4`)** lifts the DX12 hit
+rate to **`99.0%`**, holds **`−36.6 ms` `age95` / `−39.1 ms` `cAge95`**, and
+reduces the `gap95` delta from `+6.35 ms` to `+1.44 [−3.92, +6.79] ms`
+(`INCONCLUSIVE` under r35's fixed 3 ms limit, with `~29 ms` FIFO wait spikes
+still firing on `2/6` blocks). Under the hood: **lock-free per-thread DX12 waits**
 (4/4 WARP concurrency Cases `A–D`), **split draw-view vs NPU-job slot lifetimes**
 with safe WGC capture leases and a 1-job in-flight cap, **`[34, 42] FPS` Tier-2
 anti-flap hysteresis + `5 s` dwell + Async `Dx12ServiceBackoff`** (crushing *KCD
-II* flapping `18–21× → 1/1` with `0` regressions while Sync Vulkan gains
-**`+5.24 fresh/s`**, **`+6.04` confirmed FPS**, and **`−0.23 J/disp`**),
+II* flapping `18–21× → 1/1` by having `auto` step aside to Pure Vulkan after a
+~1.5 s probe [`4.4–6.0%` DX12 share in 30 s arms], while *KCD II* Sync Vulkan
+gains **`+5.24 fresh/s`**, **`+6.04` confirmed FPS**, and **`−0.23 J/disp`** at
+a **`−1.95 [−3.09, −0.81]` `game_fps` (`REGRESSED`)** tradeoff),
 **Cool-baseline Async Auto Quality thermal holds**, fixed dashboard present-mode
 readouts, and Vulkan 1.3 `subgroupSizeControl` (`req=64` + `gl_NumSubgroups != 1u`
 Android/mobile guard). Two fresh driver upgrades top off the podium: **`1x 640+`
