@@ -3469,6 +3469,7 @@ struct OverlayState {
     std::atomic<int> vk_dx12_input_mode{0};    // Step 4: 0=off (pure Vulkan), 1=auto (Tier >= 1), 2=on
     std::atomic<int> vk_dx12_readback{0};      // 0=copy (DEFAULT UAV + READBACK), 1=direct (CUSTOM L0 UAV)
     std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
+    std::atomic<int> vk_present_mode{2};       // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
@@ -8333,6 +8334,14 @@ struct SessionTelemetry {
                 {"last_gpu_ms", vk_dx12_input_stats.last_gpu_ms},
                 {"last_service_ms", vk_dx12_input_stats.last_service_ms},
             }},
+            {"vk_present_mode", [&]() -> const char* {
+                switch (st.vk_present_mode.load()) {
+                    case 1: return "fifo";
+                    case 2: return "fifo_wait2";
+                    case 3: return "fifo_wait1";
+                    default: return "fifo_latest";
+                }
+            }()},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                 const auto& p = st.overlap_recovery_policy;
@@ -9265,7 +9274,8 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         cfg.foveate_area = foveate && foveate_area;
         cfg.override_max_box_size = override_max_box;
         cfg.use_tile_memory = true;
-        cfg.use_fifo_latest = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
         cfg.use_host_image_copy = true;
         cfg.skip_ready_sem = true;
         hexen::vk_apex::Caps vcaps{};
@@ -9494,7 +9504,8 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         cfg.single_submit = false;
         cfg.use_qcom_box = true;
         cfg.use_tile_memory = true;
-        cfg.use_fifo_latest = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
         cfg.use_host_image_copy = true;
         cfg.skip_ready_sem = true;
         auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, g1w, g1h, g2w, g2h, cfg, true, 2, nullptr, nullptr, {});
@@ -12783,6 +12794,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_dx12_readback.load(std::memory_order_relaxed));
                                         vk_trial_cfg.dx12SkipCaptureWait =
                                             st.vk_dx12_skip_wait.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkPresentMode =
+                                            st.vk_present_mode.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -24636,6 +24649,7 @@ int wmain(int argc, wchar_t** argv) {
     hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Off;
     hexen::vk_input::ReadbackPath vk_dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
     bool vk_dx12_skip_wait = true;
+    int vk_present_mode = 2; // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -24960,6 +24974,15 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-dx12-readback copy|direct");
             }
             else if (arg == L"--vk-dx12-no-skip-wait") vk_dx12_skip_wait = false;
+            else if (arg == L"--vk-present-mode" || arg.rfind(L"--vk-present-mode=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-present-mode" ? need() : std::wstring(arg.substr(18))));
+                if (v == "fifo_latest") vk_present_mode = 0;
+                else if (v == "fifo") vk_present_mode = 1;
+                else if (v == "fifo_wait2") vk_present_mode = 2;
+                else if (v == "fifo_wait1") vk_present_mode = 3;
+                else throw std::runtime_error("Expected --vk-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1");
+            }
             else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
             else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
@@ -26053,6 +26076,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_dx12_input_mode.store(int(vk_dx12_input_mode));
         st.vk_dx12_readback.store(int(vk_dx12_readback));
         st.vk_dx12_skip_wait.store(vk_dx12_skip_wait);
+        st.vk_present_mode.store(vk_present_mode);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
@@ -26773,10 +26797,10 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (st.vk_active.load(std::memory_order_relaxed)) {
                         if (st.sync_mode.load(std::memory_order_relaxed))
-                            return std::string("Vulkan 1.4 Apex Matched Sync active   ·   QCOM Box + Resident Guide + FIFO_LATEST_READY.");
+                            return std::string("Vulkan 1.4 Apex Matched Sync active   ·   QCOM Box + Resident Guide + Paced FIFO.");
                         return st.vk_ion_active.load(std::memory_order_relaxed)
                             ? std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Zero-Copy ION.")
-                            : std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + FIFO_LATEST_READY.");
+                            : std::string("Vulkan 1.4 Apex active   ·   GMEM + QCOM Box + Paced FIFO.");
                     }
                     auto why=st.hybrid_blocker.load();
                     if (why) return std::string("Vulkan unavailable   ·   ")+why;

@@ -2513,13 +2513,17 @@ struct ApexRenderer final : AsyncVk {
         }
 
         if (outCaps) *outCaps = caps;
+        const char* presentLabel =
+            activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" :
+            (cfg.present_wait_depth == 0 ? "FIFO(wait=0)" :
+             (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)"));
         std::fprintf(stderr,
             "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
             "baseTier=%d pushKHR=%d qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
-            activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ? "FIFO_LATEST_READY" : "FIFO",
+            presentLabel,
             caps.high_priority_active ? "HIGH" : "MEDIUM",
             int(baseTier), int(caps.push_descriptor_khr), int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
             int(flowStepsActive), int(flowCatchupActive),
@@ -3181,14 +3185,28 @@ struct ApexRenderer final : AsyncVk {
             armObserver(drawSlot, s.proxyTicket, s.dx12ProducedProxy, s.dx12Ticket, s.ionToken, wake, std::move(pickup));
         }
 
-        // Pace to previous present if FIFO (FIFO_LATEST_READY skips stale backlog automatically!)
-        if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && presentId > 1) {
-            const uint64_t waitId = presentId - 1;
-            if (caps.present_wait2 && pWaitForPresent2) {
-                VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, 250000000};
-                pWaitForPresent2(dev, swapchain, &pw);
-            } else if (caps.present_wait && pWaitForPresent) {
-                pWaitForPresent(dev, swapchain, waitId, 250000000);
+        // Pace to previous present if FIFO with depth > 0 (depth=1 -> wait presentId; depth=2 -> wait presentId-1)
+        if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && cfg.present_wait_depth > 0) {
+            const uint64_t depth = uint64_t(cfg.present_wait_depth);
+            if (presentId >= depth) {
+                const uint64_t waitId = presentId - (depth - 1u);
+                VkResult wr = VK_SUCCESS;
+                if (caps.present_wait2 && pWaitForPresent2) {
+                    VkPresentWait2InfoKHR pw{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, waitId, 250000000};
+                    wr = pWaitForPresent2(dev, swapchain, &pw);
+                } else if (caps.present_wait && pWaitForPresent) {
+                    wr = pWaitForPresent(dev, swapchain, waitId, 250000000);
+                }
+                if (wr == VK_ERROR_DEVICE_LOST) {
+                    hasPendingDraw = false;
+                    pendingDrawSlot = -1;
+                    throw std::runtime_error("vkWaitForPresent failed (VK_ERROR_DEVICE_LOST)");
+                }
+                if (wr == VK_ERROR_OUT_OF_DATE_KHR || wr == VK_ERROR_SURFACE_LOST_KHR) {
+                    hasPendingDraw = false;
+                    pendingDrawSlot = -1;
+                    return false;
+                }
             }
         }
 
@@ -3879,7 +3897,8 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.use_tile_memory = true;
     cfg.single_submit = trial.piggybackProxy;
     cfg.high_priority = trial.high;
-    cfg.use_fifo_latest = true;
+    cfg.use_fifo_latest = (trial.vkPresentMode == 0);
+    cfg.present_wait_depth = (trial.vkPresentMode == 1) ? 0 : (trial.vkPresentMode == 3 ? 1 : 2);
     cfg.use_host_image_copy = true;
     cfg.skip_ready_sem = true;
     cfg.enable_flow_steps = trial.flowSteps || trial.flowCatchup || trial.vkFramewarp;

@@ -244,6 +244,43 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             ]),
         ))
 
+    if "vk_wsi" in want:
+        plan.append((
+            "vk_wsi_async_640",
+            "Vulkan WSI Present Pacing (Async 1x_640): fifo_latest vs fifo vs fifo_wait2 vs fifo_wait1 vs VK+DX12(fifo) vs DX12",
+            mirrored_schedule([
+                ("wsi_a_vk_flr", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_latest"], False),
+                ("wsi_a_vk_fifo", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo"], False),
+                ("wsi_a_vk_wait2", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2"], False),
+                ("wsi_a_vk_wait1", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait1"], False),
+                ("wsi_a_vkdx_fifo", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo"], False),
+                ("wsi_a_dx12_ref", "async", "dx12", "1x_640",
+                 ["--no-framewarp"], False),
+            ]),
+        ))
+
+    if "vk_wsi_sync" in want:
+        plan.append((
+            "vk_wsi_sync_384",
+            "Vulkan WSI Present Pacing (Sync 1x_384): fifo_latest vs fifo vs fifo_wait2 vs VK+DX12(fifo) vs DX12",
+            mirrored_schedule([
+                ("wsi_s_vk_flr", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_latest"], False),
+                ("wsi_s_vk_fifo", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo"], False),
+                ("wsi_s_vk_wait2", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
+                ("wsi_s_vkdx_fifo", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--no-vk-sync-overlap", "--vk-present-mode", "fifo"], False),
+                ("wsi_s_dx12_ref", "sync", "dx12", "1x_384", [], False),
+            ]),
+        ))
+
     return plan
 
 
@@ -544,7 +581,7 @@ def main() -> int:
     ap.add_argument("--title", default="Clair Obscur", help="Primary heavy-3D game window title substring")
     ap.add_argument("--hot-60fps-title", default="", help="Optional 60 FPS Hot game title for Step 1c (1x_640 cap)")
     ap.add_argument("--phases", nargs="+", default=["all"],
-                    choices=["all", "step1", "step1_60fps", "step4", "step5"],
+                    choices=["all", "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync"],
                     help="Phases to run (default: all)")
     ap.add_argument("--seconds", type=int, default=30, help="Measured seconds per arm (minimum 30 per spec)")
     ap.add_argument("--warmup-seconds", type=int, default=3, help="Overlay internal warmup seconds per arm")

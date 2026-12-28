@@ -52,3 +52,39 @@
 | **Pure Vulkan Sync (`--vk-sync-overlap`)** | **`21.44`** (`20.51..22.37`, `+3.4%`) | `35.7 / 85.9` (`−3.7 ms` p95) | `101.3` | **`23.32`** (`+1.90 FPS`) | `20.61` (`6.2%`) | `48.1 / 17.3 / 2.0` |
 
 **Verdict:** **PASS (NO REGRESSION)** in *Clair Obscur* (alongside `+34.4%` fresh/s and `−3.06 ms` p95 age on unloaded 60 FPS HDR `2x_320_384`).
+
+---
+
+## 4. Vulkan WSI Present Pacing Follow-Up (`--vk-present-mode`) — Eliminating `FIFO_LATEST_READY` Drops
+
+**Harness:** `scripts/bench_r32_live_ac.py --title "Clair Obscur" --phases vk_wsi vk_wsi_sync --seconds 25 --prewarm-seconds 5 --trace-lifecycle --out-dir results/probes/r32_vk_wsi` (`22/22` arms **VALID** with PresentMon display confirmation, `0` faults, `0` fallbacks, `AC=1`, `79%`).
+
+### Async `1x_640` (Mirrored 25 s/arm, *Clair Obscur* 2880×1800 HDR)
+
+| Arm | Fresh/s *(med)* | Age p50/p95 (ms) | Game FPS | PM Conf FPS | Steady Drop% | `dGap` p50/p95 (ms) | `J/disp` | SoC (W) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pure VK `fifo_latest` *(old default)* | `15.57` | `77.9 / 119.8` | `22.55` | `20.54` | **`11.6%`** (`68/62` drops) | `41.7 / 100.0` | `2.491` | `51.2` |
+| Pure VK `fifo` *(wait=0)* | `14.57` | `80.6 / 128.0` | `22.05` | `22.62` | **`0.0%`** (`1/1` drops) | `39.6 / 104.4` | `2.240` | `50.7` |
+| **Pure VK `fifo_wait2` *(NEW DEFAULT)*** | **`15.64`** | **`77.2 / 127.0`** | **`22.90`** | **`23.47`** (`+14.3%`) | **`0.0%`** (`2/0` drops) | **`41.6 / 96.0`** | **`2.159`** (`−13.3%`) | `50.7` |
+| Pure VK `fifo_wait1` *(depth 1)* | `15.96` | `85.1 / 132.8` | `22.50` | `23.12` | `0.0%` (`1/1` drops) | `41.6 / 87.5` | `2.146` | `49.6` |
+| **VK + DX12 Copy `fifo` *(opt-in)*** | **`20.64`** | **`50.1 / 86.0`** | `22.59` | **`23.18`** | **`0.0%`** (`1/1` drops) | `41.7 / 95.9` | **`2.140`** | **`49.5`** |
+| DX12 Overlap Ref (`pq=2`, `Present1(1)`) | `20.05` | `49.6 / 89.6` | `22.84` | `23.37` | `0.0%` (`3/3` drops) | `41.7 / 87.9` | `2.156` | `50.4` |
+
+### Sync `1x_384` (Mirrored 25 s/arm, *Clair Obscur* 2880×1800 HDR)
+
+| Arm | Fresh/s *(med)* | Age p50/p95 (ms) | Game FPS | PM Conf FPS | Steady Drop% | PM `cAge` p50/p95 (ms) | `J/disp` | SoC (W) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pure VK Sync `fifo_latest` | `22.49` | `25.8 / 81.0` | `23.90` | `22.05` | `4.4%` (`14/37` drops) | `46.1 / 162.3` | `2.212` | `48.7` |
+| Pure VK Sync `fifo` | `21.56` | `27.5 / 85.3` | `22.52` | `22.01` | **`0.0%`** (`0/0` drops) | `50.3 / 178.7` | `2.206` | `48.5` |
+| Pure VK Sync `fifo_wait2` | `20.80` | `27.8 / 85.0` | `22.19` | `21.38` | **`0.0%`** (`0/0` drops) | `49.4 / 177.7` | `2.258` | `48.3` |
+| **VK + DX12 Copy Sync `fifo`** | `21.76` | **`14.0 / 21.2`** | `21.76` | `22.16` | **`0.0%`** (`2/2` drops) | **`35.3 / 91.8`** (`−70.5 ms`) | **`2.144`** | **`47.5`** |
+| DX12 Sync Ref | `22.96` | `11.9 / 19.5` | `23.04` | `23.33` | `0.0%` (`5/4` drops) | `30.1 / 77.4` | `2.046` | `47.7` |
+
+### Contended 60 FPS Synthetic Validation (`2880×1800` HDR, *Clair Obscur* background load)
+- **Async `1x_640`:** `fifo_latest` dropped **`97/262` (`37.0%`)** (`27.64` PM FPS, `age50/95 97.9/177.1 ms`) → **`fifo_wait2` dropped `0/211` (`0.0%`)** (`33.87` PM FPS `+22.5%`, **`age50/95 85.4/161.9 ms`** `−12.5 / −15.2 ms`).
+- **Sync `1x_384`:** `fifo_latest` dropped **`22/222` (`9.9%`)** (`30.34` PM FPS) → **`fifo_wait2` dropped `0/183` (`0.0%`)** (`33.55` PM FPS, `age95 50.4 ms`).
+
+### Verdict & Default Promotion
+- **Promoted `fifo_wait2` (`VK_PRESENT_MODE_FIFO_KHR` + `vkWaitForPresent2KHR` depth 2, matching DX12's `SetMaximumFrameLatency(2)` + `Present1(1)`) as Vulkan's default present mode**, keeping `--vk-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1` as clean CLI opt-outs.
+- Eliminates `11.6–37.0%` steady-state Vulkan frame drops down to **`0.0%`**, boosts Pure Vulkan confirmed FPS in *Clair Obscur* by **`+14.3%`** (`20.54 → 23.47 FPS`, matching/beating DX12's `23.37 FPS`), raises *Clair Obscur* Game FPS to **`22.90`** (fastest of all arms), and cuts energy per confirmed display by **`−13.3%`** (`2.491 → 2.159 J/disp`).
+- With `FIFO` eliminating WSI drops, opt-in **`--vk-dx12-input=on`** (`Copy`) now beats DX12 Overlap in Async `1x_640` on `fresh/s` (`20.64` vs `20.05/s`), `age95` (`86.0` vs `89.6 ms`), SoC power (`49.5` vs `50.4 W`), and `J/disp` (`2.140` vs `2.156`) with `0.0%` drops and no Game FPS penalty (`22.59` vs Pure VK `22.55`). Kept opt-in (`default: off`) so Pure Vulkan stays untouched by default.

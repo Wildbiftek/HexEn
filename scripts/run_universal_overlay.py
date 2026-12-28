@@ -891,6 +891,8 @@ def main() -> int:
                     help="Record per-frame end-to-end stage lifecycle timestamps into session JSON (default: off)")
     ap.add_argument("--vk-high", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
+    ap.add_argument("--vk-present-mode", choices=["fifo_latest", "fifo", "fifo_wait2", "fifo_wait1"], default=None,
+                    help="Vulkan swapchain present pacing mode (fifo_latest|fifo|fifo_wait2|fifo_wait1; default: fifo_wait2)")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
                     help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
@@ -1385,6 +1387,8 @@ def main() -> int:
         cmd.append("--trace-lifecycle" if args.trace_lifecycle else "--no-trace-lifecycle")
     if args.vk_high:
         cmd.append("--vk-high")
+    if args.vk_present_mode is not None:
+        cmd += ["--vk-present-mode", args.vk_present_mode]
     if args.vk_adaptive_contention is not None:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
     if args.vk_sync_ion_lift is not None:

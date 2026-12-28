@@ -43,6 +43,7 @@ struct AsyncVk {
         hexen::vk_input::Mode dx12InputMode = hexen::vk_input::Mode::Off; // Step 4: DX12 Compute -> Vulkan Draw (off by default)
         hexen::vk_input::ReadbackPath dx12Readback = hexen::vk_input::ReadbackPath::CopyReadback;
         bool dx12SkipCaptureWait = true;
+        int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
