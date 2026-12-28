@@ -2489,6 +2489,14 @@ struct AnyStudentEngine {
         return -2;
     }
 
+    struct SyncStageStamps {
+        double front_start_ms = 0.0;
+        double pack_done_ms = 0.0;
+        double npu_start_ms = 0.0;
+        double npu_done_ms = 0.0;
+        double dec_done_ms = 0.0;
+    };
+
     // Split unified sync into infer + compose so D3D11_MAP_WRITE_DISCARD is held ONLY during ~1.2 ms NEON compose.
     int run_unified_infer_sync(int preset_idx, const uint8_t* src_bgra, int w, int h, int pitch,
                                float temporal, returnal_fast::ThreadPool& pool,
@@ -2507,9 +2515,11 @@ struct AnyStudentEngine {
                                int pre_lifted_ion_slot = -1,
                                int pre_lifted_wp_milli = 1000,
                                bool pre_lifted_cond_match = true,
-                               bool* out_used_pre_lifted = nullptr) {
+                               bool* out_used_pre_lifted = nullptr,
+                               SyncStageStamps* out_stamps = nullptr) {
         if (out_fp16_written) *out_fp16_written = false;
         if (out_used_pre_lifted) *out_used_pre_lifted = false;
+        if (out_stamps) *out_stamps = SyncStageStamps{};
         const int pidx = std::clamp(preset_idx, 0, int(hex.unified_presets.size()) - 1);
         const auto& pr = working(pidx);
         if (matched && pr.is_tile_ref) throw std::runtime_error("Matched Sync does not support tiles");
@@ -2631,9 +2641,15 @@ struct AnyStudentEngine {
                 }
                 recent.repeated=primary && same_context;
                 hex.reused_graph_calls.fetch_add(pair ? 2 : 1, std::memory_order_relaxed);
+                const double dec_done = now_ms();
                 pack_ms = decode_start - front_start;
                 qnn_ms = 0.0;
-                dec_ms = now_ms() - decode_start;
+                dec_ms = dec_done - decode_start;
+                if (out_stamps) {
+                    out_stamps->front_start_ms = front_start;
+                    out_stamps->pack_done_ms = decode_start;
+                    out_stamps->dec_done_ms = dec_done;
+                }
                 if (out_pack1_ms) *out_pack1_ms = pack_ms;
                 if (out_bridge_ms) *out_bridge_ms = 0.0;
                 if (out_bridge_interp_ms) *out_bridge_interp_ms = 0.0;
@@ -2704,6 +2720,13 @@ struct AnyStudentEngine {
             e1.run_back_from(S1, out1, temporal, pool, matched_fp16_dst, out_fp16_written);
             const double t3 = now_ms();
             pack_ms = t1 - t0; qnn_ms = t2 - t1; dec_ms = t3 - t2;
+            if (out_stamps) {
+                out_stamps->front_start_ms = t0;
+                out_stamps->pack_done_ms = t1;
+                out_stamps->npu_start_ms = t1;
+                out_stamps->npu_done_ms = t2;
+                out_stamps->dec_done_ms = t3;
+            }
             if (out_pack1_ms) *out_pack1_ms = pack_ms;
             if (out_bridge_ms) *out_bridge_ms = 0.0;
             if (out_bridge_interp_ms) *out_bridge_interp_ms = 0.0;
@@ -2767,6 +2790,13 @@ struct AnyStudentEngine {
         pack_ms = p1_ms + br_ms;
         qnn_ms = (reused_sync_first_only ? 0.0 : t2 - t1) + (t4 - t3);
         dec_ms = (t5 - t4);
+        if (out_stamps) {
+            out_stamps->front_start_ms = t0;
+            out_stamps->pack_done_ms = reused_sync_first_only ? t3 : t1;
+            out_stamps->npu_start_ms = reused_sync_first_only ? t3 : t1;
+            out_stamps->npu_done_ms = t4;
+            out_stamps->dec_done_ms = t5;
+        }
         if (out_pack1_ms) *out_pack1_ms = p1_ms;
         if (out_bridge_ms) *out_bridge_ms = br_ms;
         if (out_bridge_interp_ms) *out_bridge_interp_ms = interp_ms;
@@ -7129,12 +7159,13 @@ struct AsyncTeacherRunner {
                         npu_ema_ms_atomic.store(prev_ema > 0.0 ? (0.8 * prev_ema + 0.2 * (t2 - t1)) : (t2 - t1),
                                                 std::memory_order_release);
                     }
-                    double b_ms = 0.0, post_npu_cpu_ms = 0.0;
+                    double b_ms = 0.0, post_npu_cpu_ms = 0.0, t3_done = t2;
                     uint64_t step_pair_copies = 0, step_copied_bytes = 0;
                     std::shared_ptr<PublishedEffect> wip;
                     if (legacy_cp) {
                         teacher.run_back_from(S, out_p, temp_cur, npu_pool);
                         const double t3 = now_ms();
+                        t3_done = t3;
                         teacher.copy_edit_proxy(S, prod_edit, prod_proxy);
                         const double t4 = now_ms();
                         b_ms = t3 - t2;
@@ -7145,6 +7176,7 @@ struct AsyncTeacherRunner {
                         wip = acquire_writable_effect();
                         teacher.run_back_into(S, out_p, temp_cur, wip->edit, npu_pool);
                         const double t3 = now_ms();
+                        t3_done = t3;
                         wip->proxy.swap(local_proxy);
                         wip->out_gidx = 0;
                         wip->source_seq = consumed_seq;
@@ -7175,6 +7207,12 @@ struct AsyncTeacherRunner {
                         last_finished_aborted = false;
                         ready_capture_ms = local_capture_ms;
                         ready_capture_lead_ms = local_capture_lead_ms;
+                        ready_time = {};
+                        ready_time.source = local_capture_ms;
+                        ready_time.started = t0;
+                        ready_time.first_begin = t1;
+                        ready_time.first_end = t2;
+                        ready_time.published = t3_done;
                         last_front_ms = t1 - t0;
                         last_hex_ms = t2 - t1;
                         last_back_ms = b_ms;
@@ -7624,6 +7662,9 @@ struct SessionTelemetry {
         double pres_ms = 0.0;
         double capture_lead_ms = -1.0;
         bool suppressed = false;
+        int64_t present_qpc = 0;
+        double age_at_present_start_ms = -1.0;
+        bool is_fill = false;
     };
 
     // Capture timestamps may lead the host QPC. Report the signed offset
@@ -7696,6 +7737,15 @@ struct SessionTelemetry {
     hexen::vk_contention::Stats vk_cont_stats{};
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
+    std::string vk_actual_present_mode;
+    struct PresentJoinSample {
+        int64_t present_qpc = 0;
+        double age_at_present_start_ms = -1.0;
+        bool is_fill = false;
+        bool suppressed = false;
+    };
+    std::vector<PresentJoinSample> present_join_samples;
+    uint64_t present_join_dropped = 0;
     hexen::lifecycle::Log lifecycle;
     uint64_t lifecycle_source_seq = 0;
     uint64_t lifecycle_corr_seq = 0;
@@ -7993,9 +8043,13 @@ struct SessionTelemetry {
         last_presented_disp_seq = 0;
         game_intervals.clear();
         presents.clear();
+        present_join_samples.clear();
+        present_join_dropped = 0;
+        vk_actual_present_mode.clear();
         if (active) {
             game_intervals.reserve(90000);
             presents.reserve(90000);
+            present_join_samples.reserve(4096);
         }
     }
 
@@ -8016,9 +8070,23 @@ struct SessionTelemetry {
         }
     }
 
+    void record_present_join(int64_t present_qpc, double age_at_present_start_ms,
+                             bool is_fill, bool suppressed) {
+        if (!active || present_qpc <= 0) return;
+        constexpr size_t kMaxJoin = 16384;
+        if (present_join_samples.size() < kMaxJoin) {
+            present_join_samples.push_back(PresentJoinSample{
+                present_qpc, age_at_present_start_ms, is_fill, suppressed
+            });
+        } else {
+            ++present_join_dropped;
+        }
+    }
+
     void record_present(HRESULT phr, bool is_async, uint64_t disp_seq,
                         double age_ms, double qnn_ms, double comp_ms, double pres_ms,
-                        double capture_lead_ms = -1.0, bool suppressed = false) {
+                        double capture_lead_ms = -1.0, bool suppressed = false,
+                        int64_t present_qpc = 0, double age_at_present_start_ms = -1.0) {
         if (!active) return;
         const bool ok = (phr != DXGI_ERROR_WAS_STILL_DRAWING && phr != DXGI_STATUS_OCCLUDED && SUCCEEDED(phr));
         bool distinct = false;
@@ -8032,8 +8100,14 @@ struct SessionTelemetry {
         }
         presents.push_back(PresentEvent{
             elapsed_s(), ok, (phr == DXGI_STATUS_OCCLUDED), (phr == DXGI_ERROR_WAS_STILL_DRAWING),
-            distinct, age_ms, qnn_ms, comp_ms, pres_ms, capture_lead_ms, suppressed
+            distinct, age_ms, qnn_ms, comp_ms, pres_ms, capture_lead_ms, suppressed,
+            present_qpc, age_at_present_start_ms, false
         });
+        if (ok && present_qpc > 0) {
+            record_present_join(present_qpc,
+                                (age_at_present_start_ms >= 0.0) ? age_at_present_start_ms : age_ms,
+                                false, suppressed);
+        }
     }
 
     Json summarize_range(double t0, double t1) const {
@@ -8333,8 +8407,15 @@ struct SessionTelemetry {
                 {"waits_skipped", vk_dx12_input_stats.waits_skipped},
                 {"waits_issued", vk_dx12_input_stats.waits_issued},
                 {"timeouts", vk_dx12_input_stats.timeouts},
+                {"service_samples", vk_dx12_input_stats.service_samples},
+                {"auto_on_transitions", vk_dx12_input_stats.auto_on_transitions},
+                {"auto_off_transitions", vk_dx12_input_stats.auto_off_transitions},
                 {"last_gpu_ms", vk_dx12_input_stats.last_gpu_ms},
                 {"last_service_ms", vk_dx12_input_stats.last_service_ms},
+                {"service_ms_p50", vk_dx12_input_stats.service_ms_p50},
+                {"service_ms_p95", vk_dx12_input_stats.service_ms_p95},
+                {"gpu_ms_p50", vk_dx12_input_stats.gpu_ms_p50},
+                {"gpu_ms_p95", vk_dx12_input_stats.gpu_ms_p95},
             }},
             {"vk_present_mode", [&]() -> const char* {
                 switch (st.vk_present_mode.load()) {
@@ -8343,6 +8424,23 @@ struct SessionTelemetry {
                     case 3: return "fifo_wait1";
                     default: return "fifo_latest";
                 }
+            }()},
+            {"vk_actual_present_mode", vk_actual_present_mode.empty() ? Json(nullptr) : Json(vk_actual_present_mode)},
+            {"present_join", [&]() -> Json {
+                Json rows = Json::array();
+                for (const auto& pj : present_join_samples) {
+                    rows.push_back({
+                        pj.present_qpc,
+                        std::round(pj.age_at_present_start_ms * 1000.0) * 0.001,
+                        pj.is_fill ? 1 : 0,
+                        pj.suppressed ? 1 : 0
+                    });
+                }
+                return Json{
+                    {"columns", {"present_qpc", "age_at_present_start_ms", "is_fill", "suppressed"}},
+                    {"dropped", present_join_dropped},
+                    {"rows", std::move(rows)},
+                };
             }()},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -8464,7 +8562,17 @@ struct SessionTelemetry {
             {"lifecycle", [&]() -> Json {
                 if (!lifecycle.enabled) return Json{{"enabled", false}};
                 auto stage_j = [](const hexen::lifecycle::StageStats& s) -> Json {
-                    return Json{{"n", s.count}, {"p50", s.p50}, {"p95", s.p95}, {"p99", s.p99}, {"max", s.max}, {"mean", s.mean}};
+                    if (s.count == 0) {
+                        return Json{{"n", 0}, {"status", "unavailable"},
+                                    {"p50", nullptr}, {"p95", nullptr}, {"p99", nullptr},
+                                    {"max", nullptr}, {"mean", nullptr}};
+                    }
+                    return Json{{"n", s.count}, {"status", "measured"},
+                                {"p50", s.p50}, {"p95", s.p95}, {"p99", s.p99},
+                                {"max", s.max}, {"mean", s.mean}};
+                };
+                auto opt_ms = [](double v) -> Json {
+                    return (std::isfinite(v) && v >= 0.0) ? Json(v) : Json(nullptr);
                 };
                 auto sum_j = [&](const hexen::lifecycle::Summary& sm) -> Json {
                     return Json{
@@ -8498,9 +8606,9 @@ struct SessionTelemetry {
                         hexen::lifecycle::backend_name(r.backend),
                         hexen::lifecycle::mode_name(r.mode),
                         r.is_fill, r.sync_overlapped,
-                        r.capture_wait_ms(), r.proxy_wall_ms(), r.gpu_proxy_ms,
-                        r.pack_ms(), r.npu_exec_ms(), r.post_npu_to_draw_ms(),
-                        r.gpu_draw_ms, r.present_call_ms(), r.total_age_ms()
+                        opt_ms(r.capture_wait_ms()), opt_ms(r.proxy_wall_ms()), opt_ms(r.gpu_proxy_ms),
+                        opt_ms(r.pack_ms()), opt_ms(r.npu_exec_ms()), opt_ms(r.post_npu_to_draw_ms()),
+                        opt_ms(r.gpu_draw_ms), opt_ms(r.present_call_ms()), opt_ms(r.total_age_ms())
                     });
                 }
                 return Json{
@@ -13338,6 +13446,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
                                         sess_tel.vk_dx12_input_active = vk->dx12_input_active();
                                     }
+                                    if (vk && sess_enabled) {
+                                        sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
+                                    }
                                     sync_ion_lease.release();
                                     if (vk && vk->ion_lift_active() && !vk->dx12_input_active() && !history_active_cur && hex.is_unified &&
                                         eff_sync_index >= 0 && eff_sync_index < int(hex.unified_presets.size()) &&
@@ -13429,6 +13540,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         adaptive_offload_lift = true;
                                         sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
                                         sess_tel.vk_dx12_input_active = vk->dx12_input_active();
+                                    }
+                                    if (vk && sess_enabled) {
+                                        sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
                                     }
                                     hexen::vk_ion::SlotToken armed_ion_tok{};
                                     const int cur_ion_gidx = (!adaptive_offload_lift && vk && vk->ion_lift_active()) ? pipe.ion_ring_gidx_snapshot() : -1;
@@ -14846,6 +14960,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         bool hold_slip=false;
                         bool fenced=false, protected_flip=false;
                         HRESULT phr = S_OK;
+                        int64_t async_pres_qpc = 0;
+                        double async_pres_start_ms = 0.0;
                         if (lens_only) {
                             publish_lens();
                             first_present_committed=true; // static frame reuse, no full-screen upload
@@ -14956,7 +15072,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 present_at=now_ms();
                             const bool record_call=st.capture_clock && gpu_frame && (dx12_chain || vk) &&
                                 drain_end && sess_tel.hybrid.capture_clock.size()<90000;
-                            if (probe || record_call) QueryPerformanceCounter(&begin_call);
+                            if (probe || record_call || (sess_enabled && !vk)) {
+                                QueryPerformanceCounter(&begin_call);
+                                if (sess_enabled && !vk) {
+                                    async_pres_qpc = begin_call.QuadPart;
+                                    async_pres_start_ms = now_ms();
+                                }
+                            }
 #ifdef HEXEN_SCANOUT_LAB
                             if (scanout) {
                                 phr=scanout->present(++scanout_id);
@@ -15149,6 +15271,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double pres_ms = tp1 - tp0;
                         const double total_ms = tp1 - t_frame0;
                         pipe.prev_present_ms = tp1;
+                        if (sess_enabled && !lens_only && !using_test_synth) {
+#ifdef HEXEN_VK_APEX
+                            if (vk) {
+                                async_pres_qpc = vk->last_present_start_qpc();
+                                async_pres_start_ms = vk->last_present_start_wall_ms();
+                            }
+#endif
+                        }
                         if (sess_tel.lifecycle.enabled && phr == S_OK && !lens_only && !using_test_synth) {
                             hexen::lifecycle::Record lr{};
                             lr.source_seq = ++sess_tel.lifecycle_source_seq;
@@ -15162,15 +15292,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             lr.source_ready_ms = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
                             lr.capture_accept_ms = t_frame0;
                             lr.proxy_submit_ms = (copy_at > 0.0) ? copy_at : t_frame0;
-                            lr.proxy_done_ms = (mapped_at >= lr.proxy_submit_ms) ? mapped_at : 0.0;
+                            lr.proxy_done_ms = (mapped_at >= lr.proxy_submit_ms && mapped_at > 0.0) ? mapped_at : 0.0;
                             if (got_new_ready && qnn_ms > 0.0) {
-                                lr.npu_start_ms = std::max(lr.capture_accept_ms, tp0 - qnn_ms);
-                                lr.npu_done_ms = lr.npu_start_ms + qnn_ms;
+                                const auto& dt = pipe.display_time;
+                                const double real_start = dt.first_begin;
+                                const double real_end = (dt.second_end > 0.0) ? dt.second_end : dt.first_end;
+                                if (real_start > 0.0 && real_end >= real_start) {
+                                    lr.pack_done_ms = real_start;
+                                    lr.npu_start_ms = real_start;
+                                    lr.npu_done_ms = real_end;
+                                }
                             }
                             lr.draw_submit_ms = tp0;
                             lr.present_return_ms = tp1;
 #ifdef HEXEN_VK_APEX
                             if (vk) {
+                                const double pg = vk->last_proxy_gpu_ms();
+                                if (pg > 0.0) lr.gpu_proxy_ms = pg;
                                 const double dg = vk->last_real_draw_gpu_ms();
                                 if (dg > 0.0) lr.gpu_draw_ms = dg;
                             }
@@ -15178,6 +15316,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sess_tel.lifecycle.push(lr);
                         }
                         const double age_ms = (pipe.disp_capture_ms > 0.0) ? std::max(0.0, tp1 - pipe.disp_capture_ms) : total_ms;
+                        const double age_at_pres_start_ms = (pipe.disp_capture_ms > 0.0 && async_pres_start_ms >= pipe.disp_capture_ms)
+                            ? (async_pres_start_ms - pipe.disp_capture_ms)
+                            : ((async_pres_start_ms >= t_frame0 && async_pres_start_ms > 0.0) ? (async_pres_start_ms - t_frame0) : age_ms);
                         last_aligned_accept = aligned.accept;
                         last_aligned_weight = aligned.weight;
                         if (got_new_ready && (front_ms + hex_ms + back_ms) > 0.5) {
@@ -15232,7 +15373,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 pipe.dispatch_ms.push_back(total_ms);
                             if (phr==S_OK && st.calibrated_idx.load()>=0) ++sess_tel.calibrated_frames[active_preset_tag];
                             sess_tel.record_present(phr, true, pipe.disp_seq, age_ms, qnn_ms, comp_ms, pres_ms,
-                                                    pipe.disp_capture_lead_ms, !aligned.accept);
+                                                    pipe.disp_capture_lead_ms, !aligned.accept,
+                                                    async_pres_qpc, age_at_pres_start_ms);
                             if (phr==S_OK && !using_test_synth) {
                                 auto& tel=sess_tel;
                                 const auto& event=tel.presents.back();
@@ -16029,6 +16171,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     ++vfs.fills_presented;
                                     st.vk_framewarp_fills_session.fetch_add(1, std::memory_order_relaxed);
                                     st.vk_framewarp_last_veto.store(int(hexen::vk_slip::VkSlipPacer::Veto::Ready), std::memory_order_relaxed);
+                                    if (sess_enabled) {
+                                        const int64_t fill_qpc = vk->last_present_start_qpc();
+                                        const double fill_wall = vk->last_present_start_wall_ms();
+                                        const double fill_age = (pipe.disp_capture_ms > 0.0 && fill_wall >= pipe.disp_capture_ms)
+                                            ? (fill_wall - pipe.disp_capture_ms)
+                                            : ((captured_source_ms > 0.0 && fill_wall >= captured_source_ms)
+                                                ? (fill_wall - captured_source_ms) : 0.0);
+                                        sess_tel.record_present_join(fill_qpc, fill_age, true, false);
+                                    }
                                     if (sess_tel.lifecycle.enabled) {
                                         hexen::lifecycle::Record flr{};
                                         flr.source_seq = sess_tel.lifecycle_source_seq;
@@ -16063,6 +16214,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         continue;
                     }
                     pipe.flush();
+                    AnyStudentEngine::SyncStageStamps sync_stamps{};
                     if (reuse_sync_edit) note_npu_idle();
                     else if (!hex.is_unified) idle_timer.reset();
                     if (!hex.is_unified && !reuse_sync_edit && st.relax_idle_power.load(std::memory_order_relaxed)) {
@@ -16170,7 +16322,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
                                             frame_is_hdr ? &hdr_params : nullptr, gpu_frame,
                                             matched_fp16, &fp16_written,
-                                            sync_ion_slot, sync_ion_wp, sync_ion_cond_ok, &used_sync_ion);
+                                            sync_ion_slot, sync_ion_wp, sync_ion_cond_ok, &used_sync_ion,
+                                            &sync_stamps);
                                     });
                                     SyncJoinGuard join_guard{sync_npu_thread};
                                     try {
@@ -16331,7 +16484,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     st.legacy_bridge.load(std::memory_order_relaxed), true, &votes,
                                     frame_is_hdr ? &hdr_params : nullptr, gpu_frame,
                                     matched_fp16, &fp16_written,
-                                    sync_ion_slot, sync_ion_wp, sync_ion_cond_ok, &used_sync_ion);
+                                    sync_ion_slot, sync_ion_wp, sync_ion_cond_ok, &used_sync_ion,
+                                    &sync_stamps);
 #ifdef HEXEN_VK_APEX
                                 if (used_sync_ion) {
                                     pipe.ion_lifted_frames.fetch_add(1, std::memory_order_relaxed);
@@ -16590,6 +16744,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (sess_enabled) present_at=now_ms();
                     const bool flip_now=gpu_frame && (st.sync_matched && st.opaque_immediate);
                     HRESULT phr=S_OK;
+                    LARGE_INTEGER sync_pres_qpc_li{};
+                    double sync_pres_start_ms = 0.0;
                     const double cad_before_present = cadence_took_frame ? now_ms() : 0.0;
                     if (sync_use_vk) {
 #ifdef HEXEN_ASYNC_VK
@@ -16623,9 +16779,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                         overlap_tracker.finish_active();
                         st.vk_recovery.note_healthy_present(now_ms(), true);
+                        if (sess_enabled) {
+                            sync_pres_qpc_li.QuadPart = vk->last_present_start_qpc();
+                            sync_pres_start_ms = vk->last_present_start_wall_ms();
+                        }
                         phr = S_OK;
 #endif
                     } else if (!lens_only && !using_test_synth) {
+                        if (sess_enabled) {
+                            QueryPerformanceCounter(&sync_pres_qpc_li);
+                            sync_pres_start_ms = now_ms();
+                        }
                         phr=swapchain->Present1((recording || flip_now) ? 0u : cadence_sync_interval, 0, &present_params);
                     }
                     // Record inside this source's Present bracket. No extra command list or CPU wait.
@@ -16711,14 +16875,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             slr.source_ready_ms = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
                             slr.capture_accept_ms = t_frame0;
                             slr.proxy_submit_ms = (copy_at > 0.0) ? copy_at : t_frame0;
-                            slr.proxy_done_ms = (mapped_at >= slr.proxy_submit_ms) ? mapped_at : t_frame0;
-                            slr.pack_done_ms = slr.proxy_done_ms + std::max(0.0, pack_ms);
-                            slr.npu_start_ms = slr.pack_done_ms;
-                            slr.npu_done_ms = slr.npu_start_ms + std::max(0.0, qnn_ms) + std::max(0.0, dec_ms);
+                            slr.proxy_done_ms = (mapped_at >= slr.proxy_submit_ms && mapped_at > 0.0) ? mapped_at : 0.0;
+                            slr.pack_done_ms = sync_stamps.pack_done_ms;
+                            slr.npu_start_ms = sync_stamps.npu_start_ms;
+                            slr.npu_done_ms = sync_stamps.npu_done_ms;
                             slr.draw_submit_ms = tp0;
                             slr.present_return_ms = tp1;
 #ifdef HEXEN_VK_APEX
                             if (sync_use_vk && vk) {
+                                const double pg = vk->last_proxy_gpu_ms();
+                                if (pg > 0.0) slr.gpu_proxy_ms = pg;
                                 const double dg = vk->last_real_draw_gpu_ms();
                                 if (dg > 0.0) slr.gpu_draw_ms = dg;
                             }
@@ -16735,7 +16901,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 double(gpu_frame && !sync_npu_passthrough),double(gpu_frame),
                                 double(sync_npu_passthrough),double(cw),double(ch),0.0,0.0,0.0,0.0,0.0});
                         }
-                        sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms, capture_lead);
+                        const double sync_age_at_pres_start_ms =
+                            (sync_pres_start_ms >= t_frame0 && sync_pres_start_ms > 0.0)
+                                ? (sync_pres_start_ms - t_frame0)
+                                : total_ms;
+                        sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms, capture_lead,
+                                                false, sync_pres_qpc_li.QuadPart, sync_age_at_pres_start_ms);
                     }
 
                     if (recording) {

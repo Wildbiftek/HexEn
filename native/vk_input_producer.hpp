@@ -65,8 +65,15 @@ struct Stats {
     uint64_t waits_skipped = 0;
     uint64_t waits_issued = 0;
     uint64_t timeouts = 0;
+    uint64_t service_samples = 0;
+    uint64_t auto_on_transitions = 0;
+    uint64_t auto_off_transitions = 0;
     double last_gpu_ms = 0.0;
     double last_service_ms = 0.0;
+    double service_ms_p50 = 0.0;
+    double service_ms_p95 = 0.0;
+    double gpu_ms_p50 = 0.0;
+    double gpu_ms_p95 = 0.0;
 };
 
 class InputProducer {

@@ -123,15 +123,109 @@ class DisplayConfirmTests(unittest.TestCase):
         )
         self.assertEqual(v_fail["status"], "FAILED")
 
-    def test_energy_and_display_age_enrichment(self):
-        extra = dc.enrich_energy_and_display_age(
+    def test_energy_and_display_age_requires_per_frame_qpc_join(self):
+        # Without per-frame join data, confirmed_age_p95_ms MUST NOT sum age_p95 + ptd_p95!
+        no_join = dc.enrich_energy_and_display_age(
             {"soc_w": 24.0, "fresh_s": 30.0, "age_p50_ms": 12.0, "age_p95_ms": 18.0},
             {"status": "measured", "displayed_fps": 60.0, "present_to_display_ms": {"p50": 8.2, "p95": 11.4}},
         )
-        self.assertAlmostEqual(extra["joules_per_fresh"], 0.8, places=3)
-        self.assertAlmostEqual(extra["joules_per_confirmed_display"], 0.4, places=3)
-        self.assertAlmostEqual(extra["confirmed_age_p50_ms"], 20.2, places=2)
-        self.assertAlmostEqual(extra["confirmed_age_p95_ms"], 29.4, places=2)
+        self.assertAlmostEqual(no_join["joules_per_fresh"], 0.8, places=3)
+        self.assertAlmostEqual(no_join["joules_per_confirmed_display"], 0.4, places=3)
+        self.assertIsNone(no_join["confirmed_age_p50_ms"])
+        self.assertIsNone(no_join["confirmed_age_p95_ms"])
+        self.assertEqual(no_join["confirmed_age_method"], "unavailable")
+
+    def test_per_frame_qpc_join_never_sums_separate_p95s(self):
+        # Construct 20 frames with ANTI-CORRELATED capture-to-present age and present-to-display:
+        # 10 frames: age=30 ms, ptd=5 ms  -> true total = 35 ms
+        # 10 frames: age=10 ms, ptd=25 ms -> true total = 35 ms
+        # Separate p95s would give 30 + 25 = 55 ms (WRONG!), true per-frame p95 is 35 ms!
+        freq = 10_000_000
+        pid = 1337
+        base_qpc = 200 * freq
+        pm_rows = []
+        join_rows = []
+        for i in range(20):
+            t = base_qpc + int(round(i * 0.0333333 * freq))
+            age0 = 30.0 if (i % 2 == 0) else 10.0
+            ptd = 5.0 if (i % 2 == 0) else 25.0
+            pm_rows.append((pid, freq, t + 1200, 1, 33.33 if i else "", ptd, 0, 8, 2.0, 0.2))
+            join_rows.append([t, age0, 0, 0])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pm_join.csv"
+            _write_csv(p, pm_rows)
+            res = dc.parse_presentmon_csv(
+                p,
+                pid=pid,
+                qpc_window=(base_qpc - freq, base_qpc + 2 * freq),
+                qpc_frequency=freq,
+                expected_duration_s=0.65,
+                expected_real_presents=20,
+                present_join_rows=join_rows,
+            )
+            self.assertEqual(res["joined_display_age_ms"]["matched_n"], 20)
+            self.assertAlmostEqual(res["joined_display_age_ms"]["p95"], 35.0, places=2)
+            self.assertAlmostEqual(res["real_display_age_ms"]["p95"], 35.0, places=2)
+            extra = dc.enrich_energy_and_display_age(
+                {"soc_w": 20.0, "fresh_s": 30.0, "age_p50_ms": 30.0, "age_p95_ms": 30.0},
+                res,
+            )
+            self.assertEqual(extra["confirmed_age_method"], "per_frame_qpc_join")
+            self.assertAlmostEqual(extra["confirmed_age_p95_ms"], 35.0, places=2)
+
+    def test_feature_activation_and_missing_key_gates(self):
+        from scripts import bench_r32_live_ac as br
+        from scripts import bench_stats as bs
+
+        # Missing required key must fail instead of defaulting to 0
+        bad_sess = {
+            "overall": {"duration_s": 30.0, "overlay_presents_ok": 900, "game_fps_avg": 30.0,
+                        "fresh_corrections_per_s": 25.0, "correction_age_p50_ms": 20.0,
+                        "correction_age_p95_ms": 40.0, "overlay_gap_p95_ms": 50.0},
+            "vk_dx12_input": {"submits": 10},  # missing waits_skipped, service_ms_p50/p95, transitions!
+            "sync_overlap": {},  # missing overlapped_frames!
+            "async_handoff": {},  # missing pickup_ms_med/p95!
+        }
+        _, missing = br.extract_session_metrics(bad_sess, mode="async", presentation="vulkan")
+        self.assertIn("vk_dx12_input.waits_skipped", missing)
+        self.assertIn("vk_dx12_input.service_ms_p50", missing)
+        self.assertIn("sync_overlap.overlapped_frames", missing)
+        self.assertIn("async_handoff.pickup_ms_med", missing)
+        self.assertIn("root.vk_actual_present_mode", missing)
+
+        # Feature activation checks: dx12_input=on with 0 submits, wrong present mode, 0 overlapped frames
+        v_bad = dc.evaluate_run_validity(
+            expected_presentation="vulkan", dx12_frames=0, vk_frames=900, cpu_frames=0,
+            dx12_failed=False, vk_failed=False, vk_faults=0, occluded=0,
+            expect_dx12_input="on", vk_dx12_submits=0,
+            expect_sync_overlap=True, sync_overlapped_frames=0,
+            expect_vk_present_mode="fifo_wait2", actual_vk_present_mode="fifo_latest",
+            missing_keys=["vk_dx12_input.waits_skipped"],
+        )
+        self.assertEqual(v_bad["status"], "FAILED")
+        self.assertTrue(any("MISSING_SESSION_KEYS" in s for s in v_bad["failures"]))
+        self.assertTrue(any("PRESENT_MODE_MISMATCH" in s for s in v_bad["failures"]))
+        self.assertTrue(any("vk_dx12_submits=0" in s for s in v_bad["inconclusive"]))
+        self.assertTrue(any("sync_overlapped_frames=0" in s for s in v_bad["inconclusive"]))
+
+        # Interleaved 6-block schedule + A/A noise calibration + paired regression detection
+        sched = bs.interleaved_blocks_schedule([
+            ("arm_a", "async", "vulkan", "1x_640", [], False),
+            ("arm_b", "async", "vulkan", "1x_640", [], False),
+        ], blocks=6)
+        self.assertEqual(len(sched), 12)
+        self.assertEqual([x[1] for x in sched[:4]], ["arm_a", "arm_b", "arm_b", "arm_a"])
+
+        rows_a = [{"block": i + 1, "fresh_s": 20.0 + (i % 2) * 0.2, "age_p95_ms": 80.0, "game_fps": 30.0,
+                   "validity": {"status": "VALID"}} for i in range(6)]
+        rows_b = [{"block": i + 1, "fresh_s": 23.0 + (i % 2) * 0.2, "age_p95_ms": 92.0, "game_fps": 30.0,
+                   "validity": {"status": "VALID"}} for i in range(6)]
+        comp = bs.paired_comparison(rows_a, rows_b, mode="async")
+        self.assertEqual(comp["metrics"]["fresh_s"]["verdict"], "IMPROVED")
+        self.assertEqual(comp["metrics"]["age_p95_ms"]["verdict"], "REGRESSED")
+        self.assertIn("age_p95_ms", comp["regressions"])
+        table = bs.format_comparison_table("arm_a", "arm_b", comp)
+        self.assertIn("REGRESSIONS DETECTED: age_p95_ms", table)
 
 
 if __name__ == "__main__":

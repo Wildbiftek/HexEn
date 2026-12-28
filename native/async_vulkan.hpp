@@ -226,7 +226,11 @@ struct AsyncVk {
     virtual bool dynamic_single_submit_active() const { return false; }
     virtual bool high_priority_active() const { return false; }
     virtual double last_proxy_service_ms() const { return 0.0; }
+    virtual double last_proxy_gpu_ms() const { return 0.0; }
     virtual double last_draw_service_ms() const { return 0.0; }
+    virtual const char* active_present_mode_name() const { return "unknown"; }
+    virtual int64_t last_present_start_qpc() const { return 0; }
+    virtual double last_present_start_wall_ms() const { return 0.0; }
     virtual void set_dx12_input_active(bool /*enable*/) {}
     virtual bool dx12_input_active() const { return false; }
     virtual hexen::vk_input::Stats dx12_input_stats() const { return {}; }

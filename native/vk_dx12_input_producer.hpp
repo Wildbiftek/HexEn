@@ -14,12 +14,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace hexen::vk_input {
 
@@ -638,10 +640,28 @@ public:
 
     Stats stats() const override {
         std::lock_guard<std::mutex> lk(statsMu_);
-        return stats_;
+        Stats out = stats_;
+        auto pct = [](std::vector<double> vals, double q) -> double {
+            if (vals.empty()) return 0.0;
+            std::sort(vals.begin(), vals.end());
+            const size_t idx = std::min(vals.size() - 1,
+                                        size_t(std::ceil(q * double(vals.size()))) - 1);
+            return vals[idx];
+        };
+        if (!serviceSamples_.empty()) {
+            out.service_ms_p50 = pct(serviceSamples_, 0.50);
+            out.service_ms_p95 = pct(serviceSamples_, 0.95);
+        }
+        if (!gpuSamples_.empty()) {
+            out.gpu_ms_p50 = pct(gpuSamples_, 0.50);
+            out.gpu_ms_p95 = pct(gpuSamples_, 0.95);
+        }
+        return out;
     }
 
 private:
+    static constexpr size_t kMaxTimingSamples = 4096;
+
     void fillProduced(int slotIdx, ProducedSlot& out) {
         auto& s = slots_[slotIdx];
         double gpuMs = 0.0;
@@ -658,7 +678,24 @@ private:
             const double svcMs = std::max(0.0, dx_now_ms() - s.submitWallMs);
             std::lock_guard<std::mutex> lk(statsMu_);
             stats_.last_gpu_ms = gpuMs;
-            if (svcMs < 500.0) stats_.last_service_ms = svcMs;
+            if (gpuMs > 0.0) {
+                if (gpuSamples_.size() < kMaxTimingSamples) {
+                    gpuSamples_.push_back(gpuMs);
+                } else {
+                    gpuSamples_[gpuWriteIdx_ % kMaxTimingSamples] = gpuMs;
+                }
+                ++gpuWriteIdx_;
+            }
+            if (svcMs < 500.0) {
+                stats_.last_service_ms = svcMs;
+                ++stats_.service_samples;
+                if (serviceSamples_.size() < kMaxTimingSamples) {
+                    serviceSamples_.push_back(svcMs);
+                } else {
+                    serviceSamples_[serviceWriteIdx_ % kMaxTimingSamples] = svcMs;
+                }
+                ++serviceWriteIdx_;
+            }
         }
         out.slot = slotIdx;
         out.ticket = s.ticket;
@@ -704,6 +741,10 @@ private:
     std::mutex waitMu_;
     mutable std::mutex statsMu_;
     Stats stats_{};
+    std::vector<double> serviceSamples_;
+    std::vector<double> gpuSamples_;
+    size_t serviceWriteIdx_ = 0;
+    size_t gpuWriteIdx_ = 0;
 };
 
 } // namespace detail

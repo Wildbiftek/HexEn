@@ -108,6 +108,8 @@ def parse_presentmon_csv(
     submitted_fills: int = 0,
     refresh_period_ms: float = 8.3333,
     source_period_ms: float | None = None,
+    present_join_rows: list[list[Any]] | None = None,
+    join_tolerance_ms: float = 5.0,
 ) -> dict[str, Any]:
     """Parse PresentMon CSV into confirmed display, superseded/dropped, unresolved,
     and Framewarp midpoint placement metrics.
@@ -270,6 +272,98 @@ def parse_presentmon_csv(
             confirmed_fills_est = len(midpoint_errors_ms)
             superseded_fills_est = max(0, submitted_fills - confirmed_fills_est)
 
+    # Per-frame QPC join between session present records [present_qpc, age_at_present_start_ms, is_fill, suppressed]
+    # and PresentMon events (present_start_qpc + until_displayed_ms).
+    # Computes exact per-frame capture-to-display latency WITHOUT summing unrelated percentiles,
+    # and splits real-frame display latency from optional Framewarp fill presents.
+    joined_display_age_ms: list[float] = []
+    real_display_age_ms: list[float] = []
+    real_ptd_ms: list[float] = []
+    real_confirmed_times_s: list[float] = []
+    fill_ptd_ms: list[float] = []
+    join_matched = 0
+    join_unmatched = 0
+    join_total = 0
+    real_dropped_joined = 0
+    fill_confirmed_joined = 0
+    fill_dropped_joined = 0
+
+    if present_join_rows:
+        parsed_join: list[tuple[int, float, int, int]] = []
+        for row_item in present_join_rows:
+            if not isinstance(row_item, (list, tuple)) or len(row_item) < 4:
+                continue
+            try:
+                pq = int(row_item[0])
+                age0 = float(row_item[1])
+                is_f = int(row_item[2])
+                supp = int(row_item[3])
+            except (TypeError, ValueError):
+                continue
+            if pq <= 0 or not math.isfinite(age0) or age0 < 0.0:
+                continue
+            if qpc_window is not None and not (lo <= pq <= hi):
+                continue
+            parsed_join.append((pq, age0, is_f, supp))
+        parsed_join.sort(key=lambda x: x[0])
+        join_total = len(parsed_join)
+        tol_ticks = int(round((join_tolerance_ms * 0.001) * freq))
+        ev_idx = 0
+        n_ev = len(events)
+        for pq, age0, is_f, supp in parsed_join:
+            # Advance ev_idx past events strictly before pq - tol_ticks
+            while ev_idx < n_ev and events[ev_idx]["tick"] < pq - tol_ticks:
+                ev_idx += 1
+            best_i = -1
+            best_dt = tol_ticks + 1
+            k = ev_idx
+            while k < n_ev and events[k]["tick"] <= pq + tol_ticks:
+                dt = abs(events[k]["tick"] - pq)
+                if dt < best_dt:
+                    best_dt = dt
+                    best_i = k
+                k += 1
+            if best_i < 0:
+                join_unmatched += 1
+                continue
+            ev = events[best_i]
+            ev_idx = best_i + 1  # consume monotonically (1:1 per present)
+            join_matched += 1
+            if ev["dropped"] == 1:
+                if is_f:
+                    fill_dropped_joined += 1
+                else:
+                    real_dropped_joined += 1
+                continue
+            ud = ev["until_displayed_ms"]
+            if ud is None:
+                continue
+            disp_age = age0 + ud
+            if not supp:
+                joined_display_age_ms.append(disp_age)
+            if is_f:
+                fill_confirmed_joined += 1
+                fill_ptd_ms.append(ud)
+            else:
+                real_ptd_ms.append(ud)
+                disp_s = (ev["tick"] - origin_tick) / freq + ud * 0.001
+                real_confirmed_times_s.append(disp_s)
+                if not supp:
+                    real_display_age_ms.append(disp_age)
+
+    real_confirmed_times_s.sort()
+    real_display_gaps_ms = [
+        (real_confirmed_times_s[i] - real_confirmed_times_s[i - 1]) * 1000.0
+        for i in range(1, len(real_confirmed_times_s))
+        if real_confirmed_times_s[i] > real_confirmed_times_s[i - 1]
+    ]
+    join_match_rate = round(100.0 * join_matched / max(1, join_total), 2) if join_total > 0 else 0.0
+    joined_age_dist = _dist(joined_display_age_ms)
+    joined_age_dist["matched_n"] = join_matched
+    joined_age_dist["unmatched_n"] = join_unmatched
+    joined_age_dist["total_session_presents"] = join_total
+    joined_age_dist["match_rate_pct"] = join_match_rate
+
     return {
         "status": "measured",
         "swap_chain_count": len(rows_by_chain),
@@ -289,6 +383,14 @@ def parse_presentmon_csv(
         "display_gap_ms": _dist(display_gaps_ms),
         "present_to_display_ms": _dist(present_to_display_ms),
         "render_present_ms": _dist(render_present_ms),
+        "joined_display_age_ms": joined_age_dist,
+        "real_display_age_ms": _dist(real_display_age_ms),
+        "real_present_to_display_ms": _dist(real_ptd_ms),
+        "real_display_gap_ms": _dist(real_display_gaps_ms),
+        "fill_present_to_display_ms": _dist(fill_ptd_ms),
+        "real_dropped_joined": int(real_dropped_joined),
+        "fill_confirmed_joined": int(fill_confirmed_joined),
+        "fill_dropped_joined": int(fill_dropped_joined),
         "framewarp_confirmed": {
             "submitted_fills": int(submitted_fills),
             "confirmed_fills_est": int(confirmed_fills_est),
@@ -319,6 +421,17 @@ def evaluate_run_validity(
     foveated_preset: str = "",
     expect_fills: bool = False,
     fills_presented: int = 0,
+    expect_dx12_input: str = "",
+    vk_dx12_submits: int = 0,
+    expect_dx12_auto_on: bool = False,
+    vk_dx12_auto_on: int = 0,
+    expect_dx12_auto_off: bool = False,
+    vk_dx12_auto_off: int = 0,
+    expect_sync_overlap: bool = False,
+    sync_overlapped_frames: int = 0,
+    expect_vk_present_mode: str = "",
+    actual_vk_present_mode: str = "",
+    missing_keys: list[str] | None = None,
     require_power: bool = False,
     soc_w: float | None = None,
     require_presentmon: bool = False,
@@ -327,9 +440,14 @@ def evaluate_run_validity(
     """Evaluate strict promotion-gate validity.
 
     Returns {"status": "VALID" | "INCONCLUSIVE" | "FAILED", "failures": [...], "inconclusive": [...]}.
+    An arm is marked VALID only when every required session key exists AND every expected feature
+    actually executed on the intended backend and present mode.
     """
     failures: list[str] = []
     inconclusive: list[str] = []
+
+    if missing_keys:
+        failures.append(f"MISSING_SESSION_KEYS({','.join(missing_keys)})")
 
     if expected_presentation == "dx12":
         if dx12_failed or dx12_frames <= 0 or cpu_frames > 0:
@@ -338,9 +456,28 @@ def evaluate_run_validity(
         if vk_failed or vk_faults > 0 or vk_frames <= 0 or cpu_frames > 0:
             failures.append(f"VK_FALLBACK(vk={vk_frames},cpu={cpu_frames},failed={vk_failed},faults={vk_faults})")
 
+    if expect_vk_present_mode:
+        if not actual_vk_present_mode or actual_vk_present_mode != expect_vk_present_mode:
+            failures.append(
+                f"PRESENT_MODE_MISMATCH(expected={expect_vk_present_mode},actual={actual_vk_present_mode or 'missing'})"
+            )
+
     if expect_foveated:
         if not foveation_enabled or not foveated_preset or foveated_preset == preset:
             failures.append(f"FOVEATION_INACTIVE(en={foveation_enabled},work={foveated_preset})")
+
+    if expect_dx12_input == "on" and vk_dx12_submits <= 0:
+        inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_submits=0)")
+    elif expect_dx12_input == "off" and vk_dx12_submits > 0:
+        failures.append(f"UNEXPECTED_DX12_INPUT(submits={vk_dx12_submits})")
+
+    if expect_dx12_auto_on and vk_dx12_auto_on <= 0:
+        inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_auto_on=0)")
+    if expect_dx12_auto_off and vk_dx12_auto_off <= 0:
+        inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_auto_off=0)")
+
+    if expect_sync_overlap and sync_overlapped_frames <= 0:
+        inconclusive.append("FEATURE_NEVER_ACTIVATED(sync_overlapped_frames=0)")
 
     if occluded > 0:
         inconclusive.append(f"OCCLUDED_CONTAMINATION(occluded={occluded})")
@@ -375,7 +512,9 @@ def enrich_energy_and_display_age(
     row: dict[str, Any],
     pm_summary: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Attach display-confirmed age and joules per confirmed display / fresh correction."""
+    """Attach display-confirmed age (strictly via per-frame QPC join; NEVER by adding two separate p95s!)
+    and joules per confirmed display / fresh correction.
+    """
     out: dict[str, Any] = {}
     soc_w = row.get("soc_w")
     fresh_s = float(row.get("fresh_s") or 0.0)
@@ -388,9 +527,36 @@ def enrich_energy_and_display_age(
             out["confirmed_displayed_fps"] = float(disp_fps)
             if soc_w is not None:
                 out["joules_per_confirmed_display"] = round(float(soc_w) / float(disp_fps), 3)
-        ptd = pm_summary.get("present_to_display_ms") or {}
-        if ptd.get("p50") is not None and row.get("age_p50_ms") is not None:
-            out["confirmed_age_p50_ms"] = round(float(row["age_p50_ms"]) + float(ptd["p50"]), 2)
-        if ptd.get("p95") is not None and row.get("age_p95_ms") is not None:
-            out["confirmed_age_p95_ms"] = round(float(row["age_p95_ms"]) + float(ptd["p95"]), 2)
+        if pm_summary.get("dropped_pct") is not None:
+            out["dropped_pct"] = float(pm_summary["dropped_pct"])
+
+        joined = pm_summary.get("joined_display_age_ms") or {}
+        if (
+            int(joined.get("n") or 0) >= 10
+            and float(joined.get("match_rate_pct") or 0.0) >= 70.0
+            and joined.get("p50") is not None
+            and joined.get("p95") is not None
+        ):
+            out["confirmed_age_p50_ms"] = round(float(joined["p50"]), 2)
+            out["confirmed_age_p95_ms"] = round(float(joined["p95"]), 2)
+            if joined.get("p99") is not None:
+                out["confirmed_age_p99_ms"] = round(float(joined["p99"]), 2)
+            out["confirmed_age_method"] = "per_frame_qpc_join"
+            out["confirmed_age_match_rate_pct"] = float(joined["match_rate_pct"])
+        else:
+            out["confirmed_age_p50_ms"] = None
+            out["confirmed_age_p95_ms"] = None
+            out["confirmed_age_method"] = "unavailable"
+
+        real_age = pm_summary.get("real_display_age_ms") or {}
+        if int(real_age.get("n") or 0) >= 10 and real_age.get("p95") is not None:
+            out["real_confirmed_age_p50_ms"] = round(float(real_age["p50"]), 2)
+            out["real_confirmed_age_p95_ms"] = round(float(real_age["p95"]), 2)
+        real_ptd = pm_summary.get("real_present_to_display_ms") or {}
+        if int(real_ptd.get("n") or 0) >= 10 and real_ptd.get("p95") is not None:
+            out["real_ptd_p50_ms"] = round(float(real_ptd["p50"]), 2)
+            out["real_ptd_p95_ms"] = round(float(real_ptd["p95"]), 2)
+        real_gap = pm_summary.get("real_display_gap_ms") or {}
+        if int(real_gap.get("n") or 0) >= 10 and real_gap.get("p95") is not None:
+            out["real_display_gap_p95_ms"] = round(float(real_gap["p95"]), 2)
     return out

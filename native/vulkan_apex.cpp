@@ -285,9 +285,14 @@ struct ApexRenderer final : AsyncVk {
     bool lastVerifyWasFill = false;
     Frame lastDrawnFrame{};
     std::atomic<double> lastRealGpuMs{0.0};
+    std::atomic<double> lastProxyGpuMs{0.0};
     std::atomic<double> lastFillGpuMs{0.0};
     std::atomic<double> lastProxyServiceMs{0.0};
     std::atomic<double> lastDrawServiceMs{0.0};
+    std::atomic<int64_t> lastPresentStartQpc{0};
+    std::atomic<double> lastPresentStartWallMs{0.0};
+    uint64_t autoOnTransitions = 0;
+    uint64_t autoOffTransitions = 0;
     bool dynamicSingleSubmit = false;
     std::unique_ptr<hexen::vk_input::InputProducer> inputProducer;
     bool dx12InputActive = false;
@@ -371,6 +376,7 @@ struct ApexRenderer final : AsyncVk {
         std::function<void()> leaseRelease;
         bool proxyRecorded = false;
         bool hasTimestamps = false;
+        bool hasProxyTs = false;
         bool hasFlowTs = false;
         bool hasIonLiftTs = false;
         int ionSlot = -1;
@@ -1123,29 +1129,55 @@ struct ApexRenderer final : AsyncVk {
     void harvestTimestamps(int slotIdx) {
         if (!queryPool || tickMs <= 0.0) return;
         auto& s = slots[slotIdx];
-        if (!s.hasTimestamps) return;
+        if (!s.hasTimestamps && !s.hasProxyTs && !s.hasStepTs) return;
         auto span = [&](uint64_t a, uint64_t b) -> double {
             return double((b - a) & tsMask) * tickMs;
         };
-        uint64_t ts[10]{};
-        if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 12u, 10, sizeof(ts), ts, sizeof(uint64_t),
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            const double proxyMs = span(ts[0], ts[1]);
-            const double flowMs = s.hasFlowTs ? span(ts[2], ts[3]) : 0.0;
-            const double reconMs = span(ts[4], ts[5]);
-            const double drawMs = span(ts[6], ts[7]);
-            lastRealGpuMs.store(drawMs, std::memory_order_relaxed);
-            if (s.hasIonLiftTs) lastIonLiftMs.store(span(ts[8], ts[9]), std::memory_order_relaxed);
-            if (direct) direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
+        const uint32_t qBase = uint32_t(slotIdx) * 12u;
+        double proxyMs = 0.0, flowMs = 0.0, reconMs = 0.0, drawMs = 0.0;
+        bool gotDraw = false;
+        if (s.hasProxyTs) {
+            uint64_t pts[2]{};
+            if (vkGetQueryPoolResults(dev, queryPool, qBase, 2, sizeof(pts), pts, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                proxyMs = span(pts[0], pts[1]);
+                if (proxyMs > 0.0 && proxyMs < 200.0) {
+                    lastProxyGpuMs.store(proxyMs, std::memory_order_relaxed);
+                }
+            }
+            if (s.hasIonLiftTs) {
+                uint64_t its[2]{};
+                if (vkGetQueryPoolResults(dev, queryPool, qBase + 8u, 2, sizeof(its), its, sizeof(uint64_t),
+                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                    lastIonLiftMs.store(span(its[0], its[1]), std::memory_order_relaxed);
+                }
+            }
+        }
+        if (s.hasTimestamps) {
+            uint64_t dts[6]{};
+            if (vkGetQueryPoolResults(dev, queryPool, qBase + 2u, 6, sizeof(dts), dts, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                flowMs = s.hasFlowTs ? span(dts[0], dts[1]) : 0.0;
+                reconMs = span(dts[2], dts[3]);
+                drawMs = span(dts[4], dts[5]);
+                if (drawMs >= 0.0 && drawMs < 200.0) {
+                    lastRealGpuMs.store(drawMs, std::memory_order_relaxed);
+                    gotDraw = true;
+                }
+            }
+        }
+        if (gotDraw && direct) {
+            direct->dxTiming.push_back({proxyMs, flowMs, reconMs, drawMs, s.uploadCpuMs, s.submitCpuMs});
         }
         if (s.hasStepTs && direct && direct->flowStepGpuMs.size() < 20000) {
             uint64_t stepTs[2]{};
-            if (vkGetQueryPoolResults(dev, queryPool, uint32_t(slotIdx) * 12u + 10u, 2, sizeof(stepTs), stepTs,
+            if (vkGetQueryPoolResults(dev, queryPool, qBase + 10u, 2, sizeof(stepTs), stepTs,
                                       sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
                 direct->flowStepGpuMs.push_back(span(stepTs[0], stepTs[1]));
             }
         }
         s.hasTimestamps = false;
+        s.hasProxyTs = false;
         s.hasStepTs = false;
     }
 
@@ -1234,12 +1266,13 @@ struct ApexRenderer final : AsyncVk {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe);
         vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipeLayout, 0, 5, writes);
         vkCmdPushConstants(cmd, proxyPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &pf);
-        if (queryPool && (direct || ionLiftReady)) {
+        if (queryPool) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 0u);
         }
         vkCmdDispatch(cmd, (compactW + 7) / 8, (compactH + 7) / 8, 1);
-        if (queryPool && (direct || ionLiftReady)) {
+        if (queryPool) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 1u);
+            s.hasProxyTs = true;
         }
 
         // Optional Zero-Copy GPU -> Hexagon V81 ION Lift chained directly while compactImg is hot in GMEM/L2!
@@ -1267,14 +1300,14 @@ struct ApexRenderer final : AsyncVk {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ionLiftPipe);
             vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ionLiftPipeLayout, 0, 4, lw);
             vkCmdPushConstants(cmd, ionLiftPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(LiftPC), &s.ionPC);
-            if (queryPool && (direct || ionLiftReady)) {
+            if (queryPool) {
                 vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 8u);
             }
             vkCmdDispatch(cmd, uint32_t((s.ionPC.fieldW + 7) / 8), uint32_t((s.ionPC.fieldH + 7) / 8), 1);
-            if (queryPool && (direct || ionLiftReady)) {
+            if (queryPool) {
                 vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 9u);
             }
-        } else if (queryPool && (direct || ionLiftReady)) {
+        } else if (queryPool) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 8u);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 9u);
         }
@@ -1297,7 +1330,7 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
 
         const uint32_t qBase = uint32_t(slotIdx) * 12u;
-        if (queryPool && (direct || ionLiftReady || cfg.enable_framewarp)) {
+        if (queryPool) {
             if (includeProxy) vkCmdResetQueryPool(cmd, queryPool, qBase, 10);
             else vkCmdResetQueryPool(cmd, queryPool, qBase + 2u, 6);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 6u);
@@ -1475,9 +1508,9 @@ struct ApexRenderer final : AsyncVk {
                 vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowPipeLayout, 0, 4, fw);
                 vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
             }
-            if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
+            if (queryPool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
             vkCmdDispatch(cmd, (flowW + 7) / 8, (flowH + 7) / 8, 1);
-            if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
+            if (queryPool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
 
             VkMemoryBarrier2 flowDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             flowDone.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1519,7 +1552,7 @@ struct ApexRenderer final : AsyncVk {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &colorAtt;
 
-        if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, queryPool, qBase + 4u);
+        if (queryPool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, queryPool, qBase + 4u);
         vkCmdBeginRendering(cmd, &ri);
         VkViewport vp{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
         VkRect2D scissor{{0, 0}, {width, height}};
@@ -1545,7 +1578,7 @@ struct ApexRenderer final : AsyncVk {
         vkCmdPushConstants(cmd, drawPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Frame), &f);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
-        if (queryPool && (direct || ionLiftReady)) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, queryPool, qBase + 5u);
+        if (queryPool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, queryPool, qBase + 5u);
 
         if (verifyMode && verifyReadback.buf) {
             VkImageMemoryBarrier2 preRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -1590,7 +1623,7 @@ struct ApexRenderer final : AsyncVk {
             vkCmdPipelineBarrier2(cmd, &postDep);
         }
 
-        if (queryPool && (direct || ionLiftReady || cfg.enable_framewarp)) {
+        if (queryPool) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool, qBase + 7u);
             s.hasTimestamps = true;
         }
@@ -2907,7 +2940,7 @@ struct ApexRenderer final : AsyncVk {
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
-            if (queryPool && (direct || ionLiftReady)) {
+            if (queryPool) {
                 vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 12u, 2);
                 vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(curSlot) * 12u + 8u, 2);
             }
@@ -3108,6 +3141,9 @@ struct ApexRenderer final : AsyncVk {
                             hexen::vk_input::ProducedSlot ps{};
                             if (!inputProducer->wait(slot, dxTick, 250, ps)) continue;
                             proxyPtr = ps.host_rgba16f;
+                            if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
+                                lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
+                            }
                         } else {
                             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &vkTick};
                             VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
@@ -3234,6 +3270,9 @@ struct ApexRenderer final : AsyncVk {
             hexen::vk_input::ProducedSlot ps{};
             if (!inputProducer->wait(drawSlot, s.dx12Ticket, 500, ps) || !ps.host_rgba16f) {
                 throw std::runtime_error("[vk-apex] DX12 compute input producer timed out before draw");
+            }
+            if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
+                lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
             }
             s.dx12HostPtr = ps.host_rgba16f;
             const size_t compactBytes = size_t(compactW) * size_t(compactH) * 8u;
@@ -3398,6 +3437,12 @@ struct ApexRenderer final : AsyncVk {
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain;
         pi.pImageIndices = &imgIdx;
+        {
+            LARGE_INTEGER pq{};
+            QueryPerformanceCounter(&pq);
+            lastPresentStartQpc.store(pq.QuadPart, std::memory_order_relaxed);
+            lastPresentStartWallMs.store(nowMs(), std::memory_order_relaxed);
+        }
         VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
         lastDrawnSlot = drawSlot;
         hasPendingDraw = false;
@@ -3810,6 +3855,12 @@ struct ApexRenderer final : AsyncVk {
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain;
         pi.pImageIndices = &imgIdx;
+        {
+            LARGE_INTEGER pq{};
+            QueryPerformanceCounter(&pq);
+            lastPresentStartQpc.store(pq.QuadPart, std::memory_order_relaxed);
+            lastPresentStartWallMs.store(nowMs(), std::memory_order_relaxed);
+        }
         VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
         if (pr == VK_ERROR_DEVICE_LOST) {
             throw std::runtime_error("vkQueuePresentKHR(fill) failed (VK_ERROR_DEVICE_LOST)");
@@ -3838,8 +3889,27 @@ struct ApexRenderer final : AsyncVk {
         return lastProxyServiceMs.load(std::memory_order_relaxed);
     }
 
+    double last_proxy_gpu_ms() const override {
+        return lastProxyGpuMs.load(std::memory_order_relaxed);
+    }
+
     double last_draw_service_ms() const override {
         return lastDrawServiceMs.load(std::memory_order_relaxed);
+    }
+
+    const char* active_present_mode_name() const override {
+        if (activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) return "fifo_latest";
+        if (cfg.present_wait_depth == 0) return "fifo";
+        if (cfg.present_wait_depth == 1) return "fifo_wait1";
+        return "fifo_wait2";
+    }
+
+    int64_t last_present_start_qpc() const override {
+        return lastPresentStartQpc.load(std::memory_order_relaxed);
+    }
+
+    double last_present_start_wall_ms() const override {
+        return lastPresentStartWallMs.load(std::memory_order_relaxed);
     }
 
     void set_dx12_input_active(bool enable) override {
@@ -3855,13 +3925,20 @@ struct ApexRenderer final : AsyncVk {
             dx12InputActive = true;
             return;
         }
+        if (enable != dx12InputActive) {
+            if (enable) ++autoOnTransitions;
+            else ++autoOffTransitions;
+        }
         dx12InputActive = enable;
     }
 
     bool dx12_input_active() const override { return dx12InputActive && bool(inputProducer); }
 
     hexen::vk_input::Stats dx12_input_stats() const override {
-        return inputProducer ? inputProducer->stats() : hexen::vk_input::Stats{};
+        hexen::vk_input::Stats st = inputProducer ? inputProducer->stats() : hexen::vk_input::Stats{};
+        st.auto_on_transitions = autoOnTransitions;
+        st.auto_off_transitions = autoOffTransitions;
+        return st;
     }
 };
 
