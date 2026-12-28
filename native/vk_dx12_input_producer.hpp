@@ -15,22 +15,38 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hexen::vk_input {
 
 namespace detail {
 
-inline void dx_hr_check(HRESULT hr, const char* step) {
+inline bool is_dx12_device_removed_hr(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+inline void dx_hr_check(HRESULT hr, const char* step, ID3D12Device* dev = nullptr) {
     if (FAILED(hr)) {
-        char buf[128];
+        bool removed = is_dx12_device_removed_hr(hr);
+        if (!removed && dev) {
+            const HRESULT reason = dev->GetDeviceRemovedReason();
+            if (FAILED(reason)) removed = true;
+        }
+        char buf[160];
         std::snprintf(buf, sizeof(buf), "[vk-dx12-input] %s failed (HRESULT 0x%08lX)", step, (unsigned long)hr);
+        if (removed) throw DeviceRemovedError(buf);
         throw std::runtime_error(buf);
     }
 }
@@ -237,8 +253,9 @@ class Dx12ComputeInputProducer final : public InputProducer {
 public:
     Dx12ComputeInputProducer(ID3D12Device* dev, ID3D11Fence* captureFence11,
                              uint32_t compactW, uint32_t compactH,
-                             ReadbackPath path)
-        : dev_(dev), compactW_(compactW), compactH_(compactH), path_(path) {
+                             ReadbackPath path,
+                             bool singleInFlight = true)
+        : dev_(dev), compactW_(compactW), compactH_(compactH), path_(path), singleInFlight_(singleInFlight) {
         if (!dev_ || !captureFence11 || compactW_ == 0 || compactH_ == 0) {
             throw std::runtime_error("[vk-dx12-input] Invalid init parameters");
         }
@@ -432,6 +449,7 @@ public:
     }
 
     ~Dx12ComputeInputProducer() override {
+        stopTestDelayThread();
         drain();
         for (auto& s : slots_) {
             if (s.cb && s.cbMapped) { s.cb->Unmap(0, nullptr); s.cbMapped = nullptr; }
@@ -451,16 +469,15 @@ public:
         auto* srcRes = static_cast<ID3D12Resource*>(native_tex);
         auto& s = slots_[slotIdx];
 
-        // Ensure prior compute work on this slot has retired before resetting allocator!
-        if (s.ticket > 0) {
-            const uint64_t doneVal = doneFence_->GetCompletedValue();
-            if (doneVal == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
-            if (doneVal < s.ticket) {
-                ProducedSlot dummy{};
-                if (!wait(slotIdx, s.ticket, 2000, dummy)) {
-                    throw std::runtime_error("[vk-dx12-input] Slot allocator wait timed out");
-                }
-            }
+        // Non-blocking busy check: allow at most ONE unfinished DX12 job (when singleInFlight_),
+        // and never block up to 2000 ms waiting on a slot allocator!
+        const uint64_t doneVal = doneFence_->GetCompletedValue();
+        if (doneVal == UINT64_MAX) throw DeviceRemovedError("[vk-dx12-input] DX12 device removed");
+        if ((singleInFlight_ && nextTicket_ > 0 && doneVal < nextTicket_) ||
+            (s.ticket > 0 && doneVal < s.ticket)) {
+            std::lock_guard<std::mutex> lk(statsMu_);
+            ++stats_.busy_skips;
+            return false;
         }
 
         // Fill CB
@@ -491,8 +508,8 @@ public:
         srvd.Texture2D.MipLevels = 1;
         dev_->CreateShaderResourceView(srcRes, &srvd, srvH);
 
-        dx_hr_check(s.alloc->Reset(), "CommandAllocator::Reset");
-        dx_hr_check(s.list->Reset(s.alloc.Get(), pso_.Get()), "CommandList::Reset");
+        dx_hr_check(s.alloc->Reset(), "CommandAllocator::Reset", dev_);
+        dx_hr_check(s.list->Reset(s.alloc.Get(), pso_.Get()), "CommandList::Reset", dev_);
 
         ID3D12DescriptorHeap* heaps[1] = {descHeap_.Get()};
         s.list->SetDescriptorHeaps(1, heaps);
@@ -544,27 +561,34 @@ public:
                                      UINT(slotIdx * 2), 2, tsReadback_.Get(),
                                      UINT64(slotIdx * 2) * sizeof(uint64_t));
         }
-        dx_hr_check(s.list->Close(), "CommandList::Close");
+        dx_hr_check(s.list->Close(), "CommandList::Close", dev_);
 
         // Skip capture fence wait if D3D11 already retired captureFenceValue!
         bool waitCap = (desc.captureFenceValue > 0);
         if (waitCap && desc.skipWaitIfSignaled) {
             const uint64_t doneCap = readyFence_->GetCompletedValue();
-            if (doneCap == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] Capture device removed");
+            if (doneCap == UINT64_MAX) throw DeviceRemovedError("[vk-dx12-input] Capture device removed");
             if (doneCap >= desc.captureFenceValue) {
                 waitCap = false;
                 out_wait_skipped = true;
             }
         }
         if (waitCap) {
-            dx_hr_check(queue_->Wait(readyFence_.Get(), desc.captureFenceValue), "Queue::Wait(readyFence)");
+            dx_hr_check(queue_->Wait(readyFence_.Get(), desc.captureFenceValue), "Queue::Wait(readyFence)", dev_);
+        }
+        const uint64_t delayMs = testDelayMs_.load(std::memory_order_acquire);
+        if (delayMs > 0) {
+            ensureTestDelayFence();
+            const uint64_t dval = ++testDelaySeq_;
+            dx_hr_check(queue_->Wait(testDelayFence_.Get(), dval), "Queue::Wait(testDelayFence)", dev_);
+            scheduleTestDelaySignal(dval, dx_now_ms() + double(delayMs));
         }
 
         ID3D12CommandList* cmdLists[1] = {s.list.Get()};
         const double submitMs = dx_now_ms();
         queue_->ExecuteCommandLists(1, cmdLists);
         const uint64_t ticket = ++nextTicket_;
-        dx_hr_check(queue_->Signal(doneFence_.Get(), ticket), "Queue::Signal(doneFence)");
+        dx_hr_check(queue_->Signal(doneFence_.Get(), ticket), "Queue::Signal(doneFence)", dev_);
 
         s.ticket = ticket;
         s.submitWallMs = submitMs;
@@ -585,7 +609,7 @@ public:
         auto& s = slots_[slotIdx];
         if (s.ticket != ticket) return false;
         const uint64_t completed = doneFence_->GetCompletedValue();
-        if (completed == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
+        if (completed == UINT64_MAX) throw DeviceRemovedError("[vk-dx12-input] DX12 device removed");
         if (completed < ticket) return false;
         fillProduced(slotIdx, out);
         return true;
@@ -596,7 +620,7 @@ public:
         auto& s = slots_[slotIdx];
         if (s.ticket != ticket) return false;
         const uint64_t completed = doneFence_->GetCompletedValue();
-        if (completed == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
+        if (completed == UINT64_MAX) throw DeviceRemovedError("[vk-dx12-input] DX12 device removed");
         if (completed < ticket) {
             // One auto-reset event per waiting thread, no mutex held while blocked,
             // and fence value re-checked after every wake so a prior timed-out job's
@@ -609,10 +633,10 @@ public:
             if (!ev.h) throw std::runtime_error("[vk-dx12-input] CreateEventW(thread_local) failed");
             ResetEvent(ev.h);
             const double deadline = dx_now_ms() + double(std::min<uint64_t>(timeout_ms, 60000ull));
-            dx_hr_check(doneFence_->SetEventOnCompletion(ticket, ev.h), "SetEventOnCompletion");
+            dx_hr_check(doneFence_->SetEventOnCompletion(ticket, ev.h), "SetEventOnCompletion", dev_);
             for (;;) {
                 const uint64_t v = doneFence_->GetCompletedValue();
-                if (v == UINT64_MAX) throw std::runtime_error("[vk-dx12-input] DX12 device removed");
+                if (v == UINT64_MAX) throw DeviceRemovedError("[vk-dx12-input] DX12 device removed");
                 if (v >= ticket) break;
                 const double left = deadline - dx_now_ms();
                 if (left <= 0.0) {
@@ -629,6 +653,24 @@ public:
         }
         fillProduced(slotIdx, out);
         return true;
+    }
+
+    bool has_unfinished_job() const override {
+        if (!doneFence_ || nextTicket_ == 0) return false;
+        const uint64_t v = doneFence_->GetCompletedValue();
+        if (v == UINT64_MAX) return false;
+        return v < nextTicket_;
+    }
+
+    bool is_ticket_done(uint64_t ticket) const override {
+        if (ticket == 0 || !doneFence_) return true;
+        const uint64_t v = doneFence_->GetCompletedValue();
+        if (v == UINT64_MAX) return true;
+        return v >= ticket;
+    }
+
+    void set_test_delay_ms(uint64_t delay_ms) override {
+        testDelayMs_.store(delay_ms, std::memory_order_release);
     }
 
     void drain() noexcept override {
@@ -737,13 +779,76 @@ private:
         bool recordedCompletion = false;
     };
 
+    void ensureTestDelayFence() {
+        if (testDelayFence_) return;
+        dx_hr_check(dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&testDelayFence_)), "CreateFence(testDelay)", dev_);
+        testDelayThread_ = std::thread([this]() {
+            std::unique_lock<std::mutex> lk(testDelayMu_);
+            for (;;) {
+                if (testDelayQueue_.empty()) {
+                    if (testDelayStop_) break;
+                    testDelayCv_.wait(lk, [&]() { return testDelayStop_ || !testDelayQueue_.empty(); });
+                    continue;
+                }
+                const auto next = testDelayQueue_.front();
+                const double rem = next.dueMs - dx_now_ms();
+                if (rem > 0.5 && !testDelayStop_) {
+                    testDelayCv_.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(1, int64_t(std::ceil(rem)))));
+                    continue;
+                }
+                testDelayQueue_.pop_front();
+                lk.unlock();
+                if (testDelayFence_) (void)testDelayFence_->Signal(next.val);
+                lk.lock();
+            }
+        });
+    }
+
+    void scheduleTestDelaySignal(uint64_t val, double dueMs) {
+        {
+            std::lock_guard<std::mutex> lk(testDelayMu_);
+            testDelayQueue_.push_back({val, dueMs});
+        }
+        testDelayCv_.notify_one();
+    }
+
+    void stopTestDelayThread() noexcept {
+        if (!testDelayThread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(testDelayMu_);
+            testDelayStop_ = true;
+            // Signal every pending test-delay fence immediately so drain() never hangs on shutdown!
+            while (!testDelayQueue_.empty()) {
+                const uint64_t v = testDelayQueue_.front().val;
+                testDelayQueue_.pop_front();
+                if (testDelayFence_) (void)testDelayFence_->Signal(v);
+            }
+        }
+        testDelayCv_.notify_all();
+        testDelayThread_.join();
+    }
+
+    struct DelayItem {
+        uint64_t val = 0;
+        double dueMs = 0.0;
+    };
+
     ID3D12Device* dev_ = nullptr; // borrowed from Vulkan Apex interop device
     uint32_t compactW_ = 0, compactH_ = 0;
     uint64_t gridBytes_ = 0;
     ReadbackPath path_ = ReadbackPath::CopyReadback;
+    bool singleInFlight_ = true;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> readyFence_;
     Microsoft::WRL::ComPtr<ID3D12Fence> doneFence_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> testDelayFence_;
+    std::atomic<uint64_t> testDelayMs_{0};
+    uint64_t testDelaySeq_ = 0;
+    std::mutex testDelayMu_;
+    std::condition_variable testDelayCv_;
+    std::deque<DelayItem> testDelayQueue_;
+    bool testDelayStop_ = false;
+    std::thread testDelayThread_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descHeap_;
@@ -767,8 +872,9 @@ private:
 inline std::unique_ptr<InputProducer> make_dx12_input_producer(
     ID3D12Device* dev, ID3D11Fence* captureFence11,
     uint32_t compactW, uint32_t compactH,
-    ReadbackPath path = ReadbackPath::CopyReadback) {
-    return std::make_unique<detail::Dx12ComputeInputProducer>(dev, captureFence11, compactW, compactH, path);
+    ReadbackPath path = ReadbackPath::CopyReadback,
+    bool singleInFlight = true) {
+    return std::make_unique<detail::Dx12ComputeInputProducer>(dev, captureFence11, compactW, compactH, path, singleInFlight);
 }
 
 } // namespace hexen::vk_input

@@ -316,21 +316,36 @@ struct ApexRenderer final : AsyncVk {
     std::unique_ptr<hexen::vk_input::InputProducer> inputProducer;
     bool dx12InputActive = false;
     std::atomic<bool> dx12DisabledFatal{false};
-    double dx12CooldownUntilMs = 0.0;
-    uint64_t dx12Fallbacks = 0;
-    uint64_t dx12CooldownSkips = 0;
-    uint64_t dx12TimeoutsExtra = 0;
+    std::atomic<double> dx12CooldownUntilMs{0.0};
+    std::atomic<uint64_t> dx12Fallbacks{0};
+    std::atomic<uint64_t> dx12CooldownSkips{0};
+    std::atomic<uint64_t> dx12TimeoutsExtra{0};
+    std::atomic<uint64_t> dx12LateDrawFallbacks{0};
     uint64_t dx12SubmitAttemptCount = 0;
+    uint64_t captureFrameSeq = 0;
     bool dx12FaultInjectedOnce = false;
 
     void tripDx12Cooldown(bool fatal) {
-        ++dx12Fallbacks;
+        dx12Fallbacks.fetch_add(1, std::memory_order_relaxed);
         if (fatal) {
             dx12DisabledFatal.store(true, std::memory_order_release);
             dx12InputActive = false;
         } else {
-            dx12CooldownUntilMs = nowMs() + std::max(500.0, cfg.dx12_cooldown_ms);
+            const double until = nowMs() + std::max(500.0, cfg.dx12_cooldown_ms);
+            double prev = dx12CooldownUntilMs.load(std::memory_order_acquire);
+            while (until > prev && !dx12CooldownUntilMs.compare_exchange_weak(
+                       prev, until, std::memory_order_release, std::memory_order_acquire)) {}
         }
+    }
+
+    bool isDx12InCooldown() const {
+        const double until = dx12CooldownUntilMs.load(std::memory_order_acquire);
+        return until > 0.0 && nowMs() < until;
+    }
+
+    bool isDx12TicketDone(uint64_t ticket) const {
+        if (ticket == 0 || !inputProducer || dx12DisabledFatal.load(std::memory_order_acquire)) return true;
+        return inputProducer->is_ticket_done(ticket);
     }
 
     bool shouldInjectDx12Fault(hexen::vk_input::FaultInject kind) {
@@ -392,8 +407,16 @@ struct ApexRenderer final : AsyncVk {
         int originX = 0, originY = 0;
         bool usingDirectWgc = false;
         uint64_t captureSeq = 0;
-        bool dx12ProducedProxy = false;
-        uint64_t dx12Ticket = 0;
+        uint64_t frameSeq = 0;
+        // Step 3 split state:
+        //   drawUsesDx12Compact : selects compactHostImg vs compactImg in flow/reconstruct/warp ONLY.
+        //   dx12JobSubmitted    : true if this frame submitted a DX12 compute job.
+        //   dx12InFlightTicket  : tracks unfinished DX12 job lifetime for leases, slot reuse & NPU (never zeroed on late poll/timeout!).
+        bool drawUsesDx12Compact = false;
+        bool dx12JobSubmitted = false;
+        uint64_t dx12InFlightTicket = 0;
+        double dx12SubmitWallMs = 0.0;
+        bool dx12StuckReported = false;
         void* dx12HostPtr = nullptr;
         bool compactNeedsCopyFromUma = false;
         double drawSubmitWallMs = 0.0;
@@ -484,21 +507,74 @@ struct ApexRenderer final : AsyncVk {
     BufferObj flowStatsBuf;
     std::vector<uint8_t> verifyHostBuf;
 
-    // Async proxy observer thread (wakes Hexagon V81 immediately when proxy timeline completes)
+    // Async proxy observer threads:
+    //   obsThread     : watches Pure Vulkan / includeProxy proxyDoneSem (never blocked behind slow DX12 jobs!)
+    //   dx12ObsThread : watches the single in-flight DX12 job (up to dx12_stuck_timeout_ms)
+    // Shared delivered flag + latestDeliveredFrameSeq guarantee exact single delivery per frame & no stale overwrite.
     std::mutex obsMu;
     std::condition_variable obsCv;
     std::thread obsThread;
     HANDLE obsWakeEvent = nullptr;
     uint64_t obsSeq = 0;
     uint64_t obsRequested = 0;
-    bool obsIsDx12 = false;
-    uint64_t obsDx12Ticket = 0;
+    uint64_t obsFrameSeq = 0;
     int obsSlot = -1;
     hexen::vk_ion::SlotToken obsIonToken{};
-    Pickup obsPickup;
+    std::shared_ptr<Pickup> obsPickup;
+    std::shared_ptr<std::atomic<bool>> obsDelivered;
     bool obsQuit = false;
     std::atomic<int> obsReadingSlot{-1};
     std::exception_ptr obsErr;
+
+    std::mutex dx12ObsMu;
+    std::condition_variable dx12ObsCv;
+    std::thread dx12ObsThread;
+    HANDLE dx12ObsWakeEvent = nullptr;
+    uint64_t dx12ObsSeq = 0;
+    uint64_t dx12ObsTicket = 0;
+    uint64_t dx12ObsFrameSeq = 0;
+    int dx12ObsSlot = -1;
+    void* dx12ObsReadyPtr = nullptr;
+    std::shared_ptr<Pickup> dx12ObsPickup;
+    std::shared_ptr<std::atomic<bool>> dx12ObsDelivered;
+    bool dx12ObsQuit = false;
+    std::atomic<int> dx12ObsReadingSlot{-1};
+
+    std::mutex pickupInvokeMu;
+    std::atomic<uint64_t> latestDeliveredFrameSeq{0};
+
+    void pollDx12SlotsNonBlocking() {
+        const double now = nowMs();
+        for (int i = 0; i < 3; ++i) {
+            auto& sl = slots[i];
+            if (sl.dx12InFlightTicket == 0) continue;
+            if (!inputProducer || dx12DisabledFatal.load(std::memory_order_acquire)) {
+                if (dx12ObsReadingSlot.load(std::memory_order_acquire) != i) {
+                    sl.dx12InFlightTicket = 0;
+                }
+                continue;
+            }
+            if (inputProducer->is_ticket_done(sl.dx12InFlightTicket)) {
+                if (dx12ObsReadingSlot.load(std::memory_order_acquire) != i) {
+                    sl.dx12InFlightTicket = 0;
+                }
+            } else if (!sl.dx12StuckReported && sl.dx12SubmitWallMs > 0.0 &&
+                       (now - sl.dx12SubmitWallMs) >= double(cfg.dx12_stuck_timeout_ms)) {
+                sl.dx12StuckReported = true;
+                tripDx12Cooldown(false);
+            }
+        }
+    }
+
+    bool slotHasUnfinishedDx12(int idx) const {
+        if (idx < 0 || idx >= 3) return false;
+        if (dx12ObsReadingSlot.load(std::memory_order_acquire) == idx) return true;
+        if (slots[idx].dx12InFlightTicket > 0 && !isDx12TicketDone(slots[idx].dx12InFlightTicket)) return true;
+        for (const auto& lease : wgcLeases) {
+            if (lease.slot == idx && lease.dx12Ticket > 0 && !isDx12TicketDone(lease.dx12Ticket)) return true;
+        }
+        return false;
+    }
 
     uint32_t findMemType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags forbid = 0) const {
         for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
@@ -1001,24 +1077,16 @@ struct ApexRenderer final : AsyncVk {
             const bool needFillFence = (fillFence != VK_NULL_HANDLE && front.slot >= 0 && front.slot == fillSlot);
             bool drawDone = all || (front.drawSubmitted && (!f || vkGetFenceStatus(dev, f) == VK_SUCCESS) &&
                                     (!needFillFence || vkGetFenceStatus(dev, fillFence) == VK_SUCCESS));
-            bool proxyDone = all;
-            if (!proxyDone) {
-                if (front.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
-                    hexen::vk_input::ProducedSlot ps{};
-                    try {
-                        proxyDone = inputProducer->poll(front.slot, front.dx12Ticket, ps);
-                    } catch (...) {
-                        tripDx12Cooldown(true);
-                        proxyDone = true;
-                    }
-                } else if (front.proxyTicket > 0) {
-                    uint64_t val = 0;
-                    proxyDone = (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) == VK_SUCCESS && val >= front.proxyTicket);
-                } else {
-                    proxyDone = true;
-                }
+            bool vkProxyDone = all || (front.proxyTicket == 0);
+            if (!vkProxyDone) {
+                uint64_t val = 0;
+                vkProxyDone = (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &val) == VK_SUCCESS && val >= front.proxyTicket);
             }
-            if (!drawDone || !proxyDone) {
+            bool dx12Done = all || (front.dx12Ticket == 0) || !inputProducer || dx12DisabledFatal.load(std::memory_order_acquire);
+            if (!dx12Done) {
+                dx12Done = inputProducer->is_ticket_done(front.dx12Ticket);
+            }
+            if (!drawDone || !vkProxyDone || !dx12Done) {
                 const bool mustWait = allowWait && (all || (wgcLeases.size() > limit) || (forceSlot >= 0 && front.slot == forceSlot));
                 if (!mustWait) break;
                 const double t0 = nowMs();
@@ -1048,30 +1116,40 @@ struct ApexRenderer final : AsyncVk {
                         vk_check(lastRes, "WGC lease draw wait");
                     }
                     if (wo == hexen::resilience::VkFenceWaitOutcome::Aborted) break;
+                    drawDone = true;
                 }
                 if (needFillFence && vkGetFenceStatus(dev, fillFence) != VK_SUCCESS) {
                     vk_check(vkWaitForFences(dev, 1, &fillFence, VK_TRUE, 2000000000ull), "WGC lease fill wait");
                     harvestFillTimestamps();
                     fillSlot = -1;
                 }
-                if (!proxyDone && front.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
-                    hexen::vk_input::ProducedSlot ps{};
-                    try {
-                        if (!inputProducer->wait(front.slot, front.dx12Ticket, std::max<uint64_t>(200ull, cfg.dx12_wait_timeout_ms * 4ull), ps)) {
-                            tripDx12Cooldown(false);
-                        }
-                    } catch (...) {
-                        tripDx12Cooldown(true);
-                    }
-                } else if (!proxyDone && front.proxyTicket > 0) {
+                if (!vkProxyDone && front.proxyTicket > 0) {
                     uint64_t pt = front.proxyTicket;
                     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
                     vk_check(vkWaitSemaphores(dev, &wi, 2000000000ull), "WGC lease proxy wait");
+                    vkProxyDone = true;
+                }
+                if (!dx12Done && front.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+                    hexen::vk_input::ProducedSlot ps{};
+                    try {
+                        dx12Done = inputProducer->wait(front.slot, front.dx12Ticket,
+                                                       std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
+                        if (!dx12Done) {
+                            tripDx12Cooldown(false);
+                        }
+                    } catch (const hexen::vk_input::DeviceRemovedError&) {
+                        tripDx12Cooldown(true);
+                        dx12Done = true;
+                    } catch (...) {
+                        tripDx12Cooldown(false);
+                    }
                 }
                 if (direct) {
                     direct->waitMs += nowMs() - t0;
                     ++direct->waits;
                 }
+                // Step 3 safety: NEVER release a WGC lease while a timed-out DX12 job is still reading it!
+                if (!all && (!drawDone || !vkProxyDone || !dx12Done)) break;
             }
             auto fn = std::move(wgcLeases.front().close);
             wgcLeases.pop_front();
@@ -1500,7 +1578,7 @@ struct ApexRenderer final : AsyncVk {
         if (includeProxy) {
             recordProxyInto(cmd, slotIdx, s, f, gfxFamily);
         } else if (s.compactNeedsCopyFromUma) {
-            ImageObj& dstCompact = (s.dx12ProducedProxy && s.compactHostImg.image) ? s.compactHostImg : s.compactImg;
+            ImageObj& dstCompact = (s.drawUsesDx12Compact && s.compactHostImg.image) ? s.compactHostImg : s.compactImg;
             VkImageMemoryBarrier2 preCopy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             preCopy.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
             preCopy.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -1629,7 +1707,7 @@ struct ApexRenderer final : AsyncVk {
             fdep.imageMemoryBarrierCount = 1; fdep.pImageMemoryBarriers = &fb;
             vkCmdPipelineBarrier2(cmd, &fdep);
 
-            VkImageView activeCmpView = (s.dx12ProducedProxy && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
+            VkImageView activeCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
             VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1719,7 +1797,7 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkImageView activeCmpView = (s.dx12ProducedProxy && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
+        VkImageView activeCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo dFov{foveaUbo.buf, 0, sizeof(foveated::GpuWarp)};
@@ -2659,13 +2737,16 @@ struct ApexRenderer final : AsyncVk {
                 }
                 inputProducer = hexen::vk_input::make_dx12_input_producer(
                     d3d12Dev.Get(), captureFenceD3D.Get(), compactW, compactH, effReadback);
+                if (inputProducer && cfg.dx12_test_delay_ms > 0) {
+                    inputProducer->set_test_delay_ms(cfg.dx12_test_delay_ms);
+                }
                 dx12InputActive = (cfg.dx12_input_mode == hexen::vk_input::Mode::On) && bool(inputProducer);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[vk-apex] DX12 input producer init failed (%s); continuing with Pure Vulkan proxy\n", e.what());
                 inputProducer.reset();
                 dx12InputActive = false;
                 dx12DisabledFatal.store(true, std::memory_order_release);
-                ++dx12Fallbacks;
+                dx12Fallbacks.fetch_add(1, std::memory_order_relaxed);
             }
         }
 #endif
@@ -2804,6 +2885,14 @@ struct ApexRenderer final : AsyncVk {
             obsCv.notify_all();
             obsThread.join();
         }
+        if (dx12ObsThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(dx12ObsMu);
+                dx12ObsQuit = true;
+            }
+            dx12ObsCv.notify_all();
+            dx12ObsThread.join();
+        }
         if (drawObsThread.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(drawObsMu);
@@ -2813,6 +2902,7 @@ struct ApexRenderer final : AsyncVk {
             drawObsThread.join();
         }
         if (obsWakeEvent) CloseHandle(obsWakeEvent);
+        if (dx12ObsWakeEvent) CloseHandle(dx12ObsWakeEvent);
         inputProducer.reset();
         if (dev) {
             vkDeviceWaitIdle(dev);
@@ -2885,6 +2975,7 @@ struct ApexRenderer final : AsyncVk {
 
     // AsyncVk interface
     bool beforeCapture() override {
+        pollDx12SlotsNonBlocking();
         if (dev) retireLeases(false, -1, SIZE_MAX, false);
         return true;
     }
@@ -2913,13 +3004,15 @@ struct ApexRenderer final : AsyncVk {
         // Retire oldest prior drawn lease(s) BEFORE pushing the new one so at least one WGC pool
         // buffer stays free for the next FrameArrived, while never retiring an undrawn active slot.
         retireLeases(false, -1, size_t(wgcCredits - 1u));
-        wgcLeases.push_back({si, s.proxyTicket, s.dx12Ticket, s.activeSrcImage, false, std::move(release)});
+        wgcLeases.push_back({si, s.proxyTicket, s.dx12InFlightTicket, s.activeSrcImage, false, std::move(release)});
         direct->peak = std::max(direct->peak, uint64_t(wgcLeases.size()));
     }
 
     void release_slot_lease(int slotIdx) override {
         if (!dev || slotIdx < 0 || slotIdx >= 3) return;
+        pollDx12SlotsNonBlocking();
         auto& s = slots[slotIdx];
+        bool allDx12Done = true;
         for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
             if (it->slot != slotIdx) {
                 ++it;
@@ -2933,31 +3026,65 @@ struct ApexRenderer final : AsyncVk {
                 harvestFillTimestamps();
                 fillSlot = -1;
             }
-            if (it->dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
-                hexen::vk_input::ProducedSlot ps{};
-                try { (void)inputProducer->wait(slotIdx, it->dx12Ticket, 200, ps); } catch (...) { tripDx12Cooldown(true); }
-            } else if (it->proxyTicket > 0) {
+            if (it->proxyTicket > 0) {
                 uint64_t pt = it->proxyTicket;
                 VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
                 (void)vkWaitSemaphores(dev, &wi, 2000000000ull);
+            }
+            bool dxDone = (it->dx12Ticket == 0) || !inputProducer || dx12DisabledFatal.load(std::memory_order_acquire);
+            if (!dxDone) {
+                hexen::vk_input::ProducedSlot ps{};
+                try {
+                    dxDone = inputProducer->wait(slotIdx, it->dx12Ticket,
+                                                 std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
+                    if (!dxDone) tripDx12Cooldown(false);
+                } catch (const hexen::vk_input::DeviceRemovedError&) {
+                    tripDx12Cooldown(true);
+                    dxDone = true;
+                } catch (...) {
+                    tripDx12Cooldown(false);
+                }
+            }
+            if (!dxDone) {
+                // Step 3 safety: do NOT release WGC lease while DX12 job is still reading it!
+                allDx12Done = false;
+                ++it;
+                continue;
             }
             auto fn = std::move(it->close);
             it = wgcLeases.erase(it);
             if (fn) fn();
             if (direct) ++direct->released;
         }
-        if (s.dx12ProducedProxy && s.dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
-            hexen::vk_input::ProducedSlot ps{};
-            try { (void)inputProducer->wait(slotIdx, s.dx12Ticket, 200, ps); } catch (...) { tripDx12Cooldown(true); }
-        } else if (s.proxyTicket > 0) {
+        if (s.proxyTicket > 0) {
             uint64_t pt = s.proxyTicket;
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
             (void)vkWaitSemaphores(dev, &wi, 500000000ull);
         }
+        if (s.dx12InFlightTicket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+            hexen::vk_input::ProducedSlot ps{};
+            bool dxDone = false;
+            try {
+                dxDone = inputProducer->wait(slotIdx, s.dx12InFlightTicket,
+                                             std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
+                if (!dxDone) tripDx12Cooldown(false);
+            } catch (const hexen::vk_input::DeviceRemovedError&) {
+                tripDx12Cooldown(true);
+                dxDone = true;
+            } catch (...) {
+                tripDx12Cooldown(false);
+            }
+            if (dxDone) {
+                s.dx12InFlightTicket = 0;
+            } else {
+                allDx12Done = false;
+            }
+        }
         s.proxyTicket = 0;
-        s.dx12Ticket = 0;
-        s.dx12ProducedProxy = false;
+        s.drawUsesDx12Compact = false;
+        s.dx12JobSubmitted = false;
         s.dx12HostPtr = nullptr;
+        if (allDx12Done) s.dx12InFlightTicket = 0;
         s.proxyRecorded = false;
         s.ionSlot = -1;
         s.ionToken = {};
@@ -2966,12 +3093,13 @@ struct ApexRenderer final : AsyncVk {
     uint64_t slot_proxy_ticket(int slotIdx) const override {
         if (slotIdx < 0 || slotIdx >= 3) return 0;
         const auto& s = slots[slotIdx];
-        if (s.dx12ProducedProxy) return s.dx12Ticket;
+        if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0) return s.dx12InFlightTicket;
         return s.proxyTicket;
     }
 
     void drain() override {
         if (inputProducer) inputProducer->drain();
+        for (int i = 0; i < 3; ++i) slots[i].dx12InFlightTicket = 0;
         if (!dev) return;
         vkDeviceWaitIdle(dev);
         retireLeases(true, -1);
@@ -2989,14 +3117,22 @@ struct ApexRenderer final : AsyncVk {
 
     int capture_masked(ID3D11Texture2D* tex, int cx, int cy, const ReferenceSlots*, const MakeGrid&, uint32_t in_use_mask) override {
         if (obsErr) std::rethrow_exception(obsErr);
+        pollDx12SlotsNonBlocking();
+        // Step 3 safety: never reuse a ring slot whose source texture or readback buffer is still
+        // referenced by an unfinished DX12 compute job or active DX12 observer! Because at most 1
+        // DX12 job can be in flight, at least 2 of the 3 ring slots remain free for Pure Vulkan.
+        uint32_t effMask = in_use_mask;
+        for (int i = 0; i < 3; ++i) {
+            if (slotHasUnfinishedDx12(i)) effMask |= (1u << uint32_t(i));
+        }
         int chosen = -1;
-        if (in_use_mask == 0u) {
+        if (effMask == 0u) {
             chosen = (curSlot + 1) % 3;
         } else {
             // Prefer an unmasked slot whose drawFence is already retired to avoid stalling.
             for (int off = 1; off <= 3; ++off) {
                 const int cand = (curSlot + off) % 3;
-                if (in_use_mask & (1u << uint32_t(cand))) continue;
+                if (effMask & (1u << uint32_t(cand))) continue;
                 if (chosen < 0) chosen = cand;
                 if (slots[cand].drawFence && vkGetFenceStatus(dev, slots[cand].drawFence) == VK_SUCCESS) {
                     chosen = cand;
@@ -3071,13 +3207,28 @@ struct ApexRenderer final : AsyncVk {
         // Specifically retire any remaining lease belonging to curSlot without disturbing other active slots.
         for (auto it = wgcLeases.begin(); it != wgcLeases.end(); ) {
             if (it->slot != curSlot) { ++it; continue; }
-            if (it->dx12Ticket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
-                hexen::vk_input::ProducedSlot ps{};
-                try { (void)inputProducer->wait(curSlot, it->dx12Ticket, 200, ps); } catch (...) { tripDx12Cooldown(true); }
-            } else if (it->proxyTicket > 0) {
+            if (it->proxyTicket > 0) {
                 uint64_t pt = it->proxyTicket;
                 VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &pt};
                 (void)vkWaitSemaphores(dev, &wi, 2000000000ull);
+            }
+            bool dxDone = (it->dx12Ticket == 0) || !inputProducer || dx12DisabledFatal.load(std::memory_order_acquire);
+            if (!dxDone) {
+                hexen::vk_input::ProducedSlot ps{};
+                try {
+                    dxDone = inputProducer->wait(curSlot, it->dx12Ticket,
+                                                 std::max<uint64_t>(250ull, cfg.dx12_stuck_timeout_ms), ps);
+                    if (!dxDone) tripDx12Cooldown(false);
+                } catch (const hexen::vk_input::DeviceRemovedError&) {
+                    tripDx12Cooldown(true);
+                    dxDone = true;
+                } catch (...) {
+                    tripDx12Cooldown(false);
+                }
+            }
+            if (!dxDone) {
+                // Step 3 safety: never release lease after a timed-out DX12 wait!
+                return -1;
             }
             auto fn = std::move(it->close);
             it = wgcLeases.erase(it);
@@ -3085,6 +3236,7 @@ struct ApexRenderer final : AsyncVk {
             if (direct) ++direct->released;
         }
         while (obsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
+        while (dx12ObsReadingSlot.load(std::memory_order_acquire) == curSlot) SwitchToThread();
         if (s.leaseRelease) { s.leaseRelease(); s.leaseRelease = nullptr; }
 
         // Direct zero-copy WGC import when available (eliminates 41.5 MiB Node-0 CopySubresourceRegion!),
@@ -3109,9 +3261,14 @@ struct ApexRenderer final : AsyncVk {
         if (direct) ++direct->frames;
 
         s.captureSeq = captureSeq;
+        s.frameSeq = ++captureFrameSeq;
         s.proxyRecorded = false;
-        s.dx12ProducedProxy = false;
-        s.dx12Ticket = 0;
+        s.proxyTicket = 0;
+        s.drawUsesDx12Compact = false;
+        s.dx12JobSubmitted = false;
+        s.dx12InFlightTicket = 0;
+        s.dx12SubmitWallMs = 0.0;
+        s.dx12StuckReported = false;
         s.dx12HostPtr = nullptr;
         s.compactNeedsCopyFromUma = false;
         s.ionSlot = armedIonSlot;
@@ -3120,13 +3277,13 @@ struct ApexRenderer final : AsyncVk {
         armedIonSlot = -1;
         armedIonToken = {};
 
-        // Step 4: Optional DX12 Async Compute (WDDM Node 1) input producer (--vk-dx12-input auto|on).
-        // Pure Vulkan path below runs completely unchanged when dx12InputActive is false (default)
-        // or when DX12 producer is in cooldown / failed (seamless per-frame fallback).
+        // Step 4 / r34 Step 3: Optional DX12 Async Compute (WDDM Node 1) input producer (--vk-dx12-input auto|on).
+        // Pure Vulkan path runs completely unchanged when dx12InputActive is false, during cooldown,
+        // or when 1 DX12 job is already in flight (busy -> non-blocking fallback to Vulkan!).
         if (dx12InputActive && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire) && s.activeD3d12Src) {
             const double nowSubmitMs = nowMs();
-            if (nowSubmitMs < dx12CooldownUntilMs) {
-                ++dx12CooldownSkips;
+            if (nowSubmitMs < dx12CooldownUntilMs.load(std::memory_order_acquire)) {
+                dx12CooldownSkips.fetch_add(1, std::memory_order_relaxed);
             } else {
                 ++dx12SubmitAttemptCount;
                 hexen::vk_input::FrameDesc fdesc{};
@@ -3150,17 +3307,24 @@ struct ApexRenderer final : AsyncVk {
                 bool submitted = false;
                 try {
                     if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
-                        throw std::runtime_error("[vk-dx12-input] injected DX12 device_lost on submit");
+                        throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on submit");
                     }
                     submitted = inputProducer->submit(curSlot, s.activeD3d12Src, fdesc, dxTicket, waitSkipped);
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[vk-apex] DX12 input submit fault (%s); falling back to Pure Vulkan\n", e.what());
+                } catch (const hexen::vk_input::DeviceRemovedError& e) {
+                    std::fprintf(stderr, "[vk-apex] DX12 device removed on submit (%s); disabling DX12 input\n", e.what());
                     tripDx12Cooldown(true);
+                    submitted = false;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[vk-apex] DX12 input submit error (%s); entering cooldown & using Pure Vulkan\n", e.what());
+                    tripDx12Cooldown(false);
                     submitted = false;
                 }
                 if (submitted) {
-                    s.dx12ProducedProxy = true;
-                    s.dx12Ticket = dxTicket;
+                    s.dx12JobSubmitted = true;
+                    s.dx12InFlightTicket = dxTicket;
+                    s.dx12SubmitWallMs = nowSubmitMs;
+                    s.dx12StuckReported = false;
+                    s.drawUsesDx12Compact = false;
                     s.proxyTicket = 0;
                     s.proxyRecorded = true;
                     s.proxySubmitWallMs = nowSubmitMs;
@@ -3309,15 +3473,19 @@ struct ApexRenderer final : AsyncVk {
     void* completed(int slotIdx) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
-        if (s.dx12ProducedProxy && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+        if (s.drawUsesDx12Compact && s.dx12HostPtr) return s.dx12HostPtr;
+        if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
             try {
-                if (!inputProducer->poll(slotIdx, s.dx12Ticket, ps)) return nullptr;
-                s.dx12HostPtr = ps.host_rgba16f;
-                return ps.host_rgba16f;
-            } catch (...) {
+                if (inputProducer->poll(slotIdx, s.dx12InFlightTicket, ps)) {
+                    s.dx12HostPtr = ps.host_rgba16f;
+                    s.dx12InFlightTicket = 0;
+                    return ps.host_rgba16f;
+                }
+            } catch (const hexen::vk_input::DeviceRemovedError&) {
                 tripDx12Cooldown(true);
-                return nullptr;
+            } catch (...) {
+                tripDx12Cooldown(false);
             }
         }
         if (!s.proxyTicket) return nullptr;
@@ -3333,40 +3501,46 @@ struct ApexRenderer final : AsyncVk {
     void* await_proxy(int slotIdx, uint64_t timeout_ms = 500) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
-        if (s.dx12ProducedProxy && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+        if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
             bool waitOk = false;
             bool fatalLoss = false;
-            // Sync mode can legitimately see 45-80 ms UE5 spikes on heavy 3D frames; allow up to
-            // 120 ms (bounded by caller timeout_ms) before falling back inline to Pure Vulkan!
+            // Sync mode needs the DX12 result before running Hexagon synchronously; keep its bounded
+            // limit (120 ms) while NEVER zeroing dx12InFlightTicket on timeout so leases stay safe!
             const uint64_t dxWaitMs = std::min<uint64_t>(
                 timeout_ms, std::max<uint64_t>(cfg.dx12_wait_timeout_ms * 3ull, 120ull));
             try {
                 if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
                     waitOk = false;
-                    ++dx12TimeoutsExtra;
+                    dx12TimeoutsExtra.fetch_add(1, std::memory_order_relaxed);
                 } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
-                    throw std::runtime_error("[vk-dx12-input] injected DX12 device_lost in Sync await_proxy");
+                    throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost in Sync await_proxy");
                 } else {
-                    waitOk = inputProducer->wait(slotIdx, s.dx12Ticket, dxWaitMs, ps) &&
+                    waitOk = inputProducer->wait(slotIdx, s.dx12InFlightTicket, dxWaitMs, ps) &&
                              ps.host_rgba16f != nullptr;
                 }
+            } catch (const hexen::vk_input::DeviceRemovedError& e) {
+                std::fprintf(stderr, "[vk-apex] Sync DX12 device removed (%s); disabling DX12 input\n", e.what());
+                waitOk = false;
+                fatalLoss = true;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[vk-apex] Sync DX12 input fault (%s); falling back inline to Pure Vulkan\n", e.what());
                 waitOk = false;
-                fatalLoss = true;
+                fatalLoss = false;
             }
             if (waitOk) {
                 if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
                     lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
                 }
+                s.drawUsesDx12Compact = true;
                 s.dx12HostPtr = ps.host_rgba16f;
+                s.dx12InFlightTicket = 0;
                 return ps.host_rgba16f;
             }
-            // Seamless inline Pure Vulkan fallback for THIS exact Sync frame — never return nullptr
-            // or throw into Vulkan fault recovery on a transient DX12 compute stall or device loss!
-            s.dx12ProducedProxy = false;
-            s.dx12Ticket = 0;
+            // Seamless inline Pure Vulkan fallback for THIS exact Sync frame; keep s.dx12InFlightTicket
+            // alive so WGC leases and slot reuse wait for the still-running DX12 job!
+            s.drawUsesDx12Compact = false;
+            s.dx12JobSubmitted = false;
             s.dx12HostPtr = nullptr;
             s.proxyRecorded = false;
             tripDx12Cooldown(fatalLoss);
@@ -3408,9 +3582,23 @@ struct ApexRenderer final : AsyncVk {
         hasPendingDraw = true;
     }
 
-    void armObserver(int slotIdx, uint64_t ticket, bool isDx12, uint64_t dxTicket,
-                     hexen::vk_ion::SlotToken ionTok, HANDLE wake, Pickup&& pickup) {
-        if (!wake || (!isDx12 && !ticket) || (isDx12 && !dxTicket)) return;
+    bool tryClaimDelivery(uint64_t frameSeq, const std::shared_ptr<std::atomic<bool>>& delivered) {
+        if (!delivered || delivered->exchange(true, std::memory_order_acq_rel)) return false;
+        uint64_t prev = latestDeliveredFrameSeq.load(std::memory_order_acquire);
+        while (frameSeq > prev) {
+            if (latestDeliveredFrameSeq.compare_exchange_weak(
+                    prev, frameSeq, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void armVkObserver(int slotIdx, uint64_t ticket, uint64_t frameSeq,
+                       hexen::vk_ion::SlotToken ionTok, HANDLE wake,
+                       std::shared_ptr<Pickup> pickup,
+                       std::shared_ptr<std::atomic<bool>> delivered) {
+        if (!wake || !ticket) return;
         if (!obsThread.joinable()) {
             DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &obsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
             obsThread = std::thread([this]() {
@@ -3419,10 +3607,10 @@ struct ApexRenderer final : AsyncVk {
                     for (;;) {
                         int slot = -1;
                         uint64_t vkTick = 0;
-                        bool isDx = false;
-                        uint64_t dxTick = 0;
+                        uint64_t fseq = 0;
                         hexen::vk_ion::SlotToken tok{};
-                        Pickup cb;
+                        std::shared_ptr<Pickup> cb;
+                        std::shared_ptr<std::atomic<bool>> del;
                         {
                             std::unique_lock<std::mutex> lk(obsMu);
                             obsCv.wait(lk, [&]() { return obsQuit || obsSeq > seenSeq; });
@@ -3430,32 +3618,16 @@ struct ApexRenderer final : AsyncVk {
                             seenSeq = obsSeq;
                             slot = obsSlot;
                             vkTick = obsRequested;
-                            isDx = obsIsDx12;
-                            dxTick = obsDx12Ticket;
+                            fseq = obsFrameSeq;
                             tok = obsIonToken;
                             cb = std::move(obsPickup);
+                            del = std::move(obsDelivered);
                         }
-                        void* proxyPtr = nullptr;
-                        if (isDx && inputProducer) {
-                            if (dx12DisabledFatal.load(std::memory_order_acquire)) continue;
-                            hexen::vk_input::ProducedSlot ps{};
-                            try {
-                                if (!inputProducer->wait(slot, dxTick, std::max<uint64_t>(cfg.dx12_wait_timeout_ms * 3ull, 150ull), ps)) continue;
-                            } catch (...) {
-                                dx12DisabledFatal.store(true, std::memory_order_release);
-                                continue;
-                            }
-                            proxyPtr = ps.host_rgba16f;
-                            if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
-                                lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
-                            }
-                        } else {
-                            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &vkTick};
-                            VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
-                            if (wr == VK_TIMEOUT) continue;
-                            vk_check(wr, "observer vkWaitSemaphores");
-                        }
-                        if (!isDx && !drawClock.valid() && slot >= 0 && slot < 3) {
+                        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &proxyDoneSem, &vkTick};
+                        VkResult wr = vkWaitSemaphores(dev, &wi, 250000000);
+                        if (wr == VK_TIMEOUT) continue;
+                        vk_check(wr, "observer vkWaitSemaphores");
+                        if (!drawClock.valid() && slot >= 0 && slot < 3) {
                             const double subMs = slots[slot].proxySubmitWallMs;
                             if (subMs > 0.0) {
                                 const double svc = nowMs() - subMs;
@@ -3464,15 +3636,11 @@ struct ApexRenderer final : AsyncVk {
                                 }
                             }
                         }
-                        if (cb && slot >= 0 && slot < 3) {
-                            obsReadingSlot.store(slot, std::memory_order_release);
-                            auto& sl = slots[slot];
-                            if (isDx && proxyPtr) {
-                                sl.dx12HostPtr = proxyPtr;
-                                pickedIonToken = {};
-                                pickedIonSlot.store(-1, std::memory_order_release);
-                                cb(proxyPtr);
-                            } else {
+                        if (slot >= 0 && slot < 3 && tryClaimDelivery(fseq, del)) {
+                            std::lock_guard<std::mutex> plk(pickupInvokeMu);
+                            if (cb && *cb) {
+                                obsReadingSlot.store(slot, std::memory_order_release);
+                                auto& sl = slots[slot];
                                 invalidateHostReads(sl.umaProxy);
                                 const int ionIdx = tok.valid() ? tok.slot : sl.ionSlot;
                                 if (ionIdx >= 0 && ionIdx < ionSlotCount) {
@@ -3480,13 +3648,13 @@ struct ApexRenderer final : AsyncVk {
                                 }
                                 pickedIonToken = tok;
                                 pickedIonSlot.store(ionIdx, std::memory_order_release);
-                                cb(sl.umaProxy.mapped);
+                                (*cb)(sl.umaProxy.mapped);
+                                pickedIonSlot.store(-1, std::memory_order_release);
+                                pickedIonToken = {};
+                                obsReadingSlot.store(-1, std::memory_order_release);
+                            } else if (obsWakeEvent) {
+                                SetEvent(obsWakeEvent);
                             }
-                            pickedIonSlot.store(-1, std::memory_order_release);
-                            pickedIonToken = {};
-                            obsReadingSlot.store(-1, std::memory_order_release);
-                        } else if (obsWakeEvent) {
-                            SetEvent(obsWakeEvent);
                         }
                     }
                 } catch (...) {
@@ -3501,18 +3669,103 @@ struct ApexRenderer final : AsyncVk {
             std::lock_guard<std::mutex> lk(obsMu);
             if (obsWakeEvent) ResetEvent(obsWakeEvent);
             obsSlot = slotIdx;
+            obsFrameSeq = frameSeq;
             obsIonToken = ionTok;
             obsPickup = std::move(pickup);
+            obsDelivered = std::move(delivered);
             obsRequested = ticket;
-            obsIsDx12 = isDx12;
-            obsDx12Ticket = dxTicket;
             ++obsSeq;
         }
         obsCv.notify_one();
     }
 
+    void armDx12Observer(int slotIdx, uint64_t dxTicket, uint64_t frameSeq,
+                         void* alreadyReadyPtr, HANDLE wake,
+                         std::shared_ptr<Pickup> pickup,
+                         std::shared_ptr<std::atomic<bool>> delivered) {
+        if (!wake || (!alreadyReadyPtr && !dxTicket)) return;
+        if (!dx12ObsThread.joinable()) {
+            DuplicateHandle(GetCurrentProcess(), wake, GetCurrentProcess(), &dx12ObsWakeEvent, EVENT_MODIFY_STATE, FALSE, 0);
+            dx12ObsThread = std::thread([this]() {
+                uint64_t seenSeq = 0;
+                for (;;) {
+                    int slot = -1;
+                    uint64_t dxTick = 0;
+                    uint64_t fseq = 0;
+                    void* readyPtr = nullptr;
+                    std::shared_ptr<Pickup> cb;
+                    std::shared_ptr<std::atomic<bool>> del;
+                    {
+                        std::unique_lock<std::mutex> lk(dx12ObsMu);
+                        dx12ObsCv.wait(lk, [&]() { return dx12ObsQuit || dx12ObsSeq > seenSeq; });
+                        if (dx12ObsQuit) return;
+                        seenSeq = dx12ObsSeq;
+                        slot = dx12ObsSlot;
+                        dxTick = dx12ObsTicket;
+                        fseq = dx12ObsFrameSeq;
+                        readyPtr = dx12ObsReadyPtr;
+                        cb = std::move(dx12ObsPickup);
+                        del = std::move(dx12ObsDelivered);
+                    }
+                    void* proxyPtr = readyPtr;
+                    if (!proxyPtr && inputProducer) {
+                        if (dx12DisabledFatal.load(std::memory_order_acquire)) continue;
+                        hexen::vk_input::ProducedSlot ps{};
+                        bool ok = false;
+                        try {
+                            ok = inputProducer->wait(slot, dxTick, cfg.dx12_stuck_timeout_ms, ps) &&
+                                 ps.host_rgba16f != nullptr;
+                        } catch (const hexen::vk_input::DeviceRemovedError&) {
+                            tripDx12Cooldown(true);
+                            continue;
+                        } catch (...) {
+                            tripDx12Cooldown(false);
+                            continue;
+                        }
+                        if (!ok) {
+                            // Job still unfinished after ~250 ms -> real failure -> 5 s cooldown!
+                            tripDx12Cooldown(false);
+                            continue;
+                        }
+                        proxyPtr = ps.host_rgba16f;
+                        if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
+                            lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
+                        }
+                    }
+                    if (proxyPtr && slot >= 0 && slot < 3 && tryClaimDelivery(fseq, del)) {
+                        std::lock_guard<std::mutex> plk(pickupInvokeMu);
+                        if (cb && *cb) {
+                            dx12ObsReadingSlot.store(slot, std::memory_order_release);
+                            auto& sl = slots[slot];
+                            sl.dx12HostPtr = proxyPtr;
+                            pickedIonToken = {};
+                            pickedIonSlot.store(-1, std::memory_order_release);
+                            (*cb)(proxyPtr);
+                            dx12ObsReadingSlot.store(-1, std::memory_order_release);
+                        } else if (dx12ObsWakeEvent) {
+                            SetEvent(dx12ObsWakeEvent);
+                        }
+                    }
+                }
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(dx12ObsMu);
+            if (dx12ObsWakeEvent) ResetEvent(dx12ObsWakeEvent);
+            dx12ObsSlot = slotIdx;
+            dx12ObsTicket = dxTicket;
+            dx12ObsFrameSeq = frameSeq;
+            dx12ObsReadyPtr = alreadyReadyPtr;
+            dx12ObsPickup = std::move(pickup);
+            dx12ObsDelivered = std::move(delivered);
+            ++dx12ObsSeq;
+        }
+        dx12ObsCv.notify_one();
+    }
+
     bool present(HANDLE wake, Pickup pickup, Select select, Pacing*, bool) override {
         if (!hasPendingDraw) return false;
+        pollDx12SlotsNonBlocking();
         if (injectFault && injectFault(3)) {
             hasPendingDraw = false;
             pendingDrawSlot = -1;
@@ -3524,11 +3777,6 @@ struct ApexRenderer final : AsyncVk {
         double thisPresentWaitMs = 0.0;
         double thisDx12WaitMs = 0.0;
         double thisAcquireMs = 0.0;
-
-        // Arm async observer thread for early NPU pickup while WSI acquires next swapchain image!
-        if (s.proxyRecorded && wake) {
-            armObserver(drawSlot, s.proxyTicket, s.dx12ProducedProxy, s.dx12Ticket, s.ionToken, wake, std::move(pickup));
-        }
 
         // Pace to previous REAL present if FIFO with depth > 0:
         //   depth=1 -> wait lastRealPresentId; depth=2 -> wait prevRealPresentId.
@@ -3587,31 +3835,49 @@ struct ApexRenderer final : AsyncVk {
             }
         }
 
-        // Step 3: Wait for the DX12 input producer BEFORE vkAcquireNextImageKHR with a short bounded
-        // limit (40 ms default). On timeout or DX12 device loss, fall back inline to the Pure Vulkan
-        // proxy for THIS exact frame with cooldown — never throwing into Vulkan fault recovery!
+        // r34 Step 3: At Async draw time, poll the DX12 job WITHOUT stalling (or bounded 2-4 ms if
+        // configured). If ready, use it. If late, draw builds the input in Vulkan (includeProxy),
+        // leaves the DX12 job running for the NPU, NEVER zeroes dx12InFlightTicket, and starts NO
+        // cooldown! (Sync frames already completed via await_proxy() -> drawUsesDx12Compact is true.)
         hexen::vk_input::ProducedSlot dx12Ps{};
         bool dx12Ready = false;
-        if (s.dx12ProducedProxy && inputProducer) {
+        bool dx12FaultTrippedHere = false;
+        if (s.dx12JobSubmitted && s.drawUsesDx12Compact && s.dx12HostPtr) {
+            dx12Ready = true;
+            dx12Ps.host_rgba16f = s.dx12HostPtr;
+        } else if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer) {
             bool waitOk = false;
+            bool isError = false;
             bool fatalLoss = false;
             const double tdx0 = nowMs();
             if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
                 try {
                     if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
                         waitOk = false;
-                        ++dx12TimeoutsExtra;
+                        isError = true;
+                        dx12TimeoutsExtra.fetch_add(1, std::memory_order_relaxed);
                     } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
-                        throw std::runtime_error("[vk-dx12-input] injected DX12 device_lost on wait");
+                        throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on draw poll");
+                    } else if (cfg.dx12_async_draw_wait_ms > 0) {
+                        waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, cfg.dx12_async_draw_wait_ms, dx12Ps) &&
+                                 dx12Ps.host_rgba16f != nullptr;
                     } else {
-                        waitOk = inputProducer->wait(drawSlot, s.dx12Ticket, cfg.dx12_wait_timeout_ms, dx12Ps) &&
+                        waitOk = inputProducer->poll(drawSlot, s.dx12InFlightTicket, dx12Ps) &&
                                  dx12Ps.host_rgba16f != nullptr;
                     }
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[vk-apex] DX12 input wait fault (%s); falling back inline to Pure Vulkan\n", e.what());
+                } catch (const hexen::vk_input::DeviceRemovedError& e) {
+                    std::fprintf(stderr, "[vk-apex] DX12 device removed on draw poll (%s); disabling DX12 input\n", e.what());
                     waitOk = false;
+                    isError = true;
                     fatalLoss = true;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[vk-apex] DX12 input poll fault (%s); falling back inline to Pure Vulkan\n", e.what());
+                    waitOk = false;
+                    isError = true;
+                    fatalLoss = false;
                 }
+            } else {
+                isError = true;
             }
             thisDx12WaitMs = std::max(0.0, nowMs() - tdx0);
             ++dx12WaitCalls;
@@ -3622,16 +3888,24 @@ struct ApexRenderer final : AsyncVk {
             lastPresentWaits.dx12_wait_ms = thisDx12WaitMs;
             if (waitOk) {
                 dx12Ready = true;
+                s.drawUsesDx12Compact = true;
                 if (dx12Ps.gpu_exec_ms > 0.0 && dx12Ps.gpu_exec_ms < 200.0) {
                     lastProxyGpuMs.store(dx12Ps.gpu_exec_ms, std::memory_order_relaxed);
                 }
                 s.dx12HostPtr = dx12Ps.host_rgba16f;
+                s.dx12InFlightTicket = 0;
             } else {
-                s.dx12ProducedProxy = false;
-                s.dx12Ticket = 0;
+                // Late DX12 job or fault: draw uses Vulkan includeProxy on s.compactImg.
+                // NEVER zero s.dx12InFlightTicket here so leases & slot reuse stay safe!
+                s.drawUsesDx12Compact = false;
                 s.dx12HostPtr = nullptr;
                 s.proxyRecorded = false;
-                tripDx12Cooldown(fatalLoss);
+                if (isError) {
+                    dx12FaultTrippedHere = true;
+                    tripDx12Cooldown(fatalLoss);
+                } else {
+                    dx12LateDrawFallbacks.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
 
@@ -3662,7 +3936,7 @@ struct ApexRenderer final : AsyncVk {
         s.uploadCpuMs = 0.0;
         bool hostGridsUpdated = false;
         bool dx12StepNeedUma = false;
-        if (dx12Ready && s.dx12ProducedProxy && dx12Ps.host_rgba16f) {
+        if (dx12Ready && s.drawUsesDx12Compact && dx12Ps.host_rgba16f) {
             const size_t compactBytes = size_t(compactW) * size_t(compactH) * 8u;
             const double tu0 = nowMs();
             ImageObj& dstCompact = s.compactHostImg.image ? s.compactHostImg : s.compactImg;
@@ -3730,7 +4004,7 @@ struct ApexRenderer final : AsyncVk {
             ++proxySeq;
             s.proxyTicket = proxySeq;
             if (direct) ++direct->proxyPiggybacked;
-        } else if (!s.dx12ProducedProxy && s.proxyTicket > 0) {
+        } else if (!s.drawUsesDx12Compact && s.proxyTicket > 0) {
             waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0};
         }
@@ -3828,15 +4102,30 @@ struct ApexRenderer final : AsyncVk {
         for (auto& lease : wgcLeases) {
             if (lease.slot == drawSlot) {
                 lease.drawSubmitted = true;
-                lease.proxyTicket = s.proxyTicket;
-                lease.dx12Ticket = s.dx12Ticket;
+                if (s.proxyTicket > 0) lease.proxyTicket = s.proxyTicket;
+                if (s.dx12InFlightTicket > 0) lease.dx12Ticket = s.dx12InFlightTicket;
             }
         }
 
-        // In Full-GMEM single-submit mode (--vk-piggyback-proxy), proxyDoneSem is signaled by drawCmd:
-        // arm the observer right after submit so Hexagon V81 picks up the proxy + ION lift immediately!
-        if (includeProxy && wake) {
-            armObserver(drawSlot, s.proxyTicket, false, 0, s.ionToken, wake, std::move(pickup));
+        // Step 3 single-delivery observer arming (zero moved-from pickup, zero head-of-line blocking):
+        //   - DX12 already finished before draw -> deliver immediately on dx12ObsThread (1x).
+        //   - Late DX12 job + Vulkan includeProxy -> arm BOTH dx12ObsThread (250 ms stuck limit)
+        //     and Vulkan obsThread sharing one atomic delivery flag so whichever finishes first
+        //     delivers exactly once without stalling newer Pure Vulkan frames!
+        //   - Pure Vulkan (or DX12 fault fallback) -> arm Vulkan obsThread on s.proxyTicket.
+        if (wake) {
+            auto sharedPickup = std::make_shared<Pickup>(std::move(pickup));
+            auto delivered = std::make_shared<std::atomic<bool>>(false);
+            if (dx12Ready && s.dx12HostPtr) {
+                armDx12Observer(drawSlot, 0, s.frameSeq, s.dx12HostPtr, wake, sharedPickup, delivered);
+            } else if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && !dx12FaultTrippedHere && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+                armDx12Observer(drawSlot, s.dx12InFlightTicket, s.frameSeq, nullptr, wake, sharedPickup, delivered);
+                if (s.proxyTicket > 0) {
+                    armVkObserver(drawSlot, s.proxyTicket, s.frameSeq, s.ionToken, wake, sharedPickup, delivered);
+                }
+            } else if (s.proxyTicket > 0) {
+                armVkObserver(drawSlot, s.proxyTicket, s.frameSeq, s.ionToken, wake, sharedPickup, delivered);
+            }
         }
 
         ++presentId;
@@ -4182,7 +4471,7 @@ struct ApexRenderer final : AsyncVk {
         VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkImageView activeCmpView = (s.dx12ProducedProxy && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
+        VkImageView activeCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo dUbo{fillUbo.buf, 0, sizeof(WarpFill)};
@@ -4413,9 +4702,10 @@ struct ApexRenderer final : AsyncVk {
 
     hexen::vk_input::Stats dx12_input_stats() const override {
         hexen::vk_input::Stats st = inputProducer ? inputProducer->stats() : hexen::vk_input::Stats{};
-        st.timeouts += dx12TimeoutsExtra;
-        st.fallbacks += dx12Fallbacks;
-        st.cooldown_skips += dx12CooldownSkips;
+        st.timeouts += dx12TimeoutsExtra.load(std::memory_order_relaxed);
+        st.fallbacks += dx12Fallbacks.load(std::memory_order_relaxed);
+        st.cooldown_skips += dx12CooldownSkips.load(std::memory_order_relaxed);
+        st.late_draw_fallbacks += dx12LateDrawFallbacks.load(std::memory_order_relaxed);
         st.auto_on_transitions = autoOnTransitions;
         st.auto_off_transitions = autoOffTransitions;
         return st;

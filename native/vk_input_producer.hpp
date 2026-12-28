@@ -5,9 +5,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include "foveated_nr.hpp"
 
 namespace hexen::vk_input {
+
+// Thrown ONLY on true DX12 device removal / hang / reset (permanent session disable).
+// Any other std::runtime_error from InputProducer triggers a temporary cooldown instead.
+class DeviceRemovedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 enum class Mode : int {
     Off = 0,  // Pure Vulkan compute proxy (default; always used on Android/Linux)
@@ -83,6 +91,8 @@ struct Stats {
     uint64_t timeouts = 0;
     uint64_t fallbacks = 0;
     uint64_t cooldown_skips = 0;
+    uint64_t busy_skips = 0;
+    uint64_t late_draw_fallbacks = 0;
     uint64_t service_samples = 0;
     uint64_t auto_on_transitions = 0;
     uint64_t auto_off_transitions = 0;
@@ -111,6 +121,12 @@ public:
 
     // Wait for all in-flight producer work to finish before releasing resources or destroying.
     virtual void drain() noexcept = 0;
+
+    // Non-blocking job lifetime queries (Step 3: 1 unfinished job cap & safe lease retirement).
+    virtual bool has_unfinished_job() const { return false; }
+    virtual bool is_ticket_done(uint64_t /*ticket*/) const { return true; }
+    // Test-only artificial GPU completion delay (0 in production).
+    virtual void set_test_delay_ms(uint64_t /*delay_ms*/) {}
 
     virtual ReadbackPath readback_path() const = 0;
     virtual Stats stats() const = 0;

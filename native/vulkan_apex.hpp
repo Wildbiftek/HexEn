@@ -92,10 +92,13 @@ struct Config {
     hexen::vk_input::Mode dx12_input_mode = hexen::vk_input::Mode::Off; // Step 4: DX12 compute proxy -> Vulkan draw (off by default)
     hexen::vk_input::ReadbackPath dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
     bool dx12_skip_capture_wait = true;
-    uint64_t dx12_wait_timeout_ms = 40;   // Bounded wait BEFORE vkAcquireNextImageKHR (falls back inline on timeout)
-    double dx12_cooldown_ms = 5000.0;     // Cooldown on timeout / submit error before retrying DX12 producer
+    uint64_t dx12_wait_timeout_ms = 40;    // Sync base bound (scaled to >=120 ms in Sync await_proxy)
+    uint64_t dx12_async_draw_wait_ms = 0;  // Step 3: Async draw polls non-blockingly (0 ms; optional 2-4 ms tuning)
+    uint64_t dx12_stuck_timeout_ms = 250;  // Step 3: Job unfinished after ~250 ms trips 5 s cooldown
+    double dx12_cooldown_ms = 5000.0;      // Cooldown on real failure / stuck job before retrying DX12 producer
     hexen::vk_input::FaultInject dx12_fault_inject = hexen::vk_input::FaultInject::None;
     uint32_t dx12_fault_after_frames = 8;
+    uint64_t dx12_test_delay_ms = 0;       // Test-only GPU completion delay on DX12 compute queue (0 in production)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).

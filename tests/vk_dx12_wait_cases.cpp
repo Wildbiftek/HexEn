@@ -110,7 +110,8 @@ int main() {
         };
 
         auto prod = hexen::vk_input::make_dx12_input_producer(
-            d3d12Dev.Get(), capFence11.Get(), 32, 32, hexen::vk_input::ReadbackPath::CopyReadback);
+            d3d12Dev.Get(), capFence11.Get(), 32, 32, hexen::vk_input::ReadbackPath::CopyReadback,
+            /*singleInFlight=*/false);
         auto srcTex = make_test_src(d3d12Dev.Get(), 64, 64);
 
         // --- CASE A: 90 ms job, 40 ms limit, no watcher -> late (< 70 ms), +1 timeout ---

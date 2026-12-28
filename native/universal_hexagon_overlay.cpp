@@ -8456,6 +8456,8 @@ struct SessionTelemetry {
                 {"timeouts", vk_dx12_input_stats.timeouts},
                 {"fallbacks", vk_dx12_input_stats.fallbacks},
                 {"cooldown_skips", vk_dx12_input_stats.cooldown_skips},
+                {"busy_skips", vk_dx12_input_stats.busy_skips},
+                {"late_draw_fallbacks", vk_dx12_input_stats.late_draw_fallbacks},
                 {"service_samples", vk_dx12_input_stats.service_samples},
                 {"auto_on_transitions", vk_dx12_input_stats.auto_on_transitions},
                 {"auto_off_transitions", vk_dx12_input_stats.auto_off_transitions},
