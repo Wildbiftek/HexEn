@@ -220,9 +220,12 @@ void paint_dashboard(HDC screen) {
         }
     } else if (p.sampling && tel.foveated_preset < int(presets_.size()))
         g1 = presets_[tel.foveated_preset].grid;
+    const bool super_fov = p.sampling && !p.pair && tel.foveated_preset == pi &&
+                           focus.single == foveated::Single::Super640;
     auto dims = [](auto g) { return std::to_string(g.w) + " × " + std::to_string(g.h); };
     const std::string grids =
-        valid ? std::to_string(g1.w) + (p.pair ? " → " + std::to_string(g2.w) : "") : "Waiting";
+        valid ? (super_fov ? "640+ (800 eff)" : std::to_string(g1.w) + (p.pair ? " → " + std::to_string(g2.w) : ""))
+              : "Waiting";
     const std::string mode = sync ? "Sync" : "Async", rate = hexen::update_label(p.effective());
     const std::string out = hooks_.active_output ? hooks_.active_output() : "Waiting";
     int split = hooks_.get_split ? hooks_.get_split() : 0;
@@ -838,10 +841,10 @@ void paint_dashboard(HDC screen) {
                     {
                         label(414, y, 80, 30, "1× Sync", 0, sync && !p.pair ? white : muted);
                         box(495, y, 272, 30, left, subtle, 8);
-                        const char* slbls[] = {"Step", "384", "320"};
-                        const char* shids[] = {"1x Step", "1x 384", "1x 320"};
-                        for (int i = 0; i < 3; ++i) {
-                            const int px = 497 + i * 90, pw = 88;
+                        const char* slbls[] = {"Step", "384", "320", "640+"};
+                        const char* shids[] = {"1x Step", "1x 384", "1x 320", "1x 640+"};
+                        for (int i = 0; i < 4; ++i) {
+                            const int px = 497 + i * 67, pw = 65;
                             const bool sel = int(focus.single) == i;
                             const bool hot = hit(px, y + 2, pw, 26, shids[i], K::SingleMode, i);
                             if (sel || hot)
@@ -948,15 +951,16 @@ void paint_dashboard(HDC screen) {
                         fhint = "Select a real-time 1× or 2× preset to enable foveation.";
                     } else if (!focus.enabled) {
                         fstat = "Uniform sampling  ·  Foveated NR off";
-                        fhint = sync ? "Toggle on for Sync 1× (Step/384/320) or 2× modes."
+                        fhint = sync ? "Toggle on for Sync 1× (Step/384/320/640+) or 2× modes."
                                      : "Toggle on with a 2× preset & 2× Pass 1 mode in Async.";
                     } else if (p.sampling && p.pair && !tel.pair_grids.empty()) {
                         fstat = "Active  ·  " + tel.pair_grids + "   (Center " + tel.pair_center + ")";
                         fhint = "Pass 1 foveated · Right-click any slider to reset.";
                     } else if (p.sampling) {
-                        fstat = "Active  ·  " + grids +
+                        fstat = "Active  ·  " + (super_fov ? std::string("640+") : grids) +
                                 (tel.protected_center.empty() ? "" : "   (Center " + tel.protected_center + ")");
                         fhint = focus.preview ? "Showing packed input · Snapshots stay clean."
+                              : super_fov     ? "Native 640 filter · 1.25× (+56%) effective center density."
                                               : "Center protected at full density · Edges accelerated.";
                     } else if (!sync && !p.pair) {
                         fstat = "Waiting for 2× preset (Async)";
@@ -967,6 +971,9 @@ void paint_dashboard(HDC screen) {
                     } else if (p.pair && focus.pair == foveated::Pair::Dense && (focus.width > 65 || focus.height > 65)) {
                         fstat = "Dense paused  ·  Center > 65%";
                         fhint = "Reduce Center width and height to 65% or less.";
+                    } else if (sync && !p.pair && focus.single == foveated::Single::Super640) {
+                        fstat = "Uniform  ·  640+ requires 1× 640 preset";
+                        fhint = "Choose 1× 640 in Sync for 800×450 effective center density.";
                     } else {
                         fstat = "Uniform  ·  No smaller compatible grid";
                         fhint = "Choose 448, 512, or 640 (or enable Effect) to check grid.";

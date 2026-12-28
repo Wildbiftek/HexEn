@@ -876,8 +876,8 @@ private:
             add(BtnKind::PairMode,"1x only",163,103);
             add(BtnKind::ResetFocus,"Reset center and views",272,100);
             y+=32;
-            const char* singles[]={"1x Step","1x 384","1x 320"};
-            for(int i=0;i<3;++i) add(BtnKind::SingleMode,singles[i],93+95*i,89,i,25);
+            const char* singles[]={"1x Step","1x 384","1x 320","1x 640+"};
+            for(int i=0;i<4;++i) add(BtnKind::SingleMode,singles[i],93+285*i/4,285*(i+1)/4-285*i/4-6,i,25);
             y+=29;
             const char* modes[]={"Step","Balanced","Dense","Step","Mixed","Fast"};
             for (int row=0;row<2;++row) {
@@ -1079,7 +1079,8 @@ private:
         if (hover_idx_<0 || hover_idx_>=int(buttons_.size())) return {};
         const auto& b=buttons_[hover_idx_];
         if (b.kind==BtnKind::SingleMode)
-            return b.param ? L"Sync 1x 448 or 512   /   limits center to protect edges" :
+            return b.param==int(foveated::Single::Super640) ? L"Sync 1x 640   /   800x450 effective center on native 640 filter" :
+                   b.param ? L"Sync 1x 448 or 512   /   limits center to protect edges" :
                              L"Sync 1x   /   use the next smaller compatible grid";
         if (b.kind==BtnKind::ResetFocus) return L"Reset center and views, keeping grid choices";
         if (b.kind!=BtnKind::PairMode) return {};
@@ -1642,8 +1643,11 @@ private:
             active_short=tel.pair_grids+" FOV";
         } else if (focused) {
             const auto& work=presets_[tel.foveated_preset];
-            active_lbl=active_short+"  /  "+work.res_label+(focus.preview ? "    Input" : "  Foveated");
-            active_short=work.short_label+" FOV";
+            const bool super_res = (tel.foveated_preset == cur_p);
+            active_lbl = super_res
+                ? (active_short + "  /  800x450 eff" + (focus.preview ? "    Input" : "  Foveated"))
+                : (active_short + "  /  " + work.res_label + (focus.preview ? "    Input" : "  Foveated"));
+            active_short = super_res ? (work.short_label + "+ FOV") : (work.short_label + " FOV");
         }
         for (auto pos=active_lbl.find('>');pos!=std::string::npos;pos=active_lbl.find('>',pos+1))
             active_lbl.replace(pos,1," \xe2\x86\x92 ");
@@ -2363,6 +2367,8 @@ private:
                 active_is_2x && focus.pair==foveated::Pair::Dense && (focus.width>65 || focus.height>65) ?
                     L"Dense paused   /   reduce both axes to 65% or less" :
                 !is_on && !lens_.shown() ? L"Enable Effect or Lens to check the working grid" :
+                !focused && !active_is_2x && focus.single==foveated::Single::Super640 ?
+                    L"Uniform   /   choose 1x 640 in Sync for 800x450 effective center" :
                 !focused && !active_is_2x && focus.single!=foveated::Single::Step ?
                     L"Uniform   /   choose 448 or 512 with the target installed" :
                 !focused ? L"Uniform   /   no compatible smaller grid for this mode" :

@@ -1186,6 +1186,10 @@ int wmain(int argc,wchar_t** argv) {
             t=previous;
             click("1x 384");
             assert(focus.single==foveated::Single::Grid384);
+            click("1x 640+");
+            assert(focus.single==foveated::Single::Super640);
+            auto cfg800=overlay_extras::foveation_json(focus);
+            assert(cfg800["single"]=="800" && overlay_extras::read_foveation({{"foveation",cfg800}}).single==foveated::Single::Super640);
             click("1x Step");
         }
         if (std::string(name)=="Tools") {
@@ -1480,6 +1484,8 @@ int wmain(int argc,wchar_t** argv) {
     click("Foveation");
     render("DashQualityFoveation");
     click("Foveated NR"); assert(live_focus.enabled);
+    click("1x 384"); assert(live_focus.single == foveated::Single::Grid384);
+    click("1x 640+"); assert(live_focus.single == foveated::Single::Super640);
     click("1x 384"); assert(live_focus.single == foveated::Single::Grid384);
     click("Reset center and views");
     assert(live_focus.single == foveated::Single::Grid384 && live_focus.enabled);

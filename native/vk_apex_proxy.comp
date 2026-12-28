@@ -169,7 +169,12 @@ void main() {
                 //   when it exceeds maxBoxFilterBlockSize.
                 vec2 spanMin = subgroupMin(span);
                 vec2 spanMax = subgroupMax(span);
-                if (all(lessThan(spanMax - spanMin, vec2(0.5)))) {
+                if (any(lessThan(spanMin, vec2(2.45)))) {
+                    // Adreno OpImageBoxFilterQCOM shows ~0.4 px quantization bias on small
+                    // fractional footprints (< 2.45 px, e.g. 1x 640+ at 720p/1080p); exact
+                    // paired-bilinear sampling takes 1-4 taps and matches the CPU reference.
+                    s = sampleBoxExact(a, b);
+                } else if (all(lessThan(spanMax - spanMin, vec2(0.5)))) {
                     vec2 uSpan = 0.5 * (spanMin + spanMax);
                     ivec2 uSplits = max(ivec2(1), ivec2(ceil(uSpan / maxBox)));
                     vec2 uBox = max(uSpan / vec2(uSplits), vec2(1.0));

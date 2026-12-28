@@ -1,5 +1,6 @@
 #include "foveated_nr.hpp"
 #include <cassert>
+#include <string>
 
 struct Preset { int pass1_idx; bool is_2x=false,is_tile_ref=false; int pass2_idx=-1; };
 struct TestGrid {
@@ -40,6 +41,14 @@ int main() {
     assert(protected_span(60,512,320)==40 && protected_span(60,461,320)==51);
     assert(protected_span(60,288,192)==46 && protected_span(20,288,192)==20);
     assert(s.width==60 && s.height==60);
+    // Super640: native 640x360 filter with effective 800x450 center (1.25x = +56% center pixels).
+    s.single=Single::Super640;
+    assert(std::string(name(Single::Super640))=="800");
+    assert(resolve_at(2)==2 && l.x.reference==720 && l.y.reference==450 && l.x.work==640 && l.y.work==360);
+    assert(resolve_at(2,false)==-1 && resolve_at(2,true,2)==-1); // Sync 1x only
+    for (int i:{0,1,3,4,5,6}) assert(resolve_at(i)==-1);       // 1x 640 only
+    assert(resolve(presets,engines,2,true,1,1920,1080,s,l)==2 && l.x.reference==800 && l.y.reference==450 && l.x.work==640 && l.y.work==360);
+    assert(resolve(presets,engines,2,true,1,3440,1440,s,l)==2 && l.x.reference==800 && l.x.work==640 && l.y.work==l.y.reference);
     s=original;
     presets[0].is_2x=true;
     assert(resolve_at(2)==-1); // No 640 to 448 jump.
@@ -164,6 +173,13 @@ int main() {
         };
         check(l.x,w,g[i-1].w);
         check(l.y,h,g[i-1].h);
+        if (i==4) {
+            s.single=Single::Super640;
+            const int best=resolve(presets,engines,2,true,1,w,h,s,l);
+            assert(best==2 && l.x.work<=640 && l.y.work<=360 && (l.x.reference>640 || l.y.reference>360));
+            check(l.x,w,640);
+            check(l.y,h,360);
+        }
         if (i==2 || i==3) for (int target:{0,1}) {
             s.single=target ? Single::Grid384 : Single::Grid320;
             const int best=resolve(presets,engines,i==2 ? 4 : 0,true,1,w,h,s,l);

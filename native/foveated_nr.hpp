@@ -9,8 +9,8 @@
 namespace foveated {
 
 // The pair policy is a separate opt-in. Existing 1x profiles stay uniform on 2x.
-enum class Single : uint8_t { Step, Grid384, Grid320 };
-inline constexpr const char* single_names[] = {"step","384","320"};
+enum class Single : uint8_t { Step, Grid384, Grid320, Super640 };
+inline constexpr const char* single_names[] = {"step","384","320","800"};
 inline const char* name(Single s) { return single_names[static_cast<unsigned>(s)]; }
 enum class Pair : uint8_t { Off, First, Balanced, Dense, Both, Mixed, Fast };
 inline constexpr const char* policies[] = {"off","first","balanced","dense","both","mixed","fast"};
@@ -214,6 +214,13 @@ int resolve(const Presets& presets,const Engines& engines,int selected,bool sync
     if (ref.is_tile_ref || ref.is_2x) return -1;
     auto size=[&](int i){return Grid{engines[i]->grid_w(),engines[i]->grid_h()};};
     const Grid large=size(ref.pass1_idx);
+    if (s.single == Single::Super640) {
+        // Super-foveated native 640x360 filter: targets an effective 800x450 center
+        // (exact 5:4 = 1.25x center magnification, +56% center pixel density; on 16:10
+        // 2880x1800 reclaims all 640x360 columns for a 720x450 effective center).
+        if (large.w != 640 || large.h != 360) return -1;
+        return layout.build(w, h, 800, 450, large.w, large.h, s, false, false) ? selected : -1;
+    }
     const bool fixed=s.single!=Single::Step;
     int best=-1;
     if (fixed) {

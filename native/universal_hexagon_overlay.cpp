@@ -1872,7 +1872,15 @@ struct AnyStudentEngine {
         auto span=[](const foveated::Axis& a) {
             return std::to_string(std::lround(100*(a.right-a.left)/a.reference))+"%";
         };
-        return span(focus_plan.first.map.x)+" x "+span(focus_plan.first.map.y);
+        std::string out = span(focus_plan.first.map.x)+" x "+span(focus_plan.first.map.y);
+        if (focus_plan.first.graph >= 0 && focus_plan.first.graph < int(unified_engines.size())) {
+            const auto& eng = *unified_engines[size_t(focus_plan.first.graph)];
+            if (focus_plan.first.map.x.reference > eng.grid_w() || focus_plan.first.map.y.reference > eng.grid_h()) {
+                out += " (" + std::to_string(focus_plan.first.map.x.reference) + "x" +
+                       std::to_string(focus_plan.first.map.y.reference) + " eff)";
+            }
+        }
+        return out;
     }
 
     const unified_panel::LadderPreset& working(int idx) const {
@@ -9476,11 +9484,15 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
     };
     const int p384 = find_preset("1x_384");
     const int p512 = find_preset("1x_512");
+    const int p640 = find_preset("1x_640");
 
     auto run_case = [&](const char* name, int req_pidx, bool hdr, bool foveate,
-                        bool foveate_area = false, uint32_t override_max_box = 0) -> Json {
+                        bool foveate_area = false, uint32_t override_max_box = 0,
+                        foveated::Single single_mode = foveated::Single::Step) -> Json {
         model.engine.configure(W, H);
-        foveated::Settings fs_cfg = foveate ? foveated::Settings(true, 60, 60, 0, 0) : foveated::Settings{};
+        foveated::Settings fs_cfg = foveate
+            ? foveated::Settings(true, 60, 60, 0, 0, 0, 0, foveated::Pair::Off, single_mode)
+            : foveated::Settings{};
         model.engine.set_foveation(req_pidx, true, 1, fs_cfg);
         const int eff_pidx = (model.engine.foveated_preset >= 0) ? model.engine.foveated_preset : req_pidx;
         const auto& pr = model.engine.working(eff_pidx);
@@ -9703,6 +9715,10 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
     cases.push_back(run_case("hdr_foveated_512_to_384", p512, true, true, false));
     cases.push_back(run_case("hdr_foveated_area_512_to_384", p512, true, true, true));
     cases.push_back(run_case("hdr_foveated_area_split4", p512, true, true, true, 4u));
+    if (p640 >= 0 && model.hex.unified_presets[size_t(p640)].id == "1x_640") {
+        cases.push_back(run_case("hdr_foveated_640_to_800", p640, true, true, false, 0u, foveated::Single::Super640));
+        cases.push_back(run_case("hdr_foveated_area_640_to_800", p640, true, true, true, 0u, foveated::Single::Super640));
+    }
 
     // Step 5 verification: 6-frame multi-slot overlapped Vulkan Sync + ticketed ION ring
     // (captures next frame on idle Vulkan slot + free ION slot while current frame executes on HTP).
@@ -24199,6 +24215,8 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             !press("Foveated NR") || !focus.enabled ||
             !press("1x 384") || focus.single!=foveated::Single::Grid384 ||
             !press("1x 320") || focus.single!=foveated::Single::Grid320 ||
+            !press("1x 640+") || focus.single!=foveated::Single::Super640 ||
+            !press("1x 320") || focus.single!=foveated::Single::Grid320 ||
             !press("Balanced") || focus.pair!=foveated::Pair::Balanced ||
             !press("Local motion") || !motion_flag || !press("Mixed") ||
             focus.pair!=foveated::Pair::Balanced || !press("Sync") ||
@@ -26053,11 +26071,14 @@ int wmain(int argc, wchar_t** argv) {
                 } else if (fm == "320") {
                     cli_focus.enabled = true;
                     cli_focus.single = foveated::Single::Grid320;
+                } else if (fm == "800" || fm == "640+") {
+                    cli_focus.enabled = true;
+                    cli_focus.single = foveated::Single::Super640;
                 } else {
                     const auto* end = std::end(foveated::policies);
                     const auto* mode = std::find(std::begin(foveated::policies), end, fm);
                     if (mode == end || fm == "off") {
-                        throw std::runtime_error("Invalid --foveate (use off, step, 384, 320, first, balanced, dense, both, mixed, or fast)");
+                        throw std::runtime_error("Invalid --foveate (use off, step, 384, 320, 800, 640+, first, balanced, dense, both, mixed, or fast)");
                     }
                     cli_focus.enabled = true;
                     cli_focus.pair = static_cast<foveated::Pair>(mode - std::begin(foveated::policies));
