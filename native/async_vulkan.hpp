@@ -45,6 +45,7 @@ struct AsyncVk {
         bool dx12SkipCaptureWait = true;
         hexen::vk_input::FaultInject dx12FaultInject = hexen::vk_input::FaultInject::None;
         uint32_t dx12FaultAfterFrames = 8;
+        uint64_t dx12AsyncDrawWaitMs = 4;
         int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
         bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
     } trial;

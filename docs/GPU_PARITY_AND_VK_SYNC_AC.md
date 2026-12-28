@@ -59,7 +59,30 @@ Published with matching `(mode, preset)` A/A noise floors applied (`36/36 VALID`
 | Sync `1x_384` `auto` | `25.43` | `17.9` | `99.4` | `57.4` | `25.94` | `25.50` | `1.937` | `2.67 / 5.83` | `1 / 0` | `0.007` | `0.050` |
 | Sync `1x_384` `on` | `26.46` | `17.9` | `101.6` | `55.1` | `27.00` | `26.53` | `1.873` | `2.67 / 5.83` | `0 / 0` | `0.007` | `0.054` |
 
-*(Note: in Async `auto`/`on`, `present_wait_p95` jumped from `0.003 ms` in `off` to `28.29–30.07 ms` across blocks 2–6 while Sync remained `0.007 ms`; r34 Step 1a adds per-frame `dx12_wait_ms` vs `present_wait_ms` vs `acquire_ms` logging and gap correlation to separate CPU DX12 wait stalls from depth-2 FIFO pacing.)*
+*(Note: in Async `auto`/`on`, `present_wait_p95` jumped from `0.003 ms` in `off` to `28.29–30.07 ms` across blocks 2–6 while Sync remained `0.007 ms`; r34 Step 1a added per-frame `dx12_wait_ms` vs `present_wait_ms` vs `acquire_ms` logging and gap correlation, and Step 7a below resolves the exact cause.)*
+
+### r34 6-Block Interleaved Live AC Validation (`Step 7a`, `docs/benchmarks/r34_live_ac_summary.json`)
+
+Target: *Clair Obscur: Expedition 33* (`2880×1800` Borderless HDR-FP16, `120 Hz`, `AC=1`, `fifo_wait2`, warm SoC `~49–54 W`). Calibrated against same-session 6-block A/A noise floors (`SDC95`: **Async `1x_640`** — `fresh 2.85/s`, `age50 2.75 ms`, `age95 9.59 ms`, `cAge50 4.54 ms`, `cAge95 18.52 ms`, `ptd95 13.84 ms`, `gap95 12.93 ms`, `PM FPS 2.05`, `game_fps 1.88`, `J/disp 0.145`, `pw95 27.59 ms`; **Sync `1x_384`** — `fresh 1.22/s`, `age50 0.55 ms`, `age95 2.72 ms`, `cAge50 1.78 ms`, `cAge95 8.47 ms`, `ptd95 5.91 ms`, `gap95 3.68 ms`, `PM FPS 1.19`, `game_fps 1.13`, `J/disp 0.090`). All `90/90` arms across Runs 1–3 (`60` + `12` + `18`) were **VALID** with `0` Vulkan faults, `0` DX12 timeouts, and `0` cooldown fallbacks.
+
+- **Root Cause of r33 Async `gap95` Regression (Step 1a Hypothesis Disproven):** Even with a `0 ms` non-blocking poll (`dx12_wait_max <= 0.11 ms`, `0` waits `> 5 ms`), `92.5%` (`672–704 / 727–749`) of Async frames fell back to `includeProxy` on `gfxQueue` concurrently with DX12 compute, pushing DX12 `service_p95` from `4.09 → 32.79 ms` and triggering `vkWaitForPresent2KHR` stalls on `225/227` (`99.1%`) long-gap frames (`gap95 52.15 → 69.19 ms`, `+16.68 ms` REGRESSED).
+- **4 ms Bounded Async Draw Wait (`--vk-dx12-async-wait 4`, default):** A 3-block live sweep (`off / w0 / w4 / w8`) and 6-block × 30 s confirmation (`18/18 VALID`) showed `4 ms` achieves a **`99.0%` DX12 hit rate** (`3–10` late fallbacks per `666–754` frames, `0` timeouts, `0` cooldowns, `dx12_wait_max 4.44–6.40 ms`), drops `present_wait_p95` back to `0.004–0.006 ms` on `4/6` blocks, restores the full latency win (`age95 −36.6 ms`, `cAge95 −39.1 ms`), and eliminates the `gap95` regression (`60.62 → 59.45 ms`, `+1.44 ms` within A/A noise) with **`0` primary or display-confirmed regressions**.
+
+| Arm (`Clair Obscur`, `6×30 s`, `fifo_wait2`) | Fresh/s | Age p50 / p95 (ms) | cAge p50 / p95 (ms) | Gap p95 (ms) | ptd p95 (ms) | PM FPS (Drop%) | Game FPS | SoC / GPU / NPU (W) | J/disp | Pickup (ms) | DX12 Svc p50/p95 | dx12w95 / pw95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Async `1x_640` `vk_off` *(Run 1, `w0` ctrl)* | `20.92` | `79.8 / 116.5` | `117.8 / 189.0` | `52.2` | `77.9` | `26.77` (`0.13%`) | `26.16` | `53.8 / 18.4 / 2.95` | `2.018` | `24.09` | `—` | `0.00 / 0.00` |
+| Async `1x_640` `vk_auto` *(`0 ms` poll — FAIL)* | `21.44` | `46.7 / 112.4` | `103.5 / 189.0` | `69.2` | `104.7` | `25.91` (`0.00%`) | `25.36` | `52.7 / 18.3 / 2.94` | `2.037` | `6.03` | `3.84 / 32.79` | `0.00 / 30.74` |
+| Async `1x_640` `vk_off` *(Run 3, `w4` ctrl)* | `19.11` | `79.6 / 122.6` | `119.6 / 196.6` | `60.6` | `85.3` | `25.32` (`0.00%`) | `24.75` | `53.2 / 18.3 / 2.83` | `2.080` | `23.00` | `—` | `0.00 / 0.00` |
+| **Async `1x_640` `vk_auto` (`4 ms` wait — PASS)** | `21.79` | **`48.9 / 86.8`** | **`93.6 / 155.5`** | **`59.5`** | `87.8` | `24.59` (`0.14%`) | `24.03` | **`52.6` / `18.2`** / `2.82` | `2.149` | **`6.76`** | `1.59 / 5.83` | `3.07 / 0.01` |
+| **Async `1x_640` `dx12_overlap` (Run 3 ctrl)** | **`22.50`** | **`43.9 / 76.8`** | **`78.4 / 123.5`** | **`53.7`** | **`71.5`** | `24.95` (`0.56%`) | `24.57` | `52.9 / 18.5 / 2.85` | `2.119` | **`3.12`** | `—` | `—` |
+| Sync `1x_384` `vk_off` *(Run 1)* | `23.21` | `35.2 / 74.0` | `70.2 / 115.6` | `93.3` | `86.6` | `23.72` (`0.00%`) | `24.30` | `48.8 / 18.4 / 1.49` | `2.064` | `—` | `—` | `0.00 / 0.01` |
+| **Sync `1x_384` `vk_auto` *(Run 1 — PASS)*** | **`25.27`** | **`14.3 / 17.4`** | **`42.0 / 90.8`** | **`56.6`** | **`70.7`** | **`25.76` (`0.00%`)** | `25.30` | `49.1 / 18.2 / 1.56` | **`1.898`** | `—` | `2.81 / 5.29` | `0.00 / 0.01` |
+| **Sync `1x_384` `dx12_sync` *(Run 1 ctrl)*** | **`26.43`** | **`12.1 / 14.2`** | **`32.9 / 71.7`** | **`54.1`** | **`59.4`** | **`26.95`** (`0.40%`) | **`26.56`** | `49.7 / 18.7 / 1.60` | **`1.843`** | `—` | `—` | `—` |
+
+**Default Recommendation from r34 Step 7a + Step 4 (60 FPS Mode-8 synthetic ABBA):**
+1. Keep `--vk-dx12-input auto` ON for Windows Vulkan on **X2** (now with `4 ms` bounded Async draw wait + automatic Tier-2 single-submit yield at `>= 40 FPS` heavy load, where Tier-2 beat DX12 input `4/4` rounds on synthetic 60 FPS Mode-8 by `+0.80` DispFPS and `+0.87` rival 3D throughput).
+2. Keep `Auto -> DX12 Overlap` (and DX12 Sync) as the Windows default: DX12 still significantly beats Vulkan `auto` on *Clair Obscur* Async (`cAge95 123.5 vs 155.5 ms`, `age50 43.9 vs 48.9 ms`, `ptd95 71.5 vs 87.8 ms`) and Sync (`cAge95 71.7 vs 90.8 ms`, `game_fps 26.56 vs 25.30`), as well as synthetic 60 FPS Mode-8 (`+0.62` DispFPS, `−3.47 ms` `age95`, `−2.22 W`).
+3. Gate `--vk-dx12-input auto` OFF on Snapdragon **X1** until tested on physical X1 hardware (untested in r34). Live 40–60+ FPS heavy-load gameplay (Step 7b) and a second engine (Step 7c) remain untested/blocked until opened.
 
 | Arm (*Clair Obscur* Async HDR, 30 s Mirrored ABBA) | Renderer | Grid (Selected → Working) | Fresh/s *(med, spread)* | Age p50 / p95 (ms) | Gap p95 (ms) | Game FPS *(med)* | PM Conf FPS (Drop%) | GPU / NPU / SoC (W) |
 |---|---|---|---:|---:|---:|---:|---:|---:|

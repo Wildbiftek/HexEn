@@ -615,7 +615,8 @@ public:
         return true;
     }
 
-    bool wait(int slotIdx, uint64_t ticket, uint64_t timeout_ms, ProducedSlot& out) override {
+    bool wait(int slotIdx, uint64_t ticket, uint64_t timeout_ms, ProducedSlot& out,
+              bool count_timeout = true) override {
         if (slotIdx < 0 || slotIdx >= 3 || ticket == 0) return false;
         auto& s = slots_[slotIdx];
         if (s.ticket != ticket) return false;
@@ -640,8 +641,10 @@ public:
                 if (v >= ticket) break;
                 const double left = deadline - dx_now_ms();
                 if (left <= 0.0) {
-                    std::lock_guard<std::mutex> lk(statsMu_);
-                    ++stats_.timeouts;
+                    if (count_timeout) {
+                        std::lock_guard<std::mutex> lk(statsMu_);
+                        ++stats_.timeouts;
+                    }
                     return false;
                 }
                 const DWORD waitMs = DWORD(std::max(1.0, std::ceil(left)));

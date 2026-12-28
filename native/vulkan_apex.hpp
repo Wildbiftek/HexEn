@@ -98,7 +98,7 @@ struct Config {
     hexen::vk_input::ReadbackPath dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
     bool dx12_skip_capture_wait = true;
     uint64_t dx12_wait_timeout_ms = 40;    // Sync base bound (scaled to >=120 ms in Sync await_proxy)
-    uint64_t dx12_async_draw_wait_ms = 0;  // Step 3: Async draw polls non-blockingly (0 ms; optional 2-4 ms tuning)
+    uint64_t dx12_async_draw_wait_ms = 4;  // Step 3: Async bounded wait (4 ms catches ~98.7% DX12 jobs, avoiding includeProxy collision while capping stalls)
     uint64_t dx12_stuck_timeout_ms = 250;  // Step 3: Job unfinished after ~250 ms trips 5 s cooldown
     double dx12_cooldown_ms = 5000.0;      // Cooldown on real failure / stuck job before retrying DX12 producer
     hexen::vk_input::FaultInject dx12_fault_inject = hexen::vk_input::FaultInject::None;

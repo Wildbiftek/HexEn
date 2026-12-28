@@ -117,7 +117,8 @@ public:
     virtual bool poll(int slot, uint64_t ticket, ProducedSlot& out) = 0;
 
     // Blocking wait up to timeout_ms for completion of (slot, ticket).
-    virtual bool wait(int slot, uint64_t ticket, uint64_t timeout_ms, ProducedSlot& out) = 0;
+    virtual bool wait(int slot, uint64_t ticket, uint64_t timeout_ms, ProducedSlot& out,
+                      bool count_timeout = true) = 0;
 
     // Wait for all in-flight producer work to finish before releasing resources or destroying.
     virtual void drain() noexcept = 0;

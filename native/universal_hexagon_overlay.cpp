@@ -3514,6 +3514,7 @@ struct OverlayState {
     std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
     std::atomic<int> vk_dx12_fault_inject{0};  // 0=none, 1=init, 2=timeout, 3=device_lost
     std::atomic<uint32_t> vk_dx12_fault_after{8};
+    std::atomic<uint64_t> vk_dx12_async_wait_ms{4}; // r34 Step 3: bounded Async draw wait (4 ms default; 0 = pure poll)
     std::atomic<int> vk_present_mode{2};       // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
@@ -13154,6 +13155,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_dx12_fault_inject.load(std::memory_order_relaxed));
                                         vk_trial_cfg.dx12FaultAfterFrames =
                                             st.vk_dx12_fault_after.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.dx12AsyncDrawWaitMs =
+                                            st.vk_dx12_async_wait_ms.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkPresentMode = want_vk_sync
                                             ? st.vk_sync_present_mode.load(std::memory_order_relaxed)
                                             : st.vk_async_present_mode.load(std::memory_order_relaxed);
@@ -25145,6 +25148,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_dx12_skip_wait = true;
     hexen::vk_input::FaultInject vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;
     uint32_t vk_dx12_fault_after = 8;
+    uint64_t vk_dx12_async_wait_ms = 4;
     int vk_present_mode = 2; // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     int vk_async_present_mode = 2;
     int vk_sync_present_mode = 2;
@@ -25473,6 +25477,11 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-dx12-readback copy|direct");
             }
             else if (arg == L"--vk-dx12-no-skip-wait") vk_dx12_skip_wait = false;
+            else if (arg == L"--vk-dx12-async-wait" || arg.rfind(L"--vk-dx12-async-wait=", 0) == 0) {
+                const int wms = std::stoi(arg == L"--vk-dx12-async-wait" ? need() : std::wstring(arg.substr(21)));
+                if (wms < 0 || wms > 40) throw std::runtime_error("Expected --vk-dx12-async-wait 0..40");
+                vk_dx12_async_wait_ms = uint64_t(wms);
+            }
             else if (arg == L"--inject-dx12-input-fault" || arg.rfind(L"--inject-dx12-input-fault=", 0) == 0) {
                 std::string spec = to_lower_ascii(utf8_from_wide(
                     arg == L"--inject-dx12-input-fault" ? need() : std::wstring(arg.substr(26))));
@@ -26613,6 +26622,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_dx12_skip_wait.store(vk_dx12_skip_wait);
         st.vk_dx12_fault_inject.store(int(vk_dx12_fault_inject));
         st.vk_dx12_fault_after.store(vk_dx12_fault_after);
+        st.vk_dx12_async_wait_ms.store(vk_dx12_async_wait_ms);
         st.vk_present_mode.store(vk_present_mode);
         st.vk_async_present_mode.store(vk_async_present_mode);
         st.vk_sync_present_mode.store(vk_sync_present_mode);

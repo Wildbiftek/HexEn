@@ -3921,7 +3921,8 @@ struct ApexRenderer final : AsyncVk {
                     } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
                         throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on draw poll");
                     } else if (cfg.dx12_async_draw_wait_ms > 0) {
-                        waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, cfg.dx12_async_draw_wait_ms, dx12Ps) &&
+                        waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, cfg.dx12_async_draw_wait_ms, dx12Ps,
+                                                     /*count_timeout=*/false) &&
                                  dx12Ps.host_rgba16f != nullptr;
                     } else {
                         waitOk = inputProducer->poll(drawSlot, s.dx12InFlightTicket, dx12Ps) &&
@@ -4840,6 +4841,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.dx12_skip_capture_wait = trial.dx12SkipCaptureWait;
     cfg.dx12_fault_inject = trial.dx12FaultInject;
     cfg.dx12_fault_after_frames = trial.dx12FaultAfterFrames;
+    cfg.dx12_async_draw_wait_ms = trial.dx12AsyncDrawWaitMs;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif
