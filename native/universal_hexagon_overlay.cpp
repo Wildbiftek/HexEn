@@ -3463,6 +3463,7 @@ struct OverlayState {
     bool vk_ion_lift=true;
     std::atomic<bool> vk_apex_available{false};
     std::atomic<bool> vk_failed{false};
+    std::atomic<bool> opaque_failed{false};
     std::atomic<bool> vk_active{false};
     std::atomic<bool> vk_ion_active{false};
     std::atomic<bool> vk_sync_ion_lift{false}; // Opt-in GPU->HTP ION lift in Vulkan Sync (default OFF: +3 ms DCVS map cost on serial Sync critical path)
@@ -4953,6 +4954,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         st->wgc_using_monitor_fallback.store(false, std::memory_order_relaxed);
                         st->user_chose_monitor.store(false, std::memory_order_release);
                         st->auto_locked_window.store(false, std::memory_order_release);
+                        st->opaque_failed.store(false, std::memory_order_release);
                         st->invalidate_capture();
                         sync_overlay_window(*st);
                     }
@@ -10059,7 +10061,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         // Discover eligibility on ordinary DX11 before switching capture.
         // Rebinding only replaces graphics resources, never the QNN model.
         bool request_overlap=false, request_match=false, logged_match=false;
-        bool opaque_failed=false;
+        st.opaque_failed.store(false, std::memory_order_release);
         bool waitable_supported=true;
         {
             std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -10628,7 +10630,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (!chain_ready) {
                                     if(want_dx12) throw std::runtime_error("DX12 opaque chain unavailable");
                                     opaque=false;
-                                    opaque_failed=true;
+                                    st.opaque_failed.store(true, std::memory_order_release);
                                     ++sess_tel.opaque_fallbacks;
                                 }
                             }
@@ -10777,14 +10779,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     }
                     if (st.vk_recovery.enabled.load(std::memory_order_relaxed) &&
-                        (st.output.load() == hexen::Output::Vulkan || st.vk_requested) && !st.sync_mode) {
+                        (st.output.load() == hexen::Output::Vulkan || st.vk_requested)) {
                         if (st.vk_recovery.unlock_resume_req.exchange(false, std::memory_order_acq_rel)) {
                             consecutive_recoveries = 0;
                             if (!st.vk_active.load(std::memory_order_relaxed) &&
                                 !st.vk_failed.load(std::memory_order_acquire)) {
                                 request_overlap = false;
+                                request_match = false;
                                 pipe.flush();
                                 readbacks.invalidate();
+                                if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                                if (dcomp_target) dcomp_target->SetRoot(nullptr);
+                                if (dcomp_dev) dcomp_dev->Commit();
+                                dcomp_visual.Reset();
+                                dcomp_target.Reset();
                                 if (st.dcomp_ready.exchange(false))
                                     PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                                 break;
@@ -10800,10 +10808,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (vr.retry) {
                                 st.vk_failed.store(false, std::memory_order_release);
                                 request_overlap = false;
+                                request_match = false;
                                 st.set_toast("Retrying Vulkan Apex (" + std::to_string(vr.retry_idx) + "/" +
                                              std::to_string(vr.retry_max) + ")", 2800.0);
                                 pipe.flush();
                                 readbacks.invalidate();
+                                if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                                if (dcomp_target) dcomp_target->SetRoot(nullptr);
+                                if (dcomp_dev) dcomp_dev->Commit();
+                                dcomp_visual.Reset();
+                                dcomp_target.Reset();
                                 if (st.dcomp_ready.exchange(false))
                                     PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                                 break;
@@ -10825,6 +10839,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         // Rebind graphics on the owner thread, keeping QNN resident.
                         pipe.flush();
                         readbacks.invalidate();
+                        if (dcomp_visual) dcomp_visual->SetContent(nullptr);
+                        if (dcomp_target) dcomp_target->SetRoot(nullptr);
+                        if (dcomp_dev) dcomp_dev->Commit();
+                        dcomp_visual.Reset();
+                        dcomp_target.Reset();
                         if (st.dcomp_ready.exchange(false))
                             PostMessageW(st.overlay_hwnd,WM_OVERLAY_APPLY_STATE,0,0);
                         break;
@@ -12187,7 +12206,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     int cw = cur_w;
                     int ch = cur_h;
                     double t_frame0 = overlap_promoted ? copy_at : now_ms();
-                    const uint64_t sync_id = overlap_promoted ? cur_ticket.source_id : ((matched_route || st.sync_trace) ? ++sess_tel.sync_sequence : 0);
+                    const uint64_t sync_id = overlap_promoted
+                        ? cur_ticket.source_id
+                        : ((matched_route || st.sync_trace || st.sync_mode.load(std::memory_order_relaxed))
+                               ? ++sess_tel.sync_sequence
+                               : 0);
 #ifdef HEXEN_ASYNC_VK
                     const bool audit_sync=st.sync_verify && sync_id%9==5 && sess_tel.sync_checks.size()<6;
 #endif
@@ -12523,7 +12546,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 bool exact=hexen::exact_window(eff_policy,gpu_output,target_window,normal_output,
                                     !st.present_mailbox && (readback.queue==2 || want_vk_sync || (eff_policy==hexen::Output::Vulkan && !st.vk_failed.load(std::memory_order_relaxed)) || (readback.queue==1 &&
                                         direct_capture && (player_route || eff_policy==hexen::Output::Dx12) && !st.dx12_failed)),
-                                    excluded,opaque_failed);
+                                    excluded,st.opaque_failed.load(std::memory_order_relaxed));
                                 const hexen::pipeline::Renderer route{eff_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
                                     gpu_output,exact,st.dx12_failed.load()};
                                 const bool use12=route.dx12() && !want_vk_sync && !st.hybrid_check &&
@@ -12996,7 +13019,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const auto cand_policy = hexen::resilience::effective_output_with_vk_fallback(
                                     policy, st.vk_failed.load(std::memory_order_relaxed));
                                 const hexen::pipeline::Renderer candidate{cand_policy,st.allow_auto_output.load() || sync_selfcheck_ok,
-                                    !unsupported && !hybrid_failed, excluded && !st.present_mailbox && !opaque_failed,
+                                    !unsupported && !hybrid_failed, excluded && !st.present_mailbox && !st.opaque_failed.load(std::memory_order_relaxed),
                                     st.dx12_failed.load()};
                                 request_overlap=!st.sync_mode && !want_vk_sync && candidate.overlap(st.release_overlap && wants_stall(),readback.queue);
                                 request_match=probe_sync && candidate.dx12() && !want_vk_sync;
@@ -16887,7 +16910,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             request_overlap = false;
                             st.overlap_active = false;
                             ++sess_tel.opaque_fallbacks;
-                            opaque_failed = true;
+                            st.opaque_failed.store(true, std::memory_order_release);
                         } else {
                             request_overlap = false;
                             st.overlap_active = false;
@@ -16936,7 +16959,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.set_toast("DX12 unavailable • restoring DX11",4000);
                     } else if (st.opaque_active.exchange(false)) {
                         ++sess_tel.opaque_fallbacks;
-                        opaque_failed=true;
+                        st.opaque_failed.store(true, std::memory_order_release);
                     }
                     st.dcomp_ready.store(false, std::memory_order_release);
                     st.capture_error(rec_ex.what());
@@ -26737,6 +26760,7 @@ int wmain(int argc, wchar_t** argv) {
                 st.output=p;
                 st.dx12_failed=false;
                 st.vk_failed=false;
+                st.opaque_failed.store(false, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
                     st.overlap_recovery_policy.reset_for_renderer_selection();
@@ -26767,6 +26791,7 @@ int wmain(int argc, wchar_t** argv) {
             hooks.lock_game_window = [&st]() {
                 st.dx12_failed = false;
                 st.vk_failed = false;
+                st.opaque_failed.store(false, std::memory_order_release);
                 if (try_autolock_borderless_window(st, hexen::autolock::Trigger::LockButton)) {
                     sync_overlay_window(st);
                     st.notify_worker();
