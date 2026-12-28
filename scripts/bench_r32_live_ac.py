@@ -399,6 +399,20 @@ def load_aa_noise_map(summary_path: Path) -> dict[tuple[str, str], dict]:
     return out
 
 
+def get_git_commit_info() -> dict[str, Any]:
+    """Return current git HEAD hash and dirty flag for stamping into every result file (r35 Step 7)."""
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(ROOT), text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        porcelain = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=str(ROOT), text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        return {"commit": sha, "short": sha[:7], "dirty": bool(porcelain)}
+    except Exception:
+        return {"commit": "unknown", "short": "unknown", "dirty": True}
+
+
 def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str, str, str, str, str, list[str], bool]]]]:
     """Return ordered list of (phase_id, description, scheduled_arms)."""
     want = set(args.phases)
@@ -406,9 +420,77 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
         want = {"step1", "step4", "step5"}
         if args.hot_60fps_title:
             want.add("step1_60fps")
+    if "r35_all" in want:
+        want.discard("r35_all")
+        want.update({"r35_7a_async", "r35_7b_auto_long", "r35_7c_sync", "r35_7d_pace_before"})
 
     plan: list[tuple[str, str, list[tuple[str, str, str, str, str, list[str], bool, int]]]] = []
     n_blocks = max(1, int(getattr(args, "blocks", 6)))
+    long_blocks = max(1, int(getattr(args, "long_blocks", 4)))
+
+    if "r35_7a_async" in want:
+        plan.append((
+            "r35_7a_async_640",
+            f"r35 Step 7a Async 1x_640 (fifo_wait2): Vulkan off vs Vulkan on vs DX12 Overlap ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r35_a_vk_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r35_a_vk_on", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r35_a_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r35_7b_auto_long" in want:
+        long_s = int(getattr(args, "long_arm_seconds", 150))
+        plan.append((
+            "r35_7b_auto_long_640",
+            f"r35 Step 7b Async 1x_640 Long ({long_s}s arms, {long_blocks} blocks): Vulkan off vs Vulkan auto (>=2 re-probes)",
+            mirrored_schedule([
+                ("r35_al_vk_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r35_al_vk_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=long_blocks),
+        ))
+
+    if "r35_7c_sync" in want:
+        plan.append((
+            "r35_7c_sync_384",
+            f"r35 Step 7c Sync 1x_384 (fifo_wait2): Vulkan off vs Vulkan auto vs DX12 Sync ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r35_s_vk_off", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
+                ("r35_s_vk_auto", "sync", "vulkan", "1x_384",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2"], False),
+                ("r35_s_dx12", "sync", "dx12", "1x_384", [], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r35_7d_pace_before" in want:
+        plan.append((
+            "r35_7d_pace_before_640",
+            f"r35 Step 7d Async 1x_640 Pace-Before-Capture (Framewarp OFF): off vs on ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r35_pb_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-present-mode", "fifo_wait2", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r35_pb_on", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-present-mode", "fifo_wait2", "--vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r35_7d_pace_fw" in want:
+        plan.append((
+            "r35_7d_pace_before_fw_640",
+            f"r35 Step 7d Async 1x_640 Pace-Before-Capture (Framewarp ON): off vs on ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r35_pbfw_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-present-mode", "fifo_wait2", "--no-vk-pace-before-capture", "--vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r35_pbfw_on", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-present-mode", "fifo_wait2", "--vk-pace-before-capture", "--vk-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
 
     if "aa_async" in want:
         plan.append((
@@ -1033,7 +1115,9 @@ def main() -> int:
     ap.add_argument("--title", default="Clair Obscur", help="Primary heavy-3D game window title substring")
     ap.add_argument("--hot-60fps-title", default="", help="Optional 60 FPS Hot game title for Step 1c (1x_640 cap)")
     ap.add_argument("--phases", nargs="+", default=["all"],
-                    choices=["all", "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
+                    choices=["all", "r35_all", "r35_7a_async", "r35_7b_auto_long", "r35_7c_sync",
+                             "r35_7d_pace_before", "r35_7d_pace_fw",
+                             "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
                              "r33_wsi_async", "r33_wsi_sync", "r33_sync_overlap", "r33_foveate_retest"],
@@ -1045,7 +1129,11 @@ def main() -> int:
     ap.add_argument("--expect-auto-off", action="store_true",
                     help="Require vk_dx12_auto_off > 0 on auto arms (load-removal validation)")
     ap.add_argument("--blocks", type=int, default=6,
-                    help="Number of interleaved paired blocks for r33 phases (default: 6)")
+                    help="Number of interleaved paired blocks for standard phases (default: 6)")
+    ap.add_argument("--long-blocks", type=int, default=4,
+                    help="Number of interleaved paired blocks for r35_7b_auto_long (default: 4)")
+    ap.add_argument("--long-arm-seconds", type=int, default=150,
+                    help="Measured seconds per arm for r35_7b_auto_long (default: 150s, covers >=2 backoff re-probes)")
     ap.add_argument("--seconds", type=int, default=30, help="Measured seconds per arm (minimum 30 per spec)")
     ap.add_argument("--warmup-seconds", type=int, default=3, help="Overlay internal warmup seconds per arm")
     ap.add_argument("--prewarm-seconds", type=int, default=15, help="Initial SoC thermal soak before first arm")
@@ -1066,12 +1154,18 @@ def main() -> int:
     args = ap.parse_args()
 
     plan = build_plan(args)
+    git_info = get_git_commit_info()
     if args.dry_run:
         total_arms = sum(len(arms) for _, _, arms in plan)
-        est_min = (args.prewarm_seconds + total_arms * (args.seconds + args.warmup_seconds + 3)) / 60.0
-        print(f"=== DRY RUN: {len(plan)} phases, {total_arms} arms, ~{est_min:.1f} min ===")
+        est_s = args.prewarm_seconds
+        for pid, _, arms in plan:
+            arm_s = args.long_arm_seconds if pid == "r35_7b_auto_long_640" else args.seconds
+            est_s += len(arms) * (arm_s + args.warmup_seconds + 3)
+        est_min = est_s / 60.0
+        print(f"=== DRY RUN: {len(plan)} phases, {total_arms} arms, ~{est_min:.1f} min | commit={git_info['short']} dirty={git_info['dirty']} ===")
         for pid, desc, sched in plan:
-            print(f"\n[{pid}] {desc}")
+            arm_s = args.long_arm_seconds if pid == "r35_7b_auto_long_640" else args.seconds
+            print(f"\n[{pid}] ({arm_s}s/arm) {desc}")
             for tag, grp, mode, pres, preset, extra, exp_fov, blk in sched:
                 print(f"  - b{blk} {tag:<22} | {mode:5s} {pres:6s} {preset:<10s} {' '.join(extra)}")
         return 0
@@ -1138,16 +1232,18 @@ def main() -> int:
             except Exception:
                 pass
             phase_rows: list[dict] = []
+            phase_arm_s = args.long_arm_seconds if pid == "r35_7b_auto_long_640" else args.seconds
             for tag, grp, mode, pres, preset, extra, exp_fov, blk in sched:
                 row = run_arm(
                     overlay_exe, env, sampler, args.out_dir, hwnd,
                     tag, grp, mode, pres, preset, extra,
-                    args.seconds, args.warmup_seconds, exp_fov,
+                    phase_arm_s, args.warmup_seconds, exp_fov,
                     block_idx=blk, use_presentmon=use_pm, trace_lifecycle=args.trace_lifecycle,
                     expect_heavy_load=not args.light_load,
                     expect_auto_off=args.expect_auto_off,
                 )
                 row["phase"] = pid
+                row["git_commit"] = git_info["commit"]
                 phase_rows.append(row)
                 all_arms.append(row)
             all_summaries[pid] = print_phase_summary(pid, desc, phase_rows)
@@ -1161,19 +1257,23 @@ def main() -> int:
                 ppreset = phase_rows[0]["preset"]
                 if pid.startswith("r33_aa_") or pid.startswith("r34_aa_"):
                     aa = bs.summarize_aa_noise(by_grp[base_g], by_grp[gnames[1]])
+                    rec = bs.recommended_blocks_from_aa(aa, mode=pmode, min_blocks=args.blocks)
                     all_summaries[pid]["_aa_noise"] = aa
                     all_summaries[pid]["_aa_key"] = [pmode, ppreset]
+                    all_summaries[pid]["_aa_block_sizing"] = rec
                     aa_noise_by_key[(pmode, ppreset)] = aa
-                    print(f"\n  A/A Noise Floor (SDC 95%) [{pid} | {pmode}/{ppreset}]:", flush=True)
+                    print(f"\n  A/A Variance & Block Sizing [{pid} | {pmode}/{ppreset}]:", flush=True)
                     for mk in bs.PRIMARY_METRICS.get(pmode, ()):
                         if mk in aa and aa[mk]["n_pairs"] > 0:
-                            print(f"    {mk:<28}: mean={aa[mk]['diff_mean']:+.2f} CI=[{aa[mk]['ci95_low']:+.2f}, {aa[mk]['ci95_high']:+.2f}] SDC95={aa[mk]['sdc_95']}", flush=True)
+                            rn = rec.get(mk, {}).get("recommended_blocks", "n/a")
+                            lim = aa[mk].get("allowed_loss")
+                            lim_s = f"{lim:.2f}" if lim is not None else "n/a"
+                            print(f"    {mk:<28}: sd={aa[mk]['diff_sd']:.2f} CI=[{aa[mk]['ci95_low']:+.2f}, {aa[mk]['ci95_high']:+.2f}] limit={lim_s} rec_blocks={rn}", flush=True)
                 else:
                     matched_aa = resolve_aa_noise(aa_noise_by_key, pmode, ppreset)
                     comps = {}
                     for cand_g in gnames[1:]:
                         c = bs.paired_comparison(by_grp[base_g], by_grp[cand_g], mode=pmode, aa_noise=matched_aa)
-                        c["aa_noise_applied"] = bool(matched_aa)
                         c["aa_key"] = [pmode, ppreset]
                         comps[f"{cand_g}_vs_{base_g}"] = c
                         print("\n" + bs.format_comparison_table(base_g, cand_g, c), flush=True)
@@ -1181,9 +1281,13 @@ def main() -> int:
 
             # Flush incremental summary after every phase so long unattended runs never lose completed phases.
             (args.out_dir / "summary.json").write_text(json.dumps({
+                "git_commit": git_info["commit"],
+                "git_short": git_info["short"],
+                "git_dirty": git_info["dirty"],
                 "ac_line": ac,
                 "battery_pct": pct,
                 "seconds_per_arm": args.seconds,
+                "long_arm_seconds": args.long_arm_seconds,
                 "warmup_seconds": args.warmup_seconds,
                 "arms": all_arms,
                 "summaries": all_summaries,
@@ -1200,9 +1304,13 @@ def main() -> int:
         print(" ", v, flush=True)
 
     out = {
+        "git_commit": git_info["commit"],
+        "git_short": git_info["short"],
+        "git_dirty": git_info["dirty"],
         "ac_line": ac,
         "battery_pct": pct,
         "seconds_per_arm": args.seconds,
+        "long_arm_seconds": args.long_arm_seconds,
         "warmup_seconds": args.warmup_seconds,
         "arms": all_arms,
         "summaries": all_summaries,

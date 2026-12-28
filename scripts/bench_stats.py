@@ -1,11 +1,13 @@
-"""Paired interleaved-block benchmark scheduling and noise-calibrated statistics.
+"""Paired interleaved-block benchmark scheduling and fixed-limit non-inferiority statistics.
 
-Implements HexEn r33 Step 1e requirements:
+Implements HexEn r33 Step 1e + r35 Step 6 requirements:
 - Interleaved paired schedules with >= 6 blocks per comparison (balanced order per block).
 - Exact paired block differences with Student-t 95% confidence intervals.
-- A/A smallest detectable change (SDC) calibration before any A/B decision.
-- Pre-declared primary metrics per mode (Async / Sync).
-- Full-column reporting that always surfaces regressions alongside improvements.
+- Fixed pre-declared allowed-loss limits (no regression waivers from high A/A noise floors).
+- A/A runs used strictly for block-count sizing (recommended_blocks_from_aa).
+- Verdicts evaluated in strict order: IMPROVED -> NO MEANINGFUL LOSS -> REGRESSED -> INCONCLUSIVE.
+- INCONCLUSIVE is NEVER reported as a pass.
+- Full-column reporting that always surfaces every REGRESSED and INCONCLUSIVE metric.
 """
 from __future__ import annotations
 
@@ -88,6 +90,75 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
 
 ALL_REPORT_METRICS: tuple[str, ...] = tuple(METRIC_HIGHER_IS_BETTER.keys())
 
+# r35 Step 6: Fixed allowed-loss limits declared BEFORE any benchmark run.
+# Tuple format: ("pct", fraction_of_baseline_med) or ("abs", absolute_units).
+ALLOWED_LOSS_SPEC: dict[str, tuple[str, float]] = {
+    "game_fps": ("pct", 0.03),
+    "gap_p95_ms": ("abs", 3.0),
+    "age_p95_ms": ("abs", 5.0),
+    "confirmed_age_p95_ms": ("abs", 5.0),
+    "real_confirmed_age_p95_ms": ("abs", 5.0),
+    "joules_per_confirmed_display": ("pct", 0.03),
+    "joules_per_fresh": ("pct", 0.03),
+    "confirmed_displayed_fps": ("pct", 0.03),
+    "fresh_s": ("pct", 0.03),
+}
+
+
+def allowed_loss_limit(metric: str, baseline_med: float | None) -> float | None:
+    """Return the fixed positive allowed-loss threshold for `metric`, or None if unspecified."""
+    spec = ALLOWED_LOSS_SPEC.get(metric)
+    if spec is None:
+        return None
+    kind, val = spec
+    if kind == "abs":
+        return float(val)
+    if kind == "pct":
+        if baseline_med is None or not math.isfinite(float(baseline_med)) or abs(float(baseline_med)) <= 1e-9:
+            return None
+        return abs(float(baseline_med)) * float(val)
+    return None
+
+
+def classify_ci_verdict(
+    ci_lo: float,
+    ci_hi: float,
+    *,
+    higher_is_better: bool,
+    allowed_loss: float | None,
+) -> str:
+    """Classify a paired 95% CI [ci_lo, ci_hi] using r35 Step 6 fixed-limit rules.
+
+    Checked strictly in this order:
+      1. IMPROVED:           whole interval is on the good side of zero.
+      2. NO MEANINGFUL LOSS: bad end of the interval is within `allowed_loss`.
+      3. REGRESSED:          whole interval is on the bad side of zero.
+      4. INCONCLUSIVE:       anything else (never a pass!).
+    """
+    if not (math.isfinite(ci_lo) and math.isfinite(ci_hi)):
+        return "INSUFFICIENT_PAIRS"
+    if higher_is_better:
+        if ci_lo > 0.0:
+            return "IMPROVED"
+        if allowed_loss is not None and math.isfinite(allowed_loss) and ci_lo >= -float(allowed_loss):
+            return "NO MEANINGFUL LOSS"
+        if ci_hi < 0.0:
+            return "REGRESSED"
+        return "INCONCLUSIVE"
+    else:
+        if ci_hi < 0.0:
+            return "IMPROVED"
+        if allowed_loss is not None and math.isfinite(allowed_loss) and ci_hi <= float(allowed_loss):
+            return "NO MEANINGFUL LOSS"
+        if ci_lo > 0.0:
+            return "REGRESSED"
+        return "INCONCLUSIVE"
+
+
+def is_pass_verdict(verdict: str) -> bool:
+    """Only IMPROVED and NO MEANINGFUL LOSS count as a pass; INCONCLUSIVE never passes."""
+    return verdict in ("IMPROVED", "NO MEANINGFUL LOSS")
+
 
 def interleaved_blocks_schedule(
     specs: list[tuple[str, str, str, str, list[str], bool]],
@@ -142,9 +213,13 @@ def paired_metric_diff(
     metric: str,
     *,
     aa_sdc: float | None = None,
+    allowed_loss: float | None = None,
     require_valid: bool = True,
 ) -> dict[str, Any]:
-    """Compute paired (B - A) differences across matching blocks with a 95% Student-t CI."""
+    """Compute paired (B - A) differences across matching blocks with a 95% Student-t CI.
+
+    r35 Step 6: Verdicts use fixed pre-declared allowed-loss limits (NEVER waived by aa_sdc).
+    """
     map_a = _index_by_block(rows_a)
     map_b = _index_by_block(rows_b)
     common_blocks = sorted(set(map_a) & set(map_b))
@@ -185,8 +260,10 @@ def paired_metric_diff(
             "ci95_low": None,
             "ci95_high": None,
             "half_width_95": None,
+            "allowed_loss": None,
             "aa_sdc": aa_sdc,
             "verdict": "UNAVAILABLE",
+            "passed": False,
         }
 
     a_med = round(statistics.median(vals_a), 3)
@@ -203,24 +280,16 @@ def paired_metric_diff(
         ci_lo = math.nan
         ci_hi = math.nan
 
-    # Classification against 95% CI and optional A/A smallest detectable change (SDC).
-    verdict = "INSUFFICIENT_PAIRS"
-    if n >= 2 and math.isfinite(ci_lo) and math.isfinite(ci_hi):
-        eff_limit = float(aa_sdc) if (aa_sdc is not None and math.isfinite(aa_sdc) and aa_sdc >= 0.0) else 0.0
-        if higher_better:
-            if ci_lo > 0.0 and d_mean > eff_limit:
-                verdict = "IMPROVED"
-            elif ci_hi < 0.0 and (-d_mean) > eff_limit:
-                verdict = "REGRESSED"
-            else:
-                verdict = "WITHIN_NOISE"
-        else:
-            if ci_hi < 0.0 and (-d_mean) > eff_limit:
-                verdict = "IMPROVED"
-            elif ci_lo > 0.0 and d_mean > eff_limit:
-                verdict = "REGRESSED"
-            else:
-                verdict = "WITHIN_NOISE"
+    eff_limit = (
+        float(allowed_loss)
+        if (allowed_loss is not None and math.isfinite(allowed_loss))
+        else allowed_loss_limit(metric, a_med)
+    )
+    verdict = (
+        classify_ci_verdict(ci_lo, ci_hi, higher_is_better=higher_better, allowed_loss=eff_limit)
+        if n >= 2
+        else "INSUFFICIENT_PAIRS"
+    )
 
     return {
         "metric": metric,
@@ -236,8 +305,10 @@ def paired_metric_diff(
         "ci95_low": round(ci_lo, 3) if math.isfinite(ci_lo) else None,
         "ci95_high": round(ci_hi, 3) if math.isfinite(ci_hi) else None,
         "half_width_95": round(hw, 3) if math.isfinite(hw) else None,
+        "allowed_loss": round(eff_limit, 3) if eff_limit is not None else None,
         "aa_sdc": round(float(aa_sdc), 3) if aa_sdc is not None else None,
         "verdict": verdict,
+        "passed": is_pass_verdict(verdict),
     }
 
 
@@ -248,11 +319,7 @@ def summarize_aa_noise(
     metrics: tuple[str, ...] = ALL_REPORT_METRICS,
     require_valid: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Calibrate per-metric noise floor (Smallest Detectable Change) from an A/A run.
-
-    SDC = max(|ci95_low|, |ci95_high|), i.e. |mean_bias| + t_{0.975, n-1} * sd / sqrt(n),
-    so any A/B claim must clear both the A/B 95% CI and the empirical A/A noise bound.
-    """
+    """Measure per-metric A/A variance strictly for block-count sizing (never to waive regressions)."""
     out: dict[str, dict[str, Any]] = {}
     for m in metrics:
         p = paired_metric_diff(rows_a, rows_b, m, require_valid=require_valid)
@@ -261,6 +328,45 @@ def summarize_aa_noise(
             sdc = round(max(abs(p["ci95_low"]), abs(p["ci95_high"])), 3)
         p["sdc_95"] = sdc
         out[m] = p
+    return out
+
+
+def recommended_blocks_from_aa(
+    aa_noise: dict[str, dict[str, Any]],
+    *,
+    mode: str = "async",
+    min_blocks: int = 6,
+    max_blocks: int = 30,
+) -> dict[str, dict[str, Any]]:
+    """Compute minimum paired blocks N needed for each primary metric's A/A 95% half-width
+    (t_{0.975, N-1} * sd / sqrt(N)) to fit inside its fixed allowed_loss limit.
+    """
+    primary = PRIMARY_METRICS.get(mode, PRIMARY_METRICS["async"])
+    out: dict[str, dict[str, Any]] = {}
+    for m in primary:
+        entry = aa_noise.get(m)
+        if not isinstance(entry, dict) or entry.get("diff_sd") is None:
+            continue
+        limit = entry.get("allowed_loss")
+        if limit is None:
+            limit = allowed_loss_limit(m, entry.get("a_med"))
+        if limit is None or limit <= 0.0:
+            continue
+        sd = float(entry["diff_sd"])
+        rec_n = max_blocks
+        for n in range(max(2, min_blocks), max_blocks + 1):
+            hw = t_crit_95(n - 1) * (sd / math.sqrt(n))
+            if hw <= float(limit):
+                rec_n = n
+                break
+        else:
+            rec_n = max_blocks + 1  # needs > max_blocks
+        out[m] = {
+            "diff_sd": round(sd, 3),
+            "allowed_loss": round(float(limit), 3),
+            "recommended_blocks": rec_n,
+            "fits_in_min_blocks": rec_n <= min_blocks,
+        }
     return out
 
 
@@ -273,13 +379,17 @@ def paired_comparison(
     aa_noise: dict[str, dict[str, Any]] | None = None,
     require_valid: bool = True,
 ) -> dict[str, Any]:
-    """Compare arm B against baseline arm A across ALL metrics, highlighting primary metrics
-    and explicitly listing every regression.
+    """Compare arm B against baseline arm A across ALL metrics using fixed non-inferiority limits,
+    explicitly listing every REGRESSED and INCONCLUSIVE metric.
     """
     primary = PRIMARY_METRICS.get(mode, PRIMARY_METRICS["async"])
     per_metric: dict[str, dict[str, Any]] = {}
     regressions: list[str] = []
     improvements: list[str] = []
+    no_meaningful_loss: list[str] = []
+    inconclusive: list[str] = []
+    primary_measured = 0
+    primary_passed = 0
     for m in metrics:
         sdc = None
         if aa_noise and m in aa_noise:
@@ -287,16 +397,28 @@ def paired_comparison(
         entry = paired_metric_diff(rows_a, rows_b, m, aa_sdc=sdc, require_valid=require_valid)
         entry["is_primary"] = m in primary
         per_metric[m] = entry
-        if entry["verdict"] == "REGRESSED":
+        v = entry["verdict"]
+        if v == "REGRESSED":
             regressions.append(m)
-        elif entry["verdict"] == "IMPROVED":
+        elif v == "IMPROVED":
             improvements.append(m)
+        elif v == "NO MEANINGFUL LOSS":
+            no_meaningful_loss.append(m)
+        elif v == "INCONCLUSIVE":
+            inconclusive.append(m)
+        if entry["is_primary"] and entry["n_pairs"] > 0:
+            primary_measured += 1
+            if entry["passed"]:
+                primary_passed += 1
     return {
         "mode": mode,
         "primary_metrics": list(primary),
         "metrics": per_metric,
         "improvements": improvements,
+        "no_meaningful_loss": no_meaningful_loss,
         "regressions": regressions,
+        "inconclusive": inconclusive,
+        "all_primary_passed": (primary_measured > 0 and primary_passed == primary_measured),
     }
 
 
@@ -305,24 +427,27 @@ def format_comparison_table(
     label_b: str,
     comp: dict[str, Any],
 ) -> str:
-    """Format every metric column (never hiding regressions or secondary metrics)."""
+    """Format every metric column (never hiding REGRESSED, INCONCLUSIVE, or secondary metrics)."""
     lines = [
         f"Paired comparison ({comp['mode']}): {label_b} vs baseline {label_a}",
-        f"{'Metric':<28} | {'Pri':<3} | {'N':>2} | {'Base med':>9} | {'Cand med':>9} | {'Mean diff':>9} | {'95% CI':<19} | {'A/A SDC':>7} | Verdict",
-        "-" * 114,
+        f"{'Metric':<28} | {'Pri':<3} | {'N':>2} | {'Base med':>9} | {'Cand med':>9} | {'Mean diff':>9} | {'95% CI':<19} | {'Limit':>7} | Verdict",
+        "-" * 120,
     ]
     for m, d in comp["metrics"].items():
         if d["n_pairs"] == 0 and d["a_med"] is None:
             continue
         pri = "*" if d.get("is_primary") else ""
         ci = f"[{d['ci95_low']:+.2f}, {d['ci95_high']:+.2f}]" if d["ci95_low"] is not None else "n/a"
-        sdc = f"{d['aa_sdc']:.2f}" if d["aa_sdc"] is not None else "n/a"
+        lim = f"{d['allowed_loss']:.2f}" if d.get("allowed_loss") is not None else "n/a"
         a_s = f"{d['a_med']:.2f}" if d["a_med"] is not None else "n/a"
         b_s = f"{d['b_med']:.2f}" if d["b_med"] is not None else "n/a"
         dm = f"{d['diff_mean']:+.2f}" if d["diff_mean"] is not None else "n/a"
         lines.append(
-            f"{m:<28} | {pri:<3} | {d['n_pairs']:>2} | {a_s:>9} | {b_s:>9} | {dm:>9} | {ci:<19} | {sdc:>7} | {d['verdict']}"
+            f"{m:<28} | {pri:<3} | {d['n_pairs']:>2} | {a_s:>9} | {b_s:>9} | {dm:>9} | {ci:<19} | {lim:>7} | {d['verdict']}"
         )
-    if comp["regressions"]:
+    if comp.get("regressions"):
         lines.append("REGRESSIONS DETECTED: " + ", ".join(comp["regressions"]))
+    if comp.get("inconclusive"):
+        lines.append("INCONCLUSIVE (NOT A PASS): " + ", ".join(comp["inconclusive"]))
+    lines.append(f"PRIMARY GATE: {'PASS' if comp.get('all_primary_passed') else 'FAIL / INCONCLUSIVE'}")
     return "\n".join(lines)

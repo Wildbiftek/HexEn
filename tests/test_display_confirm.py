@@ -264,14 +264,76 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertIsNone(br.resolve_aa_noise(aa_map, "async", "1x_384"))
         self.assertIsNone(br.resolve_aa_noise(aa_map, "sync", "1x_640"))
 
-        # +3 ms consistent shift clears a 0-noise CI, but MUST become WITHIN_NOISE once aa_noise is passed!
+        # r35 Step 6: A/A noise is used ONLY for block-count sizing, NEVER to waive a regression!
+        # A consistent +3.1 ms gap shift (exceeding the fixed 3.0 ms limit, wholly > 0) MUST remain
+        # REGRESSED even when aa_noise has a huge 12+ ms SDC!
         ab_a = [{"block": i + 1, "gap_p95_ms": 60.0, "validity": {"status": "VALID"}} for i in range(6)]
-        ab_b = [{"block": i + 1, "gap_p95_ms": 63.0 + 0.05 * i, "validity": {"status": "VALID"}} for i in range(6)]
+        ab_b = [{"block": i + 1, "gap_p95_ms": 63.1 + 0.05 * i, "validity": {"status": "VALID"}} for i in range(6)]
         comp_no_aa = bs.paired_comparison(ab_a, ab_b, mode="async", metrics=("gap_p95_ms",))
         comp_with_aa = bs.paired_comparison(ab_a, ab_b, mode="async", metrics=("gap_p95_ms",),
                                             aa_noise=br.resolve_aa_noise(aa_map, "async", "1x_640"))
         self.assertEqual(comp_no_aa["metrics"]["gap_p95_ms"]["verdict"], "REGRESSED")
-        self.assertEqual(comp_with_aa["metrics"]["gap_p95_ms"]["verdict"], "WITHIN_NOISE")
+        self.assertEqual(comp_with_aa["metrics"]["gap_p95_ms"]["verdict"], "REGRESSED")
+        rec = bs.recommended_blocks_from_aa(aa_noise, mode="async", min_blocks=6)
+        self.assertIn("gap_p95_ms", rec)
+        self.assertGreater(rec["gap_p95_ms"]["recommended_blocks"], 6)
+
+    def test_step6_fixed_non_inferiority_pass_rules(self):
+        from scripts import bench_stats as bs
+
+        # Required Case 1: KCD II Sync game FPS -1.95 [-3.09, -0.81] -> MUST be REGRESSED (never pass!)
+        lim_kcd2 = bs.allowed_loss_limit("game_fps", 43.15)  # 3% of 43.15 = 1.2945
+        self.assertAlmostEqual(lim_kcd2, 1.2945, places=4)
+        v_kcd2 = bs.classify_ci_verdict(-3.09, -0.81, higher_is_better=True, allowed_loss=lim_kcd2)
+        self.assertEqual(v_kcd2, "REGRESSED")
+        self.assertFalse(bs.is_pass_verdict(v_kcd2))
+
+        # Also test via full paired_metric_diff with 6 blocks matching mean=-1.95, 95% CI=[-3.09, -0.81]
+        # Half-width = 1.14, t_crit(5)=2.571, sd = 1.14 * sqrt(6) / 2.571 = 1.0861 -> symmetric deltas
+        deltas_kcd2 = [-3.25, -2.65, -2.05, -1.85, -1.25, -0.65]
+        rows_a_k = [{"block": i + 1, "game_fps": 43.15, "validity": {"status": "VALID"}} for i in range(6)]
+        rows_b_k = [{"block": i + 1, "game_fps": 43.15 + deltas_kcd2[i], "validity": {"status": "VALID"}} for i in range(6)]
+        res_k = bs.paired_metric_diff(rows_a_k, rows_b_k, "game_fps")
+        self.assertEqual(res_k["verdict"], "REGRESSED")
+        self.assertFalse(res_k["passed"])
+
+        # Required Case 2: Clair Obscur Async game FPS -1.1 [-2.3, +0.1] -> MUST be INCONCLUSIVE (never pass!)
+        lim_co = bs.allowed_loss_limit("game_fps", 24.75)  # 3% of 24.75 = 0.7425
+        self.assertAlmostEqual(lim_co, 0.7425, places=4)
+        v_co = bs.classify_ci_verdict(-2.3, +0.1, higher_is_better=True, allowed_loss=lim_co)
+        self.assertEqual(v_co, "INCONCLUSIVE")
+        self.assertFalse(bs.is_pass_verdict(v_co))
+
+        # Also verify via paired_comparison with 6 blocks matching mean=-1.10, 95% CI=[-2.31, +0.11]
+        deltas_co = [-2.70, -1.95, -1.25, -0.95, -0.25, +0.50]
+        rows_a_c = [{"block": i + 1, "game_fps": 24.75, "validity": {"status": "VALID"}} for i in range(6)]
+        rows_b_c = [{"block": i + 1, "game_fps": 24.75 + deltas_co[i], "validity": {"status": "VALID"}} for i in range(6)]
+        comp_co = bs.paired_comparison(rows_a_c, rows_b_c, mode="async", metrics=("game_fps",))
+        self.assertEqual(comp_co["metrics"]["game_fps"]["verdict"], "INCONCLUSIVE")
+        self.assertIn("game_fps", comp_co["inconclusive"])
+        self.assertFalse(comp_co["all_primary_passed"])
+
+        # Case 3: r33 Async gap p95 +6.35 [+1.2, +11.5] vs fixed 3.0 ms limit -> REGRESSED!
+        self.assertEqual(
+            bs.classify_ci_verdict(+1.2, +11.5, higher_is_better=False, allowed_loss=bs.allowed_loss_limit("gap_p95_ms", 55.0)),
+            "REGRESSED",
+        )
+
+        # Case 4: NO MEANINGFUL LOSS when bad end stays inside limit (both directions) -> PASS!
+        v_nml_gap = bs.classify_ci_verdict(-1.0, +2.4, higher_is_better=False, allowed_loss=3.0)
+        self.assertEqual(v_nml_gap, "NO MEANINGFUL LOSS")
+        self.assertTrue(bs.is_pass_verdict(v_nml_gap))
+        v_nml_fps = bs.classify_ci_verdict(-0.6, +0.2, higher_is_better=True, allowed_loss=0.9)
+        self.assertEqual(v_nml_fps, "NO MEANINGFUL LOSS")
+        self.assertTrue(bs.is_pass_verdict(v_nml_fps))
+
+        # Case 5: IMPROVED when entire 95% CI is strictly on the good side of zero -> PASS!
+        v_imp_age = bs.classify_ci_verdict(-28.0, -14.0, higher_is_better=False, allowed_loss=5.0)
+        self.assertEqual(v_imp_age, "IMPROVED")
+        self.assertTrue(bs.is_pass_verdict(v_imp_age))
+        v_imp_fresh = bs.classify_ci_verdict(+1.5, +4.2, higher_is_better=True, allowed_loss=0.6)
+        self.assertEqual(v_imp_fresh, "IMPROVED")
+        self.assertTrue(bs.is_pass_verdict(v_imp_fresh))
 
     def test_wait_gap_correlation_and_thresholds(self):
         # 20 real frames: 18 normal (gap=33 ms, dx12_wait=1 ms), 2 stalled (gap=95 ms, dx12_wait=45 ms)
