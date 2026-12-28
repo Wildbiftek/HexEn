@@ -893,6 +893,10 @@ def main() -> int:
                     help="Opt-in VK_QUEUE_GLOBAL_PRIORITY_HIGH (512, never REALTIME) on Vulkan 1.4 Apex queues (default: off)")
     ap.add_argument("--vk-present-mode", choices=["fifo_latest", "fifo", "fifo_wait2", "fifo_wait1"], default=None,
                     help="Vulkan swapchain present pacing mode (fifo_latest|fifo|fifo_wait2|fifo_wait1; default: fifo_wait2)")
+    ap.add_argument("--vk-dx12-input", choices=["off", "auto", "on"], default=None,
+                    help="Opt-in Windows DX12 Node-1 compute proxy bridge into Vulkan draw (off|auto|on; default: off / Pure Vulkan)")
+    ap.add_argument("--vk-dx12-readback", choices=["copy", "direct"], default=None,
+                    help="Readback path for --vk-dx12-input (copy|direct; default: copy)")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
                     help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
@@ -1389,6 +1393,10 @@ def main() -> int:
         cmd.append("--vk-high")
     if args.vk_present_mode is not None:
         cmd += ["--vk-present-mode", args.vk_present_mode]
+    if args.vk_dx12_input is not None:
+        cmd += ["--vk-dx12-input", args.vk_dx12_input]
+    if args.vk_dx12_readback is not None:
+        cmd += ["--vk-dx12-readback", args.vk_dx12_readback]
     if args.vk_adaptive_contention is not None:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
     if args.vk_sync_ion_lift is not None:
