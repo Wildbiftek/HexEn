@@ -223,6 +223,18 @@ struct AsyncVk {
     };
     virtual void arm_flow_readback_next_draw(uint64_t /*seq*/) {}
     virtual FlowReadbackView poll_flow_readback(uint64_t /*seq*/) { return {}; }
+    // r37 Step 3: Per-delivery pure-Vulkan / DX12 pickup stage breakdown (all spans on single QPC clock).
+    struct LastPickupTiming {
+        double capture_to_proxy_submit_ms = -1.0;
+        double proxy_wall_ms = -1.0;
+        double proxy_gpu_ms = -1.0;
+        double ion_lift_gpu_ms = 0.0;
+        double gpu_queue_wait_ms = -1.0;
+        bool piggybacked = false;
+        bool via_dx12 = false;
+        bool valid = false;
+    };
+    virtual LastPickupTiming last_pickup_timing() const { return {}; }
 
     // Optional Zero-History Vulkan Slipstream Framewarp (--vk-framewarp, off by default).
     struct alignas(16) WarpFill {

@@ -461,8 +461,10 @@ struct ApexRenderer final : AsyncVk {
         VkFence drawFence = VK_NULL_HANDLE;
         VkSemaphore imageAvail = VK_NULL_HANDLE;
         uint64_t proxyTicket = 0;
+        double captureWallMs = 0.0;
         double proxySubmitWallMs = 0.0;
         uint64_t proxySubmitHostTick = 0;
+        bool proxyWasPiggybacked = false;
         uint64_t stepTicket = 0;
         uint32_t stepRingSlot = 0;
         uint32_t stepTileCount = 0;
@@ -578,6 +580,7 @@ struct ApexRenderer final : AsyncVk {
     std::atomic<uint64_t> dx12ObsActiveTicket{0};
 
     std::mutex pickupInvokeMu;
+    LastPickupTiming lastPickupTiming{};
     std::atomic<uint64_t> latestDeliveredFrameSeq{0};
 
     void pollDx12SlotsNonBlocking(int skipSlot = -1) {
@@ -3552,7 +3555,9 @@ struct ApexRenderer final : AsyncVk {
 
         s.captureSeq = captureSeq;
         s.frameSeq = ++captureFrameSeq;
+        s.captureWallMs = nowMs();
         s.proxyRecorded = false;
+        s.proxyWasPiggybacked = false;
         s.proxyTicket = 0;
         s.drawUsesDx12Compact = false;
         s.dx12JobSubmitted = false;
@@ -3962,7 +3967,30 @@ struct ApexRenderer final : AsyncVk {
                                 }
                                 pickedIonToken = tok;
                                 pickedIonSlot.store(ionIdx, std::memory_order_release);
+                                {
+                                    const double doneMs = nowMs();
+                                    LastPickupTiming pt{};
+                                    pt.valid = (sl.proxySubmitWallMs > 0.0);
+                                    pt.piggybacked = sl.proxyWasPiggybacked;
+                                    pt.via_dx12 = false;
+                                    if (sl.captureWallMs > 0.0 && sl.proxySubmitWallMs >= sl.captureWallMs) {
+                                        pt.capture_to_proxy_submit_ms = sl.proxySubmitWallMs - sl.captureWallMs;
+                                    }
+                                    if (sl.proxySubmitWallMs > 0.0 && doneMs >= sl.proxySubmitWallMs) {
+                                        pt.proxy_wall_ms = doneMs - sl.proxySubmitWallMs;
+                                    }
+                                    const double pg = lastProxyGpuMs.load(std::memory_order_relaxed);
+                                    pt.proxy_gpu_ms = (pg > 0.0) ? pg : -1.0;
+                                    const double ilg = (ionIdx >= 0) ? lastIonLiftMs.load(std::memory_order_relaxed) : 0.0;
+                                    pt.ion_lift_gpu_ms = (ilg > 0.0) ? ilg : 0.0;
+                                    if (pt.proxy_wall_ms >= 0.0) {
+                                        const double execMs = (pt.proxy_gpu_ms > 0.0 ? pt.proxy_gpu_ms : 0.0) + pt.ion_lift_gpu_ms;
+                                        pt.gpu_queue_wait_ms = std::max(0.0, pt.proxy_wall_ms - execMs);
+                                    }
+                                    lastPickupTiming = pt;
+                                }
                                 (*cb)(sl.umaProxy.mapped);
+                                lastPickupTiming = {};
                                 pickedIonSlot.store(-1, std::memory_order_release);
                                 pickedIonToken = {};
                                 obsReadingSlot.store(-1, std::memory_order_release);
@@ -4068,7 +4096,29 @@ struct ApexRenderer final : AsyncVk {
                             dx12ObsReadingSlot.store(slot, std::memory_order_release);
                             pickedIonToken = {};
                             pickedIonSlot.store(-1, std::memory_order_release);
+                            {
+                                const double doneMs = nowMs();
+                                const auto& sl = slots[slot];
+                                LastPickupTiming pt{};
+                                pt.valid = (sl.dx12SubmitWallMs > 0.0);
+                                pt.piggybacked = false;
+                                pt.via_dx12 = true;
+                                if (sl.captureWallMs > 0.0 && sl.dx12SubmitWallMs >= sl.captureWallMs) {
+                                    pt.capture_to_proxy_submit_ms = sl.dx12SubmitWallMs - sl.captureWallMs;
+                                }
+                                if (sl.dx12SubmitWallMs > 0.0 && doneMs >= sl.dx12SubmitWallMs) {
+                                    pt.proxy_wall_ms = doneMs - sl.dx12SubmitWallMs;
+                                }
+                                const double pg = lastProxyGpuMs.load(std::memory_order_relaxed);
+                                pt.proxy_gpu_ms = (pg > 0.0) ? pg : -1.0;
+                                pt.ion_lift_gpu_ms = 0.0;
+                                if (pt.proxy_wall_ms >= 0.0) {
+                                    pt.gpu_queue_wait_ms = std::max(0.0, pt.proxy_wall_ms - (pt.proxy_gpu_ms > 0.0 ? pt.proxy_gpu_ms : 0.0));
+                                }
+                                lastPickupTiming = pt;
+                            }
                             (*cb)(proxyPtr);
+                            lastPickupTiming = {};
                             dx12ObsReadingSlot.store(-1, std::memory_order_release);
                         } else if (dx12ObsWakeEvent) {
                             SetEvent(dx12ObsWakeEvent);
@@ -4512,6 +4562,7 @@ struct ApexRenderer final : AsyncVk {
         if (includeProxy) {
             s.proxySubmitHostTick = uint64_t(subQpc.QuadPart);
             s.proxySubmitWallMs = subWallMs;
+            s.proxyWasPiggybacked = true;
         }
         s.drawSubmitHostTick = uint64_t(subQpc.QuadPart);
         s.drawSubmitWallMs = subWallMs;
@@ -4807,6 +4858,10 @@ struct ApexRenderer final : AsyncVk {
             return v;
         }
         return v;
+    }
+
+    LastPickupTiming last_pickup_timing() const override {
+        return lastPickupTiming;
     }
 
     bool framewarp_active() const override {

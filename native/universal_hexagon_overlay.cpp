@@ -5918,6 +5918,39 @@ struct AsyncTeacherRunner {
         return ion_ring.take_for_htp(out_gidx, out_wp_milli);
     }
 
+    // r37 Step 3: Pure-Vulkan / DX12 per-stage pickup breakdown (zero hot-path sorting; capped at 4096).
+    struct PickupStageSample {
+        double capture_wait_ms = -1.0;        // WGC source_ready -> capture_accept (if available)
+        double capture_to_submit_ms = -1.0;   // capture_accept -> proxy queue submit
+        double proxy_wall_ms = -1.0;          // proxy submit -> observer wake (queue wait + GPU exec)
+        double gpu_queue_wait_ms = -1.0;      // proxy_wall - proxy_gpu - ion_lift_gpu
+        double proxy_gpu_ms = -1.0;           // GPU timestamp proxy execution
+        double ion_lift_gpu_ms = 0.0;         // GPU timestamp ION lift execution
+        double unpack_ms = -1.0;              // observer wake -> pending mailbox queued
+        double worker_wakeup_ms = -1.0;       // mailbox queued -> NPU worker wake/start
+        double ion_lift_cpu_ms = -1.0;        // worker CPU NEON lift (0 when GPU ION lift ran)
+        double total_pickup_ms = -1.0;        // capture_accept -> worker infer start
+        bool piggybacked = false;
+        bool via_dx12 = false;
+        bool npu_was_busy = false;
+        bool gpu_ion_lifted = false;
+    };
+    struct PendingPickupStage {
+        double capture_to_submit_ms = -1.0;
+        double proxy_wall_ms = -1.0;
+        double gpu_queue_wait_ms = -1.0;
+        double proxy_gpu_ms = -1.0;
+        double ion_lift_gpu_ms = 0.0;
+        double unpack_ms = -1.0;
+        double queued_ms = 0.0;
+        bool piggybacked = false;
+        bool via_dx12 = false;
+        bool npu_was_busy = false;
+        bool valid = false;
+    } pending_pickup_stage;
+    std::vector<PickupStageSample> pickup_stage_samples;
+    static constexpr size_t kMaxPickupStageSamples = 4096;
+
     AsyncVk::Pickup arm_pickup(OverlayState& st, const LiveHybrid& gpu) {
         const uint64_t generation=gpu.generation;
         const int preset=gpu.preset, family=gpu.family;
@@ -5935,6 +5968,7 @@ struct AsyncTeacherRunner {
         }
         return [=,&st](const void* data) {
             const auto lifted_tok = vk_ptr ? vk_ptr->completed_ion_token(-1) : hexen::vk_ion::SlotToken{};
+            const auto pt = vk_ptr ? vk_ptr->last_pickup_timing() : AsyncVk::LastPickupTiming{};
             const double ready=now_ms();
             const size_t stride=size_t(std::max(aw,bw)), cells=stride*(ah+bh);
             auto& p=pickup;
@@ -5987,6 +6021,28 @@ struct AsyncTeacherRunner {
                 pending_preset=preset;
                 stamp_pending(source,source,st.pair_policy);
                 queued=pending_time.queued;
+                const double prx_sub = (pt.valid && pt.proxy_wall_ms >= 0.0 && (ready - pt.proxy_wall_ms) >= source)
+                    ? (ready - pt.proxy_wall_ms)
+                    : source;
+                pending_time.proxy_submit_ms = prx_sub;
+                pending_time.proxy_done_ms = ready;
+                if (pt.valid) {
+                    PendingPickupStage ps{};
+                    ps.capture_to_submit_ms = std::max(0.0, prx_sub - source);
+                    ps.proxy_wall_ms = pt.proxy_wall_ms;
+                    ps.gpu_queue_wait_ms = pt.gpu_queue_wait_ms;
+                    ps.proxy_gpu_ms = pt.proxy_gpu_ms;
+                    ps.ion_lift_gpu_ms = pt.ion_lift_gpu_ms;
+                    ps.unpack_ms = std::max(0.0, queued - ready);
+                    ps.queued_ms = queued;
+                    ps.piggybacked = pt.piggybacked;
+                    ps.via_dx12 = pt.via_dx12;
+                    ps.npu_was_busy = npu_busy_atomic.load(std::memory_order_relaxed);
+                    ps.valid = true;
+                    pending_pickup_stage = ps;
+                } else {
+                    pending_pickup_stage = {};
+                }
                 pending_capture_lead_ms=lead;
                 temporal_val=temporal;
                 pause_req=false;
@@ -6192,6 +6248,10 @@ struct AsyncTeacherRunner {
         pair_waits = pair_hits = 0;
         pair_wait_ms = 0;
         pickup_ms.clear();
+#ifdef HEXEN_ASYNC_VK
+        pending_pickup_stage = {};
+        pickup_stage_samples.clear();
+#endif
         conditioned_inputs=unwarped_inputs=held_inputs=0; input_cost_ms=0;
         late_wait_ms = 0;
         prod_pair_copy_ops = 0;
@@ -6218,6 +6278,9 @@ struct AsyncTeacherRunner {
         uint64_t es_att = 0, es_hit = 0, ss_reused = 0, ss_abort = 0, part_abort = 0;
         double held_ms = 0;
         std::vector<double> pickup;
+#ifdef HEXEN_ASYNC_VK
+        std::vector<PickupStageSample> pickup_stages;
+#endif
         Json history_stats;
         double wait_ms = 0.0;
         bool leg = false, reuse_h = false;
@@ -6235,6 +6298,9 @@ struct AsyncTeacherRunner {
             newer_n = pair_hits;
             held_ms = pair_wait_ms;
             pickup = pickup_ms;
+#ifdef HEXEN_ASYNC_VK
+            pickup_stages = pickup_stage_samples;
+#endif
             history_stats={{"conditioned",conditioned_inputs},{"reset",unwarped_inputs},
                            {"held",held_inputs},{"worker_ms",input_cost_ms}};
             wait_n = late_checks;
@@ -6414,6 +6480,52 @@ struct AsyncTeacherRunner {
             {"prod_post_npu_cpu_ms_p95", percentile(pcpu, 0.95)},
 #ifdef HEXEN_ASYNC_VK
             {"vk_ion_lifted_frames", ion_lifted_frames.load(std::memory_order_relaxed)},
+            {"pickup_breakdown", [&] {
+                std::vector<double> v_capw, v_c2s, v_pwall, v_gqw, v_pgpu, v_igpu, v_unp, v_ww, v_ww_idle, v_icpu, v_tot;
+                uint64_t n_pig = 0, n_dx12 = 0, n_busy = 0, n_gpu_ion = 0;
+                for (const auto& s : pickup_stages) {
+                    if (s.capture_wait_ms >= 0.0) v_capw.push_back(s.capture_wait_ms);
+                    if (s.capture_to_submit_ms >= 0.0) v_c2s.push_back(s.capture_to_submit_ms);
+                    if (s.proxy_wall_ms >= 0.0) v_pwall.push_back(s.proxy_wall_ms);
+                    if (s.gpu_queue_wait_ms >= 0.0) v_gqw.push_back(s.gpu_queue_wait_ms);
+                    if (s.proxy_gpu_ms >= 0.0) v_pgpu.push_back(s.proxy_gpu_ms);
+                    v_igpu.push_back(s.ion_lift_gpu_ms);
+                    if (s.unpack_ms >= 0.0) v_unp.push_back(s.unpack_ms);
+                    if (s.worker_wakeup_ms >= 0.0) {
+                        v_ww.push_back(s.worker_wakeup_ms);
+                        if (!s.npu_was_busy) v_ww_idle.push_back(s.worker_wakeup_ms);
+                    }
+                    if (s.ion_lift_cpu_ms >= 0.0) v_icpu.push_back(s.ion_lift_cpu_ms);
+                    if (s.total_pickup_ms >= 0.0) v_tot.push_back(s.total_pickup_ms);
+                    if (s.piggybacked) ++n_pig;
+                    if (s.via_dx12) ++n_dx12;
+                    if (s.npu_was_busy) ++n_busy;
+                    if (s.gpu_ion_lifted) ++n_gpu_ion;
+                }
+                const double inv = pickup_stages.empty() ? 0.0 : (100.0 / double(pickup_stages.size()));
+                auto st_pair = [](std::vector<double>& v) {
+                    if (v.empty()) return Json{{"n", 0}, {"p50", nullptr}, {"p95", nullptr}};
+                    return Json{{"n", v.size()}, {"p50", percentile(v, 0.50)}, {"p95", percentile(v, 0.95)}};
+                };
+                return Json{
+                    {"samples", pickup_stages.size()},
+                    {"piggybacked_pct", double(n_pig) * inv},
+                    {"via_dx12_pct", double(n_dx12) * inv},
+                    {"npu_busy_at_queue_pct", double(n_busy) * inv},
+                    {"gpu_ion_lifted_pct", double(n_gpu_ion) * inv},
+                    {"capture_wait_ms", st_pair(v_capw)},
+                    {"capture_to_proxy_submit_ms", st_pair(v_c2s)},
+                    {"proxy_wall_ms", st_pair(v_pwall)},
+                    {"gpu_queue_wait_ms", st_pair(v_gqw)},
+                    {"proxy_gpu_ms", st_pair(v_pgpu)},
+                    {"ion_lift_gpu_ms", st_pair(v_igpu)},
+                    {"observer_unpack_ms", st_pair(v_unp)},
+                    {"worker_wakeup_ms", st_pair(v_ww)},
+                    {"worker_wakeup_idle_ms", st_pair(v_ww_idle)},
+                    {"ion_lift_cpu_ms", st_pair(v_icpu)},
+                    {"total_pickup_ms", st_pair(v_tot)},
+                };
+            }()},
 #endif
         };
     }
@@ -6490,6 +6602,9 @@ struct AsyncTeacherRunner {
                     hexen::vk_ion::SlotToken local_ion_tok{};
                     int local_ion_gidx = -1;
                     int local_ion_wp_milli = 1000;
+                    PendingPickupStage local_pickup_stage{};
+                    bool local_used_gpu_ion = false;
+                    double local_ion_lift_cpu_ms = -1.0;
                     auto* ion_self = this;
                     struct IonSlotGuard {
                         decltype(ion_self) self = nullptr;
@@ -6639,6 +6754,8 @@ struct AsyncTeacherRunner {
                         local_p2.swap(pending_proxy2);
 #ifdef HEXEN_ASYNC_VK
                         local_ion_tok = ion_ring.take_for_htp(local_ion_gidx, local_ion_wp_milli);
+                        local_pickup_stage = pending_pickup_stage;
+                        pending_pickup_stage = {};
 #endif
                         pidx = pending_preset;
                         consumed_seq = pending_seq;
@@ -6877,6 +6994,10 @@ struct AsyncTeacherRunner {
                         else if (direct) e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
                         else e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
                         const double t1 = now_ms();
+#ifdef HEXEN_ASYNC_VK
+                        local_used_gpu_ion = (use_ion_slot >= 0);
+                        local_ion_lift_cpu_ms = (use_ion_slot >= 0) ? 0.0 : std::max(0.0, t1 - t0);
+#endif
                         const CpuTimesMs qcpu0 = get_thread_cpu_times_ms();
                         const bool p1_done = hex.execute_unified_graph_abortable(
                             pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
@@ -7007,6 +7128,10 @@ struct AsyncTeacherRunner {
                                     e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
                                 }
                                 t1 = now_ms();
+#ifdef HEXEN_ASYNC_VK
+                                local_used_gpu_ion = (use_ion_slot >= 0);
+                                local_ion_lift_cpu_ms = (use_ion_slot >= 0) ? 0.0 : std::max(0.0, t1 - t0);
+#endif
                                 const CpuTimesMs qcpu1_0 = get_thread_cpu_times_ms();
                                 const bool p1_ok = hex.execute_unified_graph_abortable(
                                     pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
@@ -7190,6 +7315,28 @@ struct AsyncTeacherRunner {
                         if(predictive || st.ground_fresh) cadence.completed(cadence.work,local_preparation_ms);
                         if (pickup_ms.size() < 20000 && !repeat && local_capture_ms > 0)
                             pickup_ms.push_back(last_infer_start_ms - local_capture_ms);
+#ifdef HEXEN_ASYNC_VK
+                        if (!repeat && local_pickup_stage.valid && local_capture_ms > 0.0 &&
+                            pickup_stage_samples.size() < kMaxPickupStageSamples) {
+                            PickupStageSample ps{};
+                            ps.capture_wait_ms = (local_capture_lead_ms >= 0.0) ? local_capture_lead_ms : -1.0;
+                            ps.capture_to_submit_ms = local_pickup_stage.capture_to_submit_ms;
+                            ps.proxy_wall_ms = local_pickup_stage.proxy_wall_ms;
+                            ps.gpu_queue_wait_ms = local_pickup_stage.gpu_queue_wait_ms;
+                            ps.proxy_gpu_ms = local_pickup_stage.proxy_gpu_ms;
+                            ps.ion_lift_gpu_ms = local_pickup_stage.ion_lift_gpu_ms;
+                            ps.unpack_ms = local_pickup_stage.unpack_ms;
+                            ps.worker_wakeup_ms = (local_pickup_stage.queued_ms > 0.0 && last_infer_start_ms >= local_pickup_stage.queued_ms)
+                                ? (last_infer_start_ms - local_pickup_stage.queued_ms) : -1.0;
+                            ps.ion_lift_cpu_ms = local_ion_lift_cpu_ms;
+                            ps.total_pickup_ms = std::max(0.0, last_infer_start_ms - local_capture_ms);
+                            ps.piggybacked = local_pickup_stage.piggybacked;
+                            ps.via_dx12 = local_pickup_stage.via_dx12;
+                            ps.npu_was_busy = local_pickup_stage.npu_was_busy;
+                            ps.gpu_ion_lifted = local_used_gpu_ion;
+                            pickup_stage_samples.push_back(ps);
+                        }
+#endif
                         ready_capture_ms = local_capture_ms;
                         ready_capture_lead_ms = local_capture_lead_ms;
                         source_time.full_work=!repeat && !step_used_slipstream;
@@ -15985,8 +16132,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 const auto& dt = pipe.display_time;
                                 const double real_start = dt.first_begin;
                                 const double real_end = (dt.second_end > 0.0) ? dt.second_end : dt.first_end;
+                                if (vk && dt.proxy_submit_ms > 0.0 && dt.proxy_done_ms >= dt.proxy_submit_ms) {
+                                    lr.proxy_submit_ms = dt.proxy_submit_ms;
+                                    lr.proxy_done_ms = dt.proxy_done_ms;
+                                }
                                 if (real_start > 0.0 && real_end >= real_start) {
-                                    lr.pack_done_ms = real_start;
+                                    lr.pack_done_ms = (vk && dt.queued >= lr.proxy_done_ms && dt.queued <= real_start)
+                                        ? dt.queued : real_start;
                                     lr.npu_start_ms = real_start;
                                     lr.npu_done_ms = real_end;
                                 }

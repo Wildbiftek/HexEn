@@ -130,6 +130,7 @@ def extract_session_metrics(
     vk_dx12_auto_off: int | None = None
     vk_dx12_service_backoffs: int | None = None
     vk_dx12_service_reprobes: int | None = None
+    vk_dx12_busy_skips: int | None = None
     vk_dx12_mode_str = str((dxin or {}).get("mode") or "") if isinstance(dxin, dict) else ""
     if presentation == "vulkan":
         vk_dx12_submits = int(req(dxin, "submits", "vk_dx12_input") or 0)
@@ -141,6 +142,8 @@ def extract_session_metrics(
         if isinstance(dxin, dict):
             if dxin.get("late_draw_fallbacks") is not None:
                 vk_dx12_late_draw_fallbacks = int(dxin["late_draw_fallbacks"])
+            if dxin.get("busy_skips") is not None:
+                vk_dx12_busy_skips = int(dxin["busy_skips"])
             if dxin.get("gpu_ms_p50") is not None:
                 vk_dx12_gpu_p50 = float(dxin["gpu_ms_p50"])
             if dxin.get("gpu_ms_p95") is not None:
@@ -311,6 +314,113 @@ def extract_session_metrics(
     if "--vk-framewarp" in extra_args and not isinstance(fw_stats, dict):
         missing.append("root.vk_framewarp_stats")
 
+    # r37 Steps 1, 2, 3, 5: flow shedding, draw stages, motion-match eval, and 6-stage pickup breakdown
+    vk_flow_shed_pct: float | None = None
+    vk_flow_shed_switches: int | None = (
+        int(sess["vk_flow_steps_shed_switches"])
+        if sess.get("vk_flow_steps_shed_switches") is not None else None
+    )
+    if presentation == "vulkan" and sess.get("vk_flow_steps_suspended_frames") is not None and denom_frames > 0:
+        vk_flow_shed_pct = min(
+            100.0, 100.0 * float(sess["vk_flow_steps_suspended_frames"]) / float(denom_frames)
+        )
+
+    mt_flow = ((ah or {}).get("motion_telemetry") or {}).get("flow_steps") if isinstance(ah, dict) else None
+    vk_flow_backend = str(mt_flow["backend"]) if isinstance(mt_flow, dict) and mt_flow.get("backend") else None
+    vk_flow_mode = str(mt_flow["mode"]) if isinstance(mt_flow, dict) and mt_flow.get("mode") else None
+    vk_flow_steps_recorded = int(mt_flow["steps_recorded"]) if isinstance(mt_flow, dict) and mt_flow.get("steps_recorded") is not None else None
+    vk_flow_chains_built = int(mt_flow["chains_built"]) if isinstance(mt_flow, dict) and mt_flow.get("chains_built") is not None else None
+    vk_flow_chain_triggers = int(mt_flow["chain_triggers"]) if isinstance(mt_flow, dict) and mt_flow.get("chain_triggers") is not None else None
+
+    hyb_flow = (hyb or {}).get("vk_flow") if isinstance(hyb, dict) else None
+    vk_flow_catchup_waits = int(hyb_flow["catchup_waits"]) if isinstance(hyb_flow, dict) and hyb_flow.get("catchup_waits") is not None else None
+    vk_flow_catchup_ready = int(hyb_flow["catchup_already_ready"]) if isinstance(hyb_flow, dict) and hyb_flow.get("catchup_already_ready") is not None else None
+    vk_flow_step_gpu_p50: float | None = None
+    vk_flow_step_gpu_p95: float | None = None
+    if isinstance(hyb_flow, dict) and int(hyb_flow.get("step_gpu_ms_samples") or 0) > 0:
+        if hyb_flow.get("step_gpu_ms_p50") is not None:
+            vk_flow_step_gpu_p50 = float(hyb_flow["step_gpu_ms_p50"])
+        if hyb_flow.get("step_gpu_ms_p95") is not None:
+            vk_flow_step_gpu_p95 = float(hyb_flow["step_gpu_ms_p95"])
+
+    stg = (hyb or {}).get("vk_stage_summary") if isinstance(hyb, dict) else None
+    vk_stage_flow_p50 = float(stg["flow_ms_p50"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("flow_ms_p50") is not None else None
+    vk_stage_flow_p95 = float(stg["flow_ms_p95"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("flow_ms_p95") is not None else None
+    vk_stage_flow_o10 = float(stg["flow_over_10ms_pct"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("flow_over_10ms_pct") is not None else None
+    vk_stage_recon_p50 = float(stg["recon_ms_p50"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("recon_ms_p50") is not None else None
+    vk_stage_recon_p95 = float(stg["recon_ms_p95"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("recon_ms_p95") is not None else None
+    vk_stage_recon_o10 = float(stg["recon_over_10ms_pct"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("recon_over_10ms_pct") is not None else None
+    vk_stage_draw_p50 = float(stg["draw_ms_p50"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("draw_ms_p50") is not None else None
+    vk_stage_draw_p95 = float(stg["draw_ms_p95"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("draw_ms_p95") is not None else None
+
+    mme = (ah or {}).get("motion_match_eval") if isinstance(ah, dict) else None
+    mme_enabled = bool(mme.get("enabled")) if isinstance(mme, dict) else False
+    mme_samples = int(mme.get("samples") or 0) if isinstance(mme, dict) else 0
+    mme_gpu_flow_samples = int(mme.get("gpu_flow_samples") or 0) if isinstance(mme, dict) else 0
+    mme_eval_ms_p50: float | None = None
+    mme_eval_ms_p95: float | None = None
+    mme_bad_pct: float | None = None
+    mme_bad_moving_pct: float | None = None
+    mme_bad_still_pct: float | None = None
+    mme_gave_up_pct: float | None = None
+    mme_moving_share_pct: float | None = None
+    mme_by_age: dict | None = None
+    if isinstance(mme, dict) and mme_enabled and mme_samples > 0:
+        ov_m = mme.get("overall") if isinstance(mme.get("overall"), dict) else {}
+        if mme.get("eval_ms_p50") is not None:
+            mme_eval_ms_p50 = float(mme["eval_ms_p50"])
+        if mme.get("eval_ms_p95") is not None:
+            mme_eval_ms_p95 = float(mme["eval_ms_p95"])
+        if int(ov_m.get("tiles_total") or 0) > 0:
+            mme_bad_pct = float(ov_m.get("bad_pct") or 0.0)
+            mme_gave_up_pct = float(ov_m.get("gave_up_pct") or 0.0)
+            mme_moving_share_pct = float(ov_m.get("moving_share_pct") or 0.0)
+        if int(ov_m.get("tiles_moving") or 0) > 0:
+            mme_bad_moving_pct = float(ov_m.get("bad_moving_pct") or 0.0)
+        if int(ov_m.get("tiles_still") or 0) > 0:
+            mme_bad_still_pct = float(ov_m.get("bad_still_pct") or 0.0)
+        if isinstance(mme.get("by_age"), dict):
+            mme_by_age = {
+                k: {
+                    "frames": int(v.get("frames") or 0),
+                    "bad_moving_pct": round(float(v.get("bad_moving_pct") or 0.0), 2) if int(v.get("tiles_moving") or 0) > 0 else None,
+                    "bad_still_pct": round(float(v.get("bad_still_pct") or 0.0), 2) if int(v.get("tiles_still") or 0) > 0 else None,
+                    "gave_up_pct": round(float(v.get("gave_up_pct") or 0.0), 2) if int(v.get("tiles_total") or 0) > 0 else None,
+                }
+                for k, v in mme["by_age"].items() if isinstance(v, dict)
+            }
+
+    pb = (ah or {}).get("pickup_breakdown") if isinstance(ah, dict) else None
+    pickup_breakdown: dict | None = None
+    if isinstance(pb, dict) and int(pb.get("samples") or 0) > 0:
+        def _st(key: str) -> dict | None:
+            d = pb.get(key)
+            if not isinstance(d, dict) or int(d.get("n") or 0) <= 0:
+                return None
+            return {
+                "n": int(d["n"]),
+                "p50": round(float(d["p50"]), 2) if d.get("p50") is not None else None,
+                "p95": round(float(d["p95"]), 2) if d.get("p95") is not None else None,
+            }
+        pickup_breakdown = {
+            "samples": int(pb["samples"]),
+            "piggybacked_pct": round(float(pb.get("piggybacked_pct") or 0.0), 1),
+            "via_dx12_pct": round(float(pb.get("via_dx12_pct") or 0.0), 1),
+            "npu_busy_at_queue_pct": round(float(pb.get("npu_busy_at_queue_pct") or 0.0), 1),
+            "gpu_ion_lifted_pct": round(float(pb.get("gpu_ion_lifted_pct") or 0.0), 1),
+            "capture_wait_ms": _st("capture_wait_ms"),
+            "capture_to_proxy_submit_ms": _st("capture_to_proxy_submit_ms"),
+            "proxy_wall_ms": _st("proxy_wall_ms"),
+            "gpu_queue_wait_ms": _st("gpu_queue_wait_ms"),
+            "proxy_gpu_ms": _st("proxy_gpu_ms"),
+            "ion_lift_gpu_ms": _st("ion_lift_gpu_ms"),
+            "observer_unpack_ms": _st("observer_unpack_ms"),
+            "worker_wakeup_ms": _st("worker_wakeup_ms"),
+            "worker_wakeup_idle_ms": _st("worker_wakeup_idle_ms"),
+            "ion_lift_cpu_ms": _st("ion_lift_cpu_ms"),
+            "total_pickup_ms": _st("total_pickup_ms"),
+        }
+
     def _r(val: float | None, ndigits: int) -> float | None:
         return round(val, ndigits) if val is not None else None
 
@@ -352,6 +462,7 @@ def extract_session_metrics(
         "vk_dx12_mode": vk_dx12_mode_str if presentation == "vulkan" else None,
         "vk_dx12_submits": vk_dx12_submits,
         "vk_dx12_waits_skipped": vk_dx12_waits_skipped,
+        "vk_dx12_busy_skips": vk_dx12_busy_skips,
         "vk_dx12_late_draw_fallbacks": vk_dx12_late_draw_fallbacks,
         "dx12_active_share_pct": _r(dx12_active_share_pct, 2),
         "dx12_late_draw_rate_pct": _r(dx12_late_draw_rate_pct, 2),
@@ -369,7 +480,38 @@ def extract_session_metrics(
         "pace_before_auto_off": (int(vk_pace.get("pace_before_capture_auto_off") or 0) if isinstance(vk_pace, dict) and "pace_before_capture_auto_off" in vk_pace else None),
         "pace_before_active_frames": (int(vk_pace.get("pace_before_capture_active_frames") or 0) if isinstance(vk_pace, dict) and "pace_before_capture_active_frames" in vk_pace else None),
         "vk_flow_steps_suspended_frames": (int(sess.get("vk_flow_steps_suspended_frames") or 0) if "vk_flow_steps_suspended_frames" in sess else None),
+        "vk_flow_shed_pct": _r(vk_flow_shed_pct, 1),
+        "vk_flow_shed_switches": vk_flow_shed_switches,
+        "vk_flow_backend": vk_flow_backend,
+        "vk_flow_mode": vk_flow_mode,
+        "vk_flow_steps_recorded": vk_flow_steps_recorded,
+        "vk_flow_chains_built": vk_flow_chains_built,
+        "vk_flow_chain_triggers": vk_flow_chain_triggers,
+        "vk_flow_catchup_waits": vk_flow_catchup_waits,
+        "vk_flow_catchup_ready": vk_flow_catchup_ready,
+        "vk_flow_step_gpu_p50_ms": _r(vk_flow_step_gpu_p50, 3),
+        "vk_flow_step_gpu_p95_ms": _r(vk_flow_step_gpu_p95, 3),
+        "vk_stage_flow_p50_ms": _r(vk_stage_flow_p50, 3),
+        "vk_stage_flow_p95_ms": _r(vk_stage_flow_p95, 3),
+        "vk_stage_flow_over10_pct": _r(vk_stage_flow_o10, 2),
+        "vk_stage_recon_p50_ms": _r(vk_stage_recon_p50, 3),
+        "vk_stage_recon_p95_ms": _r(vk_stage_recon_p95, 3),
+        "vk_stage_recon_over10_pct": _r(vk_stage_recon_o10, 2),
+        "vk_stage_draw_p50_ms": _r(vk_stage_draw_p50, 3),
+        "vk_stage_draw_p95_ms": _r(vk_stage_draw_p95, 3),
         "vk_contend_shed_flow": (bool(sess.get("vk_contend_shed_flow")) if "vk_contend_shed_flow" in sess else None),
+        "mme_enabled": mme_enabled,
+        "mme_samples": mme_samples if mme_enabled else None,
+        "mme_gpu_flow_samples": mme_gpu_flow_samples if mme_enabled else None,
+        "mme_eval_ms_p50": _r(mme_eval_ms_p50, 3),
+        "mme_eval_ms_p95": _r(mme_eval_ms_p95, 3),
+        "mme_bad_pct": _r(mme_bad_pct, 2),
+        "mme_bad_moving_pct": _r(mme_bad_moving_pct, 2),
+        "mme_bad_still_pct": _r(mme_bad_still_pct, 2),
+        "mme_gave_up_pct": _r(mme_gave_up_pct, 2),
+        "mme_moving_share_pct": _r(mme_moving_share_pct, 2),
+        "mme_by_age": mme_by_age,
+        "pickup_breakdown": pickup_breakdown,
         "vk_tile_mem": (bool(sess.get("vk_tile_mem")) if "vk_tile_mem" in sess else None),
         "dx12_foveate_area": (bool(sess.get("dx12_foveate_area")) if "dx12_foveate_area" in sess else None),
         "pace_wait_p50_ms": _r(present_wait_p50, 3),
@@ -521,10 +663,143 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r36_all" in want:
         want.discard("r36_all")
         want.update({"r36_kcd2_gap", "r36_clair_cliff", "r36_dx12_fov_area"})
+    if "r37_kcd2_diag" in want:
+        want.discard("r37_kcd2_diag")
+        want.update({"r37_step2_flow", "r37_step3_pickup", "r37_step4_pace", "r37_step5_framewarp", "r37_step6_dx12_fov"})
+    if "r37_step7_final" in want:
+        want.discard("r37_step7_final")
+        want.update({"r37_step7a_async", "r37_step7b_long", "r37_step7c_sync"})
 
     plan: list[tuple[str, str, list[tuple[str, str, str, str, str, list[str], bool, int]]]] = []
     n_blocks = max(1, int(getattr(args, "blocks", 6)))
     long_blocks = max(1, int(getattr(args, "long_blocks", 4)))
+    r37_long_s = max(30, int(getattr(args, "r37_long_seconds", 90)))
+    r37_step4_blocks = max(2, int(getattr(args, "r37_step4_blocks", 4)))
+    r37_7b_blocks = max(2, int(getattr(args, "r37_7b_blocks", 6)))
+    mme_stride = int(getattr(args, "eval_motion_match", 0))
+    mme_flags = ["--eval-motion-match", str(mme_stride)] if mme_stride > 0 else []
+
+    if "r37_step2_flow" in want:
+        plan.append((
+            "r37_step2_flow_640",
+            f"r37 Step 2 KCD II Flow Dissection (Async 1x_640, pure Vulkan): shed vs no-shed vs gpu-steps(no-catchup) vs cpu-steps(no-catchup) ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r37_s2_shed", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_s2_noshed", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_s2_gpu_nocu", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-contend-shed-flow", "--no-flow-catchup", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_s2_cpu_nocu", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--flow-steps", "cpu", "--no-flow-catchup", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r37_step2_clair" in want:
+        w = getattr(args, "step2_winner", "gpu_steps_nocatchup")
+        winner_args = (
+            ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--flow-steps", "cpu", "--no-flow-catchup", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags
+            if w == "cpu_steps_nocatchup"
+            else ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-contend-shed-flow", "--no-flow-catchup", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags
+        )
+        plan.append((
+            "r37_step2_clair_640",
+            f"r37 Step 2 Clair Obscur Confirmation (Async 1x_640): shed vs {w} ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r37_s2c_shed", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                (f"r37_s2c_{w[:11]}", "async", "vulkan", "1x_640", winner_args, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r37_step3_pickup" in want:
+        plan.append((
+            "r37_step3_pickup_640",
+            f"r37 Step 3 KCD II Pickup & Tier-2 vs DX12-Input Matrix (Async 1x_640, shedding ON, --trace-lifecycle, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r37_s3_off_t2a", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-tier2-gate", "auto", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"] + mme_flags, False),
+                ("r37_s3_off_t2b", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-tier2-gate", "block", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"] + mme_flags, False),
+                ("r37_s3_auto_t2b", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-tier2-gate", "block", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"] + mme_flags, False),
+                ("r37_s3_on_pboff", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"] + mme_flags, False),
+                ("r37_s3_on_pbon", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--vk-contend-shed-flow", "--vk-pace-before-capture", "on", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"] + mme_flags, False),
+                ("r37_s3_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"] + mme_flags, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r37_step4_pace" in want:
+        plan.append((
+            "r37_step4_pace_640",
+            f"r37 Step 4 KCD II Pacing Retune ({r37_long_s}s arms, {r37_step4_blocks} blocks, shedding ON): off vs auto vs on",
+            mirrored_schedule([
+                ("r37_s4_pb_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-contend-shed-flow", "--vk-pace-before-capture", "off", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_s4_pb_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-contend-shed-flow", "--vk-pace-before-capture", "auto", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_s4_pb_on", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-contend-shed-flow", "--vk-pace-before-capture", "on", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+            ], blocks=r37_step4_blocks),
+        ))
+
+    if "r37_step5_framewarp" in want:
+        plan.append((
+            "r37_step5_framewarp_640",
+            f"r37 Step 5 KCD II Shedding Bypass Check: --no-vk-framewarp vs --vk-framewarp (shed default, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r37_s5_fw_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_s5_fw_on", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-contend-shed-flow", "--no-vk-pace-before-capture", "--vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r37_step6_dx12_fov" in want:
+        plan.append((
+            "r37_step6_dx12_fov_512_640",
+            f"r37 Step 6 KCD II DX12 2x_512_640 Foveated Area Measurement (faster shader): off vs on ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r37_s6_fov_off", "async", "dx12", "2x_512_640",
+                 ["--foveate", "balanced", "--no-dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"] + mme_flags, True),
+                ("r37_s6_fov_on", "async", "dx12", "2x_512_640",
+                 ["--foveate", "balanced", "--dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"] + mme_flags, True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r37_step7a_async" in want:
+        plan.append((
+            "r37_step7a_async_640",
+            f"r37 Step 7a Final Async 1x_640 (pure shipped defaults, zero extra tuning flags, {n_blocks} blocks): vk_off vs shipped vs DX12",
+            mirrored_schedule([
+                ("r37_7a_vk_off", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off"] + mme_flags, False),
+                ("r37_7a_vk_ship", "async", "vulkan", "1x_640", list(mme_flags), False),
+                ("r37_7a_dx12", "async", "dx12", "1x_640", list(mme_flags), False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r37_step7b_long" in want:
+        plan.append((
+            "r37_step7b_long_640",
+            f"r37 Step 7b Final Long Async 1x_640 ({r37_long_s}s arms, {r37_7b_blocks} blocks, pure shipped defaults): vk_off vs shipped",
+            mirrored_schedule([
+                ("r37_7b_vk_off", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off"] + mme_flags, False),
+                ("r37_7b_vk_ship", "async", "vulkan", "1x_640", list(mme_flags), False),
+            ], blocks=r37_7b_blocks),
+        ))
+
+    if "r37_step7c_sync" in want:
+        plan.append((
+            "r37_step7c_sync_384",
+            f"r37 Step 7c Final Sync 1x_384 (pure shipped defaults, {n_blocks} blocks): Vulkan shipped vs DX12 Sync",
+            mirrored_schedule([
+                ("r37_7c_vk_ship", "sync", "vulkan", "1x_384", [], False),
+                ("r37_7c_dx12", "sync", "dx12", "1x_384", [], False),
+            ], blocks=n_blocks),
+        ))
 
     if "r36_kcd2_gap" in want:
         plan.append((
@@ -1012,6 +1287,7 @@ def run_arm(
     trace_lifecycle: bool = False,
     expect_heavy_load: bool = True,
     expect_auto_off: bool = False,
+    allow_zero_fills: bool = False,
 ) -> dict:
     if not ct.windll.user32.IsWindow(ct.c_void_p(hwnd)):
         raise RuntimeError(f"Target window HWND={hwnd} disappeared before {tag}")
@@ -1084,6 +1360,7 @@ def run_arm(
         "block": block_idx,
         "mode": mode,
         "presentation": presentation,
+        "cli_flags": list(extra_args),
         "wall_s": round(elapsed, 2),
         "soc_w": rails.get("SOC"),
         "gpu_w": rails.get("GPU"),
@@ -1117,11 +1394,19 @@ def run_arm(
             pm_summary = {"status": "unavailable", "reason": "Session JSON missing qpc_window/qpc_frequency"}
 
     exp_dx12_in = _flag_value(extra_args, "--vk-dx12-input", "auto" if presentation == "vulkan" else "")
-    exp_dx12_auto_on = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_heavy_load)
+    # Under r36+ shipped defaults, Tier-2 single-submit legitimately takes priority over DX12 input at >=42 FPS.
+    tier2_superseded_dx12 = (
+        mode == "async"
+        and presentation == "vulkan"
+        and exp_dx12_in == "auto"
+        and _flag_value(extra_args, "--vk-tier2-gate", "auto") != "block"
+        and float(row.get("vk_tier2_pct") or 0.0) >= 50.0
+    )
+    exp_dx12_auto_on = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_heavy_load) and not tier2_superseded_dx12
     exp_dx12_auto_off = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_auto_off)
     exp_vk_pm = _flag_value(extra_args, "--vk-present-mode", "") if presentation == "vulkan" else ""
     exp_sync_ov = ("--vk-sync-overlap" in extra_args) and (mode == "sync")
-    exp_fills = ("--vk-framewarp" in extra_args) and (mode == "async")
+    exp_fills = ("--vk-framewarp" in extra_args) and (mode == "async") and not allow_zero_fills
 
     validity = dc.evaluate_run_validity(
         expected_presentation=presentation,
@@ -1233,6 +1518,14 @@ def summarize_group(rows: list[dict]) -> dict:
         "dx12_late_draw_rate_pct": med_spread("dx12_late_draw_rate_pct"),
         "dx12_service_backoffs": med_spread("dx12_service_backoffs"),
         "dx12_service_reprobes": med_spread("dx12_service_reprobes"),
+        "vk_flow_shed_pct": med_spread("vk_flow_shed_pct"),
+        "vk_flow_shed_switches": med_spread("vk_flow_shed_switches"),
+        "vk_stage_flow_p95_ms": med_spread("vk_stage_flow_p95_ms"),
+        "vk_stage_recon_p95_ms": med_spread("vk_stage_recon_p95_ms"),
+        "vk_stage_recon_over10_pct": med_spread("vk_stage_recon_over10_pct"),
+        "mme_bad_moving_pct": med_spread("mme_bad_moving_pct"),
+        "mme_bad_still_pct": med_spread("mme_bad_still_pct"),
+        "mme_gave_up_pct": med_spread("mme_gave_up_pct"),
         "soc_w": med_spread("soc_w"),
         "gpu_w": med_spread("gpu_w"),
         "npu_w": med_spread("npu_w"),
@@ -1355,11 +1648,26 @@ def main() -> int:
                              "r35_7d_pace_before", "r35_7d_pace_fw",
                              "r36_all", "r36_kcd2_gap", "r36_clair_cliff", "r36_dx12_fov_area",
                              "r36_step3_tier2", "r36_step3_tier2_clair", "r36_step4_isolate", "r36_step5_kcd2_2x2",
+                             "r37_kcd2_diag", "r37_step7_final",
+                             "r37_step2_flow", "r37_step2_clair", "r37_step3_pickup",
+                             "r37_step4_pace", "r37_step5_framewarp", "r37_step6_dx12_fov",
+                             "r37_step7a_async", "r37_step7b_long", "r37_step7c_sync",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
                              "r33_wsi_async", "r33_wsi_sync", "r33_sync_overlap", "r33_foveate_retest"],
                     help="Phases to run (default: all)")
+    ap.add_argument("--eval-motion-match", type=int, default=0,
+                    help="r37 Step 1: Pass --eval-motion-match <stride> to EVERY arm in r37 phases (0 = off)")
+    ap.add_argument("--step2-winner", choices=["gpu_steps_nocatchup", "cpu_steps_nocatchup"],
+                    default="gpu_steps_nocatchup",
+                    help="r37 Step 2 Clair Obscur candidate arm against shed (default: gpu_steps_nocatchup)")
+    ap.add_argument("--r37-long-seconds", type=int, default=90,
+                    help="Measured seconds per arm for r37 long phases (r37_step4_pace, r37_step7b_long; trimmed default: 90s)")
+    ap.add_argument("--r37-step4-blocks", type=int, default=4,
+                    help="Interleaved paired blocks for r37_step4_pace (default: 4)")
+    ap.add_argument("--r37-7b-blocks", type=int, default=6,
+                    help="Interleaved paired blocks for r37_step7b_long (default: 6)")
     ap.add_argument("--aa-summary", type=Path, default=None,
                     help="Optional prior same-scene summary.json containing A/A noise floors keyed by (mode, preset)")
     ap.add_argument("--light-load", action="store_true",
@@ -1393,16 +1701,23 @@ def main() -> int:
 
     plan = build_plan(args)
     git_info = get_git_commit_info()
+    def _phase_arm_seconds(pid: str) -> int:
+        if pid == "r35_7b_auto_long_640":
+            return args.long_arm_seconds
+        if pid in ("r37_step4_pace_640", "r37_step7b_long_640"):
+            return args.r37_long_seconds
+        return args.seconds
+
     if args.dry_run:
         total_arms = sum(len(arms) for _, _, arms in plan)
         est_s = args.prewarm_seconds
         for pid, _, arms in plan:
-            arm_s = args.long_arm_seconds if pid == "r35_7b_auto_long_640" else args.seconds
+            arm_s = _phase_arm_seconds(pid)
             est_s += len(arms) * (arm_s + args.warmup_seconds + 3)
         est_min = est_s / 60.0
         print(f"=== DRY RUN: {len(plan)} phases, {total_arms} arms, ~{est_min:.1f} min | commit={git_info['short']} dirty={git_info['dirty']} ===")
         for pid, desc, sched in plan:
-            arm_s = args.long_arm_seconds if pid == "r35_7b_auto_long_640" else args.seconds
+            arm_s = _phase_arm_seconds(pid)
             print(f"\n[{pid}] ({arm_s}s/arm) {desc}")
             for tag, grp, mode, pres, preset, extra, exp_fov, blk in sched:
                 print(f"  - b{blk} {tag:<22} | {mode:5s} {pres:6s} {preset:<10s} {' '.join(extra)}")
@@ -1470,7 +1785,7 @@ def main() -> int:
             except Exception:
                 pass
             phase_rows: list[dict] = []
-            phase_arm_s = args.long_arm_seconds if pid == "r35_7b_auto_long_640" else args.seconds
+            phase_arm_s = _phase_arm_seconds(pid)
             for tag, grp, mode, pres, preset, extra, exp_fov, blk in sched:
                 row = run_arm(
                     overlay_exe, env, sampler, args.out_dir, hwnd,
@@ -1479,6 +1794,7 @@ def main() -> int:
                     block_idx=blk, use_presentmon=use_pm, trace_lifecycle=args.trace_lifecycle,
                     expect_heavy_load=not args.light_load,
                     expect_auto_off=args.expect_auto_off,
+                    allow_zero_fills=(pid == "r37_step5_framewarp_640"),
                 )
                 row["phase"] = pid
                 row["git_commit"] = git_info["commit"]

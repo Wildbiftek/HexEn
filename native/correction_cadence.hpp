@@ -178,6 +178,8 @@ struct DeliveryTiming {
     double source=0, queued=0, started=0, published=0, taken=0;
     // Host-side graph execution intervals. A skipped pass has no interval.
     double first_begin=0, first_end=0, second_begin=0, second_end=0;
+    // r37 Step 3: Real proxy submit & completion timestamps (same monotonic clock as source/queued).
+    double proxy_submit_ms=0, proxy_done_ms=0;
     double cap_hz=0, cap_wait_ms=0;
     bool full_work=false;
     int work_preset=-1;

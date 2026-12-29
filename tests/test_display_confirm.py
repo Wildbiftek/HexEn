@@ -534,6 +534,118 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertEqual(row["vk_gate_fps_dropped_adjusted"], 14)
         self.assertAlmostEqual(row["pace_before_active_pct"], 85.0, places=1)
 
+    def test_r37_picture_regression_gate_and_telemetry_extraction(self):
+        from scripts import bench_r32_live_ac as br
+        from scripts import bench_stats as bs
+
+        # 1. Picture-matching gate: improving speed while clearly worsening bad_moving_pct MUST NOT pass!
+        base_rows = [
+            {"block": i + 1, "fresh_s": 25.0, "age_p95_ms": 80.0, "gap_p95_ms": 50.0,
+             "game_fps": 35.0, "confirmed_displayed_fps": 35.0, "joules_per_confirmed_display": 1.4,
+             "mme_bad_moving_pct": 9.0 + 0.1 * (i % 2), "validity": {"status": "VALID"}}
+            for i in range(6)
+        ]
+        cand_rows = [
+            {"block": i + 1, "fresh_s": 30.0, "age_p95_ms": 65.0, "gap_p95_ms": 42.0,
+             "game_fps": 42.0, "confirmed_displayed_fps": 42.0, "joules_per_confirmed_display": 1.2,
+             "mme_bad_moving_pct": 16.5 + 0.1 * (i % 2), "validity": {"status": "VALID"}}
+            for i in range(6)
+        ]
+        comp_trade = bs.paired_comparison(base_rows, cand_rows, mode="async")
+        self.assertEqual(comp_trade["metrics"]["game_fps"]["verdict"], "IMPROVED")
+        self.assertEqual(comp_trade["metrics"]["mme_bad_moving_pct"]["verdict"], "REGRESSED")
+        self.assertTrue(comp_trade["picture_regressed"])
+        self.assertFalse(comp_trade["all_primary_passed"])
+        tbl = bs.format_comparison_table("base", "cand", comp_trade)
+        self.assertIn("PICTURE TRADE", tbl)
+
+        # When moving-tile matching is equal/better, all_primary_passed holds.
+        cand_clean = [dict(r, mme_bad_moving_pct=8.8 + 0.1 * (i % 2)) for i, r in enumerate(cand_rows)]
+        comp_ok = bs.paired_comparison(base_rows, cand_clean, mode="async")
+        self.assertFalse(comp_ok["picture_regressed"])
+        self.assertTrue(comp_ok["all_primary_passed"])
+
+        # 2. Extract r37 flow shedding, draw stage summary, motion_match_eval & 6-stage pickup breakdown
+        sess = {
+            "overall": {
+                "duration_s": 30.0, "overlay_presents_ok": 1200, "game_fps_avg": 42.5,
+                "fresh_corrections_per_s": 32.0, "correction_age_p50_ms": 62.0,
+                "correction_age_p95_ms": 98.0, "overlay_gap_p95_ms": 46.0,
+            },
+            "hybrid": {
+                "vk_frames": 1200,
+                "vk_flow": {
+                    "catchup_waits": 40, "catchup_already_ready": 1100,
+                    "step_gpu_ms_samples": 1200, "step_gpu_ms_p50": 0.19, "step_gpu_ms_p95": 0.42,
+                },
+                "vk_stage_summary": {
+                    "samples": 1200,
+                    "flow_ms_p50": 0.04, "flow_ms_p95": 0.12, "flow_over_10ms_pct": 0.1,
+                    "recon_ms_p50": 0.95, "recon_ms_p95": 2.40, "recon_over_10ms_pct": 2.5,
+                    "draw_ms_p50": 1.05, "draw_ms_p95": 2.80, "draw_over_10ms_pct": 2.7,
+                },
+            },
+            "async_handoff": {
+                "pickup_ms_med": 22.4, "pickup_ms_p95": 31.2,
+                "motion_telemetry": {
+                    "flow_steps": {
+                        "mode": "cpu", "backend": "cpu",
+                        "steps_recorded": 1190, "chains_built": 600, "chain_triggers": 85,
+                    }
+                },
+                "motion_match_eval": {
+                    "enabled": True, "stride": 8, "samples": 150, "gpu_flow_samples": 140,
+                    "eval_ms_p50": 1.45, "eval_ms_p95": 1.82,
+                    "overall": {
+                        "tiles_total": 10000, "tiles_moving": 4000, "tiles_still": 6000,
+                        "bad_pct": 6.0, "bad_moving_pct": 12.5, "bad_still_pct": 1.6,
+                        "gave_up_pct": 0.4, "moving_share_pct": 40.0,
+                    },
+                    "by_age": {
+                        "<40ms": {"frames": 50, "tiles_total": 3000, "tiles_moving": 1200, "tiles_still": 1800,
+                                  "bad_moving_pct": 9.0, "bad_still_pct": 1.0, "gave_up_pct": 0.2},
+                    },
+                },
+                "pickup_breakdown": {
+                    "samples": 800, "piggybacked_pct": 75.0, "via_dx12_pct": 0.0,
+                    "npu_busy_at_queue_pct": 20.0, "gpu_ion_lifted_pct": 100.0,
+                    "capture_to_proxy_submit_ms": {"n": 800, "p50": 8.4, "p95": 15.2},
+                    "gpu_queue_wait_ms": {"n": 800, "p50": 12.1, "p95": 21.0},
+                    "proxy_gpu_ms": {"n": 800, "p50": 0.22, "p95": 0.35},
+                    "worker_wakeup_ms": {"n": 800, "p50": 0.85, "p95": 4.2},
+                    "total_pickup_ms": {"n": 800, "p50": 22.3, "p95": 31.1},
+                },
+            },
+            "vk_actual_present_mode": "fifo_wait2",
+            "vk_flow_steps_suspended_frames": 1188,
+            "vk_flow_steps_shed_switches": 3,
+            "vk_dx12_input": {
+                "mode": "off", "submits": 0, "waits_skipped": 0, "busy_skips": 4,
+                "service_ms_p50": 0.0, "service_ms_p95": 0.0,
+                "auto_on_transitions": 0, "auto_off_transitions": 0,
+            },
+            "vk_present_pacing": {
+                "wait_ms_p50": 0.1, "wait_ms_p95": 8.0, "wait_ms_max": 20.0,
+                "wait_over_5ms": 80, "wait_over_40ms": 0,
+                "acquire_ms_p50": 0.05, "acquire_ms_p95": 0.2, "acquire_ms_max": 0.8,
+                "acquire_over_5ms": 0, "acquire_over_40ms": 0,
+                "dx12_wait_calls": 0, "dx12_wait_ms_p50": 0.0, "dx12_wait_ms_p95": 0.0,
+                "dx12_wait_ms_max": 0.0, "dx12_wait_over_5ms": 0, "dx12_wait_over_40ms": 0,
+            },
+        }
+        row, missing = br.extract_session_metrics(sess, mode="async", presentation="vulkan")
+        self.assertEqual(missing, [])
+        self.assertAlmostEqual(row["vk_flow_shed_pct"], 99.0, places=1)
+        self.assertEqual(row["vk_flow_shed_switches"], 3)
+        self.assertEqual(row["vk_flow_backend"], "cpu")
+        self.assertEqual(row["vk_flow_steps_recorded"], 1190)
+        self.assertEqual(row["vk_dx12_busy_skips"], 4)
+        self.assertAlmostEqual(row["vk_stage_recon_p95_ms"], 2.40, places=2)
+        self.assertAlmostEqual(row["mme_bad_moving_pct"], 12.5, places=2)
+        self.assertAlmostEqual(row["mme_eval_ms_p50"], 1.45, places=2)
+        self.assertEqual(row["pickup_breakdown"]["samples"], 800)
+        self.assertAlmostEqual(row["pickup_breakdown"]["gpu_queue_wait_ms"]["p50"], 12.1, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
