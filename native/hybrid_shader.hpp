@@ -240,17 +240,17 @@ float3 sampleMidBoxDx12(float2 aF, float2 bF) {
     float2 hi = clamp(bF, lo + 1e-4, float2(sourceSize));
 
     int mx0 = int(ceil(lo.x * 0.25));
-    int mx1 = int(floor(hi.x * 0.25));
+    int mx1 = min(int(floor(hi.x * 0.25)), sourceSize.x / 4);
     int my0 = int(ceil(lo.y * 0.25));
-    int my1 = int(floor(hi.y * 0.25));
+    int my1 = min(int(floor(hi.y * 0.25)), sourceSize.y / 4);
     int2 midSize = (sourceSize + 3) / 4;
-    // Only use areaMidTex blocks that are full 4x4 interior tiles (not clipped partial edge blocks).
-    mx1 = min(mx1, sourceSize.x / 4);
-    my1 = min(my1, sourceSize.y / 4);
 
     float3 acc = float3(0.0, 0.0, 0.0);
     float wTot = 0.0;
-    if (mx1 - mx0 >= 2 && my1 - my0 >= 2) {
+    bool useMid = (mx1 > mx0 && my1 > my0);
+    float2 inLo = float2(float(mx0 * 4), float(my0 * 4));
+    float2 inHi = float2(float(mx1 * 4), float(my1 * 4));
+    if (useMid) {
         float2 invMid = 1.0 / float2(max(midSize.x, 1), max(midSize.y, 1));
         [loop] for (int my = my0; my < my1; my += 2) {
             float cy = (my + 1 < my1) ? 2.0 : 1.0;
@@ -266,14 +266,20 @@ float3 sampleMidBoxDx12(float2 aF, float2 bF) {
             acc += rowAcc * (cy * 16.0);
             wTot += rowW * (cy * 16.0);
         }
-        float2 inLo = float2(float(mx0 * 4), float(my0 * 4));
-        float2 inHi = float2(float(mx1 * 4), float(my1 * 4));
-        accumBoxExactDx12(lo, float2(hi.x, inLo.y), invTex, acc, wTot);
-        accumBoxExactDx12(float2(lo.x, inHi.y), hi, invTex, acc, wTot);
-        accumBoxExactDx12(float2(lo.x, inLo.y), float2(inLo.x, inHi.y), invTex, acc, wTot);
-        accumBoxExactDx12(float2(inHi.x, inLo.y), float2(hi.x, inHi.y), invTex, acc, wTot);
-    } else {
-        accumBoxExactDx12(lo, hi, invTex, acc, wTot);
+    }
+    // Single loop over border strips (or full box when !useMid) avoids 5x inlining of
+    // accumBoxExactDx12, keeping Adreno register pressure low & wave occupancy high.
+    int nRects = useMid ? 4 : 1;
+    [loop] for (int r = 0; r < nRects; ++r) {
+        float2 rLo = lo;
+        float2 rHi = hi;
+        if (useMid) {
+            if (r == 0)      { rLo = lo;                     rHi = float2(hi.x, inLo.y); }
+            else if (r == 1) { rLo = float2(lo.x, inHi.y);   rHi = hi; }
+            else if (r == 2) { rLo = float2(lo.x, inLo.y);   rHi = float2(inLo.x, inHi.y); }
+            else             { rLo = float2(inHi.x, inLo.y); rHi = float2(hi.x, inHi.y); }
+        }
+        accumBoxExactDx12(rLo, rHi, invTex, acc, wTot);
     }
     return acc / max(wTot, 1e-6);
 }
