@@ -3241,7 +3241,7 @@ struct OverlayState {
     std::atomic<uint64_t> vk_framewarp_fills_session{0};
     std::atomic<int> vk_contention_tier{0};
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
-    std::atomic<bool> vk_contend_shed_flow{false};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default OFF)
+    std::atomic<bool> vk_contend_shed_flow{true};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default ON; --no-vk-contend-shed-flow opt-out)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
@@ -25396,7 +25396,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_framewarp = false;
     bool vk_framewarp_foveate = false;
     bool vk_adaptive_contention = true;
-    bool vk_contend_shed_flow = false;
+    bool vk_contend_shed_flow = true; // Default ON: suspends GPU flow_steps under Tier >= 1 contention (--no-vk-contend-shed-flow opt-out)
     bool vk_tile_mem = true;
     bool vk_sync_ion_lift = false;
 #ifdef _WIN32
