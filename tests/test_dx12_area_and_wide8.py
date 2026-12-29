@@ -95,6 +95,8 @@ class Dx12AreaAndWide8Tests(unittest.TestCase):
         overlay_cpp = (ROOT / "native" / "universal_hexagon_overlay.cpp").read_text(encoding="utf-8")
         self.assertIn("default_area_proxy = (st.release_overlap || all_slot_waits) && !resolve_compute;", overlay_cpp)
         self.assertIn("--no-dx12-area-proxy", overlay_cpp)
+        self.assertIn("bool dx12_foveate_area = true;", overlay_cpp)
+        self.assertIn("--no-dx12-foveate-area", overlay_cpp)
         self.assertIn("dx12_discard = false, dx12_wide_refine = false;", overlay_cpp)
 
         ship_overlap = RENDERER_TRIALS["dx12-direct-clock-overlap"]

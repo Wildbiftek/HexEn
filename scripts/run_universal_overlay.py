@@ -806,6 +806,8 @@ def main() -> int:
                     help="Overlap next frame Vulkan GPU proxy + ION lift across 3 slots while Hexagon V81 computes (default: off).")
     ap.add_argument("--foveate-area", action=argparse.BooleanOptionalAction, default=None,
                     help="Use per-cell QCOM hardware area box filtering for foveated grids on Vulkan (default: on; --no-foveate-area to opt out).")
+    ap.add_argument("--dx12-foveate-area", action=argparse.BooleanOptionalAction, default=None,
+                    help="Use continuous per-cell area box filtering for foveated grids on DX12 (default: on; --no-dx12-foveate-area to opt out).")
     ap.add_argument("--sync-selfcheck", action=argparse.BooleanOptionalAction, default=None,
                     help="Permit Matched Sync on non-32.0.187.1 Adreno X2-90 + V81 drivers after a cached 6-frame offscreen HDR check (default: on)")
     ap.add_argument("--sync-sdr", action="store_true",
@@ -1306,6 +1308,8 @@ def main() -> int:
         cmd.append("--vk-sync-overlap" if args.vk_sync_overlap else "--no-vk-sync-overlap")
     if args.foveate_area is not None:
         cmd.append("--foveate-area" if args.foveate_area else "--no-foveate-area")
+    if args.dx12_foveate_area is not None:
+        cmd.append("--dx12-foveate-area" if args.dx12_foveate_area else "--no-dx12-foveate-area")
     if args.sync_selfcheck is not None:
         cmd.append("--sync-selfcheck" if args.sync_selfcheck else "--no-sync-selfcheck")
     if args.sync_sdr:

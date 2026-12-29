@@ -3590,7 +3590,7 @@ struct OverlayState {
     }
     std::atomic<double> ground_fresh_until{0};
     std::atomic<double> slip_eco_until{0};
-    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=false, dx12_wide_refine=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
+    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false,thermal_fresh=true,refresh_lock=false;
@@ -25425,7 +25425,7 @@ int wmain(int argc, wchar_t** argv) {
     bool force_elastic_sync = false;
     bool pass1_slipstream = false;
     bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
-    bool dx12_foveate_area = false;
+    bool dx12_foveate_area = true; // Default ON whenever foveation is active (--no-dx12-foveate-area opt-out)
     bool dx12_compute_flow = true, dx12_render_pass = true, dx12_defer_join = false;
     int slip_mode=0;
     bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
