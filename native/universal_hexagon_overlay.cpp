@@ -3243,6 +3243,8 @@ struct OverlayState {
     std::atomic<int> vk_contention_tier{0};
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_contend_shed_flow{true};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default ON; --no-vk-contend-shed-flow opt-out)
+    std::atomic<bool> vk_shed_cpu_steps{false};    // r37 Step 2: Optional fallback to CPU flow steps while GPU flow steps are suspended (default OFF)
+    std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
     std::atomic<bool> vk_high_priority_active{false};
@@ -7916,6 +7918,7 @@ struct SessionTelemetry {
     std::vector<double> vk_gate_fps_samples;
     uint64_t vk_gate_fps_dropped_adjusted = 0;
     uint64_t vk_flow_steps_suspended_frames = 0;
+    uint64_t vk_flow_steps_shed_switches = 0;
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
     uint64_t vk_dx12_service_backoffs = 0;
@@ -8252,6 +8255,7 @@ struct SessionTelemetry {
         vk_gate_fps_samples.clear();
         vk_gate_fps_dropped_adjusted = 0;
         vk_flow_steps_suspended_frames = 0;
+        vk_flow_steps_shed_switches = 0;
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
         vk_pace_before_no_frame = 0;
@@ -8625,8 +8629,11 @@ struct SessionTelemetry {
             } : Json(nullptr)},
             {"vk_adaptive_contention", st.vk_adaptive_contention.load()},
             {"vk_contend_shed_flow", st.vk_contend_shed_flow.load()},
+            {"vk_shed_cpu_steps", st.vk_shed_cpu_steps.load()},
+            {"vk_shed_hold_ms", st.vk_shed_hold_ms.load()},
             {"vk_tile_mem", st.vk_tile_mem.load()},
             {"vk_flow_steps_suspended_frames", vk_flow_steps_suspended_frames},
+            {"vk_flow_steps_shed_switches", vk_flow_steps_shed_switches},
             {"vk_sync_ion_lift", st.vk_sync_ion_lift.load()},
             {"auto_vk_sync", st.auto_vk_sync.load()},
             {"vk_high_priority_active", st.vk_high_priority_active.load()},
@@ -10742,6 +10749,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::vk_contention::Policy vk_cont_policy;
                 hexen::vk_contention::Dx12ServiceBackoff vk_dx12_backoff;
                 hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
+                hexen::vk_contention::FlowShedHold vk_shed_hold;
                 double vk_cont_prev_src_ms = 0.0;
                 uint64_t vk_cont_dropped_accum = 0;
                 st.dx12_active=false;
@@ -13496,6 +13504,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_cont_policy.configure(ccfg);
                                             vk_dx12_backoff.reset();
                                             vk_pace_before_policy.reset();
+                                            vk_shed_hold.configure(st.vk_shed_hold_ms.load(std::memory_order_relaxed));
                                             vk_cont_prev_src_ms = 0.0;
                                             vk_cont_dropped_accum = 0;
                                         }
@@ -13789,8 +13798,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                             st.flow_steps_mode.load(std::memory_order_relaxed));
                                                         if (m == hexen::flow_steps::Mode::Off) return;
                                                         // r36 Track 1: Never fall back to CPU flow steps while GPU flow steps are
-                                                        // intentionally suspended under heavy 3D contention!
-                                                        if (vk_raw && vk_raw->flow_steps_suspended()) return;
+                                                        // intentionally suspended under heavy 3D contention, unless --vk-shed-cpu-steps is set!
+                                                        const bool shed_cpu_fb = st.vk_shed_cpu_steps.load(std::memory_order_relaxed);
+                                                        if (vk_raw && vk_raw->flow_steps_suspended() && !shed_cpu_fb) return;
                                                         const bool use_gpu = (vk_raw && vk_raw->flow_steps_gpu_active() &&
                                                                               (m == hexen::flow_steps::Mode::Gpu || m == hexen::flow_steps::Mode::Record));
                                                         pipe.alignment.flow_steps_gpu_used = use_gpu;
@@ -14149,13 +14159,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_contention_tier.store(0, std::memory_order_relaxed);
                                         }
                                         const bool was_flow_susp = vk->flow_steps_suspended();
-                                        const bool shed_flow = st.vk_contend_shed_flow.load(std::memory_order_relaxed) &&
+                                        const bool raw_shed_flow = st.vk_contend_shed_flow.load(std::memory_order_relaxed) &&
                                             (dec.tier >= hexen::vk_contention::Tier::OffloadLift) &&
                                             !st.vk_framewarp.load(std::memory_order_relaxed);
+                                        const bool shed_flow = vk_shed_hold.observe(raw_shed_flow, t_pol_now);
                                         vk->set_flow_steps_suspended(shed_flow);
-                                        if (vk->flow_steps_suspended()) {
+                                        const bool now_flow_susp = vk->flow_steps_suspended();
+                                        if (now_flow_susp != was_flow_susp) {
+                                            ++sess_tel.vk_flow_steps_shed_switches;
+                                        }
+                                        if (now_flow_susp) {
                                             ++sess_tel.vk_flow_steps_suspended_frames;
-                                            if (!was_flow_susp) {
+                                            if (!was_flow_susp && !st.vk_shed_cpu_steps.load(std::memory_order_relaxed)) {
                                                 pipe.alignment.step_chain.reset();
                                                 pipe.alignment.flow_steps_prev_vk_seq = 0;
                                                 pipe.alignment.flow_steps_prev_vk_ms = 0.0;
@@ -14963,7 +14978,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     const hexen::flow_steps::ChainField* vk_chain_ptr = nullptr;
                                     bool vk_chain_record_only = false;
-                                    if (gpu->vk && !gpu->vk->flow_steps_suspended()) {
+                                    if (gpu->vk && (!gpu->vk->flow_steps_suspended() ||
+                                                    st.vk_shed_cpu_steps.load(std::memory_order_relaxed))) {
                                         const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                             st.flow_steps_mode.load(std::memory_order_relaxed));
                                         pipe.alignment.flow_steps_mode = fsm;
@@ -25560,6 +25576,8 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_framewarp_foveate = false;
     bool vk_adaptive_contention = true;
     bool vk_contend_shed_flow = true; // Default ON: suspends GPU flow_steps under Tier >= 1 contention (--no-vk-contend-shed-flow opt-out)
+    bool vk_shed_cpu_steps = false;
+    double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
     bool vk_sync_ion_lift = false;
@@ -25958,6 +25976,11 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--vk-hide-present-wait") vk_hide_present_wait = true;
             else if (arg == L"--vk-contend-shed-flow") vk_contend_shed_flow = true;
             else if (arg == L"--no-vk-contend-shed-flow") vk_contend_shed_flow = false;
+            else if (arg == L"--vk-shed-cpu-steps") vk_shed_cpu_steps = true;
+            else if (arg == L"--no-vk-shed-cpu-steps") vk_shed_cpu_steps = false;
+            else if (arg == L"--vk-shed-hold-ms" || arg.rfind(L"--vk-shed-hold-ms=", 0) == 0) {
+                vk_shed_hold_ms = std::max(0.0, std::stod(arg == L"--vk-shed-hold-ms" ? need() : std::wstring(arg.substr(18))));
+            }
             else if (arg == L"--vk-tile-mem") vk_tile_mem = true;
             else if (arg == L"--no-vk-tile-mem") vk_tile_mem = false;
             else if (arg == L"--eval-motion-match" || arg.rfind(L"--eval-motion-match=", 0) == 0) {
@@ -27097,6 +27120,8 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_framewarp_foveate.store(vk_framewarp_foveate);
         st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.vk_contend_shed_flow.store(vk_contend_shed_flow);
+        st.vk_shed_cpu_steps.store(vk_shed_cpu_steps);
+        st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);
         st.eval_motion_match_stride.store(eval_motion_match_stride);
         st.vk_sync_ion_lift.store(vk_sync_ion_lift);

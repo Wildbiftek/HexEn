@@ -181,7 +181,45 @@ struct HybridStats {
                             {"source",vk_direct.warpSource},{"predictions",vk_direct.predictions},
                             {"compact_pan_error",vk_direct.compactPanError},{"pan_samples",vk_direct.warpSamples},{"pan_held",vk_direct.warpHeldError},
                             {"pan_predicted",vk_direct.warpPredError}}},
-                {"vk_dx_stages",vk_direct.dxTiming},{"vk_elapsed_ms",vk_direct.elapsedDraw},
+                {"vk_dx_stages",vk_direct.dxTiming},
+                {"vk_stage_summary",[&]{
+                    std::vector<double> prx, flw, rcn, drw;
+                    prx.reserve(vk_direct.dxTiming.size());
+                    flw.reserve(vk_direct.dxTiming.size());
+                    rcn.reserve(vk_direct.dxTiming.size());
+                    drw.reserve(vk_direct.dxTiming.size());
+                    uint64_t flw_o10 = 0, rcn_o10 = 0, drw_o10 = 0;
+                    for (const auto& t : vk_direct.dxTiming) {
+                        if (t[0] > 0.0) prx.push_back(t[0]);
+                        if (t[1] > 0.0) { flw.push_back(t[1]); if (t[1] > 10.0) ++flw_o10; }
+                        if (t[2] > 0.0) { rcn.push_back(t[2]); if (t[2] > 10.0) ++rcn_o10; }
+                        if (t[3] > 0.0) { drw.push_back(t[3]); if (t[3] > 10.0) ++drw_o10; }
+                    }
+                    auto spct = [](std::vector<double>& v, double q) -> double {
+                        if (v.empty()) return 0.0;
+                        std::sort(v.begin(), v.end());
+                        return v[std::min(v.size() - 1, size_t(std::llround(double(v.size() - 1) * q)))];
+                    };
+                    auto spct_sorted = [](const std::vector<double>& v, double q) -> double {
+                        if (v.empty()) return 0.0;
+                        return v[std::min(v.size() - 1, size_t(std::llround(double(v.size() - 1) * q)))];
+                    };
+                    const double prx50 = spct(prx, 0.50), prx95 = spct_sorted(prx, 0.95);
+                    const double flw50 = spct(flw, 0.50), flw95 = spct_sorted(flw, 0.95);
+                    const double rcn50 = spct(rcn, 0.50), rcn95 = spct_sorted(rcn, 0.95);
+                    const double drw50 = spct(drw, 0.50), drw95 = spct_sorted(drw, 0.95);
+                    return Json{
+                        {"samples", vk_direct.dxTiming.size()},
+                        {"proxy_ms_p50", prx50}, {"proxy_ms_p95", prx95},
+                        {"flow_ms_p50", flw50}, {"flow_ms_p95", flw95},
+                        {"flow_over_10ms_pct", flw.empty() ? 0.0 : (100.0 * double(flw_o10) / double(flw.size()))},
+                        {"recon_ms_p50", rcn50}, {"recon_ms_p95", rcn95},
+                        {"recon_over_10ms_pct", rcn.empty() ? 0.0 : (100.0 * double(rcn_o10) / double(rcn.size()))},
+                        {"draw_ms_p50", drw50}, {"draw_ms_p95", drw95},
+                        {"draw_over_10ms_pct", drw.empty() ? 0.0 : (100.0 * double(drw_o10) / double(drw.size()))},
+                    };
+                }()},
+                {"vk_elapsed_ms",vk_direct.elapsedDraw},
                 {"vk_gate",{{"host_ms",vk_direct.hostCopyMs},{"grid_reuse",vk_direct.gridReuse},{"grid_writes",vk_direct.gridWrites},
                            {"grid_upload",vk_direct.gridUpload},{"calls",vk_direct.gates},{"wait_ms",vk_direct.gateMs},{"reused",vk_direct.rebound},
                            {"rescued",vk_direct.scanned},{"drained",vk_direct.drained},{"skipped",vk_direct.skipped},

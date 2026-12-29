@@ -497,6 +497,41 @@ void test_honest_source_fps_with_drops() {
     }
 }
 
+void test_flow_shed_hold() {
+    using namespace hexen::vk_contention;
+    // 1. hold_ms == 0 (default): transparent pass-through, counts every flip accurately.
+    {
+        FlowShedHold h;
+        h.configure(0.0);
+        double t = 0.0;
+        for (int i = 0; i < 10; ++i) {
+            const bool want = (i % 2) == 1;
+            const bool out = h.observe(want, t);
+            check(out == want, "hold=0 must pass through raw shedding state");
+            t += 250.0; // 2 Hz flip
+        }
+        check(h.switches() == 9, "hold=0 must record all 9 flips");
+        check(h.suspended_frames() == 5, "hold=0 must count 5 suspended frames");
+    }
+    // 2. hold_ms == 2000: suppresses 2 Hz borderline chatter cleanly.
+    {
+        FlowShedHold h;
+        h.configure(2000.0);
+        double t = 0.0;
+        check(h.observe(false, t) == false, "initial false");
+        t += 16.67;
+        check(h.observe(true, t) == true, "enter shed immediately");
+        check(h.switches() == 1, "1 switch on enter");
+        for (int i = 0; i < 60; ++i) { // ~1000 ms of false requests while held
+            t += 16.67;
+            check(h.observe(false, t) == true, "held true inside 2000 ms window");
+        }
+        t += 1100.0; // >2000 ms since enter
+        check(h.observe(false, t) == false, "exits cleanly once hold window elapses");
+        check(h.switches() == 2, "2 total switches across enter + exit");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -510,6 +545,7 @@ int main() {
     test_dx12_service_backoff();
     test_pace_before_policy();
     test_honest_source_fps_with_drops();
+    test_flow_shed_hold();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }

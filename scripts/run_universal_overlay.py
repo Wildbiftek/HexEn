@@ -919,6 +919,10 @@ def main() -> int:
                     help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-contend-shed-flow", action=argparse.BooleanOptionalAction, default=None,
                     help="Suspend Vulkan GPU flow-step compute under Tier >= 1 contention (default: on; --no-vk-contend-shed-flow to opt out)")
+    ap.add_argument("--vk-shed-cpu-steps", action=argparse.BooleanOptionalAction, default=None,
+                    help="Fallback to CPU flow steps while GPU flow steps are suspended (default: off)")
+    ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
+                    help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
                     help="Opt-in sampled final-field alignment match scorer every N frames (default: off; bare flag = 8)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
@@ -1435,6 +1439,10 @@ def main() -> int:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
     if args.vk_contend_shed_flow is not None:
         cmd.append("--vk-contend-shed-flow" if args.vk_contend_shed_flow else "--no-vk-contend-shed-flow")
+    if args.vk_shed_cpu_steps is not None:
+        cmd.append("--vk-shed-cpu-steps" if args.vk_shed_cpu_steps else "--no-vk-shed-cpu-steps")
+    if args.vk_shed_hold_ms is not None and args.vk_shed_hold_ms >= 0.0:
+        cmd.extend(["--vk-shed-hold-ms", f"{args.vk_shed_hold_ms:.1f}"])
     if args.eval_motion_match is not None and args.eval_motion_match > 0:
         cmd.extend(["--eval-motion-match", str(args.eval_motion_match)])
     if args.vk_sync_ion_lift is not None:

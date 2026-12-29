@@ -705,4 +705,51 @@ private:
     double last_over5_rate_ = 0.0;
 };
 
+// r37 Step 5: Optional minimum hold time & transition counter for GPU flow-step shedding.
+// When hold_ms == 0 (default), acts as a transparent pass-through while accurately counting switches.
+class FlowShedHold {
+public:
+    void configure(double hold_ms) {
+        hold_ms_ = std::max(0.0, hold_ms);
+        reset();
+    }
+    void reset() {
+        active_ = false;
+        initialized_ = false;
+        last_switch_ms_ = -1e9;
+        switches_ = 0;
+        suspended_frames_ = 0;
+    }
+    bool observe(bool raw_want_shed, double now_ms) {
+        if (!initialized_) {
+            initialized_ = true;
+            if (raw_want_shed) {
+                active_ = true;
+                ++switches_;
+                last_switch_ms_ = now_ms;
+            }
+        } else if (raw_want_shed != active_) {
+            if (hold_ms_ <= 0.0 || (now_ms - last_switch_ms_) >= hold_ms_) {
+                active_ = raw_want_shed;
+                ++switches_;
+                last_switch_ms_ = now_ms;
+            }
+        }
+        if (active_) ++suspended_frames_;
+        return active_;
+    }
+    bool active() const { return active_; }
+    double hold_ms() const { return hold_ms_; }
+    uint64_t switches() const { return switches_; }
+    uint64_t suspended_frames() const { return suspended_frames_; }
+
+private:
+    double hold_ms_ = 0.0;
+    bool active_ = false;
+    bool initialized_ = false;
+    double last_switch_ms_ = -1e9;
+    uint64_t switches_ = 0;
+    uint64_t suspended_frames_ = 0;
+};
+
 } // namespace hexen::vk_contention
