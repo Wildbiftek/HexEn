@@ -95,6 +95,24 @@ def extract_session_metrics(
     age_p50 = float(req(ov, "correction_age_p50_ms", "overall") or 0.0)
     age_p95 = float(req(ov, "correction_age_p95_ms", "overall") or 0.0)
     gap_p95 = float(req(ov, "overlay_gap_p95_ms", "overall") or 0.0)
+    gap_p99: float | None = (
+        float(ov["overlay_gap_p99_ms"])
+        if isinstance(ov, dict) and ov.get("overlay_gap_p99_ms") is not None
+        else None
+    )
+    long_gap_share_pct: float | None = (
+        float(ov["overlay_long_gap_share_pct"])
+        if isinstance(ov, dict) and ov.get("overlay_long_gap_share_pct") is not None
+        else None
+    )
+    if long_gap_share_pct is None:
+        pj_rows = (sess.get("present_join") or {}).get("rows") if isinstance(sess.get("present_join"), dict) else None
+        if pj_rows:
+            pj_gaps = [float(r[7]) for r in pj_rows if isinstance(r, (list, tuple)) and len(r) >= 8 and int(r[2]) == 0 and float(r[7]) > 0.0]
+            if pj_gaps:
+                med_g = statistics.median(pj_gaps)
+                if med_g > 0.0:
+                    long_gap_share_pct = 100.0 * sum(1 for g in pj_gaps if g > 1.5 * med_g) / len(pj_gaps)
 
     dx12_frames = int((rc or {}).get("dx12") or 0)
     vk_frames = int((hyb or {}).get("vk_frames") or 0) or int(((hyb or {}).get("vk_direct") or {}).get("frames") or 0)
@@ -231,12 +249,63 @@ def extract_session_metrics(
 
     dx12_active_share_pct: float | None = None
     dx12_late_draw_rate_pct: float | None = None
+    pace_before_active_pct: float | None = None
+    vk_tier0_pct: float | None = None
+    vk_tier1_pct: float | None = None
+    vk_tier2_pct: float | None = None
+    vk_tier2_blocked: int | None = None
+    vk_tier2_gate: str | None = None
+    vk_gate_fps_ewma: float | None = None
+    vk_gate_fps_mean: float | None = None
+    vk_gate_fps_p50: float | None = None
+    vk_gate_fps_dropped_adjusted: int | None = None
+    vk_single_submit_pct: float | None = None
+
+    denom_frames = vk_frames if vk_frames > 0 else presents
     if presentation == "vulkan" and vk_dx12_submits is not None:
-        denom_frames = vk_frames if vk_frames > 0 else presents
         if denom_frames > 0:
             dx12_active_share_pct = min(100.0, 100.0 * float(vk_dx12_submits) / float(denom_frames))
         if vk_dx12_submits > 0 and vk_dx12_late_draw_fallbacks is not None:
             dx12_late_draw_rate_pct = 100.0 * float(vk_dx12_late_draw_fallbacks) / float(vk_dx12_submits)
+
+    if presentation == "vulkan":
+        if isinstance(vk_pace, dict) and "pace_before_capture_active_frames" in vk_pace and denom_frames > 0:
+            pace_before_active_pct = min(
+                100.0, 100.0 * float(vk_pace.get("pace_before_capture_active_frames") or 0) / float(denom_frames)
+            )
+        vk_cs = sess.get("vk_contention_stats")
+        if isinstance(vk_cs, dict) and vk_cs.get("enabled"):
+            ft0 = int(vk_cs.get("frames_tier0") or 0)
+            ft1 = int(vk_cs.get("frames_tier1") or 0)
+            ft2 = int(vk_cs.get("frames_tier2") or 0)
+            ft_tot = ft0 + ft1 + ft2
+            if ft_tot > 0:
+                vk_tier0_pct = 100.0 * ft0 / ft_tot
+                vk_tier1_pct = 100.0 * ft1 / ft_tot
+                vk_tier2_pct = 100.0 * ft2 / ft_tot
+            vk_tier2_blocked = int(vk_cs.get("tier2_fps_blocked") or 0)
+            if vk_cs.get("tier2_gate") is not None:
+                vk_tier2_gate = str(vk_cs["tier2_gate"])
+            if vk_cs.get("gate_fps_ewma") is not None and float(vk_cs["gate_fps_ewma"]) > 0.0:
+                vk_gate_fps_ewma = float(vk_cs["gate_fps_ewma"])
+            if vk_cs.get("gate_fps_mean") is not None and float(vk_cs["gate_fps_mean"]) > 0.0:
+                vk_gate_fps_mean = float(vk_cs["gate_fps_mean"])
+            if vk_cs.get("gate_fps_p50") is not None and float(vk_cs["gate_fps_p50"]) > 0.0:
+                vk_gate_fps_p50 = float(vk_cs["gate_fps_p50"])
+            if vk_cs.get("dropped_adjusted_frames") is not None:
+                vk_gate_fps_dropped_adjusted = int(vk_cs["dropped_adjusted_frames"])
+        pig = None
+        early = None
+        if isinstance(vk_pace, dict) and "proxy_piggybacked" in vk_pace and "proxy_early" in vk_pace:
+            pig = int(vk_pace.get("proxy_piggybacked") or 0)
+            early = int(vk_pace.get("proxy_early") or 0)
+        elif isinstance(hyb, dict) and isinstance(hyb.get("vk_direct"), dict):
+            vd = hyb["vk_direct"]
+            if "proxy_piggybacked" in vd and "proxy_early" in vd:
+                pig = int(vd.get("proxy_piggybacked") or 0)
+                early = int(vd.get("proxy_early") or 0)
+        if pig is not None and early is not None and (pig + early) > 0:
+            vk_single_submit_pct = 100.0 * float(pig) / float(pig + early)
 
     fills_presented = int((fw_stats or {}).get("fills_presented") or 0) if isinstance(fw_stats, dict) else 0
     if "--vk-framewarp" in extra_args and not isinstance(fw_stats, dict):
@@ -254,6 +323,19 @@ def extract_session_metrics(
         "age_p50_ms": round(age_p50, 2),
         "age_p95_ms": round(age_p95, 2),
         "gap_p95_ms": round(gap_p95, 2),
+        "gap_p99_ms": _r(gap_p99, 2),
+        "long_gap_share_pct": _r(long_gap_share_pct, 2),
+        "vk_tier0_pct": _r(vk_tier0_pct, 1),
+        "vk_tier1_pct": _r(vk_tier1_pct, 1),
+        "vk_tier2_pct": _r(vk_tier2_pct, 1),
+        "vk_tier2_blocked": vk_tier2_blocked,
+        "vk_tier2_gate": vk_tier2_gate,
+        "vk_single_submit_pct": _r(vk_single_submit_pct, 1),
+        "vk_gate_fps_ewma": _r(vk_gate_fps_ewma, 2),
+        "vk_gate_fps_mean": _r(vk_gate_fps_mean, 2),
+        "vk_gate_fps_p50": _r(vk_gate_fps_p50, 2),
+        "vk_gate_fps_dropped_adjusted": vk_gate_fps_dropped_adjusted,
+        "pace_before_active_pct": _r(pace_before_active_pct, 1),
         "preset": (cfg or {}).get("preset") or "",
         "foveated_preset": (cfg or {}).get("foveated_preset") or "",
         "foveation_enabled": bool(((cfg or {}).get("foveation") or {}).get("enabled")),
@@ -487,6 +569,70 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
                  ["--foveate", "--foveate-pair", "balanced", "--no-dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
                 ("r36_dx_fov_on", "async", "dx12", "2x_512_640",
                  ["--foveate", "--foveate-pair", "balanced", "--dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r36_step3_tier2" in want:
+        plan.append((
+            "r36_step3_tier2_640",
+            f"r36 Step 3 Tier 2 Gate Experiment (Async 1x_640, Pure Vulkan): auto vs nogate vs block vs DX12 ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_t2_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-tier2-gate", "auto", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_t2_nogate", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-tier2-gate", "nogate", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_t2_block", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-tier2-gate", "block", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_t2_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r36_step3_tier2_clair" in want:
+        plan.append((
+            "r36_step3_tier2_clair_640",
+            f"r36 Step 3 Clair Obscur Tier 2 Check (Async 1x_640, Pure Vulkan): auto vs nogate ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_t2c_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-tier2-gate", "auto", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_t2c_nogate", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-tier2-gate", "nogate", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r36_step4_isolate" in want:
+        plan.append((
+            "r36_step4_isolate_640",
+            f"r36 Step 4 Single-Variable Isolation (1x_640, --trace-lifecycle): vk_no_npu vs vk_async vs vk_noflow vs vk_sync_640 vs DX12 ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_iso_vk_nonpu", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-no-npu", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"], False),
+                ("r36_iso_vk_ship", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"], False),
+                ("r36_iso_vk_noflow", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--no-vk-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"], False),
+                ("r36_iso_vk_sync640", "sync", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--no-vk-sync-overlap", "--vk-present-mode", "fifo_wait2", "--trace-lifecycle"], False),
+                ("r36_iso_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps", "--trace-lifecycle"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r36_step5_kcd2_2x2" in want:
+        plan.append((
+            "r36_step5_kcd2_2x2_640",
+            f"r36 Step 5 KCD II 2x2 Factorial (pace_before off/on/auto x dx12_input off/on) ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_pb0_dx0", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-pace-before-capture", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_pb0_dx1", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--vk-pace-before-capture", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_pb1_dx0", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-pace-before-capture", "on", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_pb1_dx1", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "on", "--vk-dx12-readback", "copy", "--vk-pace-before-capture", "on", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_pba_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-pace-before-capture", "auto", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
             ], blocks=n_blocks),
         ))
 
@@ -892,7 +1038,7 @@ def run_arm(
         "--session-seconds", str(seconds),
         "--session-log", str(log_json),
     ]
-    if trace_lifecycle:
+    if trace_lifecycle and "--trace-lifecycle" not in extra_args:
         cmd.append("--trace-lifecycle")
     if mode == "async":
         cmd.append("--local-motion")
@@ -1031,7 +1177,10 @@ def run_arm(
         )
     print(
         f"  [{status}] {tag:<22} | fresh {row['fresh_s']:5.2f}/s | age50/95 {row['age_p50_ms']:5.1f}/{row['age_p95_ms']:5.1f}ms "
-        f"| gap95 {row['gap_p95_ms']:5.1f}ms | game {row['game_fps']:5.1f} | SoC {_fmt(row['soc_w'], '', 'W')} GPU {_fmt(row['gpu_w'], '', 'W')} NPU {_fmt(row['npu_w'], '', 'W')} "
+        f"| gap95/99 {row['gap_p95_ms']:5.1f}/{_fmt(row.get('gap_p99_ms'), '.1f')}ms(>1.5x={_fmt(row.get('long_gap_share_pct'), '.1f', '%')}) "
+        f"| game {row['game_fps']:5.1f} (gate {_fmt(row.get('vk_gate_fps_p50'), '.1f')}) "
+        f"| T={_fmt(row.get('vk_tier0_pct'), '.0f')}/{_fmt(row.get('vk_tier1_pct'), '.0f')}/{_fmt(row.get('vk_tier2_pct'), '.0f')}% ss={_fmt(row.get('vk_single_submit_pct'), '.0f', '%')} "
+        f"| SoC {_fmt(row['soc_w'], '', 'W')} GPU {_fmt(row['gpu_w'], '', 'W')} NPU {_fmt(row['npu_w'], '', 'W')} "
         f"| pm={row['vk_actual_present_mode'] or 'n/a'} pace={row['pace_wait_placement']}({_fmt(row['pace_wait_p50_ms'])}/{_fmt(row['pace_wait_p95_ms'], '', 'ms')}) "
         f"dxIn={_fmt(row['vk_dx12_submits'])}(share={_fmt(row['dx12_active_share_pct'], '.1f', '%')},"
         f"late={_fmt(row['dx12_late_draw_rate_pct'], '.1f', '%')},"
@@ -1066,7 +1215,15 @@ def summarize_group(rows: list[dict]) -> dict:
         "age_p50_ms": med_spread("age_p50_ms"),
         "age_p95_ms": med_spread("age_p95_ms"),
         "gap_p95_ms": med_spread("gap_p95_ms"),
+        "gap_p99_ms": med_spread("gap_p99_ms"),
+        "long_gap_share_pct": med_spread("long_gap_share_pct"),
         "game_fps": med_spread("game_fps"),
+        "vk_gate_fps_p50": med_spread("vk_gate_fps_p50"),
+        "vk_tier0_pct": med_spread("vk_tier0_pct"),
+        "vk_tier1_pct": med_spread("vk_tier1_pct"),
+        "vk_tier2_pct": med_spread("vk_tier2_pct"),
+        "vk_single_submit_pct": med_spread("vk_single_submit_pct"),
+        "pace_before_active_pct": med_spread("pace_before_active_pct"),
         "pace_wait_p50_ms": med_spread("pace_wait_p50_ms"),
         "pace_wait_p95_ms": med_spread("pace_wait_p95_ms"),
         "pace_wait_placement": placements[0] if len(placements) == 1 else ",".join(placements),
@@ -1096,13 +1253,29 @@ def print_phase_summary(phase_id: str, desc: str, phase_rows: list[dict]) -> dic
     summaries = {g: summarize_group(rs) for g, rs in by_group.items()}
     print(f"\n  Summary [{phase_id}] — {desc}", flush=True)
     print(
-        f"  {'Group':<20} | {'fresh/s':<17} | {'age50/95 ms':<14} | {'gap95 ms':<17} | {'game FPS':<17} "
-        f"| {'pick50/95 ms':<13} | {'pace50/95 ms (where)':<26} | {'dx12% / late% / bo / rp':<24} | {'SoC/GPU/NPU W'}",
+        f"  {'Group':<20} | {'fresh/s':<17} | {'age50/95 ms':<14} | {'gap95/99 (>1.5x%)':<21} | {'game / gate FPS':<18} "
+        f"| {'T0/T1/T2% (ss%)':<19} | {'pick50/95 ms':<13} | {'pace50/95 ms (where)':<26} | {'dx12% / late% / bo / rp':<24} | {'SoC/GPU/NPU W'}",
         flush=True,
     )
     for g, s in summaries.items():
         sw = f"{s['soc_w']['med']:.1f}/{s['gpu_w']['med']:.1f}/{s['npu_w']['med']:.1f}" if (s["soc_w"] and s["gpu_w"] and s["npu_w"]) else "n/a"
         a50_95 = f"{s['age_p50_ms']['med']:.1f}/{s['age_p95_ms']['med']:.1f}" if (s["age_p50_ms"] and s["age_p95_ms"]) else "n/a"
+        g95 = f"{s['gap_p95_ms']['med']:.1f}" if s["gap_p95_ms"] else "n/a"
+        g99 = f"{s['gap_p99_ms']['med']:.1f}" if s.get("gap_p99_ms") else "n/a"
+        lgs = f"{s['long_gap_share_pct']['med']:.1f}%" if s.get("long_gap_share_pct") else "n/a"
+        gap_col = f"{g95}/{g99} ({lgs})"
+        gfps = f"{s['game_fps']['med']:.1f}" if s["game_fps"] else "n/a"
+        gate_fps = f"{s['vk_gate_fps_p50']['med']:.1f}" if s.get("vk_gate_fps_p50") else "n/a"
+        fps_col = f"{gfps} / {gate_fps}"
+        t_col = (
+            f"{s['vk_tier0_pct']['med']:.0f}/{s['vk_tier1_pct']['med']:.0f}/{s['vk_tier2_pct']['med']:.0f}% "
+            f"({s['vk_single_submit_pct']['med']:.0f}%)"
+            if (s.get("vk_tier0_pct") and s.get("vk_single_submit_pct"))
+            else (
+                f"{s['vk_tier0_pct']['med']:.0f}/{s['vk_tier1_pct']['med']:.0f}/{s['vk_tier2_pct']['med']:.0f}% (n/a)"
+                if s.get("vk_tier0_pct") else "n/a"
+            )
+        )
         pk = f"{s['npu_pickup_p50_ms']['med']:.1f}/{s['npu_pickup_p95_ms']['med']:.1f}" if (s["npu_pickup_p50_ms"] and s["npu_pickup_p95_ms"]) else "n/a"
         pw = (
             f"{s['pace_wait_p50_ms']['med']:.2f}/{s['pace_wait_p95_ms']['med']:.2f} ({s['pace_wait_placement']})"
@@ -1115,7 +1288,7 @@ def print_phase_summary(phase_id: str, desc: str, phase_rows: list[dict]) -> dic
         rp = f"{s['dx12_service_reprobes']['med']:.0f}" if s["dx12_service_reprobes"] else "n/a"
         print(
             f"  {g:<20} | {fmt_ms_cell(s['fresh_s']):<17} | {a50_95:<14} "
-            f"| {fmt_ms_cell(s['gap_p95_ms']):<17} | {fmt_ms_cell(s['game_fps']):<17} "
+            f"| {gap_col:<21} | {fps_col:<18} | {t_col:<19} "
             f"| {pk:<13} | {pw:<26} | {f'{sh}/{lt}/{bo}/{rp}':<24} | {sw}",
             flush=True,
         )
@@ -1181,6 +1354,7 @@ def main() -> int:
                     choices=["all", "r35_all", "r35_7a_async", "r35_7b_auto_long", "r35_7c_sync",
                              "r35_7d_pace_before", "r35_7d_pace_fw",
                              "r36_all", "r36_kcd2_gap", "r36_clair_cliff", "r36_dx12_fov_area",
+                             "r36_step3_tier2", "r36_step3_tier2_clair", "r36_step4_isolate", "r36_step5_kcd2_2x2",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",

@@ -67,6 +67,8 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "real_confirmed_age_p95_ms": False,
     "real_ptd_p95_ms": False,
     "gap_p95_ms": False,
+    "gap_p99_ms": False,
+    "long_gap_share_pct": False,
     "confirmed_displayed_fps": True,
     "dropped_pct": False,
     "game_fps": True,

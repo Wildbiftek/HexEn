@@ -459,6 +459,81 @@ class DisplayConfirmTests(unittest.TestCase):
         row, _ = br.extract_session_metrics(sess, mode="sync", presentation="dx12")
         self.assertEqual(row["foveation_single"], "800")
 
+    def test_r36_tier_shares_single_submit_gate_fps_and_long_gap_share(self):
+        from scripts import bench_r32_live_ac as br
+
+        # 1. PresentMon long-gap share (> 1.5x arm median gap) + pm_gap_p99_ms
+        freq = 10_000_000
+        pid = 9001
+        base_qpc = 100 * freq
+        # 20 display intervals: 18 at 33.3 ms, 2 long gaps at 66.7 ms (> 1.5 * 33.3 = 50 ms) => 10.0%
+        rows = []
+        t = base_qpc
+        for i in range(21):
+            rows.append((pid, freq, t, 1, 33.3 if i else "", 8.0, 0, 8, 2.0, 0.2))
+            dt_ms = 66.7 if i in (5, 14) else 33.3
+            t += int(round((dt_ms / 1000.0) * freq))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pm_gaps.csv"
+            _write_csv(p, rows)
+            pm = dc.parse_presentmon_csv(
+                p, pid=pid, qpc_window=(base_qpc - freq, t + freq), qpc_frequency=freq,
+                expected_duration_s=0.73,
+            )
+            self.assertAlmostEqual(pm["display_gap_long_share_pct"], 10.0, places=1)
+            extra = dc.enrich_energy_and_display_age({"soc_w": 30.0, "fresh_s": 25.0}, pm)
+            self.assertAlmostEqual(extra["pm_long_gap_share_pct"], 10.0, places=1)
+            self.assertGreater(extra["pm_gap_p99_ms"], 60.0)
+
+        # 2. Session JSON tier shares, single-submit %, honest gate FPS, gap_p99 & long_gap_share
+        sess = {
+            "overall": {
+                "duration_s": 30.0, "overlay_presents_ok": 1000, "game_fps_avg": 41.2,
+                "fresh_corrections_per_s": 26.5, "correction_age_p50_ms": 22.0,
+                "correction_age_p95_ms": 48.0, "overlay_gap_p95_ms": 50.0,
+                "overlay_gap_p99_ms": 68.4, "overlay_long_gap_share_pct": 8.5,
+            },
+            "hybrid": {"vk_frames": 1000},
+            "renderer_counts": {"dx12": 0, "cpu": 0},
+            "async_handoff": {"pickup_ms_med": 3.1, "pickup_ms_p95": 8.2},
+            "vk_actual_present_mode": "fifo_wait2",
+            "vk_contention_stats": {
+                "enabled": True, "samples": 1000,
+                "frames_tier0": 100, "frames_tier1": 400, "frames_tier2": 500,
+                "tier2_fps_blocked": 12, "tier2_gate": "nogate",
+                "gate_fps_ewma": 40.8, "gate_fps_mean": 40.5, "gate_fps_p50": 41.0,
+                "dropped_adjusted_frames": 14,
+            },
+            "vk_dx12_input": {
+                "mode": "off", "submits": 0, "waits_skipped": 0,
+                "service_ms_p50": 0.0, "service_ms_p95": 0.0,
+                "auto_on_transitions": 0, "auto_off_transitions": 0,
+            },
+            "vk_present_pacing": {
+                "wait_ms_p50": 0.5, "wait_ms_p95": 12.0, "wait_ms_max": 32.0,
+                "wait_over_5ms": 180, "wait_over_40ms": 0,
+                "acquire_ms_p50": 0.1, "acquire_ms_p95": 0.5, "acquire_ms_max": 1.2,
+                "acquire_over_5ms": 0, "acquire_over_40ms": 0,
+                "dx12_wait_calls": 0, "dx12_wait_ms_p50": 0.0, "dx12_wait_ms_p95": 0.0,
+                "dx12_wait_ms_max": 0.0, "dx12_wait_over_5ms": 0, "dx12_wait_over_40ms": 0,
+                "pace_before_capture_mode": "auto", "pace_before_capture_active_frames": 850,
+                "proxy_piggybacked": 480, "proxy_early": 520,
+            },
+        }
+        row, missing = br.extract_session_metrics(sess, mode="async", presentation="vulkan")
+        self.assertEqual(missing, [])
+        self.assertAlmostEqual(row["gap_p99_ms"], 68.4, places=2)
+        self.assertAlmostEqual(row["long_gap_share_pct"], 8.5, places=2)
+        self.assertAlmostEqual(row["vk_tier0_pct"], 10.0, places=1)
+        self.assertAlmostEqual(row["vk_tier1_pct"], 40.0, places=1)
+        self.assertAlmostEqual(row["vk_tier2_pct"], 50.0, places=1)
+        self.assertEqual(row["vk_tier2_blocked"], 12)
+        self.assertEqual(row["vk_tier2_gate"], "nogate")
+        self.assertAlmostEqual(row["vk_single_submit_pct"], 48.0, places=1)
+        self.assertAlmostEqual(row["vk_gate_fps_p50"], 41.0, places=1)
+        self.assertEqual(row["vk_gate_fps_dropped_adjusted"], 14)
+        self.assertAlmostEqual(row["pace_before_active_pct"], 85.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

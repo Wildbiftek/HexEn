@@ -229,9 +229,14 @@ def parse_presentmon_csv(
     dropped_frac = superseded_dropped / max(1, submitted)
 
     # Late frames: display gap exceeding 1.5x expected cadence (or > 42 ms for 30 FPS / > 21 ms for 60 FPS).
-    cadence_ref_ms = source_period_ms or (statistics.median(display_gaps_ms) if display_gaps_ms else 33.333)
+    gap_med_ms = statistics.median(display_gaps_ms) if display_gaps_ms else 0.0
+    cadence_ref_ms = source_period_ms or (gap_med_ms if gap_med_ms > 0.0 else 33.333)
     late_threshold_ms = max(refresh_period_ms * 1.6, cadence_ref_ms * 1.45)
     late_frames = sum(1 for g in display_gaps_ms if g > late_threshold_ms)
+    long_gap_15x_count = sum(1 for g in display_gaps_ms if gap_med_ms > 0.0 and g > 1.5 * gap_med_ms)
+    display_gap_long_share_pct = (
+        round(100.0 * long_gap_15x_count / len(display_gaps_ms), 2) if display_gaps_ms else None
+    )
 
     # Framewarp midpoint placement & fill confirmation accounting (when fills were submitted):
     # At 30->60 Hz on 120 Hz (source ~33.33 ms = 4 refreshes), a well-placed fill splits
@@ -381,6 +386,7 @@ def parse_presentmon_csv(
         "late_frames": late_frames,
         "present_modes": mode_counts,
         "display_gap_ms": _dist(display_gaps_ms),
+        "display_gap_long_share_pct": display_gap_long_share_pct,
         "present_to_display_ms": _dist(present_to_display_ms),
         "render_present_ms": _dist(render_present_ms),
         "joined_display_age_ms": joined_age_dist,
@@ -570,6 +576,11 @@ def enrich_energy_and_display_age(
         real_gap = pm_summary.get("real_display_gap_ms") or {}
         if int(real_gap.get("n") or 0) >= 10 and real_gap.get("p95") is not None:
             out["real_display_gap_p95_ms"] = round(float(real_gap["p95"]), 2)
+        disp_gap = pm_summary.get("display_gap_ms") or {}
+        if int(disp_gap.get("n") or 0) >= 10 and disp_gap.get("p99") is not None:
+            out["pm_gap_p99_ms"] = round(float(disp_gap["p99"]), 2)
+        if pm_summary.get("display_gap_long_share_pct") is not None:
+            out["pm_long_gap_share_pct"] = float(pm_summary["display_gap_long_share_pct"])
     return out
 
 

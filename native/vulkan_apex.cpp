@@ -227,6 +227,8 @@ struct ApexRenderer final : AsyncVk {
     uint64_t lastPacedWaitId = 0;
     uint64_t paceBeforeCaptureWaits = 0;
     uint64_t paceBeforeCaptureSkippedInPresent = 0;
+    uint64_t proxyPiggybackedCount = 0;
+    uint64_t proxyEarlyCount = 0;
     double lastBeforeCaptureWaitMs = 0.0;
     hexen::vk_flow_steps::Engine flowStepsEngine;
     bool flowStepsActive = false;
@@ -3584,6 +3586,7 @@ struct ApexRenderer final : AsyncVk {
                     s.stepProduced = false;
                     s.hasStepTs = false;
                     if (waitSkipped && direct) ++direct->semSkipped;
+                    ++proxyEarlyCount;
                     if (direct) ++direct->proxyEarly;
                     return curSlot;
                 }
@@ -3733,6 +3736,7 @@ struct ApexRenderer final : AsyncVk {
         lastProxyOnGfx = false;
         if (runStepBatch) lastStepOnGfx = false;
         s.proxyRecorded = true;
+        ++proxyEarlyCount;
         if (direct) ++direct->proxyEarly;
     }
 
@@ -4377,6 +4381,7 @@ struct ApexRenderer final : AsyncVk {
             }
             ++proxySeq;
             s.proxyTicket = proxySeq;
+            ++proxyPiggybackedCount;
             if (direct) ++direct->proxyPiggybacked;
         } else if (!s.drawUsesDx12Compact && s.proxyTicket > 0) {
             waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
@@ -5045,6 +5050,8 @@ struct ApexRenderer final : AsyncVk {
         ps.pace_before_capture = cfg.pace_before_capture;
         ps.pace_before_capture_waits = paceBeforeCaptureWaits;
         ps.pace_before_capture_skipped_in_present = paceBeforeCaptureSkippedInPresent;
+        ps.proxy_piggybacked = proxyPiggybackedCount;
+        ps.proxy_early = proxyEarlyCount;
         return ps;
     }
 

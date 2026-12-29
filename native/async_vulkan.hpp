@@ -280,6 +280,8 @@ struct AsyncVk {
         bool pace_before_capture = false;
         uint64_t pace_before_capture_waits = 0;
         uint64_t pace_before_capture_skipped_in_present = 0;
+        uint64_t proxy_piggybacked = 0;
+        uint64_t proxy_early = 0;
     };
     struct LastPresentWaitTimes {
         double dx12_wait_ms = 0.0;

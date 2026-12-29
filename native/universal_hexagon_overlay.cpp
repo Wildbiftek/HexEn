@@ -3531,6 +3531,8 @@ struct OverlayState {
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
     std::atomic<int> vk_pace_before_capture_mode{0}; // r36 Track 2: 0=off, 1=auto, 2=on (default OFF)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
+    std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
+    std::atomic<bool> vk_no_npu{false};        // r36 Step 4 diagnostic: Vulkan overlay presenting with NPU work off
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
@@ -8246,6 +8248,13 @@ struct SessionTelemetry {
                 ++pres_busy;
             }
         }
+        const double gap_p50_val = percentile(gaps, .50);
+        uint64_t long_gaps_15x = 0;
+        if (gap_p50_val > 0.0) {
+            const double thr = 1.5 * gap_p50_val;
+            for (double g : gaps) if (g > thr) ++long_gaps_15x;
+        }
+        const double long_gap_share_pct = gaps.empty() ? 0.0 : (100.0 * double(long_gaps_15x) / double(gaps.size()));
         return Json{
             {"window_start_s", t0},
             {"window_end_s", t1},
@@ -8257,9 +8266,10 @@ struct SessionTelemetry {
             {"game_fps_avg", double(gdt.size()) / dur},
             {"overlay_presents_ok", pres_ok},
             {"overlay_gap_samples",gaps.size()},
-            {"overlay_gap_p50_ms",percentile(gaps,.50)},
+            {"overlay_gap_p50_ms",gap_p50_val},
             {"overlay_gap_p95_ms",percentile(gaps,.95)},
             {"overlay_gap_p99_ms",percentile(gaps,.99)},
+            {"overlay_long_gap_share_pct",long_gap_share_pct},
             {"overlay_gaps_over_25ms",over25},
             {"overlay_gaps_over_50ms",over50},
             {"overlay_gaps_over_80ms",over80},{"overlay_gaps_over_100ms",over100},
@@ -8497,6 +8507,10 @@ struct SessionTelemetry {
                     : 0.0},
                 {"gate_fps_p50", percentile(vk_gate_fps_samples, 0.50)},
                 {"dropped_adjusted_frames", vk_gate_fps_dropped_adjusted},
+                {"tier2_gate", [&]() -> const char* {
+                    const int g = st.vk_tier2_gate.load();
+                    return (g == 1) ? "nogate" : ((g == 2) ? "block" : "auto");
+                }()},
             } : Json(nullptr)},
             {"vk_dx12_input", {
                 {"mode", hexen::vk_input::mode_name(static_cast<hexen::vk_input::Mode>(st.vk_dx12_input_mode.load()))},
@@ -8594,6 +8608,8 @@ struct SessionTelemetry {
                 {"pace_before_capture_newer_frame", vk_pace_before_newer_frame},
                 {"pace_before_capture_same_frame", vk_pace_before_same_frame},
                 {"pace_before_capture_no_frame", vk_pace_before_no_frame},
+                {"proxy_piggybacked", vk_present_pacing.proxy_piggybacked},
+                {"proxy_early", vk_present_pacing.proxy_early},
             }},
             {"present_join", [&]() -> Json {
                 Json rows = Json::array();
@@ -13324,7 +13340,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
-                                            ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
+                                            const int t2_gate = st.vk_tier2_gate.load(std::memory_order_relaxed);
+                                            if (t2_gate == 1) {
+                                                ccfg.tier2_min_fps = 0.0;
+                                                ccfg.tier2_exit_fps = 0.0;
+                                                ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
+                                            } else if (t2_gate == 2) {
+                                                ccfg.allow_dynamic_single_submit = false;
+                                            } else {
+                                                ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
+                                            }
                                             vk_cont_policy.configure(ccfg);
                                             vk_dx12_backoff.reset();
                                             vk_pace_before_policy.reset();
@@ -13710,7 +13735,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     continue;
                                 }
                                 if (sess_enabled) copy_at=now_ms();
-                                if (!active_matched_sync && st.dx12_work==Dx12Hybrid::Work::Full) {
+                                if (!active_matched_sync && st.dx12_work==Dx12Hybrid::Work::Full &&
+                                    !(vk && st.vk_no_npu.load(std::memory_order_relaxed))) {
                                     const auto& pair=engine.working(gpu->preset);
                                     const bool mixed_pair=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
                                     const int out_pidx=(pair.is_2x && pair.pass2_idx>=0) ? pair.pass2_idx : pair.pass1_idx;
@@ -15549,10 +15575,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 AsyncVk::Pickup pickup;
 #ifdef HEXEN_ASYNC_VK
                                 if(st.vk_pickup && st.active_rate()==hexen::Rate::Full &&
-                                   gpu->wake && pipe.started)
+                                   gpu->wake && pipe.started &&
+                                   !st.vk_no_npu.load(std::memory_order_relaxed))
                                     pickup=pipe.arm_pickup(st,*gpu);
 #endif
-                                const bool detached=bool(pickup);
+                                const bool vk_no_npu_cur = st.vk_no_npu.load(std::memory_order_relaxed);
+                                const bool detached=bool(pickup) || vk_no_npu_cur;
                                 AsyncVk::Select select;
                                 if(late_select) select=[&]() {
                                     if(gen!=st.target_generation.load() || !st.should_capture || !st.enabled ||
@@ -25387,6 +25415,8 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_hide_present_wait = false;
     hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
+    int vk_tier2_gate = 0;
+    bool vk_no_npu = false;
     bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -25789,6 +25819,15 @@ int wmain(int argc, wchar_t** argv) {
                 if (bms < 0 || bms > 10) throw std::runtime_error("Expected --vk-pace-before-wait-bonus 0..10");
                 vk_pace_before_wait_bonus_ms = uint64_t(bms);
             }
+            else if (arg == L"--vk-tier2-gate" || arg.rfind(L"--vk-tier2-gate=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-tier2-gate" ? need() : std::wstring(arg.substr(16))));
+                if (v == "auto") vk_tier2_gate = 0;
+                else if (v == "nogate") vk_tier2_gate = 1;
+                else if (v == "block") vk_tier2_gate = 2;
+                else throw std::runtime_error("Expected --vk-tier2-gate auto|nogate|block");
+            }
+            else if (arg == L"--vk-no-npu") vk_no_npu = true;
             else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
             else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
@@ -26898,6 +26937,8 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_hide_present_wait.store(vk_hide_present_wait);
         st.vk_pace_before_capture_mode.store(int(vk_pace_before_capture_mode));
         st.vk_pace_before_wait_bonus_ms.store(vk_pace_before_wait_bonus_ms);
+        st.vk_tier2_gate.store(vk_tier2_gate);
+        st.vk_no_npu.store(vk_no_npu);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);
