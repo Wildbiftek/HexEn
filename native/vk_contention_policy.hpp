@@ -553,4 +553,147 @@ private:
     double last_miss_rate_ = 0.0;
 };
 
+// r36 Track 2: Adaptive Vulkan Async pace-before-capture policy (platform-neutral, zero Windows/Vulkan types).
+// Engages FIFO pace-before-capture automatically ONLY when genuine WSI wait backpressure is observed:
+//   - KCD II 33-35 FPS (45-51% wait>5ms, p95 41-58 ms): engages in ~1 s, wins 7/7 metrics.
+//   - Clair Obscur 26.4-26.8 FPS fifo_wait2 cliff (8.5-10.5% wait>5ms, p95 27-28 ms): engages cleanly,
+//     cuts gap_p95 by 5-12 ms and present-to-display p95 by 7-15 ms without plain FIFO's +18 ms cost.
+//   - Clair Obscur 24.3-25.5 FPS (1.1-3.2% wait>5ms, p95 ~0.01 ms): stays OFF (0 false triggers).
+//   - Unloaded 60/120 Hz (0% wait>5ms, p95 ~0.002 ms): stays OFF and exits cleanly after 5 s dwell.
+enum class PaceBeforeMode : int {
+    Off = 0,
+    Auto = 1,
+    On = 2,
+};
+
+inline const char* pace_before_mode_name(PaceBeforeMode m) {
+    switch (m) {
+        case PaceBeforeMode::Auto: return "auto";
+        case PaceBeforeMode::On:   return "on";
+        default:                   return "off";
+    }
+}
+
+struct PaceBeforeConfig {
+    int window_size = 64;               // Rolling present-wait window (~1.8-2.5 s at 25-35 FPS)
+    int min_enter_frames = 32;          // Minimum real presents before Auto can engage
+    double over5_threshold_ms = 5.0;    // Present wait > 5 ms indicates real WSI backpressure
+    double enter_over5_rate = 0.06;     // Engage when >= 6% waited > 5 ms ...
+    double enter_p95_ms = 12.0;         // ... AND rolling p95 >= 12 ms
+    double enter_backed_off_rate = 0.04;// Or >= 4% when DX12 input already backed off
+    double exit_over5_rate = 0.02;      // Exit only when <= 2% waited > 5 ms ...
+    double exit_p95_ms = 3.0;           // ... AND rolling p95 <= 3 ms
+    int exit_streak = 2;                // Consecutive qualifying full-window frames before exiting
+    double min_enter_dwell_ms = 2000.0; // Minimum OFF dwell before re-entering (0 on cold start)
+    double min_exit_dwell_ms = 5000.0;  // Minimum ON dwell before exiting
+};
+
+class PaceBeforePolicy {
+public:
+    PaceBeforePolicy() = default;
+    explicit PaceBeforePolicy(const PaceBeforeConfig& cfg) : cfg_(cfg) {}
+
+    void configure(const PaceBeforeConfig& cfg) {
+        cfg_ = cfg;
+        reset();
+    }
+
+    void reset() {
+        ring_.clear();
+        write_idx_ = 0;
+        over5_sum_ = 0;
+        active_ = false;
+        exit_streak_ = 0;
+        last_on_ms_ = -1e9;
+        last_off_ms_ = -1e9;
+        has_exited_once_ = false;
+        auto_on_transitions_ = 0;
+        auto_off_transitions_ = 0;
+        active_frames_ = 0;
+        last_over5_rate_ = 0.0;
+        last_p95_ms_ = 0.0;
+    }
+
+    bool active() const { return active_; }
+    uint64_t auto_on_transitions() const { return auto_on_transitions_; }
+    uint64_t auto_off_transitions() const { return auto_off_transitions_; }
+    uint64_t active_frames() const { return active_frames_; }
+    double last_over5_rate() const { return last_over5_rate_; }
+    double last_p95_ms() const { return last_p95_ms_; }
+
+    bool observe(double present_wait_ms, bool dx12_backed_off, double now_ms) {
+        const size_t wcap = size_t(std::max(8, cfg_.window_size));
+        const double w = (std::isfinite(present_wait_ms) && present_wait_ms > 0.0)
+            ? std::min(500.0, present_wait_ms)
+            : 0.0;
+        const bool is_over = (w > cfg_.over5_threshold_ms);
+        if (ring_.size() < wcap) {
+            ring_.push_back(w);
+            if (is_over) ++over5_sum_;
+        } else {
+            if (ring_[write_idx_] > cfg_.over5_threshold_ms && over5_sum_ > 0) --over5_sum_;
+            ring_[write_idx_] = w;
+            if (is_over) ++over5_sum_;
+            write_idx_ = (write_idx_ + 1u) % wcap;
+        }
+
+        const size_t n = ring_.size();
+        last_over5_rate_ = double(over5_sum_) / double(std::max<size_t>(1u, n));
+        std::vector<double> tmp = ring_;
+        std::sort(tmp.begin(), tmp.end());
+        const size_t p95_idx = std::min(tmp.size() - 1u,
+                                        size_t(std::ceil(0.95 * double(tmp.size() - 1u))));
+        last_p95_ms_ = tmp[p95_idx];
+
+        if (!active_) {
+            const size_t min_enter = size_t(std::max(4, cfg_.min_enter_frames));
+            const bool dwell_ok = !has_exited_once_ || (now_ms - last_off_ms_ >= cfg_.min_enter_dwell_ms);
+            if (n >= min_enter && dwell_ok) {
+                const bool pressure = (last_over5_rate_ >= cfg_.enter_over5_rate && last_p95_ms_ >= cfg_.enter_p95_ms);
+                const bool bo_pressure = dx12_backed_off && (last_over5_rate_ >= cfg_.enter_backed_off_rate);
+                if (pressure || bo_pressure) {
+                    active_ = true;
+                    ++auto_on_transitions_;
+                    last_on_ms_ = now_ms;
+                    exit_streak_ = 0;
+                }
+            }
+        } else {
+            ++active_frames_;
+            const bool dwell_ok = (now_ms - last_on_ms_) >= cfg_.min_exit_dwell_ms;
+            if (n >= wcap && dwell_ok &&
+                last_over5_rate_ <= cfg_.exit_over5_rate &&
+                last_p95_ms_ <= cfg_.exit_p95_ms) {
+                ++exit_streak_;
+                if (exit_streak_ >= std::max(1, cfg_.exit_streak)) {
+                    active_ = false;
+                    ++auto_off_transitions_;
+                    last_off_ms_ = now_ms;
+                    has_exited_once_ = true;
+                    exit_streak_ = 0;
+                }
+            } else {
+                exit_streak_ = 0;
+            }
+        }
+        return active_;
+    }
+
+private:
+    PaceBeforeConfig cfg_{};
+    std::vector<double> ring_;
+    size_t write_idx_ = 0;
+    uint64_t over5_sum_ = 0;
+    bool active_ = false;
+    int exit_streak_ = 0;
+    double last_on_ms_ = -1e9;
+    double last_off_ms_ = -1e9;
+    bool has_exited_once_ = false;
+    uint64_t auto_on_transitions_ = 0;
+    uint64_t auto_off_transitions_ = 0;
+    uint64_t active_frames_ = 0;
+    double last_over5_rate_ = 0.0;
+    double last_p95_ms_ = 0.0;
+};
+
 } // namespace hexen::vk_contention

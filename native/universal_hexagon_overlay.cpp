@@ -3529,7 +3529,8 @@ struct OverlayState {
     std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
-    std::atomic<bool> vk_pace_before_capture{false}; // r35 Step 5: Async-only FIFO pace wait before capture (default OFF)
+    std::atomic<int> vk_pace_before_capture_mode{0}; // r36 Track 2: 0=off, 1=auto, 2=on (default OFF)
+    std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<bool> auto_vk_sync{false};     // Opt-in Auto+Sync -> Vulkan 1.4 Matched Sync (default OFF until live heavy-3D ABBA passes)
     std::atomic<bool> force_vk_sync_selfcheck_fail{false};
     std::atomic<uint64_t> vk_sync_selfcheck_runs{0};
@@ -7784,6 +7785,9 @@ struct SessionTelemetry {
     uint64_t vk_pace_before_newer_frame = 0;
     uint64_t vk_pace_before_same_frame = 0;
     uint64_t vk_pace_before_no_frame = 0;
+    uint64_t vk_pace_before_auto_on = 0;
+    uint64_t vk_pace_before_auto_off = 0;
+    uint64_t vk_pace_before_active_frames = 0;
     struct PresentJoinSample {
         int64_t present_qpc = 0;
         double age_at_present_start_ms = -1.0;
@@ -8103,6 +8107,9 @@ struct SessionTelemetry {
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
         vk_pace_before_no_frame = 0;
+        vk_pace_before_auto_on = 0;
+        vk_pace_before_auto_off = 0;
+        vk_pace_before_active_frames = 0;
         if (active) {
             game_intervals.reserve(90000);
             presents.reserve(90000);
@@ -8563,6 +8570,12 @@ struct SessionTelemetry {
                 {"present_call_ms_p50", vk_present_pacing.present_call_ms_p50},
                 {"present_call_ms_p95", vk_present_pacing.present_call_ms_p95},
                 {"pace_before_capture", vk_present_pacing.pace_before_capture},
+                {"pace_before_capture_mode", hexen::vk_contention::pace_before_mode_name(
+                    static_cast<hexen::vk_contention::PaceBeforeMode>(st.vk_pace_before_capture_mode.load()))},
+                {"pace_before_capture_auto_on", vk_pace_before_auto_on},
+                {"pace_before_capture_auto_off", vk_pace_before_auto_off},
+                {"pace_before_capture_active_frames", vk_pace_before_active_frames},
+                {"pace_before_wait_bonus_ms", st.vk_pace_before_wait_bonus_ms.load()},
                 {"pace_before_capture_waits", vk_present_pacing.pace_before_capture_waits},
                 {"pace_before_capture_skipped_in_present", vk_present_pacing.pace_before_capture_skipped_in_present},
                 {"pace_before_capture_newer_frame", vk_pace_before_newer_frame},
@@ -10530,6 +10543,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 } vk_slip;
                 hexen::vk_contention::Policy vk_cont_policy;
                 hexen::vk_contention::Dx12ServiceBackoff vk_dx12_backoff;
+                hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
                 double vk_cont_prev_src_ms = 0.0;
                 st.dx12_active=false;
                 st.hybrid_blocker=nullptr;
@@ -12430,7 +12444,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #ifdef HEXEN_ASYNC_VK
                             bool vk_did_pace_before_capture = false;
                             double vk_wgc_latest_before_pace = 0.0;
-                            if (vk && (vk->trial.pre || vk->trial.paceBeforeCapture) &&
+                            if (vk && (vk->trial.pre || vk->pace_before_capture_active()) &&
                                 st.vk_active && st.enabled && !st.sync_mode) {
                                 // No WGC surface is held here. Wait in responsive slices so stop/resize
                                 // stay immediate, then re-check target, generation, and capture state.
@@ -13230,13 +13244,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_dx12_fault_after.load(std::memory_order_relaxed);
                                         vk_trial_cfg.dx12AsyncDrawWaitMs =
                                             st.vk_dx12_async_wait_ms.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.dx12PaceBeforeWaitBonusMs =
+                                            st.vk_pace_before_wait_bonus_ms.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkPresentMode = want_vk_sync
                                             ? st.vk_sync_present_mode.load(std::memory_order_relaxed)
                                             : st.vk_async_present_mode.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkHidePresentWait =
                                             st.vk_hide_present_wait.load(std::memory_order_relaxed);
-                                        vk_trial_cfg.paceBeforeCapture =
-                                            (!want_vk_sync) && st.vk_pace_before_capture.load(std::memory_order_relaxed);
+                                        {
+                                            const auto pb_mode = static_cast<hexen::vk_contention::PaceBeforeMode>(
+                                                st.vk_pace_before_capture_mode.load(std::memory_order_relaxed));
+                                            vk_trial_cfg.paceBeforeCapture =
+                                                (!want_vk_sync) && (pb_mode == hexen::vk_contention::PaceBeforeMode::On);
+                                        }
                                         vk_trial_cfg.vkTileMem =
                                             st.vk_tile_mem.load(std::memory_order_relaxed);
                                         vk_slip.reset();
@@ -13245,6 +13265,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             ccfg.allow_dynamic_single_submit = !st.vk_trial.piggybackProxy;
                                             vk_cont_policy.configure(ccfg);
                                             vk_dx12_backoff.reset();
+                                            vk_pace_before_policy.reset();
                                             vk_cont_prev_src_ms = 0.0;
                                         }
 #endif
@@ -15528,6 +15549,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     continue;
                                 }
                                 gpu->vk_presented(detached);
+#ifdef HEXEN_VK_APEX
+                                if (!vk_is_sync) {
+                                    const auto pb_mode = static_cast<hexen::vk_contention::PaceBeforeMode>(
+                                        st.vk_pace_before_capture_mode.load(std::memory_order_relaxed));
+                                    if (pb_mode == hexen::vk_contention::PaceBeforeMode::Auto) {
+                                        const auto pw = vk->last_present_wait_times();
+                                        const bool want_pb = vk_pace_before_policy.observe(
+                                            pw.present_wait_ms, sess_tel.vk_dx12_service_backed_off, now_ms());
+                                        vk->set_pace_before_capture(want_pb);
+                                        sess_tel.vk_pace_before_auto_on = vk_pace_before_policy.auto_on_transitions();
+                                        sess_tel.vk_pace_before_auto_off = vk_pace_before_policy.auto_off_transitions();
+                                        sess_tel.vk_pace_before_active_frames = vk_pace_before_policy.active_frames();
+                                    } else if (pb_mode == hexen::vk_contention::PaceBeforeMode::On) {
+                                        vk->set_pace_before_capture(true);
+                                        ++sess_tel.vk_pace_before_active_frames;
+                                    } else {
+                                        vk->set_pace_before_capture(false);
+                                    }
+                                }
+#endif
                                 phr=S_OK;
                             } else phr = swapchain->Present1(present_sync_interval, 0, &present_params);
                             if (probe || record_call) QueryPerformanceCounter(&end_call);
@@ -25283,7 +25324,8 @@ int wmain(int argc, wchar_t** argv) {
     int vk_async_present_mode = 2;
     int vk_sync_present_mode = 2;
     bool vk_hide_present_wait = false;
-    bool vk_pace_before_capture = false;
+    hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off;
+    uint64_t vk_pace_before_wait_bonus_ms = 0;
     bool auto_vk_sync = false;
     bool legacy_bright = false;
     bool legacy_bright_explicit = false;
@@ -25662,8 +25704,29 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-contend-shed-flow") vk_contend_shed_flow = false;
             else if (arg == L"--vk-tile-mem") vk_tile_mem = true;
             else if (arg == L"--no-vk-tile-mem") vk_tile_mem = false;
-            else if (arg == L"--vk-pace-before-capture") vk_pace_before_capture = true;
-            else if (arg == L"--no-vk-pace-before-capture") vk_pace_before_capture = false;
+            else if (arg == L"--vk-pace-before-capture" || arg.rfind(L"--vk-pace-before-capture=", 0) == 0) {
+                if (arg.rfind(L"--vk-pace-before-capture=", 0) == 0) {
+                    const std::string v = to_lower_ascii(utf8_from_wide(std::wstring(arg.substr(25))));
+                    if (v == "off") vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off;
+                    else if (v == "auto") vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
+                    else if (v == "on") vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::On;
+                    else throw std::runtime_error("Expected --vk-pace-before-capture off|auto|on");
+                } else if (i + 1 < argc) {
+                    const std::string peek = to_lower_ascii(utf8_from_wide(argv[i + 1]));
+                    if (peek == "off") { vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off; ++i; }
+                    else if (peek == "auto") { vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto; ++i; }
+                    else if (peek == "on") { vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::On; ++i; }
+                    else vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::On;
+                } else {
+                    vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::On;
+                }
+            }
+            else if (arg == L"--no-vk-pace-before-capture") vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off;
+            else if (arg == L"--vk-pace-before-wait-bonus" || arg.rfind(L"--vk-pace-before-wait-bonus=", 0) == 0) {
+                const int bms = std::stoi(arg == L"--vk-pace-before-wait-bonus" ? need() : std::wstring(arg.substr(28)));
+                if (bms < 0 || bms > 10) throw std::runtime_error("Expected --vk-pace-before-wait-bonus 0..10");
+                vk_pace_before_wait_bonus_ms = uint64_t(bms);
+            }
             else if (arg == L"--auto-vk-sync") auto_vk_sync = true;
             else if (arg == L"--no-auto-vk-sync") auto_vk_sync = false;
             else if (arg == L"--legacy-bright") { legacy_bright = true; legacy_bright_explicit = true; }
@@ -26769,7 +26832,8 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_async_present_mode.store(vk_async_present_mode);
         st.vk_sync_present_mode.store(vk_sync_present_mode);
         st.vk_hide_present_wait.store(vk_hide_present_wait);
-        st.vk_pace_before_capture.store(vk_pace_before_capture);
+        st.vk_pace_before_capture_mode.store(int(vk_pace_before_capture_mode));
+        st.vk_pace_before_wait_bonus_ms.store(vk_pace_before_wait_bonus_ms);
         st.auto_vk_sync.store(auto_vk_sync);
         st.legacy_bright.store(legacy_bright);
         st.legacy_bright_explicit.store(legacy_bright_explicit);

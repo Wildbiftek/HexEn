@@ -4098,6 +4098,7 @@ struct ApexRenderer final : AsyncVk {
         bool dx12ObserverArmedEarly = false;
         bool vkObserverArmedEarly = false;
         bool didPresentWait = false;
+        bool skippedWaitFromBeforeCapture = false;
         if (s.dx12JobSubmitted) {
             if (s.drawUsesDx12Compact && s.dx12HostPtr) {
                 dx12Ready = true;
@@ -4172,6 +4173,7 @@ struct ApexRenderer final : AsyncVk {
             if (waitId > 0u) {
                 if (waitId == lastPacedWaitId) {
                     ++paceBeforeCaptureSkippedInPresent;
+                    skippedWaitFromBeforeCapture = true;
                     thisPresentWaitMs = lastBeforeCaptureWaitMs;
                     lastPresentWaits.present_wait_ms = thisPresentWaitMs;
                     lastBeforeCaptureWaitMs = 0.0;
@@ -4210,6 +4212,8 @@ struct ApexRenderer final : AsyncVk {
             bool isError = false;
             bool fatalLoss = false;
             const double tdx0 = nowMs();
+            const uint64_t effAsyncDrawWaitMs = cfg.dx12_async_draw_wait_ms +
+                (skippedWaitFromBeforeCapture ? cfg.dx12_pace_before_wait_bonus_ms : 0ull);
             if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
                 try {
                     if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
@@ -4218,8 +4222,8 @@ struct ApexRenderer final : AsyncVk {
                         dx12TimeoutsExtra.fetch_add(1, std::memory_order_relaxed);
                     } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
                         throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on draw poll");
-                    } else if (cfg.dx12_async_draw_wait_ms > 0) {
-                        waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, cfg.dx12_async_draw_wait_ms, dx12Ps,
+                    } else if (effAsyncDrawWaitMs > 0) {
+                        waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, effAsyncDrawWaitMs, dx12Ps,
                                                      /*count_timeout=*/false, /*after_present_wait=*/didPresentWait) &&
                                  dx12Ps.host_rgba16f != nullptr;
                     } else {
@@ -5047,6 +5051,14 @@ struct ApexRenderer final : AsyncVk {
         return lastPresentWaits;
     }
 
+    void set_pace_before_capture(bool enable) override {
+        cfg.pace_before_capture = enable;
+    }
+
+    bool pace_before_capture_active() const override {
+        return cfg.pace_before_capture;
+    }
+
     int64_t last_present_start_qpc() const override {
         return lastPresentStartQpc.load(std::memory_order_relaxed);
     }
@@ -5145,6 +5157,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.dx12_fault_inject = trial.dx12FaultInject;
     cfg.dx12_fault_after_frames = trial.dx12FaultAfterFrames;
     cfg.dx12_async_draw_wait_ms = trial.dx12AsyncDrawWaitMs;
+    cfg.dx12_pace_before_wait_bonus_ms = trial.dx12PaceBeforeWaitBonusMs;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

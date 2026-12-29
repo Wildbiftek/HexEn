@@ -46,6 +46,7 @@ struct AsyncVk {
         hexen::vk_input::FaultInject dx12FaultInject = hexen::vk_input::FaultInject::None;
         uint32_t dx12FaultAfterFrames = 8;
         uint64_t dx12AsyncDrawWaitMs = 4;
+        uint64_t dx12PaceBeforeWaitBonusMs = 0; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
         int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
         bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
         bool paceBeforeCapture = false; // r35 Step 5: Async-only pace wait before WGC drain (default OFF)
@@ -287,6 +288,8 @@ struct AsyncVk {
     };
     virtual PresentPacingStats present_pacing_stats() const { return {}; }
     virtual LastPresentWaitTimes last_present_wait_times() const { return {}; }
+    virtual void set_pace_before_capture(bool /*enable*/) {}
+    virtual bool pace_before_capture_active() const { return false; }
     virtual int64_t last_present_start_qpc() const { return 0; }
     virtual double last_present_start_wall_ms() const { return 0.0; }
     virtual void set_dx12_input_active(bool /*enable*/) {}
