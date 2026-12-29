@@ -49,6 +49,7 @@ struct AsyncVk {
         int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
         bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
         bool paceBeforeCapture = false; // r35 Step 5: Async-only pace wait before WGC drain (default OFF)
+        bool vkTileMem = true;          // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -207,7 +208,9 @@ struct AsyncVk {
         bool valid = false;
     };
     virtual bool flow_steps_gpu_active() const { return false; }
-    virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/) const { return {}; }
+    virtual void set_flow_steps_suspended(bool /*suspend*/) {}
+    virtual bool flow_steps_suspended() const { return false; }
+    virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/, uint64_t /*wait_ns*/ = 5000000ull) const { return {}; }
     virtual void reset_flow_steps() {}
 
     // Optional Zero-History Vulkan Slipstream Framewarp (--vk-framewarp, off by default).

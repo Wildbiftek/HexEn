@@ -231,6 +231,9 @@ struct ApexRenderer final : AsyncVk {
     hexen::vk_flow_steps::Engine flowStepsEngine;
     bool flowStepsActive = false;
     bool flowCatchupActive = false;
+    bool flowStepsSuspended = false;
+    bool flowStepsRunning() const { return flowStepsActive && !flowStepsSuspended; }
+    bool flowCatchupRunning() const { return flowCatchupActive && !flowStepsSuspended; }
     // Two most recent submitted short steps (index 0 = newest, index 1 = previous) for --flow-catchup.
     uint32_t recentStepSlots[2]{0, 0};
     uint64_t recentStepTickets[2]{0, 0};
@@ -1776,7 +1779,7 @@ struct ApexRenderer final : AsyncVk {
             VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
-            const bool useCatchup = flowCatchupActive && flowCatchupPipe != VK_NULL_HANDLE &&
+            const bool useCatchup = flowCatchupRunning() && flowCatchupPipe != VK_NULL_HANDLE &&
                                     f.pad[1] > 0 && recentStepCount > 0;
             if (useCatchup) {
                 Frame fc = f;
@@ -3623,7 +3626,7 @@ struct ApexRenderer final : AsyncVk {
         s.stepTicket = 0;
         s.stepProduced = false;
         s.hasStepTs = false;
-        if (flowStepsActive) {
+        if (flowStepsRunning()) {
             vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step)");
             vk_check(vkBeginCommandBuffer(s.stepCmd, &bi), "BeginCmd(step)");
             const uint32_t qStep = uint32_t(slotIdx) * 12u + 10u;
@@ -4300,7 +4303,7 @@ struct ApexRenderer final : AsyncVk {
             if (caps.host_image_copy && cfg.use_host_image_copy) {
                 uploadCompactHost(dstCompact, dx12Ps.host_rgba16f);
                 hostGridsUpdated = true;
-                if (flowStepsActive && s.umaProxy.mapped) {
+                if (flowStepsRunning() && s.umaProxy.mapped) {
                     std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
                     flushHostWrites(s.umaProxy);
                     dx12StepNeedUma = true;
@@ -4309,7 +4312,7 @@ struct ApexRenderer final : AsyncVk {
                 std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
                 flushHostWrites(s.umaProxy);
                 s.compactNeedsCopyFromUma = true;
-                dx12StepNeedUma = flowStepsActive;
+                dx12StepNeedUma = flowStepsRunning();
             }
             s.uploadCpuMs += nowMs() - tu0;
         }
@@ -4371,7 +4374,7 @@ struct ApexRenderer final : AsyncVk {
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0};
         }
         // Step 5: draw waits for stepDoneSem ONLY when --flow-catchup is enabled AND flow catch-up ran!
-        if (flowCatchupActive && s.hasFlowTs && pendingFrame.pad[1] > 0 && recentStepCount > 0 && recentStepTickets[0] > 0) {
+        if (flowCatchupRunning() && s.hasFlowTs && pendingFrame.pad[1] > 0 && recentStepCount > 0 && recentStepTickets[0] > 0) {
             uint64_t stepDoneVal = 0;
             const bool alreadyDone = (vkGetSemaphoreCounterValue(dev, stepDoneSem, &stepDoneVal) == VK_SUCCESS &&
                                       stepDoneVal >= recentStepTickets[0]);
@@ -4413,7 +4416,7 @@ struct ApexRenderer final : AsyncVk {
                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         VkSemaphoreSubmitInfo stepSig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, 0,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        if ((includeProxy || dx12StepNeedUma) && flowStepsActive) {
+        if ((includeProxy || dx12StepNeedUma) && flowStepsRunning()) {
             const uint64_t prevStepSeq = stepSeq;
             vk_check(vkResetCommandBuffer(s.stepGfxCmd, 0), "ResetCmd(step-single)");
             VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -4688,18 +4691,27 @@ struct ApexRenderer final : AsyncVk {
         return lastIonLiftMs.load(std::memory_order_relaxed);
     }
 
-    bool flow_steps_gpu_active() const override { return flowStepsActive; }
+    bool flow_steps_gpu_active() const override { return flowStepsRunning(); }
 
-    GpuFlowStepView completed_flow_step(int capture_slot) const override {
+    void set_flow_steps_suspended(bool suspend) override {
+        if (!flowStepsActive || suspend == flowStepsSuspended) return;
+        flowStepsSuspended = suspend;
+        reset_flow_steps();
+    }
+
+    bool flow_steps_suspended() const override { return flowStepsActive && flowStepsSuspended; }
+
+    GpuFlowStepView completed_flow_step(int capture_slot, uint64_t wait_ns = 5000000ull) const override {
         GpuFlowStepView v{};
-        if (!flowStepsActive || capture_slot < 0 || capture_slot >= 3) return v;
+        if (!flowStepsRunning() || capture_slot < 0 || capture_slot >= 3) return v;
         const auto& s = slots[capture_slot];
         if (!s.stepTicket || !s.stepProduced) return v;
         uint64_t val = 0;
         if (vkGetSemaphoreCounterValue(dev, stepDoneSem, &val) != VK_SUCCESS) return v;
         if (val < s.stepTicket) {
+            if (wait_ns == 0ull) return v;
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &stepDoneSem, &s.stepTicket};
-            if (vkWaitSemaphores(dev, &wi, 5000000ull) != VK_SUCCESS) return v;
+            if (vkWaitSemaphores(dev, &wi, wait_ns) != VK_SUCCESS) return v;
         }
         v.tiles = flowStepsEngine.read_tiles(s.stepRingSlot);
         v.tile_count = s.stepTileCount;
@@ -5114,7 +5126,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.hdr = !trial.fieldLazy; // fieldLazy repurposed as SDR hint when passed via Apex wrapper
     cfg.use_qcom_box = true;
     cfg.foveate_area = trial.foveateArea;
-    cfg.use_tile_memory = true;
+    cfg.use_tile_memory = trial.vkTileMem;
     cfg.single_submit = trial.piggybackProxy;
     cfg.high_priority = trial.high;
     cfg.use_fifo_latest = (trial.vkPresentMode == 0);
