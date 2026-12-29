@@ -43,6 +43,7 @@
 #include "overlap_recovery.hpp"
 #include "vk_recovery.hpp"
 #include "npu_recovery.hpp"
+#include "motion_match_eval.hpp"
 #include "partition_abort.hpp"
 #include "sync_cadence.hpp"
 #include "sync_overlap.hpp"
@@ -3243,6 +3244,7 @@ struct OverlayState {
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_contend_shed_flow{true};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default ON; --no-vk-contend-shed-flow opt-out)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
+    std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
@@ -5421,6 +5423,98 @@ struct DisplayAlignment {
     uint64_t flow_steps_prev_vk_seq = 0;
     hexen::flow_steps::StepChainHistory step_chain;
     hexen::flow_steps::ChainField active_chain;
+    hexen::motion_match_eval::Evaluator match_eval;
+    struct PendingMatchSample {
+        bool active = false;
+        uint64_t seq = 0;
+        int w = 0, h = 0;
+        float disp_x = 0.0f, disp_y = 0.0f;
+        bool accept = false, ambient_only = false;
+        double age_ms = 0.0;
+        std::vector<float> ref_rgb;
+        std::vector<float> guide_rgb;
+        std::vector<float> cur_rgb;
+    } pending_match;
+    uint64_t match_eval_seq = 0;
+
+    void drain_pending_match_eval(AsyncVk* vk_ptr, bool force_flush) {
+        if (!pending_match.active) return;
+        if (vk_ptr) {
+            const auto v = vk_ptr->poll_flow_readback(pending_match.seq);
+            if (v.valid) {
+                const float* g_ptr = pending_match.guide_rgb.data();
+                const int stride3 = pending_match.w * 3;
+                match_eval.evaluate(
+                    pending_match.ref_rgb.data(),
+                    [g_ptr, stride3](int y) { return g_ptr + size_t(y) * size_t(stride3); },
+                    pending_match.cur_rgb.data(),
+                    pending_match.w, pending_match.h,
+                    pending_match.disp_x, pending_match.disp_y,
+                    pending_match.accept, pending_match.ambient_only,
+                    pending_match.age_ms,
+                    v.rgba16f, v.flow_w, v.flow_h);
+                pending_match.active = false;
+                return;
+            }
+        }
+        if (force_flush) {
+            const float* g_ptr = pending_match.guide_rgb.data();
+            const int stride3 = pending_match.w * 3;
+            match_eval.evaluate(
+                pending_match.ref_rgb.data(),
+                [g_ptr, stride3](int y) { return g_ptr + size_t(y) * size_t(stride3); },
+                pending_match.cur_rgb.data(),
+                pending_match.w, pending_match.h,
+                pending_match.disp_x, pending_match.disp_y,
+                pending_match.accept, pending_match.ambient_only,
+                pending_match.age_ms);
+            pending_match.active = false;
+        }
+    }
+
+    void observe_match_eval(const std::vector<float>& ref_proxy, const float* cur_proxy,
+                            int w, int h, const Result& aligned, double age_ms,
+                            AsyncVk* vk_ptr) {
+        if (!match_eval.enabled()) return;
+        drain_pending_match_eval(vk_ptr, false);
+        if (!match_eval.should_sample()) return;
+        const size_t n = size_t(w) * size_t(h) * 3u;
+        if (!cur_proxy || ref_proxy.size() != n || w < 8 || h < 8) return;
+        const int stride3 = w * 3;
+        const float dx = float(aligned.dx) + aligned.sub_dx;
+        const float dy = float(aligned.dy) + aligned.sub_dy;
+        if (vk_ptr && aligned.accept && !aligned.ambient_only) {
+            if (pending_match.active) drain_pending_match_eval(vk_ptr, true);
+            pending_match.seq = ++match_eval_seq;
+            pending_match.w = w;
+            pending_match.h = h;
+            pending_match.disp_x = dx;
+            pending_match.disp_y = dy;
+            pending_match.accept = aligned.accept;
+            pending_match.ambient_only = aligned.ambient_only;
+            pending_match.age_ms = std::max(0.0, age_ms);
+            pending_match.ref_rgb = ref_proxy;
+            pending_match.cur_rgb.assign(cur_proxy, cur_proxy + n);
+            pending_match.guide_rgb.resize(n);
+            for (int y = 0; y < h; ++y) {
+                const float* row = aligned.motion
+                    ? aligned.motion->row(ref_proxy.data(), y, stride3, true)
+                    : (ref_proxy.data() + size_t(y) * size_t(stride3));
+                std::memcpy(pending_match.guide_rgb.data() + size_t(y) * size_t(stride3),
+                            row, size_t(stride3) * sizeof(float));
+            }
+            pending_match.active = true;
+            vk_ptr->arm_flow_readback_next_draw(pending_match.seq);
+            return;
+        }
+        auto guide_row = [&](int y) -> const float* {
+            return aligned.motion
+                ? aligned.motion->row(ref_proxy.data(), y, stride3, true)
+                : (ref_proxy.data() + size_t(y) * size_t(stride3));
+        };
+        match_eval.evaluate(ref_proxy.data(), guide_row, cur_proxy, w, h,
+                            dx, dy, aligned.accept, aligned.ambient_only, std::max(0.0, age_ms));
+    }
 
     void reset_stats() {
         costs.clear(); multilayer_costs.clear();
@@ -5432,6 +5526,9 @@ struct DisplayAlignment {
         step_chain.reset();
         step_chain.mutable_stats().reset();
         active_chain.clear();
+        const int keep_stride = match_eval.stride();
+        match_eval.reset(keep_stride);
+        pending_match.active = false;
     }
 
     Result align(const universal_teacher::UniversalTeacherEngine& engine,
@@ -6174,6 +6271,48 @@ struct AsyncTeacherRunner {
             {"source_motion_guides",alignment.path_guides},{"source_motion_tiles",alignment.path_tiles},
             {"local_motion_ms_median", percentile(alignment.costs, 0.50)},
             {"local_motion_ms_p95", percentile(alignment.costs, 0.95)},
+            {"motion_match_eval", [&] {
+                const auto ms = alignment.match_eval.summary();
+                auto bjson = [](const hexen::motion_match_eval::AgeBucket& b) {
+                    return Json{
+                        {"frames", b.frames},
+                        {"tiles_total", b.tiles_total},
+                        {"tiles_bad", b.tiles_bad},
+                        {"tiles_gave_up", b.tiles_gave_up},
+                        {"tiles_moving", b.tiles_moving},
+                        {"tiles_moving_bad", b.tiles_moving_bad},
+                        {"tiles_moving_gave_up", b.tiles_moving_gave_up},
+                        {"tiles_still", b.tiles_still},
+                        {"tiles_still_bad", b.tiles_still_bad},
+                        {"tiles_still_gave_up", b.tiles_still_gave_up},
+                        {"bad_pct", b.bad_pct()},
+                        {"bad_moving_pct", b.bad_moving_pct()},
+                        {"bad_still_pct", b.bad_still_pct()},
+                        {"gave_up_pct", b.gave_up_pct()},
+                        {"moving_share_pct", b.moving_share_pct()},
+                        {"mean_cost_moving", b.mean_cost_moving()},
+                        {"mean_cost_still", b.mean_cost_still()},
+                    };
+                };
+                Json by_age = Json::object();
+                for (int bi = 0; bi < 4; ++bi) {
+                    by_age[hexen::motion_match_eval::Summary::age_label(bi)] = bjson(ms.by_age[size_t(bi)]);
+                }
+                return Json{
+                    {"enabled", ms.stride > 0},
+                    {"stride", ms.stride},
+                    {"samples", ms.samples},
+                    {"gpu_flow_samples", ms.gpu_flow_samples},
+                    {"tile_size", hexen::motion_match_eval::kTileSize},
+                    {"moving_zero_thresh", hexen::motion_match_eval::kMovingZeroThresh},
+                    {"bad_match_thresh", hexen::motion_match_eval::kBadMatchThresh},
+                    {"eval_ms_p50", ms.eval_ms_p50},
+                    {"eval_ms_p95", ms.eval_ms_p95},
+                    {"eval_ms_mean", ms.eval_ms_mean},
+                    {"overall", bjson(ms.overall)},
+                    {"by_age", by_age},
+                };
+            }()},
             {"motion_telemetry", {
                 {"matcher_frames", {
                     {"global_only", alignment.matcher_global},
@@ -10232,6 +10371,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             pipe.alignment.pan_mode = pan::Mode::Guarded;
             pipe.alignment.continuous_fallback = !st.hybrid_check;
         }
+        pipe.alignment.match_eval.reset(st.eval_motion_match_stride.load(std::memory_order_relaxed));
 
         std::vector<uint8_t> dst_bgra;
         std::vector<uint8_t> pass_bgra;
@@ -10558,6 +10698,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 auto snapshot_vk_session_stats = [&]() noexcept {
                     if (!vk) return;
                     try {
+                        pipe.alignment.drain_pending_match_eval(vk.get(), true);
                         if (sess_enabled) {
                             const auto ps = vk->present_pacing_stats();
                             if (ps.present_samples > 0 || ps.wait_calls > 0 ||
@@ -13337,6 +13478,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         }
                                         vk_trial_cfg.vkTileMem =
                                             st.vk_tile_mem.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.evalFlowReadback =
+                                            (st.eval_motion_match_stride.load(std::memory_order_relaxed) > 0);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -14839,6 +14982,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         cur_eff->capture_ms,gpu->last,&gpu->cadence,st.camera_degrees.load(),cw,ch,
                                         pipe.disp_seq, pipe.abort_gate.first_post_cut_seq(gpu->offered, gpu->last),
                                         fw_seed_ptr, vk_chain_ptr, vk_chain_record_only);
+                                    if (pipe.alignment.match_eval.enabled()) {
+                                        const auto& e_mme = *engine.unified_engines[size_t(disp_gidx)];
+                                        pipe.alignment.observe_match_eval(
+                                            cur_eff->proxy, gpu->second.data(),
+                                            e_mme.grid_w(), e_mme.grid_h(), aligned,
+                                            gpu->last - cur_eff->capture_ms,
+                                            (gpu->vk && !st.hybrid_check) ? gpu->vk : nullptr);
+                                    }
                                     gpu->generated=aligned.predicted;
                                     gpu->predicted_at=aligned.predicted?gpu->last:0;
                                 }
@@ -15041,6 +15192,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 pipe.cur_proxy_copy, local_motion, pool, sess_enabled,
                                                 nullptr, nullptr, cur_eff->capture_ms, t_frame0, nullptr, 0, 0, 0,
                                                 pipe.disp_seq, es_seq);
+                                            if (pipe.alignment.match_eval.enabled()) {
+                                                pipe.alignment.observe_match_eval(
+                                                    cur_eff->proxy, pipe.cur_proxy_copy.data(),
+                                                    comp_eng.grid_w(), comp_eng.grid_h(), aligned,
+                                                    t_frame0 - cur_eff->capture_ms, nullptr);
+                                            }
                                         } else if (st.temporal_reprojection || local_motion) {
                                             aligned.accept = false;
                                         }
@@ -15121,6 +15278,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             t_frame0-cur_eff->capture_ms>160)) aligned.accept=false;
                                         if(reduced && !aligned.accept) pipe.host_rate.clock.urgent=true;
                                         if(aligned.accept && aligned.predicted) ++sess_tel.host_predicted;
+                                        if (pipe.alignment.match_eval.enabled()) {
+                                            pipe.alignment.observe_match_eval(
+                                                cur_eff->proxy, cur_p_ref.data(),
+                                                comp_eng.grid_w(), comp_eng.grid_h(), aligned,
+                                                t_frame0 - cur_eff->capture_ms, nullptr);
+                                        }
                                     } else if (st.temporal_reprojection || local_motion) aligned.accept = false;
                                 };
                                 const bool overlap = !micro_activity_skip_submit && local_motion && hex.is_unified;
@@ -25398,6 +25561,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_adaptive_contention = true;
     bool vk_contend_shed_flow = true; // Default ON: suspends GPU flow_steps under Tier >= 1 contention (--no-vk-contend-shed-flow opt-out)
     bool vk_tile_mem = true;
+    int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
     bool vk_sync_ion_lift = false;
 #ifdef _WIN32
     hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Auto; // Windows Vulkan default (opt-out: --vk-dx12-input off)
@@ -25796,6 +25960,16 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-contend-shed-flow") vk_contend_shed_flow = false;
             else if (arg == L"--vk-tile-mem") vk_tile_mem = true;
             else if (arg == L"--no-vk-tile-mem") vk_tile_mem = false;
+            else if (arg == L"--eval-motion-match" || arg.rfind(L"--eval-motion-match=", 0) == 0) {
+                if (arg.rfind(L"--eval-motion-match=", 0) == 0) {
+                    eval_motion_match_stride = std::max(0, std::stoi(std::wstring(arg.substr(20))));
+                } else if (i + 1 < argc && !std::wstring(argv[i + 1]).empty() && iswdigit(argv[i + 1][0])) {
+                    eval_motion_match_stride = std::max(0, std::stoi(std::wstring(argv[++i])));
+                } else {
+                    eval_motion_match_stride = 8;
+                }
+            }
+            else if (arg == L"--no-eval-motion-match") eval_motion_match_stride = 0;
             else if (arg == L"--vk-pace-before-capture" || arg.rfind(L"--vk-pace-before-capture=", 0) == 0) {
                 if (arg.rfind(L"--vk-pace-before-capture=", 0) == 0) {
                     const std::string v = to_lower_ascii(utf8_from_wide(std::wstring(arg.substr(25))));
@@ -26924,6 +27098,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.vk_contend_shed_flow.store(vk_contend_shed_flow);
         st.vk_tile_mem.store(vk_tile_mem);
+        st.eval_motion_match_stride.store(eval_motion_match_stride);
         st.vk_sync_ion_lift.store(vk_sync_ion_lift);
         st.vk_dx12_input_mode.store(int(vk_dx12_input_mode));
         st.vk_dx12_readback.store(int(vk_dx12_readback));

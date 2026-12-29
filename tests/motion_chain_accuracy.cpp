@@ -13,6 +13,7 @@
 #include "universal_teacher_engine.hpp"
 #include "effect_cadence.hpp"
 #include "flow_steps.hpp"
+#include "motion_match_eval.hpp"
 #endif
 
 #include <algorithm>
@@ -686,6 +687,11 @@ struct AccStats {
     double step_ms_sum = 0.0;
     int step_ms_cnt = 0;
 
+    hexen::motion_match_eval::AgeBucket mme_all{};
+    std::array<hexen::motion_match_eval::AgeBucket, 4> mme_age{};
+    double mme_eval_ms_sum = 0.0;
+    int mme_eval_cnt = 0;
+
     void merge(const AccStats& o) {
         total_frames += o.total_frames;
         lost_frames += o.lost_frames;
@@ -699,6 +705,10 @@ struct AccStats {
         total_tiles += o.total_tiles;
         step_ms_sum += o.step_ms_sum;
         step_ms_cnt += o.step_ms_cnt;
+        mme_all.merge(o.mme_all);
+        for (size_t i = 0; i < 4; ++i) mme_age[i].merge(o.mme_age[i]);
+        mme_eval_ms_sum += o.mme_eval_ms_sum;
+        mme_eval_cnt += o.mme_eval_cnt;
     }
 
     double lost_pct() const { return total_frames > 0 ? 100.0 * double(lost_frames) / double(total_frames) : 0.0; }
@@ -707,11 +717,14 @@ struct AccStats {
 };
 
 AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, int n_eval,
-                           bool force_multilayer, bool use_chain, returnal_fast::ThreadPool& pool) {
+                           bool force_multilayer, bool use_chain, returnal_fast::ThreadPool& pool,
+                           bool eval_match = false) {
     Engine engine(Engine::CompositorCanvasTag{}, w, h);
     ShippedAligner aligner;
     hexen::flow_steps::StepChainHistory history;
     hexen::flow_steps::ChainField chain;
+    hexen::motion_match_eval::Evaluator mme;
+    if (eval_match) mme.reset(1);
     AccStats st{};
 
     const int total_t = age + n_eval;
@@ -753,6 +766,19 @@ AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, in
             st.hidden_tiles += aligner.field.last_hidden_tiles();
             st.weak_tiles += aligner.field.last_weak_tiles();
             st.total_tiles += aligner.field.last_total_tiles();
+        }
+        if (eval_match) {
+            auto guide_row = [&](int y) -> const float* {
+                return out.motion ? out.motion->row(ref.proxy.data(), y, stride, true)
+                                  : (ref.proxy.data() + size_t(y) * size_t(stride));
+            };
+            const double age_ms = std::max(0.0, cur.time_ms - ref.time_ms);
+            const auto fs = mme.evaluate(
+                ref.proxy.data(), guide_row, cur.proxy.data(), w, h,
+                float(out.dx) + out.sub_dx, float(out.dy) + out.sub_dy,
+                out.accept, out.ambient_only, age_ms);
+            st.mme_eval_ms_sum += fs.eval_ms;
+            ++st.mme_eval_cnt;
         }
 
         // Score every visible non-newly-revealed object pixel and background pixel.
@@ -808,6 +834,11 @@ AccStats evaluate_sequence(Scenario sc, int w, int h, int age, uint32_t seed, in
             ++st.lost_frames;
         }
     }
+    if (eval_match) {
+        const auto s = mme.summary();
+        st.mme_all.merge(s.overall);
+        for (size_t i = 0; i < 4; ++i) st.mme_age[i].merge(s.by_age[i]);
+    }
     return st;
 }
 
@@ -817,12 +848,14 @@ int main(int argc, char** argv) try {
     std::string seed_group = "dev";  // dev (5), heldout (3), all (8)
     bool quick = false;
     bool use_chain = false;
+    bool eval_match = false;
     int threads = 4;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--seeds" && i + 1 < argc) seed_group = argv[++i];
         else if (a == "--quick") quick = true;
         else if (a == "--chain") use_chain = true;
+        else if (a == "--eval-match") eval_match = true;
         else if (a == "--threads" && i + 1 < argc) threads = std::max(1, std::atoi(argv[++i]));
     }
 
@@ -837,6 +870,74 @@ int main(int argc, char** argv) try {
     returnal_fast::ThreadPool pool(threads);
     const std::array<std::pair<int, int>, 2> grids = {{{640, 360}, {384, 224}}};
     const std::array<int, 2> ages = {4, 7};
+
+    if (eval_match) {
+        std::printf("=== HEXEN R37 STEP 1 MOTION-MATCH EVALUATOR CHECK (seeds=%s[%zu], eval/seq=%d) ===\n",
+                    seed_group.c_str(), seeds.size(), n_eval);
+        for (const auto& [gw, gh] : grids) {
+            AccStats off_core{}, on_core{}, off_ctrl{}, on_ctrl{};
+            std::printf("\n--- GRID %dx%d (Chain OFF vs Chain ON on identical 8x8 patch8_cost >= 0.22) ---\n", gw, gh);
+            std::printf("%-16s | %-28s | %-28s | Delta(mov)\n",
+                        "Scenario", "Chain OFF: badMov / badStl / gu", "Chain ON : badMov / badStl / gu");
+            std::printf("--------------------------------------------------------------------------------------------\n");
+            for (int si = 0; si < int(Scenario::Count); ++si) {
+                const Scenario sc = static_cast<Scenario>(si);
+                AccStats sc_off{}, sc_on{};
+                for (int age : ages) {
+                    if (is_control_scenario(sc) && age != 4) continue;
+                    for (uint32_t sd : seeds) {
+                        sc_off.merge(evaluate_sequence(sc, gw, gh, age, sd, n_eval, false, false, pool, true));
+                        sc_on.merge(evaluate_sequence(sc, gw, gh, age, sd, n_eval, false, true, pool, true));
+                    }
+                }
+                if (is_core_motion_scenario(sc)) {
+                    off_core.merge(sc_off);
+                    on_core.merge(sc_on);
+                } else if (is_control_scenario(sc)) {
+                    off_ctrl.merge(sc_off);
+                    on_ctrl.merge(sc_on);
+                }
+                const double d_mov = sc_on.mme_all.bad_moving_pct() - sc_off.mme_all.bad_moving_pct();
+                std::printf("%-16s | %6.2f%% / %6.2f%% / %5.2f%%   | %6.2f%% / %6.2f%% / %5.2f%%   | %+6.2f%%\n",
+                            scenario_name(sc),
+                            sc_off.mme_all.bad_moving_pct(), sc_off.mme_all.bad_still_pct(), sc_off.mme_all.gave_up_pct(),
+                            sc_on.mme_all.bad_moving_pct(),  sc_on.mme_all.bad_still_pct(),  sc_on.mme_all.gave_up_pct(),
+                            d_mov);
+            }
+            const double off_mov = off_core.mme_all.bad_moving_pct();
+            const double on_mov  = on_core.mme_all.bad_moving_pct();
+            const double eval_ms = (off_core.mme_eval_cnt > 0) ? (off_core.mme_eval_ms_sum / double(off_core.mme_eval_cnt)) : 0.0;
+            std::printf("--------------------------------------------------------------------------------------------\n");
+            std::printf("CORE 16 SUMMARY  | OFF badMov=%.2f%% (cost=%.3f, gu=%.2f%%) | ON badMov=%.2f%% (cost=%.3f, gu=%.2f%%) | delta=%+.2f%% | eval=%.3f ms/frame\n",
+                        off_mov, off_core.mme_all.mean_cost_moving(), off_core.mme_all.gave_up_pct(),
+                        on_mov,  on_core.mme_all.mean_cost_moving(),  on_core.mme_all.gave_up_pct(),
+                        on_mov - off_mov, eval_ms);
+            std::printf("CONTROLS (still) | OFF badStl=%.2f%% | ON badStl=%.2f%%\n",
+                        off_ctrl.mme_all.bad_still_pct(), on_ctrl.mme_all.bad_still_pct());
+            for (int b = 0; b < 4; ++b) {
+                if (off_core.mme_age[size_t(b)].frames == 0) continue;
+                std::printf("  AGE %-8s   | OFF badMov=%.2f%% (n=%llu) | ON badMov=%.2f%% (n=%llu) | delta=%+.2f%%\n",
+                            hexen::motion_match_eval::Summary::age_label(b),
+                            off_core.mme_age[size_t(b)].bad_moving_pct(), (unsigned long long)off_core.mme_age[size_t(b)].frames,
+                            on_core.mme_age[size_t(b)].bad_moving_pct(),  (unsigned long long)on_core.mme_age[size_t(b)].frames,
+                            on_core.mme_age[size_t(b)].bad_moving_pct() - off_core.mme_age[size_t(b)].bad_moving_pct());
+            }
+            // Must clearly separate Chain ON from Chain OFF (lower bad_moving_pct on core motion scenes).
+            if (!(on_mov + 2.0 < off_mov)) {
+                std::fprintf(stderr, "[eval-match] FAIL: grid %dx%d did not separate Chain ON (%.2f%%) from Chain OFF (%.2f%%) by >=2.0%%\n",
+                             gw, gh, on_mov, off_mov);
+                return 1;
+            }
+            // Still controls must stay low (< 5% bad still tiles).
+            if (off_ctrl.mme_all.bad_still_pct() > 5.0 || on_ctrl.mme_all.bad_still_pct() > 5.0) {
+                std::fprintf(stderr, "[eval-match] FAIL: grid %dx%d control bad_still_pct too high (OFF=%.2f%% ON=%.2f%%)\n",
+                             gw, gh, off_ctrl.mme_all.bad_still_pct(), on_ctrl.mme_all.bad_still_pct());
+                return 1;
+            }
+        }
+        std::printf("[eval-match] PASS: Step 1 evaluator cleanly separates Chain ON vs Chain OFF on both grids!\n");
+        return 0;
+    }
 
     std::printf("=== HEXEN MOTION CHAIN ACCURACY BENCHMARK (mode=%s, seeds=%s[%zu], eval/seq=%d, threads=%d) ===\n",
                 use_chain ? "CHAIN_CPU" : "R29_BASE", seed_group.c_str(), seeds.size(), n_eval, threads);

@@ -919,6 +919,8 @@ def main() -> int:
                     help="Two-tier Vulkan Node-0 contention policy: CPU ION-lift offload & >=40 FPS dynamic single-submit (default: on)")
     ap.add_argument("--vk-contend-shed-flow", action=argparse.BooleanOptionalAction, default=None,
                     help="Suspend Vulkan GPU flow-step compute under Tier >= 1 contention (default: on; --no-vk-contend-shed-flow to opt out)")
+    ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
+                    help="Opt-in sampled final-field alignment match scorer every N frames (default: off; bare flag = 8)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in Zero-Copy GPU->Hexagon ION lift inside Vulkan 1.4 Matched Sync (default: off)")
     ap.add_argument("--auto-vk-sync", action=argparse.BooleanOptionalAction, default=None,
@@ -1433,6 +1435,8 @@ def main() -> int:
         cmd.append("--vk-adaptive-contention" if args.vk_adaptive_contention else "--no-vk-adaptive-contention")
     if args.vk_contend_shed_flow is not None:
         cmd.append("--vk-contend-shed-flow" if args.vk_contend_shed_flow else "--no-vk-contend-shed-flow")
+    if args.eval_motion_match is not None and args.eval_motion_match > 0:
+        cmd.extend(["--eval-motion-match", str(args.eval_motion_match)])
     if args.vk_sync_ion_lift is not None:
         cmd.append("--vk-sync-ion-lift" if args.vk_sync_ion_lift else "--no-vk-sync-ion-lift")
     if args.auto_vk_sync is not None:

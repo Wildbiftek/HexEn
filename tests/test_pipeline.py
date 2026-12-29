@@ -1180,6 +1180,22 @@ class PipelineTests(unittest.TestCase):
             )
             subprocess.run([exe, "--quick", "--threads", "4"], cwd=folder, check=True, timeout=60)
             subprocess.run([exe, "--quick", "--chain", "--threads", "4"], cwd=folder, check=True, timeout=60)
+            subprocess.run([exe, "--eval-match", "--quick", "--threads", "4"], cwd=folder, check=True, timeout=60)
+
+    def test_motion_match_eval_unit(self):
+        if os.name != "nt":
+            self.skipTest("ARM64 NEON motion eval test")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "motion_match_eval_test.exe"
+            subprocess.run(
+                [COMPILER, "-std=c++17", "-O2", "-static", "-march=armv8.6-a+fp16+dotprod+i8mm",
+                 "-Inative", "tests/motion_match_eval_test.cpp", "-o", exe],
+                cwd=Path(__file__).resolve().parents[1], check=True, timeout=60,
+            )
+            subprocess.run([exe], cwd=folder, check=True, timeout=30)
 
     def test_dx12_vs_vulkan_plan_disables_framewarp(self):
         from scripts.bench_dx12_vs_vulkan import build_live_game_commands

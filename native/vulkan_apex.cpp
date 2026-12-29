@@ -450,6 +450,10 @@ struct ApexRenderer final : AsyncVk {
         ImageObj editImg;    // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
         BufferObj umaProxy;  // Host-cached UMA or VK_EXT_external_memory_host zero-copy ION proxy output!
         BufferObj gridStage; // Fallback staging buffer only if host_image_copy unavailable
+        BufferObj flowReadback; // r37 Step 1: Tiny 7.3 KiB flowImg readback buffer (allocated ONLY when cfg.eval_flow_readback)
+        uint64_t flowReadbackSeq = 0;
+        bool hasFlowReadback = false;
+        bool flowReadbackRan = false;
         VkCommandBuffer proxyCmd = VK_NULL_HANDLE;
         VkCommandBuffer stepCmd = VK_NULL_HANDLE;
         VkCommandBuffer stepGfxCmd = VK_NULL_HANDLE;
@@ -480,6 +484,7 @@ struct ApexRenderer final : AsyncVk {
 
     int curSlot = 0;
     int pendingDrawSlot = -1;
+    uint64_t pendingFlowReadbackSeq = 0;
     int lastDrawnSlot = -1;
     int prevDrawnSlot = -1;
     uint64_t realPresentsCompleted = 0;
@@ -1824,14 +1829,42 @@ struct ApexRenderer final : AsyncVk {
             VkMemoryBarrier2 flowDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             flowDone.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             flowDone.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            flowDone.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-            flowDone.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            flowDone.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                (cfg.eval_flow_readback ? VK_PIPELINE_STAGE_2_COPY_BIT : 0ull);
+            flowDone.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                (cfg.eval_flow_readback ? VK_ACCESS_2_TRANSFER_READ_BIT : 0ull);
             VkDependencyInfo fdone{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             fdone.memoryBarrierCount = 1; fdone.pMemoryBarriers = &flowDone;
             vkCmdPipelineBarrier2(cmd, &fdone);
-        } else if (queryPool && (direct || ionLiftReady)) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 2u);
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 3u);
+            if (cfg.eval_flow_readback && pendingFlowReadbackSeq != 0ull && s.flowReadback.buf != VK_NULL_HANDLE) {
+                VkBufferImageCopy reg{};
+                reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.imageExtent = {flowW, flowH, 1};
+                vkCmdCopyImageToBuffer(cmd, s.flowImg.image, VK_IMAGE_LAYOUT_GENERAL, s.flowReadback.buf, 1, &reg);
+                VkMemoryBarrier2 rbDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                rbDone.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                rbDone.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                rbDone.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                rbDone.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                VkDependencyInfo rbDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                rbDep.memoryBarrierCount = 1; rbDep.pMemoryBarriers = &rbDone;
+                vkCmdPipelineBarrier2(cmd, &rbDep);
+                s.flowReadbackSeq = pendingFlowReadbackSeq;
+                s.hasFlowReadback = true;
+                s.flowReadbackRan = true;
+                pendingFlowReadbackSeq = 0ull;
+            }
+        } else {
+            if (cfg.eval_flow_readback && pendingFlowReadbackSeq != 0ull) {
+                s.flowReadbackSeq = pendingFlowReadbackSeq;
+                s.hasFlowReadback = true;
+                s.flowReadbackRan = false;
+                pendingFlowReadbackSeq = 0ull;
+            }
+            if (queryPool && (direct || ionLiftReady)) {
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 2u);
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 3u);
+            }
         }
 
         // Transition swapchain image -> GENERAL (or COLOR_ATTACHMENT_OPTIMAL) via Sync2
@@ -2863,7 +2896,7 @@ struct ApexRenderer final : AsyncVk {
         const bool compactTileAllowed = !alwaysDx12 && !cfg.enable_framewarp && cfg.compact_in_tile_memory &&
                                         (tileMem != VK_NULL_HANDLE) &&
                                         (cfg.single_submit || caps.qcom_tile_submit_boundary);
-        const bool flowTileAllowed = !cfg.enable_framewarp && (tileMem != VK_NULL_HANDLE);
+        const bool flowTileAllowed = !cfg.enable_framewarp && !cfg.eval_flow_readback && (tileMem != VK_NULL_HANDLE);
         const VkImageUsageFlags gridUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
             ((caps.host_image_copy && cfg.use_host_image_copy) ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         const VkImageUsageFlags compactUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -2886,8 +2919,13 @@ struct ApexRenderer final : AsyncVk {
                                              compactHostUsage, false, nullptr, compactHostUbwc);
             }
             s.flowImg = makeImage(flowW, flowH, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      (cfg.eval_flow_readback ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
                                   flowTileAllowed, &tileOff, false);
+            if (cfg.eval_flow_readback) {
+                s.flowReadback = makeBuffer(VkDeviceSize(flowW) * VkDeviceSize(flowH) * 8u,
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
+            }
             compactInTileMem = compactInTileMem || s.compactImg.inTileHeap;
             flowInTileMem = flowInTileMem || s.flowImg.inTileHeap;
 
@@ -3038,6 +3076,7 @@ struct ApexRenderer final : AsyncVk {
                 destroyImage(s.editImg);
                 destroyBuffer(s.umaProxy);
                 destroyBuffer(s.gridStage);
+                destroyBuffer(s.flowReadback);
                 if (s.drawFence) vkDestroyFence(dev, s.drawFence, nullptr);
                 if (s.imageAvail) vkDestroySemaphore(dev, s.imageAvail, nullptr);
             }
@@ -4742,6 +4781,34 @@ struct ApexRenderer final : AsyncVk {
         recentStepTickets[0] = recentStepTickets[1] = 0;
     }
 
+    void arm_flow_readback_next_draw(uint64_t seq) override {
+        if (!cfg.eval_flow_readback || seq == 0ull) return;
+        pendingFlowReadbackSeq = seq;
+    }
+
+    FlowReadbackView poll_flow_readback(uint64_t seq) override {
+        FlowReadbackView v{};
+        if (!cfg.eval_flow_readback || seq == 0ull || !dev) return v;
+        for (int i = 0; i < 3; ++i) {
+            auto& s = slots[i];
+            if (!s.hasFlowReadback || s.flowReadbackSeq != seq) continue;
+            if (s.drawFence && vkGetFenceStatus(dev, s.drawFence) != VK_SUCCESS) return v;
+            v.seq = seq;
+            v.valid = true;
+            if (s.flowReadbackRan && s.flowReadback.mapped) {
+                invalidateHostReads(s.flowReadback);
+                v.rgba16f = static_cast<const uint16_t*>(s.flowReadback.mapped);
+                v.flow_w = int(flowW);
+                v.flow_h = int(flowH);
+            }
+            s.hasFlowReadback = false;
+            s.flowReadbackSeq = 0ull;
+            s.flowReadbackRan = false;
+            return v;
+        }
+        return v;
+    }
+
     bool framewarp_active() const override {
         return cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE && fillFence != VK_NULL_HANDLE && fillUbo.mapped != nullptr;
     }
@@ -5209,6 +5276,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.dx12_fault_after_frames = trial.dx12FaultAfterFrames;
     cfg.dx12_async_draw_wait_ms = trial.dx12AsyncDrawWaitMs;
     cfg.dx12_pace_before_wait_bonus_ms = trial.dx12PaceBeforeWaitBonusMs;
+    cfg.eval_flow_readback = trial.evalFlowReadback;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

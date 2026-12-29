@@ -51,6 +51,7 @@ struct AsyncVk {
         bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
         bool paceBeforeCapture = false; // r35 Step 5: Async-only pace wait before WGC drain (default OFF)
         bool vkTileMem = true;          // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
+        bool evalFlowReadback = false;  // r37 Step 1: Opt-in GPU flowImg readback for --eval-motion-match (default OFF)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -213,6 +214,15 @@ struct AsyncVk {
     virtual bool flow_steps_suspended() const { return false; }
     virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/, uint64_t /*wait_ns*/ = 5000000ull) const { return {}; }
     virtual void reset_flow_steps() {}
+    // r37 Step 1: Opt-in sampled GPU flowImg readback for final-field alignment scoring (--eval-motion-match).
+    struct FlowReadbackView {
+        const uint16_t* rgba16f = nullptr; // non-null iff GPU flow ran on that draw
+        int flow_w = 0, flow_h = 0;
+        uint64_t seq = 0;
+        bool valid = false; // true once drawFence signaled
+    };
+    virtual void arm_flow_readback_next_draw(uint64_t /*seq*/) {}
+    virtual FlowReadbackView poll_flow_readback(uint64_t /*seq*/) { return {}; }
 
     // Optional Zero-History Vulkan Slipstream Framewarp (--vk-framewarp, off by default).
     struct alignas(16) WarpFill {
