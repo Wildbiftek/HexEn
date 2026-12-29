@@ -184,7 +184,11 @@ def extract_session_metrics(
         present_wait_max = float(req(vk_pace, "wait_ms_max", "vk_present_pacing") or 0.0)
         present_wait_over_5ms = int(req(vk_pace, "wait_over_5ms", "vk_present_pacing") or 0)
         present_wait_over_40ms = int(req(vk_pace, "wait_over_40ms", "vk_present_pacing") or 0)
-        if isinstance(vk_pace, dict) and vk_pace.get("pace_before_capture") is True:
+        pb_mode_val = vk_pace.get("pace_before_capture_mode") if isinstance(vk_pace, dict) else None
+        pb_active_frames = int(vk_pace.get("pace_before_capture_active_frames") or 0) if isinstance(vk_pace, dict) else 0
+        if pb_mode_val == "auto":
+            pace_wait_placement = "auto(on)" if pb_active_frames > 0 else "auto(off)"
+        elif isinstance(vk_pace, dict) and vk_pace.get("pace_before_capture") is True:
             pace_wait_placement = "before_capture"
         elif sess.get("vk_pace_before_capture") is True or "--vk-pace-before-capture" in extra_args:
             pace_wait_placement = "before_capture"
@@ -278,6 +282,14 @@ def extract_session_metrics(
         "vk_dx12_auto_on": vk_dx12_auto_on,
         "vk_dx12_auto_off": vk_dx12_auto_off,
         "pace_wait_placement": pace_wait_placement,
+        "pace_before_mode": (vk_pace.get("pace_before_capture_mode") if isinstance(vk_pace, dict) else None),
+        "pace_before_auto_on": (int(vk_pace.get("pace_before_capture_auto_on") or 0) if isinstance(vk_pace, dict) and "pace_before_capture_auto_on" in vk_pace else None),
+        "pace_before_auto_off": (int(vk_pace.get("pace_before_capture_auto_off") or 0) if isinstance(vk_pace, dict) and "pace_before_capture_auto_off" in vk_pace else None),
+        "pace_before_active_frames": (int(vk_pace.get("pace_before_capture_active_frames") or 0) if isinstance(vk_pace, dict) and "pace_before_capture_active_frames" in vk_pace else None),
+        "vk_flow_steps_suspended_frames": (int(sess.get("vk_flow_steps_suspended_frames") or 0) if "vk_flow_steps_suspended_frames" in sess else None),
+        "vk_contend_shed_flow": (bool(sess.get("vk_contend_shed_flow")) if "vk_contend_shed_flow" in sess else None),
+        "vk_tile_mem": (bool(sess.get("vk_tile_mem")) if "vk_tile_mem" in sess else None),
+        "dx12_foveate_area": (bool(sess.get("dx12_foveate_area")) if "dx12_foveate_area" in sess else None),
         "pace_wait_p50_ms": _r(present_wait_p50, 3),
         "pace_wait_p95_ms": _r(present_wait_p95, 3),
         "present_wait_p50_ms": _r(present_wait_p50, 3),
@@ -424,10 +436,59 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r35_all" in want:
         want.discard("r35_all")
         want.update({"r35_7a_async", "r35_7b_auto_long", "r35_7c_sync", "r35_7d_pace_before"})
+    if "r36_all" in want:
+        want.discard("r36_all")
+        want.update({"r36_kcd2_gap", "r36_clair_cliff", "r36_dx12_fov_area"})
 
     plan: list[tuple[str, str, list[tuple[str, str, str, str, str, list[str], bool, int]]]] = []
     n_blocks = max(1, int(getattr(args, "blocks", 6)))
     long_blocks = max(1, int(getattr(args, "long_blocks", 4)))
+
+    if "r36_kcd2_gap" in want:
+        plan.append((
+            "r36_kcd2_gap_640",
+            f"r36 Track 1+2 KCD II Async 1x_640 Gap Closure: vk_off vs shed+pb_auto vs shed+notile vs auto+bonus2 vs DX12 ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_k_vk_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_k_vk_shed", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--vk-pace-before-capture", "auto", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_k_vk_notile", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--no-vk-tile-mem", "--vk-pace-before-capture", "auto", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_k_vk_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--vk-pace-before-capture", "auto", "--vk-pace-before-wait-bonus", "2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_k_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r36_clair_cliff" in want:
+        plan.append((
+            "r36_clair_cliff_640",
+            f"r36 Track 1+2 Clair Obscur Async 1x_640 Cliff Gate: r35_auto vs r36_auto vs r36_off vs DX12 ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_c_r35_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo_wait2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_c_r36_auto", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "auto", "--vk-dx12-readback", "copy", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--vk-pace-before-capture", "auto", "--vk-pace-before-wait-bonus", "2", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_c_r36_off", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--vk-pace-before-capture", "auto", "--no-vk-framewarp", "--no-thermal-relative-caps"], False),
+                ("r36_c_dx12", "async", "dx12", "1x_640",
+                 ["--no-framewarp", "--no-thermal-relative-caps"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r36_dx12_fov_area" in want:
+        plan.append((
+            "r36_dx12_fov_area_512_640",
+            f"r36 Track 3 DX12 Overlap Foveated 2x_512_640: 4-tap vs --dx12-foveate-area ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r36_dx_fov_off", "async", "dx12", "2x_512_640",
+                 ["--foveate", "--foveate-pair", "balanced", "--no-dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
+                ("r36_dx_fov_on", "async", "dx12", "2x_512_640",
+                 ["--foveate", "--foveate-pair", "balanced", "--dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
+            ], blocks=n_blocks),
+        ))
 
     if "r35_7a_async" in want:
         plan.append((
@@ -1119,6 +1180,7 @@ def main() -> int:
     ap.add_argument("--phases", nargs="+", default=["all"],
                     choices=["all", "r35_all", "r35_7a_async", "r35_7b_auto_long", "r35_7c_sync",
                              "r35_7d_pace_before", "r35_7d_pace_fw",
+                             "r36_all", "r36_kcd2_gap", "r36_clair_cliff", "r36_dx12_fov_area",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
