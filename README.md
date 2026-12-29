@@ -49,8 +49,9 @@ In **r36 · Active Aero**, we ran **208 live AC arms** (`0` Vulkan faults, `0` D
   Adreno Node-0. Automatically shedding flow steps under Tier ≥ 1 contention
   slashed `gpu_draw` p90 **20.4×** (`38.51 → 1.89 ms`), recovering **`+9.02`
   game FPS** (`33.9 → 42.9 FPS`), **`+8.49` confirmed dispFPS** (`42.58`,
-  beating DX12's `42.26`), **`−83.4 ms` cAge95**, and **`−0.285` J/disp**
-  (`1.160`, beating DX12's `1.192`) in *KCD II* (**7/7 PASS**) — while
+  tied with DX12's `42.26` at `+0.33 [−0.31, +0.97]`), **`−83.4 ms` cAge95**,
+  and **`−0.285` J/disp** (`1.160`, beating DX12's `1.192`) in *KCD II*
+  (**7/7 PASS**) — while
   crushing *Clair Obscur*'s r35 `75 ms` `gap_p95` cliff (`74.98 → 50.75 ms`,
   `pace_wait_p95 36.47 → 0.005 ms`, **7/7 PASS** on frozen final `9ecbc76` `7a`
   & `7c`, `2.21 ms` pickup, `0` backoffs over 20 min sustained `7b`).
