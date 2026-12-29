@@ -3529,7 +3529,7 @@ struct OverlayState {
     std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
-    std::atomic<int> vk_pace_before_capture_mode{0}; // r36 Track 2: 0=off, 1=auto, 2=on (default OFF)
+    std::atomic<int> vk_pace_before_capture_mode{1}; // r36: 0=off, 1=auto (DEFAULT), 2=on (--no-vk-pace-before-capture opt-out)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
     std::atomic<bool> vk_no_npu{false};        // r36 Step 4 diagnostic: Vulkan overlay presenting with NPU work off
@@ -25413,7 +25413,7 @@ int wmain(int argc, wchar_t** argv) {
     int vk_async_present_mode = 2;
     int vk_sync_present_mode = 2;
     bool vk_hide_present_wait = false;
-    hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off;
+    hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
     int vk_tier2_gate = 0;
     bool vk_no_npu = false;
