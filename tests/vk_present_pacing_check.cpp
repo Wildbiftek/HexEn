@@ -247,6 +247,40 @@ void run_pace_before_capture_case(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D*
         require(elapsedMs < 100.0, "sliced beforeCapture wait must abort promptly on stopRequested!");
         require(ps.pace_before_capture_waits == 0, "aborted wait must not mark waitId as paced");
     }
+
+    // 3. Verify runtime toggling OFF -> ON -> OFF via set_pace_before_capture() neither double-waits
+    //    nor skips any presentId! (18 frames at depth=2 => exactly 16 waits total: frames 2..17.)
+    {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = false;
+        cfg.present_wait_depth = 2;
+        cfg.pace_before_capture = false;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+        for (int f = 0; f < 18; ++f) {
+            if (f == 6) vk->set_pace_before_capture(true);
+            if (f == 12) vk->set_pace_before_capture(false);
+            if (vk->pace_before_capture_active()) require(vk->beforeCapture(), "toggle beforeCapture");
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "toggle capture");
+            AsyncVk::Frame fr{};
+            fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+            fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
+            fr.gain = 1.0f; fr.age = 1.0f; fr.lock = 1; fr.regional = 1 | 2 | 4 | 8;
+            fr.gridW = GW; fr.gridH = GH;
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(nullptr, {}, {}, nullptr, false), "toggle present");
+        }
+        const auto ps = vk->present_pacing_stats();
+        vk->drain();
+        std::printf("  [pace_before_capture runtime toggle] total_waits=%llu before=%llu skipped_in_present=%llu\n",
+                    (unsigned long long)ps.wait_calls,
+                    (unsigned long long)ps.pace_before_capture_waits,
+                    (unsigned long long)ps.pace_before_capture_skipped_in_present);
+        require(ps.wait_calls == 16, "runtime OFF->ON->OFF toggle must execute exact 16 waits (zero skips, zero double-waits)");
+        require(ps.pace_before_capture_waits == 6, "ON window [6..11] must execute exact 6 beforeCapture waits");
+        require(ps.pace_before_capture_skipped_in_present == 6, "present() must skip exact 6 already-paced IDs");
+    }
 }
 
 void run_step1_fast_pacing_perf_case(ID3D11Device* dev, HWND hwnd) {

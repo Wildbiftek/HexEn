@@ -382,7 +382,7 @@ void test_pace_before_policy() {
     {
         PaceBeforePolicy pb;
         double t = 1000.0;
-        for (int i = 0; i < 300; ++i) {
+        for (int i = 0; i < 400; ++i) {
             const bool active = pb.observe(0.002, false, t);
             check(!active, "Idle 60/120 Hz must keep pace_before OFF");
             t += 16.67;
@@ -390,59 +390,60 @@ void test_pace_before_policy() {
         check(pb.auto_on_transitions() == 0 && pb.active_frames() == 0, "Zero false triggers at idle");
     }
 
-    // 2. Clair Obscur 24.5 FPS (1.5-3.1% occasional waits > 5 ms, p95 ~0.01 ms): MUST stay OFF!
+    // 2. Clair Obscur 25 FPS clustered stutter bursts (6 consecutive 28 ms waits every 180 frames = 3.3%
+    //    overall, the exact pattern that flapped w=64 6%/2%): MUST stay strictly OFF with 0 flips!
     {
         PaceBeforePolicy pb;
         double t = 1000.0;
-        for (int i = 0; i < 400; ++i) {
-            // 1 spike every 40 frames (2.5%): over5=2.5% < 6% and p95=0.01 ms < 12 ms
-            const double w = (i % 40 == 17) ? 26.0 : 0.01;
+        for (int i = 0; i < 1200; ++i) {
+            const bool burst = (i % 180) < 6;
+            const double w = burst ? 28.0 : 0.01;
             const bool active = pb.observe(w, false, t);
-            check(!active, "Clair Obscur 24.5 FPS (2.5% wait>5ms) must keep pace_before OFF");
-            t += 40.8;
+            check(!active, "Clair Obscur clustered 6-frame stutter bursts must keep pace_before OFF");
+            t += 40.0;
         }
-        check(pb.auto_on_transitions() == 0, "Zero false triggers on Clair Obscur 24.5 FPS");
+        check(pb.auto_on_transitions() == 0 && pb.auto_off_transitions() == 0,
+              "Zero flips on Clair Obscur clustered stutter bursts");
     }
 
-    // 3. Clair Obscur 26.5 FPS fifo_wait2 cliff (9.4% wait>5ms, p95=28 ms; drops to 6.2% / 18 ms once ON):
-    //    MUST engage cleanly and hold rock-solid with zero flapping!
+    // 3. Moderate sustained WSI backpressure (20% wait>5ms, then easing to 11% inside [8%, 15%] deadband):
+    //    engages once after min_enter_frames=120 and holds steady inside hysteresis deadband with 0 flaps.
     {
         PaceBeforePolicy pb;
         double t = 1000.0;
         bool engaged = false;
-        for (int i = 0; i < 400; ++i) {
-            // Before engaging: ~9.4% > 5 ms (every 10th frame = 28 ms); after engaging: ~6.25% > 5 ms (every 16th frame = 18 ms)
+        for (int i = 0; i < 600; ++i) {
             const double w = engaged
-                ? ((i % 16 == 0) ? 18.0 : 0.02)
-                : ((i % 10 == 0) ? 28.0 : 0.02);
+                ? ((i % 9 == 0) ? 18.0 : 0.02)  // ~11.1% inside (8%..15%) deadband
+                : ((i % 5 == 0) ? 28.0 : 0.02); // 20% >= 15% enter threshold
             engaged = pb.observe(w, false, t);
-            t += 37.7;
+            t += 30.0;
         }
-        check(engaged, "Clair Obscur 26.5 FPS cliff must engage pace_before");
+        check(engaged, "Sustained 20% WSI wait backpressure must engage pace_before");
         check(pb.auto_on_transitions() == 1 && pb.auto_off_transitions() == 0,
-              "Clair Obscur cliff engages once with zero flapping");
+              "Holds steady inside [8%, 15%] hysteresis deadband with zero flapping");
     }
 
-    // 4. KCD II 34 FPS (47% wait>5ms, p95=45 ms) -> engages in ~1 s, holds steady, then exits cleanly
-    //    after 5 s dwell when heavy load clears to 0 ms waits!
+    // 4. KCD II 34 FPS (43-50% wait>5ms) -> engages right after min_enter_frames=120 (~3.5 s), holds
+    //    rock-solid with 0 off-flips, then exits cleanly after 5 s dwell + full 240-frame cool window!
     {
         PaceBeforePolicy pb;
         double t = 1000.0;
         int engage_frame = -1;
-        for (int i = 0; i < 120; ++i) {
+        for (int i = 0; i < 360; ++i) {
             const double w = (i % 2 == 0) ? 44.0 : 0.05;
             if (pb.observe(w, false, t) && engage_frame < 0) engage_frame = i;
             t += 29.4;
         }
-        check(engage_frame >= 31 && engage_frame <= 40, "KCD II engages right after min_enter_frames (~1 s)");
+        check(engage_frame >= 119 && engage_frame <= 125, "KCD II engages right after min_enter_frames=120 (~3.5 s)");
         check(pb.active() && pb.auto_on_transitions() == 1 && pb.auto_off_transitions() == 0,
               "KCD II stays locked ON without flapping");
 
-        // Load clears: 0.002 ms waits -> must honor 5 s ON dwell before exiting, then cleanly exit!
+        // Load clears: 0.002 ms waits -> must honor 5 s ON dwell and 240-frame window before cleanly exiting!
         const double t_clear = t;
         bool exited = false;
         double exit_elapsed = 0.0;
-        for (int i = 0; i < 500; ++i) {
+        for (int i = 0; i < 600; ++i) {
             const bool active = pb.observe(0.002, false, t);
             if (!active) {
                 exited = true;
@@ -452,7 +453,7 @@ void test_pace_before_policy() {
             t += 16.67;
         }
         check(exited, "Returns to OFF when WSI wait pressure disappears");
-        check(exit_elapsed >= 1000.0 && exit_elapsed <= 8000.0, "Clean dwell-bounded exit");
+        check(exit_elapsed >= 3000.0 && exit_elapsed <= 8000.0, "Clean dwell-bounded exit");
         check(pb.auto_off_transitions() == 1, "Recorded single clean exit");
     }
 }
