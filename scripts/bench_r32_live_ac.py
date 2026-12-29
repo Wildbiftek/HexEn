@@ -566,9 +566,9 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             f"r36 Track 3 DX12 Overlap Foveated 2x_512_640: 4-tap vs --dx12-foveate-area ({n_blocks} blocks)",
             mirrored_schedule([
                 ("r36_dx_fov_off", "async", "dx12", "2x_512_640",
-                 ["--foveate", "--foveate-pair", "balanced", "--no-dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
+                 ["--foveate", "balanced", "--no-dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
                 ("r36_dx_fov_on", "async", "dx12", "2x_512_640",
-                 ["--foveate", "--foveate-pair", "balanced", "--dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
+                 ["--foveate", "balanced", "--dx12-foveate-area", "--no-framewarp", "--no-thermal-relative-caps"], True),
             ], blocks=n_blocks),
         ))
 
