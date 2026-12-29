@@ -7772,6 +7772,8 @@ struct SessionTelemetry {
         std::vector<double> real_service_ms;
     } vk_fw;
     hexen::vk_contention::Stats vk_cont_stats{};
+    std::vector<double> vk_gate_fps_samples;
+    uint64_t vk_gate_fps_dropped_adjusted = 0;
     uint64_t vk_flow_steps_suspended_frames = 0;
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
@@ -8105,6 +8107,9 @@ struct SessionTelemetry {
         vk_present_pacing = {};
         vk_dx12_input_stats = {};
         vk_dx12_input_active = false;
+        vk_cont_stats = {};
+        vk_gate_fps_samples.clear();
+        vk_gate_fps_dropped_adjusted = 0;
         vk_flow_steps_suspended_frames = 0;
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
@@ -8486,6 +8491,12 @@ struct SessionTelemetry {
                 {"transitions_down", vk_cont_stats.transitions_down},
                 {"tier2_fps_blocked", vk_cont_stats.tier2_fps_blocked},
                 {"peak_wait_ewma_ms", vk_cont_stats.peak_wait_ewma_ms},
+                {"gate_fps_ewma", vk_cont_stats.last_fps_ewma},
+                {"gate_fps_mean", vk_cont_stats.fps_ewma_samples > 0
+                    ? (vk_cont_stats.fps_ewma_sum / double(vk_cont_stats.fps_ewma_samples))
+                    : 0.0},
+                {"gate_fps_p50", percentile(vk_gate_fps_samples, 0.50)},
+                {"dropped_adjusted_frames", vk_gate_fps_dropped_adjusted},
             } : Json(nullptr)},
             {"vk_dx12_input", {
                 {"mode", hexen::vk_input::mode_name(static_cast<hexen::vk_input::Mode>(st.vk_dx12_input_mode.load()))},
@@ -10575,6 +10586,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::vk_contention::Dx12ServiceBackoff vk_dx12_backoff;
                 hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
                 double vk_cont_prev_src_ms = 0.0;
+                uint64_t vk_cont_dropped_accum = 0;
                 st.dx12_active=false;
                 st.hybrid_blocker=nullptr;
                 LiveHybrid::Shaders warm_shaders; // Only shader objects survive a focus loss.
@@ -12513,14 +12525,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ready_callback=wgc.signal->latest.load();
                                 drain_begin=now_ms();
                             }
+#ifdef HEXEN_ASYNC_VK
+                            const bool need_vk_src_ts =
+                                bool(vk) || st.vk_active.load(std::memory_order_relaxed) ||
+                                (st.output.load(std::memory_order_relaxed) == hexen::Output::Vulkan) ||
+                                st.vk_requested;
+#else
+                            const bool need_vk_src_ts = false;
+#endif
                             frame = wgc.drain_latest(dropped,
                                 (sess_enabled || st.sync_cadence ||
                                  st.auto_preset.load(std::memory_order_relaxed) ||
                                  (st.sync_mode.load(std::memory_order_relaxed) &&
                                   st.thermal_guard.load(std::memory_order_relaxed) && st.sync_thermal_action))
                                 ? &rel_ts : nullptr,
-                                (sess_enabled || (st.framewarp_supported && st.framewarp_enabled) || st.sync_cadence)
+                                (sess_enabled || (st.framewarp_supported && st.framewarp_enabled) ||
+                                 st.sync_cadence || need_vk_src_ts)
                                 ? &captured_source_ms : nullptr);
+#ifdef HEXEN_ASYNC_VK
+                            vk_cont_dropped_accum += uint64_t(dropped);
+#endif
 #ifdef HEXEN_ASYNC_VK
                             if (vk_did_pace_before_capture && sess_enabled) {
                                 const double latest_after = wgc.signal ? wgc.signal->latest.load(std::memory_order_relaxed) : 0.0;
@@ -13305,6 +13329,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_dx12_backoff.reset();
                                             vk_pace_before_policy.reset();
                                             vk_cont_prev_src_ms = 0.0;
+                                            vk_cont_dropped_accum = 0;
                                         }
 #endif
                                         vk=make_async_vk(ov_hwnd,device.Get(),cw,ch,g1_w,g1_h,g2_w,g2_h,!st.vk_staged,st.hybrid_check,st.vk_lane,st.vk_hpm,st.vk_shadow,sess_tel.hybrid.shadow,
@@ -13809,6 +13834,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                 } else if (active_matched_sync) {
 #ifdef HEXEN_VK_APEX
+                                    vk_cont_dropped_accum = 0;
                                     const auto dx_in_mode = static_cast<hexen::vk_input::Mode>(
                                         st.vk_dx12_input_mode.load(std::memory_order_relaxed));
                                     if (vk && dx_in_mode == hexen::vk_input::Mode::Auto) {
@@ -13819,6 +13845,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             : vk_cont_policy.current(false);
                                         vk->set_dx12_input_active(dec.tier >= hexen::vk_contention::Tier::OffloadLift);
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
+                                        if (sess_enabled && dec.game_fps_ewma > 0.0 && sess_tel.vk_gate_fps_samples.size() < 90000) {
+                                            sess_tel.vk_gate_fps_samples.push_back(dec.game_fps_ewma);
+                                        }
                                     } else if (vk && dx_in_mode == hexen::vk_input::Mode::On) {
                                         vk->set_dx12_input_active(true);
                                     }
@@ -13880,10 +13909,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                st.vk_contend_shed_flow.load(std::memory_order_relaxed) ||
                                                dx_in_mode == hexen::vk_input::Mode::Auto)) {
                                         const double cur_src_ts = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
+                                        const uint64_t dropped_since_prev = vk_cont_dropped_accum;
+                                        vk_cont_dropped_accum = 0;
                                         double inst_game_fps = 0.0;
                                         if (vk_cont_prev_src_ms > 0.0 && cur_src_ts > vk_cont_prev_src_ms) {
-                                            const double dt = cur_src_ts - vk_cont_prev_src_ms;
-                                            if (dt >= 0.5 && dt <= 500.0) inst_game_fps = 1000.0 / dt;
+                                            inst_game_fps = hexen::vk_contention::honest_source_fps(
+                                                cur_src_ts - vk_cont_prev_src_ms, dropped_since_prev);
+                                            if (inst_game_fps > 0.0 && dropped_since_prev > 0) {
+                                                ++sess_tel.vk_gate_fps_dropped_adjusted;
+                                            }
                                         }
                                         vk_cont_prev_src_ms = cur_src_ts;
                                         const bool using_dx_in = vk->dx12_input_active();
@@ -13960,6 +13994,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             }
                                         }
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
+                                        if (sess_enabled && dec.game_fps_ewma > 0.0 && sess_tel.vk_gate_fps_samples.size() < 90000) {
+                                            sess_tel.vk_gate_fps_samples.push_back(dec.game_fps_ewma);
+                                        }
                                     } else if (vk && dx_in_mode == hexen::vk_input::Mode::On) {
                                         vk->set_dx12_input_active(true);
                                         const bool dx_in_running = vk->dx12_input_active();

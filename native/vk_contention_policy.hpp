@@ -57,6 +57,16 @@ struct Decision {
     double game_fps_ewma = 0.0;
 };
 
+// Convert elapsed WGC source timestamp delta and dropped-frame count into true game FPS.
+// Dividing by (dropped_frames + 1) prevents WGC pool drops from making the gate read
+// HexEn's slower capture rate instead of the game's true frame rate.
+inline double honest_source_fps(double dt_total_ms, uint64_t dropped_frames) {
+    if (!std::isfinite(dt_total_ms) || dt_total_ms <= 0.0 || dt_total_ms > 1000.0) return 0.0;
+    const double dt_adj = dt_total_ms / (double(dropped_frames) + 1.0);
+    if (!std::isfinite(dt_adj) || dt_adj < 0.5 || dt_adj > 500.0) return 0.0;
+    return 1000.0 / dt_adj;
+}
+
 struct Stats {
     uint64_t samples = 0;
     uint64_t frames_tier0 = 0;
@@ -66,6 +76,9 @@ struct Stats {
     uint64_t transitions_down = 0;
     uint64_t tier2_fps_blocked = 0;
     double peak_wait_ewma_ms = 0.0;
+    double last_fps_ewma = 0.0;
+    double fps_ewma_sum = 0.0;
+    uint64_t fps_ewma_samples = 0;
 };
 
 class Policy {
@@ -150,6 +163,11 @@ public:
         const bool tier2_dwell_ok = (now_ms < 0.0) || (cfg_.tier2_fps_dwell_ms <= 0.0) ||
                                     ((now_ms - last_tier2_transition_ms_) >= cfg_.tier2_fps_dwell_ms);
         const double cur_fps = ewma_fps();
+        if (dt_initialized_ && cur_fps > 0.0) {
+            stats_.last_fps_ewma = cur_fps;
+            stats_.fps_ewma_sum += cur_fps;
+            ++stats_.fps_ewma_samples;
+        }
         const bool fps_allows_tier2 = !dt_initialized_ || (cur_fps >= cfg_.tier2_min_fps);
         const bool fps_below_exit = dt_initialized_ && (cur_fps < cfg_.tier2_exit_fps);
 

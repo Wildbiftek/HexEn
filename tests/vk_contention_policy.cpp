@@ -457,6 +457,45 @@ void test_pace_before_policy() {
     }
 }
 
+void test_honest_source_fps_with_drops() {
+    using namespace hexen::vk_contention;
+    // 1. Direct helper checks
+    check(std::fabs(honest_source_fps(1000.0 / 45.0, 0) - 45.0) < 0.01, "0 drops at 45 FPS");
+    check(std::fabs(honest_source_fps(2.0 * (1000.0 / 45.0), 1) - 45.0) < 0.01, "1 drop at 45 FPS recovers 45 FPS");
+    check(std::fabs(honest_source_fps(3.0 * (1000.0 / 60.0), 2) - 60.0) < 0.01, "2 drops at 60 FPS recovers 60 FPS");
+    check(honest_source_fps(1500.0, 1) == 0.0, "Pause > 1000 ms is ignored");
+    check(honest_source_fps(-5.0, 0) == 0.0, "Negative dt is ignored");
+
+    // 2. 45 FPS game while HexEn captures at 22.5 FPS (1 WGC frame dropped per capture):
+    //    Old unadjusted dt=44.44 ms read 22.5 FPS and permanently blocked Tier 2;
+    //    honest_source_fps(44.44, 1) recovers 45.0 FPS so Tier 2 engages cleanly!
+    {
+        Policy pol;
+        Decision d{};
+        for (int i = 0; i < 30; ++i) {
+            const double fps = honest_source_fps(44.444444, 1);
+            d = pol.observe(11.6, 1.53, false, fps);
+        }
+        check(d.tier == Tier::SingleSubmitAndOffload, "45 FPS game with 1 drop/capture enters Tier 2");
+        check(std::fabs(d.game_fps_ewma - 45.0) < 0.2, "Gate EWMA tracks honest 45 FPS");
+        check(pol.stats().fps_ewma_samples == 30, "Gate FPS sample counter populated");
+        check(std::fabs((pol.stats().fps_ewma_sum / double(pol.stats().fps_ewma_samples)) - 45.0) < 0.2,
+              "Gate mean FPS matches honest 45 FPS");
+    }
+
+    // 3. 28 FPS game with 0 drops still caps strictly at Tier 1.
+    {
+        Policy pol;
+        Decision d{};
+        for (int i = 0; i < 30; ++i) {
+            const double fps = honest_source_fps(1000.0 / 28.0, 0);
+            d = pol.observe(11.6, 1.53, false, fps);
+        }
+        check(d.tier == Tier::OffloadLift && pol.stats().frames_tier2 == 0,
+              "28 FPS game with 0 drops remains strictly capped at Tier 1");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -469,6 +508,7 @@ int main() {
     test_cryengine_jitter_no_tier2_flapping();
     test_dx12_service_backoff();
     test_pace_before_policy();
+    test_honest_source_fps_with_drops();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }
