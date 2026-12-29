@@ -287,6 +287,8 @@ struct AsyncVk {
         double acquire_ms = 0.0;
     };
     virtual PresentPacingStats present_pacing_stats() const { return {}; }
+    virtual uint64_t pace_before_capture_wait_count() const { return 0; }
+    virtual void seed_pacing_samples_for_test(size_t /*count*/) {}
     virtual LastPresentWaitTimes last_present_wait_times() const { return {}; }
     virtual void set_pace_before_capture(bool /*enable*/) {}
     virtual bool pace_before_capture_active() const { return false; }
@@ -295,6 +297,7 @@ struct AsyncVk {
     virtual void set_dx12_input_active(bool /*enable*/) {}
     virtual bool dx12_input_active() const { return false; }
     virtual bool dx12_input_permanently_disabled() const { return false; }
+    virtual hexen::vk_input::Stats dx12_input_fast_stats() const { return dx12_input_stats(); }
     virtual hexen::vk_input::Stats dx12_input_stats() const { return {}; }
 };
 static_assert(sizeof(AsyncVk::Frame)==96);

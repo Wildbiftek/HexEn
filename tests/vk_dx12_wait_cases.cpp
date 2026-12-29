@@ -361,7 +361,89 @@ int main() {
             }
         }
 
-        std::printf("[vk_dx12_wait_cases] ALL WARP CONCURRENCY + STEP 3 TIMER CASES PASSED\n");
+        // --- r36 STEP 1: O(1) fast_stats() vs stats() parity & 4,096-sample X2 microbenchmark ---
+        {
+            std::printf("  [r36 Step 1 fast_stats() vs stats() parity & 4096-sample cost]\n");
+            auto pFast = hexen::vk_input::make_dx12_input_producer(
+                d3d12Dev.Get(), capFence11.Get(), 32, 32,
+                hexen::vk_input::ReadbackPath::CopyReadback, /*singleInFlight=*/true);
+            hexen::vk_contention::Dx12ServiceBackoff boFull, boFast;
+            double simT = 1000.0;
+            // 1. Live submissions: verify every counter + last_* matches and Dx12ServiceBackoff
+            //    produces identical state when fed via stats() vs fast_stats().
+            for (int i = 0; i < 40; ++i) {
+                uint64_t tk = 0; bool sk = false;
+                require(pFast->submit(i % 3, srcTex.Get(), make_desc(0), tk, sk), "step1 submit");
+                hexen::vk_input::ProducedSlot ps{};
+                require(pFast->wait(i % 3, tk, 500, ps), "step1 wait");
+                const auto sFull = pFast->stats();
+                const auto sFast = pFast->fast_stats();
+                require(sFast.submits == sFull.submits &&
+                        sFast.waits_skipped == sFull.waits_skipped &&
+                        sFast.waits_issued == sFull.waits_issued &&
+                        sFast.timeouts == sFull.timeouts &&
+                        sFast.busy_skips == sFull.busy_skips &&
+                        sFast.backoff_service_samples == sFull.backoff_service_samples &&
+                        sFast.last_backoff_service_ms == sFull.last_backoff_service_ms &&
+                        sFast.last_service_ms == sFull.last_service_ms &&
+                        sFast.last_gpu_ms == sFull.last_gpu_ms,
+                        "fast_stats() counters/last_* must match stats() identically");
+                simT += 30.0;
+                boFull.observe(sFull.submits, sFull.late_draw_fallbacks, sFull.busy_skips,
+                               sFull.backoff_service_samples, sFull.last_backoff_service_ms, simT);
+                boFast.observe(sFast.submits, sFast.late_draw_fallbacks, sFast.busy_skips,
+                               sFast.backoff_service_samples, sFast.last_backoff_service_ms, simT);
+                require(boFull.is_backed_off(simT) == boFast.is_backed_off(simT) &&
+                        boFull.total_backoffs() == boFast.total_backoffs() &&
+                        boFull.total_reprobes() == boFast.total_reprobes(),
+                        "Dx12ServiceBackoff decisions diverged between stats() and fast_stats()");
+            }
+            // 2. Recorded stress trace (triggers backoff, cooldown, re-probe, recovery) through both.
+            {
+                hexen::vk_contention::Dx12ServiceBackoff refFull, refFast;
+                uint64_t subs = 0, lates = 0, bsam = 0;
+                double t = 5000.0;
+                for (int f = 0; f < 600; ++f) {
+                    ++subs;
+                    ++bsam;
+                    const bool bad = (f >= 40 && f < 220);
+                    if (bad && (f % 5 == 0)) ++lates; // 20% late draws -> trips backoff
+                    const double svc = bad ? 11.5 : 2.1;
+                    t += (f == 250) ? 46000.0 : 28.0; // jump across 45 s cooldown to test re-probe
+                    refFull.observe(subs, lates, 0, bsam, svc, t);
+                    refFast.observe(subs, lates, 0, bsam, svc, t);
+                    require(refFull.is_backed_off(t) == refFast.is_backed_off(t) &&
+                            refFull.total_backoffs() == refFast.total_backoffs() &&
+                            refFull.total_reprobes() == refFast.total_reprobes() &&
+                            refFull.reprobe_recoveries() == refFast.reprobe_recoveries(),
+                            "Recorded-trace backoff parity failed");
+                }
+                require(refFast.total_backoffs() >= 1 && refFast.total_reprobes() >= 1,
+                        "Recorded trace must exercise backoff + reprobe");
+            }
+            // 3. Seed 4,096 samples and benchmark stats() vs fast_stats() on this CPU.
+            pFast->seed_timing_samples_for_test(4096);
+            const auto stSeeded = pFast->stats();
+            require(stSeeded.service_ms_p50 > 1.0 && stSeeded.service_ms_p95 >= stSeeded.service_ms_p50,
+                    "seeded service percentiles invalid");
+            require(stSeeded.gpu_ms_p50 > 0.5 && stSeeded.gpu_ms_p95 >= stSeeded.gpu_ms_p50,
+                    "seeded gpu percentiles invalid");
+            const int kFullIters = 200;
+            const int kFastIters = 10000;
+            volatile double sink = 0.0;
+            const double tFull0 = now_ms();
+            for (int i = 0; i < kFullIters; ++i) sink += pFast->stats().service_ms_p95;
+            const double fullMsPerCall = (now_ms() - tFull0) / double(kFullIters);
+            const double tFast0 = now_ms();
+            for (int i = 0; i < kFastIters; ++i) sink += pFast->fast_stats().last_service_ms;
+            const double fastMsPerCall = (now_ms() - tFast0) / double(kFastIters);
+            std::printf("    4096 samples: stats()=%.4f ms/call (2-sort), fast_stats()=%.6f ms/call (speedup=%.0fx, sink=%.1f)\n",
+                        fullMsPerCall, fastMsPerCall, fullMsPerCall / std::max(1e-7, fastMsPerCall), double(sink));
+            require(fastMsPerCall < 0.02, "fast_stats() at 4096 samples MUST be < 0.02 ms/call!");
+            pFast->drain();
+        }
+
+        std::printf("[vk_dx12_wait_cases] ALL WARP CONCURRENCY + STEP 3 TIMER + STEP 1 FAST_STATS PASSED\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[vk_dx12_wait_cases] FAILED: %s\n", e.what());

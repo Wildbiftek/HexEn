@@ -142,7 +142,13 @@ public:
     virtual void set_force_fallback_timer(bool /*force*/) {}
 
     virtual ReadbackPath readback_path() const = 0;
+    // O(1) counters + last service/GPU time without copying or sorting timing histories.
+    // Use on the per-frame hot path (Dx12ServiceBackoff, policy checks).
+    virtual Stats fast_stats() const { return stats(); }
+    // Full snapshot including p50/p95 percentiles (call only on session dump or before reset).
     virtual Stats stats() const = 0;
+    // Test-only helper to fill timing sample rings up to capacity for perf/percentile checks.
+    virtual void seed_timing_samples_for_test(size_t /*count*/) {}
 };
 
 } // namespace hexen::vk_input

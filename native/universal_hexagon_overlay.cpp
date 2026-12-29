@@ -8103,6 +8103,8 @@ struct SessionTelemetry {
         last_join_real_ok_s = -1.0;
         vk_actual_present_mode.clear();
         vk_present_pacing = {};
+        vk_dx12_input_stats = {};
+        vk_dx12_input_active = false;
         vk_flow_steps_suspended_frames = 0;
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
@@ -10524,6 +10526,34 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::GpuReadback readbacks(sess_tel.readbacks);
                 std::unique_ptr<Dx12Hybrid> dx12;
                 std::unique_ptr<AsyncVk> vk;
+                // r36 Step 1: Compute Vulkan p50/p95 pacing & DX12-input stats ONLY on session exit
+                // or immediately before vk.reset() (including exception unwinds), never per frame.
+                auto snapshot_vk_session_stats = [&]() noexcept {
+                    if (!vk) return;
+                    try {
+                        if (sess_enabled) {
+                            const auto ps = vk->present_pacing_stats();
+                            if (ps.present_samples > 0 || ps.wait_calls > 0 ||
+                                sess_tel.vk_present_pacing.present_samples == 0) {
+                                sess_tel.vk_present_pacing = ps;
+                            }
+                            const char* pm = vk->active_present_mode_name();
+                            if (pm && pm[0] != '\0') sess_tel.vk_actual_present_mode = pm;
+                        }
+                        const auto dx_st = vk->dx12_input_stats();
+                        if (dx_st.submits > 0 || dx_st.fallbacks > 0 || dx_st.timeouts > 0 ||
+                            dx_st.cooldown_skips > 0 || dx_st.busy_skips > 0 ||
+                            dx_st.auto_on_transitions > 0 || dx_st.auto_off_transitions > 0 ||
+                            sess_tel.vk_dx12_input_stats.submits == 0) {
+                            sess_tel.vk_dx12_input_stats = dx_st;
+                        }
+                        sess_tel.vk_dx12_input_active = vk->dx12_input_active();
+                    } catch (...) {}
+                };
+                struct VkStatsScopeGuard {
+                    std::function<void()> fn;
+                    ~VkStatsScopeGuard() noexcept { if (fn) fn(); }
+                } vk_stats_guard{[&]() noexcept { snapshot_vk_session_stats(); }};
                 std::unique_ptr<LiveHybrid> gpu;
                 struct VkSlipState {
                     hexen::vk_slip::VkSlipField field;
@@ -11242,6 +11272,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         pipe.shutdown();
 #ifdef HEXEN_ASYNC_VK
                         if (vk) {
+                            snapshot_vk_session_stats();
                             pending_next.clear();
                             overlap_tracker.reset();
                             gpu.reset();
@@ -11321,6 +11352,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 hide_overlay_for_npu_recovery();
 #ifdef HEXEN_ASYNC_VK
                                 if (vk) {
+                                    snapshot_vk_session_stats();
                                     pending_next.clear();
                                     overlap_tracker.reset();
                                     gpu.reset();
@@ -11343,6 +11375,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hide_overlay_for_npu_recovery();
 #ifdef HEXEN_ASYNC_VK
                             if (vk) {
+                                snapshot_vk_session_stats();
                                 gpu.reset();
                                 vk.reset();
                                 pipe.reset_ion_ring(-1);
@@ -11414,6 +11447,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.hybrid_active=false;
                         st.opaque_active=false;
                         if (was_active) {
+                            snapshot_vk_session_stats();
                             pending_next.clear();
                             overlap_tracker.reset();
                             gpu.reset();
@@ -12449,8 +12483,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 // No WGC surface is held here. Wait in responsive slices so stop/resize
                                 // stay immediate, then re-check target, generation, and capture state.
                                 vk_wgc_latest_before_pace = wgc.signal ? wgc.signal->latest.load(std::memory_order_relaxed) : 0.0;
-                                const uint64_t pace_before_cnt = vk->present_pacing_stats().pace_before_capture_waits;
+                                const uint64_t pace_before_cnt = vk->pace_before_capture_wait_count();
                                 if (!vk->beforeCapture()) {
+                                    snapshot_vk_session_stats();
                                     pending_next.clear();
                                     overlap_tracker.reset();
                                     gpu.reset();
@@ -12464,7 +12499,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     continue;
                                 }
                                 vk_did_pace_before_capture =
-                                    (vk->present_pacing_stats().pace_before_capture_waits > pace_before_cnt);
+                                    (vk->pace_before_capture_wait_count() > pace_before_cnt);
                                 if (gen != st.target_generation.load() || !st.should_capture ||
                                     !st.enabled || st.stop.load() || !wgc.signal || wgc.signal->closed.load()) {
                                     continue;
@@ -12990,6 +13025,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu.reset();
 #ifdef HEXEN_ASYNC_VK
                                     if (vk && use12) {
+                                        snapshot_vk_session_stats();
                                         vk.reset();
                                         pipe.reset_ion_ring(-1);
                                         st.vk_active = false;
@@ -13171,6 +13207,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(vk && (!eligible || !gpu || cw!=cur_w || ch!=cur_h ||
                                      vk_is_sync != want_vk_sync ||
                                      !gpu->matches_layout(g1_w,g1_h,g2_w,g2_h,td.Format))) {
+                                    snapshot_vk_session_stats();
                                     pending_next.clear();
                                     overlap_tracker.reset();
                                     gpu.reset();
@@ -13275,6 +13312,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
                                         // Store live swapchain present mode AFTER make_async_vk() creates vk (r34 Step 6a).
                                         st.set_vk_active_present_mode(vk ? vk->active_present_mode_name() : "");
+                                        if (vk && sess_enabled) sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
                                         st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
                                         const bool vk_fw_fovea_ok = st.vk_framewarp_foveate.load(std::memory_order_relaxed)
                                             ? !engine.focus_plan.output_warped()
@@ -13785,12 +13823,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk->set_dx12_input_active(true);
                                     }
                                     if (vk && dx_in_mode != hexen::vk_input::Mode::Off) {
-                                        sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
                                         sess_tel.vk_dx12_input_active = vk->dx12_input_active();
-                                    }
-                                    if (vk && sess_enabled) {
-                                        sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
-                                        sess_tel.vk_present_pacing = vk->present_pacing_stats();
                                     }
                                     sync_ion_lease.release();
                                     if (vk && vk->ion_lift_active() && !vk->dx12_input_active() && !history_active_cur && hex.is_unified &&
@@ -13864,18 +13897,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps, t_pol_now)
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
                                         const bool adapt_on = st.vk_adaptive_contention.load(std::memory_order_relaxed);
-                                        hexen::vk_input::Stats dx_st_snap{};
-                                        bool have_dx_st_snap = false;
                                         if (dx_in_mode == hexen::vk_input::Mode::Auto) {
                                             if (dec.tier == hexen::vk_contention::Tier::Light) {
                                                 vk_dx12_backoff.on_load_cleared();
                                             } else if (using_dx_in) {
-                                                dx_st_snap = vk->dx12_input_stats();
-                                                have_dx_st_snap = true;
+                                                const auto dx_st_fast = vk->dx12_input_fast_stats();
                                                 vk_dx12_backoff.observe(
-                                                    dx_st_snap.submits, dx_st_snap.late_draw_fallbacks,
-                                                    dx_st_snap.busy_skips, dx_st_snap.backoff_service_samples,
-                                                    dx_st_snap.last_backoff_service_ms, t_pol_now);
+                                                    dx_st_fast.submits, dx_st_fast.late_draw_fallbacks,
+                                                    dx_st_fast.busy_skips, dx_st_fast.backoff_service_samples,
+                                                    dx_st_fast.last_backoff_service_ms, t_pol_now);
                                             }
                                         }
                                         const bool dx12_svc_backed_off =
@@ -13900,10 +13930,6 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         // single-submit, timing, and ION lift behave as plain Vulkan!
                                         const bool dx_in_running = vk->dx12_input_active();
                                         if (dx_in_mode != hexen::vk_input::Mode::Off) {
-                                            sess_tel.vk_dx12_input_stats =
-                                                (have_dx_st_snap && dx_in_running == using_dx_in)
-                                                    ? dx_st_snap
-                                                    : vk->dx12_input_stats();
                                             sess_tel.vk_dx12_input_active = dx_in_running;
                                             sess_tel.vk_dx12_service_backoffs = vk_dx12_backoff.total_backoffs();
                                             sess_tel.vk_dx12_service_reprobes = vk_dx12_backoff.total_reprobes();
@@ -13938,12 +13964,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk->set_dx12_input_active(true);
                                         const bool dx_in_running = vk->dx12_input_active();
                                         adaptive_offload_lift = dx_in_running;
-                                        sess_tel.vk_dx12_input_stats = vk->dx12_input_stats();
                                         sess_tel.vk_dx12_input_active = dx_in_running;
-                                    }
-                                    if (vk && sess_enabled) {
-                                        sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
-                                        sess_tel.vk_present_pacing = vk->present_pacing_stats();
                                     }
                                     hexen::vk_ion::SlotToken armed_ion_tok{};
                                     const int cur_ion_gidx = (!adaptive_offload_lift && vk && vk->ion_lift_active()) ? pipe.ion_ring_gidx_snapshot() : -1;
@@ -15520,6 +15541,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 vk->sourceTime=captured_source_ms;
                                 if((late_select && !cadence_select && !detached) || !vk->present(gpu->wake,std::move(pickup),std::move(select),
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
+                                    snapshot_vk_session_stats();
                                     pending_next.clear();
                                     overlap_tracker.reset();
                                     gpu.reset();
@@ -17201,6 +17223,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (sync_use_vk) {
 #ifdef HEXEN_ASYNC_VK
                         if (!vk->present(nullptr, {}, {}, nullptr, false)) {
+                            snapshot_vk_session_stats();
                             pending_next.clear();
                             overlap_tracker.reset();
                             gpu.reset();

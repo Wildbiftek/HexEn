@@ -703,25 +703,60 @@ public:
 
     ReadbackPath readback_path() const override { return path_; }
 
-    Stats stats() const override {
+    Stats fast_stats() const override {
         std::lock_guard<std::mutex> lk(statsMu_);
-        Stats out = stats_;
-        auto pct = [](std::vector<double> vals, double q) -> double {
-            if (vals.empty()) return 0.0;
+        return stats_;
+    }
+
+    Stats stats() const override {
+        Stats out{};
+        std::vector<double> svcCopy;
+        std::vector<double> gpuCopy;
+        {
+            std::lock_guard<std::mutex> lk(statsMu_);
+            out = stats_;
+            svcCopy = serviceSamples_;
+            gpuCopy = gpuSamples_;
+        }
+        auto pct_pair = [](std::vector<double>& vals, double& p50, double& p95) {
+            if (vals.empty()) { p50 = 0.0; p95 = 0.0; return; }
             std::sort(vals.begin(), vals.end());
-            const size_t idx = std::min(vals.size() - 1,
-                                        size_t(std::ceil(q * double(vals.size()))) - 1);
-            return vals[idx];
+            auto at = [&](double q) -> double {
+                const size_t idx = std::min(vals.size() - 1,
+                                            size_t(std::ceil(q * double(vals.size()))) - 1);
+                return vals[idx];
+            };
+            p50 = at(0.50);
+            p95 = at(0.95);
         };
-        if (!serviceSamples_.empty()) {
-            out.service_ms_p50 = pct(serviceSamples_, 0.50);
-            out.service_ms_p95 = pct(serviceSamples_, 0.95);
-        }
-        if (!gpuSamples_.empty()) {
-            out.gpu_ms_p50 = pct(gpuSamples_, 0.50);
-            out.gpu_ms_p95 = pct(gpuSamples_, 0.95);
-        }
+        if (!svcCopy.empty()) pct_pair(svcCopy, out.service_ms_p50, out.service_ms_p95);
+        if (!gpuCopy.empty()) pct_pair(gpuCopy, out.gpu_ms_p50, out.gpu_ms_p95);
         return out;
+    }
+
+    void seed_timing_samples_for_test(size_t count) override {
+        std::lock_guard<std::mutex> lk(statsMu_);
+        const size_t n = std::min(count, kMaxTimingSamples);
+        serviceSamples_.clear();
+        gpuSamples_.clear();
+        serviceSamples_.reserve(n);
+        gpuSamples_.reserve(n);
+        uint32_t rng = 0x13579BDFu;
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const double svc = 1.0 + double(rng & 0xFFFu) * (15.0 / 4095.0);
+            rng = rng * 1664525u + 1013904223u;
+            const double gpu = 0.5 + double(rng & 0xFFFu) * (4.0 / 4095.0);
+            serviceSamples_.push_back(svc);
+            gpuSamples_.push_back(gpu);
+        }
+        serviceWriteIdx_ = n;
+        gpuWriteIdx_ = n;
+        if (n > 0) {
+            stats_.last_service_ms = serviceSamples_.back();
+            stats_.last_gpu_ms = gpuSamples_.back();
+            stats_.service_samples = std::max<uint64_t>(stats_.service_samples, uint64_t(n));
+        }
     }
 
 private:

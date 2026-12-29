@@ -512,11 +512,16 @@ struct ApexRenderer final : AsyncVk {
         ++idx;
     }
 
-    static double samplePct(std::vector<double> vals, double q) {
-        if (vals.empty()) return 0.0;
+    static void samplePctPair(const std::vector<double>& src, double& outP50, double& outP95) {
+        if (src.empty()) { outP50 = 0.0; outP95 = 0.0; return; }
+        std::vector<double> vals = src;
         std::sort(vals.begin(), vals.end());
-        const size_t i = std::min(vals.size() - 1, size_t(std::ceil(q * double(vals.size()))) - 1);
-        return vals[i];
+        auto at = [&](double q) -> double {
+            const size_t i = std::min(vals.size() - 1, size_t(std::ceil(q * double(vals.size()))) - 1);
+            return vals[i];
+        };
+        outP50 = at(0.50);
+        outP95 = at(0.95);
     }
     Frame pendingFrame{};
     const void* pendingGuide = nullptr;
@@ -5020,24 +5025,20 @@ struct ApexRenderer final : AsyncVk {
         ps.last_present_id = presentId;
         ps.last_real_present_id = lastRealPresentId;
         ps.last_wait_present_id = lastWaitPresentId;
-        ps.wait_ms_p50 = samplePct(presentWaitSamples, 0.50);
-        ps.wait_ms_p95 = samplePct(presentWaitSamples, 0.95);
+        samplePctPair(presentWaitSamples, ps.wait_ms_p50, ps.wait_ms_p95);
         ps.wait_ms_max = presentWaitMaxMs;
         ps.wait_over_5ms = presentWaitOver5Ms;
         ps.wait_over_40ms = presentWaitOver40Ms;
-        ps.acquire_ms_p50 = samplePct(presentAcquireSamples, 0.50);
-        ps.acquire_ms_p95 = samplePct(presentAcquireSamples, 0.95);
+        samplePctPair(presentAcquireSamples, ps.acquire_ms_p50, ps.acquire_ms_p95);
         ps.acquire_ms_max = presentAcquireMaxMs;
         ps.acquire_over_5ms = presentAcquireOver5Ms;
         ps.acquire_over_40ms = presentAcquireOver40Ms;
         ps.dx12_wait_calls = dx12WaitCalls;
-        ps.dx12_wait_ms_p50 = samplePct(dx12WaitSamples, 0.50);
-        ps.dx12_wait_ms_p95 = samplePct(dx12WaitSamples, 0.95);
+        samplePctPair(dx12WaitSamples, ps.dx12_wait_ms_p50, ps.dx12_wait_ms_p95);
         ps.dx12_wait_ms_max = dx12WaitMaxMs;
         ps.dx12_wait_over_5ms = dx12WaitOver5Ms;
         ps.dx12_wait_over_40ms = dx12WaitOver40Ms;
-        ps.present_call_ms_p50 = samplePct(presentCallSamples, 0.50);
-        ps.present_call_ms_p95 = samplePct(presentCallSamples, 0.95);
+        samplePctPair(presentCallSamples, ps.present_call_ms_p50, ps.present_call_ms_p95);
         ps.using_fence_fallback = (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) &&
                                   (cfg.present_wait_depth > 0) &&
                                   !caps.present_wait2 && !caps.present_wait;
@@ -5045,6 +5046,38 @@ struct ApexRenderer final : AsyncVk {
         ps.pace_before_capture_waits = paceBeforeCaptureWaits;
         ps.pace_before_capture_skipped_in_present = paceBeforeCaptureSkippedInPresent;
         return ps;
+    }
+
+    uint64_t pace_before_capture_wait_count() const override {
+        return paceBeforeCaptureWaits;
+    }
+
+    void seed_pacing_samples_for_test(size_t count) override {
+        constexpr size_t kMax = 4096;
+        const size_t n = std::min(count, kMax);
+        presentWaitSamples.clear();
+        presentAcquireSamples.clear();
+        dx12WaitSamples.clear();
+        presentCallSamples.clear();
+        presentWaitSamples.reserve(n);
+        presentAcquireSamples.reserve(n);
+        dx12WaitSamples.reserve(n);
+        presentCallSamples.reserve(n);
+        uint32_t rng = 0x2468ACE1u;
+        for (size_t i = 0; i < n; ++i) {
+            auto nxt = [&](double scale) {
+                rng = rng * 1664525u + 1013904223u;
+                return double(rng & 0xFFFu) * (scale / 4095.0);
+            };
+            presentWaitSamples.push_back(nxt(25.0));
+            presentAcquireSamples.push_back(nxt(2.0));
+            dx12WaitSamples.push_back(nxt(4.0));
+            presentCallSamples.push_back(nxt(1.5));
+        }
+        presentWaitWriteIdx = n;
+        presentAcquireWriteIdx = n;
+        dx12WaitWriteIdx = n;
+        presentCallWriteIdx = n;
     }
 
     LastPresentWaitTimes last_present_wait_times() const override {
@@ -5095,6 +5128,17 @@ struct ApexRenderer final : AsyncVk {
 
     bool dx12_input_permanently_disabled() const override {
         return dx12DisabledFatal.load(std::memory_order_acquire);
+    }
+
+    hexen::vk_input::Stats dx12_input_fast_stats() const override {
+        hexen::vk_input::Stats st = inputProducer ? inputProducer->fast_stats() : hexen::vk_input::Stats{};
+        st.timeouts += dx12TimeoutsExtra.load(std::memory_order_relaxed);
+        st.fallbacks += dx12Fallbacks.load(std::memory_order_relaxed);
+        st.cooldown_skips += dx12CooldownSkips.load(std::memory_order_relaxed);
+        st.late_draw_fallbacks += dx12LateDrawFallbacks.load(std::memory_order_relaxed);
+        st.auto_on_transitions = autoOnTransitions;
+        st.auto_off_transitions = autoOffTransitions;
+        return st;
     }
 
     hexen::vk_input::Stats dx12_input_stats() const override {

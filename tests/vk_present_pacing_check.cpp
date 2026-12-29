@@ -249,6 +249,45 @@ void run_pace_before_capture_case(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D*
     }
 }
 
+void run_step1_fast_pacing_perf_case(ID3D11Device* dev, HWND hwnd) {
+    // r36 Step 1: Verify present_pacing_stats() computes accurate percentiles at 4,096 samples
+    // while hot-path pace_before_capture_wait_count() + dx12_input_fast_stats() stay < 0.02 ms/call.
+    hexen::vk_apex::Config cfg{};
+    cfg.hdr = true;
+    cfg.use_fifo_latest = false;
+    cfg.present_wait_depth = 2;
+    auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, 640, 360, 0, 0, 384, 224, cfg, false, 0, nullptr, nullptr, {});
+    vk->seed_pacing_samples_for_test(4096);
+    const auto ps = vk->present_pacing_stats();
+    require(ps.present_samples == 4096, "seeded present_samples must be 4096");
+    require(ps.wait_ms_p50 > 5.0 && ps.wait_ms_p95 >= ps.wait_ms_p50, "seeded wait percentiles invalid");
+    require(ps.acquire_ms_p50 > 0.2 && ps.acquire_ms_p95 >= ps.acquire_ms_p50, "seeded acquire percentiles invalid");
+    require(ps.dx12_wait_ms_p50 > 0.5 && ps.dx12_wait_ms_p95 >= ps.dx12_wait_ms_p50, "seeded dx12 wait percentiles invalid");
+    require(ps.present_call_ms_p50 > 0.2 && ps.present_call_ms_p95 >= ps.present_call_ms_p50, "seeded present call percentiles invalid");
+
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const int kFullIters = 100;
+    const int kFastIters = 50000;
+    volatile double sink = 0.0;
+    const double tFull0 = now_ms();
+    for (int i = 0; i < kFullIters; ++i) sink += vk->present_pacing_stats().wait_ms_p95;
+    const double fullMsPerCall = (now_ms() - tFull0) / double(kFullIters);
+
+    volatile uint64_t sinkU = 0;
+    const double tFast0 = now_ms();
+    for (int i = 0; i < kFastIters; ++i) {
+        sinkU += vk->pace_before_capture_wait_count();
+        sinkU += vk->dx12_input_fast_stats().submits;
+    }
+    const double fastMsPerCall = (now_ms() - tFast0) / double(kFastIters);
+    std::printf("  [r36 Step 1 4096-sample pacing] present_pacing_stats()=%.4f ms/call (4-sort; legacy 8-sort ~%.4f ms), fast_counters=%.6f ms/call (sink=%.1f/%llu)\n",
+                fullMsPerCall, fullMsPerCall * 2.0, fastMsPerCall, double(sink), (unsigned long long)sinkU);
+    require(fastMsPerCall < 0.02, "fast pacing/dx12 counters at 4096 samples MUST be < 0.02 ms/call!");
+    vk->drain();
+}
+
 } // namespace
 
 int main() {
@@ -282,6 +321,7 @@ int main() {
         run_fill_present_id_case(dev.Get(), hwnd, tex.Get(), guide, edit, /*depth=*/1);
         run_fifo_latest_dashboard_label_case(dev.Get(), hwnd);
         run_pace_before_capture_case(dev.Get(), hwnd, tex.Get(), guide, edit);
+        run_step1_fast_pacing_perf_case(dev.Get(), hwnd);
         DestroyWindow(hwnd);
         std::printf("[vk_present_pacing_check] ALL HARDWARE CHECKS PASSED\n");
         return 0;
