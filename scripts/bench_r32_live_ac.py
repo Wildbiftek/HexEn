@@ -42,6 +42,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import bench_stats as bs
+from scripts import camera_macro as cm
 from scripts import display_confirm as dc
 from scripts import fidelity_control as fc
 from scripts import run_universal_overlay as ruo
@@ -1288,6 +1289,7 @@ def run_arm(
     expect_heavy_load: bool = True,
     expect_auto_off: bool = False,
     allow_zero_fills: bool = False,
+    camera_macro_cfg: cm.CameraMacroConfig | None = None,
 ) -> dict:
     if not ct.windll.user32.IsWindow(ct.c_void_p(hwnd)):
         raise RuntimeError(f"Target window HWND={hwnd} disappeared before {tag}")
@@ -1324,16 +1326,26 @@ def run_arm(
 
     t0 = time.monotonic()
     pm_err: str | None = None
-    if use_presentmon:
-        rc_code, pm_err = dc.launch_overlay_with_presentmon(
-            cmd, cwd=ROOT, env=env, stderr_path=stderr_log, presentmon_csv=pm_csv,
-            seconds=seconds + warmup_seconds, timeout=seconds + warmup_seconds + 90,
-        )
-    else:
-        with stderr_log.open("wb") as errf:
-            proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=errf,
-                                  timeout=seconds + warmup_seconds + 90)
-            rc_code = proc.returncode
+    macro_runner: cm.CameraMacroRunner | None = None
+    macro_stats: dict | None = None
+    if camera_macro_cfg and camera_macro_cfg.active():
+        macro_runner = cm.CameraMacroRunner(hwnd, camera_macro_cfg)
+        macro_runner.start()
+        time.sleep(0.25)
+    try:
+        if use_presentmon:
+            rc_code, pm_err = dc.launch_overlay_with_presentmon(
+                cmd, cwd=ROOT, env=env, stderr_path=stderr_log, presentmon_csv=pm_csv,
+                seconds=seconds + warmup_seconds, timeout=seconds + warmup_seconds + 90,
+            )
+        else:
+            with stderr_log.open("wb") as errf:
+                proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=errf,
+                                      timeout=seconds + warmup_seconds + 90)
+                rc_code = proc.returncode
+    finally:
+        if macro_runner is not None:
+            macro_stats = macro_runner.stop()
     elapsed = time.monotonic() - t0
     if rc_code != 0:
         tail = stderr_log.read_text(encoding="utf-8", errors="ignore")[-1200:]
@@ -1361,6 +1373,7 @@ def run_arm(
         "mode": mode,
         "presentation": presentation,
         "cli_flags": list(extra_args),
+        "camera_macro": macro_stats,
         "wall_s": round(elapsed, 2),
         "soc_w": rails.get("SOC"),
         "gpu_w": rails.get("GPU"),
@@ -1440,6 +1453,12 @@ def run_arm(
         require_presentmon=use_presentmon,
         pm_summary=pm_summary,
     )
+    if macro_stats and float(macro_stats.get("active_pct") or 0.0) < 90.0:
+        validity["inconclusive"].append(
+            f"CAMERA_MACRO_UNFOCUSED(active={macro_stats.get('active_pct')}%,paused={macro_stats.get('ticks_paused_unfocused')})"
+        )
+        if validity["status"] == "VALID":
+            validity["status"] = "INCONCLUSIVE"
     row["validity"] = validity
     row["issues"] = list(validity["failures"]) + list(validity["inconclusive"])
     if pm_summary is not None:
@@ -1460,6 +1479,15 @@ def run_arm(
             f"cAge95={_fmt(row.get('confirmed_age_p95_ms'), '', 'ms')} "
             f"J/disp={_fmt(row.get('joules_per_confirmed_display'))}"
         )
+    cam_str = ""
+    if macro_stats:
+        cam_str = f" | cam={macro_stats['mode']}({macro_stats['active_pct']:.0f}%,dx={macro_stats['dx']})"
+    mme_str = ""
+    if row.get("mme_enabled") and row.get("mme_bad_moving_pct") is not None:
+        mme_str = (
+            f" | mme_mov={row['mme_bad_moving_pct']:.1f}% stl={_fmt(row.get('mme_bad_still_pct'), '.1f', '%')} "
+            f"gu={_fmt(row.get('mme_gave_up_pct'), '.1f', '%')}"
+        )
     print(
         f"  [{status}] {tag:<22} | fresh {row['fresh_s']:5.2f}/s | age50/95 {row['age_p50_ms']:5.1f}/{row['age_p95_ms']:5.1f}ms "
         f"| gap95/99 {row['gap_p95_ms']:5.1f}/{_fmt(row.get('gap_p99_ms'), '.1f')}ms(>1.5x={_fmt(row.get('long_gap_share_pct'), '.1f', '%')}) "
@@ -1474,7 +1502,7 @@ def run_arm(
         f"w={_fmt(row['dx12_wait_p95_ms'])}/{_fmt(row['dx12_wait_max_ms'], '', 'ms')},"
         f"on/off={_fmt(row['vk_dx12_auto_on'])}/{_fmt(row['vk_dx12_auto_off'])}) "
         f"acq95={_fmt(row['acquire_p95_ms'], '', 'ms')} ov={_fmt(row['sync_overlapped'])} "
-        f"pick50/95={_fmt(row['npu_pickup_p50_ms'])}/{_fmt(row['npu_pickup_p95_ms'], '', 'ms')}{pm_str}",
+        f"pick50/95={_fmt(row['npu_pickup_p50_ms'])}/{_fmt(row['npu_pickup_p95_ms'], '', 'ms')}{mme_str}{cam_str}{pm_str}",
         flush=True,
     )
     return row
@@ -1668,6 +1696,14 @@ def main() -> int:
                     help="Interleaved paired blocks for r37_step4_pace (default: 4)")
     ap.add_argument("--r37-7b-blocks", type=int, default=6,
                     help="Interleaved paired blocks for r37_step7b_long (default: 6)")
+    ap.add_argument("--camera-macro", choices=["off", "orbit", "sweep"], default="off",
+                    help="Foreground-guarded rotating idle-camera macro during each arm (default: off)")
+    ap.add_argument("--camera-macro-dx", type=int, default=6,
+                    help="Relative horizontal mouse pixels per macro tick (default: 6)")
+    ap.add_argument("--camera-macro-hz", type=float, default=60.0,
+                    help="Camera macro tick rate in Hz (default: 60)")
+    ap.add_argument("--camera-macro-sweep-half-s", type=float, default=2.5,
+                    help="Half-cycle seconds for --camera-macro sweep (default: 2.5)")
     ap.add_argument("--aa-summary", type=Path, default=None,
                     help="Optional prior same-scene summary.json containing A/A noise floors keyed by (mode, preset)")
     ap.add_argument("--light-load", action="store_true",
@@ -1701,6 +1737,12 @@ def main() -> int:
 
     plan = build_plan(args)
     git_info = get_git_commit_info()
+    cam_cfg = cm.CameraMacroConfig(
+        mode=args.camera_macro,
+        dx=args.camera_macro_dx,
+        hz=args.camera_macro_hz,
+        sweep_half_s=args.camera_macro_sweep_half_s,
+    )
     def _phase_arm_seconds(pid: str) -> int:
         if pid == "r35_7b_auto_long_640":
             return args.long_arm_seconds
@@ -1715,7 +1757,8 @@ def main() -> int:
             arm_s = _phase_arm_seconds(pid)
             est_s += len(arms) * (arm_s + args.warmup_seconds + 3)
         est_min = est_s / 60.0
-        print(f"=== DRY RUN: {len(plan)} phases, {total_arms} arms, ~{est_min:.1f} min | commit={git_info['short']} dirty={git_info['dirty']} ===")
+        cam_note = f" | camera_macro={cam_cfg.mode}(dx={cam_cfg.dx},hz={cam_cfg.hz:.0f})" if cam_cfg.active() else ""
+        print(f"=== DRY RUN: {len(plan)} phases, {total_arms} arms, ~{est_min:.1f} min | commit={git_info['short']} dirty={git_info['dirty']}{cam_note} ===")
         for pid, desc, sched in plan:
             arm_s = _phase_arm_seconds(pid)
             print(f"\n[{pid}] ({arm_s}s/arm) {desc}")
@@ -1795,6 +1838,7 @@ def main() -> int:
                     expect_heavy_load=not args.light_load,
                     expect_auto_off=args.expect_auto_off,
                     allow_zero_fills=(pid == "r37_step5_framewarp_640"),
+                    camera_macro_cfg=cam_cfg,
                 )
                 row["phase"] = pid
                 row["git_commit"] = git_info["commit"]

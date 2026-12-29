@@ -646,6 +646,44 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertEqual(row["pickup_breakdown"]["samples"], 800)
         self.assertAlmostEqual(row["pickup_breakdown"]["gpu_queue_wait_ms"]["p50"], 12.1, places=1)
 
+    def test_camera_macro_struct_trajectory_and_foreground_guard(self):
+        import ctypes as ct
+        import time
+        from scripts import camera_macro as cm
+
+        # On 64-bit Windows (ARM64/x64), Win32 INPUT struct must be exactly 40 bytes.
+        self.assertEqual(ct.sizeof(cm.INPUT), 40)
+
+        # Orbit mode: constant +dx every tick.
+        orbit_seq = [cm.step_dx("orbit", i, 6, 60.0) for i in range(120)]
+        self.assertTrue(all(d == 6 for d in orbit_seq))
+
+        # Sweep mode: symmetric +dx / -dx with exact zero net drift over a full cycle.
+        sweep_seq = [cm.step_dx("sweep", i, 6, 60.0, sweep_half_s=1.0) for i in range(120)]
+        self.assertEqual(sum(sweep_seq[:60]), 360)
+        self.assertEqual(sum(sweep_seq[60:]), -360)
+        self.assertEqual(sum(sweep_seq), 0)
+
+        # Foreground guard: never sends when another window is focused; sends cleanly when focused.
+        sent: list[int] = []
+        fg_state = {"hwnd": 999}  # unfocused initially
+        cfg = cm.CameraMacroConfig(mode="orbit", dx=5, hz=100.0, require_foreground=True)
+        runner = cm.CameraMacroRunner(
+            1234, cfg,
+            send_fn=lambda d: (sent.append(d) or True),
+            foreground_fn=lambda: fg_state["hwnd"],
+        )
+        runner.start()
+        time.sleep(0.08)
+        self.assertEqual(len(sent), 0)
+        fg_state["hwnd"] = 1234
+        time.sleep(0.10)
+        st = runner.stop()
+        self.assertGreater(st["ticks_sent"], 3)
+        self.assertGreater(st["ticks_paused_unfocused"], 2)
+        self.assertEqual(st["send_errors"], 0)
+        self.assertEqual(st["net_dx"], sum(sent))
+
 
 if __name__ == "__main__":
     unittest.main()
