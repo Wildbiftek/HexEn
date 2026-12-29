@@ -220,8 +220,9 @@ void test_cryengine_jitter_no_tier2_flapping() {
 }
 
 void test_dx12_service_backoff() {
-    // 1. Clair Obscur profile: service ~1.6 ms, ~1.2% miss rate over 10,000 frames (~6.6 min at 25 FPS)
-    //    -> ZERO backoffs, ZERO re-probes!
+    // 1. Clair Obscur profile: service ~1.35 ms (p95 ~3.2 ms), ~0.8% steady miss rate PLUS
+    //    periodic 4-frame hitch bursts (the exact pattern that caused 12 false trips/hr under
+    //    window=48 / 8%) over 10,000 frames (~6.6 min at 25 FPS) -> ZERO backoffs, ZERO re-probes!
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
@@ -229,34 +230,46 @@ void test_dx12_service_backoff() {
         for (int i = 0; i < 10000; ++i) {
             ++sub;
             ++svc_n;
-            if (i % 80 == 79) ++lfb; // 1.25% late fallback
-            const bool backed = bo.observe(sub, lfb, busy, svc_n, 1.6, t);
-            check(!backed, "Clair Obscur (1.6 ms, 1.25% miss) must NEVER trigger DX12 backoff");
+            const bool burst4 = (i >= 200) && ((i % 500) < 4); // 4 consecutive late/slow frames every 500 frames (~20 s)
+            double svc = 1.35;
+            if (burst4) {
+                ++lfb;
+                svc = 16.0;
+            } else if (i % 150 == 149) {
+                ++lfb;
+                svc = 4.2;
+            } else if (i % 20 == 19) {
+                svc = 3.2;
+            }
+            const bool backed = bo.observe(sub, lfb, busy, svc_n, svc, t);
+            check(!backed, "Clair Obscur with periodic 4-frame bursts must NEVER false-trip DX12 backoff");
             t += 40.0;
         }
         check(bo.total_backoffs() == 0 && bo.total_reprobes() == 0,
-              "Zero backoffs & re-probes on healthy Clair Obscur profile");
+              "Zero backoffs & re-probes on Clair Obscur burst profile");
     }
 
-    // 2. KCD II persistent contention profile (11 ms service, 10% miss rate):
-    //    triggers within ~1.8 s, holds for 30 s, opens brief ~1.5 s re-probe, backs off to 60 s -> 90 s,
-    //    keeps cumulative probing duty <= 5%, and clears immediately on Tier-0 load clear.
+    // 2. KCD II real GPU-stamped contention profile (healthy p50=3.1 ms, but 11% late draws with
+    //    35 ms tail spikes -> p95=35 ms): triggers within ~2.0-2.5 s, holds for 30 s, opens brief
+    //    ~1.5 s re-probe, backs off to 60 s -> 90 s, keeps cumulative probing duty <= 5%, and clears
+    //    immediately on Tier-0 load clear.
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
         double t = 1000.0;
         int triggered_at = -1;
-        for (int i = 0; i < 100; ++i) {
+        for (int i = 0; i < 120; ++i) {
             ++sub;
             ++svc_n;
-            if (i % 10 == 0) ++lfb;
-            if (bo.observe(sub, lfb, busy, svc_n, 11.0, t)) {
+            const bool tail = (i % 9 == 0); // 11.1% late draws with 35 ms service spikes
+            if (tail) ++lfb;
+            if (bo.observe(sub, lfb, busy, svc_n, tail ? 35.0 : 3.1, t)) {
                 triggered_at = i;
                 break;
             }
             t += 30.0;
         }
-        check(triggered_at >= 47 && triggered_at <= 60, "KCD II slow profile triggers within ~1.5-1.8 s");
+        check(triggered_at >= 63 && triggered_at <= 78, "KCD II real GPU-stamped profile triggers within ~2.0-2.4 s");
         check(bo.total_backoffs() == 1 && bo.is_backed_off(t + 29000.0), "Stays backed off for full 30 s");
         check(!bo.is_backed_off(t + 30500.0), "First re-probe opens after 30 s");
 
@@ -267,8 +280,9 @@ void test_dx12_service_backoff() {
         for (int i = 0; i < 80; ++i) {
             ++sub;
             ++svc_n;
-            if (i % 10 == 0) ++lfb;
-            if (bo.observe(sub, lfb, busy, svc_n, 11.0, t)) {
+            const bool tail = (i % 9 == 0);
+            if (tail) ++lfb;
+            if (bo.observe(sub, lfb, busy, svc_n, tail ? 35.0 : 3.1, t)) {
                 second_tripped = true;
                 break;
             }
@@ -286,8 +300,9 @@ void test_dx12_service_backoff() {
         for (int i = 0; i < 80; ++i) {
             ++sub;
             ++svc_n;
-            if (i % 10 == 0) ++lfb;
-            if (bo.observe(sub, lfb, busy, svc_n, 11.0, t)) {
+            const bool tail = (i % 9 == 0);
+            if (tail) ++lfb;
+            if (bo.observe(sub, lfb, busy, svc_n, tail ? 35.0 : 3.1, t)) {
                 third_tripped = true;
                 break;
             }
@@ -312,7 +327,7 @@ void test_dx12_service_backoff() {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
         double t = 1000.0;
-        for (int i = 0; i < 80; ++i) {
+        for (int i = 0; i < 100; ++i) {
             ++sub; ++svc_n;
             if (bo.observe(sub, lfb, busy, svc_n, 12.0, t)) break;
             t += 30.0;
@@ -332,13 +347,13 @@ void test_dx12_service_backoff() {
               "Healthy re-probe records recovery and resets backoff escalation");
     }
 
-    // 4. High miss rate alone (fast 3.5 ms service, but 12% busy+late misses) also triggers backoff.
+    // 4. High miss rate alone (fast 3.5 ms service, 12.5% busy+late misses) triggers backoff.
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
         double t = 1000.0;
         bool tripped = false;
-        for (int i = 0; i < 80; ++i) {
+        for (int i = 0; i < 100; ++i) {
             if (i % 8 == 0) {
                 ++busy;
             } else {
@@ -352,6 +367,25 @@ void test_dx12_service_backoff() {
             t += 30.0;
         }
         check(tripped && bo.total_backoffs() == 1, "High miss rate (12.5%) triggers backoff even with 3.5 ms service");
+    }
+
+    // 5. High p95 tail alone (healthy p50=3.0 ms, 0% misses, but 10% of frames at 25 ms -> p95 >= 15 ms).
+    {
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
+        double t = 1000.0;
+        bool tripped = false;
+        for (int i = 0; i < 100; ++i) {
+            ++sub; ++svc_n;
+            const double svc = (i % 10 == 0) ? 25.0 : 3.0;
+            if (bo.observe(sub, lfb, busy, svc_n, svc, t)) {
+                tripped = true;
+                break;
+            }
+            t += 30.0;
+        }
+        check(tripped && bo.total_backoffs() == 1 && bo.last_window_p95_ms() >= 15.0,
+              "High service p95 (25 ms) triggers backoff even when p50=3.0 ms and miss rate=0%");
     }
 }
 

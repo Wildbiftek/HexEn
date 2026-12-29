@@ -13846,9 +13846,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_dx12_backoff.is_backed_off(t_pol_now);
                                         // Step 4 + Step 7b/c: at >= 42 FPS under heavy load, Tier-2 single-submit
                                         // beats DX12 input; and if Async DX12 compute is heavily contended
-                                        // (rolling service p50 >= 7.5 ms or draw miss rate >= 8%, e.g. CryEngine
-                                        // KCD II at 22 W GPU), step aside cleanly to Pure Vulkan instead of
-                                        // losing ~7% game FPS.
+                                        // (rolling service p50 >= 7.5 ms, p95 >= 15 ms, or draw miss rate >= 7%
+                                        // over 120 frames, e.g. KCD II CryEngine), step aside cleanly to Pure
+                                        // Vulkan instead of regressing game FPS and fresh/s.
                                         const bool prefer_single_submit = adapt_on && dec.use_single_submit;
                                         const bool want_dx_in = (dx_in_mode == hexen::vk_input::Mode::On) ||
                                             (dx_in_mode == hexen::vk_input::Mode::Auto &&

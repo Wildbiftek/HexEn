@@ -267,18 +267,20 @@ private:
 };
 
 // Async DX12-input self-backoff policy (platform-neutral, zero Windows/Vulkan types).
-// Protects games whose GPU workload heavily contends DX12 Node-1 compute (e.g. CryEngine / KCD II
-// at 22 W GPU, where DX12 compute service_ms_p50 hits 8-12 ms and draw miss rate hits 6-14%,
-// costing ~7% game FPS) while staying 100% active on fast DX12-input games (e.g. Clair Obscur,
-// where service_ms_p50 is 1.5-1.7 ms and miss rate is 0.4-1.3%).
-// r35 Step 4: Explicit bounded brief re-probing (about 1.5 s / <= 48 frames) after each backoff
-// window with automatic recovery when healthy and cumulative probe-duty capping (<= 5%).
+// Calibrated from 100% GPU-timestamped (GetClockCalibration) live AC data across both games:
+//   - Clair Obscur (DX12 input wins +3.8 fresh/s, -57 ms age95): service p50=1.3-1.4 ms,
+//     p95=3.0-3.5 ms, steady late-draw rate=0.3-0.9% (occasional 4-frame bursts must NOT trip).
+//   - KCD II (forced DX12 input loses -1.9 game FPS, -1.4 fresh/s): service p50=3.0-3.2 ms,
+//     p95=33.3-35.3 ms, steady late-draw rate=10.6-11.4% (auto must step aside within ~2 s).
+// r35 Step 4: 120-frame rolling window + p95 tail guard eliminates Clair Obscur false trips
+// (12 trips/hr -> 0) while preserving bounded brief re-probing (~1.5 s, <= 5% duty).
 struct Dx12BackoffConfig {
-    int window_size = 48;                // Rolling frame window (~1.5 s at 33 FPS)
-    int min_window_frames = 48;          // Minimum frames probed before initial backoff trigger
+    int window_size = 120;               // Rolling frame window (~3.6-4.8 s at 25-33 FPS)
+    int min_window_frames = 64;          // Minimum frames probed before initial backoff trigger (~2.0 s)
     int trigger_streak = 6;              // Consecutive over-limit observations required during normal Active
     double max_service_p50_ms = 7.5;     // Step aside if rolling DX12 service median >= 7.5 ms
-    double max_miss_rate = 0.08;         // Step aside if rolling (late_fb + busy) / attempts >= 8%
+    double max_service_p95_ms = 15.0;    // Step aside if rolling DX12 service p95 >= 15.0 ms (Clair ~3.3 vs KCD2 ~35)
+    double max_miss_rate = 0.07;         // Step aside if rolling (late_fb + busy) / attempts >= 7% (>=9/120 frames)
     double initial_backoff_ms = 30000.0; // 30 s Pure Vulkan step-aside on first trigger
     double max_backoff_ms = 90000.0;     // Exponential backoff cap (30 s -> 60 s -> 90 s)
     int reprobe_min_frames = 24;         // Minimum frames in a brief re-probe (~0.7-1.0 s)
@@ -322,6 +324,7 @@ public:
         consecutive_backoffs_ = 0;
         total_backoffs_ = 0;
         last_p50_ms_ = 0.0;
+        last_p95_ms_ = 0.0;
         last_miss_rate_ = 0.0;
     }
 
@@ -349,6 +352,7 @@ public:
     double total_reprobe_ms() const { return total_reprobe_ms_; }
     int consecutive_backoffs() const { return consecutive_backoffs_; }
     double last_window_p50_ms() const { return last_p50_ms_; }
+    double last_window_p95_ms() const { return last_p95_ms_; }
     double last_window_miss_rate() const { return last_miss_rate_; }
 
     // Observe cumulative DX12 input producer counters once per Async frame while DX12 input is active.
@@ -422,6 +426,24 @@ public:
             ++miss_write_;
         }
 
+        auto eval_service = [&](size_t min_p50_n, size_t min_p95_n) -> bool {
+            bool over = false;
+            if (svc_ring_.size() >= min_p50_n) {
+                std::vector<double> tmp = svc_ring_;
+                const size_t mid = tmp.size() / 2u;
+                std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+                last_p50_ms_ = tmp[mid];
+                if (last_p50_ms_ >= cfg_.max_service_p50_ms) over = true;
+                if (cfg_.max_service_p95_ms > 0.0 && tmp.size() >= min_p95_n) {
+                    const size_t i95 = (tmp.size() - 1u) * 95u / 100u;
+                    std::nth_element(tmp.begin() + mid, tmp.begin() + i95, tmp.end());
+                    last_p95_ms_ = tmp[i95];
+                    if (last_p95_ms_ >= cfg_.max_service_p95_ms) over = true;
+                }
+            }
+            return over;
+        };
+
         if (state_ == State::Reprobing) {
             ++reprobe_frames_;
             ++total_reprobe_frames_;
@@ -434,14 +456,7 @@ public:
             if (!have_min && !reached_cap) return false;
 
             last_miss_rate_ = miss_ring_.empty() ? 0.0 : (double(miss_sum_) / double(miss_ring_.size()));
-            bool svc_over = false;
-            if (svc_ring_.size() >= size_t(std::max(4, min_rf / 2))) {
-                std::vector<double> tmp = svc_ring_;
-                const size_t mid = tmp.size() / 2u;
-                std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
-                last_p50_ms_ = tmp[mid];
-                svc_over = (last_p50_ms_ >= cfg_.max_service_p50_ms);
-            }
+            const bool svc_over = eval_service(size_t(std::max(4, min_rf / 2)), size_t(std::max(20, min_rf)));
             const bool miss_over = (last_miss_rate_ >= cfg_.max_miss_rate);
             if (svc_over || miss_over) {
                 ++over_streak_;
@@ -470,14 +485,7 @@ public:
         if (miss_ring_.size() < min_w) return false;
 
         last_miss_rate_ = double(miss_sum_) / double(miss_ring_.size());
-        bool svc_over = false;
-        if (svc_ring_.size() >= (min_w / 2u)) {
-            std::vector<double> tmp = svc_ring_;
-            const size_t mid = tmp.size() / 2u;
-            std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
-            last_p50_ms_ = tmp[mid];
-            svc_over = (last_p50_ms_ >= cfg_.max_service_p50_ms);
-        }
+        const bool svc_over = eval_service(min_w / 2u, min_w);
         const bool miss_over = (last_miss_rate_ >= cfg_.max_miss_rate);
 
         if (svc_over || miss_over) {
@@ -488,10 +496,12 @@ public:
             }
         } else {
             over_streak_ = 0;
-            // Clear backoff escalation once a full healthy window completes well below both limits.
+            // Clear backoff escalation once a full healthy window completes well below all limits.
             if (miss_ring_.size() >= wcap &&
                 last_miss_rate_ < (cfg_.max_miss_rate * 0.5) &&
-                (svc_ring_.size() < (min_w / 2u) || last_p50_ms_ < (cfg_.max_service_p50_ms * 0.6))) {
+                (svc_ring_.size() < (min_w / 2u) || last_p50_ms_ < (cfg_.max_service_p50_ms * 0.6)) &&
+                (svc_ring_.size() < min_w || cfg_.max_service_p95_ms <= 0.0 ||
+                 last_p95_ms_ < (cfg_.max_service_p95_ms * 0.6))) {
                 consecutive_backoffs_ = 0;
             }
         }
@@ -551,6 +561,7 @@ private:
     int consecutive_backoffs_ = 0;
     uint64_t total_backoffs_ = 0;
     double last_p50_ms_ = 0.0;
+    double last_p95_ms_ = 0.0;
     double last_miss_rate_ = 0.0;
 };
 
