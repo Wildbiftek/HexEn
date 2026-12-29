@@ -1130,6 +1130,21 @@ class PipelineTests(unittest.TestCase):
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
+    def test_dx12_foveate_area_bench(self):
+        if os.name != "nt":
+            self.skipTest("Adreno DX12 foveate-area check requires Windows ARM64")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "dx12_foveate_area_bench.exe"
+            subprocess.run([COMPILER, "-std=c++17", "-O2", "-static", "-DUNICODE", "-D_UNICODE",
+                            "-march=armv8.6-a+fp16+dotprod+i8mm", "-Inative",
+                            "tests/dx12_foveate_area_bench.cpp", "-o", exe,
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ld3dcompiler", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                           cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=180)
+
     def test_vk_queue_contention_probe(self):
         if os.name != "nt":
             self.skipTest("Adreno Vulkan queue contention probe requires Windows ARM64")

@@ -41,7 +41,7 @@ struct Dx12Hybrid {
     bool camera=false, camera_shadow=false, recover_motion=false, prime_motion=false;
     bool legacy_slots=false;
     bool slow_prime=false, pack_graphics=false, prepare_motion=true, player_warp=false, bypass_warp=false;
-    bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false, discard_targets=false, area_proxy=false;
+    bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false, discard_targets=false, area_proxy=false, foveate_area=false;
     hexen::FinalDrawPolicy final_policy;
     hexen::FinalDrawPolicy::Stats* final_stats=nullptr;
     bool adaptive_final=false, use_final=false, draw_fit=false;
@@ -559,7 +559,7 @@ struct Dx12Hybrid {
             D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
             D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS);
-        D3D12_ROOT_SIGNATURE_DESC rs{fov_idx+1u,params,area_mid?1u:0u,area_mid?&samp:nullptr, kCsRootFlags};
+        D3D12_ROOT_SIGNATURE_DESC rs{fov_idx+1u,params,1u,&samp, kCsRootFlags};
         ComPtr<ID3DBlob> blob,err;
         check(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&err),"compute root");
         check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),
@@ -1291,6 +1291,7 @@ struct Dx12Hybrid {
         cmd->SetComputeRoot32BitConstants(0, 8, &params, 0);
         cmd->SetComputeRoot32BitConstants(1, 8, &pose, 0);
         auto gv = grid_view();
+        if (foveate_area) gv.pad0 |= 2;
         if (adaptive_input) gv.pad1 = shared_input ? 1 : 0;
         s.slow_prime=prepare_motion && slow_prime;
         s.prime_motion=prepare_motion && (prime_motion || s.slow_prime);
@@ -1361,6 +1362,7 @@ struct Dx12Hybrid {
             cmd->SetComputeRoot32BitConstants(0,8,&params,0);
             cmd->SetComputeRoot32BitConstants(1,8,&pose,0);
             auto gv=grid_view();
+            if (foveate_area) gv.pad0 |= 2;
             // The adaptive buffer promotes from COMMON for the dispatch
             // and decays after ExecuteCommandLists. The CPU always waits
             // for the same proxy fence.

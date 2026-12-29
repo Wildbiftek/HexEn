@@ -127,6 +127,49 @@ float3 perceptRN(float3 v) {
     return min(halfRN(halfRN(12.92)*t),
         max(0,halfRN(halfRN(halfRN(1.138)*halfRN(sqrt(t)))-halfRN(.138)*t)));
 }
+#if defined(HEXEN_COMPUTE_PROXY) && !defined(HEXEN_ASYNC_VK) && defined(HEXEN_LIVE)
+SamplerState areaSampler:register(s0);
+// Exact continuous 2D box integral over source pixel rectangle [lo.x, hi.x) x [lo.y, hi.y)
+// accumulated into (acc, wTot) using hardware bilinear paired-texel taps on full-res `image`.
+void accumBoxExactDx12(float2 lo, float2 hi, float2 invTex, inout float3 acc, inout float wTot) {
+    if (hi.x <= lo.x + 1e-5 || hi.y <= lo.y + 1e-5) return;
+    int x0 = clamp(int(floor(lo.x)), 0, sourceSize.x - 1);
+    int x1 = clamp(int(floor(hi.x - 1e-5)), x0, sourceSize.x - 1);
+    int y0 = clamp(int(floor(lo.y)), 0, sourceSize.y - 1);
+    int y1 = clamp(int(floor(hi.y - 1e-5)), y0, sourceSize.y - 1);
+    [loop] for (int y = y0; y <= y1; y += 2) {
+        float wy0 = max(0.0, min(hi.y, float(y + 1)) - max(lo.y, float(y)));
+        float wy1 = (y + 1 <= y1) ? max(0.0, min(hi.y, float(y + 2)) - max(lo.y, float(y + 1))) : 0.0;
+        float wys = wy0 + wy1;
+        if (wys <= 0.0) continue;
+        float vy = (float(origin.y) + float(y) + 0.5 + (wy1 / wys)) * invTex.y;
+        float3 rowAcc = float3(0.0, 0.0, 0.0);
+        float rowW = 0.0;
+        [loop] for (int x = x0; x <= x1; x += 2) {
+            float wx0 = max(0.0, min(hi.x, float(x + 1)) - max(lo.x, float(x)));
+            float wx1 = (x + 1 <= x1) ? max(0.0, min(hi.x, float(x + 2)) - max(lo.x, float(x + 1))) : 0.0;
+            float wxs = wx0 + wx1;
+            if (wxs <= 0.0) continue;
+            float ux = (float(origin.x) + float(x) + 0.5 + (wx1 / wxs)) * invTex.x;
+            rowAcc += image.SampleLevel(areaSampler, float2(ux, vy), 0).rgb * wxs;
+            rowW += wxs;
+        }
+        acc += rowAcc * wys;
+        wTot += rowW * wys;
+    }
+}
+float3 sampleBoxExactDx12(float2 a, float2 b) {
+    uint tw, th;
+    image.GetDimensions(tw, th);
+    float2 invTex = 1.0 / float2(max(tw, 1u), max(th, 1u));
+    float2 lo = clamp(a, float2(0.0, 0.0), float2(sourceSize));
+    float2 hi = clamp(b, lo + 1e-4, float2(sourceSize));
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float wTot = 0.0;
+    accumBoxExactDx12(lo, hi, invTex, acc, wTot);
+    return acc / max(wTot, 1e-6);
+}
+#endif
 float4 proxy(int2 p) {
     // Quarter-cell taps on each configured source grid.
     bool first=grid1.y>0 && p.y<grid1.y;
@@ -144,6 +187,16 @@ float4 proxy(int2 p) {
     float4 ay0=first?fov1y0:fov2y0, ay1=first?fov1y1:fov2y1;
     if(ax1.z>0.0 && ay1.z>0.0) {
         int2 c=clamp(p-int2(ax1.w,ay1.w),int2(0,0),int2(ax1.z,ay1.z)-1);
+#ifdef HEXEN_COMPUTE_PROXY
+        if((viewPad.x&2)!=0) {
+            float2 aF=float2(fovAxis(ax0,ax1,float(c.x),true)*sourceSize.x/ax0.w,
+                             fovAxis(ay0,ay1,float(c.y),true)*sourceSize.y/ay0.w);
+            float2 bF=float2(fovAxis(ax0,ax1,float(c.x+1),true)*sourceSize.x/ax0.w,
+                             fovAxis(ay0,ay1,float(c.y+1),true)*sourceSize.y/ay0.w);
+            float3 fs=sampleBoxExactDx12(aF,bF);
+            return float4(hdrMode?percept(fs):(reserved?halfRN(fs):fs),1);
+        }
+#endif
         a=clamp(int2(floor(float2(fovAxis(ax0,ax1,c.x+.25,true)*sourceSize.x/ax0.w,
                                   fovAxis(ay0,ay1,c.y+.25,true)*sourceSize.y/ay0.w))),int2(0,0),sourceSize-1);
         b=clamp(int2(floor(float2(fovAxis(ax0,ax1,c.x+.75,true)*sourceSize.x/ax0.w,
@@ -175,7 +228,55 @@ RWStructuredBuffer<uint2> cpuGrid:register(u1);
 #ifdef HEXEN_AREA_PROXY
 Texture2D<float4> areaMidTex:register(t5);
 RWTexture2D<float4> areaMidOut:register(u2);
-SamplerState areaSampler:register(s0);
+// Exact continuous 2D box integral accelerated by the 4x4 pre-averaged areaMidTex pyramid:
+// Any full 4x4 interior blocks [mx0, mx1) x [my0, my1) are integrated via paired-bilinear taps
+// on L2-hot areaMidTex (16x fewer pixels per tap!), while the <=3 px border strips use exact
+// paired-bilinear taps on `image`. Mathematically identical to sampleBoxExactDx12!
+float3 sampleMidBoxDx12(float2 aF, float2 bF) {
+    uint tw, th;
+    image.GetDimensions(tw, th);
+    float2 invTex = 1.0 / float2(max(tw, 1u), max(th, 1u));
+    float2 lo = clamp(aF, float2(0.0, 0.0), float2(sourceSize));
+    float2 hi = clamp(bF, lo + 1e-4, float2(sourceSize));
+
+    int mx0 = int(ceil(lo.x * 0.25));
+    int mx1 = int(floor(hi.x * 0.25));
+    int my0 = int(ceil(lo.y * 0.25));
+    int my1 = int(floor(hi.y * 0.25));
+    int2 midSize = (sourceSize + 3) / 4;
+    // Only use areaMidTex blocks that are full 4x4 interior tiles (not clipped partial edge blocks).
+    mx1 = min(mx1, sourceSize.x / 4);
+    my1 = min(my1, sourceSize.y / 4);
+
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float wTot = 0.0;
+    if (mx1 - mx0 >= 2 && my1 - my0 >= 2) {
+        float2 invMid = 1.0 / float2(max(midSize.x, 1), max(midSize.y, 1));
+        [loop] for (int my = my0; my < my1; my += 2) {
+            float cy = (my + 1 < my1) ? 2.0 : 1.0;
+            float vy = (float(my) + 0.5 * cy) * invMid.y;
+            float3 rowAcc = float3(0.0, 0.0, 0.0);
+            float rowW = 0.0;
+            [loop] for (int mx = mx0; mx < mx1; mx += 2) {
+                float cx = (mx + 1 < mx1) ? 2.0 : 1.0;
+                float ux = (float(mx) + 0.5 * cx) * invMid.x;
+                rowAcc += areaMidTex.SampleLevel(areaSampler, float2(ux, vy), 0).rgb * cx;
+                rowW += cx;
+            }
+            acc += rowAcc * (cy * 16.0);
+            wTot += rowW * (cy * 16.0);
+        }
+        float2 inLo = float2(float(mx0 * 4), float(my0 * 4));
+        float2 inHi = float2(float(mx1 * 4), float(my1 * 4));
+        accumBoxExactDx12(lo, float2(hi.x, inLo.y), invTex, acc, wTot);
+        accumBoxExactDx12(float2(lo.x, inHi.y), hi, invTex, acc, wTot);
+        accumBoxExactDx12(float2(lo.x, inLo.y), float2(inLo.x, inHi.y), invTex, acc, wTot);
+        accumBoxExactDx12(float2(inHi.x, inLo.y), float2(hi.x, inHi.y), invTex, acc, wTot);
+    } else {
+        accumBoxExactDx12(lo, hi, invTex, acc, wTot);
+    }
+    return acc / max(wTot, 1e-6);
+}
 [numthreads(8,8,1)]
 void csAreaMid(uint3 id:SV_DispatchThreadID) {
     int2 midSize=(sourceSize+3)/4;
@@ -218,6 +319,14 @@ float4 areaProxy(int2 p) {
     float4 fay0=first?fov1y0:fov2y0, fay1=first?fov1y1:fov2y1;
     if(fax1.z>0.0 && fay1.z>0.0) {
         int2 c=clamp(p-int2(fax1.w,fay1.w),int2(0,0),int2(fax1.z,fay1.z)-1);
+        if((viewPad.x&2)!=0) {
+            float2 aF=float2(fovAxis(fax0,fax1,float(c.x),true)*sourceSize.x/fax0.w,
+                             fovAxis(fay0,fay1,float(c.y),true)*sourceSize.y/fay0.w);
+            float2 bF=float2(fovAxis(fax0,fax1,float(c.x+1),true)*sourceSize.x/fax0.w,
+                             fovAxis(fay0,fay1,float(c.y+1),true)*sourceSize.y/fay0.w);
+            float3 fs=sampleMidBoxDx12(aF,bF);
+            return float4(hdrMode?percept(fs):fs,1);
+        }
         int2 a=clamp(int2(floor(float2(fovAxis(fax0,fax1,c.x+.25,true)*sourceSize.x/fax0.w,
                                        fovAxis(fay0,fay1,c.y+.25,true)*sourceSize.y/fay0.w))),int2(0,0),sourceSize-1)+origin;
         int2 b=clamp(int2(floor(float2(fovAxis(fax0,fax1,c.x+.75,true)*sourceSize.x/fax0.w,
