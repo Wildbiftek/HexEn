@@ -419,6 +419,7 @@ def evaluate_run_validity(
     foveation_enabled: bool = False,
     preset: str = "",
     foveated_preset: str = "",
+    foveation_single: str = "",
     expect_fills: bool = False,
     fills_presented: int = 0,
     expect_dx12_input: str = "",
@@ -463,8 +464,15 @@ def evaluate_run_validity(
             )
 
     if expect_foveated:
-        if not foveation_enabled or not foveated_preset or foveated_preset == preset:
-            failures.append(f"FOVEATION_INACTIVE(en={foveation_enabled},work={foveated_preset})")
+        # Single::Super640 ("800" / "640+") keeps working preset == "1x_640" while warping
+        # the protected center to effective 800x450 / 720x450 on the native 640 grid.
+        is_super640 = (
+            foveation_single in ("800", "640+")
+            and bool(foveated_preset)
+            and foveated_preset == preset
+        )
+        if not foveation_enabled or not foveated_preset or (foveated_preset == preset and not is_super640):
+            failures.append(f"FOVEATION_INACTIVE(en={foveation_enabled},work={foveated_preset},single={foveation_single})")
 
     if expect_dx12_input == "on" and vk_dx12_submits <= 0:
         inconclusive.append("FEATURE_NEVER_ACTIVATED(vk_dx12_submits=0)")

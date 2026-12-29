@@ -424,6 +424,41 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertAlmostEqual(vrow["npu_pickup_p95_ms"], 6.1, places=2)
         self.assertEqual(br.fmt_ms_cell(None), "n/a")
 
+    def test_foveation_validator_accepts_super640(self):
+        from scripts import bench_r32_live_ac as br
+
+        # Single::Super640 ("800") keeps foveated_preset == "1x_640" while warping protected center
+        v_s640 = dc.evaluate_run_validity(
+            expected_presentation="vulkan", dx12_frames=0, vk_frames=750, cpu_frames=0,
+            dx12_failed=False, vk_failed=False, vk_faults=0, occluded=0,
+            expect_foveated=True, foveation_enabled=True,
+            preset="1x_640", foveated_preset="1x_640", foveation_single="800",
+        )
+        self.assertEqual(v_s640["status"], "VALID")
+
+        # Same working preset WITHOUT Super640 must still fail!
+        v_noop = dc.evaluate_run_validity(
+            expected_presentation="vulkan", dx12_frames=0, vk_frames=750, cpu_frames=0,
+            dx12_failed=False, vk_failed=False, vk_faults=0, occluded=0,
+            expect_foveated=True, foveation_enabled=True,
+            preset="1x_640", foveated_preset="1x_640", foveation_single="off",
+        )
+        self.assertEqual(v_noop["status"], "FAILED")
+        self.assertTrue(any("FOVEATION_INACTIVE" in s for s in v_noop["failures"]))
+
+        # extract_session_metrics preserves config.foveation.single
+        sess = {
+            "overall": {"duration_s": 30.0, "overlay_presents_ok": 750, "game_fps_avg": 25.0,
+                        "fresh_corrections_per_s": 25.0, "correction_age_p50_ms": 27.0,
+                        "correction_age_p95_ms": 55.0, "overlay_gap_p95_ms": 58.0},
+            "config": {"preset": "1x_640", "foveated_preset": "1x_640",
+                       "foveation": {"enabled": True, "single": "800"}},
+            "renderer_counts": {"dx12": 750, "cpu": 0},
+            "sync_overlap": {"overlapped_frames": 0},
+        }
+        row, _ = br.extract_session_metrics(sess, mode="sync", presentation="dx12")
+        self.assertEqual(row["foveation_single"], "800")
+
 
 if __name__ == "__main__":
     unittest.main()
