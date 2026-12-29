@@ -23,54 +23,58 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r34 · GREEN FLAG](docs/R34_RELEASE.md)**
+**[RELEASE r35 · TRUE CLOCK](docs/R35_RELEASE.md)**
 
-*Two-Engine 174-Arm Live AC Endurance Verified (`0` Faults, `0` Timeouts). Lock-Free DX12 Waits + `4 ms` Async Wait (`−36.6 ms` Age95) + 40 FPS Anti-Flap Shield. NEW `1x 640+` (`800×450` Effective Center!) Super-Foveation. Blazing Emerald Reactor Glow & Tray Status Dots.*
+*Early DX12 NPU Pickup (`2.63 ms`, Matching DX12 Overlap). 100.0% GPU End-Timestamped Adreno DX12 Timing (`18,878/18,878`). Two-Game Calibrated Self-Backoff (`120 / 9.5%`, Bounded 1.5 s Re-Probes). Opt-In `--vk-pace-before-capture` (`+2.77` Game FPS in CryEngine). Strict Fixed-Limit Gates.*
 
 ```text
-  // HEXEN R34 · GREEN FLAG             [174 LIVE AC ARMS | 2 ENGINES | 0 FAULTS]
-  ───────────────────────────────────────────────────────────────────────────────
-   UE5 ASYNC 640   [w=4ms]  ████████████  -36.6 ms AGE95 | 99.0% HIT | +1.4ms GAP
-   UE5 SYNC  384   [auto ]  ████████████  -56.6 ms AGE95 | -36.7 ms GAP95 | +2.1/s
-   CRYENGINE 42FPS [opt2 ]  ████████████  AUTO->PURE VK  | 1/1 FLAP-FREE | BO=1
-   SUPER-FOVEA     [640+ ]  ████████████  800x450 EFF!   | +56% CENTER   | 0 DIFF
-   REACTOR STATUS  [ ON  ]  ████████████  EMERALD GLOW   | GREEN/GREY DOT| 0% CPU
-  ───────────────────────────────────────────────────────────────────────────────
+  // HEXEN R35 · TRUE CLOCK              [168 LIVE AC ARMS | 2 ENGINES | 0 FAULTS]
+  ────────────────────────────────────────────────────────────────────────────────
+   EARLY NPU PICKUP [UE5 ]  ████████████   2.63 ms P50  | -56.7 ms AGE95 | 7/7 PASS
+   GPU END-STAMP    [X2-90] ████████████  18,878/18,878 | 100.0% HW CLK  | 0 FALLBK
+   SELF-BACKOFF V2  [AUTO]  ████████████  CLAIR 99.7%   | KCD2 AUTO->OFF | <=2.4%
+   PACE-BEFORE-CAP  [FLAG]  ████████████  KCD2 +2.77FPS | -37.7 ms AGE95 | OPT-IN
+   FIXED PASS GATES [R35 ]  ████████████  3%/3ms/5ms    | NO NOISE WAIVR | HONEST
+  ────────────────────────────────────────────────────────────────────────────────
    Auto -> DX12 Overlap (default) | Windows Vulkan: --vk-dx12-input auto (w=4ms)
 ```
 
-**Lights out. Green flag. Full send across TWO game engines — zero stalls, zero timeouts, zero yellow flags.**
+**No mirages. No late stopwatches. Feed Hexagon V81 the instant Adreno finishes, time every job on the real GPU clock, and judge every change against fixed limits.**
 
-In **r34 · Green Flag**, we put Windows Vulkan's default `--vk-dx12-input auto`
-path through **174 live 30-second AC arms** across **Unreal Engine 5** (*Clair
-Obscur: Expedition 33*, `90/90 VALID`) and **CryEngine** (*Kingdom Come:
-Deliverance II*, `84/84 VALID`), eliminating every stall, timeout race, and
-40 FPS boundary flap while keeping **`Auto → DX12 Overlap`** as the Windows
-default (DX12 renderer completely untouched) and **Pure Vulkan
-(`--vk-dx12-input off`)** one flag away. Per-frame wait telemetry diagnosed r33's Async `gap95` spike: a new **`4 ms`
-bounded Async DX12 draw wait (`--vk-dx12-async-wait 4`)** lifts the DX12 hit
-rate to **`99.0%`**, holds **`−36.6 ms` `age95` / `−39.1 ms` `cAge95`**, and
-reduces the `gap95` delta from `+6.35 ms` to `+1.44 [−3.92, +6.79] ms`
-(`INCONCLUSIVE` under r35's fixed 3 ms limit, with `~29 ms` FIFO wait spikes
-still firing on `2/6` blocks). Under the hood: **lock-free per-thread DX12 waits**
-(4/4 WARP concurrency Cases `A–D`), **split draw-view vs NPU-job slot lifetimes**
-with safe WGC capture leases and a 1-job in-flight cap, **`[34, 42] FPS` Tier-2
-anti-flap hysteresis + `5 s` dwell + Async `Dx12ServiceBackoff`** (crushing *KCD
-II* flapping `18–21× → 1/1` by having `auto` step aside to Pure Vulkan after a
-~1.5 s probe [`4.4–6.0%` DX12 share in 30 s arms], while *KCD II* Sync Vulkan
-gains **`+5.24 fresh/s`**, **`+6.04` confirmed FPS**, and **`−0.23 J/disp`** at
-a **`−1.95 [−3.09, −0.81]` `game_fps` (`REGRESSED`)** tradeoff),
-**Cool-baseline Async Auto Quality thermal holds**, fixed dashboard present-mode
-readouts, and Vulkan 1.3 `subgroupSizeControl` (`req=64` + `gl_NumSubgroups != 1u`
-Android/mobile guard). Two fresh driver upgrades top off the podium: **`1x 640+`
-Super-Foveation** (pushes the native `640×360` Hexagon V81 filter to an effective
-**`800×450`** center — **`+56%` center pixels**, reclaiming all 64 letterbox
-columns on 16:10 `2880×1800` for `720×450`, plus a `10.6×` cleaner small-box
-`OpImageBoxFilterQCOM` fix) and a **conspicuous emerald reactor glow +
-green/grey corner dot** on both the system tray icon and protruding top-left HUD
-emblem (`0.00%` CPU timer overhead when ON).
+In **r35 · True Clock**, we fixed two subtle Vulkan timing bugs exposed in r34,
+verified **168 live AC arms** (`0` Vulkan faults, `0` DX12 timeouts) across
+**Unreal Engine 5** (*Clair Obscur: Expedition 33*) and **CryEngine** (*Kingdom
+Come: Deliverance II*) with PresentMon display confirmation, and kept
+**`Auto → DX12 Overlap`** as the Windows default (DX12 renderer untouched;
+**Pure Vulkan `--vk-dx12-input off`** one flag away):
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r33 Zero Drift](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261228-r33)
+- **Early NPU Ignition:** Arms the DX12 NPU observer at the top of `present()`
+  *before* `vkWaitForPresent2KHR` (single delivery pair, present-thread-only slot
+  writes, early-return lease safety), dropping *Clair Obscur* Async
+  `npu_pickup_p50` to **`2.63 ms`** (matching DX12 Overlap's `2.62 ms`),
+  slashing `age95` **`−56.7 ms`** (`62.5 ms`, beating DX12's `76.8 ms`) and
+  `cAge95` **`−60.4 ms`** (**7/7 primary PASS** in 7a).
+- **100% GPU End-Timestamped DX12 Timing & Two-Game Backoff Calibration:**
+  Times DX12 jobs via `queue_->GetClockCalibration()` (**`18,878/18,878` live
+  jobs, `0` fallbacks**), excluding post-wait fallbacks from `Dx12ServiceBackoff`
+  and guarding Pure Vulkan's `!drawClock` fallback. Retuned `Dx12ServiceBackoff`
+  (`window=120 / min=80 / miss>=9.5%`, brief ~1.5 s re-probes `<= 5%` duty,
+  removed `p95` stutter false-trigger): holds **`99.7%` active (`bo=0` on 3/4
+  blocks)** in *Clair Obscur* while *KCD II* Async cleanly selects Pure Vulkan
+  (**`auto chose off`**, `2.4%` duty, `0/22` regressions).
+- **Opt-In `--vk-pace-before-capture`, Root-Cause of the `~27–29 ms` Wait Cliff
+  & Strict Fixed Gates:** Async `--vk-pace-before-capture` (default OFF) gave
+  **`+2.77` game FPS** and **`−37.7 ms` `age95`** in *KCD II* (`7/7 PASS`), yet
+  went `INCONCLUSIVE` in *Clair Obscur* (`0.0–0.4%` newer frames); kept opt-in
+  under the two-game pass rule. Live Option B testing solved the `~27–29 ms`
+  wait cliff (`fifo_wait2` vs `real_ptd_p95` at 26 FPS; `--vk-present-mode fifo`
+  cuts `gap95 −8.6 ms` at `+18 ms` `real_ptd_p95`, while `fifo_wait2` stays
+  default). Replaced loose A/A noise waivers with fixed `3% / 3 ms / 5 ms`
+  non-inferiority limits, added symmetric DX12 `admission_wait` telemetry, swept
+  non-front WGC leases past stuck DX12 jobs, deduplicated stuck-job cooldowns,
+  and audited r34 docs + `1x 640+`. See [full two-game r35 validation report](docs/R35_VALIDATION_AND_FINDINGS.md).
+
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r34 Green Flag](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261228-r34)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without
