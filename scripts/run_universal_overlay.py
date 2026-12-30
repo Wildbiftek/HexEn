@@ -927,6 +927,8 @@ def main() -> int:
                     help="Catch-up search radius in Vulkan flow shader: 2, 4, or 6 (default: 2)")
     ap.add_argument("--vk-catchup-scale-max", type=float, default=None,
                     help="Upper clamp on catch-up time-scale ratio (default: 2.5)")
+    ap.add_argument("--vk-inline-gpu-step", action=argparse.BooleanOptionalAction, default=None,
+                    help="Record GPU short-step inside drawCmd with zero extra batches/semaphores (default: off)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
@@ -1457,6 +1459,8 @@ def main() -> int:
         cmd.extend(["--vk-catchup-radius", str(int(args.vk_catchup_radius))])
     if args.vk_catchup_scale_max is not None:
         cmd.extend(["--vk-catchup-scale-max", f"{float(args.vk_catchup_scale_max):.2f}"])
+    if args.vk_inline_gpu_step is not None:
+        cmd.append("--vk-inline-gpu-step" if args.vk_inline_gpu_step else "--no-vk-inline-gpu-step")
     if args.vk_shed_hold_ms is not None and args.vk_shed_hold_ms >= 0.0:
         cmd.extend(["--vk-shed-hold-ms", f"{args.vk_shed_hold_ms:.1f}"])
     if args.eval_motion_match is not None and args.eval_motion_match > 0:

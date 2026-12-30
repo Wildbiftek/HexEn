@@ -56,6 +56,7 @@ struct AsyncVk {
         int catchupRadius = 2;          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
         float catchupScaleMax = 2.5f;   // r38 Step 2: Upper clamp on time-scale ratio (default 2.5)
         double catchupMaxStepAgeMs = 100.0; // r38 Step 2: Reject CPU steps older than this at draw time
+        bool inlineGpuFlowStep = false; // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default OFF)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -126,7 +127,7 @@ struct AsyncVk {
         uint64_t opportunities=0, busy=0, timedOut=0, synced=0, clocks=0, clockMiss=0, late=0, semSkipped=0;
         uint64_t proxyPiggybacked=0, proxyEarly=0;
         uint64_t flowStillTiles=0, flowMovedTiles=0, flowGaveUpTiles=0, flowCatchupTiles=0;
-        uint64_t flowCatchupWaits=0, flowCatchupAlreadyReady=0;
+        uint64_t flowCatchupWaits=0, flowCatchupAlreadyReady=0, flowStepInlineDraws=0;
         std::vector<double> flowStepGpuMs;
         double waited=0, slept=0, refreshMs=0;
     };

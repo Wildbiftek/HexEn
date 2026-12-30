@@ -235,6 +235,7 @@ struct HybridStats {
                 {"vk_flow",{{"still_tiles",vk_direct.flowStillTiles},{"moved_tiles",vk_direct.flowMovedTiles},
                             {"gave_up_tiles",vk_direct.flowGaveUpTiles},{"catchup_tiles",vk_direct.flowCatchupTiles},
                             {"catchup_waits",vk_direct.flowCatchupWaits},{"catchup_already_ready",vk_direct.flowCatchupAlreadyReady},
+                            {"inline_step_draws",vk_direct.flowStepInlineDraws},
                             {"step_gpu_ms_samples",vk_direct.flowStepGpuMs.size()},
                             {"step_gpu_ms_p50",[&]{ auto v=vk_direct.flowStepGpuMs; if(v.empty()) return 0.0; std::sort(v.begin(),v.end()); return v[v.size()/2]; }()},
                             {"step_gpu_ms_p95",[&]{ auto v=vk_direct.flowStepGpuMs; if(v.empty()) return 0.0; std::sort(v.begin(),v.end()); return v[std::min(v.size()-1,size_t(0.95*double(v.size()-1)))]; }()}}},

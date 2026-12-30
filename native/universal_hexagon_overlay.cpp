@@ -3248,6 +3248,7 @@ struct OverlayState {
     std::atomic<bool> vk_catchup_time_scale{false}; // r38 Step 2: Time-scaled single CPU catch-up step in vk_apex_flow.comp (default OFF)
     std::atomic<int> vk_catchup_radius{2};          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
     std::atomic<float> vk_catchup_scale_max{2.5f};  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
+    std::atomic<bool> vk_inline_gpu_step{false};    // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default OFF)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -8850,6 +8851,7 @@ struct SessionTelemetry {
             {"vk_flow_steps_suspended_frames", vk_flow_steps_suspended_frames},
             {"vk_flow_steps_shed_switches", vk_flow_steps_shed_switches},
             {"vk_flow_catchup", {
+                {"inline_gpu_step", st.vk_inline_gpu_step.load()},
                 {"time_scale", st.vk_catchup_time_scale.load()},
                 {"radius", st.vk_catchup_radius.load()},
                 {"scale_max", st.vk_catchup_scale_max.load()},
@@ -13727,6 +13729,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_catchup_radius.load(std::memory_order_relaxed);
                                         vk_trial_cfg.catchupScaleMax =
                                             st.vk_catchup_scale_max.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.inlineGpuFlowStep =
+                                            st.vk_inline_gpu_step.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -25895,6 +25899,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_catchup_time_scale = false; // r38 Step 2: Time-scaled single CPU catch-up step (default OFF)
     int vk_catchup_radius = 2;          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
     float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
+    bool vk_inline_gpu_step = false;    // r38 Step 3A: Record GPU short-step inline inside drawCmd (default OFF)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -26306,6 +26311,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--vk-catchup-scale-max" || arg.rfind(L"--vk-catchup-scale-max=", 0) == 0) {
                 vk_catchup_scale_max = std::clamp(std::stof(arg == L"--vk-catchup-scale-max" ? need() : std::wstring(arg.substr(23))), 0.5f, 6.0f);
             }
+            else if (arg == L"--vk-inline-gpu-step") vk_inline_gpu_step = true;
+            else if (arg == L"--no-vk-inline-gpu-step") vk_inline_gpu_step = false;
             else if (arg == L"--vk-shed-hold-ms" || arg.rfind(L"--vk-shed-hold-ms=", 0) == 0) {
                 vk_shed_hold_ms = std::max(0.0, std::stod(arg == L"--vk-shed-hold-ms" ? need() : std::wstring(arg.substr(18))));
             }
@@ -27458,6 +27465,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_catchup_time_scale.store(vk_catchup_time_scale);
         st.vk_catchup_radius.store(vk_catchup_radius);
         st.vk_catchup_scale_max.store(vk_catchup_scale_max);
+        st.vk_inline_gpu_step.store(vk_inline_gpu_step);
         st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);
         st.eval_motion_match_stride.store(eval_motion_match_stride);
