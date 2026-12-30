@@ -920,7 +920,7 @@ def main() -> int:
     ap.add_argument("--vk-contend-shed-flow", action=argparse.BooleanOptionalAction, default=None,
                     help="Suspend Vulkan GPU flow-step compute under Tier >= 1 contention (default: on; --no-vk-contend-shed-flow to opt out)")
     ap.add_argument("--vk-shed-cpu-steps", action=argparse.BooleanOptionalAction, default=None,
-                    help="Fallback to CPU flow steps while GPU flow steps are suspended (default: off)")
+                    help="Background-thread CPU short steps + GPU SSBO catch-up while GPU flow steps are suspended (default: on; --no-vk-shed-cpu-steps to opt out)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,

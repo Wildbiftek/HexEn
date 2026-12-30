@@ -3243,7 +3243,7 @@ struct OverlayState {
     std::atomic<int> vk_contention_tier{0};
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_contend_shed_flow{true};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default ON; --no-vk-contend-shed-flow opt-out)
-    std::atomic<bool> vk_shed_cpu_steps{false};    // r37 Step 2: Optional fallback to CPU flow steps while GPU flow steps are suspended (default OFF)
+    std::atomic<bool> vk_shed_cpu_steps{true};     // r37 Step 2 Option A: Background-thread CPU short steps + SSBO GPU catch-up while GPU flow steps are suspended (default ON; --no-vk-shed-cpu-steps opt-out)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -25798,7 +25798,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_framewarp_foveate = false;
     bool vk_adaptive_contention = true;
     bool vk_contend_shed_flow = true; // Default ON: suspends GPU flow_steps under Tier >= 1 contention (--no-vk-contend-shed-flow opt-out)
-    bool vk_shed_cpu_steps = false;
+    bool vk_shed_cpu_steps = true;  // Default ON (r37 Option A): background-thread CPU short steps + SSBO GPU catch-up (--no-vk-shed-cpu-steps opt-out)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
