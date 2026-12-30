@@ -213,10 +213,85 @@ int main() {
               "scattered non-adjacent outliers must not trigger multilayer");
     }
 
+    // 7. AsyncCpuStepWorker: bit-exact parity vs sync observe_cpu_rgba16f, reset/generation
+    //    isolation, and allow_one_step_extrap chain lookup
+    {
+        const int w = 384, h = 224;
+        const size_t stride_px = 400;
+        auto make_rgba16 = [&](const std::vector<float>& rgb) {
+            std::vector<uint16_t> out(size_t(h) * stride_px * 4u, 0u);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    for (int c = 0; c < 3; ++c) {
+                        out[(size_t(y) * stride_px + x) * 4 + c] =
+                            float_to_half_portable(rgb[(size_t(y) * w + x) * 3 + c]);
+                    }
+                    out[(size_t(y) * stride_px + x) * 4 + 3] = float_to_half_portable(1.0f);
+                }
+            }
+            return out;
+        };
+
+        StepChainHistory sync_hist, async_hist;
+        AsyncCpuStepWorker worker;
+        for (int t = 0; t <= 4; ++t) {
+            auto rgb = make_textured_scene(w, h, 0.0f, 0.0f, 80.0f + float(t) * 8.0f, 80.0f + float(t) * 2.0f, 1.0f);
+            auto r16 = make_rgba16(rgb);
+            const double ts = 200.0 + double(t) * 20.0;
+            sync_hist.observe_cpu_rgba16f(r16.data(), stride_px * 8u, w, h, uint64_t(t + 1), ts);
+            CHECK(worker.enqueue_rgba16f(r16.data(), stride_px * 8u, w, h, uint64_t(t + 1), ts),
+                  "async worker enqueue succeeded");
+            worker.wait_idle_for_test();
+            bool got = false, cleared = false;
+            worker.drain_into(async_hist, got, cleared);
+            CHECK(got == (t > 0), "async worker drained expected step");
+            CHECK(!cleared, "async worker did not falsely clear");
+        }
+        const auto* s_last = sync_hist.latest_step();
+        const auto* a_last = async_hist.latest_step();
+        CHECK(s_last && a_last && s_last->tiles == a_last->tiles,
+              "AsyncCpuStepWorker tiles are bit-exact with synchronous observe_cpu_rgba16f");
+
+        ChainField cf_sync, cf_async, cf_extrap;
+        CHECK(sync_hist.build_chain_by_time(200.0, 280.0, cf_sync), "sync chain 200->280");
+        CHECK(async_hist.build_chain_by_time(200.0, 280.0, cf_async), "async chain 200->280");
+        CHECK(cf_sync.dx == cf_async.dx && cf_sync.dy == cf_async.dy && cf_sync.valid == cf_async.valid,
+              "async chain matches sync chain identically");
+
+        // 1-step forward velocity extrapolation when newest frame (t=5, 300 ms) is still in flight
+        CHECK(!async_hist.build_chain_by_time(200.0, 300.0, cf_extrap, false),
+              "exact build_chain_by_time rejects 20 ms ahead without extrap");
+        CHECK(async_hist.build_chain_by_time(200.0, 300.0, cf_extrap, true),
+              "allow_one_step_extrap bridges 1 in-flight step (200->300)");
+        // At t=5, object center moved from (80,80) to (120,90) -> dx=+40, dy=+10
+        const int tx5 = (120 + 24) / 8;
+        const int ty5 = (90 + 24) / 8;
+        const size_t idx5 = size_t(ty5) * size_t(cf_extrap.cols) + size_t(tx5);
+        CHECK(cf_extrap.valid[idx5] == 1, "extrapolated object tile valid");
+        CHECK(std::fabs(cf_extrap.dx[idx5] - 40.0f) <= 2.5f && std::fabs(cf_extrap.dy[idx5] - 10.0f) <= 2.5f,
+              "extrapolated object displacement accurate (+40,+10)");
+
+        // Reset bumps generation and discards any stale pre-reset compute cleanly
+        worker.reset();
+        async_hist.reset();
+        auto r16_a = make_rgba16(make_textured_scene(w, h, 0.0f, 0.0f, 60.0f, 60.0f));
+        auto r16_b = make_rgba16(make_textured_scene(w, h, 0.0f, 0.0f, 66.0f, 60.0f));
+        worker.enqueue_rgba16f(r16_a.data(), stride_px * 8u, w, h, 10, 500.0);
+        worker.enqueue_rgba16f(r16_b.data(), stride_px * 8u, w, h, 11, 520.0);
+        worker.wait_idle_for_test();
+        bool got2 = false, clr2 = false;
+        CHECK(worker.drain_into(async_hist, got2, clr2) == 1 && got2,
+              "worker resumes cleanly after reset");
+        CHECK(async_hist.latest_step() && async_hist.latest_step()->from_frame == 10 &&
+              async_hist.latest_step()->to_frame == 11,
+              "post-reset step has fresh frame IDs");
+        worker.stop();
+    }
+
     if (failures > 0) {
         std::fprintf(stderr, "flow_steps unit tests FAILED (%d failures)\n", failures);
         return 1;
     }
-    std::printf("flow_steps unit tests PASSED (6/6 groups)\n");
+    std::printf("flow_steps unit tests PASSED (7/7 groups)\n");
     return 0;
 }

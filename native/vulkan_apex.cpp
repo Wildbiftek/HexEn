@@ -3806,7 +3806,7 @@ struct ApexRenderer final : AsyncVk {
     void* completed(int slotIdx) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
-        if (s.drawUsesDx12Compact && s.dx12HostPtr) return s.dx12HostPtr;
+        if (s.dx12JobSubmitted && s.dx12HostPtr) return s.dx12HostPtr;
         if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
             try {

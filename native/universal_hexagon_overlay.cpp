@@ -5423,9 +5423,24 @@ struct DisplayAlignment {
     bool flow_steps_gpu_used = false;
     double flow_steps_prev_vk_ms = 0.0;
     uint64_t flow_steps_prev_vk_seq = 0;
+    uint64_t last_enqueued_cpu_step_seq = 0;
     hexen::flow_steps::StepChainHistory step_chain;
+    hexen::flow_steps::AsyncCpuStepWorker cpu_step_worker;
     hexen::flow_steps::ChainField active_chain;
     hexen::motion_match_eval::Evaluator match_eval;
+
+    void drain_async_cpu_steps(AsyncVk* vk_ptr) {
+        cpu_step_worker.drain_into_cb(
+            step_chain,
+            [vk_ptr](const hexen::flow_steps::StepResult& ls) {
+                if (vk_ptr && !ls.tiles.empty()) {
+                    vk_ptr->push_cpu_flow_step(ls.tiles.data(), uint32_t(ls.tiles.size()));
+                }
+            },
+            [vk_ptr]() {
+                if (vk_ptr) vk_ptr->clear_cpu_flow_steps();
+            });
+    }
     struct PendingMatchSample {
         bool active = false;
         uint64_t seq = 0;
@@ -5541,6 +5556,8 @@ struct DisplayAlignment {
         field.clear_path(); field.clear_temporal_coarse(); smooth_weight = 1.0f; multilayer_hold = 0;
         step_chain.reset();
         step_chain.mutable_stats().reset();
+        cpu_step_worker.reset();
+        last_enqueued_cpu_step_seq = 0;
         active_chain.clear();
         const int keep_stride = match_eval.stride();
         match_eval.reset(keep_stride);
@@ -13949,7 +13966,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 pipe.alignment.flow_steps_gpu_used = (vk && vk->flow_steps_gpu_active());
                                                 pipe.alignment.flow_steps_prev_vk_ms = 0.0;
                                                 pipe.alignment.flow_steps_prev_vk_seq = 0;
+                                                pipe.alignment.last_enqueued_cpu_step_seq = 0;
                                                 pipe.alignment.step_chain.reset();
+                                                pipe.alignment.cpu_step_worker.reset();
                                                 if (vk && fsm != hexen::flow_steps::Mode::Off) {
                                                     if (vk->flow_steps_gpu_active()) vk->reset_flow_steps();
                                                     gpu->on_vk_step_frame = [&st, &pipe, vk_raw = vk.get()](int slot_idx, const void* grid2_rgba16f,
@@ -13980,22 +13999,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                             pipe.alignment.flow_steps_prev_vk_ms = stamp_ms;
                                                             return;
                                                         }
-                                                        const double t0 = now_ms();
-                                                        const bool produced = pipe.alignment.step_chain.observe_cpu_rgba16f(
-                                                            grid2_rgba16f, pitch, gw, gh, seq, stamp_ms);
-                                                        if (produced) {
-                                                            const double dt = now_ms() - t0;
-                                                            auto& v = pipe.alignment.step_chain.mutable_stats().step_ms;
-                                                            if (v.size() < 20000) v.push_back(dt);
-                                                            if (vk_raw) {
-                                                                if (const auto* ls = pipe.alignment.step_chain.latest_step()) {
-                                                                    if (!ls->tiles.empty()) {
-                                                                        vk_raw->push_cpu_flow_step(ls->tiles.data(), uint32_t(ls->tiles.size()));
-                                                                    }
-                                                                }
-                                                            }
-                                                        } else if (vk_raw && !pipe.alignment.step_chain.latest_step()) {
-                                                            vk_raw->clear_cpu_flow_steps();
+                                                        // Option A (background thread): Drain any finished steps from the
+                                                        // worker (~0.003 ms) and enqueue only unseen ascending frames (~0.10 ms
+                                                        // NEON L0 extract, or 0.000 ms when already kicked post-present).
+                                                        pipe.alignment.drain_async_cpu_steps(vk_raw);
+                                                        if (seq > pipe.alignment.last_enqueued_cpu_step_seq) {
+                                                            pipe.alignment.cpu_step_worker.enqueue_rgba16f(
+                                                                grid2_rgba16f, pitch, gw, gh, seq, stamp_ms);
+                                                            pipe.alignment.last_enqueued_cpu_step_seq = seq;
                                                         }
                                                     };
                                                 } else {
@@ -14349,11 +14360,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             ++sess_tel.vk_flow_steps_suspended_frames;
                                             if (!was_flow_susp && !st.vk_shed_cpu_steps.load(std::memory_order_relaxed)) {
                                                 pipe.alignment.step_chain.reset();
+                                                pipe.alignment.cpu_step_worker.reset();
+                                                pipe.alignment.last_enqueued_cpu_step_seq = 0;
                                                 pipe.alignment.flow_steps_prev_vk_seq = 0;
                                                 pipe.alignment.flow_steps_prev_vk_ms = 0.0;
                                                 pipe.alignment.multilayer_hold = 0;
                                             }
                                         } else if (was_flow_susp) {
+                                            pipe.alignment.cpu_step_worker.reset();
+                                            pipe.alignment.last_enqueued_cpu_step_seq = 0;
                                             vk->clear_cpu_flow_steps();
                                         }
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
@@ -15159,12 +15174,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     bool vk_chain_record_only = false;
                                     if (gpu->vk && (!gpu->vk->flow_steps_suspended() ||
                                                     st.vk_shed_cpu_steps.load(std::memory_order_relaxed))) {
+                                        pipe.alignment.drain_async_cpu_steps(gpu->vk);
                                         const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                             st.flow_steps_mode.load(std::memory_order_relaxed));
                                         pipe.alignment.flow_steps_mode = fsm;
                                         if (fsm != hexen::flow_steps::Mode::Off &&
                                             pipe.alignment.step_chain.build_chain_by_time(
-                                                cur_eff->capture_ms, gpu->last, pipe.alignment.active_chain)) {
+                                                cur_eff->capture_ms, gpu->last, pipe.alignment.active_chain,
+                                                /*allow_one_step_extrap=*/!pipe.alignment.flow_steps_gpu_used)) {
                                             vk_chain_ptr = &pipe.alignment.active_chain;
                                             vk_chain_record_only = (fsm == hexen::flow_steps::Mode::Record);
                                         }
@@ -15821,6 +15838,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             first_present_committed = true;
                         } else {
                             auto finish_hybrid=[&](ID3D11Texture2D* target) {
+                                if (vk) pipe.alignment.drain_async_cpu_steps(vk.get());
                                 gpu->direct_pack=st.vk_pack;
                                 gpu->gpu_antiflicker=st.gpu_antiflicker.load(std::memory_order_relaxed);
                                 gpu->legacy_hud=pv.legacy_hud;
@@ -15996,6 +16014,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                                 gpu->vk_presented(detached);
 #ifdef HEXEN_VK_APEX
+                                // Option A post-present early kick: if the current frame's DX12/Vulkan
+                                // proxy is already in host RAM right after present(), extract L0 (~0.10 ms)
+                                // and wake AsyncCpuStepWorker now so the ~0.9 ms CPU step finishes during
+                                // the ~18 ms idle wait before the next game frame (0.00 ms pre-present cost!).
+                                if (!vk_is_sync && vk->flow_steps_suspended() &&
+                                    st.vk_shed_cpu_steps.load(std::memory_order_relaxed) &&
+                                    gpu->on_vk_step_frame && gpu->vk_slot >= 0 && gpu->vk_slot < 3) {
+                                    const int ps = gpu->vk_slot;
+                                    const uint64_t pseq = gpu->ring[ps].capture_seq;
+                                    const double pstamp = gpu->ring[ps].stamp;
+                                    if (pseq > 0 && pstamp > 0.0 &&
+                                        (pipe.alignment.last_enqueued_cpu_step_seq == 0 ||
+                                         pseq == pipe.alignment.last_enqueued_cpu_step_seq + 1u)) {
+                                        if (void* ready_ptr = vk->completed(ps)) {
+                                            const size_t pitch = size_t(gpu->compact_w) * 8u;
+                                            const void* high_ptr = static_cast<const BYTE*>(ready_ptr) + size_t(gpu->grid1_h) * pitch;
+                                            gpu->on_vk_step_frame(ps, high_ptr, pitch, gpu->grid2_w, gpu->grid2_h, pseq, pstamp);
+                                        }
+                                    }
+                                }
                                 if (!vk_is_sync) {
                                     const auto pb_mode = static_cast<hexen::vk_contention::PaceBeforeMode>(
                                         st.vk_pace_before_capture_mode.load(std::memory_order_relaxed));

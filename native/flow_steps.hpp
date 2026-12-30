@@ -19,10 +19,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__aarch64__)
@@ -266,9 +271,10 @@ struct LumaPyramid {
         return out;
     }
 
-    // Build all 3 levels directly from mapped RGBA16F proxy (bit-exact with build_from_rgb32f,
-    // avoiding a 2.8 MB FP32 unpack when collecting skipped frames in Vulkan poll()).
-    void build_from_rgba16f(const void* data, size_t row_pitch, int width, int height) {
+    // Stage 1: Extract unpadded L0 luma interior + mean_luma directly from mapped RGBA16F.
+    // Designed for ultra-fast main-thread extraction (~0.10 ms NEON) before handing off
+    // padding, L1/L2 downsample, and block matching to AsyncCpuStepWorker.
+    void build_l0_from_rgba16f(const void* data, size_t row_pitch, int width, int height) {
         w[0] = width; h[0] = height; stride[0] = width + 2 * kPad0;
         w[1] = std::max(8, (width + 1) / 2); h[1] = std::max(8, (height + 1) / 2); stride[1] = w[1] + 2 * kPad1;
         w[2] = std::max(8, (w[1] + 1) / 2); h[2] = std::max(8, (h[1] + 1) / 2); stride[2] = w[2] + 2 * kPad2;
@@ -340,9 +346,20 @@ struct LumaPyramid {
 #endif
         }
         mean_luma = uint32_t(luma_sum / std::max<uint64_t>(1u, uint64_t(width) * uint64_t(height)));
-        fill_padding(buf[0], width, height, kPad0);
+    }
+
+    // Stage 2: Fill L0 clamp-to-edge padding and build L1 + L2 pyramid levels (worker-safe).
+    void finish_from_l0() {
+        fill_padding(buf[0], w[0], h[0], kPad0);
         build_half_from_prev(buf[0].data(), w[0], h[0], kPad0, stride[0], buf[1], w[1], h[1], kPad1, stride[1]);
         build_half_from_prev(buf[1].data(), w[1], h[1], kPad1, stride[1], buf[2], w[2], h[2], kPad2, stride[2]);
+    }
+
+    // Build all 3 levels directly from mapped RGBA16F proxy (bit-exact with build_from_rgb32f,
+    // avoiding a 2.8 MB FP32 unpack when collecting skipped frames in Vulkan poll()).
+    void build_from_rgba16f(const void* data, size_t row_pitch, int width, int height) {
+        build_l0_from_rgba16f(data, row_pitch, width, height);
+        finish_from_l0();
     }
 
     // Build brightness-adjusted copy (all 3 levels) from an existing LumaPyramid.
@@ -888,15 +905,56 @@ public:
         return walk_chain(seq, n_steps, out);
     }
 
+    // Async CPU worker path: ingest a completed StepResult produced on AsyncCpuStepWorker.
+    bool ingest_cpu_step(StepResult&& step, double step_ms) {
+        if (step.tiles.empty() || step.cols <= 0 || step.rows <= 0 ||
+            step.tiles.size() != size_t(step.cols) * size_t(step.rows)) {
+            return false;
+        }
+        if (ring_count_ > 0) {
+            const StepResult* last = latest_step();
+            if (step.width != w_ || step.height != h_) {
+                ++stats_.chain_drops_resize;
+                reset();
+            } else if (!last || step.from_frame != last->to_frame || step.to_frame <= step.from_frame ||
+                       (step.to_ms - step.from_ms) > kMaxGapMs || step.to_ms < step.from_ms) {
+                if (step.to_ms - step.from_ms > kMaxGapMs) ++stats_.chain_drops_gap;
+                else ++stats_.chain_drops_missing;
+                reset();
+            }
+        } else if ((step.to_ms - step.from_ms) > kMaxGapMs || step.to_ms < step.from_ms) {
+            ++stats_.chain_drops_gap;
+            reset();
+            return false;
+        }
+
+        StepResult& dst = ring_[ring_head_];
+        dst = std::move(step);
+        w_ = dst.width;
+        h_ = dst.height;
+        prev_frame_id_ = dst.to_frame;
+        prev_time_ms_ = dst.to_ms;
+        if (step_ms >= 0.0 && stats_.step_ms.size() < 20000u) {
+            stats_.step_ms.push_back(step_ms);
+        }
+        record_step_stats_and_advance(dst);
+        return latest_step() != nullptr;
+    }
+
     // Timestamp-based chain lookup for live overlay where ref_ms = effect->capture_ms and
     // cur_ms = gpu->last / current display proxy timestamp.
-    bool build_chain_by_time(double ref_ms, double cur_ms, ChainField& out) {
+    // When allow_one_step_extrap is true and the newest frame is still computing on
+    // AsyncCpuStepWorker (<= 45 ms ahead of latest_step()->to_ms), walks the exact chain
+    // [ref_ms .. latest->to_ms] and projects 1 velocity step forward from latest_step()
+    // without blocking the main display thread.
+    bool build_chain_by_time(double ref_ms, double cur_ms, ChainField& out,
+                             bool allow_one_step_extrap = false) {
         out.clear();
         ++stats_.chains_requested;
         if (ring_count_ == 0 || cur_ms <= ref_ms + 0.5) return false;
 
-        // Find step whose to_ms is closest to cur_ms (within 2.0 ms) and walk back until
-        // from_ms reaches ref_ms (within 2.0 ms).
+        // Find step whose to_ms is closest to cur_ms (within 2.5 ms) and walk back until
+        // from_ms reaches ref_ms (within 2.5 ms).
         const StepResult* seq[kCapacity]{};
         int n_steps = 0;
         bool started = false;
@@ -918,6 +976,63 @@ public:
             need_to = s.from_frame;
             if (std::fabs(s.from_ms - ref_ms) <= 2.5) {
                 return walk_chain(seq, n_steps, out);
+            }
+            if (s.from_ms < ref_ms - 2.5) break;
+        }
+
+        if (!allow_one_step_extrap) return false;
+        const StepResult* latest = latest_step();
+        if (!latest || cur_ms <= latest->to_ms + 2.5 || (cur_ms - latest->to_ms) > 45.0) return false;
+        if (latest->to_ms <= ref_ms + 0.5) return false;
+
+        n_steps = 0;
+        need_to = latest->to_frame;
+        for (size_t k = 0; k < ring_count_; ++k) {
+            const size_t idx = (ring_head_ + kCapacity - 1u - k) % kCapacity;
+            const StepResult& s = ring_[idx];
+            if (s.to_frame != need_to) break;
+            if ((s.to_ms - s.from_ms) > kMaxGapMs || s.width != w_ || s.height != h_) return false;
+            seq[n_steps++] = &s;
+            need_to = s.from_frame;
+            if (std::fabs(s.from_ms - ref_ms) <= 2.5) {
+                if (!walk_chain(seq, n_steps, out)) return false;
+                const double base_dt = std::max(4.0, latest->to_ms - latest->from_ms);
+                const float dt_ratio = std::clamp(float((cur_ms - latest->to_ms) / base_dt), 0.25f, 1.5f);
+                const int cols = out.cols, rows = out.rows;
+                const size_t n = size_t(cols) * size_t(rows);
+                std::vector<float> nx(n, 0.0f), ny(n, 0.0f);
+                std::vector<uint8_t> nv(n, 0);
+                uint32_t valid_cnt = 0;
+                for (int ty = 0; ty < rows; ++ty) {
+                    const float sy = std::min(float(out.height - 1), float(ty * 8 + 4));
+                    for (int tx = 0; tx < cols; ++tx) {
+                        const size_t i = size_t(ty) * size_t(cols) + size_t(tx);
+                        const auto lt = unpack_tile(latest->tiles[i]);
+                        if (!lt.accepted) continue;
+                        const float vx = float(lt.dx) * dt_ratio;
+                        const float vy = float(lt.dy) * dt_ratio;
+                        const float sx = std::min(float(out.width - 1), float(tx * 8 + 4));
+                        const int px = int(std::floor(sx - vx)) >> 3;
+                        const int py = int(std::floor(sy - vy)) >> 3;
+                        if (px < 0 || px >= cols || py < 0 || py >= rows) continue;
+                        const size_t pi = size_t(py) * size_t(cols) + size_t(px);
+                        if (!out.valid[pi]) continue;
+                        nx[i] = out.dx[pi] + vx;
+                        ny[i] = out.dy[pi] + vy;
+                        nv[i] = 1;
+                        ++valid_cnt;
+                    }
+                }
+                if (valid_cnt == 0) {
+                    out.clear();
+                    return false;
+                }
+                out.dx.swap(nx);
+                out.dy.swap(ny);
+                out.valid.swap(nv);
+                out.valid_tiles = valid_cnt;
+                out.steps_walked = n_steps + 1;
+                return true;
             }
             if (s.from_ms < ref_ms - 2.5) break;
         }
@@ -1104,6 +1219,291 @@ private:
     size_t ring_count_ = 0;
     size_t ring_head_ = 0;
     ChainStats stats_;
+};
+
+// Lock-free-style background worker that offloads L0 padding, L1/L2 downsample, and
+// 3-level 8x8 integer SAD block matching (~1.0-1.8 ms) off the main display/capture thread.
+// Main thread only extracts L0 (~0.10 ms NEON) into a pooled LumaPyramid (zero steady-state
+// heap allocations) and drains finished StepResults on the main thread for StepChainHistory
+// and Vulkan SSBO upload (push_cpu_flow_step). Platform-neutral C++20 (Windows/Android/Linux).
+class AsyncCpuStepWorker {
+public:
+    static constexpr size_t kMaxPending = 3u;
+    static constexpr size_t kMaxCompleted = 8u;
+    static constexpr size_t kMaxPooledPyrs = 6u;
+
+    AsyncCpuStepWorker() = default;
+    ~AsyncCpuStepWorker() { stop(); }
+    AsyncCpuStepWorker(const AsyncCpuStepWorker&) = delete;
+    AsyncCpuStepWorker& operator=(const AsyncCpuStepWorker&) = delete;
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            pending_.clear();
+            completed_.clear();
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        started_ = false;
+        stop_ = false;
+        working_ = false;
+    }
+
+    // Non-blocking reset: bumps generation so any in-flight worker compute is discarded
+    // cleanly without ever stalling the main display thread.
+    void reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++generation_;
+        while (!pending_.empty()) {
+            recycle_locked(std::move(pending_.front().pyr));
+            pending_.pop_front();
+        }
+        completed_.clear();
+        cv_.notify_one();
+    }
+
+    // Extract L0 on the caller thread (~0.10 ms NEON) and enqueue to the background thread.
+    // Never blocks waiting for the worker; drops oldest pending job if full.
+    bool enqueue_rgba16f(const void* data, size_t row_pitch, int width, int height,
+                         uint64_t frame_id, double time_ms, bool is_cut = false) {
+        if (!data || width < 64 || height < 64) return false;
+        LumaPyramid pyr;
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) {
+                stop_ = false;
+                worker_ = std::thread([this]() { worker_loop(); });
+                started_ = true;
+            }
+            if (!free_pyrs_.empty()) {
+                pyr = std::move(free_pyrs_.back());
+                free_pyrs_.pop_back();
+            }
+            gen = generation_;
+        }
+        // Extract L0 outside lock so the worker is never blocked on main-thread NEON work.
+        pyr.build_l0_from_rgba16f(data, row_pitch, width, height);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (gen != generation_) {
+                recycle_locked(std::move(pyr));
+                return false;
+            }
+            if (pending_.size() >= kMaxPending) {
+                recycle_locked(std::move(pending_.front().pyr));
+                pending_.pop_front();
+                ++dropped_overflow_;
+            }
+            PendingJob job{};
+            job.pyr = std::move(pyr);
+            job.width = width;
+            job.height = height;
+            job.frame_id = frame_id;
+            job.time_ms = time_ms;
+            job.is_cut = is_cut;
+            job.generation = gen;
+            pending_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    // Non-blocking drain on the main thread: moves all completed steps into `history`,
+    // invoking `on_step(*history.latest_step())` for each accepted step and `on_clear()`
+    // whenever a cut/reset clears the ring.
+    template <typename OnStep, typename OnClear>
+    int drain_into_cb(StepChainHistory& history, OnStep&& on_step, OnClear&& on_clear) {
+        std::deque<CompletedEvent> local;
+        uint64_t cur_gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (completed_.empty()) return 0;
+            cur_gen = generation_;
+            local.swap(completed_);
+        }
+        int processed = 0;
+        for (auto& ev : local) {
+            if (ev.generation != cur_gen) continue;
+            ++processed;
+            if (ev.explicit_cut) {
+                history.reset_with_cut();
+                on_clear();
+                continue;
+            }
+            if (history.ingest_cpu_step(std::move(ev.step), ev.compute_ms)) {
+                if (const auto* ls = history.latest_step()) on_step(*ls);
+            } else if (!history.latest_step()) {
+                on_clear();
+            }
+        }
+        return processed;
+    }
+
+    // Convenience overload without callbacks (returns count of events processed).
+    int drain_into(StepChainHistory& history, bool& out_got_step, bool& out_cleared) {
+        out_got_step = false;
+        out_cleared = false;
+        return drain_into_cb(
+            history,
+            [&](const StepResult&) { out_got_step = true; out_cleared = false; },
+            [&]() { out_cleared = true; out_got_step = false; });
+    }
+
+    // Deterministic wait helper for unit tests only (never called on live display thread).
+    void wait_idle_for_test() {
+        std::unique_lock<std::mutex> lk(mu_);
+        idle_cv_.wait(lk, [&]() { return pending_.empty() && !working_; });
+    }
+
+    uint64_t dropped_overflow() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return dropped_overflow_;
+    }
+
+private:
+    struct PendingJob {
+        LumaPyramid pyr;
+        int width = 0;
+        int height = 0;
+        uint64_t frame_id = 0;
+        double time_ms = 0.0;
+        bool is_cut = false;
+        uint64_t generation = 0;
+    };
+
+    struct CompletedEvent {
+        StepResult step;
+        double compute_ms = 0.0;
+        uint64_t generation = 0;
+        bool explicit_cut = false;
+    };
+
+    void recycle_locked(LumaPyramid&& pyr) {
+        if (free_pyrs_.size() < kMaxPooledPyrs) {
+            free_pyrs_.push_back(std::move(pyr));
+        }
+    }
+
+    void worker_loop() {
+        CpuShortStepMatcher matcher;
+        LumaPyramid prev_luma;
+        StepResult last_step;
+        bool has_prev_luma = false;
+        bool has_last_step = false;
+        uint64_t prev_frame_id = 0;
+        double prev_time_ms = 0.0;
+        int prev_w = 0, prev_h = 0;
+        uint64_t worker_gen = 0;
+
+        for (;;) {
+            PendingJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                working_ = false;
+                idle_cv_.notify_all();
+                cv_.wait(lk, [&]() { return stop_ || !pending_.empty(); });
+                if (stop_) break;
+                job = std::move(pending_.front());
+                pending_.pop_front();
+                working_ = true;
+            }
+
+            if (job.generation != worker_gen) {
+                has_prev_luma = false;
+                has_last_step = false;
+                prev_frame_id = 0;
+                prev_time_ms = 0.0;
+                prev_w = prev_h = 0;
+                worker_gen = job.generation;
+            }
+
+            if (job.is_cut) {
+                has_prev_luma = false;
+                has_last_step = false;
+                prev_frame_id = 0;
+                prev_time_ms = 0.0;
+                prev_w = prev_h = 0;
+                std::lock_guard<std::mutex> lk(mu_);
+                if (job.generation == generation_) {
+                    if (completed_.size() >= kMaxCompleted) completed_.pop_front();
+                    CompletedEvent ev{};
+                    ev.generation = job.generation;
+                    ev.explicit_cut = true;
+                    completed_.push_back(std::move(ev));
+                }
+            }
+
+            if (has_prev_luma) {
+                if (job.width != prev_w || job.height != prev_h ||
+                    job.frame_id != prev_frame_id + 1u ||
+                    (job.time_ms - prev_time_ms) > StepChainHistory::kMaxGapMs ||
+                    job.time_ms < prev_time_ms) {
+                    has_prev_luma = false;
+                    has_last_step = false;
+                }
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            job.pyr.finish_from_l0();
+
+            bool produced = false;
+            StepResult res;
+            if (has_prev_luma) {
+                matcher.compute(prev_luma, job.pyr, has_last_step ? &last_step : nullptr, res);
+                res.from_frame = prev_frame_id;
+                res.to_frame = job.frame_id;
+                res.from_ms = prev_time_ms;
+                res.to_ms = job.time_ms;
+                const size_t n = res.tiles.size();
+                if (n > 0 && res.accepted_tiles * 5u < uint32_t(n)) {
+                    has_last_step = false;
+                } else {
+                    last_step = res;
+                    has_last_step = true;
+                }
+                produced = true;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double compute_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            LumaPyramid old_prev = std::move(prev_luma);
+            prev_luma = std::move(job.pyr);
+            has_prev_luma = true;
+            prev_frame_id = job.frame_id;
+            prev_time_ms = job.time_ms;
+            prev_w = job.width;
+            prev_h = job.height;
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!old_prev.buf[0].empty()) recycle_locked(std::move(old_prev));
+                if (produced && job.generation == generation_) {
+                    if (completed_.size() >= kMaxCompleted) completed_.pop_front();
+                    CompletedEvent ev{};
+                    ev.step = std::move(res);
+                    ev.compute_ms = compute_ms;
+                    ev.generation = job.generation;
+                    completed_.push_back(std::move(ev));
+                }
+            }
+        }
+    }
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable idle_cv_;
+    std::thread worker_;
+    bool started_ = false;
+    bool stop_ = false;
+    bool working_ = false;
+    uint64_t generation_ = 1u;
+    uint64_t dropped_overflow_ = 0u;
+    std::deque<PendingJob> pending_;
+    std::deque<CompletedEvent> completed_;
+    std::vector<LumaPyramid> free_pyrs_;
 };
 
 }  // namespace hexen::flow_steps
