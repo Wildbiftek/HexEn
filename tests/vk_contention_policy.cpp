@@ -375,14 +375,14 @@ void test_dx12_service_backoff() {
               "Healthy re-probe records recovery and resets backoff escalation");
     }
 
-    // 4. High miss rate alone (fast 3.5 ms service, 12.5% busy+late misses) triggers backoff.
+    // 4. High miss rate alone (fast 3.5 ms service, 33.3% busy+late misses > 30%) triggers backoff.
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
         double t = 1000.0;
         bool tripped = false;
         for (int i = 0; i < 120; ++i) {
-            if (i % 8 == 0) {
+            if (i % 3 == 0) {
                 ++busy;
             } else {
                 ++sub;
@@ -394,7 +394,7 @@ void test_dx12_service_backoff() {
             }
             t += 30.0;
         }
-        check(tripped && bo.total_backoffs() == 1, "High miss rate (12.5%) triggers backoff even with 3.5 ms service");
+        check(tripped && bo.total_backoffs() == 1, "High miss rate (33.3%) triggers backoff even with 3.5 ms service");
     }
 }
 
