@@ -539,6 +539,14 @@ struct ApexRenderer final : AsyncVk {
     bool hasPendingDraw = false;
     BufferObj verifyReadback;
     BufferObj flowStatsBuf;
+    // r37 Option A: Portable 4-slot host-coherent SSBO ring for CPU-computed short steps
+    // fed directly into flowCatchupPipe with ZERO extra GPU submit and ZERO stepDoneSem wait.
+    static constexpr int kCpuStepRing = 4;
+    BufferObj cpuStepBufs[kCpuStepRing]{};
+    uint32_t cpuStepTileCount = 0;
+    uint32_t cpuStepWriteIdx = 0;
+    int cpuStepRecent[2]{0, 0};
+    int cpuStepCount = 0;
     std::vector<uint8_t> verifyHostBuf;
 
     // Async proxy observer threads:
@@ -1794,14 +1802,24 @@ struct ApexRenderer final : AsyncVk {
             VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
-            const bool useCatchup = flowCatchupRunning() && flowCatchupPipe != VK_NULL_HANDLE &&
-                                    f.pad[1] > 0 && recentStepCount > 0;
-            if (useCatchup) {
+            const bool useGpuCatchup = flowCatchupRunning() && flowCatchupPipe != VK_NULL_HANDLE &&
+                                       f.pad[1] > 0 && recentStepCount > 0;
+            const bool useCpuCatchup = !useGpuCatchup && cfg.enable_flow_catchup &&
+                                       flowCatchupPipe != VK_NULL_HANDLE &&
+                                       f.pad[1] > 0 && cpuStepCount > 0;
+            if (useGpuCatchup || useCpuCatchup) {
                 Frame fc = f;
-                fc.pad[1] = std::min(f.pad[1], std::min(2, recentStepCount));
-                VkDescriptorBufferInfo sb0{flowStepsEngine.tile_buffer(recentStepSlots[0]), 0, VK_WHOLE_SIZE};
+                const int avail = useGpuCatchup ? recentStepCount : cpuStepCount;
+                fc.pad[1] = std::min(f.pad[1], std::min(2, avail));
+                VkDescriptorBufferInfo sb0{
+                    useGpuCatchup
+                        ? flowStepsEngine.tile_buffer(recentStepSlots[0])
+                        : cpuStepBufs[cpuStepRecent[0]].buf,
+                    0, VK_WHOLE_SIZE};
                 VkDescriptorBufferInfo sb1{
-                    flowStepsEngine.tile_buffer(recentStepCount >= 2 ? recentStepSlots[1] : recentStepSlots[0]),
+                    useGpuCatchup
+                        ? flowStepsEngine.tile_buffer(recentStepCount >= 2 ? recentStepSlots[1] : recentStepSlots[0])
+                        : cpuStepBufs[cpuStepCount >= 2 ? cpuStepRecent[1] : cpuStepRecent[0]].buf,
                     0, VK_WHOLE_SIZE};
                 VkWriteDescriptorSet fw6[6]{
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
@@ -2285,7 +2303,7 @@ struct ApexRenderer final : AsyncVk {
         addExt(caps.image_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
         addExt(caps.swapchain_compression_control, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME);
         addExt(caps.calibrated_timestamps, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-        const bool wantFlowSteps = cfg.enable_flow_steps || cfg.enable_flow_catchup || cfg.enable_framewarp;
+        const bool wantFlowSteps = cfg.enable_flow_steps || cfg.enable_framewarp;
         const bool wantQcomIp1 = (caps.qcom_box_filter && cfg.use_qcom_box) ||
                                  (caps.qcom_r8_block_match && wantFlowSteps);
         addExt(wantQcomIp1, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
@@ -3064,6 +3082,7 @@ struct ApexRenderer final : AsyncVk {
             if (fillImageAvail) vkDestroySemaphore(dev, fillImageAvail, nullptr);
             destroyBuffer(flowStatsBuf);
             destroyBuffer(verifyReadback);
+            for (int i = 0; i < kCpuStepRing; ++i) destroyBuffer(cpuStepBufs[i]);
             for (auto& wi : wgcImports) {
                 destroyImage(wi.img);
                 wi.token.Reset();
@@ -4828,11 +4847,46 @@ struct ApexRenderer final : AsyncVk {
         return v;
     }
 
+    bool flow_catchup_available() const override {
+        return flowCatchupRunning() ||
+               (cfg.enable_flow_catchup && flowCatchupPipe != VK_NULL_HANDLE && cpuStepCount > 0);
+    }
+
+    void push_cpu_flow_step(const uint32_t* tiles, uint32_t tile_count) override {
+        if (!dev || !tiles || tile_count == 0u || !cfg.enable_flow_catchup || flowCatchupPipe == VK_NULL_HANDLE) return;
+        const uint32_t expected = ((grid2W + 7u) / 8u) * ((grid2H + 7u) / 8u);
+        if (tile_count != expected) return;
+        if (cpuStepTileCount != expected) {
+            for (int i = 0; i < kCpuStepRing; ++i) destroyBuffer(cpuStepBufs[i]);
+            const VkDeviceSize bytes = VkDeviceSize(expected) * sizeof(uint32_t);
+            for (int i = 0; i < kCpuStepRing; ++i) {
+                cpuStepBufs[i] = makeBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
+            }
+            cpuStepTileCount = expected;
+            cpuStepWriteIdx = 0;
+            cpuStepCount = 0;
+        }
+        const int slot = int(cpuStepWriteIdx % uint32_t(kCpuStepRing));
+        ++cpuStepWriteIdx;
+        if (!cpuStepBufs[slot].mapped) return;
+        std::memcpy(cpuStepBufs[slot].mapped, tiles, size_t(tile_count) * sizeof(uint32_t));
+        flushHostWrites(cpuStepBufs[slot]);
+        cpuStepRecent[1] = cpuStepRecent[0];
+        cpuStepRecent[0] = slot;
+        cpuStepCount = std::min(2, cpuStepCount + 1);
+    }
+
+    void clear_cpu_flow_steps() override {
+        cpuStepCount = 0;
+        cpuStepRecent[0] = cpuStepRecent[1] = 0;
+    }
+
     void reset_flow_steps() override {
         if (flowStepsActive) flowStepsEngine.reset_history();
         recentStepCount = 0;
         recentStepSlots[0] = recentStepSlots[1] = 0;
         recentStepTickets[0] = recentStepTickets[1] = 0;
+        clear_cpu_flow_steps();
     }
 
     void arm_flow_readback_next_draw(uint64_t seq) override {
@@ -5330,7 +5384,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.pace_before_capture = trial.paceBeforeCapture;
     cfg.use_host_image_copy = true;
     cfg.skip_ready_sem = true;
-    cfg.enable_flow_steps = trial.flowSteps || trial.flowCatchup || trial.vkFramewarp;
+    cfg.enable_flow_steps = trial.flowSteps || trial.vkFramewarp;
     cfg.enable_flow_catchup = trial.flowCatchup;
     cfg.base_tier = trial.vkBaseTier;
     cfg.disable_present_wait = trial.vkHidePresentWait;

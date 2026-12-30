@@ -210,9 +210,12 @@ struct AsyncVk {
         bool valid = false;
     };
     virtual bool flow_steps_gpu_active() const { return false; }
+    virtual bool flow_catchup_available() const { return flow_steps_gpu_active(); }
     virtual void set_flow_steps_suspended(bool /*suspend*/) {}
     virtual bool flow_steps_suspended() const { return false; }
     virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/, uint64_t /*wait_ns*/ = 5000000ull) const { return {}; }
+    virtual void push_cpu_flow_step(const uint32_t* /*tiles*/, uint32_t /*tile_count*/) {}
+    virtual void clear_cpu_flow_steps() {}
     virtual void reset_flow_steps() {}
     // r37 Step 1: Opt-in sampled GPU flowImg readback for final-field alignment scoring (--eval-motion-match).
     struct FlowReadbackView {

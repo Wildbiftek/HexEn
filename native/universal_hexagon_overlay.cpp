@@ -13613,9 +13613,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 st.flow_steps_mode.load(std::memory_order_relaxed));
                                             const bool fc = st.flow_catchup.load(std::memory_order_relaxed);
                                             const bool vfw = st.vk_framewarp.load(std::memory_order_relaxed);
-                                            vk_trial_cfg.flowSteps = vfw || fc || (fsm == hexen::flow_steps::Mode::Gpu ||
-                                                                                   fsm == hexen::flow_steps::Mode::Record);
-                                            vk_trial_cfg.flowCatchup = fc;
+                                            vk_trial_cfg.flowSteps = vfw || (fsm == hexen::flow_steps::Mode::Gpu ||
+                                                                             fsm == hexen::flow_steps::Mode::Record);
+                                            vk_trial_cfg.flowCatchup = fc && (fsm != hexen::flow_steps::Mode::Off);
                                             vk_trial_cfg.vkBaseTier = st.vk_base_tier.load(std::memory_order_relaxed);
                                             vk_trial_cfg.vkFramewarp = vfw;
                                         }
@@ -13987,6 +13987,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                             const double dt = now_ms() - t0;
                                                             auto& v = pipe.alignment.step_chain.mutable_stats().step_ms;
                                                             if (v.size() < 20000) v.push_back(dt);
+                                                            if (vk_raw) {
+                                                                if (const auto* ls = pipe.alignment.step_chain.latest_step()) {
+                                                                    if (!ls->tiles.empty()) {
+                                                                        vk_raw->push_cpu_flow_step(ls->tiles.data(), uint32_t(ls->tiles.size()));
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if (vk_raw && !pipe.alignment.step_chain.latest_step()) {
+                                                            vk_raw->clear_cpu_flow_steps();
                                                         }
                                                     };
                                                 } else {
@@ -14344,6 +14353,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 pipe.alignment.flow_steps_prev_vk_ms = 0.0;
                                                 pipe.alignment.multilayer_hold = 0;
                                             }
+                                        } else if (was_flow_susp) {
+                                            vk->clear_cpu_flow_steps();
                                         }
                                         sess_tel.vk_cont_stats = vk_cont_policy.stats();
                                         if (sess_enabled && dec.game_fps_ewma > 0.0 && sess_tel.vk_gate_fps_samples.size() < 90000) {
