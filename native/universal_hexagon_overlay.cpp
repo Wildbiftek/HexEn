@@ -5444,6 +5444,20 @@ struct DisplayAlignment {
         if (vk_ptr) {
             const auto v = vk_ptr->poll_flow_readback(pending_match.seq);
             if (v.valid) {
+                if (v.cur_rgba16f && v.cur_w == pending_match.w && v.cur_h == pending_match.h &&
+                    v.cur_pitch_u16 >= v.cur_w * 4) {
+                    const int w = pending_match.w, h = pending_match.h;
+                    pending_match.cur_rgb.resize(size_t(w) * size_t(h) * 3u);
+                    for (int y = 0; y < h; ++y) {
+                        const uint16_t* sr = v.cur_rgba16f + size_t(y) * size_t(v.cur_pitch_u16);
+                        float* dr = pending_match.cur_rgb.data() + size_t(y) * size_t(w) * 3u;
+                        for (int x = 0; x < w; ++x) {
+                            dr[x * 3 + 0] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 0]);
+                            dr[x * 3 + 1] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 1]);
+                            dr[x * 3 + 2] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 2]);
+                        }
+                    }
+                }
                 const float* g_ptr = pending_match.guide_rgb.data();
                 const int stride3 = pending_match.w * 3;
                 match_eval.evaluate(

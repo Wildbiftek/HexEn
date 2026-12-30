@@ -4405,10 +4405,13 @@ struct ApexRenderer final : AsyncVk {
             if (caps.host_image_copy && cfg.use_host_image_copy) {
                 uploadCompactHost(dstCompact, dx12Ps.host_rgba16f);
                 hostGridsUpdated = true;
-                if (flowStepsRunning() && s.umaProxy.mapped) {
+                const bool needUma = flowStepsRunning() || (cfg.eval_flow_readback && pendingFlowReadbackSeq > 0ull);
+                if (needUma && s.umaProxy.mapped) {
                     std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
-                    flushHostWrites(s.umaProxy);
-                    dx12StepNeedUma = true;
+                    if (flowStepsRunning()) {
+                        flushHostWrites(s.umaProxy);
+                        dx12StepNeedUma = true;
+                    }
                 }
             } else if (s.umaProxy.mapped) {
                 std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
@@ -4851,6 +4854,14 @@ struct ApexRenderer final : AsyncVk {
                 v.rgba16f = static_cast<const uint16_t*>(s.flowReadback.mapped);
                 v.flow_w = int(flowW);
                 v.flow_h = int(flowH);
+            }
+            if (s.umaProxy.mapped) {
+                invalidateHostReads(s.umaProxy);
+                v.cur_rgba16f = static_cast<const uint16_t*>(s.umaProxy.mapped) +
+                                size_t(grid1H) * size_t(compactW) * 4u;
+                v.cur_w = int(grid2W);
+                v.cur_h = int(grid2H);
+                v.cur_pitch_u16 = int(compactW) * 4;
             }
             s.hasFlowReadback = false;
             s.flowReadbackSeq = 0ull;

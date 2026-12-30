@@ -216,8 +216,10 @@ struct AsyncVk {
     virtual void reset_flow_steps() {}
     // r37 Step 1: Opt-in sampled GPU flowImg readback for final-field alignment scoring (--eval-motion-match).
     struct FlowReadbackView {
-        const uint16_t* rgba16f = nullptr; // non-null iff GPU flow ran on that draw
+        const uint16_t* rgba16f = nullptr;     // non-null iff GPU flow ran on that draw (16x16 tiles)
         int flow_w = 0, flow_h = 0;
+        const uint16_t* cur_rgba16f = nullptr; // exact drawn grid2 RGBA16F pixels of frame t (matches flowImg target!)
+        int cur_w = 0, cur_h = 0, cur_pitch_u16 = 0;
         uint64_t seq = 0;
         bool valid = false; // true once drawFence signaled
     };
