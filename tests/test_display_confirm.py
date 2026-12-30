@@ -748,6 +748,49 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertIsNone(row_off["dx12_draw_gpu_p50_ms"])
         self.assertIsNone(row_off["dx12_draw_over10_pct"])
 
+        sync_sess = {
+            "overall": {"duration_s": 30.0, "overlay_presents_ok": 720, "game_fps_avg": 24.0,
+                        "fresh_corrections_per_s": 24.0, "correction_age_p50_ms": 14.5,
+                        "correction_age_p95_ms": 37.5, "overlay_gap_p95_ms": 59.0},
+            "hybrid": {"vk_frames": 720},
+            "vk_actual_present_mode": "fifo_wait2",
+            "vk_dx12_input": {
+                "mode": "auto", "submits": 720, "waits_skipped": 700,
+                "service_ms_p50": 1.5, "service_ms_p95": 3.0,
+                "auto_on_transitions": 1, "auto_off_transitions": 0,
+            },
+            "vk_present_pacing": {
+                "wait_ms_p50": 0.1, "wait_ms_p95": 21.0, "wait_ms_max": 30.0,
+                "wait_over_5ms": 40, "wait_over_40ms": 0,
+                "acquire_ms_p50": 0.05, "acquire_ms_p95": 0.2, "acquire_ms_max": 0.8,
+                "acquire_over_5ms": 0, "acquire_over_40ms": 0,
+                "dx12_wait_calls": 0, "dx12_wait_ms_p50": 0.0, "dx12_wait_ms_p95": 0.0,
+                "dx12_wait_ms_max": 0.0, "dx12_wait_over_5ms": 0, "dx12_wait_over_40ms": 0,
+            },
+            "sync_overlap": {"enabled": True, "overlapped_frames": 300},
+            "sync_stage_breakdown": {
+                "samples": 720,
+                "capture_ms": {"n": 720, "p50": 0.2, "p95": 0.5},
+                "capture_lead_ms": {"n": 720, "p50": 1.1, "p95": 2.4},
+                "proxy_ms": {"n": 720, "p50": 2.0, "p95": 4.5},
+                "npu_ms": {"n": 720, "p50": 9.1, "p95": 10.2},
+                "draw_ms": {"n": 720, "p50": 0.4, "p95": 0.9},
+                "present_ms": {"n": 720, "p50": 0.3, "p95": 21.8},
+                "present_wait_ms": {"n": 720, "p50": 0.1, "p95": 21.0},
+                "acquire_ms": {"n": 720, "p50": 0.05, "p95": 0.2},
+                "total_ms": {"n": 720, "p50": 14.5, "p95": 37.5},
+            },
+            "sync_thermal": {"hot_frames": 120, "stride_skips": 45},
+        }
+        srow, smiss = br.extract_session_metrics(sync_sess, mode="sync", presentation="vulkan")
+        self.assertEqual(smiss, [])
+        self.assertEqual(srow["sync_overlapped"], 300)
+        self.assertEqual(srow["sync_thermal_hot_frames"], 120)
+        self.assertEqual(srow["sync_thermal_stride_skips"], 45)
+        self.assertEqual(srow["sync_stage_breakdown"]["samples"], 720)
+        self.assertAlmostEqual(srow["sync_stage_breakdown"]["present_ms"]["p95"], 21.8, places=2)
+        self.assertAlmostEqual(srow["sync_stage_breakdown"]["npu_ms"]["p50"], 9.1, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

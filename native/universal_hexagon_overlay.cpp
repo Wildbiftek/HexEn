@@ -8134,6 +8134,29 @@ struct SessionTelemetry {
     AsyncVk::FlowCatchupStats vk_flow_catchup_stats{};
     uint64_t vk_cpu_step_jobs_dropped = 0;
     Dx12Hybrid::DrawTimers::Summary dx12_draw_timers{};
+    struct SyncStageBuckets {
+        static constexpr size_t kMax = 16384;
+        std::vector<double> capture_ms, capture_lead_ms, proxy_ms, npu_ms, draw_ms, present_ms, present_wait_ms, acquire_ms, total_ms;
+        uint64_t samples = 0;
+        void clear() {
+            capture_ms.clear(); capture_lead_ms.clear(); proxy_ms.clear(); npu_ms.clear();
+            draw_ms.clear(); present_ms.clear(); present_wait_ms.clear(); acquire_ms.clear(); total_ms.clear();
+            samples = 0;
+        }
+        void record(double cap, double lead, double prx, double npu, double drw, double prs, double pwait, double acq, double tot) {
+            if (samples >= kMax) return;
+            capture_ms.push_back(std::max(0.0, cap));
+            if (lead >= 0.0) capture_lead_ms.push_back(lead);
+            proxy_ms.push_back(std::max(0.0, prx));
+            npu_ms.push_back(std::max(0.0, npu));
+            draw_ms.push_back(std::max(0.0, drw));
+            present_ms.push_back(std::max(0.0, prs));
+            present_wait_ms.push_back(std::max(0.0, pwait));
+            acquire_ms.push_back(std::max(0.0, acq));
+            total_ms.push_back(std::max(0.0, tot));
+            ++samples;
+        }
+    } sync_stages;
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
     uint64_t vk_dx12_service_backoffs = 0;
@@ -8474,6 +8497,7 @@ struct SessionTelemetry {
         vk_flow_catchup_stats = {};
         vk_cpu_step_jobs_dropped = 0;
         dx12_draw_timers = {};
+        sync_stages.clear();
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
         vk_pace_before_no_frame = 0;
@@ -9053,6 +9077,26 @@ struct SessionTelemetry {
             {"direct_wgc",st.direct_wgc || ran_player_sync || hybrid.overlap_frames>0},{"matched_player",ran_player_sync},
             {"sync_draw",sync_draw_frames>0},{"sync_shared",sync_shared_frames>0},
             {"sync_shared_fallbacks",sync_shared_failures},
+            {"sync_stage_breakdown", [&]() -> Json {
+                if (sync_stages.samples == 0) return Json(nullptr);
+                auto p50_95 = [&](const std::vector<double>& v) -> Json {
+                    if (v.empty()) return Json{{"n", 0}, {"p50", 0.0}, {"p95", 0.0}};
+                    std::vector<double> s = v;
+                    return Json{{"n", s.size()}, {"p50", percentile(s, 0.50)}, {"p95", percentile(s, 0.95)}};
+                };
+                return Json{
+                    {"samples", sync_stages.samples},
+                    {"capture_ms", p50_95(sync_stages.capture_ms)},
+                    {"capture_lead_ms", p50_95(sync_stages.capture_lead_ms)},
+                    {"proxy_ms", p50_95(sync_stages.proxy_ms)},
+                    {"npu_ms", p50_95(sync_stages.npu_ms)},
+                    {"draw_ms", p50_95(sync_stages.draw_ms)},
+                    {"present_ms", p50_95(sync_stages.present_ms)},
+                    {"present_wait_ms", p50_95(sync_stages.present_wait_ms)},
+                    {"acquire_ms", p50_95(sync_stages.acquire_ms)},
+                    {"total_ms", p50_95(sync_stages.total_ms)},
+                };
+            }()},
             {"vk_field_box",st.vk_trial.fieldBox},{"vk_field_lazy",st.vk_trial.fieldLazy},
             {"vk_pre",st.vk_trial.pre},{"vk_mailbox",st.vk_trial.mailbox},
             {"vk_dx_compute",st.vk_trial.dxCompute},{"vk_window",st.vk_trial.window},{"vk_host",st.vk_trial.host},{"vk_high",st.vk_trial.high},{"vk_ring",st.vk_trial.ring},{"vk_tiled",st.vk_trial.tiled},
@@ -10180,11 +10224,9 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         cases.push_back(run_case("hdr_foveated_area_640_to_800", p640, true, true, true, 0u, foveated::Single::Super640));
     }
 
-    // Step 5 verification: 6-frame multi-slot overlapped Vulkan Sync + ticketed ION ring
-    // (captures next frame on idle Vulkan slot + free ION slot while current frame executes on HTP).
-    {
-        const int p2x = find_preset("2x_320_384");
-        const int ov_pidx = (p2x >= 0 && model.hex.unified_presets[size_t(p2x)].id == "2x_320_384") ? p2x : p384;
+    // Step 5 / r38 Step 5 verification: 6-frame multi-slot overlapped Vulkan Sync
+    // tested BOTH with Pure Vulkan + ticketed ION ring (2x_320_384) AND with DX12 Compute input (1x_384).
+    auto run_overlap_case = [&](const char* case_name, int ov_pidx, bool use_dx12_input) -> Json {
         model.engine.configure(W, H);
         model.engine.set_foveation(ov_pidx, true, 1, foveated::Settings{});
         const auto& pr = model.engine.working(ov_pidx);
@@ -10205,6 +10247,10 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         cfg.present_wait_depth = 2;
         cfg.use_host_image_copy = true;
         cfg.skip_ready_sem = true;
+        if (use_dx12_input) {
+            cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+            cfg.dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
+        }
         auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, g1w, g1h, g2w, g2h, cfg, true, 2, nullptr, nullptr, {});
         HybridStats hs{};
         LiveHybrid gpu(d3d11.Get(), ctx11.Get(), hs, false, nullptr, nullptr, g1w, g1h, g2w, g2h,
@@ -10214,7 +10260,7 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
 
         bool ion_active = false;
         hexen::vk_ion::IonSlotRing ion_ring;
-        if (eng1.is_pure() && model.hex.ensure_ion_in_ring(g1_idx)) {
+        if (!use_dx12_input && eng1.is_pure() && model.hex.ensure_ion_in_ring(g1_idx)) {
             const auto& gslot = model.hex.unified_graphs[size_t(g1_idx)];
             AsyncVk::IonLiftSpec ispec{};
             ispec.lift_f16_1024b = eng1.lift_weights_f16();
@@ -10315,7 +10361,7 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
                 }
             }
 
-            // Pipeline frame f+1 capture + ION lift BEFORE drawing frame f (overlapping slot & ION ring!).
+            // Pipeline frame f+1 capture BEFORE drawing frame f (overlapping slot & ION/DX12 ring!).
             if (f + 1 < 6) {
                 if (ion_active) {
                     next_ion = ion_ring.acquire_write(1000);
@@ -10377,17 +10423,27 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
             worst_rms = std::max(worst_rms, std::sqrt(sq / double(std::max<size_t>(1, cnt))));
             worst_max = std::max(worst_max, max_err);
         }
+        const auto dx_st = vk->dx12_input_stats();
+        const bool dx_ok = !use_dx12_input || (dx_st.submits >= 6 && dx_st.fallbacks == 0 && dx_st.timeouts == 0);
         const bool ov_ok = (tracker.overlapped_frames == 5) && (slot_collisions == 0) &&
                            (ion_collisions == 0) && (ion_u16_diffs == 0) &&
-                           (!ion_active || ion_ring.all_free()) &&
+                           (!ion_active || ion_ring.all_free()) && dx_ok &&
                            (worst_rms < 0.0025) && (worst_max < 0.025);
-        cases.push_back(Json{
-            {"case", "hdr_overlap_multi_slot"}, {"preset", pr.id},
+        return Json{
+            {"case", case_name}, {"preset", pr.id}, {"dx12_input", use_dx12_input},
+            {"dx12_submits", dx_st.submits}, {"dx12_fallbacks", dx_st.fallbacks},
+            {"dx12_timeouts", dx_st.timeouts}, {"dx12_busy_skips", dx_st.busy_skips},
             {"overlapped_frames", tracker.overlapped_frames},
             {"slot_collisions", slot_collisions}, {"ion_collisions", ion_collisions},
             {"ion_u16_diffs", ion_u16_diffs}, {"ion_all_free", !ion_active || ion_ring.all_free()},
             {"worst_rms", worst_rms}, {"worst_max", worst_max}, {"passed", ov_ok}
-        });
+        };
+    };
+    {
+        const int p2x = find_preset("2x_320_384");
+        const int ov_pidx = (p2x >= 0 && model.hex.unified_presets[size_t(p2x)].id == "2x_320_384") ? p2x : p384;
+        cases.push_back(run_overlap_case("hdr_overlap_multi_slot", ov_pidx, false));
+        cases.push_back(run_overlap_case("hdr_overlap_multi_slot_dx12_input", p384, true));
     }
 
     bool all_ok = true;
@@ -17753,9 +17809,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     } else midpoint_history.reset();
                     const double sync_admit=st.sync_trace ? now_ms() : 0;
-                    const double cad_admit_begin = cadence_took_frame ? now_ms() : 0.0;
+                    const double cad_admit_begin = (cadence_took_frame || sess_enabled) ? now_ms() : 0.0;
                     const bool sync_use_vk = gpu_frame && bool(vk);
                     if (!lens_only && !using_test_synth && !sync_use_vk) admission.acquire(sess_enabled,sess_tel.start_ms,true);
+                    const double sync_dx12_admit_wait = (!lens_only && !using_test_synth && !sync_use_vk && sess_enabled)
+                        ? std::max(0.0, now_ms() - cad_admit_begin) : 0.0;
                     const double cad_admit_wait = cadence_took_frame ? std::max(0.0, now_ms() - cad_admit_begin) : 0.0;
                     if (opaque_chain && (gen!=st.target_generation.load() ||
                         !st.should_capture || !st.enabled || (!matched_route && !sync_use_vk && !wants_midpoints()))) continue;
@@ -17976,6 +18034,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms, capture_lead,
                                                 false, sync_pres_qpc_li.QuadPart, sync_age_at_pres_start_ms,
                                                 sync_vk_waits);
+                        if (phr == S_OK && !lens_only && !using_test_synth) {
+                            const double st_cap = (copy_at > t_frame0) ? (copy_at - t_frame0) : (stage.wait + stage.acquire);
+                            const double st_prx = (mapped_at >= copy_at && copy_at > 0.0) ? (mapped_at - copy_at) : (stage.copy + stage.map);
+                            const double st_npu = pack_ms + qnn_ms + dec_ms;
+                            double st_drw = 0.0, st_prs = 0.0, st_pw = 0.0, st_acq = 0.0;
+                            if (sync_use_vk) {
+                                st_pw = sync_vk_waits.present_wait_ms;
+                                st_acq = sync_vk_waits.acquire_ms;
+                                const double to_khr = (sync_pres_start_ms >= tp0 && sync_pres_start_ms > 0.0) ? (sync_pres_start_ms - tp0) : 0.0;
+                                const double khr_wall = (sync_pres_start_ms > 0.0 && tp1 >= sync_pres_start_ms) ? (tp1 - sync_pres_start_ms) : 0.0;
+                                st_drw = std::max(0.0, to_khr - st_pw - st_acq);
+                                st_prs = st_pw + st_acq + khr_wall;
+                            } else {
+                                st_pw = sync_dx12_admit_wait;
+                                st_drw = (present_at >= tp0 && present_at > 0.0) ? (present_at - tp0) : comp_ms;
+                                const double p1_wall = (present_at > 0.0 && tp1 >= present_at) ? (tp1 - present_at) : std::max(0.0, tp1 - tp0 - st_drw);
+                                st_prs = st_pw + p1_wall;
+                            }
+                            sess_tel.sync_stages.record(st_cap, capture_lead, st_prx, st_npu, st_drw, st_prs, st_pw, st_acq, total_ms);
+                        }
                     }
 
                     if (recording) {

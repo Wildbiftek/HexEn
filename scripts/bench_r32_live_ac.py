@@ -362,6 +362,33 @@ def extract_session_metrics(
     dx12_draw_gpu_p95 = float(dx_dt["gpu_start_to_end_p95_ms"]) if dx12_dt_ok and dx_dt.get("gpu_start_to_end_p95_ms") is not None else None
     dx12_draw_o10_pct = float(dx_dt["draw_over_10ms_pct"]) if dx12_dt_ok and dx_dt.get("draw_over_10ms_pct") is not None else None
 
+    ssb = sess.get("sync_stage_breakdown") if isinstance(sess.get("sync_stage_breakdown"), dict) else None
+    sync_stage_breakdown: dict | None = None
+    if isinstance(ssb, dict) and int(ssb.get("samples") or 0) > 0:
+        def _sp(k: str) -> dict | None:
+            d = ssb.get(k)
+            if not isinstance(d, dict) or int(d.get("n") or 0) <= 0:
+                return None
+            return {
+                "p50": round(float(d["p50"]), 2) if d.get("p50") is not None else None,
+                "p95": round(float(d["p95"]), 2) if d.get("p95") is not None else None,
+            }
+        sync_stage_breakdown = {
+            "samples": int(ssb["samples"]),
+            "capture_ms": _sp("capture_ms"),
+            "capture_lead_ms": _sp("capture_lead_ms"),
+            "proxy_ms": _sp("proxy_ms"),
+            "npu_ms": _sp("npu_ms"),
+            "draw_ms": _sp("draw_ms"),
+            "present_ms": _sp("present_ms"),
+            "present_wait_ms": _sp("present_wait_ms"),
+            "acquire_ms": _sp("acquire_ms"),
+            "total_ms": _sp("total_ms"),
+        }
+    st_th = sess.get("sync_thermal") if isinstance(sess.get("sync_thermal"), dict) else None
+    sync_thermal_hot_frames = int(st_th.get("hot_frames") or 0) if isinstance(st_th, dict) else None
+    sync_thermal_stride_skips = int(st_th.get("stride_skips") or 0) if isinstance(st_th, dict) else None
+
     stg = (hyb or {}).get("vk_stage_summary") if isinstance(hyb, dict) else None
     vk_stage_flow_p50 = float(stg["flow_ms_p50"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("flow_ms_p50") is not None else None
     vk_stage_flow_p95 = float(stg["flow_ms_p95"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("flow_ms_p95") is not None else None
@@ -531,6 +558,9 @@ def extract_session_metrics(
         "dx12_draw_gpu_p50_ms": _r(dx12_draw_gpu_p50, 3),
         "dx12_draw_gpu_p95_ms": _r(dx12_draw_gpu_p95, 3),
         "dx12_draw_over10_pct": _r(dx12_draw_o10_pct, 2),
+        "sync_stage_breakdown": sync_stage_breakdown,
+        "sync_thermal_hot_frames": sync_thermal_hot_frames,
+        "sync_thermal_stride_skips": sync_thermal_stride_skips,
         "vk_contend_shed_flow": (bool(sess.get("vk_contend_shed_flow")) if "vk_contend_shed_flow" in sess else None),
         "mme_enabled": mme_enabled,
         "mme_samples": mme_samples if mme_enabled else None,

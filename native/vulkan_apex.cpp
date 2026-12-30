@@ -621,6 +621,15 @@ struct ApexRenderer final : AsyncVk {
             if (inputProducer->is_ticket_done(sl.dx12InFlightTicket)) {
                 if (dx12ObsReadingSlot.load(std::memory_order_acquire) != i &&
                     dx12ObsActiveSlot.load(std::memory_order_acquire) != i) {
+                    hexen::vk_input::ProducedSlot ps{};
+                    try {
+                        if (inputProducer->poll(i, sl.dx12InFlightTicket, ps) && ps.host_rgba16f) {
+                            sl.dx12HostPtr = ps.host_rgba16f;
+                            if (ps.gpu_exec_ms > 0.0 && ps.gpu_exec_ms < 200.0) {
+                                lastProxyGpuMs.store(ps.gpu_exec_ms, std::memory_order_relaxed);
+                            }
+                        }
+                    } catch (...) {}
                     sl.dx12InFlightTicket = 0;
                 }
             } else if (!sl.dx12StuckReported && sl.dx12SubmitWallMs > 0.0 &&
@@ -3919,6 +3928,10 @@ struct ApexRenderer final : AsyncVk {
     void* await_proxy(int slotIdx, uint64_t timeout_ms = 500) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
+        if (s.dx12JobSubmitted && s.dx12HostPtr) {
+            s.drawUsesDx12Compact = true;
+            return s.dx12HostPtr;
+        }
         if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
             bool waitOk = false;
