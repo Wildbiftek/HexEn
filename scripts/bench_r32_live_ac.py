@@ -336,6 +336,7 @@ def extract_session_metrics(
     hyb_flow = (hyb or {}).get("vk_flow") if isinstance(hyb, dict) else None
     vk_flow_catchup_waits = int(hyb_flow["catchup_waits"]) if isinstance(hyb_flow, dict) and hyb_flow.get("catchup_waits") is not None else None
     vk_flow_catchup_ready = int(hyb_flow["catchup_already_ready"]) if isinstance(hyb_flow, dict) and hyb_flow.get("catchup_already_ready") is not None else None
+    vk_flow_inline_draws = int(hyb_flow["inline_step_draws"]) if isinstance(hyb_flow, dict) and hyb_flow.get("inline_step_draws") is not None else None
     vk_flow_step_gpu_p50: float | None = None
     vk_flow_step_gpu_p95: float | None = None
     if isinstance(hyb_flow, dict) and int(hyb_flow.get("step_gpu_ms_samples") or 0) > 0:
@@ -343,6 +344,23 @@ def extract_session_metrics(
             vk_flow_step_gpu_p50 = float(hyb_flow["step_gpu_ms_p50"])
         if hyb_flow.get("step_gpu_ms_p95") is not None:
             vk_flow_step_gpu_p95 = float(hyb_flow["step_gpu_ms_p95"])
+
+    vk_cu = sess.get("vk_flow_catchup") if isinstance(sess.get("vk_flow_catchup"), dict) else None
+    vk_catchup_guessed = int(vk_cu["steps_guessed"]) if vk_cu and vk_cu.get("steps_guessed") is not None else None
+    vk_catchup_too_old = int(vk_cu["steps_too_old"]) if vk_cu and vk_cu.get("steps_too_old") is not None else None
+    vk_catchup_jobs_dropped = int(vk_cu["jobs_dropped"]) if vk_cu and vk_cu.get("jobs_dropped") is not None else None
+    vk_catchup_ring_skips = int(vk_cu["ring_wait_skips"]) if vk_cu and vk_cu.get("ring_wait_skips") is not None else None
+    vk_catchup_age_p50 = float(vk_cu["step_age_ms_p50"]) if vk_cu and int(vk_cu.get("step_age_samples") or 0) > 0 and vk_cu.get("step_age_ms_p50") is not None else None
+    vk_catchup_age_p95 = float(vk_cu["step_age_ms_p95"]) if vk_cu and int(vk_cu.get("step_age_samples") or 0) > 0 and vk_cu.get("step_age_ms_p95") is not None else None
+
+    dx_dt = sess.get("dx12_draw_timers") if isinstance(sess.get("dx12_draw_timers"), dict) else None
+    dx12_dt_ok = bool(dx_dt and dx_dt.get("enabled") and int(dx_dt.get("samples") or 0) > 0)
+    dx12_draw_samples = int(dx_dt["samples"]) if dx12_dt_ok else None
+    dx12_draw_wait_p50 = float(dx_dt["submit_to_gpu_start_p50_ms"]) if dx12_dt_ok and dx_dt.get("submit_to_gpu_start_p50_ms") is not None else None
+    dx12_draw_wait_p95 = float(dx_dt["submit_to_gpu_start_p95_ms"]) if dx12_dt_ok and dx_dt.get("submit_to_gpu_start_p95_ms") is not None else None
+    dx12_draw_gpu_p50 = float(dx_dt["gpu_start_to_end_p50_ms"]) if dx12_dt_ok and dx_dt.get("gpu_start_to_end_p50_ms") is not None else None
+    dx12_draw_gpu_p95 = float(dx_dt["gpu_start_to_end_p95_ms"]) if dx12_dt_ok and dx_dt.get("gpu_start_to_end_p95_ms") is not None else None
+    dx12_draw_o10_pct = float(dx_dt["draw_over_10ms_pct"]) if dx12_dt_ok and dx_dt.get("draw_over_10ms_pct") is not None else None
 
     stg = (hyb or {}).get("vk_stage_summary") if isinstance(hyb, dict) else None
     vk_stage_flow_p50 = float(stg["flow_ms_p50"]) if isinstance(stg, dict) and int(stg.get("samples") or 0) > 0 and stg.get("flow_ms_p50") is not None else None
@@ -500,6 +518,19 @@ def extract_session_metrics(
         "vk_stage_recon_over10_pct": _r(vk_stage_recon_o10, 2),
         "vk_stage_draw_p50_ms": _r(vk_stage_draw_p50, 3),
         "vk_stage_draw_p95_ms": _r(vk_stage_draw_p95, 3),
+        "vk_flow_inline_draws": vk_flow_inline_draws,
+        "vk_catchup_steps_guessed": vk_catchup_guessed,
+        "vk_catchup_steps_too_old": vk_catchup_too_old,
+        "vk_catchup_jobs_dropped": vk_catchup_jobs_dropped,
+        "vk_catchup_ring_skips": vk_catchup_ring_skips,
+        "vk_catchup_step_age_p50_ms": _r(vk_catchup_age_p50, 2),
+        "vk_catchup_step_age_p95_ms": _r(vk_catchup_age_p95, 2),
+        "dx12_draw_samples": dx12_draw_samples,
+        "dx12_draw_wait_p50_ms": _r(dx12_draw_wait_p50, 3),
+        "dx12_draw_wait_p95_ms": _r(dx12_draw_wait_p95, 3),
+        "dx12_draw_gpu_p50_ms": _r(dx12_draw_gpu_p50, 3),
+        "dx12_draw_gpu_p95_ms": _r(dx12_draw_gpu_p95, 3),
+        "dx12_draw_over10_pct": _r(dx12_draw_o10_pct, 2),
         "vk_contend_shed_flow": (bool(sess.get("vk_contend_shed_flow")) if "vk_contend_shed_flow" in sess else None),
         "mme_enabled": mme_enabled,
         "mme_samples": mme_samples if mme_enabled else None,

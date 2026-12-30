@@ -716,6 +716,38 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertEqual(st["send_errors"], 0)
         self.assertEqual(st["net_dx"], sum(sent))
 
+    def test_r38_dx12_draw_timers_and_vk_catchup_extraction(self):
+        from scripts import bench_r32_live_ac as br
+
+        dx_on = {
+            "overall": {"duration_s": 30.0, "overlay_presents_ok": 1200, "game_fps_avg": 45.0,
+                        "fresh_corrections_per_s": 35.0, "correction_age_p50_ms": 48.0,
+                        "correction_age_p95_ms": 74.0, "overlay_gap_p95_ms": 40.0},
+            "renderer_counts": {"dx12": 1200, "cpu": 0},
+            "async_handoff": {"pickup_ms_med": 3.0, "pickup_ms_p95": 5.5},
+            "dx12_draw_timers": {
+                "enabled": True, "samples": 1198, "draws_over_10ms": 12,
+                "draw_over_10ms_pct": 1.0017,
+                "submit_to_gpu_start_p50_ms": 0.42, "submit_to_gpu_start_p95_ms": 2.31,
+                "gpu_start_to_end_p50_ms": 1.65, "gpu_start_to_end_p95_ms": 4.18,
+            },
+        }
+        row, missing = br.extract_session_metrics(dx_on, mode="async", presentation="dx12")
+        self.assertEqual(missing, [])
+        self.assertEqual(row["dx12_draw_samples"], 1198)
+        self.assertAlmostEqual(row["dx12_draw_wait_p50_ms"], 0.42, places=2)
+        self.assertAlmostEqual(row["dx12_draw_wait_p95_ms"], 2.31, places=2)
+        self.assertAlmostEqual(row["dx12_draw_gpu_p50_ms"], 1.65, places=2)
+        self.assertAlmostEqual(row["dx12_draw_gpu_p95_ms"], 4.18, places=2)
+        self.assertAlmostEqual(row["dx12_draw_over10_pct"], 1.0, places=2)
+
+        dx_off = dict(dx_on)
+        dx_off["dx12_draw_timers"] = {"enabled": False}
+        row_off, _ = br.extract_session_metrics(dx_off, mode="async", presentation="dx12")
+        self.assertIsNone(row_off["dx12_draw_samples"])
+        self.assertIsNone(row_off["dx12_draw_gpu_p50_ms"])
+        self.assertIsNone(row_off["dx12_draw_over10_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

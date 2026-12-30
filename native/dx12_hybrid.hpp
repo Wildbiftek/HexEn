@@ -213,6 +213,126 @@ struct Dx12Hybrid {
         }
     };
     std::unique_ptr<Schedule> schedule;
+    // r38 Step 4: Off-by-default lightweight GPU draw timers for DX12 Overlap (zero overhead when off).
+    // Measures submit_to_gpu_start (queue wait), gpu_start_to_end (draw GPU execution), and share > 10 ms.
+    struct DrawTimers {
+        struct Summary {
+            uint64_t samples = 0;
+            uint64_t draws_over_10ms = 0;
+            double submit_to_gpu_start_p50_ms = 0.0;
+            double submit_to_gpu_start_p95_ms = 0.0;
+            double gpu_start_to_end_p50_ms = 0.0;
+            double gpu_start_to_end_p95_ms = 0.0;
+            double draw_over_10ms_pct = 0.0;
+        };
+        ComPtr<ID3D12QueryHeap> heap;
+        Resource result;
+        UINT64* ticks = nullptr;
+        UINT64 hz = 0;
+        UINT64 cal_gpu = 0, cal_cpu = 0;
+        double cal_at_ms = 0.0;
+        double qpc_to_ms = 0.0;
+        struct PendingSlot {
+            bool armed = false;
+            uint64_t fence = 0;
+            double submit_ms = 0.0;
+            UINT64 cal_gpu = 0;
+            UINT64 cal_cpu = 0;
+        } pending[slots]{};
+        static constexpr size_t kMaxSamples = 16384;
+        std::vector<double> wait_ms_samples;
+        std::vector<double> gpu_ms_samples;
+        size_t wait_write_idx = 0;
+        size_t gpu_write_idx = 0;
+        uint64_t total_samples = 0;
+        uint64_t draws_over_10ms = 0;
+
+        explicit DrawTimers(Dx12Hybrid& r) {
+            check(r.queue->GetTimestampFrequency(&hz), "dx12 draw_timers clock");
+            if (!hz) throw std::runtime_error("Missing DX12 GPU timestamp clock");
+            qpc_to_ms = 1000.0 / Dx12QueueTrace::frequency();
+            D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, slots * 2u, 0};
+            check(r.dev->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap)), "dx12 draw_timers heap");
+            BYTE* data = nullptr;
+            result = r.buffer(slots * 2u * sizeof(UINT64), false, &data);
+            ticks = reinterpret_cast<UINT64*>(data);
+            wait_ms_samples.reserve(2048);
+            gpu_ms_samples.reserve(2048);
+        }
+        void mark_begin(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2u + 0u);
+        }
+        void mark_end(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2u + 1u);
+            cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2u, 2u,
+                                  result.Get(), i * 2u * sizeof(UINT64));
+        }
+        void on_submit(Dx12Hybrid& r, UINT i, uint64_t fence_val, double submit_ms) {
+            if (!cal_cpu || (submit_ms - cal_at_ms) >= 250.0) {
+                UINT64 g = 0, c = 0;
+                if (SUCCEEDED(r.queue->GetClockCalibration(&g, &c)) && c > 0) {
+                    cal_gpu = g;
+                    cal_cpu = c;
+                    cal_at_ms = submit_ms;
+                }
+            }
+            pending[i] = {true, fence_val, submit_ms, cal_gpu, cal_cpu};
+        }
+        void harvest(UINT i, uint64_t retired_val) {
+            auto& p = pending[i];
+            if (!p.armed || p.fence == 0 || p.fence > retired_val) return;
+            p.armed = false;
+            const UINT64 t0 = ticks[i * 2u + 0u];
+            const UINT64 t1 = ticks[i * 2u + 1u];
+            if (t1 < t0 || hz == 0) return;
+            const double gpu_ms = double(t1 - t0) * 1000.0 / double(hz);
+            if (gpu_ms < 0.0 || gpu_ms > 500.0) return;
+            double wait_ms = 0.0;
+            if (p.cal_cpu > 0) {
+                const double gpu_start_wall =
+                    double(p.cal_cpu) * qpc_to_ms +
+                    double(int64_t(t0 - p.cal_gpu)) * 1000.0 / double(hz);
+                wait_ms = std::max(0.0, gpu_start_wall - p.submit_ms);
+                if (wait_ms > 500.0) wait_ms = 0.0;
+            }
+            if (gpu_ms_samples.size() < kMaxSamples) gpu_ms_samples.push_back(gpu_ms);
+            else gpu_ms_samples[gpu_write_idx] = gpu_ms;
+            gpu_write_idx = (gpu_write_idx + 1u) % kMaxSamples;
+            if (wait_ms_samples.size() < kMaxSamples) wait_ms_samples.push_back(wait_ms);
+            else wait_ms_samples[wait_write_idx] = wait_ms;
+            wait_write_idx = (wait_write_idx + 1u) % kMaxSamples;
+            ++total_samples;
+            if (gpu_ms > 10.0) ++draws_over_10ms;
+        }
+        void harvest_all(uint64_t retired_val) {
+            for (UINT i = 0; i < slots; ++i) harvest(i, retired_val);
+        }
+        Summary summarize() const {
+            Summary out{};
+            out.samples = total_samples;
+            out.draws_over_10ms = draws_over_10ms;
+            if (total_samples > 0) {
+                out.draw_over_10ms_pct = 100.0 * double(draws_over_10ms) / double(total_samples);
+            }
+            auto pct = [](std::vector<double> v, double& p50, double& p95) {
+                if (v.empty()) return;
+                std::sort(v.begin(), v.end());
+                p50 = v[v.size() / 2];
+                p95 = v[std::min(v.size() - 1, size_t(std::floor(0.95 * double(v.size() - 1))))];
+            };
+            pct(wait_ms_samples, out.submit_to_gpu_start_p50_ms, out.submit_to_gpu_start_p95_ms);
+            pct(gpu_ms_samples, out.gpu_start_to_end_p50_ms, out.gpu_start_to_end_p95_ms);
+            return out;
+        }
+    };
+    std::unique_ptr<DrawTimers> draw_timers;
+    void enable_draw_timers() {
+        if (!draw_timers) draw_timers = std::make_unique<DrawTimers>(*this);
+    }
+    void harvest_draw_timers() {
+        if (!draw_timers) return;
+        draw_timers->harvest_all(retired());
+    }
     static void create_queue(ID3D12Device* device, ComPtr<ID3D12CommandQueue>& target,bool high,
                              D3D12_COMMAND_LIST_TYPE type=D3D12_COMMAND_LIST_TYPE_DIRECT) {
         D3D12_COMMAND_QUEUE_DESC desc{};
@@ -1177,6 +1297,7 @@ struct Dx12Hybrid {
             used_spare=selected!=i;
             i=selected;
             auto &s = ring[i];
+            if (draw_timers) draw_timers->harvest(i, done);
             if (trace) trace->begin(*this,i);
             if (interop) {
                 D3D11_TEXTURE2D_DESC td{};
@@ -1779,6 +1900,7 @@ struct Dx12Hybrid {
             check(s.allocator->Reset(), "reset allocator");
         auto *cmd = s.list.Get();
         check(cmd->Reset(s.allocator.Get(), blit ? nullptr : pso.Get()), "reset list");
+        if (draw_timers && !proxy_only) draw_timers->mark_begin(cmd, i);
         if (!blit) {
             cmd->SetGraphicsRootSignature(root.Get());
             ID3D12DescriptorHeap *heaps[] = {srv.Get()};
@@ -1855,8 +1977,10 @@ struct Dx12Hybrid {
             // passes. The draw's own fence retires both lists.
             if(s.deferred_join) check(join_input(s,false),"join input at draw");
             if (trace) trace->submitting(i,split_proxy && !proxy_only,proxy_only);
+            const double draw_submit_ms = (draw_timers && !proxy_only) ? Dx12QueueTrace::clock_ms() : 0.0;
             queue->ExecuteCommandLists(1, lists);
             check(queue->Signal(completed.Get(), serial), "retire");
+            if (draw_timers && !proxy_only) draw_timers->on_submit(*this, i, serial, draw_submit_ms);
             s.done = serial;
             if (used_pair>=0) pairs[used_pair].retired=std::max(pairs[used_pair].retired,serial);
             s.current_input = nullptr;
@@ -2065,6 +2189,7 @@ struct Dx12Hybrid {
             barrier(s, back.Get(), outputState, present);
         }
 #endif
+        if (draw_timers) draw_timers->mark_end(cmd, i);
         if (trace) {
             trace->mark(cmd,i,3);
             trace->resolve(cmd,i);

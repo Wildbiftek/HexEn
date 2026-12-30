@@ -3601,7 +3601,7 @@ struct OverlayState {
     }
     std::atomic<double> ground_fresh_until{0};
     std::atomic<double> slip_eco_until{0};
-    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
+    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false,thermal_fresh=true,refresh_lock=false;
@@ -8133,6 +8133,7 @@ struct SessionTelemetry {
     uint64_t vk_flow_steps_shed_switches = 0;
     AsyncVk::FlowCatchupStats vk_flow_catchup_stats{};
     uint64_t vk_cpu_step_jobs_dropped = 0;
+    Dx12Hybrid::DrawTimers::Summary dx12_draw_timers{};
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
     uint64_t vk_dx12_service_backoffs = 0;
@@ -8472,6 +8473,7 @@ struct SessionTelemetry {
         vk_flow_steps_shed_switches = 0;
         vk_flow_catchup_stats = {};
         vk_cpu_step_jobs_dropped = 0;
+        dx12_draw_timers = {};
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
         vk_pace_before_no_frame = 0;
@@ -9063,6 +9065,16 @@ struct SessionTelemetry {
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
             {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},
+            {"dx12_draw_timers", st.dx12_draw_timers ? Json{
+                {"enabled", true},
+                {"samples", dx12_draw_timers.samples},
+                {"draws_over_10ms", dx12_draw_timers.draws_over_10ms},
+                {"draw_over_10ms_pct", dx12_draw_timers.draw_over_10ms_pct},
+                {"submit_to_gpu_start_p50_ms", dx12_draw_timers.submit_to_gpu_start_p50_ms},
+                {"submit_to_gpu_start_p95_ms", dx12_draw_timers.submit_to_gpu_start_p95_ms},
+                {"gpu_start_to_end_p50_ms", dx12_draw_timers.gpu_start_to_end_p50_ms},
+                {"gpu_start_to_end_p95_ms", dx12_draw_timers.gpu_start_to_end_p95_ms},
+            } : Json{{"enabled", false}}},
             {"dx12_warp",st.slip_mode},{"warp_phase",st.warp_phase},{"warp_fuse",st.warp_fuse},{"warp_seed",st.warp_seed},{"warp_fixed",st.warp_fixed},{"warp_cap",st.warp_cap},{"warp_nominal",st.warp_nominal},{"warp_depth",st.warp_depth},{"warp_perspective",st.warp_perspective},{"warp_retry",st.warp_retry},{"warp_relief",st.warp_relief},{"warp_audit",st.warp_audit},{"warp_accel",st.warp_accel},{"warp_poll",st.warp_poll},
             {"poll_counts",{st.poll_normal_jobs.load(),st.poll_short_jobs.load(),st.poll_switches.load(),st.poll_failed.load()}},
             {"warp_tracks",st.warp_tracks},{"warp_ring",st.warp_ring},{"warp_layers",st.warp_layers},{"warp_parallax",st.warp_parallax},{"warp_transfer",st.warp_transfer},{"warp_camera",st.warp_camera},{"warp_early",st.warp_early},{"warp_adaptive",st.warp_adaptive},{"warp_forecast",st.warp_forecast},{"soc_governor",st.soc_governor},{"warp_reserve",st.warp_reserve},{"ground",st.ground},{"warp_cubic",st.warp_cubic},{"ground_clock",st.ground_clock},{"ground_fresh",st.ground_fresh},{"ground_recover",st.ground_recover},{"ground_room",st.ground_room},{"ground_advance",st.ground_advance},{"ground_guard",st.ground_guard},{"ground_taper",st.ground_taper},{"ground_coast",st.ground_coast},{"ground_steady",st.ground_steady},
@@ -10932,6 +10944,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 // r36 Step 1: Compute Vulkan p50/p95 pacing & DX12-input stats ONLY on session exit
                 // or immediately before vk.reset() (including exception unwinds), never per frame.
                 auto snapshot_vk_session_stats = [&]() noexcept {
+                    if (dx12 && dx12->draw_timers) {
+                        try {
+                            dx12->harvest_draw_timers();
+                            const auto dt = dx12->draw_timers->summarize();
+                            if (dt.samples > 0 || sess_tel.dx12_draw_timers.samples == 0) {
+                                sess_tel.dx12_draw_timers = dt;
+                            }
+                        } catch (...) {}
+                    }
                     if (!vk) return;
                     try {
                         pipe.alignment.drain_pending_match_eval(vk.get(), true);
@@ -13498,6 +13519,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     flow_cs.Get());
                                                 r->use_render_pass = st.dx12_render_pass;
                                                 r->foveate_area = st.dx12_foveate_area;
+                                                if (st.dx12_draw_timers) r->enable_draw_timers();
 #ifdef HEXEN_SCANOUT_LAB
                                                 r->join_at_draw = st.dx12_defer_join || st.join_at_draw;
 #else
@@ -25933,6 +25955,7 @@ int wmain(int argc, wchar_t** argv) {
     bool pass1_slipstream = false;
     bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
     bool dx12_foveate_area = true; // Default ON whenever foveation is active (--no-dx12-foveate-area opt-out)
+    bool dx12_draw_timers = false; // r38 Step 4: Off-by-default DX12 draw GPU timers (--dx12-draw-timers)
     bool dx12_compute_flow = true, dx12_render_pass = true, dx12_defer_join = false;
     int slip_mode=0;
     bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
@@ -26697,6 +26720,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-dx12-area-proxy") dx12_area_proxy_override=0;
             else if (arg == L"--dx12-foveate-area") dx12_foveate_area=true;
             else if (arg == L"--no-dx12-foveate-area") dx12_foveate_area=false;
+            else if (arg == L"--dx12-draw-timers") dx12_draw_timers=true;
+            else if (arg == L"--no-dx12-draw-timers") dx12_draw_timers=false;
             else if (arg == L"--dx12-wide-refine") dx12_wide_refine=true;
             else if (arg == L"--identity-align-skip") identity_align_skip=true;
             else if (arg == L"--slack-eco") slack_eco=true;
@@ -27740,6 +27765,7 @@ int wmain(int argc, wchar_t** argv) {
     st.vk_sync_overlap=vk_sync_overlap;
     st.foveate_area=foveate_area;
     st.dx12_foveate_area=dx12_foveate_area;
+    st.dx12_draw_timers=dx12_draw_timers;
     st.trace_lifecycle=trace_lifecycle;
         st.sync_selfcheck=sync_selfcheck;
         st.sync_sdr=sync_sdr;
