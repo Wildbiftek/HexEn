@@ -696,6 +696,22 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             ], blocks=n_blocks),
         ))
 
+    if "r37_step2_optA" in want:
+        plan.append((
+            "r37_step2_optA_640",
+            f"r37 Step 2 Option A Gate (Async 1x_640): pv_shed vs pv_optA vs ship_shed vs ship_optA ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r37_oa_pv_shed", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--no-vk-shed-cpu-steps", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_oa_pv_optA", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--vk-present-mode", "fifo_wait2", "--vk-contend-shed-flow", "--vk-shed-cpu-steps", "--no-vk-pace-before-capture", "--no-vk-framewarp", "--no-thermal-relative-caps"] + mme_flags, False),
+                ("r37_oa_sh_shed", "async", "vulkan", "1x_640",
+                 ["--no-vk-shed-cpu-steps"] + mme_flags, False),
+                ("r37_oa_sh_optA", "async", "vulkan", "1x_640",
+                 ["--vk-shed-cpu-steps"] + mme_flags, False),
+            ], blocks=n_blocks),
+        ))
+
     if "r37_step2_clair" in want:
         w = getattr(args, "step2_winner", "gpu_steps_nocatchup")
         winner_args = (
@@ -1677,7 +1693,7 @@ def main() -> int:
                              "r36_all", "r36_kcd2_gap", "r36_clair_cliff", "r36_dx12_fov_area",
                              "r36_step3_tier2", "r36_step3_tier2_clair", "r36_step4_isolate", "r36_step5_kcd2_2x2",
                              "r37_kcd2_diag", "r37_step7_final",
-                             "r37_step2_flow", "r37_step2_clair", "r37_step3_pickup",
+                             "r37_step2_flow", "r37_step2_optA", "r37_step2_clair", "r37_step3_pickup",
                              "r37_step4_pace", "r37_step5_framewarp", "r37_step6_dx12_fov",
                              "r37_step7a_async", "r37_step7b_long", "r37_step7c_sync",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
