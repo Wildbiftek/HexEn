@@ -14319,9 +14319,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_contention_tier.store(0, std::memory_order_relaxed);
                                         }
                                         const bool was_flow_susp = vk->flow_steps_suspended();
+                                        // r37 Step 5: Allow GPU flow shedding under Node-0 contention whenever
+                                        // Framewarp is off OR vetoed/power-gated by soc_governor (>45 W or Tier>=1),
+                                        // recovering the -7.3 FPS / +54 ms cAge95 penalty when --vk-framewarp is
+                                        // left on in heavy games while preserving full flow steps whenever
+                                        // Framewarp is actually permitted to run (<45 W, Tier 0).
+                                        const bool fw_actually_allowed =
+                                            st.vk_framewarp.load(std::memory_order_relaxed) &&
+                                            st.soc_allow_vk_framewarp.load(std::memory_order_relaxed);
                                         const bool raw_shed_flow = st.vk_contend_shed_flow.load(std::memory_order_relaxed) &&
                                             (dec.tier >= hexen::vk_contention::Tier::OffloadLift) &&
-                                            !st.vk_framewarp.load(std::memory_order_relaxed);
+                                            !fw_actually_allowed;
                                         const bool shed_flow = vk_shed_hold.observe(raw_shed_flow, t_pol_now);
                                         vk->set_flow_steps_suspended(shed_flow);
                                         const bool now_flow_susp = vk->flow_steps_suspended();

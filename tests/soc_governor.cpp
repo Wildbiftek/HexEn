@@ -369,6 +369,30 @@ int main() {
         assert(sdec_hot.vk_block_veto == Veto::Power);
     }
 
+    // 10. r37 Step 5: Flow shedding with --vk-framewarp ON must engage when Framewarp is
+    //     power-gated (>45 W) or GPU-vetoed (Tier >= 1), and lift when <45 W & Tier 0!
+    {
+        auto should_shed = [](bool shed_flag, Tier tier, bool fw_flag, const Decision& d) {
+            const bool fw_allowed = fw_flag && d.allow_vk_framewarp_fill;
+            return shed_flag && (tier >= Tier::OffloadLift) && !fw_allowed;
+        };
+        // Heavy game (KCD II ~48.8 W, Tier 1/2, --vk-framewarp ON): power-gated -> MUST shed!
+        auto s_heavy = base_vk_ready();
+        s_heavy.soc_watts = 48.8;
+        s_heavy.vk_contention_tier = Tier::OffloadLift;
+        const auto d_heavy = arbitrate(s_heavy);
+        assert(!d_heavy.allow_vk_framewarp_fill);
+        assert(should_shed(true, Tier::OffloadLift, true, d_heavy));
+
+        // Light/medium 35 FPS game (34 W, Tier 0, --vk-framewarp ON): Framewarp active -> MUST NOT shed!
+        auto s_light = base_vk_ready();
+        s_light.soc_watts = 34.0;
+        s_light.vk_contention_tier = Tier::Light;
+        const auto d_light = arbitrate(s_light);
+        assert(d_light.allow_vk_framewarp_fill);
+        assert(!should_shed(true, Tier::Light, true, d_light));
+    }
+
     std::printf("[soc_governor] ALL UNIT + REAL-CONSUMER TESTS PASSED\n");
     return 0;
 }
