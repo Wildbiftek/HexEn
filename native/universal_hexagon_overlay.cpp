@@ -8165,6 +8165,7 @@ struct SessionTelemetry {
     uint64_t vk_dx12_service_reprobe_frames = 0;
     bool vk_dx12_service_backed_off = false;
     std::string vk_actual_present_mode;
+    std::string vk_queue_families;
     AsyncVk::PresentPacingStats vk_present_pacing{};
     uint64_t vk_pace_before_newer_frame = 0;
     uint64_t vk_pace_before_same_frame = 0;
@@ -8486,6 +8487,7 @@ struct SessionTelemetry {
         present_join_dropped = 0;
         last_join_real_ok_s = -1.0;
         vk_actual_present_mode.clear();
+        vk_queue_families.clear();
         vk_present_pacing = {};
         vk_dx12_input_stats = {};
         vk_dx12_input_active = false;
@@ -8973,6 +8975,7 @@ struct SessionTelemetry {
                 }
             }()},
             {"vk_actual_present_mode", vk_actual_present_mode.empty() ? Json(nullptr) : Json(vk_actual_present_mode)},
+            {"vk_queue_families", vk_queue_families.empty() ? Json(nullptr) : Json(vk_queue_families)},
             {"vk_present_pacing", {
                 {"using_fence_fallback", vk_present_pacing.using_fence_fallback},
                 {"wait_calls", vk_present_pacing.wait_calls},
@@ -11020,6 +11023,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             const char* pm = vk->active_present_mode_name();
                             if (pm && pm[0] != '\0') sess_tel.vk_actual_present_mode = pm;
+                            const auto qfs = vk->queue_families_summary();
+                            if (!qfs.empty()) sess_tel.vk_queue_families = qfs;
                         }
                         const auto dx_st = vk->dx12_input_stats();
                         if (dx_st.submits > 0 || dx_st.fallbacks > 0 || dx_st.timeouts > 0 ||
@@ -13835,7 +13840,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_zero?&sess_tel.hybrid.vk_direct:nullptr,vk_trial_cfg);
                                         // Store live swapchain present mode AFTER make_async_vk() creates vk (r34 Step 6a).
                                         st.set_vk_active_present_mode(vk ? vk->active_present_mode_name() : "");
-                                        if (vk && sess_enabled) sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
+                                        if (vk && sess_enabled) {
+                                            sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
+                                            sess_tel.vk_queue_families = vk->queue_families_summary();
+                                        }
                                         st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
                                         const bool vk_fw_fovea_ok = st.vk_framewarp_foveate.load(std::memory_order_relaxed)
                                             ? !engine.focus_plan.output_warped()

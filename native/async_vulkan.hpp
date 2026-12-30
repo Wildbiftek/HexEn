@@ -290,6 +290,7 @@ struct AsyncVk {
     virtual double last_draw_service_ms() const { return 0.0; }
     virtual double last_draw_queue_wait_ms() const { return -1.0; }
     virtual bool draw_timing_calibrated() const { return false; }
+    virtual std::string queue_families_summary() const { return ""; }
     virtual void poll_completed_timestamps() {}
     virtual const char* active_present_mode_name() const { return "unknown"; }
     static std::string present_mode_label(const std::string& m) {

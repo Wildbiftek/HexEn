@@ -559,6 +559,7 @@ struct ApexRenderer final : AsyncVk {
     uint64_t catchupStepsGuessed = 0;
     uint64_t catchupStepsTooOld = 0;
     uint64_t catchupRingWaitSkips = 0;
+    std::string queueFamiliesSummary;
     std::vector<double> catchupStepAgeSamples;
     size_t catchupStepAgeWriteIdx = 0;
     std::vector<uint8_t> verifyHostBuf;
@@ -2330,9 +2331,17 @@ struct ApexRenderer final : AsyncVk {
         vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, qfs.data());
         gfxFamily = UINT32_MAX;
         computeFamily = UINT32_MAX;
+        caps.queue_families.clear();
+        caps.queue_families.reserve(qfCount);
         for (uint32_t i = 0; i < qfCount; ++i) {
             VkBool32 sup = VK_FALSE;
             vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, surface, &sup);
+            hexen::vk_apex::Caps::QueueFamilyInfo qfi{};
+            qfi.index = i;
+            qfi.flags = uint32_t(qfs[i].queueFlags);
+            qfi.queue_count = qfs[i].queueCount;
+            qfi.presentable = (sup == VK_TRUE);
+            caps.queue_families.push_back(std::move(qfi));
             if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && sup && gfxFamily == UINT32_MAX) {
                 gfxFamily = i;
                 tsMask = (qfs[i].timestampValidBits >= 64) ? ~0ull : ((1ull << qfs[i].timestampValidBits) - 1ull);
@@ -2359,6 +2368,11 @@ struct ApexRenderer final : AsyncVk {
             std::vector<VkQueueFamilyProperties2> qf2(qfCount, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
             for (uint32_t i = 0; i < qfCount; ++i) qf2[i].pNext = &gpps[i];
             vkGetPhysicalDeviceQueueFamilyProperties2(phys, &qfCount, qf2.data());
+            for (uint32_t i = 0; i < qfCount && i < caps.queue_families.size(); ++i) {
+                for (uint32_t j = 0; j < gpps[i].priorityCount && j < VK_MAX_GLOBAL_PRIORITY_SIZE; ++j) {
+                    caps.queue_families[i].global_priorities.push_back(uint32_t(gpps[i].priorities[j]));
+                }
+            }
             auto famSupportsHigh = [&](uint32_t fam) -> bool {
                 if (fam >= qfCount) return false;
                 for (uint32_t j = 0; j < gpps[fam].priorityCount && j < VK_MAX_GLOBAL_PRIORITY_SIZE; ++j) {
@@ -2368,6 +2382,47 @@ struct ApexRenderer final : AsyncVk {
             };
             caps.global_priority_supported = famSupportsHigh(gfxFamily) &&
                 (!hasDedicatedCompute || famSupportsHigh(computeFamily));
+        }
+
+        // r38 Step 6: Log every Vulkan queue family at startup (flags, count, present, global priorities).
+        {
+            auto fmtPrio = [](uint32_t p) -> const char* {
+                switch (p) {
+                    case VK_QUEUE_GLOBAL_PRIORITY_LOW: return "LOW";
+                    case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM: return "MEDIUM";
+                    case VK_QUEUE_GLOBAL_PRIORITY_HIGH: return "HIGH";
+                    case VK_QUEUE_GLOBAL_PRIORITY_REALTIME: return "REALTIME";
+                    default: return "OTHER";
+                }
+            };
+            std::string qsum;
+            for (size_t qi = 0; qi < caps.queue_families.size(); ++qi) {
+                const auto& qf = caps.queue_families[qi];
+                if (qi > 0) qsum += "; ";
+                std::string fl;
+                if (qf.flags & VK_QUEUE_GRAPHICS_BIT) fl += 'G';
+                if (qf.flags & VK_QUEUE_COMPUTE_BIT) fl += 'C';
+                if (qf.flags & VK_QUEUE_TRANSFER_BIT) fl += 'T';
+                if (qf.flags & VK_QUEUE_SPARSE_BINDING_BIT) fl += 'S';
+                if (qf.flags & VK_QUEUE_PROTECTED_BIT) fl += 'P';
+                if (fl.empty()) fl = "-";
+                std::string ps;
+                if (qf.global_priorities.empty()) {
+                    ps = "unqueried";
+                } else {
+                    for (size_t pi = 0; pi < qf.global_priorities.size(); ++pi) {
+                        if (pi > 0) ps += '|';
+                        ps += fmtPrio(qf.global_priorities[pi]);
+                    }
+                }
+                char qbuf[160];
+                std::snprintf(qbuf, sizeof(qbuf), "qf%u[flags=%s(0x%x),count=%u,present=%d,prios=%s]",
+                              qf.index, fl.c_str(), qf.flags, qf.queue_count, int(qf.presentable), ps.c_str());
+                qsum += qbuf;
+            }
+            queueFamiliesSummary = std::move(qsum);
+            std::fprintf(stderr, "[vk-apex] Queue families (%u, dedicatedCompute=%d): %s\n",
+                         qfCount, int(caps.has_dedicated_compute_queue), queueFamiliesSummary.c_str());
         }
 
         // 5. Create logical device (Vulkan 1.4 Apex or Vulkan 1.3 + KHR_push_descriptor base tier)
@@ -5347,6 +5402,7 @@ struct ApexRenderer final : AsyncVk {
         return lastDrawQueueWaitMs.load(std::memory_order_relaxed);
     }
 
+    std::string queue_families_summary() const override { return queueFamiliesSummary; }
     bool draw_timing_calibrated() const override {
         return drawClock.valid();
     }

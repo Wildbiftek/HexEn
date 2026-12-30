@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 #include "async_vulkan.hpp"
 #include "vk_input_producer.hpp"
 
@@ -53,6 +54,14 @@ struct Caps {
     double calibrated_max_dev_us = -1.0;
     uint32_t queue_family_count = 0;
     bool has_dedicated_compute_queue = false;
+    struct QueueFamilyInfo {
+        uint32_t index = 0;
+        uint32_t flags = 0;
+        uint32_t queue_count = 0;
+        bool presentable = false;
+        std::vector<uint32_t> global_priorities;
+    };
+    std::vector<QueueFamilyInfo> queue_families;
 
     // Adreno-exclusive VK_QCOM_* silicon extensions
     bool qcom_box_filter = false;

@@ -879,6 +879,176 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             ], blocks=n_blocks),
         ))
 
+    # --- HexEn r38 phases ---
+    if "r38_final" in want:
+        want.discard("r38_final")
+        want.update({"r38_step7a_motion", "r38_step7b_orbit", "r38_step7c_still", "r38_step7d_sync"})
+    if "r38_step2_motion" in want:
+        want.discard("r38_step2_motion")
+        want.update({"r38_step2_orbit", "r38_step2_var"})
+    if "r38_step4_draws" in want:
+        want.discard("r38_step4_draws")
+        want.update({"r38_step4_still", "r38_step4_orbit"})
+
+    r38_7c_s = max(30, int(getattr(args, "r38_7c_seconds", 60)))
+    r38_clip_s = max(15, int(getattr(args, "r38_clip_seconds", 20)))
+    r38_mme = ["--eval-motion-match", str(max(1, int(getattr(args, "eval_motion_match", 8) or 8)))]
+    r38_new_rad = int(getattr(args, "r38_catchup_radius", 4))
+    r38_new_smax = float(getattr(args, "r38_catchup_scale_max", 2.5))
+    r38_new_motion_flags = ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad),
+                            "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"]
+
+    if "r38_record_clips" in want:
+        clip_dir = (getattr(args, "out_dir", ROOT / "results" / "probes" / "r38_live_ac") / "clips")
+        plan.append((
+            "r38_record_clips_640",
+            f"r38 Step 1 Record Real Proxy Clips ({r38_clip_s}s each: orbit, sweep, var_speed) + Auto Offline Replay",
+            [
+                ("r38_clip_orbit", "r38_clip_orbit", "async", "vulkan", "1x_640",
+                 ["--record-motion-clip", str(clip_dir / "orbit.hxmclip"), "--record-motion-clip-max-frames", "1200"] + r38_mme, False, 1),
+                ("r38_clip_sweep", "r38_clip_sweep", "async", "vulkan", "1x_640",
+                 ["--record-motion-clip", str(clip_dir / "sweep.hxmclip"), "--record-motion-clip-max-frames", "1200"] + r38_mme, False, 1),
+                ("r38_clip_var_speed", "r38_clip_var_speed", "async", "vulkan", "1x_640",
+                 ["--record-motion-clip", str(clip_dir / "var_speed.hxmclip"), "--record-motion-clip-max-frames", "1200"] + r38_mme, False, 1),
+            ],
+        ))
+
+    if "r38_step2_orbit" in want:
+        plan.append((
+            "r38_step2_orbit_640",
+            f"r38 Step 2 Catch-Up Motion (orbit, scorer ON, {n_blocks} blocks): r37 vs time-scaled r2 vs r{r38_new_rad}",
+            mirrored_schedule([
+                ("r38_s2o_r37", "async", "vulkan", "1x_640",
+                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
+                ("r38_s2o_ts_r2", "async", "vulkan", "1x_640",
+                 ["--vk-catchup-time-scale", "--vk-catchup-radius", "2", "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
+                (f"r38_s2o_ts_r{r38_new_rad}", "async", "vulkan", "1x_640",
+                 list(r38_new_motion_flags) + r38_mme, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step2_var" in want:
+        plan.append((
+            "r38_step2_var_640",
+            f"r38 Step 2 Catch-Up Motion (var_speed, scorer ON, {n_blocks} blocks): r37 vs time-scaled r2 vs r{r38_new_rad}",
+            mirrored_schedule([
+                ("r38_s2v_r37", "async", "vulkan", "1x_640",
+                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
+                ("r38_s2v_ts_r2", "async", "vulkan", "1x_640",
+                 ["--vk-catchup-time-scale", "--vk-catchup-radius", "2", "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
+                (f"r38_s2v_ts_r{r38_new_rad}", "async", "vulkan", "1x_640",
+                 list(r38_new_motion_flags) + r38_mme, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step3a_inline" in want:
+        plan.append((
+            "r38_step3a_inline_640",
+            f"r38 Step 3A Pure Vulkan GPU Step Dissection (KCD II, dx12 off, pb off, {n_blocks} blocks): Step2-CPU vs subs[1]-GPU vs inline-drawCmd-GPU",
+            mirrored_schedule([
+                ("r38_s3a_cpu_ts", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--no-vk-pace-before-capture", "--vk-contend-shed-flow", "--vk-shed-cpu-steps"] + list(r38_new_motion_flags) + r38_mme, False),
+                ("r38_s3a_gpu_sub1", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--no-vk-pace-before-capture", "--no-vk-contend-shed-flow", "--no-vk-inline-gpu-step"] + r38_mme, False),
+                ("r38_s3a_gpu_inline", "async", "vulkan", "1x_640",
+                 ["--vk-dx12-input", "off", "--no-vk-pace-before-capture", "--no-vk-contend-shed-flow", "--vk-inline-gpu-step"] + r38_mme, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step4_still" in want:
+        plan.append((
+            "r38_step4_draws_still_640",
+            f"r38 Step 4 Slow Draws (still, scorer OFF, --dx12-draw-timers, {n_blocks} blocks): Shipped Vulkan vs DX12 Overlap",
+            mirrored_schedule([
+                ("r38_s4s_vk_ship", "async", "vulkan", "1x_640", [], False),
+                ("r38_s4s_dx12", "async", "dx12", "1x_640", ["--dx12-draw-timers"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step4_orbit" in want:
+        plan.append((
+            "r38_step4_draws_orbit_640",
+            f"r38 Step 4 Slow Draws (orbit, scorer OFF, --dx12-draw-timers, {n_blocks} blocks): Shipped Vulkan vs DX12 Overlap",
+            mirrored_schedule([
+                ("r38_s4o_vk_ship", "async", "vulkan", "1x_640", [], False),
+                ("r38_s4o_dx12", "async", "dx12", "1x_640", ["--dx12-draw-timers"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step5_sync" in want:
+        plan.append((
+            "r38_step5_sync_384",
+            f"r38 Step 5 Fair Sync Comparison (1x_384, {n_blocks} blocks): Vulkan shipped vs Vulkan --vk-sync-overlap vs DX12 Sync",
+            mirrored_schedule([
+                ("r38_s5_vk_ship", "sync", "vulkan", "1x_384", ["--no-vk-sync-overlap"], False),
+                ("r38_s5_vk_ov", "sync", "vulkan", "1x_384", ["--vk-sync-overlap"], False),
+                ("r38_s5_dx12", "sync", "dx12", "1x_384", [], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step6_fw" in want:
+        plan.append((
+            "r38_step6_fw_640",
+            f"r38 Step 6 Live Framewarp Shedding Check (KCD II, {n_blocks} blocks): --no-vk-framewarp vs --vk-framewarp",
+            mirrored_schedule([
+                ("r38_s6_fw_off", "async", "vulkan", "1x_640", ["--no-vk-framewarp"], False),
+                ("r38_s6_fw_on", "async", "vulkan", "1x_640", ["--vk-framewarp"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step6_light" in want:
+        plan.append((
+            "r38_step6_light_640",
+            "r38 Step 6 Light-Load Shed Switch Check (60+ FPS, 2 blocks): shipped Vulkan",
+            mirrored_schedule([
+                ("r38_s6_light_vk", "async", "vulkan", "1x_640", [], False),
+            ], blocks=2),
+        ))
+
+    if "r38_step7a_motion" in want:
+        plan.append((
+            "r38_step7a_motion_640",
+            f"r38 Step 7a Final Motion Gate (var_speed, scorer ON, {n_blocks} blocks): r37 vs new catch-up",
+            mirrored_schedule([
+                ("r38_7a_r37", "async", "vulkan", "1x_640",
+                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
+                ("r38_7a_new", "async", "vulkan", "1x_640",
+                 list(r38_new_motion_flags) + r38_mme, False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step7b_orbit" in want:
+        plan.append((
+            "r38_step7b_orbit_640",
+            f"r38 Step 7b Final Async Orbit (scorer OFF, {n_blocks} blocks): vk_off vs shipped vs DX12 Overlap",
+            mirrored_schedule([
+                ("r38_7b_vk_off", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off"], False),
+                ("r38_7b_vk_ship", "async", "vulkan", "1x_640", [], False),
+                ("r38_7b_dx12", "async", "dx12", "1x_640", [], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step7c_still" in want:
+        plan.append((
+            "r38_step7c_still_640",
+            f"r38 Step 7c Final Async Still (trimmed {r38_7c_s}s arms, scorer OFF, {n_blocks} blocks): vk_off vs shipped vs DX12 Overlap",
+            mirrored_schedule([
+                ("r38_7c_vk_off", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off"], False),
+                ("r38_7c_vk_ship", "async", "vulkan", "1x_640", [], False),
+                ("r38_7c_dx12", "async", "dx12", "1x_640", [], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_step7d_sync" in want:
+        plan.append((
+            "r38_step7d_sync_384",
+            f"r38 Step 7d Final Sync 1x_384 ({n_blocks} blocks): shipped Vulkan vs DX12 Sync",
+            mirrored_schedule([
+                ("r38_7d_vk_ship", "sync", "vulkan", "1x_384", [], False),
+                ("r38_7d_dx12", "sync", "dx12", "1x_384", [], False),
+            ], blocks=n_blocks),
+        ))
+
     if "r36_kcd2_gap" in want:
         plan.append((
             "r36_kcd2_gap_640",
@@ -1495,7 +1665,7 @@ def run_arm(
     exp_dx12_auto_on = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_heavy_load) and not tier2_superseded_dx12
     exp_dx12_auto_off = (presentation == "vulkan") and (exp_dx12_in == "auto") and bool(expect_auto_off)
     exp_vk_pm = _flag_value(extra_args, "--vk-present-mode", "") if presentation == "vulkan" else ""
-    exp_sync_ov = ("--vk-sync-overlap" in extra_args) and (mode == "sync")
+    exp_sync_ov = ("--vk-sync-overlap" in extra_args) and (mode == "sync") and (float(row.get("game_fps") or 0.0) >= 35.0)
     exp_fills = ("--vk-framewarp" in extra_args) and (mode == "async") and not allow_zero_fills
 
     validity = dc.evaluate_run_validity(
@@ -1692,6 +1862,44 @@ def print_phase_summary(phase_id: str, desc: str, phase_rows: list[dict]) -> dic
             f"| {pk:<13} | {pw:<26} | {f'{sh}/{lt}/{bo}/{rp}':<24} | {sw}",
             flush=True,
         )
+        extras: list[str] = []
+        if s.get("mme_bad_pct") or s.get("mme_bad_moving_pct"):
+            ba = f"{s['mme_bad_pct']['med']:.2f}%" if s.get("mme_bad_pct") else "n/a"
+            bm = f"{s['mme_bad_moving_pct']['med']:.2f}%" if s.get("mme_bad_moving_pct") else "n/a"
+            bs_s = f"{s['mme_bad_still_pct']['med']:.2f}%" if s.get("mme_bad_still_pct") else "n/a"
+            gu = f"{s['mme_gave_up_pct']['med']:.2f}%" if s.get("mme_gave_up_pct") else "n/a"
+            extras.append(f"MME badAll={ba} badMov={bm} badStl={bs_s} gaveUp={gu}")
+        dx_rows = [r for r in by_group[g] if r.get("dx12_draw_gpu_p50_ms") is not None]
+        if dx_rows:
+            dw50 = statistics.median(r["dx12_draw_wait_p50_ms"] for r in dx_rows)
+            dw95 = statistics.median(r["dx12_draw_wait_p95_ms"] for r in dx_rows)
+            dg50 = statistics.median(r["dx12_draw_gpu_p50_ms"] for r in dx_rows)
+            dg95 = statistics.median(r["dx12_draw_gpu_p95_ms"] for r in dx_rows)
+            do10 = statistics.median(r["dx12_draw_over10_pct"] for r in dx_rows)
+            extras.append(f"DX12_DRAW wait={dw50:.2f}/{dw95:.2f}ms gpu={dg50:.2f}/{dg95:.2f}ms >10ms={do10:.2f}%")
+        vk_stg_rows = [r for r in by_group[g] if r.get("vk_stage_recon_over10_pct") is not None]
+        if vk_stg_rows:
+            vr50 = statistics.median(r["vk_stage_recon_p50_ms"] for r in vk_stg_rows)
+            vr95 = statistics.median(r["vk_stage_recon_p95_ms"] for r in vk_stg_rows)
+            vro10 = statistics.median(r["vk_stage_recon_over10_pct"] for r in vk_stg_rows)
+            vd50 = statistics.median(r["vk_stage_draw_p50_ms"] for r in vk_stg_rows)
+            vd95 = statistics.median(r["vk_stage_draw_p95_ms"] for r in vk_stg_rows)
+            extras.append(f"VK_DRAW draw={vd50:.2f}/{vd95:.2f}ms recon={vr50:.2f}/{vr95:.2f}ms >10ms={vro10:.2f}%")
+        ssb_rows = [r["sync_stage_breakdown"] for r in by_group[g] if isinstance(r.get("sync_stage_breakdown"), dict)]
+        if ssb_rows:
+            def _smed(k: str, pct: str) -> float:
+                vals = [d[k][pct] for d in ssb_rows if isinstance(d.get(k), dict) and d[k].get(pct) is not None]
+                return statistics.median(vals) if vals else 0.0
+            extras.append(
+                f"SYNC_STG(p50/p95 ms) cap={_smed('capture_ms','p50'):.1f}/{_smed('capture_ms','p95'):.1f} "
+                f"prx={_smed('proxy_ms','p50'):.1f}/{_smed('proxy_ms','p95'):.1f} "
+                f"npu={_smed('npu_ms','p50'):.1f}/{_smed('npu_ms','p95'):.1f} "
+                f"drw={_smed('draw_ms','p50'):.1f}/{_smed('draw_ms','p95'):.1f} "
+                f"prs={_smed('present_ms','p50'):.1f}/{_smed('present_ms','p95'):.1f} "
+                f"(pwait={_smed('present_wait_ms','p50'):.1f}/{_smed('present_wait_ms','p95'):.1f})"
+            )
+        if extras:
+            print(f"    -> {' | '.join(extras)}", flush=True)
     return summaries
 
 
@@ -1759,6 +1967,10 @@ def main() -> int:
                              "r37_step2_flow", "r37_step2_optA", "r37_step2_clair", "r37_step3_pickup",
                              "r37_step4_pace", "r37_step5_framewarp", "r37_step6_dx12_fov",
                              "r37_step7a_async", "r37_step7b_long", "r37_step7c_sync",
+                             "r38_record_clips", "r38_step2_motion", "r38_step2_orbit", "r38_step2_var",
+                             "r38_step3a_inline", "r38_step4_draws", "r38_step4_still", "r38_step4_orbit",
+                             "r38_step5_sync", "r38_step6_fw", "r38_step6_light",
+                             "r38_final", "r38_step7a_motion", "r38_step7b_orbit", "r38_step7c_still", "r38_step7d_sync",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
@@ -1775,6 +1987,14 @@ def main() -> int:
                     help="Interleaved paired blocks for r37_step4_pace (default: 4)")
     ap.add_argument("--r37-7b-blocks", type=int, default=6,
                     help="Interleaved paired blocks for r37_step7b_long (default: 6)")
+    ap.add_argument("--r38-7c-seconds", type=int, default=60,
+                    help="Measured seconds per arm for r38_step7c_still (trimmed default: 60s)")
+    ap.add_argument("--r38-clip-seconds", type=int, default=20,
+                    help="Recording seconds per clip for r38_record_clips (default: 20s)")
+    ap.add_argument("--r38-catchup-radius", type=int, default=4,
+                    help="Catch-up radius for r38 Step 2 / Step 7a candidate arm (2, 4, or 6; default: 4)")
+    ap.add_argument("--r38-catchup-scale-max", type=float, default=2.5,
+                    help="Upper clamp on catch-up time-scale ratio for r38 Step 2 / Step 7a (default: 2.5)")
     ap.add_argument("--camera-macro", choices=["off", "orbit", "sweep", "var_speed"], default="off",
                     help="Foreground-guarded rotating idle-camera macro during each arm (default: off)")
     ap.add_argument("--camera-macro-dx", type=int, default=6,
@@ -1827,7 +2047,26 @@ def main() -> int:
             return args.long_arm_seconds
         if pid in ("r37_step4_pace_640", "r37_step7b_long_640"):
             return args.r37_long_seconds
+        if pid == "r38_step7c_still_640":
+            return args.r38_7c_seconds
+        if pid == "r38_record_clips_640":
+            return args.r38_clip_seconds
         return args.seconds
+
+    def _arm_camera_cfg(pid: str, grp: str) -> cm.CameraMacroConfig:
+        if pid == "r38_record_clips_640":
+            m = "var_speed" if "var_speed" in grp else ("sweep" if "sweep" in grp else "orbit")
+            return cm.CameraMacroConfig(mode=m, dx=args.camera_macro_dx, hz=args.camera_macro_hz,
+                                        sweep_half_s=args.camera_macro_sweep_half_s)
+        if args.camera_macro != "off":
+            return cam_cfg
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640"):
+            return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
+                                        sweep_half_s=args.camera_macro_sweep_half_s)
+        if pid in ("r38_step2_var_640", "r38_step7a_motion_640"):
+            return cm.CameraMacroConfig(mode="var_speed", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
+                                        sweep_half_s=args.camera_macro_sweep_half_s)
+        return cam_cfg
 
     if args.dry_run:
         total_arms = sum(len(arms) for _, _, arms in plan)
@@ -1908,21 +2147,39 @@ def main() -> int:
                 pass
             phase_rows: list[dict] = []
             phase_arm_s = _phase_arm_seconds(pid)
+            if pid == "r38_record_clips_640":
+                (args.out_dir / "clips").mkdir(parents=True, exist_ok=True)
             for tag, grp, mode, pres, preset, extra, exp_fov, blk in sched:
+                arm_cam = _arm_camera_cfg(pid, grp)
                 row = run_arm(
                     overlay_exe, env, sampler, args.out_dir, hwnd,
                     tag, grp, mode, pres, preset, extra,
                     phase_arm_s, args.warmup_seconds, exp_fov,
                     block_idx=blk, use_presentmon=use_pm, trace_lifecycle=args.trace_lifecycle,
-                    expect_heavy_load=not args.light_load,
+                    expect_heavy_load=(not args.light_load and pid != "r38_step6_light_640"),
                     expect_auto_off=args.expect_auto_off,
-                    allow_zero_fills=(pid == "r37_step5_framewarp_640"),
-                    camera_macro_cfg=cam_cfg,
+                    allow_zero_fills=(pid in ("r37_step5_framewarp_640", "r38_step6_fw_640")),
+                    camera_macro_cfg=arm_cam,
                 )
                 row["phase"] = pid
                 row["git_commit"] = git_info["commit"]
                 phase_rows.append(row)
                 all_arms.append(row)
+            if pid == "r38_record_clips_640":
+                replay_exe = ROOT / "results" / "tests" / "motion_replay" / "motion_replay.exe"
+                if not replay_exe.is_file():
+                    replay_exe.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run([
+                        str(ruo.COMPILER), "-std=c++17", "-O2", "-static",
+                        "-march=armv8.6-a+fp16+dotprod+i8mm", "-Inative",
+                        "tests/motion_replay.cpp", "-o", str(replay_exe),
+                    ], cwd=ROOT, check=True, timeout=120)
+                clip_dir = args.out_dir / "clips"
+                for cname in ("orbit.hxmclip", "sweep.hxmclip", "var_speed.hxmclip"):
+                    cp = clip_dir / cname
+                    if cp.is_file():
+                        print(f"\n  === Offline Motion Replay [{cname}] ===", flush=True)
+                        subprocess.run([str(replay_exe), str(cp)], cwd=ROOT, check=False)
             all_summaries[pid] = print_phase_summary(pid, desc, phase_rows)
             by_grp: dict[str, list[dict]] = {}
             for pr in phase_rows:

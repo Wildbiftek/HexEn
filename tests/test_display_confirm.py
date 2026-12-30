@@ -791,6 +791,37 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertAlmostEqual(srow["sync_stage_breakdown"]["present_ms"]["p95"], 21.8, places=2)
         self.assertAlmostEqual(srow["sync_stage_breakdown"]["npu_ms"]["p50"], 9.1, places=2)
 
+    def test_r38_benchmark_phases_and_trimmed_7c(self):
+        import types
+        from scripts import bench_r32_live_ac as br
+
+        args = types.SimpleNamespace(
+            phases=["r38_record_clips", "r38_step2_motion", "r38_step3a_inline",
+                    "r38_step4_draws", "r38_step5_sync", "r38_step6_fw", "r38_step6_light", "r38_final"],
+            blocks=6, long_blocks=4, r37_long_seconds=90, r37_step4_blocks=4, r37_7b_blocks=6,
+            r38_7c_seconds=60, r38_clip_seconds=20, r38_catchup_radius=4, r38_catchup_scale_max=2.5,
+            eval_motion_match=8, out_dir=Path("results/probes/test_r38"),
+            vk_dx12_input_arm="on", dx12_readback="copy", include_direct=False, step5_preset="2x_320_384",
+        )
+        plan = br.build_plan(args)
+        pids = {pid: desc for pid, desc, _ in plan}
+        for want in (
+            "r38_record_clips_640", "r38_step2_orbit_640", "r38_step2_var_640",
+            "r38_step3a_inline_640", "r38_step4_draws_still_640", "r38_step4_draws_orbit_640",
+            "r38_step5_sync_384", "r38_step6_fw_640", "r38_step6_light_640",
+            "r38_step7a_motion_640", "r38_step7b_orbit_640", "r38_step7c_still_640", "r38_step7d_sync_384",
+        ):
+            self.assertIn(want, pids, f"Missing r38 phase {want}")
+        self.assertIn("60s arms", pids["r38_step7c_still_640"])
+        # Confirm Step 4 & 7b/7c run with scorer OFF (no --eval-motion-match) while Step 2/3A/7a have scorer ON.
+        by_id = {pid: sched for pid, _, sched in plan}
+        for pid in ("r38_step4_draws_still_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_step7c_still_640"):
+            for arm in by_id[pid]:
+                self.assertNotIn("--eval-motion-match", arm[5], f"{pid} must run scorer OFF")
+        for pid in ("r38_step2_orbit_640", "r38_step2_var_640", "r38_step7a_motion_640"):
+            for arm in by_id[pid]:
+                self.assertIn("--eval-motion-match", arm[5], f"{pid} must run scorer ON")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,8 +32,8 @@
   ────────────────────────────────────────────────────────────────────────────────
    BG ORYON FLOW    [UE5  ] ████████████  -21.5% PAN ERR | 0 GPU SUBMITS | 0/7 REG
    BG ORYON FLOW    [KCD2 ] ████████████  -9.5%  PAN ERR | 0.10ms CALLER | 0/32 REG
-   DX12 > TIER-2    [KCD2 ] ████████████  99.3% DX12 ON  | -47.1ms AGE95 | 7/7 PASS
-   DX12 > TIER-2    [UE5  ] ████████████  2.38ms PICKUP  | -68.2ms AGE95 | 7/7 PASS
+   DX12 > TIER-2    [KCD2 ] ████████████  99.3% DX12 ON  | -47.1ms AGE95 | 7/7 (30s 7a)*
+   DX12 > TIER-2    [UE5  ] ████████████  2.38ms PICKUP  | -68.2ms AGE95 | 7/7 (7a & 7b)
    FW POWER SHED    [KCD2 ] ████████████  +7.31 GAME FPS | -54.2ms cAge  | FIXED
   ────────────────────────────────────────────────────────────────────────────────
    Auto -> DX12 Overlap (default) | Vulkan: shed-cpu-steps + dx12>T2 + pace auto
@@ -44,19 +44,21 @@
 In **r37 · Downforce**, we ran **228 live AC arms** (`228/228 VALID`, `0` Vulkan faults, `0` DX12 timeouts, `0` backoffs on frozen commit `e9c8c69`) with PresentMon display confirmation and a rotating camera rig across **CryEngine** (*Kingdom Come: Deliverance II*) and **Unreal Engine 5** (*Clair Obscur: Expedition 33*), kept **`Auto → DX12 Overlap`** as the Windows default (**Pure Vulkan `--vk-dx12-input off`** one flag away), and recovered full panning motion quality with zero GPU preemption tax:
 
 - **Background-Thread Oryon Optical Flow (`--vk-shed-cpu-steps`, Default ON):**
-  Live GPU dissection proved even a single `0.20 ms` GPU flow-step submit on
-  saturated Adreno Node-0 cost *KCD II* `−6.48` game FPS. `AsyncCpuStepWorker`
+  Live GPU dissection proved running the `0.20 ms` GPU flow-step as a 2nd
+  `VkSubmitInfo2` batch (`subs[1]`) with `stepDoneSem` on saturated Adreno
+  Node-0 cost *KCD II* `−6.48` game FPS. `AsyncCpuStepWorker`
   now runs 3-level SAD optical flow completely off the main thread (`~0.10 ms`
   NEON extract on the caller + post-present early kick) and feeds `16 KB`
   host-coherent SSBO vectors directly into Adreno's `flowCatchupPipe` with **0
-  extra GPU submits** — cutting moving-tile panning error **`−21.48%`** in
+  extra GPU batches** — cutting moving-tile panning error **`−21.48%`** in
   *Clair Obscur* (`0/7` primary regressions) and **`−9.48%`** in *KCD II*
   (`0/32` regressions; `--no-vk-shed-cpu-steps` opt-out).
 - **DX12 Node-1 Compute Ahead of Tier-2 (`--vk-dx12-input auto`, `0` Backoffs):**
   Healthy DX12 compute now stays preferred over Tier-2 single-submit even above
   42 FPS (with post-shedding backoff retuned to `30%`), locking **`98.7–99.8%`
   DX12 active** with **`0` backoffs** in both engines: **7/7 + 3/3 picture PASS**
-  on *KCD II* `7a` (`+2.03` fresh/s, `−47.1 ms` age95, `11.7 ms` pickup) and
+  on *KCD II* **30 s `7a`** (`+2.03` fresh/s, `−47.1 ms` age95, `11.7 ms` pickup;
+  *90 s `7b` failed 2 of 7: `dispFPS −1.47`, `J/disp +0.043`*) and
   **7/7 PASS** on *Clair Obscur* `7a` & `7b` (`+6.83` fresh/s, `−68.2 ms`
   age95, `2.38 ms` pickup, beating DX12 Overlap on `fresh/s`, `age95`, `cAge95`,
   `gap95`, and `gpu_w` while DX12 wins `game_fps`).
