@@ -565,6 +565,18 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertFalse(comp_ok["picture_regressed"])
         self.assertTrue(comp_ok["all_primary_passed"])
 
+        # r38 Step 1.2 reversal blind-spot gate: even if mme_bad_moving_pct improves,
+        # overall mme_bad_pct regressing MUST fail the picture gate!
+        base_rev = [dict(r, mme_bad_pct=5.0 + 0.05 * (i % 2), mme_bad_moving_pct=15.0 + 0.1 * (i % 2)) for i, r in enumerate(base_rows)]
+        cand_rev = [dict(r, mme_bad_pct=7.2 + 0.05 * (i % 2), mme_bad_moving_pct=11.0 + 0.1 * (i % 2)) for i, r in enumerate(cand_rows)]
+        comp_rev = bs.paired_comparison(base_rev, cand_rev, mode="async")
+        self.assertEqual(comp_rev["metrics"]["mme_bad_moving_pct"]["verdict"], "IMPROVED")
+        self.assertEqual(comp_rev["metrics"]["mme_bad_pct"]["verdict"], "REGRESSED")
+        self.assertEqual(comp_rev["picture_overall_verdict"], "REGRESSED")
+        self.assertTrue(comp_rev["picture_regressed"])
+        self.assertFalse(comp_rev["all_primary_passed"])
+        self.assertIn("mme_bad_pct REGRESSED", bs.format_comparison_table("base", "cand", comp_rev))
+
         # 2. Extract r37 flow shedding, draw stage summary, motion_match_eval & 6-stage pickup breakdown
         sess = {
             "overall": {
@@ -663,6 +675,26 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertEqual(sum(sweep_seq[:60]), 360)
         self.assertEqual(sum(sweep_seq[60:]), -360)
         self.assertEqual(sum(sweep_seq), 0)
+
+        # var_speed mode: purely tick-indexed deterministic, smooth ~0.4x..1.6x speeds,
+        # short stops (0s), direction reversals, and exact zero net drift per 8 s cycle.
+        vs_seq = [cm.step_dx("var_speed", i, 10, 60.0) for i in range(480)]
+        vs_seq_2 = [cm.step_dx("var_speed", i, 10, 60.0) for i in range(480, 960)]
+        self.assertEqual(vs_seq, vs_seq_2)
+        self.assertEqual(sum(vs_seq), 0)
+        # Forward ramp [0..168): starts ~4 (0.4x), peaks ~16 (1.6x), positive throughout.
+        fwd = vs_seq[:168]
+        self.assertGreaterEqual(min(fwd), 3)
+        self.assertLessEqual(min(fwd), 5)
+        self.assertGreaterEqual(max(fwd), 15)
+        self.assertLessEqual(max(fwd), 17)
+        # Stop #1 [168..240) and Stop #2 [408..480) are pure zeros.
+        self.assertTrue(all(d == 0 for d in vs_seq[168:240]))
+        self.assertTrue(all(d == 0 for d in vs_seq[408:480]))
+        # Reverse ramp [240..408): negative mirror (-16..-4).
+        rev = vs_seq[240:408]
+        self.assertLessEqual(max(rev), -3)
+        self.assertLessEqual(min(rev), -15)
 
         # Foreground guard: never sends when another window is focused; sends cleanly when focused.
         sent: list[int] = []

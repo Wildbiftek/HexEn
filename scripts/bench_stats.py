@@ -88,6 +88,7 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "dx12_wait_max_ms": False,
     "present_wait_p95_ms": False,
     "acquire_p95_ms": False,
+    "mme_bad_pct": False,
     "mme_bad_moving_pct": False,
     "mme_bad_still_pct": False,
     "mme_gave_up_pct": False,
@@ -107,7 +108,9 @@ ALLOWED_LOSS_SPEC: dict[str, tuple[str, float]] = {
     "joules_per_fresh": ("pct", 0.03),
     "confirmed_displayed_fps": ("pct", 0.03),
     "fresh_s": ("pct", 0.03),
-    # r37 picture-matching gate: >1.0 percentage point worsening on moving tiles is REGRESSED.
+    # r37/r38 picture-matching gate: gate on BOTH overall bad % (fixes reversal blind spot)
+    # and bad-moving %. >0.5 pp overall or >1.0 pp moving worsening is REGRESSED.
+    "mme_bad_pct": ("abs", 0.5),
     "mme_bad_moving_pct": ("abs", 1.0),
     "mme_bad_still_pct": ("abs", 0.5),
     "mme_gave_up_pct": ("abs", 1.0),
@@ -419,12 +422,19 @@ def paired_comparison(
             primary_measured += 1
             if entry["passed"]:
                 primary_passed += 1
-    pic_entry = per_metric.get("mme_bad_moving_pct")
+    pic_mov_entry = per_metric.get("mme_bad_moving_pct")
+    pic_all_entry = per_metric.get("mme_bad_pct")
     picture_verdict: str | None = None
+    picture_overall_verdict: str | None = None
     picture_regressed = False
-    if isinstance(pic_entry, dict) and pic_entry.get("n_pairs", 0) >= 2:
-        picture_verdict = str(pic_entry["verdict"])
-        picture_regressed = (picture_verdict == "REGRESSED")
+    if isinstance(pic_mov_entry, dict) and pic_mov_entry.get("n_pairs", 0) >= 2:
+        picture_verdict = str(pic_mov_entry["verdict"])
+        if picture_verdict == "REGRESSED":
+            picture_regressed = True
+    if isinstance(pic_all_entry, dict) and pic_all_entry.get("n_pairs", 0) >= 2:
+        picture_overall_verdict = str(pic_all_entry["verdict"])
+        if picture_overall_verdict == "REGRESSED":
+            picture_regressed = True
     all_primary_ok = (primary_measured > 0 and primary_passed == primary_measured) and not picture_regressed
     return {
         "mode": mode,
@@ -435,6 +445,7 @@ def paired_comparison(
         "regressions": regressions,
         "inconclusive": inconclusive,
         "picture_verdict": picture_verdict,
+        "picture_overall_verdict": picture_overall_verdict,
         "picture_regressed": picture_regressed,
         "all_primary_passed": all_primary_ok,
     }
@@ -468,10 +479,14 @@ def format_comparison_table(
     if comp.get("inconclusive"):
         lines.append("INCONCLUSIVE (NOT A PASS): " + ", ".join(comp["inconclusive"]))
     if comp.get("picture_regressed"):
-        pm = comp["metrics"].get("mme_bad_moving_pct") or {}
-        lines.append(
-            f"PICTURE TRADE (DOES NOT PASS ON ITS OWN): mme_bad_moving_pct REGRESSED "
-            f"{pm.get('diff_mean', 0.0):+.2f}% [{pm.get('ci95_low', 0.0):+.2f}, {pm.get('ci95_high', 0.0):+.2f}]"
-        )
+        parts: list[str] = []
+        for pk in ("mme_bad_pct", "mme_bad_moving_pct"):
+            pm = comp["metrics"].get(pk) or {}
+            if pm.get("verdict") == "REGRESSED":
+                parts.append(
+                    f"{pk} REGRESSED {pm.get('diff_mean', 0.0):+.2f}% "
+                    f"[{pm.get('ci95_low', 0.0):+.2f}, {pm.get('ci95_high', 0.0):+.2f}]"
+                )
+        lines.append("PICTURE TRADE (DOES NOT PASS ON ITS OWN): " + "; ".join(parts))
     lines.append(f"PRIMARY GATE: {'PASS' if comp.get('all_primary_passed') else 'FAIL / INCONCLUSIVE'}")
     return "\n".join(lines)

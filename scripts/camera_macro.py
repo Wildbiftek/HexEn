@@ -5,11 +5,13 @@ Generates smooth, repeatable relative horizontal camera rotation via Win32 SendI
 target game HWND is the active foreground window.
 
 Modes:
-  off    Disabled (no input sent).
-  orbit  Continuous constant-speed 360-degree horizontal camera rotation (+dx per tick).
-  sweep  Symmetric back-and-forth horizontal sweep (+dx for sweep_half_s, -dx for
-         sweep_half_s), maintaining zero net heading drift across arms while exercising
-         both steady panning and direction reversals.
+  off        Disabled (no input sent).
+  orbit      Continuous constant-speed 360-degree horizontal camera rotation (+dx per tick).
+  sweep      Symmetric back-and-forth horizontal sweep (+dx for sweep_half_s, -dx for
+             sweep_half_s), maintaining zero net heading drift across arms while exercising
+             both steady panning and direction reversals.
+  var_speed  Deterministic tick-driven variable-speed sweep (smooth 0.4x..1.6x ramps,
+             direction reversals, and short stops; exact zero net drift per 8 s cycle).
 
 Standalone preview (5 s dry test inside an open game):
   python scripts/camera_macro.py --title "Kingdom Come" --mode orbit --dx 6 --hz 60 --seconds 5
@@ -20,6 +22,7 @@ import argparse
 import ctypes as ct
 import ctypes.wintypes as wt
 from dataclasses import dataclass
+import math
 import sys
 import threading
 import time
@@ -77,23 +80,55 @@ class INPUT(ct.Structure):
 
 @dataclass(frozen=True)
 class CameraMacroConfig:
-    mode: str = "off"          # "off" | "orbit" | "sweep"
+    mode: str = "off"          # "off" | "orbit" | "sweep" | "var_speed"
     dx: int = 6                # relative mouse pixels per tick (horizontal yaw)
     hz: float = 60.0           # tick frequency in Hz
     sweep_half_s: float = 2.5  # seconds per half-cycle in "sweep" mode
     require_foreground: bool = True
 
     def active(self) -> bool:
-        return self.mode in ("orbit", "sweep") and self.dx != 0 and self.hz > 0.0
+        return self.mode in ("orbit", "sweep", "var_speed") and self.dx != 0 and self.hz > 0.0
+
+
+def _var_speed_cum_units(pos_in_cycle: int, n_cycle: int) -> float:
+    """Exact closed-form cumulative speed integral within one 8 s var_speed cycle.
+
+    Schedule (exact zero net drift per cycle):
+      [0.00, 0.35): forward smooth ramp 0.4x -> 1.6x -> 0.4x
+      [0.35, 0.50): short stop (0.0x)
+      [0.50, 0.85): reverse smooth ramp -0.4x -> -1.6x -> -0.4x
+      [0.85, 1.00): short stop (0.0x)
+    """
+    p1 = max(4, int(round(0.35 * n_cycle)))
+    p2 = max(p1 + 2, int(round(0.50 * n_cycle)))
+    p3 = min(n_cycle, p2 + p1)
+    t = max(0, min(n_cycle, int(pos_in_cycle)))
+
+    def ramp_integral(k: int, span: int) -> float:
+        return float(k) - 0.6 * (float(span) / (2.0 * math.pi)) * math.sin(2.0 * math.pi * float(k) / float(span))
+
+    if t <= p1:
+        return ramp_integral(t, p1)
+    if t <= p2:
+        return float(p1)
+    if t <= p3:
+        return float(p1) - ramp_integral(t - p2, p1)
+    return 0.0
 
 
 def step_dx(mode: str, tick_idx: int, dx: int, hz: float, sweep_half_s: float = 2.5) -> int:
-    """Compute signed relative horizontal mouse delta for tick `tick_idx`."""
+    """Compute signed relative horizontal mouse delta purely from `tick_idx`."""
     if mode == "orbit":
         return int(dx)
     if mode == "sweep":
         half_ticks = max(1, int(round(max(1.0, float(hz)) * max(0.25, float(sweep_half_s)))))
         return int(dx) if ((tick_idx // half_ticks) % 2 == 0) else -int(dx)
+    if mode == "var_speed":
+        n_cycle = max(16, int(round(max(1.0, float(hz)) * 8.0)))
+        m = int(tick_idx) % n_cycle
+        c0 = _var_speed_cum_units(m, n_cycle) * float(dx)
+        c1 = _var_speed_cum_units(m + 1, n_cycle) * float(dx)
+        return int(round(c1) - round(c0))
     return 0
 
 
@@ -247,8 +282,8 @@ def _find_window(needle: str) -> tuple[int, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--title", required=True, help="Game window title substring (e.g. 'Kingdom Come' or 'Clair Obscur')")
-    ap.add_argument("--mode", choices=["orbit", "sweep"], default="orbit",
-                    help="Camera rotation pattern: orbit (steady 360 deg) or sweep (back-and-forth)")
+    ap.add_argument("--mode", choices=["orbit", "sweep", "var_speed"], default="orbit",
+                    help="Camera rotation pattern: orbit (steady 360 deg), sweep (back-and-forth), or var_speed (0.4x..1.6x + stops)")
     ap.add_argument("--dx", type=int, default=6, help="Relative mouse pixels per tick (default: 6)")
     ap.add_argument("--hz", type=float, default=60.0, help="Macro tick rate in Hz (default: 60)")
     ap.add_argument("--sweep-half-s", type=float, default=2.5, help="Half-cycle seconds for sweep mode (default: 2.5)")

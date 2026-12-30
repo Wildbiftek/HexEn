@@ -44,6 +44,7 @@
 #include "vk_recovery.hpp"
 #include "npu_recovery.hpp"
 #include "motion_match_eval.hpp"
+#include "motion_clip.hpp"
 #include "partition_abort.hpp"
 #include "sync_cadence.hpp"
 #include "sync_overlap.hpp"
@@ -3247,6 +3248,8 @@ struct OverlayState {
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
+    std::string record_motion_clip_path;            // r38 Step 1: Opt-in local proxy clip recorder (empty=off, git-ignored results/ only)
+    uint32_t record_motion_clip_max_frames = 900;   // Cap ~20 s @ 45 FPS (~1.2 GB local)
     std::atomic<bool> vk_high_priority_active{false};
     std::atomic<bool> legacy_bright{false};   // Continuous bounded-brightening WP + text-only HUD Guard on by default (--legacy-bright to opt out)
     std::atomic<bool> legacy_bright_explicit{false}; // True only when --legacy-bright was explicitly passed (also restores 0.005 deadband & legacy HUD)
@@ -5428,6 +5431,32 @@ struct DisplayAlignment {
     hexen::flow_steps::AsyncCpuStepWorker cpu_step_worker;
     hexen::flow_steps::ChainField active_chain;
     hexen::motion_match_eval::Evaluator match_eval;
+    hexen::motion_clip::ClipWriter clip_writer;
+    uint64_t clip_last_proxy_seq = 0;
+
+    void record_clip_proxy_rgba16f(const std::string& path, uint32_t max_frames,
+                                   const void* rgba16f, size_t pitch, int gw, int gh,
+                                   uint64_t seq, double stamp_ms, bool is_cut) {
+        if (path.empty() || !rgba16f || gw < 8 || gh < 8 || seq <= clip_last_proxy_seq) return;
+        if (!clip_writer.is_open()) {
+            if (!clip_writer.open(path, uint32_t(gw), uint32_t(gh), max_frames)) return;
+        }
+        if (clip_writer.full() || clip_writer.grid_w() != uint32_t(gw) || clip_writer.grid_h() != uint32_t(gh)) return;
+        std::vector<uint16_t> rgb16(size_t(gw) * size_t(gh) * 3u);
+        const auto* base = static_cast<const uint8_t*>(rgba16f);
+        for (int y = 0; y < gh; ++y) {
+            const auto* src = reinterpret_cast<const uint16_t*>(base + size_t(y) * pitch);
+            uint16_t* dst = rgb16.data() + size_t(y) * size_t(gw) * 3u;
+            for (int x = 0; x < gw; ++x) {
+                dst[x * 3 + 0] = src[x * 4 + 0];
+                dst[x * 3 + 1] = src[x * 4 + 1];
+                dst[x * 3 + 2] = src[x * 4 + 2];
+            }
+        }
+        if (clip_writer.write_proxy_fp16(seq, stamp_ms, rgb16.data(), uint32_t(gw), uint32_t(gh), is_cut)) {
+            clip_last_proxy_seq = seq;
+        }
+    }
 
     void drain_async_cpu_steps(AsyncVk* vk_ptr) {
         cpu_step_worker.drain_into_cb(
@@ -13974,6 +14003,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     gpu->on_vk_step_frame = [&st, &pipe, vk_raw = vk.get()](int slot_idx, const void* grid2_rgba16f,
                                                                                          size_t pitch, int gw, int gh,
                                                                                          uint64_t seq, double stamp_ms) {
+                                                        if (!st.record_motion_clip_path.empty()) {
+                                                            pipe.alignment.record_clip_proxy_rgba16f(
+                                                                st.record_motion_clip_path,
+                                                                st.record_motion_clip_max_frames,
+                                                                grid2_rgba16f, pitch, gw, gh, seq, stamp_ms, false);
+                                                        }
                                                         const auto m = static_cast<hexen::flow_steps::Mode>(
                                                             st.flow_steps_mode.load(std::memory_order_relaxed));
                                                         if (m == hexen::flow_steps::Mode::Off) return;
@@ -15201,6 +15236,29 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             e_mme.grid_w(), e_mme.grid_h(), aligned,
                                             gpu->last - cur_eff->capture_ms,
                                             (gpu->vk && !st.hybrid_check) ? gpu->vk : nullptr);
+                                    }
+                                    if (!st.record_motion_clip_path.empty() && pipe.alignment.clip_writer.is_open() && gpu->vk) {
+                                        hexen::motion_clip::DrawMeta dm{};
+                                        dm.draw_seq = gpu->vk_capture_seq + 1u;
+                                        dm.aligned_seq = gpu->vk_last_polled_seq;
+                                        dm.corr_seq = 0;
+                                        dm.draw_ms = now_ms();
+                                        dm.aligned_ms = gpu->last;
+                                        dm.corr_ms = cur_eff->capture_ms;
+                                        if (const auto* ls = pipe.alignment.step_chain.latest_step()) {
+                                            dm.step_from_seq = ls->from_frame;
+                                            dm.step_to_seq = ls->to_frame;
+                                            dm.step_from_ms = ls->from_ms;
+                                            dm.step_to_ms = ls->to_ms;
+                                        }
+                                        dm.cpu_dx = float(aligned.dx) + aligned.sub_dx;
+                                        dm.cpu_dy = float(aligned.dy) + aligned.sub_dy;
+                                        dm.catchup_steps = (aligned.accept && !aligned.ambient_only && gpu->vk->flow_catchup_available() && dm.draw_seq > dm.aligned_seq)
+                                            ? int32_t(std::min<uint64_t>(2u, dm.draw_seq - dm.aligned_seq)) : 0;
+                                        dm.flags = (aligned.accept ? 1u : 0u) |
+                                                   (aligned.ambient_only ? 2u : 0u) |
+                                                   (gpu->vk->flow_steps_suspended() ? 8u : 0u);
+                                        pipe.alignment.clip_writer.write_draw(dm);
                                     }
                                     gpu->generated=aligned.predicted;
                                     gpu->predicted_at=aligned.predicted?gpu->last:0;
@@ -25802,6 +25860,8 @@ int wmain(int argc, wchar_t** argv) {
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
+    std::string record_motion_clip_path;
+    uint32_t record_motion_clip_max_frames = 900;
     bool vk_sync_ion_lift = false;
 #ifdef _WIN32
     hexen::vk_input::Mode vk_dx12_input_mode = hexen::vk_input::Mode::Auto; // Windows Vulkan default (opt-out: --vk-dx12-input off)
@@ -26215,6 +26275,12 @@ int wmain(int argc, wchar_t** argv) {
                 }
             }
             else if (arg == L"--no-eval-motion-match") eval_motion_match_stride = 0;
+            else if (arg == L"--record-motion-clip" || arg.rfind(L"--record-motion-clip=", 0) == 0) {
+                record_motion_clip_path = utf8_from_wide(arg == L"--record-motion-clip" ? need() : std::wstring(arg.substr(21)));
+            }
+            else if (arg == L"--record-motion-clip-max-frames" || arg.rfind(L"--record-motion-clip-max-frames=", 0) == 0) {
+                record_motion_clip_max_frames = uint32_t(std::clamp(std::stoi(arg == L"--record-motion-clip-max-frames" ? need() : std::wstring(arg.substr(32))), 30, 5000));
+            }
             else if (arg == L"--vk-pace-before-capture" || arg.rfind(L"--vk-pace-before-capture=", 0) == 0) {
                 if (arg.rfind(L"--vk-pace-before-capture=", 0) == 0) {
                     const std::string v = to_lower_ascii(utf8_from_wide(std::wstring(arg.substr(25))));
@@ -27346,6 +27412,8 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);
         st.eval_motion_match_stride.store(eval_motion_match_stride);
+        st.record_motion_clip_path = record_motion_clip_path;
+        st.record_motion_clip_max_frames = record_motion_clip_max_frames;
         st.vk_sync_ion_lift.store(vk_sync_ion_lift);
         st.vk_dx12_input_mode.store(int(vk_dx12_input_mode));
         st.vk_dx12_readback.store(int(vk_dx12_readback));

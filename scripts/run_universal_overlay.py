@@ -925,6 +925,10 @@ def main() -> int:
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
                     help="Opt-in sampled final-field alignment match scorer every N frames (default: off; bare flag = 8)")
+    ap.add_argument("--record-motion-clip", type=str, default=None,
+                    help="Opt-in local .hxmclip compact proxy frame recorder for offline replay (keep under git-ignored results/)")
+    ap.add_argument("--record-motion-clip-max-frames", type=int, default=None,
+                    help="Maximum proxy frames to write when --record-motion-clip is set (default: 900)")
     ap.add_argument("--vk-sync-ion-lift", action=argparse.BooleanOptionalAction, default=None,
                     help="Opt-in Zero-Copy GPU->Hexagon ION lift inside Vulkan 1.4 Matched Sync (default: off)")
     ap.add_argument("--auto-vk-sync", action=argparse.BooleanOptionalAction, default=None,
@@ -1445,6 +1449,10 @@ def main() -> int:
         cmd.extend(["--vk-shed-hold-ms", f"{args.vk_shed_hold_ms:.1f}"])
     if args.eval_motion_match is not None and args.eval_motion_match > 0:
         cmd.extend(["--eval-motion-match", str(args.eval_motion_match)])
+    if args.record_motion_clip:
+        cmd.extend(["--record-motion-clip", str(args.record_motion_clip)])
+    if args.record_motion_clip_max_frames is not None and args.record_motion_clip_max_frames > 0:
+        cmd.extend(["--record-motion-clip-max-frames", str(args.record_motion_clip_max_frames)])
     if args.vk_sync_ion_lift is not None:
         cmd.append("--vk-sync-ion-lift" if args.vk_sync_ion_lift else "--no-vk-sync-ion-lift")
     if args.auto_vk_sync is not None:

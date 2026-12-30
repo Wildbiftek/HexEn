@@ -1501,7 +1501,8 @@ def run_arm(
     mme_str = ""
     if row.get("mme_enabled") and row.get("mme_bad_moving_pct") is not None:
         mme_str = (
-            f" | mme_mov={row['mme_bad_moving_pct']:.1f}% stl={_fmt(row.get('mme_bad_still_pct'), '.1f', '%')} "
+            f" | mme_all={_fmt(row.get('mme_bad_pct'), '.1f', '%')} "
+            f"mov={row['mme_bad_moving_pct']:.1f}% stl={_fmt(row.get('mme_bad_still_pct'), '.1f', '%')} "
             f"gu={_fmt(row.get('mme_gave_up_pct'), '.1f', '%')}"
         )
     print(
@@ -1567,6 +1568,7 @@ def summarize_group(rows: list[dict]) -> dict:
         "vk_stage_flow_p95_ms": med_spread("vk_stage_flow_p95_ms"),
         "vk_stage_recon_p95_ms": med_spread("vk_stage_recon_p95_ms"),
         "vk_stage_recon_over10_pct": med_spread("vk_stage_recon_over10_pct"),
+        "mme_bad_pct": med_spread("mme_bad_pct"),
         "mme_bad_moving_pct": med_spread("mme_bad_moving_pct"),
         "mme_bad_still_pct": med_spread("mme_bad_still_pct"),
         "mme_gave_up_pct": med_spread("mme_gave_up_pct"),
@@ -1712,7 +1714,7 @@ def main() -> int:
                     help="Interleaved paired blocks for r37_step4_pace (default: 4)")
     ap.add_argument("--r37-7b-blocks", type=int, default=6,
                     help="Interleaved paired blocks for r37_step7b_long (default: 6)")
-    ap.add_argument("--camera-macro", choices=["off", "orbit", "sweep"], default="off",
+    ap.add_argument("--camera-macro", choices=["off", "orbit", "sweep", "var_speed"], default="off",
                     help="Foreground-guarded rotating idle-camera macro during each arm (default: off)")
     ap.add_argument("--camera-macro-dx", type=int, default=6,
                     help="Relative horizontal mouse pixels per macro tick (default: 6)")
