@@ -1,6 +1,6 @@
 # HexEn Vulkan 1.4 Apex Console Backend (Adreno X2-90 / Snapdragon X2)
 
-> **Status:** Built directly into both shipping overlay binaries (`universal_hexagon_overlay.exe` and `HexEn.exe`, dynamically loading `vulkan-1.dll` via `LoadLibraryW` with zero static import dependency) and selectable live under **System → Graphics backend → Vulkan** (or `--presentation vulkan`). **DX12 Overlap remains the `Auto` default** until real-game Mode-8 benchmarks authorize any default change.
+> **Status (r37 · Downforce):** Built directly into both shipping overlay binaries (`universal_hexagon_overlay.exe` and `HexEn.exe`, dynamically loading `vulkan-1.dll` via `LoadLibraryW` with zero static import dependency) and selectable live under **System → Graphics backend → Vulkan** (or `--presentation vulkan`). **DX12 Overlap remains the `Auto` default** on Windows. Since r29's baseline below, r30–r37 upgraded Vulkan Apex to Paced FIFO (`fifo_wait2`), calibrated GPU draw timing (`native/vk_clock.hpp`), Windows `--vk-dx12-input auto` Node-1 compute (`--vk-dx12-input off` for Pure Vulkan / Android / Linux), contention GPU flow shedding (`--vk-contend-shed-flow`), background-thread Oryon optical flow (`--vk-shed-cpu-steps`, zero extra GPU submits), adaptive O(1) `--vk-pace-before-capture auto`, and `--foveate-area`. See [R37_RELEASE.md](R37_RELEASE.md) and [R37_VALIDATION_AND_FINDINGS.md](R37_VALIDATION_AND_FINDINGS.md) for current live two-game benchmarks.
 
 ---
 

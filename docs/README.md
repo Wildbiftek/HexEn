@@ -1,8 +1,6 @@
 # HexEn field guide
 
-[r20 Power Band](R20_RELEASE.md) includes the r16 latency work,
-[cooperative rendering tools](R17_COOPERATIVE.md), expanded Hybrid support
-and energy-aware tuning. [Double Clutch](R15_PIPELINE.md) is the previous player.
+**[r37 Downforce](R37_RELEASE.md)** ([validation report](R37_VALIDATION_AND_FINDINGS.md)) is the latest release, adding background-thread Oryon optical flow (`--vk-shed-cpu-steps`, default ON), DX12 Node-1 compute priority ahead of Tier-2, 6-stage pickup forensics, and Framewarp power-gate shedding. **[r36 Active Aero](R36_RELEASE.md)** ([validation report](R36_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r37 history.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -10,6 +8,14 @@ For an HDR game, try [Hybrid GPU](../QUICKSTART.md#hybrid-gpu).
 For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
 For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
+
+## Recent releases & validation (r30–r37)
+
+- [r37 · Downforce release notes](R37_RELEASE.md) & [two-game live AC validation](R37_VALIDATION_AND_FINDINGS.md)
+- [r36 · Active Aero release notes](R36_RELEASE.md) & [two-game live AC validation](R36_VALIDATION_AND_FINDINGS.md)
+- [r35 · True Clock release notes](R35_RELEASE.md) & [validation findings](R35_VALIDATION_AND_FINDINGS.md)
+- [r34 · Green Flag](R34_RELEASE.md) · [r33 · Zero Drift](R33_RELEASE.md) · [r32 · Photo Finish](R32_RELEASE.md) ([live AC validation](R32_LIVE_AC_VALIDATION.md), [memory-traffic ledger](MEMORY_TRAFFIC_LEDGER_R32.md))
+- [r31 · Full-Grid Parity](R31_RELEASE.md) · [r30 · Zero-Copy Chain](R30_RELEASE.md) · [Vulkan 1.4 Apex architecture](VULKAN_14_APEX_ARCHITECTURE.md)
 
 ## Play and troubleshoot
 

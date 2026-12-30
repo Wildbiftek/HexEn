@@ -4,12 +4,9 @@
 
 # HexEn player manual
 
-**Upgrading to [r28 Apex Lock](docs/R28_RELEASE.md) from [r27 Launch Control](docs/R27_RELEASE.md)?** Extract it into a new
-folder and copy your existing model bundles into `models`. Fresh X2 installs now
-start on **Preset B · 1× 640**, **Async**, and **[Framewarp Auto](#framewarp-auto)**
-(both HDR and 8-bit SDR), with 4-level DIS-Census optical flow, −72.1% Async
-flicker stabilization, automatic NPU/DX12 recovery, and double-clickable **`HexEn.exe`**
-in the portable root. No Vulkan SDK is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
+**Upgrading to [r37 Downforce](docs/R37_RELEASE.md) from [r36 Active Aero](docs/R36_RELEASE.md) or any r14+ build?** Extract the portable ZIP into a fresh
+folder and copy your existing `models` folder across — **no weight reconversion required**. Fresh Snapdragon X2 installs start on **Preset B · 1× 640**, **Async**, **Output Auto → DX12 Overlap**, and **[Framewarp Auto](#framewarp-auto)**
+(both HDR and 8-bit SDR), with double-clickable **`HexEn.exe`** in the portable root (glowing emerald status rings + tray corner dot when active), DX12 & Vulkan box-area foveation (`--dx12-foveate-area` / `--foveate-area`), and on Windows Vulkan: background-thread Oryon optical flow (`--vk-shed-cpu-steps`), contention flow shedding, adaptive O(1) `pace-before-capture`, and `--vk-dx12-input auto` (`--vk-dx12-input off` for Pure Vulkan). No Vulkan SDK is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 The [r25 Adreno framewarp lab](docs/R25_FRAMEWARP.md) now runs **Shadow** and
 **Fill** in the live Vulkan test player. Its [variable-cadence modes](docs/R25_FRAMEWARP.md#variable-cadence)
 use the last two source intervals and the display clock. Try them on generated HDR motion from a source checkout. The [regional matching comparison](docs/R25_FRAMEWARP.md#predicting-field-demand-and-comparing-identical-frames) tests two matchers on the same frames. These tests require a source checkout and Vulkan toolchain. [Adaptive motion, box filtering and bounded Catmull–Rom](docs/R25_FRAMEWARP.md#adaptive-spatial-matching-and-hdr-reconstruction) are developer trials. The Vulkan trials are separate from DX12 Framewarp Auto.
@@ -29,9 +26,9 @@ use the last two source intervals and the display clock. Try them on generated H
 **Frame generation without weights.** [Start standalone](#standalone-frame-generation)
 for a whole display or a single window. The portable launcher runs directly without Python or QAIRT in native standalone mode.
 
-**Moving your models?** Exit HexEn with **Ctrl+Alt+F12**. Extract [Power Band](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261221-r20) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
+**Moving your models?** Exit HexEn with **Ctrl+Alt+F12**. Extract [r37 Downforce](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261230-r37) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
-**First lap.** Use **HexEn.cmd** for immediate enhancement or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. **r20 players** default to **Output Auto** on eligible X2 systems (**Compatible** otherwise) and **Neural rate Quality**.
+**First lap.** Use **`HexEn.exe`** or **HexEn.cmd** for immediate enhancement, or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. Fresh Snapdragon X2 setups default to **Output Auto** (**DX12 Overlap** on eligible windows, **Compatible** otherwise), **Preset B · 1× 640**, **Async**, and **Framewarp Auto**.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
@@ -44,7 +41,7 @@ for a whole display or a single window. The portable launcher runs directly with
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261221-r20-power-band-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261230-r37-downforce-win-arm64.zip
 ```
 
 Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes the prebuilt native executables (`HexEn.exe` plus `bin\`) and needs no C++ compiler.
