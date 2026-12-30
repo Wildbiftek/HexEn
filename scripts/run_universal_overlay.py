@@ -921,6 +921,12 @@ def main() -> int:
                     help="Suspend Vulkan GPU flow-step compute under Tier >= 1 contention (default: on; --no-vk-contend-shed-flow to opt out)")
     ap.add_argument("--vk-shed-cpu-steps", action=argparse.BooleanOptionalAction, default=None,
                     help="Background-thread CPU short steps + GPU SSBO catch-up while GPU flow steps are suspended (default: on; --no-vk-shed-cpu-steps to opt out)")
+    ap.add_argument("--vk-catchup-time-scale", action=argparse.BooleanOptionalAction, default=None,
+                    help="Scale single CPU catch-up step by (t_draw - t_cpu_aligned)/dt_step in Vulkan flow shader (default: off)")
+    ap.add_argument("--vk-catchup-radius", type=int, default=None,
+                    help="Catch-up search radius in Vulkan flow shader: 2, 4, or 6 (default: 2)")
+    ap.add_argument("--vk-catchup-scale-max", type=float, default=None,
+                    help="Upper clamp on catch-up time-scale ratio (default: 2.5)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
@@ -1445,6 +1451,12 @@ def main() -> int:
         cmd.append("--vk-contend-shed-flow" if args.vk_contend_shed_flow else "--no-vk-contend-shed-flow")
     if args.vk_shed_cpu_steps is not None:
         cmd.append("--vk-shed-cpu-steps" if args.vk_shed_cpu_steps else "--no-vk-shed-cpu-steps")
+    if args.vk_catchup_time_scale is not None:
+        cmd.append("--vk-catchup-time-scale" if args.vk_catchup_time_scale else "--no-vk-catchup-time-scale")
+    if args.vk_catchup_radius is not None:
+        cmd.extend(["--vk-catchup-radius", str(int(args.vk_catchup_radius))])
+    if args.vk_catchup_scale_max is not None:
+        cmd.extend(["--vk-catchup-scale-max", f"{float(args.vk_catchup_scale_max):.2f}"])
     if args.vk_shed_hold_ms is not None and args.vk_shed_hold_ms >= 0.0:
         cmd.extend(["--vk-shed-hold-ms", f"{args.vk_shed_hold_ms:.1f}"])
     if args.eval_motion_match is not None and args.eval_motion_match > 0:

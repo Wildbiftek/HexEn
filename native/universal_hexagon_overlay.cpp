@@ -3245,6 +3245,9 @@ struct OverlayState {
     std::atomic<bool> vk_adaptive_contention{true}; // Two-tier Node-0 contention offload & >=40 FPS dynamic single-submit (default ON for Vulkan; --no-vk-adaptive-contention opt-out)
     std::atomic<bool> vk_contend_shed_flow{true};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default ON; --no-vk-contend-shed-flow opt-out)
     std::atomic<bool> vk_shed_cpu_steps{true};     // r37 Step 2 Option A: Background-thread CPU short steps + SSBO GPU catch-up while GPU flow steps are suspended (default ON; --no-vk-shed-cpu-steps opt-out)
+    std::atomic<bool> vk_catchup_time_scale{false}; // r38 Step 2: Time-scaled single CPU catch-up step in vk_apex_flow.comp (default OFF)
+    std::atomic<int> vk_catchup_radius{2};          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+    std::atomic<float> vk_catchup_scale_max{2.5f};  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -5463,7 +5466,8 @@ struct DisplayAlignment {
             step_chain,
             [vk_ptr](const hexen::flow_steps::StepResult& ls) {
                 if (vk_ptr && !ls.tiles.empty()) {
-                    vk_ptr->push_cpu_flow_step(ls.tiles.data(), uint32_t(ls.tiles.size()));
+                    AsyncVk::CpuFlowStepMeta meta{ls.from_frame, ls.to_frame, ls.from_ms, ls.to_ms};
+                    vk_ptr->push_cpu_flow_step(ls.tiles.data(), uint32_t(ls.tiles.size()), meta);
                 }
             },
             [vk_ptr]() {
@@ -8126,6 +8130,8 @@ struct SessionTelemetry {
     uint64_t vk_gate_fps_dropped_adjusted = 0;
     uint64_t vk_flow_steps_suspended_frames = 0;
     uint64_t vk_flow_steps_shed_switches = 0;
+    AsyncVk::FlowCatchupStats vk_flow_catchup_stats{};
+    uint64_t vk_cpu_step_jobs_dropped = 0;
     hexen::vk_input::Stats vk_dx12_input_stats{};
     bool vk_dx12_input_active = false;
     uint64_t vk_dx12_service_backoffs = 0;
@@ -8463,6 +8469,8 @@ struct SessionTelemetry {
         vk_gate_fps_dropped_adjusted = 0;
         vk_flow_steps_suspended_frames = 0;
         vk_flow_steps_shed_switches = 0;
+        vk_flow_catchup_stats = {};
+        vk_cpu_step_jobs_dropped = 0;
         vk_pace_before_newer_frame = 0;
         vk_pace_before_same_frame = 0;
         vk_pace_before_no_frame = 0;
@@ -8841,6 +8849,18 @@ struct SessionTelemetry {
             {"vk_tile_mem", st.vk_tile_mem.load()},
             {"vk_flow_steps_suspended_frames", vk_flow_steps_suspended_frames},
             {"vk_flow_steps_shed_switches", vk_flow_steps_shed_switches},
+            {"vk_flow_catchup", {
+                {"time_scale", st.vk_catchup_time_scale.load()},
+                {"radius", st.vk_catchup_radius.load()},
+                {"scale_max", st.vk_catchup_scale_max.load()},
+                {"steps_guessed", vk_flow_catchup_stats.steps_guessed},
+                {"steps_too_old", vk_flow_catchup_stats.steps_too_old},
+                {"jobs_dropped", vk_cpu_step_jobs_dropped},
+                {"ring_wait_skips", vk_flow_catchup_stats.ring_wait_skips},
+                {"step_age_samples", vk_flow_catchup_stats.step_age_samples},
+                {"step_age_ms_p50", vk_flow_catchup_stats.step_age_ms_p50},
+                {"step_age_ms_p95", vk_flow_catchup_stats.step_age_ms_p95},
+            }},
             {"vk_sync_ion_lift", st.vk_sync_ion_lift.load()},
             {"auto_vk_sync", st.auto_vk_sync.load()},
             {"vk_high_priority_active", st.vk_high_priority_active.load()},
@@ -10930,6 +10950,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sess_tel.vk_dx12_input_stats = dx_st;
                         }
                         sess_tel.vk_dx12_input_active = vk->dx12_input_active();
+                        const auto fc_st = vk->flow_catchup_stats();
+                        if (fc_st.steps_guessed > 0 || fc_st.steps_too_old > 0 || fc_st.step_age_samples > 0 ||
+                            sess_tel.vk_flow_catchup_stats.steps_guessed == 0) {
+                            sess_tel.vk_flow_catchup_stats = fc_st;
+                        }
+                        sess_tel.vk_cpu_step_jobs_dropped = pipe.alignment.cpu_step_worker.dropped_overflow();
                     } catch (...) {}
                 };
                 struct VkStatsScopeGuard {
@@ -13695,6 +13721,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_tile_mem.load(std::memory_order_relaxed);
                                         vk_trial_cfg.evalFlowReadback =
                                             (st.eval_motion_match_stride.load(std::memory_order_relaxed) > 0);
+                                        vk_trial_cfg.catchupTimeScale =
+                                            st.vk_catchup_time_scale.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.catchupRadius =
+                                            st.vk_catchup_radius.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.catchupScaleMax =
+                                            st.vk_catchup_scale_max.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -15210,6 +15242,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if (gpu->vk && (!gpu->vk->flow_steps_suspended() ||
                                                     st.vk_shed_cpu_steps.load(std::memory_order_relaxed))) {
                                         pipe.alignment.drain_async_cpu_steps(gpu->vk);
+                                        gpu->vk->set_cpu_align_times(
+                                            gpu->last,
+                                            (gpu->sampled_at > 0.0) ? gpu->sampled_at : now_ms());
                                         const auto fsm = static_cast<hexen::flow_steps::Mode>(
                                             st.flow_steps_mode.load(std::memory_order_relaxed));
                                         pipe.alignment.flow_steps_mode = fsm;
@@ -15242,7 +15277,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         dm.draw_seq = gpu->vk_capture_seq + 1u;
                                         dm.aligned_seq = gpu->vk_last_polled_seq;
                                         dm.corr_seq = 0;
-                                        dm.draw_ms = now_ms();
+                                        dm.draw_ms = (gpu->sampled_at > 0.0) ? gpu->sampled_at : now_ms();
                                         dm.aligned_ms = gpu->last;
                                         dm.corr_ms = cur_eff->capture_ms;
                                         if (const auto* ls = pipe.alignment.step_chain.latest_step()) {
@@ -25857,6 +25892,9 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_adaptive_contention = true;
     bool vk_contend_shed_flow = true; // Default ON: suspends GPU flow_steps under Tier >= 1 contention (--no-vk-contend-shed-flow opt-out)
     bool vk_shed_cpu_steps = true;  // Default ON (r37 Option A): background-thread CPU short steps + SSBO GPU catch-up (--no-vk-shed-cpu-steps opt-out)
+    bool vk_catchup_time_scale = false; // r38 Step 2: Time-scaled single CPU catch-up step (default OFF)
+    int vk_catchup_radius = 2;          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+    float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -26260,6 +26298,14 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-contend-shed-flow") vk_contend_shed_flow = false;
             else if (arg == L"--vk-shed-cpu-steps") vk_shed_cpu_steps = true;
             else if (arg == L"--no-vk-shed-cpu-steps") vk_shed_cpu_steps = false;
+            else if (arg == L"--vk-catchup-time-scale") vk_catchup_time_scale = true;
+            else if (arg == L"--no-vk-catchup-time-scale") vk_catchup_time_scale = false;
+            else if (arg == L"--vk-catchup-radius" || arg.rfind(L"--vk-catchup-radius=", 0) == 0) {
+                vk_catchup_radius = std::clamp(std::stoi(arg == L"--vk-catchup-radius" ? need() : std::wstring(arg.substr(20))), 2, 6);
+            }
+            else if (arg == L"--vk-catchup-scale-max" || arg.rfind(L"--vk-catchup-scale-max=", 0) == 0) {
+                vk_catchup_scale_max = std::clamp(std::stof(arg == L"--vk-catchup-scale-max" ? need() : std::wstring(arg.substr(23))), 0.5f, 6.0f);
+            }
             else if (arg == L"--vk-shed-hold-ms" || arg.rfind(L"--vk-shed-hold-ms=", 0) == 0) {
                 vk_shed_hold_ms = std::max(0.0, std::stod(arg == L"--vk-shed-hold-ms" ? need() : std::wstring(arg.substr(18))));
             }
@@ -27409,6 +27455,9 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_adaptive_contention.store(vk_adaptive_contention);
         st.vk_contend_shed_flow.store(vk_contend_shed_flow);
         st.vk_shed_cpu_steps.store(vk_shed_cpu_steps);
+        st.vk_catchup_time_scale.store(vk_catchup_time_scale);
+        st.vk_catchup_radius.store(vk_catchup_radius);
+        st.vk_catchup_scale_max.store(vk_catchup_scale_max);
         st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);
         st.eval_motion_match_stride.store(eval_motion_match_stride);

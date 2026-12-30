@@ -421,14 +421,19 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
 
     uint32_t last_step_slot = 0;
     auto eval_case = [&](int extra_dx, int steps_n, bool hard_cut, bool catchup,
-                         std::vector<std::array<float, 2>>& out_vec, uint32_t out_stats[4], double& out_flow_gpu_ms) {
+                         std::vector<std::array<float, 2>>& out_vec, uint32_t out_stats[4], double& out_flow_gpu_ms,
+                         int step_dx_override = -1, int32_t pad0_override = 0) {
         fs.reset_history();
         fill_scene(static_cast<__fp16*>(stg0.p), w, h, base_x, base_y, obj_w, obj_h, false);
+        const int sdx = (step_dx_override >= 0) ? step_dx_override : extra_dx;
         if (steps_n == 2) {
-            fill_scene(static_cast<__fp16*>(stg1.p), w, h, base_x + extra_dx / 2, base_y, obj_w, obj_h, false);
+            fill_scene(static_cast<__fp16*>(stg1.p), w, h, base_x + sdx / 2, base_y, obj_w, obj_h, false);
             fill_scene(static_cast<__fp16*>(stg2.p), w, h, base_x + extra_dx, base_y, obj_w, obj_h, hard_cut);
         } else {
-            fill_scene(static_cast<__fp16*>(stg1.p), w, h, base_x + extra_dx, base_y, obj_w, obj_h, hard_cut);
+            fill_scene(static_cast<__fp16*>(stg1.p), w, h, base_x + sdx, base_y, obj_w, obj_h, hard_cut);
+            if (step_dx_override >= 0) {
+                fill_scene(static_cast<__fp16*>(stg2.p), w, h, base_x + extra_dx, base_y, obj_w, obj_h, hard_cut);
+            }
         }
         std::memset(statsBuf.p, 0, 16);
 
@@ -453,7 +458,7 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
 
         // Upload guide (frame 0) and compactImg (current frame)
         upload_img(cmd, stg0.b, guideImg.im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        upload_img(cmd, (steps_n == 2) ? stg2.b : stg1.b, compactImg.im, VK_IMAGE_LAYOUT_GENERAL);
+        upload_img(cmd, (steps_n == 2 || step_dx_override >= 0) ? stg2.b : stg1.b, compactImg.im, VK_IMAGE_LAYOUT_GENERAL);
 
         VkImageMemoryBarrier2 fb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
             VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -466,6 +471,7 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
         pc.width = w; pc.height = h; pc.outWidth = w; pc.outHeight = h;
         pc.action = 7; pc.hdr = 0; pc.white = 1.0f; pc.rounded = 0;
         pc.gridW = w; pc.gridH = h; pc.regional = 5;
+        pc.pad[0] = catchup ? pad0_override : 0;
         pc.pad[1] = catchup ? steps_n : 0;
 
         VkDescriptorImageInfo cmpI{VK_NULL_HANDLE, compactImg.iv, VK_IMAGE_LAYOUT_GENERAL};
@@ -596,6 +602,47 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
         std::printf("  HARD CUT       | tile_diffs=%d/%zu catchup_tiles=%u\n", cut_diffs, vb.size(), cut_cu_tiles);
     }
 
+    // r38 Step 2: Time-scaled catch-up GPU verification (step=10 px, true draw shift=20 px, scale=2.0 -> Q12=8192)
+    // and wider radius=4 check (step=10 px, true draw shift=14 px -> +4 px acceleration beyond rad=2!).
+    {
+        auto score_obj = [&](const std::vector<std::array<float, 2>>& v, int true_dx, int step_dx) -> std::pair<int, int> {
+            int tot = 0, ok = 0;
+            const int ox0 = base_x + true_dx;
+            const int ox1 = base_x + std::min(true_dx, step_dx) + obj_w;
+            const int oy0 = base_y, oy1 = oy0 + obj_h;
+            for (uint32_t ty = 0; ty < fh; ++ty) {
+                for (uint32_t tx = 0; tx < fw; ++tx) {
+                    const int cx = std::min(int(tx * 16 + 8), w - 7);
+                    const int cy = std::min(int(ty * 16 + 8), h - 7);
+                    if (cx >= ox0 + 16 && cx <= ox1 - 16 && cy >= oy0 + 16 && cy <= oy1 - 16) {
+                        ++tot;
+                        const size_t i = size_t(ty) * fw + tx;
+                        if (std::fabs(v[i][0] - float(true_dx)) <= 1.0f && std::fabs(v[i][1]) <= 1.0f) ++ok;
+                    }
+                }
+            }
+            return {ok, tot};
+        };
+        std::vector<std::array<float, 2>> v_unscaled, v_scaled, v_r2, v_r4;
+        uint32_t s_u[4]{}, s_s[4]{}, s_r2[4]{}, s_r4[4]{};
+        double t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        // Step measured dx=8, drawn frame shifted dx=16 (e.g. 2x frame interval): unscaled misses, scale=2.0 catches!
+        eval_case(16, 1, false, true, v_unscaled, s_u, t0, 8, 0);
+        eval_case(16, 1, false, true, v_scaled, s_s, t1, 8, 0x100000 | (2 << 16) | 8192);
+        auto [u_ok, u_tot] = score_obj(v_unscaled, 16, 8);
+        auto [s_ok, s_tot] = score_obj(v_scaled, 16, 8);
+        std::printf("  TIME-SCALE 2.0 | step= 8->draw=16: unscaled=%d/%d vs scaled=%d/%d\n", u_ok, u_tot, s_ok, s_tot);
+        if (s_ok * 10 < s_tot * 9 || u_ok * 2 > u_tot) all_passed = false;
+
+        // Acceleration test: step measured dx=8, drawn frame shifted dx=12 (+4 px accel): rad=2 misses, rad=4 catches!
+        eval_case(12, 1, false, true, v_r2, s_r2, t2, 8, 0x100000 | (2 << 16) | 4096);
+        eval_case(12, 1, false, true, v_r4, s_r4, t3, 8, 0x100000 | (4 << 16) | 4096);
+        auto [r2_ok, r2_tot] = score_obj(v_r2, 12, 8);
+        auto [r4_ok, r4_tot] = score_obj(v_r4, 12, 8);
+        std::printf("  RADIUS 2 vs 4  | step= 8->draw=12: rad2=%d/%d vs rad4=%d/%d\n", r2_ok, r2_tot, r4_ok, r4_tot);
+        if (r4_ok * 10 < r4_tot * 9 || r2_ok * 2 > r2_tot) all_passed = false;
+    }
+
     // Mirrored ABBA 2-round GPU timing of flow pass alone (dx=16, 1-step moving scene)
     if (!quick) {
         fs.reset_history();
@@ -692,6 +739,15 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
         std::printf("  TIMING SUMMARY %dx%d | BASE=%.4fms (spread=%.4fms) CATCHUP=%.4fms (spread=%.4fms) extra=%+.4fms (gate <= 0.0500ms)\n",
                     w, h, bm, bs, cm, cs, extra);
         if (extra > 0.05) all_passed = false;
+
+        // r38 Step 2: Measure GPU cost of wider catch-up search radii (radius = 2, 4, 6) + time scaling on Adreno!
+        for (int rad : {2, 4, 6}) {
+            pc.pad[0] = 0x100000 | ((rad & 0xF) << 16) | 4096; // scale=1.0, radius=rad
+            auto [rp50, rp95] = time_arm(true);
+            std::printf("  RADIUS BENCH %dx%d rad=%d (time-scaled) | p50=%.4fms p95=%.4fms extra_vs_base=%+.4fms\n",
+                        w, h, rad, rp50, rp95, rp50 - bm);
+        }
+        pc.pad[0] = 0;
 
         // Measure extra wait before drawing when draw waits on stepDoneSem (worst-case back-to-back vs 0.4ms WSI lead)
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};

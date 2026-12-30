@@ -52,6 +52,10 @@ struct AsyncVk {
         bool paceBeforeCapture = false; // r35 Step 5: Async-only pace wait before WGC drain (default OFF)
         bool vkTileMem = true;          // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
         bool evalFlowReadback = false;  // r37 Step 1: Opt-in GPU flowImg readback for --eval-motion-match (default OFF)
+        bool catchupTimeScale = false;  // r38 Step 2: Time-scaled single CPU catch-up step in vk_apex_flow.comp (default OFF)
+        int catchupRadius = 2;          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+        float catchupScaleMax = 2.5f;   // r38 Step 2: Upper clamp on time-scale ratio (default 2.5)
+        double catchupMaxStepAgeMs = 100.0; // r38 Step 2: Reject CPU steps older than this at draw time
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -214,7 +218,26 @@ struct AsyncVk {
     virtual void set_flow_steps_suspended(bool /*suspend*/) {}
     virtual bool flow_steps_suspended() const { return false; }
     virtual GpuFlowStepView completed_flow_step(int /*capture_slot*/, uint64_t /*wait_ns*/ = 5000000ull) const { return {}; }
-    virtual void push_cpu_flow_step(const uint32_t* /*tiles*/, uint32_t /*tile_count*/) {}
+    struct CpuFlowStepMeta {
+        uint64_t from_frame = 0;
+        uint64_t to_frame = 0;
+        double from_ms = 0.0;
+        double to_ms = 0.0;
+    };
+    struct FlowCatchupStats {
+        uint64_t steps_guessed = 0;
+        uint64_t steps_too_old = 0;
+        uint64_t ring_wait_skips = 0;
+        uint64_t step_age_samples = 0;
+        double step_age_ms_p50 = 0.0;
+        double step_age_ms_p95 = 0.0;
+    };
+    virtual void push_cpu_flow_step(const uint32_t* /*tiles*/, uint32_t /*tile_count*/, const CpuFlowStepMeta& /*meta*/) {}
+    void push_cpu_flow_step(const uint32_t* tiles, uint32_t tile_count) {
+        push_cpu_flow_step(tiles, tile_count, CpuFlowStepMeta{});
+    }
+    virtual void set_cpu_align_times(double /*aligned_ms*/, double /*draw_ms*/) {}
+    virtual FlowCatchupStats flow_catchup_stats() const { return {}; }
     virtual void clear_cpu_flow_steps() {}
     virtual void reset_flow_steps() {}
     // r37 Step 1: Opt-in sampled GPU flowImg readback for final-field alignment scoring (--eval-motion-match).

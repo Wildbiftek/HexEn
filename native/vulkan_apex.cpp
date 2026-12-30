@@ -459,6 +459,7 @@ struct ApexRenderer final : AsyncVk {
         VkCommandBuffer stepGfxCmd = VK_NULL_HANDLE;
         VkCommandBuffer drawCmd = VK_NULL_HANDLE;
         VkFence drawFence = VK_NULL_HANDLE;
+        uint64_t drawSubmitSeq = 0;
         VkSemaphore imageAvail = VK_NULL_HANDLE;
         uint64_t proxyTicket = 0;
         double captureWallMs = 0.0;
@@ -539,14 +540,26 @@ struct ApexRenderer final : AsyncVk {
     bool hasPendingDraw = false;
     BufferObj verifyReadback;
     BufferObj flowStatsBuf;
-    // r37 Option A: Portable 4-slot host-coherent SSBO ring for CPU-computed short steps
+    // r37/r38 Option A: Portable 8-slot host-coherent SSBO ring for CPU-computed short steps
     // fed directly into flowCatchupPipe with ZERO extra GPU submit and ZERO stepDoneSem wait.
-    static constexpr int kCpuStepRing = 4;
+    // 8 slots vs max 3 in-flight draws (<= 6 bound buffers) + drawFence tracking guarantees a burst
+    // of steps can never overwrite a buffer a stalled draw still reads.
+    static constexpr int kCpuStepRing = 8;
     BufferObj cpuStepBufs[kCpuStepRing]{};
+    CpuFlowStepMeta cpuStepMeta[kCpuStepRing]{};
+    uint64_t cpuStepBoundDrawSeq[kCpuStepRing]{};
+    uint64_t drawSubmitCounter = 0;
     uint32_t cpuStepTileCount = 0;
     uint32_t cpuStepWriteIdx = 0;
     int cpuStepRecent[2]{0, 0};
     int cpuStepCount = 0;
+    double curCpuAlignedTimeMs = 0.0;
+    double curCpuDrawTimeMs = 0.0;
+    uint64_t catchupStepsGuessed = 0;
+    uint64_t catchupStepsTooOld = 0;
+    uint64_t catchupRingWaitSkips = 0;
+    std::vector<double> catchupStepAgeSamples;
+    size_t catchupStepAgeWriteIdx = 0;
     std::vector<uint8_t> verifyHostBuf;
 
     // Async proxy observer threads:
@@ -1804,13 +1817,57 @@ struct ApexRenderer final : AsyncVk {
             VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
             const bool useGpuCatchup = flowCatchupRunning() && flowCatchupPipe != VK_NULL_HANDLE &&
                                        f.pad[1] > 0 && recentStepCount > 0;
-            const bool useCpuCatchup = !useGpuCatchup && cfg.enable_flow_catchup &&
-                                       flowCatchupPipe != VK_NULL_HANDLE &&
-                                       f.pad[1] > 0 && cpuStepCount > 0;
+            bool useCpuCatchup = !useGpuCatchup && cfg.enable_flow_catchup &&
+                                 flowCatchupPipe != VK_NULL_HANDLE &&
+                                 f.pad[1] > 0 && cpuStepCount > 0;
+            int32_t cpuPad0 = 0;
+            int cpuEffSteps = 0;
+            if (useCpuCatchup) {
+                const auto& m0 = cpuStepMeta[cpuStepRecent[0]];
+                const double drawT = (curCpuDrawTimeMs > 0.0) ? curCpuDrawTimeMs : nowMs();
+                const double stepDt = m0.to_ms - m0.from_ms;
+                const bool hasTimes = (m0.to_ms > 0.0 && m0.from_ms > 0.0);
+                const double stepAgeMs = hasTimes ? std::max(0.0, drawT - m0.to_ms) : 0.0;
+                if (hasTimes) {
+                    pushRingSample(catchupStepAgeSamples, catchupStepAgeWriteIdx, stepAgeMs);
+                }
+                if (hasTimes && (stepAgeMs > cfg.catchup_max_step_age_ms || stepDt <= 1.0)) {
+                    ++catchupStepsTooOld;
+                    useCpuCatchup = false;
+                } else {
+                    const int cRad = std::clamp(cfg.catchup_radius, 2, 6);
+                    if (cfg.catchup_time_scale && hasTimes && curCpuAlignedTimeMs > 0.0) {
+                        const double gapDt = std::max(0.0, drawT - curCpuAlignedTimeMs);
+                        const float maxS = std::clamp(cfg.catchup_scale_max, 0.5f, 6.0f);
+                        const float ratio = std::clamp(float(gapDt / stepDt), 0.0f, maxS);
+                        if (ratio < 0.05f) {
+                            useCpuCatchup = false;
+                        } else {
+                            const int q12 = std::clamp(int(std::lround(ratio * 4096.0f)), 1, 65535);
+                            cpuPad0 = 0x100000 | ((cRad & 0xF) << 16) | q12;
+                            cpuEffSteps = 1; // Single scaled step replaces 1-or-2 step count!
+                        }
+                    } else {
+                        cpuPad0 = (cRad != 2) ? ((cRad & 0xF) << 16) : 0;
+                        cpuEffSteps = std::min(f.pad[1], std::min(2, cpuStepCount));
+                    }
+                }
+            }
             if (useGpuCatchup || useCpuCatchup) {
                 Frame fc = f;
-                const int avail = useGpuCatchup ? recentStepCount : cpuStepCount;
-                fc.pad[1] = std::min(f.pad[1], std::min(2, avail));
+                if (useGpuCatchup) {
+                    fc.pad[0] = 0;
+                    fc.pad[1] = std::min(f.pad[1], std::min(2, recentStepCount));
+                } else {
+                    fc.pad[0] = cpuPad0;
+                    fc.pad[1] = cpuEffSteps;
+                    const uint64_t nextDrawSeq = drawSubmitCounter + 1u;
+                    cpuStepBoundDrawSeq[cpuStepRecent[0]] = nextDrawSeq;
+                    if (cpuEffSteps >= 2 && cpuStepCount >= 2) {
+                        cpuStepBoundDrawSeq[cpuStepRecent[1]] = nextDrawSeq;
+                    }
+                    ++catchupStepsGuessed;
+                }
                 VkDescriptorBufferInfo sb0{
                     useGpuCatchup
                         ? flowStepsEngine.tile_buffer(recentStepSlots[0])
@@ -1819,7 +1876,7 @@ struct ApexRenderer final : AsyncVk {
                 VkDescriptorBufferInfo sb1{
                     useGpuCatchup
                         ? flowStepsEngine.tile_buffer(recentStepCount >= 2 ? recentStepSlots[1] : recentStepSlots[0])
-                        : cpuStepBufs[cpuStepCount >= 2 ? cpuStepRecent[1] : cpuStepRecent[0]].buf,
+                        : cpuStepBufs[(cpuEffSteps >= 2 && cpuStepCount >= 2) ? cpuStepRecent[1] : cpuStepRecent[0]].buf,
                     0, VK_WHOLE_SIZE};
                 VkWriteDescriptorSet fw6[6]{
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
@@ -4588,6 +4645,7 @@ struct ApexRenderer final : AsyncVk {
         }
         s.drawSubmitHostTick = uint64_t(subQpc.QuadPart);
         s.drawSubmitWallMs = subWallMs;
+        s.drawSubmitSeq = ++drawSubmitCounter;
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
         if (includeProxy) lastProxyOnGfx = true;
         if (runStepBatch) lastStepOnGfx = true;
@@ -4852,12 +4910,28 @@ struct ApexRenderer final : AsyncVk {
                (cfg.enable_flow_catchup && flowCatchupPipe != VK_NULL_HANDLE && cpuStepCount > 0);
     }
 
-    void push_cpu_flow_step(const uint32_t* tiles, uint32_t tile_count) override {
+    bool isCpuStepSlotInFlight(int slot) const {
+        const uint64_t bseq = cpuStepBoundDrawSeq[slot];
+        if (bseq == 0u || !dev) return false;
+        for (int i = 0; i < 3; ++i) {
+            if (slots[i].drawSubmitSeq == bseq && slots[i].drawFence != VK_NULL_HANDLE) {
+                if (vkGetFenceStatus(dev, slots[i].drawFence) != VK_SUCCESS) return true;
+            }
+        }
+        return false;
+    }
+
+    void push_cpu_flow_step(const uint32_t* tiles, uint32_t tile_count, const CpuFlowStepMeta& meta) override {
         if (!dev || !tiles || tile_count == 0u || !cfg.enable_flow_catchup || flowCatchupPipe == VK_NULL_HANDLE) return;
         const uint32_t expected = ((grid2W + 7u) / 8u) * ((grid2H + 7u) / 8u);
         if (tile_count != expected) return;
         if (cpuStepTileCount != expected) {
-            for (int i = 0; i < kCpuStepRing; ++i) destroyBuffer(cpuStepBufs[i]);
+            if (cpuStepTileCount != 0u) vkDeviceWaitIdle(dev);
+            for (int i = 0; i < kCpuStepRing; ++i) {
+                destroyBuffer(cpuStepBufs[i]);
+                cpuStepMeta[i] = {};
+                cpuStepBoundDrawSeq[i] = 0;
+            }
             const VkDeviceSize bytes = VkDeviceSize(expected) * sizeof(uint32_t);
             for (int i = 0; i < kCpuStepRing; ++i) {
                 cpuStepBufs[i] = makeBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
@@ -4866,14 +4940,42 @@ struct ApexRenderer final : AsyncVk {
             cpuStepWriteIdx = 0;
             cpuStepCount = 0;
         }
-        const int slot = int(cpuStepWriteIdx % uint32_t(kCpuStepRing));
-        ++cpuStepWriteIdx;
-        if (!cpuStepBufs[slot].mapped) return;
+        int slot = -1;
+        for (int probe = 0; probe < kCpuStepRing; ++probe) {
+            const int cand = int((cpuStepWriteIdx + uint32_t(probe)) % uint32_t(kCpuStepRing));
+            if (cpuStepCount >= 1 && cand == cpuStepRecent[0]) continue; // never clobber the active newest slot
+            if (!isCpuStepSlotInFlight(cand)) {
+                slot = cand;
+                cpuStepWriteIdx = uint32_t(cand + 1);
+                break;
+            }
+        }
+        if (slot < 0 || !cpuStepBufs[slot].mapped) {
+            ++catchupRingWaitSkips;
+            return;
+        }
         std::memcpy(cpuStepBufs[slot].mapped, tiles, size_t(tile_count) * sizeof(uint32_t));
         flushHostWrites(cpuStepBufs[slot]);
+        cpuStepMeta[slot] = meta;
+        cpuStepBoundDrawSeq[slot] = 0;
         cpuStepRecent[1] = cpuStepRecent[0];
         cpuStepRecent[0] = slot;
         cpuStepCount = std::min(2, cpuStepCount + 1);
+    }
+
+    void set_cpu_align_times(double aligned_ms, double draw_ms) override {
+        curCpuAlignedTimeMs = aligned_ms;
+        curCpuDrawTimeMs = draw_ms;
+    }
+
+    FlowCatchupStats flow_catchup_stats() const override {
+        FlowCatchupStats st{};
+        st.steps_guessed = catchupStepsGuessed;
+        st.steps_too_old = catchupStepsTooOld;
+        st.ring_wait_skips = catchupRingWaitSkips;
+        st.step_age_samples = catchupStepAgeSamples.size();
+        samplePctPair(catchupStepAgeSamples, st.step_age_ms_p50, st.step_age_ms_p95);
+        return st;
     }
 
     void clear_cpu_flow_steps() override {
@@ -5397,6 +5499,10 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.dx12_async_draw_wait_ms = trial.dx12AsyncDrawWaitMs;
     cfg.dx12_pace_before_wait_bonus_ms = trial.dx12PaceBeforeWaitBonusMs;
     cfg.eval_flow_readback = trial.evalFlowReadback;
+    cfg.catchup_time_scale = trial.catchupTimeScale;
+    cfg.catchup_radius = trial.catchupRadius;
+    cfg.catchup_scale_max = trial.catchupScaleMax;
+    cfg.catchup_max_step_age_ms = trial.catchupMaxStepAgeMs;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

@@ -285,6 +285,29 @@ int main() {
         CHECK(async_hist.latest_step() && async_hist.latest_step()->from_frame == 10 &&
               async_hist.latest_step()->to_frame == 11,
               "post-reset step has fresh frame IDs");
+
+        // r38 Step 2: Skipped frame (frame_id jump) and >100 ms gap MUST emit explicit clear
+        // so stale tiles never linger in Vulkan's CPU step ring.
+        auto r16_c = make_rgba16(make_textured_scene(w, h, 0.0f, 0.0f, 72.0f, 60.0f));
+        worker.enqueue_rgba16f(r16_c.data(), stride_px * 8u, w, h, 15, 540.0); // skipped 12..14
+        worker.wait_idle_for_test();
+        bool got_skip = false, clr_skip = false;
+        worker.drain_into(async_hist, got_skip, clr_skip);
+        CHECK(clr_skip && !got_skip && !async_hist.latest_step(),
+              "skipped frame emits explicit clear and purges stale step");
+
+        // Re-seed two contiguous frames, then trigger >100 ms gap
+        worker.enqueue_rgba16f(r16_a.data(), stride_px * 8u, w, h, 16, 560.0);
+        worker.wait_idle_for_test();
+        worker.drain_into(async_hist, got_skip, clr_skip);
+        CHECK(got_skip && async_hist.latest_step() != nullptr, "contiguous step restored after skip");
+        worker.enqueue_rgba16f(r16_b.data(), stride_px * 8u, w, h, 17, 720.0); // +160 ms gap > 100 ms
+        worker.wait_idle_for_test();
+        bool got_gap = false, clr_gap = false;
+        worker.drain_into(async_hist, got_gap, clr_gap);
+        CHECK(clr_gap && !got_gap && !async_hist.latest_step(),
+              ">100 ms gap emits explicit clear and purges stale step");
+        CHECK(worker.dropped_overflow() == 0u, "dropped_overflow accessor reports 0 on paced test");
         worker.stop();
     }
 

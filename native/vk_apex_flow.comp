@@ -129,12 +129,20 @@ void main() {
         }
 
 #ifdef APEX_FLOW_CATCHUP
-        // Step 5 Measured Catch-Up:
-        // Search +-2 cells around (prior + short steps since CPU's measured frame, 0..2 steps max).
+        // Step 5 / r38 Step 2 Measured & Time-Scaled Catch-Up:
+        // Search +-cRad cells around (prior + short steps since CPU's measured frame, 0..2 steps max).
+        // pc.viewPad.x packing (0 => legacy r37 exact behavior: unscaled 1.0, radius=2):
+        //   bit 20    : useTimeScale (scales unpacked int8 step0 by Q4.12 factor in bits 0..15)
+        //   bits 16..19: catch-up search radius (0 => default 2; else clamp 2..6)
+        //   bits 0..15 : timeScaleQ12 = clamp(round(scale * 4096.0), 1, 65535)
         // Strict deduplication skips any position already scored in [-kHalf..+kHalf] so the
         // (runner - best) uniqueness gate is never poisoned by a duplicate hit.
         // Distance penalty is measured from the second start (stepDelta).
         int stepCount = clamp(pc.viewPad.y, 0, 2);
+        const bool useTimeScale = ((pc.viewPad.x & 0x100000) != 0);
+        const float timeScale = useTimeScale ? (float(pc.viewPad.x & 0xFFFF) / 4096.0) : 1.0;
+        const int rawRad = (pc.viewPad.x >> 16) & 0xF;
+        const int cRad = (rawRad >= 2 && rawRad <= 6) ? rawRad : 2;
         if (!isStill && stepCount > 0) {
             int stepCols = (pc.grid2.x + 7) / 8;
             int stepRows = (pc.grid2.y + 7) / 8;
@@ -160,11 +168,14 @@ void main() {
                 stepOk = false;
             } else {
                 ivec2 v0 = ivec2(bitfieldExtract(int(bestP0), 0, 8), bitfieldExtract(int(bestP0), 8, 8));
+                if (useTimeScale && stepCount == 1) {
+                    v0 = ivec2(round(vec2(v0) * timeScale));
+                }
                 pos -= v0;
                 if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
             }
 
-            // Step 1 (optional): preceding short step (cur-2 -> cur-1)
+            // Step 1 (optional, GPU-step or legacy unscaled CPU path): preceding short step (cur-2 -> cur-1)
             if (stepOk && stepCount == 2) {
                 ivec2 st1 = clamp(pos / 8, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
                 uint p1 = stepTiles1[st1.y * stepCols + st1.x];
@@ -178,9 +189,12 @@ void main() {
             }
 
             ivec2 stepDelta = center - pos;
-            if (stepOk && (abs(stepDelta.x) > (kHalf - 2) || abs(stepDelta.y) > (kHalf - 2))) {
-                for (uint k = 0u; k < 25u; ++k) {
-                    ivec2 d2 = ivec2(int(k % 5u) - 2, int(k / 5u) - 2);
+            const int minMag = max(0, kHalf - cRad);
+            if (stepOk && (abs(stepDelta.x) > minMag || abs(stepDelta.y) > minMag)) {
+                const uint cSpan = uint(2 * cRad + 1);
+                const uint cCount = cSpan * cSpan;
+                for (uint k = 0u; k < cCount; ++k) {
+                    ivec2 d2 = ivec2(int(k % cSpan) - cRad, int(k / cSpan) - cRad);
                     ivec2 d = stepDelta + d2;
                     // Never score any candidate already evaluated in the primary [-kHalf..+kHalf] box.
                     if (abs(d.x) <= kHalf && abs(d.y) <= kHalf) continue;

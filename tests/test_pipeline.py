@@ -829,7 +829,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             exe = Path(folder) / "vk_flow_catchup_bench.exe"
@@ -850,7 +852,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             vk_obj = Path(folder) / "vulkan_apex.o"
@@ -877,7 +881,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             vk_obj = Path(folder) / "vulkan_apex.o"
@@ -976,7 +982,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             vk_obj = Path(folder) / "vulkan_apex.o"
@@ -1019,7 +1027,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             vk_obj = Path(folder) / "vulkan_apex.o"
@@ -1046,7 +1056,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             vk_obj = Path(folder) / "vulkan_apex.o"
@@ -1073,7 +1085,9 @@ class PipelineTests(unittest.TestCase):
         if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64") or not vk_inc:
             self.skipTest("requires ARM64 Windows toolchain + Vulkan headers")
         spv_dir = OUT_DIR / "vk_apex_spv"
-        if not (spv_dir / "vkApexFlowCatchup.hpp").is_file():
+        cu_hdr = spv_dir / "vkApexFlowCatchup.hpp"
+        flow_src = Path(__file__).resolve().parents[1] / "native" / "vk_apex_flow.comp"
+        if not cu_hdr.is_file() or flow_src.stat().st_mtime > cu_hdr.stat().st_mtime:
             avk.apex_shaders(spv_dir)
         with tempfile.TemporaryDirectory() as folder:
             vk_obj = Path(folder) / "vulkan_apex.o"

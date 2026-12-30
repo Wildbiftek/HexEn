@@ -1443,6 +1443,16 @@ private:
                     job.time_ms < prev_time_ms) {
                     has_prev_luma = false;
                     has_last_step = false;
+                    // r38 Step 2: Emit explicit clear event so stale tiles do NOT linger
+                    // in Vulkan's CPU step ring after a skipped frame or >100 ms gap.
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (job.generation == generation_) {
+                        if (completed_.size() >= kMaxCompleted) completed_.pop_front();
+                        CompletedEvent ev{};
+                        ev.generation = job.generation;
+                        ev.explicit_cut = true;
+                        completed_.push_back(std::move(ev));
+                    }
                 }
             }
 
