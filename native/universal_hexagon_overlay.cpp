@@ -14285,16 +14285,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const bool dx12_svc_backed_off =
                                             (dx_in_mode == hexen::vk_input::Mode::Auto) &&
                                             vk_dx12_backoff.is_backed_off(t_pol_now);
-                                        // Step 4 + Step 7b/c: at >= 42 FPS under heavy load, Tier-2 single-submit
-                                        // beats DX12 input; and if Async DX12 compute is heavily contended
-                                        // (rolling service p50 >= 7.5 ms or draw miss rate >= 9.5% over 120
-                                        // frames, e.g. KCD II CryEngine at 14-17% miss rate), step aside cleanly
-                                        // to Pure Vulkan without false-tripping on brief game stutters.
-                                        const bool prefer_single_submit = adapt_on && dec.use_single_submit;
+                                        // r37 Step 3: With flow shedding active, healthy DX12 Node-1 compute beats
+                                        // Vulkan Tier-2 single-submit even at 41+ FPS (KCD II: +0.5-1.1 game FPS,
+                                        // +3.1 fresh/s, -52.6 ms age95, -40.7 ms cAge95, -8.2 ms gap95, 7/7 PASS).
+                                        // Prefer healthy DX12 compute whenever Tier >= 1; if DX12 is off, backed off,
+                                        // cooling down, or unavailable (Android/Linux), Tier-2 single-submit takes over
+                                        // seamlessly via (dec.use_single_submit && !dx_in_running) below.
                                         const bool want_dx_in = (dx_in_mode == hexen::vk_input::Mode::On) ||
                                             (dx_in_mode == hexen::vk_input::Mode::Auto &&
                                              dec.tier >= hexen::vk_contention::Tier::OffloadLift &&
-                                             !prefer_single_submit &&
                                              !dx12_svc_backed_off);
                                         if (dx_in_mode != hexen::vk_input::Mode::Off) {
                                             vk->set_dx12_input_active(want_dx_in);

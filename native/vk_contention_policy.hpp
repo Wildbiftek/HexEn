@@ -288,19 +288,21 @@ private:
 // Calibrated from 100% GPU-timestamped (GetClockCalibration) live AC data across both games:
 //   - Clair Obscur (DX12 input wins +3.8 fresh/s, -57 ms age95): service p50=1.3-1.4 ms,
 //     overall miss rate=(late+busy)/submits=0.14-1.50% (worst 120-frame burst <=7.5%).
-//     NOTE: Brief ~0.5-1 s engine stutters (gap=65-76 ms, present_wait=28-67 ms) stall BOTH
-//     Vulkan and DX12 together, creating 6-9 high-service frames with 0 late draws (dxw<=0.5 ms);
-//     therefore NEVER trigger backoff on rolling service p95 (which caused 36 false trips/hr).
-//   - KCD II (forced DX12 input loses -1.9 game FPS, -1.4 fresh/s): service p50=3.0-3.2 ms,
-//     overall miss rate=(late+busy)/submits=14.3-17.3% (120-frame peak 22.5-34.2%).
-// r35 Step 4: 120-frame rolling window + 9.5% miss threshold cleanly separates Clair Obscur
-// (<=7.5% worst spike -> 0 false trips/hr) from KCD II (14.3-17.3% steady -> trips in ~2.5 s).
+//   - KCD II with flow shedding ON (r37 Step 3, 7/7 PRIMARY GATE PASS: +0.5-1.1 game FPS,
+//     +3.1 fresh/s, -52.6 ms age95, -40.7 ms cAge95, -8.2 ms gap95, -10.3 ms pickup):
+//     healthy DX12 compute runs service p50=2.84 ms, p95=5.79 ms, queue_wait=0.36 ms, with
+//     12-17% benign 4-6 ms jobs crossing the 4 ms Async draw wait (cheap 0.14 ms inline fallback).
+//     Pre-shedding r35 tuned max_miss_rate=9.5% when KCD II ran at 33 FPS with 35 ms stalls,
+//     which falsely backed off healthy post-shedding KCD II.
+// r37 Step 3: 120-frame rolling window + 30% miss threshold (or rolling service p50 >= 7.5 ms)
+// keeps both Clair Obscur and post-shedding KCD II active while still stepping aside cleanly
+// within ~2.5 s if DX12 Node-1 compute actually saturates or stalls.
 struct Dx12BackoffConfig {
-    int window_size = 120;               // Rolling frame window (~3.6-4.8 s at 25-33 FPS)
-    int min_window_frames = 80;          // Minimum frames probed before initial backoff trigger (~2.4 s)
+    int window_size = 120;               // Rolling frame window (~3.0-4.8 s at 25-40 FPS)
+    int min_window_frames = 80;          // Minimum frames probed before initial backoff trigger (~2.0-3.0 s)
     int trigger_streak = 6;              // Consecutive over-limit observations required during normal Active
     double max_service_p50_ms = 7.5;     // Step aside if rolling DX12 service median >= 7.5 ms
-    double max_miss_rate = 0.095;        // Step aside if rolling (late_fb + busy) / attempts >= 9.5% (>=12/120)
+    double max_miss_rate = 0.30;         // Step aside if rolling (late_fb + busy) / attempts >= 30% (>=36/120)
     double initial_backoff_ms = 30000.0; // 30 s Pure Vulkan step-aside on first trigger
     double max_backoff_ms = 90000.0;     // Exponential backoff cap (30 s -> 60 s -> 90 s)
     int reprobe_min_frames = 24;         // Minimum frames in a brief re-probe (~0.7-1.0 s)

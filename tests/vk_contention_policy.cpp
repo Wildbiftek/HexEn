@@ -251,18 +251,41 @@ void test_dx12_service_backoff() {
               "Zero backoffs & re-probes on Clair Obscur stutter + burst profile");
     }
 
-    // 2. KCD II real GPU-stamped contention profile (healthy p50=3.1 ms, 15.5% real miss rate =
-    //    late_fb + busy_skips): triggers within ~2.5-3.0 s, holds for 30 s, opens brief ~1.5 s
-    //    re-probe, backs off to 60 s -> 90 s, keeps cumulative probing duty <= 5%, and clears
-    //    immediately on Tier-0 load clear.
+    // 1b. Post-shedding KCD II healthy profile (service p50=2.84 ms, p95=5.79 ms, ~16.5% benign
+    //     4-6 ms late draws, 0.3% busy skips -> beat Pure Vulkan 7/7 in r37 Step 3): MUST stay
+    //     Active with ZERO false backoffs!
+    {
+        hexen::vk_contention::Dx12ServiceBackoff bo;
+        uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
+        double t = 1000.0;
+        for (int i = 0; i < 3600; ++i) {
+            const bool is_late = (i % 6 == 0);   // ~16.7% benign 4-6 ms draws
+            const bool is_busy = (i % 300 == 5); // ~0.3% busy skips
+            if (is_busy) {
+                ++busy;
+            } else {
+                ++sub;
+                ++svc_n;
+                if (is_late) ++lfb;
+            }
+            const bool backed = bo.observe(sub, lfb, busy, svc_n, is_late ? 5.2 : 2.84, t);
+            check(!backed, "Post-shedding KCD II (2.84 ms p50, 16.7% benign late draws) must stay Active");
+            t += 24.4;
+        }
+        check(bo.total_backoffs() == 0, "Zero false backoffs on healthy post-shedding KCD II");
+    }
+
+    // 2. Truly contended/stalled DX12 compute profile (~35% real miss rate = late_fb + busy_skips):
+    //    triggers within ~2.4-3.0 s, holds for 30 s, opens brief ~1.5 s re-probe, backs off to
+    //    60 s -> 90 s, keeps cumulative probing duty <= 5%, and clears immediately on Tier-0 load clear.
     {
         hexen::vk_contention::Dx12ServiceBackoff bo;
         uint64_t sub = 0, lfb = 0, busy = 0, svc_n = 0;
         double t = 1000.0;
         int triggered_at = -1;
         for (int i = 0; i < 140; ++i) {
-            const bool is_late = (i % 9 == 0);  // ~11.1% late draws
-            const bool is_busy = (i % 22 == 3); // ~4.5% busy skips -> ~15.6% total misses
+            const bool is_late = (i % 4 == 0);  // 25.0% late draws
+            const bool is_busy = (i % 10 == 3); // 10.0% busy skips -> 35.0% total misses (>30% threshold)
             if (is_busy) {
                 ++busy;
             } else {
@@ -276,7 +299,7 @@ void test_dx12_service_backoff() {
             }
             t += 30.0;
         }
-        check(triggered_at >= 79 && triggered_at <= 98, "KCD II real GPU-stamped profile triggers within ~2.4-3.0 s");
+        check(triggered_at >= 79 && triggered_at <= 98, "Stalled DX12 profile (35% misses) triggers within ~2.4-3.0 s");
         check(bo.total_backoffs() == 1 && bo.is_backed_off(t + 29000.0), "Stays backed off for full 30 s");
         check(!bo.is_backed_off(t + 30500.0), "First re-probe opens after 30 s");
 
@@ -285,8 +308,8 @@ void test_dx12_service_backoff() {
         const double rp1_start = t;
         bool second_tripped = false;
         for (int i = 0; i < 80; ++i) {
-            const bool is_late = (i % 9 == 0);
-            const bool is_busy = (i % 22 == 3);
+            const bool is_late = (i % 4 == 0);
+            const bool is_busy = (i % 10 == 3);
             if (is_busy) { ++busy; } else { ++sub; ++svc_n; if (is_late) ++lfb; }
             if (bo.observe(sub, lfb, busy, svc_n, is_late ? 35.0 : 3.1, t)) {
                 second_tripped = true;
@@ -304,8 +327,8 @@ void test_dx12_service_backoff() {
         t += 60500.0;
         bool third_tripped = false;
         for (int i = 0; i < 80; ++i) {
-            const bool is_late = (i % 9 == 0);
-            const bool is_busy = (i % 22 == 3);
+            const bool is_late = (i % 4 == 0);
+            const bool is_busy = (i % 10 == 3);
             if (is_busy) { ++busy; } else { ++sub; ++svc_n; if (is_late) ++lfb; }
             if (bo.observe(sub, lfb, busy, svc_n, is_late ? 35.0 : 3.1, t)) {
                 third_tripped = true;
