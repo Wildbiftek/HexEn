@@ -31,6 +31,7 @@
 #include "vk_flow_steps.hpp"
 #include "vkApexFlow.hpp"
 #include "vkApexFlowCatchup.hpp"
+#include "flow_shader_cpu_ref.hpp"
 
 namespace {
 
@@ -645,6 +646,137 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
         auto [r4_ok, r4_tot] = score_obj(v_r4, 12, 8);
         std::printf("  RADIUS 2 vs 4  | step= 8->draw=12: rad2=%d/%d vs rad4=%d/%d\n", r2_ok, r2_tot, r4_ok, r4_tot);
         if (r4_ok * 10 < r4_tot * 9 || r2_ok * 2 > r2_tot) all_passed = false;
+    }
+
+    // r40 Step 1: Exact CPU mirror (tests/flow_shader_cpu_ref.hpp) vs Adreno SPIR-V vkApexFlowCatchup parity
+    // across 1-, 2-, 3-, and 4-step chains in BOTH r38 unguided and r39 guided modes!
+    {
+        Buf stg3 = mk_buf(vk, gridBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buf stg4 = mk_buf(vk, gridBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buf* chain_stgs[5] = {&stg0, &stg1, &stg2, &stg3, &stg4};
+
+        auto run_parity = [&](const char* label, int nsteps, int step_dx, bool guided, bool hard_cut) {
+            fs.reset_history();
+            for (int f = 0; f <= nsteps; ++f) {
+                fill_scene(static_cast<__fp16*>(chain_stgs[f]->p), w, h,
+                           base_x + f * step_dx, base_y, obj_w, obj_h, hard_cut && (f == nsteps));
+            }
+            std::memset(statsBuf.p, 0, 16);
+            vk_check(vk.pResetCommandBuffer(cmd, 0), "pRst");
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vk_check(vk.pBeginCommandBuffer(cmd, &bi), "pBeg");
+
+            uint32_t slots[4]{0, 0, 0, 0};
+            fs.record_from_uma_buffer(cmd, chain_stgs[0]->b, uint32_t(w), 0);
+            for (int f = 1; f <= nsteps; ++f) {
+                auto rf = fs.record_from_uma_buffer(cmd, chain_stgs[f]->b, uint32_t(w), 0);
+                for (int k = 3; k > 0; --k) slots[k] = slots[k - 1];
+                slots[0] = rf.step_slot;
+            }
+            upload_img(cmd, chain_stgs[0]->b, guideImg.im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            upload_img(cmd, chain_stgs[nsteps]->b, compactImg.im, VK_IMAGE_LAYOUT_GENERAL);
+
+            VkImageMemoryBarrier2 fb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, flowImg.im, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            VkDependencyInfo fdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &fb};
+            vk.fn.cmdPipelineBarrier2(cmd, &fdep);
+
+            FramePC pc{};
+            pc.width = w; pc.height = h; pc.outWidth = w; pc.outHeight = h;
+            pc.action = 7; pc.hdr = 0; pc.white = 1.0f; pc.gridW = w; pc.gridH = h; pc.regional = 5;
+            pc.pad[0] = guided ? 0x200000 : 0;
+            pc.pad[1] = nsteps;
+
+            VkDescriptorImageInfo cmpI{VK_NULL_HANDLE, compactImg.iv, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo guiI{VK_NULL_HANDLE, guideImg.iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo flwI{VK_NULL_HANDLE, flowImg.iv, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo stI{statsBuf.b, 0, 16};
+            VkDescriptorBufferInfo sbs[4];
+            for (int k = 0; k < 4; ++k) {
+                sbs[k] = {fs.tile_buffer(slots[std::min(k, nsteps - 1)]), 0, VK_WHOLE_SIZE};
+            }
+            VkWriteDescriptorSet ws[8]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[0]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[1]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[2]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[3]},
+            };
+            vk.fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPipe);
+            vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPl, 0, 8, ws);
+            vk.fn.cmdPushConstants(cmd, cuPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vk.fn.cmdDispatch(cmd, (fw + 7u) / 8u, (fh + 7u) / 8u, 1u);
+
+            VkImageMemoryBarrier2 rb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, flowImg.im, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            fdep.pImageMemoryBarriers = &rb;
+            vk.fn.cmdPipelineBarrier2(cmd, &fdep);
+            VkBufferImageCopy bic{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {fw, fh, 1}};
+            vk.pCmdCopyImageToBuffer(cmd, flowImg.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, flowRb.b, 1, &bic);
+            vk_check(vk.pEndCommandBuffer(cmd), "pEnd");
+            vk_check(vk.pResetFences(vk.dev, 1, &fence), "pRstF");
+            VkCommandBufferSubmitInfo cbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0};
+            VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbs, 0, nullptr};
+            vk_check(vk.pQueueSubmit2(vk.queue, 1, &sub, fence), "pSub");
+            vk_check(vk.pWaitForFences(vk.dev, 1, &fence, VK_TRUE, 2000000000ull), "pWait");
+
+            std::vector<float> g_rgb(size_t(w) * h * 3u), g_a(size_t(w) * h), c_rgb(size_t(w) * h * 3u);
+            const auto* gp = static_cast<const __fp16*>(chain_stgs[0]->p);
+            const auto* cp = static_cast<const __fp16*>(chain_stgs[nsteps]->p);
+            for (size_t i = 0; i < size_t(w) * h; ++i) {
+                g_rgb[i * 3 + 0] = float(gp[i * 4 + 0]);
+                g_rgb[i * 3 + 1] = float(gp[i * 4 + 1]);
+                g_rgb[i * 3 + 2] = float(gp[i * 4 + 2]);
+                g_a[i]           = float(gp[i * 4 + 3]);
+                c_rgb[i * 3 + 0] = float(cp[i * 4 + 0]);
+                c_rgb[i * 3 + 1] = float(cp[i * 4 + 1]);
+                c_rgb[i * 3 + 2] = float(cp[i * 4 + 2]);
+            }
+            const uint32_t* host_tiles[4]{nullptr, nullptr, nullptr, nullptr};
+            for (int k = 0; k < nsteps; ++k) host_tiles[k] = fs.read_tiles(slots[k]);
+
+            hexen::flow_cpu_ref::FlowCpuConfig fcfg{};
+            fcfg.step_guided = guided;
+            std::vector<uint16_t> cpu_flow;
+            int cfw = 0, cfh = 0;
+            hexen::flow_cpu_ref::run_vk_flow_shader_cpu(
+                c_rgb.data(), g_rgb.data(), g_a.data(), w, h, 0.0f, 0.0f,
+                nsteps, host_tiles, fcfg, cpu_flow, cfw, cfh);
+
+            const auto* gpu_fp = static_cast<const __fp16*>(flowRb.p);
+            int exact = 0, total = int(fw * fh), mism = 0;
+            for (int i = 0; i < total; ++i) {
+                const float gx = float(gpu_fp[i * 4 + 0]);
+                const float gy = float(gpu_fp[i * 4 + 1]);
+                __fp16 cx_h{}, cy_h{};
+                std::memcpy(&cx_h, &cpu_flow[size_t(i) * 4 + 0], 2);
+                std::memcpy(&cy_h, &cpu_flow[size_t(i) * 4 + 1], 2);
+                const float cx = float(cx_h), cy = float(cy_h);
+                if (gx == cx && gy == cy) ++exact;
+                else ++mism;
+            }
+            const double pct = 100.0 * double(exact) / double(total);
+            std::printf("  SHADER PARITY %-18s | exact=%d/%d (%.2f%%) mism=%d\n", label, exact, total, pct, mism);
+            if (pct < 99.0) all_passed = false;
+        };
+
+        run_parity("r38_1step_dx8",  1, 8, false, false);
+        run_parity("r39_1step_dx8",  1, 8, true,  false);
+        run_parity("r39_2step_dx16", 2, 8, true,  false);
+        run_parity("r39_3step_dx24", 3, 8, true,  false);
+        run_parity("r39_4step_dx32", 4, 8, true,  false);
+        run_parity("r39_still_dx0",  1, 0, true,  false);
+        run_parity("r39_hard_cut",   1, 8, true,  true);
+
+        rm_buf(vk, stg4); rm_buf(vk, stg3);
     }
 
     // Mirrored ABBA 2-round GPU timing of flow pass alone (dx=16, 1-step moving scene)

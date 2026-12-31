@@ -33,12 +33,14 @@
 #include "flow_steps.hpp"
 #include "motion_clip.hpp"
 #include "motion_match_eval.hpp"
+#include "flow_shader_cpu_ref.hpp"
 
 namespace {
 
 using namespace hexen::flow_steps;
 using namespace hexen::motion_clip;
 using namespace hexen::motion_match_eval;
+using namespace hexen::flow_cpu_ref;
 
 enum class CatchupMode {
     ShedOnly,
@@ -47,6 +49,8 @@ enum class CatchupMode {
     ExactPlusScaled,
     MeasuredDrawn,
     GpuFlowNoShed,
+    R38GpuInline,   // r38 shipped: up to 4 exact GPU short steps, +-4 + catchup (unguided)
+    R39GpuGuided,   // r39 shipped: up to 4 exact GPU short steps, Direct Step-Guided (+-1)
 };
 
 struct ModeConfig {
@@ -54,6 +58,7 @@ struct ModeConfig {
     CatchupMode mode = CatchupMode::ShedOnly;
     int radius = 2;
     float max_scale = 2.5f;
+    FlowCpuConfig flow_cfg{};
 };
 
 struct ReplayStats {
@@ -123,198 +128,7 @@ void build_cpu_aligned_guide(const float* ref_rgb, int w, int h,
     }
 }
 
-// Exact C++ mirror of native/vk_apex_flow.comp (including primary [-4..+4] search,
-// catch-up candidate synthesis, deduplication, and uniqueness/cost gave-up gate).
-// Writes flow_rgba16f (16x16 tiles, 4 FP16 channels/tile with outDelta in RG).
-uint64_t run_vk_flow_shader_cpu(const float* cur_rgb, const float* guide_rgb,
-                                int w, int h, float disp_x, float disp_y,
-                                int step_count,
-                                const uint32_t* step_tiles0, const uint32_t* step_tiles1,
-                                bool use_time_scale, float time_scale,
-                                int catchup_radius,
-                                std::vector<uint16_t>& flow_rgba16f,
-                                int& flow_w, int& flow_h) {
-    flow_w = (w + 15) / 16;
-    flow_h = (h + 15) / 16;
-    flow_rgba16f.assign(size_t(flow_w) * size_t(flow_h) * 4u, 0u);
-    const int step_cols = (w + 7) / 8;
-    const int step_rows = (h + 7) / 8;
-    const int prior_x = int(std::lround(disp_x));
-    const int prior_y = int(std::lround(disp_y));
-    const int kHalf = 4;
-    const int kSpan = 9;
-    const int kCount = 81;
-    const int kZeroIdx = 40;
-    const int cRad = std::clamp(catchup_radius, 2, 6);
-    const int cSpan = 2 * cRad + 1;
-    const int cCount = cSpan * cSpan;
-    uint64_t catchup_wins = 0;
-
-    for (int ty = 0; ty < flow_h; ++ty) {
-        for (int tx = 0; tx < flow_w; ++tx) {
-            const int cx = std::min(tx * 16 + 8, w - 7);
-            const int cy = std::min(ty * 16 + 8, h - 7);
-            float nowP[9][3];
-            int spx[9], spy[9];
-            for (int j = 0; j < 9; ++j) {
-                const int px = std::clamp(cx + (j % 3 - 1) * 6, 0, w - 1);
-                const int py = std::clamp(cy + (j / 3 - 1) * 6, 0, h - 1);
-                spx[j] = px;
-                spy[j] = py;
-                const size_t idx = (size_t(py) * size_t(w) + size_t(px)) * 3u;
-                nowP[j][0] = cur_rgb[idx + 0];
-                nowP[j][1] = cur_rgb[idx + 1];
-                nowP[j][2] = cur_rgb[idx + 2];
-            }
-
-            float best = 1e4f;
-            float runner = 1e4f;
-            float initial = 0.0f;
-            int chosen_x = 0, chosen_y = 0;
-            bool is_still = false;
-            bool won_catchup = false;
-
-            for (int i = -1; i < kCount; ++i) {
-                if (i == kZeroIdx) continue;
-                const int dx = (i < 0) ? 0 : (i % kSpan - kHalf);
-                const int dy = (i < 0) ? 0 : (i / kSpan - kHalf);
-                float cost = 0.0f;
-                for (int j = 0; j < 9; ++j) {
-                    float ref[3];
-                    const bool ok = sample_guide(guide_rgb, w, h, spx[j] - prior_x - dx, spy[j] - prior_y - dy, ref);
-                    if (ok) {
-                        const float err = std::fabs(nowP[j][0] - ref[0]) +
-                                          std::fabs(nowP[j][1] - ref[1]) +
-                                          std::fabs(nowP[j][2] - ref[2]);
-                        cost += std::min(0.25f, err);
-                    } else {
-                        cost += 0.25f;
-                    }
-                }
-                if (i < 0) {
-                    initial = cost;
-                    if (cost < 0.05f) {
-                        is_still = true;
-                        break;
-                    }
-                }
-                cost += 0.012f * float(std::abs(dx) + std::abs(dy));
-                if (cost < best) {
-                    runner = best;
-                    best = cost;
-                    chosen_x = dx;
-                    chosen_y = dy;
-                } else {
-                    runner = std::min(runner, cost);
-                }
-            }
-
-            if (!is_still && step_count > 0 && step_tiles0) {
-                int pos_x = cx, pos_y = cy;
-                bool step_ok = true;
-                const int sub_x = std::clamp(tx * 2, 0, step_cols - 1);
-                const int sub_y = std::clamp(ty * 2, 0, step_rows - 1);
-                uint32_t bestP0 = 0u;
-                uint32_t bestC0 = 0xFFFFFFFFu;
-                for (int sy = 0; sy < 2; ++sy) {
-                    const int ry = std::min(sub_y + sy, step_rows - 1);
-                    for (int sx = 0; sx < 2; ++sx) {
-                        const int rx = std::min(sub_x + sx, step_cols - 1);
-                        const uint32_t p = step_tiles0[size_t(ry) * size_t(step_cols) + size_t(rx)];
-                        if (((p >> 16u) & 1u) != 0u) {
-                            const uint32_t c = (p >> 17u) & 0x7FFFu;
-                            if (c < bestC0) { bestC0 = c; bestP0 = p; }
-                        }
-                    }
-                }
-                if (bestC0 == 0xFFFFFFFFu) {
-                    step_ok = false;
-                } else {
-                    const int8_t raw_x0 = int8_t(bestP0 & 0xFFu);
-                    const int8_t raw_y0 = int8_t((bestP0 >> 8u) & 0xFFu);
-                    int vx0 = int(raw_x0);
-                    int vy0 = int(raw_y0);
-                    if (use_time_scale && step_count == 1) {
-                        vx0 = int(std::lround(float(raw_x0) * time_scale));
-                        vy0 = int(std::lround(float(raw_y0) * time_scale));
-                    }
-                    pos_x -= vx0;
-                    pos_y -= vy0;
-                    if (pos_x < 0 || pos_y < 0 || pos_x >= w || pos_y >= h) step_ok = false;
-                }
-
-                if (step_ok && step_count == 2 && step_tiles1) {
-                    const int st1x = std::clamp(pos_x / 8, 0, step_cols - 1);
-                    const int st1y = std::clamp(pos_y / 8, 0, step_rows - 1);
-                    const uint32_t p1 = step_tiles1[size_t(st1y) * size_t(step_cols) + size_t(st1x)];
-                    if (((p1 >> 16u) & 1u) == 0u) {
-                        step_ok = false;
-                    } else {
-                        const int8_t raw_x1 = int8_t(p1 & 0xFFu);
-                        const int8_t raw_y1 = int8_t((p1 >> 8u) & 0xFFu);
-                        int vx1 = int(raw_x1);
-                        int vy1 = int(raw_y1);
-                        if (use_time_scale) {
-                            vx1 = int(std::lround(float(raw_x1) * time_scale));
-                            vy1 = int(std::lround(float(raw_y1) * time_scale));
-                        }
-                        pos_x -= vx1;
-                        pos_y -= vy1;
-                        if (pos_x < 0 || pos_y < 0 || pos_x >= w || pos_y >= h) step_ok = false;
-                    }
-                }
-
-                const int step_dx = cx - pos_x;
-                const int step_dy = cy - pos_y;
-                if (step_ok && (std::abs(step_dx) > (kHalf - cRad) || std::abs(step_dy) > (kHalf - cRad))) {
-                    for (int k = 0; k < cCount; ++k) {
-                        const int d2x = (k % cSpan) - cRad;
-                        const int d2y = (k / cSpan) - cRad;
-                        const int dx = step_dx + d2x;
-                        const int dy = step_dy + d2y;
-                        if (std::abs(dx) <= kHalf && std::abs(dy) <= kHalf) continue;
-                        float cost = 0.0f;
-                        for (int j = 0; j < 9; ++j) {
-                            float ref[3];
-                            const bool ok = sample_guide(guide_rgb, w, h, spx[j] - prior_x - dx, spy[j] - prior_y - dy, ref);
-                            if (ok) {
-                                const float err = std::fabs(nowP[j][0] - ref[0]) +
-                                                  std::fabs(nowP[j][1] - ref[1]) +
-                                                  std::fabs(nowP[j][2] - ref[2]);
-                                cost += std::min(0.25f, err);
-                            } else {
-                                cost += 0.25f;
-                            }
-                        }
-                        cost += 0.012f * float(std::abs(d2x) + std::abs(d2y));
-                        if (cost < best) {
-                            runner = best;
-                            best = cost;
-                            chosen_x = dx;
-                            chosen_y = dy;
-                            won_catchup = true;
-                        } else {
-                            runner = std::min(runner, cost);
-                        }
-                    }
-                }
-            }
-
-            if (!is_still) {
-                const bool gave_up = (best >= 0.77f * initial || best > 0.82f || (runner - best) < 0.020f);
-                if (!gave_up) {
-                    const float out_dx = float(prior_x + chosen_x) - disp_x;
-                    const float out_dy = float(prior_y + chosen_y) - disp_y;
-                    const size_t fi = (size_t(ty) * size_t(flow_w) + size_t(tx)) * 4u;
-                    flow_rgba16f[fi + 0] = f32_to_fp16(out_dx);
-                    flow_rgba16f[fi + 1] = f32_to_fp16(out_dy);
-                    if (won_catchup) ++catchup_wins;
-                }
-            }
-        }
-    }
-    return catchup_wins;
-}
+// Use shared exact C++ mirror from tests/flow_shader_cpu_ref.hpp!
 
 // Compute all consecutive real CpuShortStepMatcher steps across a LoadedClip's proxies.
 std::vector<StepResult> precompute_consecutive_steps(const LoadedClip& clip) {
@@ -425,9 +239,10 @@ ReplayStats replay_mode(const LoadedClip& clip,
         // Ingest steps up to the frame available in this mode:
         // - GpuFlowNoShed: GPU flow steps are ready through draw_idx-1 (and draw_idx for catch-up)
         // - CPU-step modes: background worker has steps through aln_idx (or aln_idx-1 if lag)
-        const size_t target_ingest = (cfg.mode == CatchupMode::GpuFlowNoShed)
-            ? draw_idx
-            : aln_idx;
+        const bool is_gpu_steps = (cfg.mode == CatchupMode::GpuFlowNoShed ||
+                                   cfg.mode == CatchupMode::R38GpuInline ||
+                                   cfg.mode == CatchupMode::R39GpuGuided);
+        const size_t target_ingest = is_gpu_steps ? draw_idx : aln_idx;
         while (ingested_up_to <= target_ingest && ingested_up_to < consec_steps.size()) {
             const auto& sr = consec_steps[ingested_up_to];
             if (!sr.tiles.empty()) {
@@ -442,7 +257,7 @@ ReplayStats replay_mode(const LoadedClip& clip,
             history.build_chain_by_time(clip.proxies[corr_idx].meta.capture_ms,
                                         clip.proxies[aln_idx].meta.capture_ms,
                                         chain_field,
-                                        /*allow_one_step_extrap=*/(cfg.mode != CatchupMode::GpuFlowNoShed));
+                                        /*allow_one_step_extrap=*/(!is_gpu_steps));
         const float disp_x = chain_ok ? 0.0f : dm.cpu_dx;
         const float disp_y = chain_ok ? 0.0f : dm.cpu_dy;
         build_cpu_aligned_guide(proxies_f32[corr_idx].data(), w, h,
@@ -450,8 +265,7 @@ ReplayStats replay_mode(const LoadedClip& clip,
 
         // Choose catch-up step buffer(s) and time scaling for this mode.
         int step_count = 0;
-        const uint32_t* sb0 = nullptr;
-        const uint32_t* sb1 = nullptr;
+        const uint32_t* sbs[4]{nullptr, nullptr, nullptr, nullptr};
         bool use_time_scale = false;
         float time_scale = 1.0f;
         StepResult direct_step;
@@ -467,20 +281,32 @@ ReplayStats replay_mode(const LoadedClip& clip,
             pyr_b.build_from_rgb32f(proxies_f32[draw_idx].data(), w, h);
             direct_matcher.compute(pyr_a, pyr_b, nullptr, direct_step);
             if (!direct_step.tiles.empty()) {
-                sb0 = direct_step.tiles.data();
+                sbs[0] = direct_step.tiles.data();
                 step_count = 1;
             }
         } else if (cfg.mode == CatchupMode::GpuFlowNoShed) {
             // Exact consecutive GPU steps from aln_idx -> draw_idx (1 or 2 steps, zero lag).
             if (frame_gap == 1 && !consec_steps[draw_idx].tiles.empty()) {
-                sb0 = consec_steps[draw_idx].tiles.data();
+                sbs[0] = consec_steps[draw_idx].tiles.data();
                 step_count = 1;
             } else if (frame_gap >= 2 && !consec_steps[draw_idx].tiles.empty() &&
                        !consec_steps[draw_idx - 1].tiles.empty()) {
-                sb0 = consec_steps[draw_idx].tiles.data();
-                sb1 = consec_steps[draw_idx - 1].tiles.data();
+                sbs[0] = consec_steps[draw_idx].tiles.data();
+                sbs[1] = consec_steps[draw_idx - 1].tiles.data();
                 step_count = 2;
             }
+        } else if (cfg.mode == CatchupMode::R38GpuInline || cfg.mode == CatchupMode::R39GpuGuided) {
+            // Exact r38/r39 GPU inline short steps: up to 4 consecutive steps draw_idx, draw_idx-1, ...
+            const int want = std::min(4, frame_gap);
+            int avail = 0;
+            for (int k = 0; k < want; ++k) {
+                if (draw_idx >= size_t(k) && !consec_steps[draw_idx - size_t(k)].tiles.empty()) {
+                    sbs[avail++] = consec_steps[draw_idx - size_t(k)].tiles.data();
+                } else {
+                    break;
+                }
+            }
+            step_count = avail;
         } else {
             // CPU-step guess from latest step available at aligned frame (aln_idx).
             const StepResult* newest = (aln_idx < consec_steps.size() && !consec_steps[aln_idx].tiles.empty())
@@ -495,14 +321,14 @@ ReplayStats replay_mode(const LoadedClip& clip,
                     ++st.steps_too_old;
                     step_count = 0;
                 } else if (cfg.mode == CatchupMode::R37Unscaled) {
-                    sb0 = newest->tiles.data();
-                    sb1 = prev ? prev->tiles.data() : newest->tiles.data();
+                    sbs[0] = newest->tiles.data();
+                    sbs[1] = prev ? prev->tiles.data() : newest->tiles.data();
                     step_count = std::min(2, std::min(frame_gap, prev ? 2 : 1));
                     ++st.steps_guessed;
                 } else if (cfg.mode == CatchupMode::TimeScaled) {
                     const double gap_dt = std::max(0.0, draw_t - aln_t);
                     time_scale = std::clamp(float(gap_dt / step_dt), 0.0f, cfg.max_scale);
-                    sb0 = newest->tiles.data();
+                    sbs[0] = newest->tiles.data();
                     step_count = (time_scale > 0.05f) ? 1 : 0;
                     use_time_scale = true;
                     if (step_count > 0) ++st.steps_guessed;
@@ -513,15 +339,15 @@ ReplayStats replay_mode(const LoadedClip& clip,
                         const double rem_dt = std::max(0.0, draw_t - exact_s.to_ms);
                         const double ex_dt = std::max(1.0, exact_s.to_ms - exact_s.from_ms);
                         time_scale = std::clamp(float(rem_dt / ex_dt), 0.0f, cfg.max_scale);
-                        sb0 = exact_s.tiles.data();  // exact aln -> aln+1
-                        sb1 = exact_s.tiles.data();  // scaled extrap aln+1 -> draw
+                        sbs[0] = exact_s.tiles.data();  // exact aln -> aln+1
+                        sbs[1] = exact_s.tiles.data();  // scaled extrap aln+1 -> draw
                         step_count = (time_scale > 0.05f) ? 2 : 1;
-                        use_time_scale = true; // note: in this helper scales sb1 when step_count==2!
+                        use_time_scale = true;
                         ++st.steps_guessed;
                     } else {
                         const double gap_dt = std::max(0.0, draw_t - aln_t);
                         time_scale = std::clamp(float(gap_dt / step_dt), 0.0f, cfg.max_scale);
-                        sb0 = newest->tiles.data();
+                        sbs[0] = newest->tiles.data();
                         step_count = (time_scale > 0.05f) ? 1 : 0;
                         use_time_scale = true;
                         if (step_count > 0) ++st.steps_guessed;
@@ -530,12 +356,18 @@ ReplayStats replay_mode(const LoadedClip& clip,
             }
         }
 
+        FlowCpuConfig fcfg = cfg.flow_cfg;
+        fcfg.step_guided = (cfg.mode == CatchupMode::R39GpuGuided);
+        fcfg.use_time_scale = use_time_scale;
+        fcfg.time_scale = time_scale;
+        fcfg.catchup_radius = cfg.radius;
+
         int flow_w = 0, flow_h = 0;
-        st.catchup_wins += run_vk_flow_shader_cpu(
-            proxies_f32[draw_idx].data(), guide_rgb.data(), w, h,
-            disp_x, disp_y, step_count, sb0, sb1,
-            use_time_scale, time_scale, cfg.radius,
-            flow_rgba16f, flow_w, flow_h);
+        const FlowCpuCounts fcnt = run_vk_flow_shader_cpu(
+            proxies_f32[draw_idx].data(), guide_rgb.data(), nullptr, w, h,
+            disp_x, disp_y, step_count, sbs, fcfg,
+            flow_rgba16f, flow_w, flow_h, frame_gap);
+        st.catchup_wins += fcnt.catchup_wins;
 
         if (eval.should_sample()) {
             const float* g_ptr = guide_rgb.data();
@@ -657,6 +489,8 @@ std::vector<ModeConfig> default_modes() {
         {"time_scaled_r6",  CatchupMode::TimeScaled,      6, 2.5f},
         {"measured_drawn",  CatchupMode::MeasuredDrawn,   2, 2.5f},
         {"gpu_flow_noshed", CatchupMode::GpuFlowNoShed,   2, 2.5f},
+        {"r38_gpu_inline",  CatchupMode::R38GpuInline,    2, 2.5f},
+        {"r39_gpu_guided",  CatchupMode::R39GpuGuided,    2, 2.5f},
     };
 }
 
