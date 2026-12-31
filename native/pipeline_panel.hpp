@@ -521,7 +521,10 @@ void paint_dashboard(HDC screen) {
                     break;
                 case S::Alignment:
                     name = p.motion ? "Local motion" : "Alignment";
-                    sub = p.motion ? "Align edit" : "Local off";
+                    sub = !p.motion ? "Local off"
+                        : (hooks_.get_direct_drive && hooks_.get_direct_drive() && hooks_.gpu_active && hooks_.gpu_active())
+                              ? "Direct Drive"
+                              : "Align edit";
                     icon = "✥";
                     break;
                 case S::Prediction:
@@ -1148,8 +1151,25 @@ void paint_dashboard(HDC screen) {
                     if (p.midpoint)
                         tiles();
                 } else {
-                    toggle_card("Local motion", "Track lighting against the latest source", p.motion,
-                                K::ToggleLocalMotion);
+                    if (hooks_.get_direct_drive && hooks_.set_direct_drive) {
+                        const bool dd_on = hooks_.get_direct_drive();
+                        const bool gpu_on = !hooks_.gpu_active || hooks_.gpu_active();
+                        half_card(413, y, 171, 48,
+                                  "Local motion",
+                                  p.motion ? "On  ·  Aligns edits" : "Off  ·  Global only",
+                                  p.motion, lime, green, K::ToggleLocalMotion);
+                        half_card(596, y, 171, 48,
+                                  "Direct Drive",
+                                  !p.motion ? "Needs Local motion"
+                                  : !gpu_on ? "Needs DX12 / Vulkan"
+                                  : dd_on   ? "On  ·  GPU short-step"
+                                            : "Off  ·  CPU fallback",
+                                  dd_on && p.motion && gpu_on, lime, green, K::ToggleDirectDrive);
+                        y += 53;
+                    } else {
+                        toggle_card("Local motion", "Track lighting against the latest source", p.motion,
+                                    K::ToggleLocalMotion);
+                    }
                     if (hooks_.can_framewarp && hooks_.can_framewarp()) {
                         const bool enabled = hooks_.framewarp();
                         toggle_card(enabled ? "Framewarp   ·   Auto" : "Framewarp   ·   Off",

@@ -3249,6 +3249,8 @@ struct OverlayState {
     std::atomic<int> vk_catchup_radius{4};          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     std::atomic<float> vk_catchup_scale_max{2.5f};  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     std::atomic<bool> vk_inline_gpu_step{true};     // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
+    std::atomic<bool> dx12_inline_gpu_step{true};   // r38 DX12 catch-up: Node-1 async compute 3-level SAD short-step (default ON, --no-dx12-inline-gpu-step opt-out)
+    bool saved_direct_drive = true;                 // Persisted UI Direct Drive preference (shared across DX12 & Vulkan)
     std::atomic<bool> flow_step_guided{false};      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; opt-in --flow-step-guided)
     std::atomic<bool> async_1x_foveate{false};      // r39 Track 3: Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (opt-in --async-1x-foveate)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
@@ -3603,7 +3605,7 @@ struct OverlayState {
     }
     std::atomic<double> ground_fresh_until{0};
     std::atomic<double> slip_eco_until{0};
-    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, dx12_inline_gpu_step=true, dx12_early_pickup=true, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
+    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, dx12_early_pickup=true, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false,thermal_fresh=true,refresh_lock=false;
@@ -4000,6 +4002,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"foveation", overlay_extras::foveation_json(st.foveation.load())},
             {"hud_guard", st.hud_guard.load(std::memory_order_relaxed)},
             {"local_motion", st.local_motion.load(std::memory_order_relaxed)},
+            {"direct_drive", st.saved_direct_drive},
             {"surface_lock", st.surface_lock.load(std::memory_order_relaxed)},
             {"white_point_mode", st.white_point_mode.load(std::memory_order_relaxed)},
             {"white_point_pct", st.white_point_pct.load(std::memory_order_relaxed)},
@@ -9128,7 +9131,7 @@ struct SessionTelemetry {
             {"quiet_worker",st.quiet_worker},{"quiet_present",st.quiet_present},
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
-            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},{"async_1x_foveate",st.async_1x_foveate.load()},
+            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step.load(std::memory_order_relaxed)},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},{"async_1x_foveate",st.async_1x_foveate.load()},
             {"dx12_draw_timers", st.dx12_draw_timers ? Json{
                 {"enabled", true},
                 {"samples", dx12_draw_timers.samples},
@@ -13600,7 +13603,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 const bool resident=player_route || st.sync_resident;
                                                 const bool need_cs = compute || area;
                                                 const bool use_flow_cs = st.dx12_compute_flow && need_cs && !st.resolve_compute && !resident;
-                                                const bool use_inline_step = st.dx12_inline_gpu_step && use_flow_cs && !st.sync_mode.load(std::memory_order_relaxed);
+                                                const bool can_inline_step = use_flow_cs && !st.sync_mode.load(std::memory_order_relaxed);
+                                                const bool use_inline_step = can_inline_step && st.dx12_inline_gpu_step.load(std::memory_order_relaxed);
                                                 const bool slip=(auto_warp || st.slip_mode) && compute && overlap && direct_capture &&
                                                     warp_fmt_ok && cw>=320 && ch>=192 &&
                                                     g2_w>=160 && g2_h>=96 && (!st.warp_camera || (ch>=256 && g1_h+g2_h>=288));
@@ -13612,7 +13616,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     slip && st.warp_camera?std::addressof(camera_ps):nullptr,st.warp_cubic,
                                                     slip && st.warp_camera?std::addressof(hold_cs):nullptr,st.draw_fit || sync_draw,resident,sync_draw,false,
                                                     use_flow_cs?std::addressof(flow_cs):nullptr,
-                                                    use_inline_step?std::addressof(flow_catchup_cs):nullptr);
+                                                    can_inline_step?std::addressof(flow_catchup_cs):nullptr);
                                                 auto r=std::make_unique<Dx12Hybrid>(adapter.Get(),device.Get(),ctx.Get(),
                                                     cw,ch,v.Get(),p.Get(),direct_capture.Get(),st.dx12_high,
                                                     st.isolate_queue,compute?cs.Get():nullptr,compute && (overlap || st.adaptive_proxy) ?
@@ -14288,6 +14292,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu->poll(mixed_pair ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
                                               *engine.unified_engines[size_t(out_pidx)],pool,st.active_rate(),pipe.next_expected_work_ms.load());
                                 }
+                                if (dx12) {
+                                    dx12->set_inline_gpu_flow_step(st.dx12_inline_gpu_step.load(std::memory_order_relaxed));
+                                    dx12->flow_step_guided = st.flow_step_guided.load(std::memory_order_relaxed);
+                                }
                                 if (dx12 && dx12->selection)
                                     dx12->router.admission(sess_tel.admission.timeouts,*dx12->selection,
                                                            (overlap || st.long_backoff) ? now_ms() : 0);
@@ -14561,6 +14569,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         // r38 Step 3A Option A: Inline drawCmd GPU short-steps have zero extra
                                         // VkSubmitInfo2 batch and zero stepDoneSem wait (0.20 ms inline), so keep
                                         // them active under contention instead of shedding to lagged CPU steps.
+                                        vk->set_inline_gpu_flow_step(st.vk_inline_gpu_step.load(std::memory_order_relaxed));
+                                        vk->set_flow_step_guided(st.flow_step_guided.load(std::memory_order_relaxed));
                                         const bool inline_step_active =
                                             st.vk_inline_gpu_step.load(std::memory_order_relaxed) &&
                                             vk->flow_steps_inline_active();
@@ -26074,6 +26084,7 @@ int wmain(int argc, wchar_t** argv) {
     int vk_catchup_radius = 4;          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
+    bool has_direct_drive_arg = false;
     bool flow_step_guided = false;      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
     bool async_1x_foveate = false;      // r39 Track 3: Single-pass 1x Async foveation (opt-in)
     double vk_shed_hold_ms = 0.0;
@@ -26490,8 +26501,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--vk-catchup-scale-max" || arg.rfind(L"--vk-catchup-scale-max=", 0) == 0) {
                 vk_catchup_scale_max = std::clamp(std::stof(arg == L"--vk-catchup-scale-max" ? need() : std::wstring(arg.substr(23))), 0.5f, 6.0f);
             }
-            else if (arg == L"--vk-inline-gpu-step") vk_inline_gpu_step = true;
-            else if (arg == L"--no-vk-inline-gpu-step") vk_inline_gpu_step = false;
+            else if (arg == L"--vk-inline-gpu-step") { vk_inline_gpu_step = true; has_direct_drive_arg = true; }
+            else if (arg == L"--no-vk-inline-gpu-step") { vk_inline_gpu_step = false; has_direct_drive_arg = true; }
             else if (arg == L"--flow-step-guided") flow_step_guided = true;
             else if (arg == L"--no-flow-step-guided") flow_step_guided = false;
             else if (arg == L"--async-1x-foveate") async_1x_foveate = true;
@@ -26883,8 +26894,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-dx12-foveate-area") dx12_foveate_area=false;
             else if (arg == L"--dx12-draw-timers") dx12_draw_timers=true;
             else if (arg == L"--no-dx12-draw-timers") dx12_draw_timers=false;
-            else if (arg == L"--dx12-inline-gpu-step") dx12_inline_gpu_step=true;
-            else if (arg == L"--no-dx12-inline-gpu-step") dx12_inline_gpu_step=false;
+            else if (arg == L"--dx12-inline-gpu-step") { dx12_inline_gpu_step=true; has_direct_drive_arg = true; }
+            else if (arg == L"--no-dx12-inline-gpu-step") { dx12_inline_gpu_step=false; has_direct_drive_arg = true; }
             else if (arg == L"--dx12-early-pickup") dx12_early_pickup=true;
             else if (arg == L"--no-dx12-early-pickup") dx12_early_pickup=false;
             else if (arg == L"--dx12-wide-refine") dx12_wide_refine=true;
@@ -27553,6 +27564,11 @@ int wmain(int argc, wchar_t** argv) {
                     st.history = overlay_extras::HistoryPreferences::read(pj);
                     if (!has_hud_arg) hud_guard = pj.value("hud_guard", hud_guard);
                     if (!has_motion_arg) local_motion = pj.value("local_motion", local_motion);
+                    st.saved_direct_drive = pj.value("direct_drive", true);
+                    if (!has_direct_drive_arg && pj.contains("direct_drive")) {
+                        vk_inline_gpu_step = st.saved_direct_drive;
+                        dx12_inline_gpu_step = st.saved_direct_drive;
+                    }
                     if (!has_surface_lock_arg) surface_lock = std::clamp(pj.value("surface_lock", surface_lock), 0, 2);
                     if (!has_wp_arg) {
                         white_point_mode = std::clamp(pj.value("white_point_mode", white_point_mode), 0, 2);
@@ -27775,7 +27791,7 @@ int wmain(int argc, wchar_t** argv) {
         st.dx12_render_pass = dx12_render_pass;
         st.dx12_defer_join = dx12_defer_join;
         st.dx12_wide_refine = dx12_wide_refine;
-        st.dx12_inline_gpu_step = dx12_inline_gpu_step;
+        st.dx12_inline_gpu_step.store(dx12_inline_gpu_step, std::memory_order_relaxed);
         st.dx12_early_pickup = dx12_early_pickup;
         st.relax_idle_power.store(relax_idle_power);
         st.session_log_path = session_log_path;
@@ -28577,6 +28593,20 @@ int wmain(int argc, wchar_t** argv) {
                 st.notify_worker();
                 st.set_toast(!v ? "Local motion off" : st.sync_mode.load()
                     ? "Local motion enabled for Async. Uncheck Sync to use it." : "Local motion on");
+            };
+            hooks.get_direct_drive = [&st]() {
+                return st.vk_active
+                    ? st.vk_inline_gpu_step.load(std::memory_order_relaxed)
+                    : st.dx12_inline_gpu_step.load(std::memory_order_relaxed);
+            };
+            hooks.set_direct_drive = [&st](bool v) {
+                st.saved_direct_drive = v;
+                st.dx12_inline_gpu_step.store(v, std::memory_order_release);
+                st.vk_inline_gpu_step.store(v, std::memory_order_release);
+                save_overlay_prefs(st);
+                st.notify_worker();
+                st.set_toast(v ? "Direct Drive GPU motion: ON" : "Direct Drive GPU motion: OFF (CPU fallback)");
+                log_status(st, v ? "Direct Drive GPU motion ON (UI)" : "Direct Drive GPU motion OFF (UI)");
             };
             hooks.get_hud_guard = [&st]() { return st.hud_guard.load(std::memory_order_relaxed); };
             hooks.set_hud_guard = [&st](bool v) {

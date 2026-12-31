@@ -1263,6 +1263,16 @@ struct Dx12Hybrid {
         }
         inline_gpu_flow_step = true;
     }
+    void set_inline_gpu_flow_step(bool enable) {
+        if (inline_gpu_flow_step == enable) return;
+        if (enable) {
+            enable_inline_flow_steps();
+            if (flow_steps) flow_steps->reset_history();
+        } else {
+            inline_gpu_flow_step = false;
+            if (flow_steps) flow_steps->reset_history();
+        }
+    }
     void invalidate_grids() {
         for (auto &s : ring) { s.grid_version = 0; s.pair = -1; }
         for (auto &p : pairs) { p.version = 0; p.uploaded = false; p.direct_packed = false; }

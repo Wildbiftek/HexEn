@@ -1335,6 +1335,9 @@ int wmain(int argc,wchar_t** argv) {
     live.sync_frame_gen=[&]{return frame_gen;};
     live.toggle_frame_gen=[&]{frame_gen=!frame_gen;};
     live.get_local_motion=[] {return true;};
+    bool live_direct_drive = true;
+    live.get_direct_drive=[&]{return live_direct_drive;};
+    live.set_direct_drive=[&](bool v){live_direct_drive=v;};
     live.get_family=[] {return 0;};
     int selected_grid=6;
     live.get_preset=[&] {return selected_grid;};
@@ -1419,6 +1422,9 @@ int wmain(int argc,wchar_t** argv) {
         PanelProbe::render_with_ticker(p, std::filesystem::path(argv[1]) / "DashboardTickerHover.png", 2, true);
     }
     click("Motion"); render("WarpMotion");
+    assert(p.find_button("Direct Drive", tile));
+    click("Direct Drive"); assert(!live_direct_drive);
+    click("Direct Drive"); assert(live_direct_drive);
     click("Framewarp   ·   Auto"); render("WarpOff"); assert(!warp_on);
     click("Framewarp   ·   Off"); assert(warp_on);
     warp_available=false; render("WarpUnsupported");

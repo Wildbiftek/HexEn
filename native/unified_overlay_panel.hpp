@@ -197,6 +197,8 @@ struct PanelHooks {
     std::function<void(int,int)> set_history;
     std::function<std::vector<float>()> history_map;
     std::function<void(bool)> set_local_motion;
+    std::function<bool()> get_direct_drive;
+    std::function<void(bool)> set_direct_drive;
     std::function<bool()> get_hud_guard;
     std::function<void(bool)> set_hud_guard;
     std::function<int()> get_surface_lock;
@@ -654,7 +656,7 @@ private:
         CycleHdr,
         CycleWhitePoint,
         CycleSurfaceLock,
-        ToggleLocalMotion, ShareCpu, StallRefresh, Output, EffectRate, Prediction, RefineTiles, FrameGen,
+        ToggleLocalMotion, ToggleDirectDrive, ShareCpu, StallRefresh, Output, EffectRate, Prediction, RefineTiles, FrameGen,
         CycleXray,
         SnapPng,
         PinApp,
@@ -778,8 +780,14 @@ private:
         auto motion=[&]() {
             if (hooks_.get_local_motion && hooks_.set_local_motion) {
                 if (page_==BtnKind::Tools && hooks_.get_share_cpu && hooks_.set_share_cpu) {
-                    cell(BtnKind::ToggleLocalMotion,"Local motion",0,2);
-                    cell(BtnKind::ShareCpu,"Share CPU",1,2);
+                    if (hooks_.get_direct_drive && hooks_.set_direct_drive) {
+                        cell(BtnKind::ToggleLocalMotion,"Local motion",0,3);
+                        cell(BtnKind::ToggleDirectDrive,"Direct Drive",1,3);
+                        cell(BtnKind::ShareCpu,"Share CPU",2,3);
+                    } else {
+                        cell(BtnKind::ToggleLocalMotion,"Local motion",0,2);
+                        cell(BtnKind::ShareCpu,"Share CPU",1,2);
+                    }
                 } else add(BtnKind::ToggleLocalMotion,"Local motion",0,inner_w);
                 y+=32;
             }
@@ -1333,6 +1341,9 @@ private:
             case BtnKind::ToggleLocalMotion:
                 if (hooks_.get_local_motion && hooks_.set_local_motion) hooks_.set_local_motion(!hooks_.get_local_motion());
                 break;
+            case BtnKind::ToggleDirectDrive:
+                if (hooks_.get_direct_drive && hooks_.set_direct_drive) hooks_.set_direct_drive(!hooks_.get_direct_drive());
+                break;
             case BtnKind::ToggleHudGuard:
                 if (hooks_.get_hud_guard && hooks_.set_hud_guard)
                     hooks_.set_hud_guard(!hooks_.get_hud_guard());
@@ -1585,6 +1596,8 @@ private:
         if (!mini_mode_ && hooks_.get_share_cpu && hooks_.get_share_cpu()) signature += "|share";
         if (!mini_mode_ && hooks_.get_local_motion)
             signature += hooks_.get_local_motion() ? "|local" : "|global";
+        if (!mini_mode_ && hooks_.get_direct_drive)
+            signature += hooks_.get_direct_drive() ? "|dd1" : "|dd0";
         if (!mini_mode_ && hooks_.get_deadline)
             return signature + (tel.capture_denied ? "|wait|" : "|") +
                    std::to_string(tel.hwinfo_sources) + "|" + std::to_string(tel.ac) + "|" + std::to_string(tel.battery) + "|" + std::to_string(hooks_.get_deadline()) + "|" +
@@ -1889,6 +1902,7 @@ private:
         }
         const int deadline = hooks_.get_deadline ? hooks_.get_deadline() : 0;
         const bool local_motion = hooks_.get_local_motion && hooks_.get_local_motion();
+        const bool direct_drive = hooks_.get_direct_drive && hooks_.get_direct_drive();
         if (!compact_ && page_==BtnKind::Tools && hooks_.get_deadline && hooks_.set_deadline) {
             using State = overlay_extras::DeadlineState;
             const wchar_t* status = L"BURST";
@@ -1915,12 +1929,13 @@ private:
             if (b.kind==BtnKind::Raise && !parked_) continue;
             const bool hov = (i == hover_idx_);
             const bool motion_button = b.kind == BtnKind::ToggleLocalMotion;
+            const bool dd_button = b.kind == BtnKind::ToggleDirectDrive;
             const bool focus_check=b.kind==BtnKind::Foveation;
             const bool history_check=b.kind==BtnKind::InputHistory && b.param==history_toggle && !hooks_.history_lab;
             const bool stall_button=b.kind==BtnKind::StallRefresh;
-            const bool checkbox = stall_button || b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checkbox = stall_button || b.kind==BtnKind::ShareCpu || history_check || focus_check || motion_button || dd_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
             const bool checked = stall_button ? hooks_.get_stall() : b.kind==BtnKind::ShareCpu ? hooks_.get_share_cpu() : history_check ? history_on : b.kind==BtnKind::Foveation ? focus.enabled :
-                motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
+                motion_button ? local_motion : dd_button ? direct_drive : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
             COLORREF fg = RGB(225, 234, 248);
@@ -2421,6 +2436,7 @@ private:
                 case BtnKind::Output: footer=hooks_.can_auto_output && !hooks_.can_auto_output() ?
                     L"Auto requires X2, a recent Adreno driver and FP16." : L"Auto prefers opaque DXGI. Compatible uses CPU."; break;
                 case BtnKind::ToggleLocalMotion: footer=L"Align the last correction in Async"; break;
+                case BtnKind::ToggleDirectDrive: footer=L"Direct Drive inline GPU short-step motion (DX12 & Vulkan)"; break;
                 case BtnKind::Tools: footer=L"Neural history, motion, timing and power"; break;
                 case BtnKind::Models: footer=L"Switch the active model"; break;
                 case BtnKind::ToggleDeadline: footer=L"Allow lower NPU power when Sync has time to spare"; break;
