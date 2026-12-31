@@ -75,6 +75,7 @@ struct ProxyRouter {
     uint64_t timeouts=0;
     unsigned strikes=0;
     bool timeout_hold=false;
+    bool steady_compute=false;
     double last_timeout=0;
     bool uses_compute() const { return state!=State::Graphics; }
     void clear() { count=late=0; sum=gaps=0; }
@@ -153,7 +154,8 @@ struct ProxyRouter {
             return;
         }
         const bool gains=wait+3<=baseline && wait<=.8*baseline;
-        const bool slower=frame>period*1.15+1;
+        const bool strong_gain=steady_compute && wait<=.4*baseline && (baseline-wait)>=8.;
+        const bool slower=frame>period*(strong_gain ? 1.35 : 1.15)+(strong_gain ? 2. : 1.);
         if (state==State::Trial) {
             if (stats.kept+stats.rejected==0) {
                 stats.initial_wait[0]=baseline;
@@ -165,7 +167,7 @@ struct ProxyRouter {
                 ++stats.rejected;
                 stats.lost_cadence+=slower;
                 stats.no_gain+=!gains;
-                graphics(36);
+                graphics((steady_compute && gains) ? 12u : 36u);
             } else {
                 ++stats.kept;
                 state=State::Compute;
@@ -174,8 +176,12 @@ struct ProxyRouter {
         }
         // Give split graphics back a quiet 60 Hz scene. Require two windows
         // before abandoning an established gain or retrying after a load shift.
+        // When steady_compute is active, established Compute does not evict
+        // simply because natural scene complexity shifted frame time above the
+        // initial 12-frame startup period; lost wait gain or admission timeouts
+        // still retreat immediately.
         calm=frame<=19 && wait<5 ? calm+1 : 0;
-        bad=(!gains || slower) ? bad+1 : 0;
+        bad=(!gains || (!steady_compute && slower)) ? bad+1 : 0;
         if (calm>=2 || bad>=2) {
             if (calm>=2) ++stats.quiet; else ++stats.slow;
             graphics(12);

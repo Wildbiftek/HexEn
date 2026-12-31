@@ -3601,7 +3601,7 @@ struct OverlayState {
     }
     std::atomic<double> ground_fresh_until{0};
     std::atomic<double> slip_eco_until{0};
-    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, dx12_inline_gpu_step=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
+    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, dx12_inline_gpu_step=false, dx12_early_pickup=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false,thermal_fresh=true,refresh_lock=false;
@@ -9125,7 +9125,7 @@ struct SessionTelemetry {
             {"quiet_worker",st.quiet_worker},{"quiet_present",st.quiet_present},
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
-            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},
+            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},{"dx12_early_pickup",st.dx12_early_pickup},
             {"dx12_draw_timers", st.dx12_draw_timers ? Json{
                 {"enabled", true},
                 {"samples", dx12_draw_timers.samples},
@@ -12788,6 +12788,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (wait==WAIT_FAILED) readbacks.disable();
                         } else if (proxy_eligible()) {
+                            // If DX12 early pickup is active and the async Node-1 proxy
+                            // already finished, feed Hexagon before entering the WGC wait
+                            // so a ready game frame cannot starve the wake event.
+                            if (st.dx12_early_pickup && dx12 && gpu->last < gpu->sampled_at &&
+                                WaitForSingleObject(gpu->wake, 0) == WAIT_OBJECT_0) {
+                                prepare_proxy(false);
+                            }
                             // Prefer a ready game image. At most one proxy wake per
                             // capture wait, with no extension of the original deadline.
                             const double until=now_ms()+wgc_wait_ms;
@@ -13618,6 +13625,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 r->use_render_pass = st.dx12_render_pass;
                                                 r->foveate_area = st.dx12_foveate_area;
                                                 r->eval_flow_readback = (st.eval_motion_match_stride.load(std::memory_order_relaxed) > 0);
+                                                r->router.steady_compute = st.dx12_early_pickup;
                                                 if (use_inline_step) r->enable_inline_flow_steps();
                                                 if (st.dx12_draw_timers) r->enable_draw_timers();
 #ifdef HEXEN_SCANOUT_LAB
@@ -17093,6 +17101,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             attempt();
                             hr_check(borrowed.release(),"Return Slipstream WGC input");
                             close_winrt(frame);
+                        } else if (st.dx12_early_pickup && dx12 && !hold_slip && proxy_eligible() &&
+                                   gpu->last < gpu->sampled_at &&
+                                   WaitForSingleObject(gpu->wake, 0) == WAIT_OBJECT_0) {
+                            prepare_proxy(false);
                         } else if (vk && vk->framewarp_active() && st.vk_framewarp.load(std::memory_order_relaxed) &&
                                    st.framewarp_enabled.load(std::memory_order_relaxed) &&
                                    !st.sync_mode.load(std::memory_order_relaxed) &&
@@ -26090,6 +26102,7 @@ int wmain(int argc, wchar_t** argv) {
     bool dx12_foveate_area = true; // Default ON whenever foveation is active (--no-dx12-foveate-area opt-out)
     bool dx12_draw_timers = false; // r38 Step 4: Off-by-default DX12 draw GPU timers (--dx12-draw-timers)
     bool dx12_inline_gpu_step = false; // DX12 catch-up: inline HLSL 3-level SAD short-step + catch-up (--dx12-inline-gpu-step)
+    bool dx12_early_pickup = false; // DX12 catch-up: post-Present1/pre-WGC non-blocking proxy wake + steady ProxyRouter (--dx12-early-pickup)
     bool dx12_compute_flow = true, dx12_render_pass = true, dx12_defer_join = false;
     int slip_mode=0;
     bool warp_camera=false, warp_early=false, warp_adaptive=false, warp_forecast=false;
@@ -26844,6 +26857,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--dx12-warp-separate") warp_separate=true;
             else if (arg == L"--dx12-warp-seed") warp_seed=true;
             else if (arg == L"--dx12-discard") dx12_discard=true;
+            else if (arg == L"--no-dx12-discard") dx12_discard=false;
             else if (arg == L"--dx12-compute-flow") dx12_compute_flow=true;
             else if (arg == L"--no-dx12-compute-flow") dx12_compute_flow=false;
             else if (arg == L"--dx12-render-pass") dx12_render_pass=true;
@@ -26858,6 +26872,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-dx12-draw-timers") dx12_draw_timers=false;
             else if (arg == L"--dx12-inline-gpu-step") dx12_inline_gpu_step=true;
             else if (arg == L"--no-dx12-inline-gpu-step") dx12_inline_gpu_step=false;
+            else if (arg == L"--dx12-early-pickup") dx12_early_pickup=true;
+            else if (arg == L"--no-dx12-early-pickup") dx12_early_pickup=false;
             else if (arg == L"--dx12-wide-refine") dx12_wide_refine=true;
             else if (arg == L"--identity-align-skip") identity_align_skip=true;
             else if (arg == L"--slack-eco") slack_eco=true;
@@ -27745,6 +27761,7 @@ int wmain(int argc, wchar_t** argv) {
         st.dx12_defer_join = dx12_defer_join;
         st.dx12_wide_refine = dx12_wide_refine;
         st.dx12_inline_gpu_step = dx12_inline_gpu_step;
+        st.dx12_early_pickup = dx12_early_pickup;
         st.relax_idle_power.store(relax_idle_power);
         st.session_log_path = session_log_path;
         st.session_seconds = session_seconds;

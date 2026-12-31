@@ -98,6 +98,52 @@ static void check_submission_window() {
     assert(!router.cooldown);
     router.admission(6,stats,t);
     assert(router.cooldown==36 && stats.extensions==3);
+    // Steady-compute router guard (--dx12-early-pickup):
+    // Tolerates natural scene-orbit frame-time swings when Node-1 compute cuts
+    // proxy wait by >=8ms & >=60%, never evicts established compute on stale
+    // startup period, yet still rejects true >35% slowdowns, lost wait gains,
+    // quiet 60 Hz idle, and admission timeouts.
+    {
+        ProxyRouter sr;
+        sr.steady_compute = true;
+        ProxyRouter::Stats sstats;
+        double st = 10.0;
+        auto srun = [&](int count, double frame, double delay) {
+            while (count--) {
+                st += frame;
+                sr.begin(st, sstats);
+                sr.observe(sr.epoch, st, frame, delay, sstats);
+            }
+        };
+        srun(12, 34.9, 28.7);
+        assert(sr.uses_compute() && sstats.trials == 1);
+        // Variable scene orbit: 34.9 -> 45.5 ms (+30%), but wait drops 28.7 -> 3.8 ms (-87%): KEPT!
+        srun(12, 45.5, 3.8);
+        assert(sr.uses_compute() && sstats.kept == 1 && sstats.rejected == 0);
+        // Heavier vista mid-run (48 ms) while wait stays 3.5 ms: stays on Compute!
+        srun(36, 48.0, 3.5);
+        assert(sr.uses_compute() && sstats.slow == 0);
+        // Quiet 60 Hz idle still returns cleanly to Graphics.
+        srun(24, 16.0, 2.0);
+        assert(!sr.uses_compute() && sstats.quiet == 1);
+        // Severe >35% slowdown during Trial (33 -> 48 ms) is still rejected with shorter cooldown 12.
+        srun(24, 33.0, 25.0);
+        assert(sr.uses_compute());
+        srun(12, 48.0, 3.0);
+        assert(!sr.uses_compute() && sstats.rejected == 1 && sr.cooldown == 12);
+        // Lost wait gain in established Compute still retreats after 2 windows.
+        srun(24, 33.0, 25.0);
+        assert(sr.uses_compute());
+        srun(12, 33.0, 4.0);
+        assert(sr.uses_compute());
+        srun(24, 33.0, 24.0);
+        assert(!sr.uses_compute() && sstats.slow == 1);
+        // Admission timeout still retreats immediately.
+        srun(24, 33.0, 25.0);
+        assert(sr.uses_compute());
+        sr.admission(1, sstats);
+        assert(!sr.uses_compute() && sstats.timeout_exits == 1);
+    }
     ProxyStage pair;
     std::vector<float> a{1,2,3},b{4,5},p{6},q{7};
     assert(!pair.take(0,p,q));

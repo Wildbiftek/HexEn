@@ -361,6 +361,18 @@ def extract_session_metrics(
     dx12_draw_gpu_p50 = float(dx_dt["gpu_start_to_end_p50_ms"]) if dx12_dt_ok and dx_dt.get("gpu_start_to_end_p50_ms") is not None else None
     dx12_draw_gpu_p95 = float(dx_dt["gpu_start_to_end_p95_ms"]) if dx12_dt_ok and dx_dt.get("gpu_start_to_end_p95_ms") is not None else None
     dx12_draw_o10_pct = float(dx_dt["draw_over_10ms_pct"]) if dx12_dt_ok and dx_dt.get("draw_over_10ms_pct") is not None else None
+    dx12_draw_step_p50 = float(dx_dt["step_ms_p50"]) if dx12_dt_ok and dx_dt.get("step_ms_p50") is not None else None
+    dx12_draw_step_p95 = float(dx_dt["step_ms_p95"]) if dx12_dt_ok and dx_dt.get("step_ms_p95") is not None else None
+    dx12_draw_flow_p50 = float(dx_dt["flow_ms_p50"]) if dx12_dt_ok and dx_dt.get("flow_ms_p50") is not None else None
+    dx12_draw_recon_p50 = float(dx_dt["recon_ms_p50"]) if dx12_dt_ok and dx_dt.get("recon_ms_p50") is not None else None
+
+    hyb_dx_flow = (hyb or {}).get("dx12_flow") if isinstance(hyb, dict) else None
+    dx12_inline_step_draws = int(hyb_dx_flow["inline_step_draws"]) if isinstance(hyb_dx_flow, dict) and hyb_dx_flow.get("inline_step_draws") is not None else None
+    hyb_bal = (hyb or {}).get("balance") if isinstance(hyb, dict) else None
+    dx12_router_graphics = int(hyb_bal["graphics"]) if isinstance(hyb_bal, dict) and hyb_bal.get("graphics") is not None else None
+    dx12_router_compute = int(hyb_bal["compute"]) if isinstance(hyb_bal, dict) and hyb_bal.get("compute") is not None else None
+    dx12_router_rejected = int(hyb_bal["rejected"]) if isinstance(hyb_bal, dict) and hyb_bal.get("rejected") is not None else None
+    dx12_router_slow = int(hyb_bal["slow"]) if isinstance(hyb_bal, dict) and hyb_bal.get("slow") is not None else None
 
     ssb = sess.get("sync_stage_breakdown") if isinstance(sess.get("sync_stage_breakdown"), dict) else None
     sync_stage_breakdown: dict | None = None
@@ -558,6 +570,15 @@ def extract_session_metrics(
         "dx12_draw_gpu_p50_ms": _r(dx12_draw_gpu_p50, 3),
         "dx12_draw_gpu_p95_ms": _r(dx12_draw_gpu_p95, 3),
         "dx12_draw_over10_pct": _r(dx12_draw_o10_pct, 2),
+        "dx12_draw_step_p50_ms": _r(dx12_draw_step_p50, 3),
+        "dx12_draw_step_p95_ms": _r(dx12_draw_step_p95, 3),
+        "dx12_draw_flow_p50_ms": _r(dx12_draw_flow_p50, 3),
+        "dx12_draw_recon_p50_ms": _r(dx12_draw_recon_p50, 3),
+        "dx12_inline_step_draws": dx12_inline_step_draws,
+        "dx12_router_graphics": dx12_router_graphics,
+        "dx12_router_compute": dx12_router_compute,
+        "dx12_router_rejected": dx12_router_rejected,
+        "dx12_router_slow": dx12_router_slow,
         "sync_stage_breakdown": sync_stage_breakdown,
         "sync_thermal_hot_frames": sync_thermal_hot_frames,
         "sync_thermal_stride_skips": sync_thermal_stride_skips,
@@ -889,6 +910,9 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r38_step4_draws" in want:
         want.discard("r38_step4_draws")
         want.update({"r38_step4_still", "r38_step4_orbit"})
+    if "r38_dx12_catchup" in want:
+        want.discard("r38_dx12_catchup")
+        want.update({"r38_dx12_motion", "r38_dx12_orbit", "r38_dx12_sync"})
 
     r38_7c_s = max(30, int(getattr(args, "r38_7c_seconds", 60)))
     r38_clip_s = max(15, int(getattr(args, "r38_clip_seconds", 20)))
@@ -1052,6 +1076,47 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
                 ("r38_7d_vk_ship", "sync", "vulkan", "1x_384", [], False),
                 ("r38_7d_dx12", "sync", "dx12", "1x_384", [], False),
             ], blocks=n_blocks),
+        ))
+
+    if "r38_dx12_motion" in want:
+        plan.append((
+            "r38_dx12_motion_640",
+            f"r38 DX12 Catch-Up Motion Gate (var_speed, scorer ON, {n_blocks} blocks): dx12_base vs dx12_inline vs vk_ship",
+            mirrored_schedule([
+                ("r38_dm_dx12_base", "async", "dx12", "1x_640",
+                 ["--no-dx12-inline-gpu-step", "--no-dx12-early-pickup", "--dx12-draw-timers"] + r38_mme, False),
+                ("r38_dm_dx12_inl", "async", "dx12", "1x_640",
+                 ["--dx12-inline-gpu-step", "--no-dx12-early-pickup", "--dx12-draw-timers"] + r38_mme, False),
+                ("r38_dm_vk_ship", "async", "vulkan", "1x_640",
+                 list(r38_mme), False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_dx12_orbit" in want:
+        plan.append((
+            "r38_dx12_orbit_640",
+            f"r38 DX12 Catch-Up Async Orbit Ablation (scorer OFF, {n_blocks} blocks): base vs inline vs +early_pickup vs +discard",
+            mirrored_schedule([
+                ("r38_do_base", "async", "dx12", "1x_640",
+                 ["--no-dx12-inline-gpu-step", "--no-dx12-early-pickup", "--no-dx12-discard"], False),
+                ("r38_do_inline", "async", "dx12", "1x_640",
+                 ["--dx12-inline-gpu-step", "--no-dx12-early-pickup", "--no-dx12-discard"], False),
+                ("r38_do_early", "async", "dx12", "1x_640",
+                 ["--dx12-inline-gpu-step", "--dx12-early-pickup", "--no-dx12-discard"], False),
+                ("r38_do_discard", "async", "dx12", "1x_640",
+                 ["--dx12-inline-gpu-step", "--dx12-early-pickup", "--dx12-discard"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_dx12_sync" in want:
+        sync_blocks = min(n_blocks, 4)
+        plan.append((
+            "r38_dx12_sync_384",
+            f"r38 DX12 Catch-Up Sync Discard Check (1x_384, {sync_blocks} blocks): --no-dx12-discard vs --dx12-discard",
+            mirrored_schedule([
+                ("r38_ds_base", "sync", "dx12", "1x_384", ["--no-dx12-discard"], False),
+                ("r38_ds_disc", "sync", "dx12", "1x_384", ["--dx12-discard"], False),
+            ], blocks=sync_blocks),
         ))
 
     if "r36_kcd2_gap" in want:
@@ -1888,7 +1953,21 @@ def print_phase_summary(phase_id: str, desc: str, phase_rows: list[dict]) -> dic
             dg50 = statistics.median(r["dx12_draw_gpu_p50_ms"] for r in dx_rows)
             dg95 = statistics.median(r["dx12_draw_gpu_p95_ms"] for r in dx_rows)
             do10 = statistics.median(r["dx12_draw_over10_pct"] for r in dx_rows)
-            extras.append(f"DX12_DRAW wait={dw50:.2f}/{dw95:.2f}ms gpu={dg50:.2f}/{dg95:.2f}ms >10ms={do10:.2f}%")
+            step_str = ""
+            if dx_rows[0].get("dx12_draw_step_p50_ms") is not None:
+                ds50 = statistics.median(r["dx12_draw_step_p50_ms"] for r in dx_rows if r.get("dx12_draw_step_p50_ms") is not None)
+                df50 = statistics.median(r["dx12_draw_flow_p50_ms"] for r in dx_rows if r.get("dx12_draw_flow_p50_ms") is not None)
+                dr50 = statistics.median(r["dx12_draw_recon_p50_ms"] for r in dx_rows if r.get("dx12_draw_recon_p50_ms") is not None)
+                step_str = f" (step={ds50:.3f} flow={df50:.3f} recon={dr50:.3f}ms)"
+            extras.append(f"DX12_DRAW wait={dw50:.2f}/{dw95:.2f}ms gpu={dg50:.2f}/{dg95:.2f}ms{step_str} >10ms={do10:.2f}%")
+        dxf_rows = [r for r in by_group[g] if r.get("dx12_inline_step_draws") is not None and r["presentation"] == "dx12"]
+        if dxf_rows:
+            inl_med = statistics.median(r["dx12_inline_step_draws"] for r in dxf_rows)
+            rg_med = statistics.median(r["dx12_router_graphics"] for r in dxf_rows if r.get("dx12_router_graphics") is not None) if any(r.get("dx12_router_graphics") is not None for r in dxf_rows) else 0
+            rc_med = statistics.median(r["dx12_router_compute"] for r in dxf_rows if r.get("dx12_router_compute") is not None) if any(r.get("dx12_router_compute") is not None for r in dxf_rows) else 0
+            rr_med = statistics.median(r["dx12_router_rejected"] for r in dxf_rows if r.get("dx12_router_rejected") is not None) if any(r.get("dx12_router_rejected") is not None for r in dxf_rows) else 0
+            rs_med = statistics.median(r["dx12_router_slow"] for r in dxf_rows if r.get("dx12_router_slow") is not None) if any(r.get("dx12_router_slow") is not None for r in dxf_rows) else 0
+            extras.append(f"DX12_FLOW inline={inl_med:.0f} router(gfx={rg_med:.0f},cmp={rc_med:.0f},rej={rr_med:.0f},slow={rs_med:.0f})")
         vk_stg_rows = [r for r in by_group[g] if r.get("vk_stage_recon_over10_pct") is not None]
         if vk_stg_rows:
             vr50 = statistics.median(r["vk_stage_recon_p50_ms"] for r in vk_stg_rows)
@@ -1983,6 +2062,7 @@ def main() -> int:
                              "r38_step3a_inline", "r38_step4_draws", "r38_step4_still", "r38_step4_orbit",
                              "r38_step5_sync", "r38_step6_fw", "r38_step6_light",
                              "r38_final", "r38_step7a_motion", "r38_step7b_orbit", "r38_step7c_still", "r38_step7d_sync",
+                             "r38_dx12_catchup", "r38_dx12_motion", "r38_dx12_orbit", "r38_dx12_sync",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
@@ -2074,10 +2154,10 @@ def main() -> int:
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if args.camera_macro != "off":
             return cam_cfg
-        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640"):
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640"):
             return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
-        if pid in ("r38_step2_var_640", "r38_step7a_motion_640"):
+        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640"):
             return cm.CameraMacroConfig(mode="var_speed", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         return cam_cfg
