@@ -1495,6 +1495,13 @@ int wmain(int argc,wchar_t** argv) {
     click("1x 384"); assert(live_focus.single == foveated::Single::Grid384);
     click("Reset center and views");
     assert(live_focus.single == foveated::Single::Grid384 && live_focus.enabled);
+    // r39 Track 3: Async 1x foveation (Step / 640+) also works cleanly from Dashboard Foveation Studio
+    single = false; selected_grid = 2; t.foveated_preset = 1; t.protected_center = "60% x 60%";
+    render("DashQualityFoveationAsync1x");
+    click("1x Step"); assert(live_focus.single == foveated::Single::Step);
+    click("1x 640+"); assert(live_focus.single == foveated::Single::Super640);
+    click("1x Step"); assert(live_focus.single == foveated::Single::Step);
+    single = true; selected_grid = 6; t.foveated_preset = -1; t.protected_center.clear();
     click("System");
     render("DashSystemBackend");
     click("Capture & Timing");

@@ -3252,7 +3252,7 @@ struct OverlayState {
     std::atomic<bool> dx12_inline_gpu_step{true};   // r38 DX12 catch-up: Node-1 async compute 3-level SAD short-step (default ON, --no-dx12-inline-gpu-step opt-out)
     bool saved_direct_drive = true;                 // Persisted UI Direct Drive preference (shared across DX12 & Vulkan)
     std::atomic<bool> flow_step_guided{true};       // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
-    std::atomic<bool> async_1x_foveate{false};      // r39 Track 3: Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (opt-in --async-1x-foveate)
+    std::atomic<bool> async_1x_foveate{true};       // r39 Track 3: Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (default ON; --no-async-1x-foveate opt-out; Foveated NR itself remains OFF by default)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -26087,7 +26087,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
     bool has_direct_drive_arg = false;
     bool flow_step_guided = true;       // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
-    bool async_1x_foveate = false;      // r39 Track 3: Single-pass 1x Async foveation (opt-in)
+    bool async_1x_foveate = true;       // r39 Track 3: Single-pass 1x Async foveation (default ON; --no-async-1x-foveate opt-out; Foveated NR itself remains OFF by default)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -28312,6 +28312,7 @@ int wmain(int argc, wchar_t** argv) {
             };
             hooks.get_image = [&st] { return st.image.load(); };
             hooks.get_foveation = [&st] { return st.live_focus(); };
+            hooks.allow_async_1x = [&st] { return st.async_1x_foveate.load(std::memory_order_relaxed); };
             hooks.set_foveation = [&st](foveated::Settings s) {
                 s.normalize();
                 if (st.calibrated_idx.load()>=0) {

@@ -181,6 +181,7 @@ struct PanelHooks {
     std::function<void(overlay_extras::ImageTuning)> set_image;
     std::function<foveated::Settings()> get_foveation;
     std::function<void(foveated::Settings)> set_foveation;
+    std::function<bool()> allow_async_1x;
     std::function<void(int)> preview_strength;
     std::function<void()> save_settings;
     std::function<bool()> get_auto_preset;
@@ -1076,6 +1077,10 @@ private:
         return b.kind==BtnKind::PreviewInput ? plan.active() : plan.second.warped();
     }
 
+    bool async_1x_allowed() const {
+        return !hooks_.allow_async_1x || hooks_.allow_async_1x();
+    }
+
     bool pair_available(int idx,foveated::Settings s,int mode) const {
         if (mode && (!hooks_.get_sync || !hooks_.get_sync()) &&
             !foveated::first_only(static_cast<foveated::Pair>(mode))) return false;
@@ -1086,10 +1091,17 @@ private:
     std::wstring pair_hint(int idx,foveated::Settings s) const {
         if (hover_idx_<0 || hover_idx_>=int(buttons_.size())) return {};
         const auto& b=buttons_[hover_idx_];
-        if (b.kind==BtnKind::SingleMode)
-            return b.param==int(foveated::Single::Super640) ? L"Sync 1x 640   /   800x450 effective center on native 640 filter" :
-                   b.param ? L"Sync 1x 448 or 512   /   limits center to protect edges" :
-                             L"Sync 1x   /   use the next smaller compatible grid";
+        if (b.kind==BtnKind::SingleMode) {
+            const bool a1x = async_1x_allowed();
+            return b.param==int(foveated::Single::Super640)
+                ? (a1x ? L"1x 640   /   800x450 effective center on native 640 filter"
+                       : L"Sync 1x 640   /   800x450 effective center on native 640 filter")
+                : b.param
+                    ? (a1x ? L"1x 448 or 512   /   limits center to protect edges"
+                           : L"Sync 1x 448 or 512   /   limits center to protect edges")
+                    : (a1x ? L"1x   /   use the next smaller compatible grid (e.g. 640 > 512)"
+                           : L"Sync 1x   /   use the next smaller compatible grid");
+        }
         if (b.kind==BtnKind::ResetFocus) return L"Reset center and views, keeping grid choices";
         if (b.kind!=BtnKind::PairMode) return {};
         if (!b.param) return L"Use uniform sampling for every 2x preset";
@@ -2376,14 +2388,15 @@ private:
                 tiled ? L"Paused   /   tiled still preset" :
                 !hint.empty() ? hint :
                 !focus.enabled ? L"Enable Foveated NR to use these settings" :
-                !is_sync && !active_is_2x ? L"Async   /   choose a 2x preset and a First pass mode" :
-                !is_sync && !foveated::first_only(focus.pair) ? L"Uniform   /   Async supports the First pass row" :
+                !is_sync && !active_is_2x && !async_1x_allowed() ? L"Async   /   choose a 2x preset and a First pass mode" :
+                !is_sync && active_is_2x && !foveated::first_only(focus.pair) ? L"Uniform   /   Async supports the First pass row" :
                 active_is_2x && focus.pair==foveated::Pair::Off ? L"2x uniform   /   select a mode in either row" :
                 active_is_2x && focus.pair==foveated::Pair::Dense && (focus.width>65 || focus.height>65) ?
                     L"Dense paused   /   reduce both axes to 65% or less" :
                 !is_on && !lens_.shown() ? L"Enable Effect or Lens to check the working grid" :
                 !focused && !active_is_2x && focus.single==foveated::Single::Super640 ?
-                    L"Uniform   /   choose 1x 640 in Sync for 800x450 effective center" :
+                    (async_1x_allowed() ? L"Uniform   /   choose 1x 640 for 800x450 effective center"
+                                        : L"Uniform   /   choose 1x 640 in Sync for 800x450 effective center") :
                 !focused && !active_is_2x && focus.single!=foveated::Single::Step ?
                     L"Uniform   /   choose 448 or 512 with the target installed" :
                 !focused ? L"Uniform   /   no compatible smaller grid for this mode" :

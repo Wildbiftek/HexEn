@@ -820,15 +820,17 @@ void paint_dashboard(HDC screen) {
                             y += 38;
                         }
                     }
+                    const bool async_1x = async_1x_allowed();
                     option("Foveated sampling",
                            p.sampling ? ("Active  ·  " + (tel.pair_grids.empty() ? grids : tel.pair_grids))
                            : focus.enabled ? "Armed  ·  Configure grids and geometry"
-                           : !sync && !p.pair ? "Set up 2× first-pass foveation"
-                                              : "Prioritize center density and speed up edges",
+                           : (!sync && !p.pair && !async_1x) ? "Set up 2× first-pass foveation"
+                                                             : "Prioritize center density and speed up edges",
                            focus.enabled, K::Navigate, 0,
                            [this] { qual_sub_ = 1; selected_ = S::Sampling; }, true, 48);
                     go("Neural rate", rate, S::Rate, 46);
                 } else {
+                    const bool async_1x = async_1x_allowed();
                     // ---- Native Modern Foveation Studio (Zero Classic Fallback!) ----
                     {
                         const bool hot = hit(413, y, 264, 46, "Foveated NR", K::Foveation);
@@ -836,7 +838,9 @@ void paint_dashboard(HDC screen) {
                             focus.enabled ? lime : hot ? muted : border, 12);
                         label(425, y + 4, 198, 19, "Foveated NR", 2, focus.enabled ? lime : white);
                         label(425, y + 23, 198, 18,
-                              sync ? "Sync 1× and 2× modes" : "Async 2× first-pass mode", 0, muted);
+                              sync ? "Sync 1× and 2× modes"
+                                   : async_1x ? "Async 1× and 2× Pass 1 modes"
+                                              : "Async 2× first-pass mode", 0, muted);
                         toggle(634, y + 14, focus.enabled);
 
                         const bool rhot = hit(683, y, 84, 46, "Reset center and views", K::ResetFocus);
@@ -844,9 +848,10 @@ void paint_dashboard(HDC screen) {
                         label(683, y, 84, 46, "Reset", 2, rhot ? lime : white, DT_CENTER);
                         y += 54;
                     }
-                    // 1x Sync Grid row
+                    // 1x Grid row (Sync + Async 1x when enabled)
                     {
-                        label(414, y, 80, 30, "1× Sync", 0, sync && !p.pair ? white : muted);
+                        label(414, y, 80, 30, async_1x ? "1× Grid" : "1× Sync", 0,
+                              (sync || async_1x) && !p.pair ? white : muted);
                         box(495, y, 272, 30, left, subtle, 8);
                         const char* slbls[] = {"Step", "384", "320", "640+"};
                         const char* shids[] = {"1x Step", "1x 384", "1x 320", "1x 640+"};
@@ -958,8 +963,8 @@ void paint_dashboard(HDC screen) {
                         fhint = "Select a real-time 1× or 2× preset to enable foveation.";
                     } else if (!focus.enabled) {
                         fstat = "Uniform sampling  ·  Foveated NR off";
-                        fhint = sync ? "Toggle on for Sync 1× (Step/384/320/640+) or 2× modes."
-                                     : "Toggle on with a 2× preset & 2× Pass 1 mode in Async.";
+                        fhint = (sync || async_1x) ? "Toggle on for 1× (Step/384/320/640+) or 2× foveation."
+                                                   : "Toggle on with a 2× preset & 2× Pass 1 mode in Async.";
                     } else if (p.sampling && p.pair && !tel.pair_grids.empty()) {
                         fstat = "Active  ·  " + tel.pair_grids + "   (Center " + tel.pair_center + ")";
                         fhint = "Pass 1 foveated · Right-click any slider to reset.";
@@ -969,18 +974,18 @@ void paint_dashboard(HDC screen) {
                         fhint = focus.preview ? "Showing packed input · Snapshots stay clean."
                               : super_fov     ? "Native 640 filter · 1.25× (+56%) effective center density."
                                               : "Center protected at full density · Edges accelerated.";
-                    } else if (!sync && !p.pair) {
+                    } else if (!sync && !p.pair && !async_1x) {
                         fstat = "Waiting for 2× preset (Async)";
                         fhint = "Async keeps Pass 2 uniform for motion · Pick a 2× preset.";
-                    } else if (!sync && !foveated::first_only(focus.pair)) {
+                    } else if (!sync && p.pair && !foveated::first_only(focus.pair)) {
                         fstat = "Select a 2× Pass 1 mode (Async)";
                         fhint = "Async supports Step, Balanced, or Dense on Pass 1.";
                     } else if (p.pair && focus.pair == foveated::Pair::Dense && (focus.width > 65 || focus.height > 65)) {
                         fstat = "Dense paused  ·  Center > 65%";
                         fhint = "Reduce Center width and height to 65% or less.";
-                    } else if (sync && !p.pair && focus.single == foveated::Single::Super640) {
+                    } else if ((sync || async_1x) && !p.pair && focus.single == foveated::Single::Super640) {
                         fstat = "Uniform  ·  640+ requires 1× 640 preset";
-                        fhint = "Choose 1× 640 in Sync for 800×450 effective center density.";
+                        fhint = "Choose 1× 640 for 800×450 effective center density.";
                     } else {
                         fstat = "Uniform  ·  No smaller compatible grid";
                         fhint = "Choose 448, 512, or 640 (or enable Effect) to check grid.";
