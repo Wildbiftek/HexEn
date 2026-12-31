@@ -23,55 +23,54 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r37 · DOWNFORCE](docs/R37_RELEASE.md)**
+**[RELEASE r38 · DIRECT DRIVE](docs/R38_RELEASE.md)**
 
-*Background-Thread Oryon Optical Flow (`−21.5%` UE5 / `−9.5%` CryEngine Panning Error, `0` Extra GPU Submits, `0/7` Regressions). DX12 Node-1 Compute Ahead of Tier-2 (`99.3%` Active, `0` Backoffs, `−47` to `−68 ms` Age95, `2.38 ms` Pickup). 6-Stage Pure-Vulkan Forensics & Framewarp Power-Gate Shedding (`+7.31` FPS Recovered).*
+*Real Motion Measured on the Drawn Frame — on BOTH Vulkan & DX12. Vulkan Inline `drawCmd` GPU Short-Step (`−19.1 pt` CryEngine / `−7.6 pt` UE5 Moving-Tile Error, `0` Extra Batches, `0/7` Regressions). DX12 Early Pickup + Steady Router (`−18.1 ms` Age95, `2× 7/7 PASS`) & Node-1 Async Compute HLSL 3-Level SAD (`−24.9 pt` UE5 Moving-Tile Error, `0.00 ms` Node-0 Step Cost, `100%` Bit-Exact).*
 
 ```text
-  // HEXEN R37 · DOWNFORCE               [228 LIVE AC ARMS | 2 ENGINES | 0 FAULTS]
+  // HEXEN R38 · DIRECT DRIVE           [511 LIVE AC ARMS | 2 ENGINES | 0 FAULTS*]
   ────────────────────────────────────────────────────────────────────────────────
-   BG ORYON FLOW    [UE5  ] ████████████  -21.5% PAN ERR | 0 GPU SUBMITS | 0/7 REG
-   BG ORYON FLOW    [KCD2 ] ████████████  -9.5%  PAN ERR | 0.10ms CALLER | 0/32 REG
-   DX12 > TIER-2    [KCD2 ] ████████████  99.3% DX12 ON  | -47.1ms AGE95 | 7/7 (30s 7a)*
-   DX12 > TIER-2    [UE5  ] ████████████  2.38ms PICKUP  | -68.2ms AGE95 | 7/7 (7a & 7b)
-   FW POWER SHED    [KCD2 ] ████████████  +7.31 GAME FPS | -54.2ms cAge  | FIXED
+   VK INLINE STEP   [KCD2 ] ████████████  -19.1pt MOV ERR | 0.20ms GPU  | 0 EXTRA SUBS
+   VK INLINE STEP   [UE5  ] ████████████  -7.6pt  MOV ERR | 7/7 SPEED   | 0/7 REG
+   DX12 EARLY PICK  [UE5  ] ████████████  -18.1ms AGE95   | 6.0ms PICK  | 2x 7/7 PASS
+   DX12 NODE-1 STEP [UE5  ] ████████████  -24.9pt MOV ERR | 0.00ms N0   | 100% BIT-EXACT
+   LIGHT LOAD 60FPS [SYNTH] ████████████  0.0% SHED       | 0 SWITCHES  | 60.02 FPS
   ────────────────────────────────────────────────────────────────────────────────
-   Auto -> DX12 Overlap (default) | Vulkan: shed-cpu-steps + dx12>T2 + pace auto
+   Auto -> DX12 Overlap (inline Node-1 step + early pickup ON) | Vulkan: inline step ON
 ```
 
-**r36 popped the wing open for `+9 FPS` down the straight. r37 puts the grip straight back under the floor.**
+**r37 guessed where the road was going. r38 locks steering directly onto the asphalt — on both Vulkan and DX12.**
 
-In **r37 · Downforce**, we ran **228 live AC arms** (`228/228 VALID`, `0` Vulkan faults, `0` DX12 timeouts, `0` backoffs on frozen commit `e9c8c69`) with PresentMon display confirmation and a rotating camera rig across **CryEngine** (*Kingdom Come: Deliverance II*) and **Unreal Engine 5** (*Clair Obscur: Expedition 33*), kept **`Auto → DX12 Overlap`** as the Windows default (**Pure Vulkan `--vk-dx12-input off`** one flag away), and recovered full panning motion quality with zero GPU preemption tax:
+In **r38 · Direct Drive**, we built an offline real-frame proxy replay harness, ran **511 live AC arms** across **CryEngine** (*Kingdom Come: Deliverance II*) and **Unreal Engine 5** (*Clair Obscur: Expedition 33*) plus synthetic 60 FPS light-load checks with PresentMon display confirmation and a variable-speed camera rig (`--camera-macro var_speed`), kept **`Auto → DX12 Overlap`** as the Windows default (**Pure Vulkan `--vk-dx12-input off`** one flag away), and replaced stale motion extrapolation with real drawn-frame GPU optical flow on both backends (every promoted default keeps a `--no-*` opt-out):
 
-- **Background-Thread Oryon Optical Flow (`--vk-shed-cpu-steps`, Default ON):**
-  Live GPU dissection proved running the `0.20 ms` GPU flow-step as a 2nd
-  `VkSubmitInfo2` batch (`subs[1]`) with `stepDoneSem` on saturated Adreno
-  Node-0 cost *KCD II* `−6.48` game FPS. `AsyncCpuStepWorker`
-  now runs 3-level SAD optical flow completely off the main thread (`~0.10 ms`
-  NEON extract on the caller + post-present early kick) and feeds `16 KB`
-  host-coherent SSBO vectors directly into Adreno's `flowCatchupPipe` with **0
-  extra GPU batches** — cutting moving-tile panning error **`−21.48%`** in
-  *Clair Obscur* (`0/7` primary regressions) and **`−9.48%`** in *KCD II*
-  (`0/32` regressions; `--no-vk-shed-cpu-steps` opt-out).
-- **DX12 Node-1 Compute Ahead of Tier-2 (`--vk-dx12-input auto`, `0` Backoffs):**
-  Healthy DX12 compute now stays preferred over Tier-2 single-submit even above
-  42 FPS (with post-shedding backoff retuned to `30%`), locking **`98.7–99.8%`
-  DX12 active** with **`0` backoffs** in both engines: **7/7 + 3/3 picture PASS**
-  on *KCD II* **30 s `7a`** (`+2.03` fresh/s, `−47.1 ms` age95, `11.7 ms` pickup;
-  *90 s `7b` failed 2 of 7: `dispFPS −1.47`, `J/disp +0.043`*) and
-  **7/7 PASS** on *Clair Obscur* `7a` & `7b` (`+6.83` fresh/s, `−68.2 ms`
-  age95, `2.38 ms` pickup, beating DX12 Overlap on `fresh/s`, `age95`, `cAge95`,
-  `gap95`, and `gpu_w` while DX12 wins `game_fps`).
-- **6-Stage Pure-Vulkan Forensics, Framewarp Power-Gate Shedding & Universal MME:**
-  Proved Adreno Node-0 `gpu_queue_wait_ms` (`29.3 ms` p50 / `90.6 ms` p95 in
-  UE5) holds `93.3%` of Pure Vulkan's pickup delay; fixed `--vk-framewarp`
-  veto/power-gate shedding (`+7.31` FPS recovered over `45 W`); added opt-in
-  `--eval-motion-match` and `--camera-macro orbit`; and kept `--dx12-foveate-area`
-  ON by default. See the [full two-game r37 validation report](docs/R37_VALIDATION_AND_FINDINGS.md)
-  and committed sanitized benchmark JSONs ([Clair Obscur](docs/benchmarks/r37_clair_summary.json),
-  [KCD II](docs/benchmarks/r37_kcd2_summary.json)).
+- **Vulkan Inline `drawCmd` GPU Short-Step (`--vk-inline-gpu-step`, Default ON):**
+  Step 3A proved r37's `−7 FPS` stall was caused by submitting Adreno's `0.20 ms`
+  QCOM block-match step as a 2nd `VkSubmitInfo2` batch (`subs[1]`) with its own
+  semaphore. Recording it **inline inside `drawCmd`** (`0` extra batches/semaphores;
+  portable to Pure Vulkan / Android / Linux) recovers `+6.83 FPS` over `subs[1]`
+  and slashes moving-tile error on variable-speed camera pans **`39.45% → 20.52%`
+  (`−19.06 pt` IMPROVED)** in *KCD II* and **`40.66% → 33.39%` (`−7.60 pt`
+  IMPROVED)** in *Clair Obscur* (**7/7 speed/latency/power `NO MEANINGFUL LOSS`**;
+  `--no-vk-inline-gpu-step` opt-out).
+- **DX12 Overlap Catch-Up — Early Pickup & Steady Router (`--dx12-early-pickup`, Default ON):**
+  Fixed `ProxyRouter` falsely evicting Node-1 async compute during camera pans
+  and added non-blocking post-`Present1`/pre-WGC wake polling — passing **2-for-2
+  `PRIMARY GATE: PASS`** in *Clair Obscur*, slashing Orbit `age95` **`−12.8` to
+  `−18.1 ms`** (`74.2 → 58.2 ms` / `78.1 → 57.4 ms`), `pick95` `14.8 → 6.0 ms`,
+  and `cAge95 −1.85 ms` with **0 regressions** (`--no-dx12-early-pickup` opt-out).
+- **DX12 Overlap Catch-Up — Node-1 Async Compute HLSL Short-Step (`--dx12-inline-gpu-step`, Default ON):**
+  Added a zero-extension SM 5.0 HLSL Wave-64 3-level SAD short-step engine
+  running inside `compact_compute()` on **Node-1 Async Compute** (`0.000 ms`
+  Node-0 step cost, **`39,600/39,600` bit-exact**, `897/920` `+12`-cell catch-up),
+  cutting UE5 moving-tile error in **HALF (`54.86% → 30.02%`, `−24.91 pt`
+  IMPROVED — beating Vulkan's `33.33%`)** at `0.00 ms` light-load cost (with a
+  disclosed `−0.70 FPS` / `−2.9%` shared-ALU trade-off on 100%-loaded UE5;
+  pass `--no-dx12-inline-gpu-step` to opt out). See the
+  [full two-game r38 validation report](docs/R38_VALIDATION_AND_FINDINGS.md) and
+  committed sanitized benchmark JSONs ([Clair Obscur](docs/benchmarks/r38_clair_summary.json),
+  [KCD II](docs/benchmarks/r38_kcd2_summary.json)).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r36 Active Aero](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261229-r36)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r37 Downforce](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261230-r37)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without
