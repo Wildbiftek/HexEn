@@ -346,13 +346,15 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
     // Build baseline vkApexFlow and catchup vkApexFlowCatchup pipelines
     auto mk_flow_pipe = [&](uint32_t nbind, const uint32_t* spv, size_t spv_sz,
                             VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) {
-        VkDescriptorSetLayoutBinding b[6]{
+        VkDescriptorSetLayoutBinding b[8]{
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
         VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
                                             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, nbind, b};
@@ -374,7 +376,7 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
     VkPipelineLayout basePl{}, cuPl{};
     VkPipeline basePipe{}, cuPipe{};
     mk_flow_pipe(4, vkApexFlow_spv, sizeof(vkApexFlow_spv), baseDsl, basePl, basePipe);
-    mk_flow_pipe(6, vkApexFlowCatchup_spv, sizeof(vkApexFlowCatchup_spv), cuDsl, cuPl, cuPipe);
+    mk_flow_pipe(8, vkApexFlowCatchup_spv, sizeof(vkApexFlowCatchup_spv), cuDsl, cuPl, cuPipe);
 
     const VkDeviceSize gridBytes = VkDeviceSize(w) * VkDeviceSize(h) * 8u;
     const VkDeviceSize flowBytes = VkDeviceSize(fw) * VkDeviceSize(fh) * 8u;
@@ -483,16 +485,18 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
 
         vk.fn.cmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, qpool, 0);
         if (catchup) {
-            VkWriteDescriptorSet ws[6]{
+            VkWriteDescriptorSet ws[8]{
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpI},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiI},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwI},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stI},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb1},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb1},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb1},
             };
             vk.fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPipe);
-            vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPl, 0, 6, ws);
+            vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPl, 0, 8, ws);
             vk.fn.cmdPushConstants(cmd, cuPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         } else {
             VkWriteDescriptorSet ws[4]{
@@ -686,16 +690,18 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
                 vk.pCmdResetQueryPool(cmd, qpool, 0, 2);
                 vk.fn.cmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, qpool, 0);
                 if (catchup) {
-                    VkWriteDescriptorSet ws[6]{
+                    VkWriteDescriptorSet ws[8]{
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpI},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiI},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwI},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stI},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
+                        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
+                        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
                     };
                     vk.fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPipe);
-                    vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPl, 0, 6, ws);
+                    vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuPl, 0, 8, ws);
                     vk.fn.cmdPushConstants(cmd, cuPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 } else {
                     VkWriteDescriptorSet ws[4]{
