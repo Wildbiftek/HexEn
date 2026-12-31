@@ -3251,7 +3251,7 @@ struct OverlayState {
     std::atomic<bool> vk_inline_gpu_step{true};     // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
     std::atomic<bool> dx12_inline_gpu_step{true};   // r38 DX12 catch-up: Node-1 async compute 3-level SAD short-step (default ON, --no-dx12-inline-gpu-step opt-out)
     bool saved_direct_drive = true;                 // Persisted UI Direct Drive preference (shared across DX12 & Vulkan)
-    std::atomic<bool> flow_step_guided{false};      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; opt-in --flow-step-guided)
+    std::atomic<bool> flow_step_guided{true};       // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
     std::atomic<bool> async_1x_foveate{false};      // r39 Track 3: Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (opt-in --async-1x-foveate)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
@@ -3539,7 +3539,7 @@ struct OverlayState {
     std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
     std::atomic<int> vk_dx12_fault_inject{0};  // 0=none, 1=init, 2=timeout, 3=device_lost
     std::atomic<uint32_t> vk_dx12_fault_after{8};
-    std::atomic<uint64_t> vk_dx12_async_wait_ms{4}; // r34 Step 3: bounded Async draw wait (4 ms default; 0 = pure poll)
+    std::atomic<uint64_t> vk_dx12_async_wait_ms{6}; // r39: bounded Async draw wait (6 ms default; 0 = pure poll, --vk-dx12-async-wait <N> override)
     std::atomic<int> vk_present_mode{2};       // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
@@ -26086,7 +26086,7 @@ int wmain(int argc, wchar_t** argv) {
     float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
     bool has_direct_drive_arg = false;
-    bool flow_step_guided = false;      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
+    bool flow_step_guided = true;       // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
     bool async_1x_foveate = false;      // r39 Track 3: Single-pass 1x Async foveation (opt-in)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
@@ -26103,7 +26103,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_dx12_skip_wait = true;
     hexen::vk_input::FaultInject vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;
     uint32_t vk_dx12_fault_after = 8;
-    uint64_t vk_dx12_async_wait_ms = 4;
+    uint64_t vk_dx12_async_wait_ms = 6;
     int vk_present_mode = 2; // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     int vk_async_present_mode = 2;
     int vk_sync_present_mode = 2;

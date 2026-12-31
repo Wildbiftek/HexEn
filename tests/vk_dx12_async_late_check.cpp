@@ -215,7 +215,7 @@ void test_delayed_jobs(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         require(!permDisabled, "Stuck job must trip cooldown, NOT permanently disable DX12!");
     }
 
-    // Default 4 ms bounded Async draw wait on a 60 ms job: bounds draw wait tightly, records late_fb
+    // Default 6 ms bounded Async draw wait on a 60 ms job: bounds draw wait tightly, records late_fb
     // WITHOUT incrementing timeouts or tripping cooldown, and keeps feeding NPU!
     {
         hexen::vk_apex::Config cfg{};
@@ -223,24 +223,24 @@ void test_delayed_jobs(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         cfg.use_fifo_latest = true;
         cfg.present_wait_depth = 0;
         cfg.dx12_input_mode = hexen::vk_input::Mode::On;
-        // Exercise default cfg.dx12_async_draw_wait_ms == 4
-        require(cfg.dx12_async_draw_wait_ms == 4, "default dx12_async_draw_wait_ms must be 4 ms");
+        // Exercise default cfg.dx12_async_draw_wait_ms == 6
+        require(cfg.dx12_async_draw_wait_ms == 6, "default dx12_async_draw_wait_ms must be 6 ms");
         cfg.dx12_stuck_timeout_ms = 250;
         cfg.dx12_cooldown_ms = 5000.0;
         cfg.dx12_test_delay_ms = 60;
         auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
 
         HANDLE wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        require(wakeEv != nullptr, "CreateEventW(w4)");
+        require(wakeEv != nullptr, "CreateEventW(w6)");
         std::atomic<uint64_t> pickups{0};
         const int N = 12;
         for (int f = 0; f < N; ++f) {
             const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
-            require(sl >= 0, "w4 capture returned -1");
+            require(sl >= 0, "w6 capture returned -1");
             vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
             require(vk->present(wakeEv, [&pickups](const void* p) {
                 if (p) pickups.fetch_add(1, std::memory_order_relaxed);
-            }, {}, nullptr, false), "w4 present");
+            }, {}, nullptr, false), "w6 present");
             Sleep(16);
         }
         Sleep(120);
@@ -249,7 +249,7 @@ void test_delayed_jobs(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
         vk->drain();
         CloseHandle(wakeEv);
 
-        std::printf("  [w4+60ms    ] submits=%llu late_fb=%llu busy=%llu timeouts=%llu fallbacks=%llu | "
+        std::printf("  [w6+60ms    ] submits=%llu late_fb=%llu busy=%llu timeouts=%llu fallbacks=%llu | "
                     "dx12_wait_max=%.3fms (>40ms=%llu) | pickups=%llu/%d\n",
                     (unsigned long long)st.submits, (unsigned long long)st.late_draw_fallbacks,
                     (unsigned long long)st.busy_skips, (unsigned long long)st.timeouts,
@@ -257,11 +257,11 @@ void test_delayed_jobs(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
                     pacing.dx12_wait_ms_max, (unsigned long long)pacing.dx12_wait_over_40ms,
                     (unsigned long long)pickups.load(), N);
         require(pacing.dx12_wait_ms_max < 25.0 && pacing.dx12_wait_over_40ms == 0,
-                "4 ms bounded Async wait must stay well below 25 ms even on 60 ms job!");
+                "6 ms bounded Async wait must stay well below 25 ms even on 60 ms job!");
         require(st.late_draw_fallbacks >= 1 && st.timeouts == 0 && st.fallbacks == 0,
-                "4 ms bounded Async late fallback must NOT count as timeout or trip cooldown!");
+                "6 ms bounded Async late fallback must NOT count as timeout or trip cooldown!");
         require(pickups.load() >= uint64_t(N - 2) && pickups.load() <= uint64_t(N),
-                "NPU must keep receiving inputs under 4 ms bounded Async wait");
+                "NPU must keep receiving inputs under 6 ms bounded Async wait");
     }
 }
 

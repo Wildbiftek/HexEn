@@ -98,7 +98,7 @@ struct Dx12Hybrid {
     ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso, flow_pso, flow_catchup_pso;
     std::unique_ptr<dx12_flow_steps::Engine> flow_steps;
     bool inline_gpu_flow_step = false;
-    bool flow_step_guided = false;
+    bool flow_step_guided = true;
     uint64_t inline_step_draws = 0;
     Resource hold_mask;
     Resource fovea_cb;

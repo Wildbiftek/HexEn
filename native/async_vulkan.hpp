@@ -45,7 +45,7 @@ struct AsyncVk {
         bool dx12SkipCaptureWait = true;
         hexen::vk_input::FaultInject dx12FaultInject = hexen::vk_input::FaultInject::None;
         uint32_t dx12FaultAfterFrames = 8;
-        uint64_t dx12AsyncDrawWaitMs = 4;
+        uint64_t dx12AsyncDrawWaitMs = 6;
         uint64_t dx12PaceBeforeWaitBonusMs = 0; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
         int vkPresentMode = 2;  // 0=fifo_latest, 1=fifo (wait=0), 2=fifo_wait2 (depth 2, DEFAULT), 3=fifo_wait1 (depth 1)
         bool vkHidePresentWait = false; // Test switch: hide VK_KHR_present_wait & present_wait2 to exercise fence pacing fallback
@@ -57,7 +57,7 @@ struct AsyncVk {
         float catchupScaleMax = 2.5f;   // r38 Step 2: Upper clamp on time-scale ratio (default 2.5)
         double catchupMaxStepAgeMs = 100.0; // r38 Step 2: Reject CPU steps older than this at draw time
         bool inlineGpuFlowStep = true;  // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
-        bool flowStepGuided = false;    // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
+        bool flowStepGuided = true;     // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
     } trial;
     float inputWhite=1;
     double sourceTime=0;

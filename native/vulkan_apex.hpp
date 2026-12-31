@@ -108,7 +108,7 @@ struct Config {
     hexen::vk_input::ReadbackPath dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
     bool dx12_skip_capture_wait = true;
     uint64_t dx12_wait_timeout_ms = 40;    // Sync base bound (scaled to >=120 ms in Sync await_proxy)
-    uint64_t dx12_async_draw_wait_ms = 4;  // Step 3: Async bounded wait (4 ms catches ~98.7% DX12 jobs, avoiding includeProxy collision while capping stalls)
+    uint64_t dx12_async_draw_wait_ms = 6;  // r39: Async bounded wait (6 ms sits above KCD II 5.2-5.5 ms svc95: 0.1% late draws, 0 backoffs)
     uint64_t dx12_pace_before_wait_bonus_ms = 0; // r36 Track 2: optional extra Async DX12 draw wait on frames where beforeCapture() retired WSI wait
     uint64_t dx12_stuck_timeout_ms = 250;  // Step 3: Job unfinished after ~250 ms trips 5 s cooldown
     double dx12_cooldown_ms = 5000.0;      // Cooldown on real failure / stuck job before retrying DX12 producer
@@ -122,7 +122,7 @@ struct Config {
     float catchup_scale_max = 2.5f;        // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     double catchup_max_step_age_ms = 100.0;// r38 Step 2: Skip CPU catch-up steps older than this at draw time
     bool inline_gpu_flow_step = true;      // r38 Step 3A: Record GPU short-step inline inside drawCmd (no 2nd batch/stepDoneSem; default ON)
-    bool flow_step_guided = false;         // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
+    bool flow_step_guided = true;          // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).
