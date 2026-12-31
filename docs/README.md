@@ -1,6 +1,6 @@
 # HexEn field guide
 
-**[r38 Direct Drive](R38_RELEASE.md)** ([validation report](R38_VALIDATION_AND_FINDINGS.md)) is the latest release, adding drawn-frame inline `drawCmd` GPU short-step motion on Vulkan (`--vk-inline-gpu-step`, default ON), DX12 Overlap early proxy pickup + steady `ProxyRouter` (`--dx12-early-pickup`, default ON), and Node-1 async compute HLSL 3-level SAD short-step motion on DX12 (`--dx12-inline-gpu-step`, default ON). **[r37 Downforce](R37_RELEASE.md)** ([validation report](R37_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r38 history.
+**[r39 Slingshot](R39_RELEASE.md)** ([validation report](R39_VALIDATION_AND_FINDINGS.md)) is the latest release, adding 4-step GPU chaining + Direct Step-Guided Flow (`--flow-step-guided`, default ON) across Vulkan and DX12, a `4.56×` faster exact 2-pass separable DX12 input proxy + `--vk-dx12-async-wait 6` default, a `2.2×` faster bit-exact SM 5.0 DX12 short-step shader, a live in-game **Direct Drive** toggle, and single-pass `1×` Async foveation unlocked in both engine and HUD (`--async-1x-foveate` default ON; Foveated NR stays OFF by default). **[r38 Direct Drive](R38_RELEASE.md)** ([validation report](R38_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r39 history.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -9,8 +9,9 @@ For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
 For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
 
-## Recent releases & validation (r30–r38)
+## Recent releases & validation (r30–r39)
 
+- [r39 · Slingshot release notes](R39_RELEASE.md) & [two-game live AC validation & separable proxy audit](R39_VALIDATION_AND_FINDINGS.md)
 - [r38 · Direct Drive release notes](R38_RELEASE.md) & [two-game live AC validation & DX12 catch-up](R38_VALIDATION_AND_FINDINGS.md)
 - [r37 · Downforce release notes](R37_RELEASE.md) & [two-game live AC validation](R37_VALIDATION_AND_FINDINGS.md)
 - [r36 · Active Aero release notes](R36_RELEASE.md) & [two-game live AC validation](R36_VALIDATION_AND_FINDINGS.md)

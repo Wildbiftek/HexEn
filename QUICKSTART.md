@@ -563,7 +563,7 @@ Both Preset A and B use these steps on a standard five-grid bundle with **1x Gri
 
 Width and height are requested percentages. With a fixed grid HexEn limits each axis separately to leave samples for the edges. Check the footer and **Outline → P1** for the actual area. For example, on a 2880 × 1800 display, 512 on 320 with both sliders at 60% protects 51% × 46%. **Reset** restores the center and views while keeping the grid choices. **Pin settings** saves them per game. [Timing and image comparisons](docs/COMPOSITOR.md#fixed-single-pass-grids).
 
-For **1×**, Async and tiled 4K suspend foveation. Portable r6 also suspends it for 2×. A shorter ladder can also leave it inactive. For **Step**, the next smaller installed 1× grid must retain at least 80% of **both** dimensions. Return to an eligible Sync preset to resume. Local motion runs in Async only. The static-pixel history filter remains available. Global temporal reprojection pauses when the final grid is compressed.
+For **1×**, both **Sync** and **Async** support foveation in r39+ (`--async-1x-foveate` is ON by default; pass `--no-async-1x-foveate` to restrict `1×` foveation to Sync). Tiled 4K presets still suspend foveation, and a shorter ladder can leave it inactive if the next smaller installed `1×` grid does not retain at least 80% of **both** dimensions. Local motion runs in Async only (with 4-step Direct Step-Guided GPU optical flow on by default; toggle **Direct Drive** live under **Insert → Motion**). Global temporal reprojection pauses when the final grid is compressed.
 
 **Compare at similar cost** by switching between foveated 448 and uniform 384. **Compare at the same selected grid** by toggling foveation at 448. Split shows the original game beside the current effect. If fine edges shimmer, reduce the protected width or height, or turn the feature off. [Measurements and limits](docs/COMPOSITOR.md#foveated-nr).
 
@@ -598,7 +598,7 @@ To keep updating the display while the NPU works, try **Preset B · 2× 512** wi
 
 For fast motion, start with **Preset B**. In a 120 Hz synthetic pan test, A Balanced skipped the correction on about 29% of display ticks because the source had moved too far. B Balanced skipped none.
 
-**Step**, **Balanced** and **Dense** work in Async **only on `2×` presets** (compressing pass 1 while keeping the final pass 2 grid uniform for motion alignment). Single-pass (`1×`) presets — including the default **`1x_640`** — do not use foveation in Async and get nothing from it; switch to **Sync** to use `1×` foveation (e.g. `1x_512 → 1x_448`). Both-pass modes also pause in Async and resume in Sync. Local motion is independent of foveation and pauses in Sync. **Pin settings** saves the choices. [Equal-grid study](docs/COMPOSITOR.md#equal-grid-fidelity-study) · [Motion measurements](docs/ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation)
+**1× and 2× foveation in Async (r39+):** On `1×` presets — including the default **`1x_640`** — **1× Grid → Step** (`640×360 → 512×288`, cutting NPU time `22.1 → 14.5 ms` while keeping full `640` center density) and **`640+`** (`800×450` effective center on the native `640` filter) work directly in Async from **Insert → Quality → Foveation** (pass `--no-async-1x-foveate` to restore Sync-only `1×` foveation). On `2×` presets, **Step**, **Balanced** and **Dense** compress pass 1 while keeping pass 2 uniform; both-pass modes (`Both`/`Mixed`/`Fast`) pause in Async and resume in Sync. Local motion is independent of foveation and pauses in Sync. **Pin settings** saves the choices. [Equal-grid study](docs/COMPOSITOR.md#equal-grid-fidelity-study) · [Motion measurements](docs/ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation)
 
 ## Pass inspector
 
@@ -640,7 +640,7 @@ After restarting, match the tested settings and press **Ctrl+Alt+A** to enable A
 ## Quick Troubleshooting
 
 - **No Fovea tab** — Exit the old tray process with **Ctrl+Alt+F12**, run **HexEn-Tray.cmd** from the extracted portable folder and expand the full panel. Portable r5 has no Fovea tab and r6 only supports 1×.
-- **Foveated NR is checked but inactive** — Check the Fovea footer and enable Effect. For 1× or both-pass modes enable Sync. Try 1× 448 on a full bundle. For 2×, select a mode in either row. If the picture looks squeezed, select **Preview → Output**.
+- **Foveated NR is checked but inactive** — Check the Foveation status card and enable Effect. For both-pass `2×` modes (`Both`/`Mixed`/`Fast`) enable Sync; for `1×` presets (`Step`/`640+`) or `2×` first-pass modes, both Async and Sync work. If the picture looks squeezed, select **Preview → Output**.
 
 - **HexEn appears only after Alt+Tab in Skyrim SE** — Enable both **Windowed Mode** and **Borderless** in the game launcher, then restart Skyrim. Check `bFull Screen=0` and `bBorderless=1` in the active profile. HexEn's `--force-borderless` only restyles a window. See the [DX11 capture and visibility checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 - **Hotkeys don't trigger while a game is focused**: If the game runs as Administrator, right-click `HexEn.cmd` → **Run as administrator** so Windows UIPI lets global hotkeys and overlays interact with the elevated window.

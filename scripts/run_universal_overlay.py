@@ -920,6 +920,8 @@ def main() -> int:
                     help="Windows DX12 Node-1 compute proxy bridge into Vulkan draw (off|auto|on; default: auto on Windows, off for Pure Vulkan)")
     ap.add_argument("--vk-dx12-readback", choices=["copy", "direct"], default=None,
                     help="Readback path for --vk-dx12-input (copy|direct; default: copy)")
+    ap.add_argument("--vk-dx12-async-wait", type=int, default=None,
+                    help="Bounded Async draw wait (ms, 0..40) for DX12 compute proxy before Pure Vulkan fallback (default: 6)")
     ap.add_argument("--inject-dx12-input-fault", default=None,
                     help="Test switch: inject DX12 input fault (init|timeout|device_lost[:after_frames])")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
@@ -937,9 +939,9 @@ def main() -> int:
     ap.add_argument("--vk-inline-gpu-step", action=argparse.BooleanOptionalAction, default=None,
                     help="Record GPU short-step inside drawCmd with zero extra batches/semaphores (default: on)")
     ap.add_argument("--flow-step-guided", action=argparse.BooleanOptionalAction, default=None,
-                    help="Direct Step-Guided Flow (+-1 around verified GPU short-step vector on Vulkan & DX12; default: off)")
+                    help="Direct Step-Guided Flow (+-1 around verified 4-step GPU vector on Vulkan & DX12; default: on; --no-flow-step-guided to opt out)")
     ap.add_argument("--async-1x-foveate", action=argparse.BooleanOptionalAction, default=None,
-                    help="Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (default: off)")
+                    help="Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (default: on; --no-async-1x-foveate to opt out; Foveated NR remains off by default)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
@@ -1462,6 +1464,8 @@ def main() -> int:
         cmd += ["--vk-dx12-input", args.vk_dx12_input]
     if args.vk_dx12_readback is not None:
         cmd += ["--vk-dx12-readback", args.vk_dx12_readback]
+    if args.vk_dx12_async_wait is not None:
+        cmd += ["--vk-dx12-async-wait", str(int(args.vk_dx12_async_wait))]
     if args.inject_dx12_input_fault:
         cmd += ["--inject-dx12-input-fault", args.inject_dx12_input_fault]
     if args.vk_adaptive_contention is not None:
