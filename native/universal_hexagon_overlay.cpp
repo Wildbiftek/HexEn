@@ -15173,7 +15173,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     // Decoupled Async Hexagon V81 Producer || Unblocked Native-FPS Display Loop (unified OR single-graph teacher).
                     if (is_async_path) {
                         if (sync_work.inferences) sync_work={};
-                        int cur_preset = active_preset_cur;
+                        int cur_preset = dispatched_preset;
                         int out_gidx_for_cur = 0;
                         const bool want_recompose_existing = view_only_recompose && (pipe.disp_seq > 0) && !resubmit_aborted;
                         const bool drain_only=drain_repeat || (!resubmit_aborted && (st.early_refresh || refresh_during_copy) && hex.is_unified && !st.legacy_async_copy.load() &&
