@@ -208,8 +208,8 @@ Plan plan_pair(const Presets& presets,Size size,int selected,int w,int h,Setting
 
 template<class Presets, class Engines>
 int resolve(const Presets& presets,const Engines& engines,int selected,bool sync,int passes,
-            int w,int h,Settings s,Layout& layout) {
-    if (!s.enabled || !sync || passes!=1 || selected<0 || selected>=int(presets.size())) return -1;
+            int w,int h,Settings s,Layout& layout,bool allow_async_1x=false) {
+    if (!s.enabled || (!sync && !allow_async_1x) || passes!=1 || selected<0 || selected>=int(presets.size())) return -1;
     const auto& ref=presets[selected];
     if (ref.is_tile_ref || ref.is_2x) return -1;
     auto size=[&](int i){return Grid{engines[i]->grid_w(),engines[i]->grid_h()};};

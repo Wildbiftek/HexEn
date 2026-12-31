@@ -938,6 +938,8 @@ def main() -> int:
                     help="Record GPU short-step inside drawCmd with zero extra batches/semaphores (default: on)")
     ap.add_argument("--flow-step-guided", action=argparse.BooleanOptionalAction, default=None,
                     help="Direct Step-Guided Flow (+-1 around verified GPU short-step vector on Vulkan & DX12; default: off)")
+    ap.add_argument("--async-1x-foveate", action=argparse.BooleanOptionalAction, default=None,
+                    help="Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (default: off)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,
@@ -1478,6 +1480,8 @@ def main() -> int:
         cmd.append("--vk-inline-gpu-step" if args.vk_inline_gpu_step else "--no-vk-inline-gpu-step")
     if args.flow_step_guided is not None:
         cmd.append("--flow-step-guided" if args.flow_step_guided else "--no-flow-step-guided")
+    if args.async_1x_foveate is not None:
+        cmd.append("--async-1x-foveate" if args.async_1x_foveate else "--no-async-1x-foveate")
     if args.vk_shed_hold_ms is not None and args.vk_shed_hold_ms >= 0.0:
         cmd.extend(["--vk-shed-hold-ms", f"{args.vk_shed_hold_ms:.1f}"])
     if args.eval_motion_match is not None and args.eval_motion_match > 0:

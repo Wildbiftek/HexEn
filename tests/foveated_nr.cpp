@@ -179,6 +179,12 @@ int main() {
             assert(best==2 && l.x.work<=640 && l.y.work<=360 && (l.x.reference>640 || l.y.reference>360));
             check(l.x,w,640);
             check(l.y,h,360);
+            // r39 Track 3: default Async blocks 1x foveation; allow_async_1x=true enables both Step (640->512) and Super640!
+            assert(resolve(presets,engines,2,false,1,w,h,s,l)==-1);
+            assert(resolve(presets,engines,2,false,1,w,h,s,l,true)==2);
+            s.single=Single::Step;
+            assert(resolve(presets,engines,2,false,1,w,h,s,l)==-1);
+            assert(resolve(presets,engines,2,false,1,w,h,s,l,true)==0);
         }
         if (i==2 || i==3) for (int target:{0,1}) {
             s.single=target ? Single::Grid384 : Single::Grid320;

@@ -1977,14 +1977,14 @@ struct AnyStudentEngine {
 
     // Call only at a frame boundary with the producer paused. Never change the
     // user's chosen preset, even when a smaller installed graph does the work.
-    void set_foveation(int selected,bool sync,int passes,foveated::Settings settings) {
+    void set_foveation(int selected,bool sync,int passes,foveated::Settings settings,bool allow_async_1x=false) {
         const auto& presets=hex.unified_presets;
         auto size=[&](int i) {
             return foveated::Grid{unified_engines[i]->grid_w(),unified_engines[i]->grid_h()};
         };
         foveated::Plan plan;
         int next=foveated::resolve(presets,unified_engines,selected,sync,passes,
-                                  last_w,last_h,settings,plan.first.map);
+                                  last_w,last_h,settings,plan.first.map,allow_async_1x);
         if (next>=0) {
             plan.first.graph=presets[next].pass1_idx;
             plan.first.density=presets[selected].pass1_idx;
@@ -3250,6 +3250,7 @@ struct OverlayState {
     std::atomic<float> vk_catchup_scale_max{2.5f};  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     std::atomic<bool> vk_inline_gpu_step{true};     // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
     std::atomic<bool> flow_step_guided{false};      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; opt-in --flow-step-guided)
+    std::atomic<bool> async_1x_foveate{false};      // r39 Track 3: Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (opt-in --async-1x-foveate)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -9127,7 +9128,7 @@ struct SessionTelemetry {
             {"quiet_worker",st.quiet_worker},{"quiet_present",st.quiet_present},
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
-            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},
+            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},{"async_1x_foveate",st.async_1x_foveate.load()},
             {"dx12_draw_timers", st.dx12_draw_timers ? Json{
                 {"enabled", true},
                 {"samples", dx12_draw_timers.samples},
@@ -13323,12 +13324,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     engine.configure(cw, ch);
                                     last_fov_sync = {};
                                 }
+                                const bool allow_async_1x_fov = st.async_1x_foveate.load(std::memory_order_relaxed);
                                 const FovSyncKey want_fov{cw, ch, sync_index, sync_passes_now, sync_mode_now, sync_focus};
                                 if (!(want_fov == last_fov_sync)) {
                                     if (engine.foveated_preset >= 0 ||
-                                        (sync_focus.enabled && (sync_mode_now || foveated::first_only(sync_focus.pair)))) {
+                                        (sync_focus.enabled && (sync_mode_now || allow_async_1x_fov || foveated::first_only(sync_focus.pair)))) {
                                         pipe.flush();
-                                        engine.set_foveation(sync_index, sync_mode_now, sync_passes_now, sync_focus);
+                                        engine.set_foveation(sync_index, sync_mode_now, sync_passes_now, sync_focus, allow_async_1x_fov);
                                         last_sync_out_gidx = -1;
                                     }
                                     {
@@ -26073,6 +26075,7 @@ int wmain(int argc, wchar_t** argv) {
     float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
     bool flow_step_guided = false;      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
+    bool async_1x_foveate = false;      // r39 Track 3: Single-pass 1x Async foveation (opt-in)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -26491,6 +26494,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-vk-inline-gpu-step") vk_inline_gpu_step = false;
             else if (arg == L"--flow-step-guided") flow_step_guided = true;
             else if (arg == L"--no-flow-step-guided") flow_step_guided = false;
+            else if (arg == L"--async-1x-foveate") async_1x_foveate = true;
+            else if (arg == L"--no-async-1x-foveate") async_1x_foveate = false;
             else if (arg == L"--vk-shed-hold-ms" || arg.rfind(L"--vk-shed-hold-ms=", 0) == 0) {
                 vk_shed_hold_ms = std::max(0.0, std::stod(arg == L"--vk-shed-hold-ms" ? need() : std::wstring(arg.substr(18))));
             }
@@ -27652,6 +27657,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_catchup_scale_max.store(vk_catchup_scale_max);
         st.vk_inline_gpu_step.store(vk_inline_gpu_step);
         st.flow_step_guided.store(flow_step_guided);
+        st.async_1x_foveate.store(async_1x_foveate);
         st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);
         st.eval_motion_match_stride.store(eval_motion_match_stride);
