@@ -261,8 +261,82 @@ int main() try {
     std::printf("[dx12_inline_step_check] exact=%llu/%llu (%.3f%%) maxDxErr=%llu maxDyErr=%llu gpu_med=%.3fms\n",
                 (unsigned long long)exactMatches, (unsigned long long)totalTiles,
                 exactPct, (unsigned long long)maxDxErr, (unsigned long long)maxDyErr, medMs);
-    if (exactPct < 99.9) {
-        throw std::runtime_error("DX12 inline step parity below 99.9% vs CpuShortStepMatcher");
+    if (exactMatches != totalTiles) {
+        throw std::runtime_error("DX12 inline step parity below 100% vs CpuShortStepMatcher");
+    }
+
+    // --- Test 1b: Odd pyramid / non-multiple-of-4 tile grid (320x180 -> 160x90 -> 80x45, r0=23) + bright jump ---
+    {
+        constexpr uint32_t OW = 320, OH = 180;
+        D3D12_RESOURCE_DESC otd = td; otd.Width = OW; otd.Height = OH;
+        ComPtr<ID3D12Resource> oTex;
+        hr_ok(dev->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &otd,
+                                           D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&oTex)), "oTex");
+        const UINT oPitch = (OW * 8u + 255u) & ~255u;
+        D3D12_RESOURCE_DESC oub = ubd; oub.Width = UINT64(oPitch) * OH;
+        ComPtr<ID3D12Resource> oUp;
+        hr_ok(dev->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &oub,
+                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&oUp)), "oUp");
+        BYTE* oUpPtr = nullptr;
+        hr_ok(oUp->Map(0, &none, reinterpret_cast<void**>(&oUpPtr)), "oUp Map");
+        dx12_flow_steps::Engine oEng;
+        oEng.init(dev.Get(), OW, OH);
+        ID3D12Resource* oTexs[3] = {oTex.Get(), oTex.Get(), oTex.Get()};
+        oEng.register_compact_srvs(oTexs, 3);
+        const uint32_t oTiles = oEng.tile_count();
+        D3D12_RESOURCE_DESC orb = rbd; orb.Width = std::max<UINT64>(256u, UINT64(oTiles) * 4u);
+        ComPtr<ID3D12Resource> oRb;
+        hr_ok(dev->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &orb,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&oRb)), "oRb");
+        const uint32_t* oRbPtr = nullptr;
+        hr_ok(oRb->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&oRbPtr))), "oRb Map");
+        HANDLE oEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        hexen::flow_steps::CpuShortStepMatcher oCpu;
+        hexen::flow_steps::StepResult oPrev;
+        bool oHasLast = false;
+        std::vector<float> oRgb;
+        std::vector<__fp16> oCur, oPrevRgba;
+        const Case oCases[] = {{0,0,1.0f}, {10,-6,1.0f}, {26,8,1.25f}, {26,8,0.80f}};
+        uint64_t oExact = 0, oTot = 0;
+        for (size_t ci = 0; ci < 4; ++ci) {
+            make_textured_scene(int(OW), int(OH), oCases[ci].sx, oCases[ci].sy, oCases[ci].gain, oRgb, oCur);
+            for (uint32_t y = 0; y < OH; ++y)
+                std::memcpy(oUpPtr + size_t(y) * oPitch, oCur.data() + size_t(y) * OW * 4u, size_t(OW) * 8u);
+            hr_ok(alloc->Reset(), "oAlloc"); hr_ok(cmd->Reset(alloc.Get(), nullptr), "oCmd");
+            D3D12_RESOURCE_BARRIER b0{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION}; b0.Transition = {oTex.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+            cmd->ResourceBarrier(1, &b0);
+            D3D12_TEXTURE_COPY_LOCATION sl{oUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            sl.PlacedFootprint = {0, {DXGI_FORMAT_R16G16B16A16_FLOAT, OW, OH, 1, oPitch}};
+            D3D12_TEXTURE_COPY_LOCATION dl{oTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            cmd->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+            D3D12_RESOURCE_BARRIER b1{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION}; b1.Transition = {oTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            cmd->ResourceBarrier(1, &b1);
+            auto rec = oEng.record(cmd.Get(), 0, 0);
+            if (rec.produced_step) oEng.record_readback_copy(cmd.Get(), rec.step_slot, oRb.Get());
+            D3D12_RESOURCE_BARRIER b2{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION}; b2.Transition = {oTex.Get(), 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+            cmd->ResourceBarrier(1, &b2);
+            hr_ok(cmd->Close(), "oClose");
+            ID3D12CommandList* ls[] = {cmd.Get()};
+            queue->ExecuteCommandLists(1, ls);
+            hr_ok(queue->Signal(fence.Get(), ++fval), "oSig");
+            hr_ok(fence->SetEventOnCompletion(fval, oEv), "oEv");
+            if (WaitForSingleObject(oEv, 5000) != WAIT_OBJECT_0) throw std::runtime_error("oTimeout");
+            if (ci > 0) {
+                hexen::flow_steps::LumaPyramid p0, p1;
+                p0.build_from_rgba16f(oPrevRgba.data(), size_t(OW) * 8u, int(OW), int(OH));
+                p1.build_from_rgba16f(oCur.data(), size_t(OW) * 8u, int(OW), int(OH));
+                hexen::flow_steps::StepResult cs;
+                oCpu.compute(p0, p1, oHasLast ? &oPrev : nullptr, cs);
+                for (uint32_t ti = 0; ti < oTiles; ++ti) if (oRbPtr[ti] == cs.tiles[ti]) ++oExact;
+                oTot += oTiles;
+                oPrev = std::move(cs); oHasLast = true;
+            }
+            oPrevRgba = oCur;
+        }
+        CloseHandle(oEv);
+        std::printf("[dx12_inline_step_check] odd-dim 320x180 parity=%llu/%llu (%.3f%%)\n",
+                    (unsigned long long)oExact, (unsigned long long)oTot, 100.0 * double(oExact) / double(oTot));
+        if (oExact != oTot) throw std::runtime_error("320x180 odd-dim DX12 inline step parity mismatch!");
     }
 
     // --- Test 2: Full end-to-end Dx12Hybrid + enable_inline_flow_steps() + csFlowCatchup + flow readback ---
