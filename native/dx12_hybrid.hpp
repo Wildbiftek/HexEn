@@ -60,7 +60,7 @@ struct Dx12Hybrid {
     UINT compact_pitch = 384 * 8, grid_pitch = 384 * 8, grid_bytes = 384 * 8 * 224;
     static constexpr UINT pitch = 384 * 8, gridBytes = 384 * 8 * 224;
     struct Slot {
-        Resource base, mid, compact, flow, edit, guide, upload, read;
+        Resource base, mid, compact, flow, edit, guide, upload, read, flow_readback;
         ID3D12Resource* current_input = nullptr;
         ComPtr<ID3D11Texture2D> capture;
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -68,10 +68,11 @@ struct Dx12Hybrid {
         ComPtr<ID3D12GraphicsCommandList4> list4;
         ComPtr<ID3D12CommandAllocator> compute_alloc;
         ComPtr<ID3D12GraphicsCommandList> compute_list;
-        BYTE *write = nullptr, *mapped = nullptr;
-        uint64_t done = 0, input = 0, proxy = 0, grid_version = 0;
+        BYTE *write = nullptr, *mapped = nullptr, *flow_readback_ptr = nullptr;
+        uint64_t done = 0, input = 0, proxy = 0, grid_version = 0, flow_readback_seq = 0;
         bool deferred_join=false;
         bool slow_prime=false, async_proxy=false, warm_motion=false, prime_motion=false;
+        bool has_flow_readback=false, flow_readback_ran=false;
         unsigned generation=0;
         int opportunity=-1;
         double submitted=0, delta=0;
@@ -213,9 +214,11 @@ struct Dx12Hybrid {
         }
     };
     std::unique_ptr<Schedule> schedule;
-    // r38 Step 4: Off-by-default lightweight GPU draw timers for DX12 Overlap (zero overhead when off).
-    // Measures submit_to_gpu_start (queue wait), gpu_start_to_end (draw GPU execution), and share > 10 ms.
+    // r38 Step 4 + DX12 Catch-Up: Off-by-default lightweight GPU draw timers for DX12 Overlap
+    // (zero overhead when off). Measures submit_to_gpu_start (queue wait), gpu_start_to_end
+    // (whole draw GPU execution), per-pass step/flow/recon GPU spans, and share > 10 ms.
     struct DrawTimers {
+        static constexpr UINT kQ = 8u; // 0=begin, 1=step_b, 2=step_e, 3=flow_b, 4=flow_e, 5=recon_b, 6=recon_e, 7=end
         struct Summary {
             uint64_t samples = 0;
             uint64_t draws_over_10ms = 0;
@@ -224,6 +227,12 @@ struct Dx12Hybrid {
             double gpu_start_to_end_p50_ms = 0.0;
             double gpu_start_to_end_p95_ms = 0.0;
             double draw_over_10ms_pct = 0.0;
+            double step_ms_p50 = 0.0;
+            double step_ms_p95 = 0.0;
+            double flow_ms_p50 = 0.0;
+            double flow_ms_p95 = 0.0;
+            double recon_ms_p50 = 0.0;
+            double recon_ms_p95 = 0.0;
         };
         ComPtr<ID3D12QueryHeap> heap;
         Resource result;
@@ -234,6 +243,9 @@ struct Dx12Hybrid {
         double qpc_to_ms = 0.0;
         struct PendingSlot {
             bool armed = false;
+            bool has_step = false;
+            bool has_flow = false;
+            bool has_recon = false;
             uint64_t fence = 0;
             double submit_ms = 0.0;
             UINT64 cal_gpu = 0;
@@ -242,8 +254,14 @@ struct Dx12Hybrid {
         static constexpr size_t kMaxSamples = 16384;
         std::vector<double> wait_ms_samples;
         std::vector<double> gpu_ms_samples;
+        std::vector<double> step_ms_samples;
+        std::vector<double> flow_ms_samples;
+        std::vector<double> recon_ms_samples;
         size_t wait_write_idx = 0;
         size_t gpu_write_idx = 0;
+        size_t step_write_idx = 0;
+        size_t flow_write_idx = 0;
+        size_t recon_write_idx = 0;
         uint64_t total_samples = 0;
         uint64_t draws_over_10ms = 0;
 
@@ -251,21 +269,68 @@ struct Dx12Hybrid {
             check(r.queue->GetTimestampFrequency(&hz), "dx12 draw_timers clock");
             if (!hz) throw std::runtime_error("Missing DX12 GPU timestamp clock");
             qpc_to_ms = 1000.0 / Dx12QueueTrace::frequency();
-            D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, slots * 2u, 0};
+            D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, slots * kQ, 0};
             check(r.dev->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap)), "dx12 draw_timers heap");
             BYTE* data = nullptr;
-            result = r.buffer(slots * 2u * sizeof(UINT64), false, &data);
+            result = r.buffer(slots * kQ * sizeof(UINT64), false, &data);
             ticks = reinterpret_cast<UINT64*>(data);
             wait_ms_samples.reserve(2048);
             gpu_ms_samples.reserve(2048);
+            step_ms_samples.reserve(2048);
+            flow_ms_samples.reserve(2048);
+            recon_ms_samples.reserve(2048);
+        }
+        static void push_ring(std::vector<double>& v, size_t& widx, double x) {
+            if (v.size() < kMaxSamples) v.push_back(x);
+            else v[widx] = x;
+            widx = (widx + 1u) % kMaxSamples;
         }
         void mark_begin(ID3D12GraphicsCommandList* cmd, UINT i) {
-            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2u + 0u);
+            pending[i].has_step = false;
+            pending[i].has_flow = false;
+            pending[i].has_recon = false;
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 0u);
+        }
+        void mark_step_begin(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 1u);
+        }
+        void mark_step_end(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 2u);
+            pending[i].has_step = true;
+        }
+        void mark_flow_begin(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 3u);
+        }
+        void mark_flow_end(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 4u);
+            pending[i].has_flow = true;
+        }
+        void mark_recon_begin(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 5u);
+        }
+        void mark_recon_end(ID3D12GraphicsCommandList* cmd, UINT i) {
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * kQ + 6u);
+            pending[i].has_recon = true;
         }
         void mark_end(ID3D12GraphicsCommandList* cmd, UINT i) {
-            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2u + 1u);
-            cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2u, 2u,
-                                  result.Get(), i * 2u * sizeof(UINT64));
+            const UINT base = i * kQ;
+            cmd->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 7u);
+            cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 0u, 1u,
+                                  result.Get(), (base + 0u) * sizeof(UINT64));
+            cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 7u, 1u,
+                                  result.Get(), (base + 7u) * sizeof(UINT64));
+            if (pending[i].has_step) {
+                cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 1u, 2u,
+                                      result.Get(), (base + 1u) * sizeof(UINT64));
+            }
+            if (pending[i].has_flow) {
+                cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 3u, 2u,
+                                      result.Get(), (base + 3u) * sizeof(UINT64));
+            }
+            if (pending[i].has_recon) {
+                cmd->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 5u, 2u,
+                                      result.Get(), (base + 5u) * sizeof(UINT64));
+            }
         }
         void on_submit(Dx12Hybrid& r, UINT i, uint64_t fence_val, double submit_ms) {
             if (!cal_cpu || (submit_ms - cal_at_ms) >= 250.0) {
@@ -276,31 +341,44 @@ struct Dx12Hybrid {
                     cal_at_ms = submit_ms;
                 }
             }
-            pending[i] = {true, fence_val, submit_ms, cal_gpu, cal_cpu};
+            const bool hs = pending[i].has_step;
+            const bool hf = pending[i].has_flow;
+            const bool hr = pending[i].has_recon;
+            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, cal_gpu, cal_cpu};
         }
         void harvest(UINT i, uint64_t retired_val) {
             auto& p = pending[i];
             if (!p.armed || p.fence == 0 || p.fence > retired_val) return;
             p.armed = false;
-            const UINT64 t0 = ticks[i * 2u + 0u];
-            const UINT64 t1 = ticks[i * 2u + 1u];
+            const UINT base = i * kQ;
+            const UINT64 t0 = ticks[base + 0u];
+            const UINT64 t1 = ticks[base + 7u];
             if (t1 < t0 || hz == 0) return;
-            const double gpu_ms = double(t1 - t0) * 1000.0 / double(hz);
+            const double inv = 1000.0 / double(hz);
+            const double gpu_ms = double(t1 - t0) * inv;
             if (gpu_ms < 0.0 || gpu_ms > 500.0) return;
             double wait_ms = 0.0;
             if (p.cal_cpu > 0) {
                 const double gpu_start_wall =
                     double(p.cal_cpu) * qpc_to_ms +
-                    double(int64_t(t0 - p.cal_gpu)) * 1000.0 / double(hz);
+                    double(int64_t(t0 - p.cal_gpu)) * inv;
                 wait_ms = std::max(0.0, gpu_start_wall - p.submit_ms);
                 if (wait_ms > 500.0) wait_ms = 0.0;
             }
-            if (gpu_ms_samples.size() < kMaxSamples) gpu_ms_samples.push_back(gpu_ms);
-            else gpu_ms_samples[gpu_write_idx] = gpu_ms;
-            gpu_write_idx = (gpu_write_idx + 1u) % kMaxSamples;
-            if (wait_ms_samples.size() < kMaxSamples) wait_ms_samples.push_back(wait_ms);
-            else wait_ms_samples[wait_write_idx] = wait_ms;
-            wait_write_idx = (wait_write_idx + 1u) % kMaxSamples;
+            push_ring(gpu_ms_samples, gpu_write_idx, gpu_ms);
+            push_ring(wait_ms_samples, wait_write_idx, wait_ms);
+            if (p.has_step && ticks[base + 2u] >= ticks[base + 1u]) {
+                const double sm = double(ticks[base + 2u] - ticks[base + 1u]) * inv;
+                if (sm >= 0.0 && sm <= 200.0) push_ring(step_ms_samples, step_write_idx, sm);
+            }
+            if (p.has_flow && ticks[base + 4u] >= ticks[base + 3u]) {
+                const double fm = double(ticks[base + 4u] - ticks[base + 3u]) * inv;
+                if (fm >= 0.0 && fm <= 200.0) push_ring(flow_ms_samples, flow_write_idx, fm);
+            }
+            if (p.has_recon && ticks[base + 6u] >= ticks[base + 5u]) {
+                const double rm = double(ticks[base + 6u] - ticks[base + 5u]) * inv;
+                if (rm >= 0.0 && rm <= 500.0) push_ring(recon_ms_samples, recon_write_idx, rm);
+            }
             ++total_samples;
             if (gpu_ms > 10.0) ++draws_over_10ms;
         }
@@ -322,6 +400,9 @@ struct Dx12Hybrid {
             };
             pct(wait_ms_samples, out.submit_to_gpu_start_p50_ms, out.submit_to_gpu_start_p95_ms);
             pct(gpu_ms_samples, out.gpu_start_to_end_p50_ms, out.gpu_start_to_end_p95_ms);
+            pct(step_ms_samples, out.step_ms_p50, out.step_ms_p95);
+            pct(flow_ms_samples, out.flow_ms_p50, out.flow_ms_p95);
+            pct(recon_ms_samples, out.recon_ms_p50, out.recon_ms_p95);
             return out;
         }
     };
@@ -332,6 +413,98 @@ struct Dx12Hybrid {
     void harvest_draw_timers() {
         if (!draw_timers) return;
         draw_timers->harvest_all(retired());
+    }
+
+    // Opt-in GPU flow field readback for --eval-motion-match (zero allocations/cost when off).
+    struct FlowReadbackView {
+        bool valid = false;
+        const uint16_t* rgba16f = nullptr;
+        int flow_w = 0;
+        int flow_h = 0;
+        const uint16_t* cur_rgba16f = nullptr;
+        int cur_w = 0;
+        int cur_h = 0;
+        int cur_pitch_u16 = 0;
+    };
+    bool eval_flow_readback = false;
+    uint64_t pending_flow_readback_seq = 0;
+    UINT flow_readback_pitch = 0;
+    struct CachedFlowRb {
+        uint64_t seq = 0;
+        bool valid = false;
+        bool ran = false;
+        std::vector<uint16_t> flow;
+        std::vector<uint16_t> cur;
+    } cached_flow_rb;
+
+    void arm_flow_readback_next_draw(uint64_t seq) {
+        if (!eval_flow_readback || seq == 0u) return;
+        if (flow_readback_pitch == 0u) {
+            flow_readback_pitch = (flow_w * 8u + 255u) & ~255u;
+            const UINT bytes = flow_readback_pitch * flow_h;
+            for (UINT i = 0; i < slots; ++i) {
+                ring[i].flow_readback = buffer(bytes, false, &ring[i].flow_readback_ptr);
+            }
+        }
+        pending_flow_readback_seq = seq;
+    }
+    void snapshot_flow_readback(UINT i, uint64_t retired_val) {
+        auto& s = ring[i];
+        if (!s.has_flow_readback || s.done > retired_val) return;
+        cached_flow_rb.seq = s.flow_readback_seq;
+        cached_flow_rb.ran = s.flow_readback_ran;
+        cached_flow_rb.valid = true;
+        if (s.flow_readback_ran && s.flow_readback_ptr) {
+            cached_flow_rb.flow.resize(size_t(flow_w) * size_t(flow_h) * 4u);
+            for (UINT y = 0; y < flow_h; ++y) {
+                std::memcpy(cached_flow_rb.flow.data() + size_t(y) * size_t(flow_w) * 4u,
+                            s.flow_readback_ptr + size_t(y) * size_t(flow_readback_pitch),
+                            size_t(flow_w) * 8u);
+            }
+        } else {
+            cached_flow_rb.flow.clear();
+        }
+        if (s.mapped) {
+            cached_flow_rb.cur.resize(size_t(grid2_w) * size_t(grid2_h) * 4u);
+            const BYTE* base = s.mapped + size_t(grid1_h) * size_t(compact_pitch);
+            for (UINT y = 0; y < grid2_h; ++y) {
+                std::memcpy(cached_flow_rb.cur.data() + size_t(y) * size_t(grid2_w) * 4u,
+                            base + size_t(y) * size_t(compact_pitch),
+                            size_t(grid2_w) * 8u);
+            }
+        } else {
+            cached_flow_rb.cur.clear();
+        }
+        s.has_flow_readback = false;
+        s.flow_readback_seq = 0;
+        s.flow_readback_ran = false;
+    }
+    FlowReadbackView poll_flow_readback(uint64_t expected_seq) {
+        FlowReadbackView out{};
+        if (!eval_flow_readback || expected_seq == 0u) return out;
+        const uint64_t done = retired();
+        for (UINT i = 0; i < slots; ++i) {
+            if (ring[i].has_flow_readback && ring[i].flow_readback_seq == expected_seq && ring[i].done <= done) {
+                snapshot_flow_readback(i, done);
+                break;
+            }
+        }
+        if (cached_flow_rb.valid && cached_flow_rb.seq == expected_seq) {
+            out.valid = true;
+            if (cached_flow_rb.ran && !cached_flow_rb.flow.empty()) {
+                out.rgba16f = cached_flow_rb.flow.data();
+                out.flow_w = int(flow_w);
+                out.flow_h = int(flow_h);
+            }
+            if (!cached_flow_rb.cur.empty()) {
+                out.cur_rgba16f = cached_flow_rb.cur.data();
+                out.cur_w = int(grid2_w);
+                out.cur_h = int(grid2_h);
+                out.cur_pitch_u16 = int(grid2_w * 4u);
+            }
+            cached_flow_rb.valid = false;
+        }
+        return out;
     }
     static void create_queue(ID3D12Device* device, ComPtr<ID3D12CommandQueue>& target,bool high,
                              D3D12_COMMAND_LIST_TYPE type=D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -1297,6 +1470,7 @@ struct Dx12Hybrid {
             used_spare=selected!=i;
             i=selected;
             auto &s = ring[i];
+            if (s.has_flow_readback) snapshot_flow_readback(i, done);
             if (draw_timers) draw_timers->harvest(i, done);
             if (trace) trace->begin(*this,i);
             if (interop) {
@@ -2069,6 +2243,7 @@ struct Dx12Hybrid {
         }
         const auto outputState=blit ? D3D12_RESOURCE_STATE_COPY_DEST : rt;
         bool cs_flow_ran = false;
+        const bool want_flow_rb = eval_flow_readback && pending_flow_readback_seq != 0u && s.flow_readback != nullptr;
         if (refine && flow_pso) {
             // Compute flow directly on Direct queue: avoids a full TBDR render pass + ROP resolve!
             barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2087,12 +2262,30 @@ struct Dx12Hybrid {
             cmd->SetComputeRootDescriptorTable(3, srv_h);
             cmd->SetComputeRootDescriptorTable(4, uav_h);
             cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
+            if (draw_timers) draw_timers->mark_flow_begin(cmd, i);
             cmd->Dispatch((flow_w + 7u) / 8u, (flow_h + 7u) / 8u, 1);
-            D3D12_RESOURCE_BARRIER fb[2]{
-                tr_bar(s.flow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read),
-                tr_bar(back.Get(), present, outputState),
-            };
-            cmd->ResourceBarrier(2, fb);
+            if (draw_timers) draw_timers->mark_flow_end(cmd, i);
+            if (want_flow_rb) {
+                barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, copy);
+                auto fsrc = location(s.flow.Get());
+                auto fdst = location(s.flow_readback.Get(), flow_w, flow_h, flow_readback_pitch, 0, kGridFmt);
+                cmd->CopyTextureRegion(&fdst, 0, 0, 0, &fsrc, nullptr);
+                D3D12_RESOURCE_BARRIER fb[2]{
+                    tr_bar(s.flow.Get(), copy, read),
+                    tr_bar(back.Get(), present, outputState),
+                };
+                cmd->ResourceBarrier(2, fb);
+                s.flow_readback_seq = pending_flow_readback_seq;
+                s.has_flow_readback = true;
+                s.flow_readback_ran = true;
+                pending_flow_readback_seq = 0u;
+            } else {
+                D3D12_RESOURCE_BARRIER fb[2]{
+                    tr_bar(s.flow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read),
+                    tr_bar(back.Get(), present, outputState),
+                };
+                cmd->ResourceBarrier(2, fb);
+            }
             cmd->SetGraphicsRootSignature(root.Get());
             cmd->SetPipelineState(output_pso.Get());
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2101,14 +2294,38 @@ struct Dx12Hybrid {
         } else if (refine) {
             barrier(s, s.flow.Get(), read, rt);
             if (discard_targets && !(use_render_pass && s.list4)) cmd->DiscardResource(s.flow.Get(), nullptr);
+            if (draw_timers) draw_timers->mark_flow_begin(cmd, i);
             draw(1, flow_w, flow_h, 2, pose);
-            D3D12_RESOURCE_BARRIER fb[2]{
-                tr_bar(s.flow.Get(), rt, read),
-                tr_bar(back.Get(), present, outputState),
-            };
-            cmd->ResourceBarrier(2, fb);
+            if (draw_timers) draw_timers->mark_flow_end(cmd, i);
+            if (want_flow_rb) {
+                barrier(s, s.flow.Get(), rt, copy);
+                auto fsrc = location(s.flow.Get());
+                auto fdst = location(s.flow_readback.Get(), flow_w, flow_h, flow_readback_pitch, 0, kGridFmt);
+                cmd->CopyTextureRegion(&fdst, 0, 0, 0, &fsrc, nullptr);
+                D3D12_RESOURCE_BARRIER fb[2]{
+                    tr_bar(s.flow.Get(), copy, read),
+                    tr_bar(back.Get(), present, outputState),
+                };
+                cmd->ResourceBarrier(2, fb);
+                s.flow_readback_seq = pending_flow_readback_seq;
+                s.has_flow_readback = true;
+                s.flow_readback_ran = true;
+                pending_flow_readback_seq = 0u;
+            } else {
+                D3D12_RESOURCE_BARRIER fb[2]{
+                    tr_bar(s.flow.Get(), rt, read),
+                    tr_bar(back.Get(), present, outputState),
+                };
+                cmd->ResourceBarrier(2, fb);
+            }
             pose.regional |= 4;
         } else {
+            if (eval_flow_readback && pending_flow_readback_seq != 0u) {
+                s.flow_readback_seq = pending_flow_readback_seq;
+                s.has_flow_readback = true;
+                s.flow_readback_ran = false;
+                pending_flow_readback_seq = 0u;
+            }
             barrier(s, back.Get(), present, outputState);
         }
         if (blit) {
@@ -2137,7 +2354,9 @@ struct Dx12Hybrid {
 #ifdef HEXEN_DX12_REPLAY
             if(time_real) cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
 #endif
+            if (draw_timers) draw_timers->mark_recon_begin(cmd, i);
             draw(2, width, height, outputAction, pose);
+            if (draw_timers) draw_timers->mark_recon_end(cmd, i);
 #ifdef HEXEN_DX12_REPLAY
             if(time_real) {
                 cmd->EndQuery(fill_clock.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);

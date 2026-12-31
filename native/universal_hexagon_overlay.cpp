@@ -5488,37 +5488,49 @@ struct DisplayAlignment {
     } pending_match;
     uint64_t match_eval_seq = 0;
 
-    void drain_pending_match_eval(AsyncVk* vk_ptr, bool force_flush) {
+    void drain_pending_match_eval(AsyncVk* vk_ptr, Dx12Hybrid* dx_ptr, bool force_flush) {
         if (!pending_match.active) return;
+        auto apply_rb = [&](const uint16_t* rgba16f, int flow_w, int flow_h,
+                            const uint16_t* cur_rgba16f, int cur_w, int cur_h, int cur_pitch_u16) {
+            if (cur_rgba16f && cur_w == pending_match.w && cur_h == pending_match.h &&
+                cur_pitch_u16 >= cur_w * 4) {
+                const int w = pending_match.w, h = pending_match.h;
+                pending_match.cur_rgb.resize(size_t(w) * size_t(h) * 3u);
+                for (int y = 0; y < h; ++y) {
+                    const uint16_t* sr = cur_rgba16f + size_t(y) * size_t(cur_pitch_u16);
+                    float* dr = pending_match.cur_rgb.data() + size_t(y) * size_t(w) * 3u;
+                    for (int x = 0; x < w; ++x) {
+                        dr[x * 3 + 0] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 0]);
+                        dr[x * 3 + 1] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 1]);
+                        dr[x * 3 + 2] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 2]);
+                    }
+                }
+            }
+            const float* g_ptr = pending_match.guide_rgb.data();
+            const int stride3 = pending_match.w * 3;
+            match_eval.evaluate(
+                pending_match.ref_rgb.data(),
+                [g_ptr, stride3](int y) { return g_ptr + size_t(y) * size_t(stride3); },
+                pending_match.cur_rgb.data(),
+                pending_match.w, pending_match.h,
+                pending_match.disp_x, pending_match.disp_y,
+                pending_match.accept, pending_match.ambient_only,
+                pending_match.age_ms,
+                rgba16f, flow_w, flow_h);
+            pending_match.active = false;
+        };
         if (vk_ptr) {
             const auto v = vk_ptr->poll_flow_readback(pending_match.seq);
             if (v.valid) {
-                if (v.cur_rgba16f && v.cur_w == pending_match.w && v.cur_h == pending_match.h &&
-                    v.cur_pitch_u16 >= v.cur_w * 4) {
-                    const int w = pending_match.w, h = pending_match.h;
-                    pending_match.cur_rgb.resize(size_t(w) * size_t(h) * 3u);
-                    for (int y = 0; y < h; ++y) {
-                        const uint16_t* sr = v.cur_rgba16f + size_t(y) * size_t(v.cur_pitch_u16);
-                        float* dr = pending_match.cur_rgb.data() + size_t(y) * size_t(w) * 3u;
-                        for (int x = 0; x < w; ++x) {
-                            dr[x * 3 + 0] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 0]);
-                            dr[x * 3 + 1] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 1]);
-                            dr[x * 3 + 2] = hexen::motion_match_eval::detail::fp16_to_f32(sr[x * 4 + 2]);
-                        }
-                    }
-                }
-                const float* g_ptr = pending_match.guide_rgb.data();
-                const int stride3 = pending_match.w * 3;
-                match_eval.evaluate(
-                    pending_match.ref_rgb.data(),
-                    [g_ptr, stride3](int y) { return g_ptr + size_t(y) * size_t(stride3); },
-                    pending_match.cur_rgb.data(),
-                    pending_match.w, pending_match.h,
-                    pending_match.disp_x, pending_match.disp_y,
-                    pending_match.accept, pending_match.ambient_only,
-                    pending_match.age_ms,
-                    v.rgba16f, v.flow_w, v.flow_h);
-                pending_match.active = false;
+                apply_rb(v.rgba16f, v.flow_w, v.flow_h,
+                         v.cur_rgba16f, v.cur_w, v.cur_h, v.cur_pitch_u16);
+                return;
+            }
+        } else if (dx_ptr) {
+            const auto v = dx_ptr->poll_flow_readback(pending_match.seq);
+            if (v.valid) {
+                apply_rb(v.rgba16f, v.flow_w, v.flow_h,
+                         v.cur_rgba16f, v.cur_w, v.cur_h, v.cur_pitch_u16);
                 return;
             }
         }
@@ -5539,17 +5551,18 @@ struct DisplayAlignment {
 
     void observe_match_eval(const std::vector<float>& ref_proxy, const float* cur_proxy,
                             int w, int h, const Result& aligned, double age_ms,
-                            AsyncVk* vk_ptr) {
+                            AsyncVk* vk_ptr, Dx12Hybrid* dx_ptr = nullptr) {
         if (!match_eval.enabled()) return;
-        drain_pending_match_eval(vk_ptr, false);
+        drain_pending_match_eval(vk_ptr, dx_ptr, false);
         if (!match_eval.should_sample()) return;
         const size_t n = size_t(w) * size_t(h) * 3u;
         if (!cur_proxy || ref_proxy.size() != n || w < 8 || h < 8) return;
         const int stride3 = w * 3;
         const float dx = float(aligned.dx) + aligned.sub_dx;
         const float dy = float(aligned.dy) + aligned.sub_dy;
-        if (vk_ptr && aligned.accept && !aligned.ambient_only) {
-            if (pending_match.active) drain_pending_match_eval(vk_ptr, true);
+        const bool have_gpu_rb = (vk_ptr != nullptr) || (dx_ptr != nullptr && dx_ptr->eval_flow_readback);
+        if (have_gpu_rb && aligned.accept && !aligned.ambient_only) {
+            if (pending_match.active) drain_pending_match_eval(vk_ptr, dx_ptr, true);
             pending_match.seq = ++match_eval_seq;
             pending_match.w = w;
             pending_match.h = h;
@@ -5569,7 +5582,8 @@ struct DisplayAlignment {
                             row, size_t(stride3) * sizeof(float));
             }
             pending_match.active = true;
-            vk_ptr->arm_flow_readback_next_draw(pending_match.seq);
+            if (vk_ptr) vk_ptr->arm_flow_readback_next_draw(pending_match.seq);
+            else if (dx_ptr) dx_ptr->arm_flow_readback_next_draw(pending_match.seq);
             return;
         }
         auto guide_row = [&](int y) -> const float* {
@@ -9121,6 +9135,12 @@ struct SessionTelemetry {
                 {"submit_to_gpu_start_p95_ms", dx12_draw_timers.submit_to_gpu_start_p95_ms},
                 {"gpu_start_to_end_p50_ms", dx12_draw_timers.gpu_start_to_end_p50_ms},
                 {"gpu_start_to_end_p95_ms", dx12_draw_timers.gpu_start_to_end_p95_ms},
+                {"step_ms_p50", dx12_draw_timers.step_ms_p50},
+                {"step_ms_p95", dx12_draw_timers.step_ms_p95},
+                {"flow_ms_p50", dx12_draw_timers.flow_ms_p50},
+                {"flow_ms_p95", dx12_draw_timers.flow_ms_p95},
+                {"recon_ms_p50", dx12_draw_timers.recon_ms_p50},
+                {"recon_ms_p95", dx12_draw_timers.recon_ms_p95},
             } : Json{{"enabled", false}}},
             {"dx12_warp",st.slip_mode},{"warp_phase",st.warp_phase},{"warp_fuse",st.warp_fuse},{"warp_seed",st.warp_seed},{"warp_fixed",st.warp_fixed},{"warp_cap",st.warp_cap},{"warp_nominal",st.warp_nominal},{"warp_depth",st.warp_depth},{"warp_perspective",st.warp_perspective},{"warp_retry",st.warp_retry},{"warp_relief",st.warp_relief},{"warp_audit",st.warp_audit},{"warp_accel",st.warp_accel},{"warp_poll",st.warp_poll},
             {"poll_counts",{st.poll_normal_jobs.load(),st.poll_short_jobs.load(),st.poll_switches.load(),st.poll_failed.load()}},
@@ -11013,6 +11033,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 // r36 Step 1: Compute Vulkan p50/p95 pacing & DX12-input stats ONLY on session exit
                 // or immediately before vk.reset() (including exception unwinds), never per frame.
                 auto snapshot_vk_session_stats = [&]() noexcept {
+                    if (dx12) {
+                        try {
+                            pipe.alignment.drain_pending_match_eval(nullptr, dx12.get(), true);
+                        } catch (...) {}
+                    }
                     if (dx12 && dx12->draw_timers) {
                         try {
                             dx12->harvest_draw_timers();
@@ -11024,7 +11049,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     if (!vk) return;
                     try {
-                        pipe.alignment.drain_pending_match_eval(vk.get(), true);
+                        pipe.alignment.drain_pending_match_eval(vk.get(), nullptr, true);
                         if (sess_enabled) {
                             const auto ps = vk->present_pacing_stats();
                             if (ps.present_samples > 0 || ps.wait_calls > 0 ||
@@ -13590,6 +13615,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     flow_cs.Get());
                                                 r->use_render_pass = st.dx12_render_pass;
                                                 r->foveate_area = st.dx12_foveate_area;
+                                                r->eval_flow_readback = (st.eval_motion_match_stride.load(std::memory_order_relaxed) > 0);
                                                 if (st.dx12_draw_timers) r->enable_draw_timers();
 #ifdef HEXEN_SCANOUT_LAB
                                                 r->join_at_draw = st.dx12_defer_join || st.join_at_draw;
@@ -15377,7 +15403,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             cur_eff->proxy, gpu->second.data(),
                                             e_mme.grid_w(), e_mme.grid_h(), aligned,
                                             gpu->last - cur_eff->capture_ms,
-                                            (gpu->vk && !st.hybrid_check) ? gpu->vk : nullptr);
+                                            (gpu->vk && !st.hybrid_check) ? gpu->vk : nullptr,
+                                            (gpu->dx && !st.hybrid_check) ? gpu->dx : nullptr);
                                     }
                                     if (!st.record_motion_clip_path.empty() && pipe.alignment.clip_writer.is_open() && gpu->vk) {
                                         hexen::motion_clip::DrawMeta dm{};

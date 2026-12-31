@@ -120,21 +120,33 @@ int main() try {
 
     gpu.split_proxy = true;
     gpu.enable_draw_timers();
+    gpu.eval_flow_readback = true;
     if (!gpu.draw_timers) throw std::runtime_error("enable_draw_timers failed");
 
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Settings st{W, H, W, H, 7, 1, 1.0f, 1};
     Pose po{0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 1, 5};
+    int flow_rb_ok = 0;
 
     for (int f = 0; f < 16; ++f) {
         Dx12Hybrid::Lease lease;
         while (!gpu.begin(tex.Get(), 0, 0, &lease)) Sleep(1);
         gpu.render(nullptr, st, po, false, false, nullptr, nullptr, /*proxy_only=*/true);
+        const uint64_t rb_seq = (f % 4 == 0) ? uint64_t(f + 100) : 0u;
+        if (rb_seq) gpu.arm_flow_readback_next_draw(rb_seq);
         gpu.render(nullptr, st, po, true, true, edit.data(), guide.data(),
                    /*proxy_only=*/false, nullptr, uint64_t(f + 1), 0, 0, nullptr, -1, 0, rt.Get());
         if (gpu.retired() < gpu.serial) {
             gpu.completed->SetEventOnCompletion(gpu.serial, ev);
             WaitForSingleObject(ev, 2000);
+        }
+        if (rb_seq) {
+            const auto rb = gpu.poll_flow_readback(rb_seq);
+            if (!rb.valid || !rb.rgba16f || rb.flow_w != int(gpu.flow_w) || rb.flow_h != int(gpu.flow_h) ||
+                !rb.cur_rgba16f || rb.cur_w != GW || rb.cur_h != GH) {
+                throw std::runtime_error("DX12 flow readback failed or returned invalid dimensions");
+            }
+            ++flow_rb_ok;
         }
         lease.release();
     }
@@ -142,17 +154,21 @@ int main() try {
     CloseHandle(ev);
 
     const auto sum = gpu.draw_timers->summarize();
-    std::printf("[dx12_draw_timers_check] samples=%llu wait_p50=%.3fms wait_p95=%.3fms gpu_p50=%.3fms gpu_p95=%.3fms over10=%.2f%%\n",
+    std::printf("[dx12_draw_timers_check] samples=%llu wait_p50=%.3fms wait_p95=%.3fms gpu_p50=%.3fms gpu_p95=%.3fms flow_p50=%.3fms recon_p50=%.3fms over10=%.2f%% flow_rb=%d\n",
                 static_cast<unsigned long long>(sum.samples),
                 sum.submit_to_gpu_start_p50_ms, sum.submit_to_gpu_start_p95_ms,
                 sum.gpu_start_to_end_p50_ms, sum.gpu_start_to_end_p95_ms,
-                sum.draw_over_10ms_pct);
+                sum.flow_ms_p50, sum.recon_ms_p50,
+                sum.draw_over_10ms_pct, flow_rb_ok);
     if (sum.samples < 15) throw std::runtime_error("Expected >= 15 DX12 draw timer samples");
+    if (flow_rb_ok != 4) throw std::runtime_error("Expected 4 DX12 flow readback captures");
     if (!(sum.gpu_start_to_end_p50_ms > 0.0 && sum.gpu_start_to_end_p50_ms < 100.0))
         throw std::runtime_error("Unreasonable DX12 draw GPU duration");
+    if (!(sum.flow_ms_p50 > 0.0 && sum.recon_ms_p50 > 0.0))
+        throw std::runtime_error("Expected positive per-pass flow_ms and recon_ms");
     if (!(sum.submit_to_gpu_start_p50_ms >= 0.0 && sum.submit_to_gpu_start_p50_ms < 100.0))
         throw std::runtime_error("Unreasonable DX12 submit_to_gpu_start wait");
-    std::printf("[dx12_draw_timers_check] ALL STEP 4 DX12 DRAW TIMER CHECKS PASSED\n");
+    std::printf("[dx12_draw_timers_check] ALL STEP 4 DX12 DRAW TIMER & MME FLOW READBACK CHECKS PASSED\n");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FATAL: %s\n", e.what());
