@@ -3246,9 +3246,9 @@ struct OverlayState {
     std::atomic<bool> vk_contend_shed_flow{true};  // r36 Track 1: Dynamically suspend GPU flow_steps + flowCatchup under Tier >= 1 contention (default ON; --no-vk-contend-shed-flow opt-out)
     std::atomic<bool> vk_shed_cpu_steps{true};     // r37 Step 2 Option A: Background-thread CPU short steps + SSBO GPU catch-up while GPU flow steps are suspended (default ON; --no-vk-shed-cpu-steps opt-out)
     std::atomic<bool> vk_catchup_time_scale{false}; // r38 Step 2: Time-scaled single CPU catch-up step in vk_apex_flow.comp (default OFF)
-    std::atomic<int> vk_catchup_radius{2};          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+    std::atomic<int> vk_catchup_radius{4};          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     std::atomic<float> vk_catchup_scale_max{2.5f};  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
-    std::atomic<bool> vk_inline_gpu_step{false};    // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default OFF)
+    std::atomic<bool> vk_inline_gpu_step{true};     // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -14514,9 +14514,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const bool fw_actually_allowed =
                                             st.vk_framewarp.load(std::memory_order_relaxed) &&
                                             st.soc_allow_vk_framewarp.load(std::memory_order_relaxed);
+                                        // r38 Step 3A Option A: Inline drawCmd GPU short-steps have zero extra
+                                        // VkSubmitInfo2 batch and zero stepDoneSem wait (0.20 ms inline), so keep
+                                        // them active under contention instead of shedding to lagged CPU steps.
+                                        const bool inline_step_active =
+                                            st.vk_inline_gpu_step.load(std::memory_order_relaxed) &&
+                                            vk->flow_steps_inline_active();
                                         const bool raw_shed_flow = st.vk_contend_shed_flow.load(std::memory_order_relaxed) &&
                                             (dec.tier >= hexen::vk_contention::Tier::OffloadLift) &&
-                                            !fw_actually_allowed;
+                                            !fw_actually_allowed &&
+                                            !inline_step_active;
                                         const bool shed_flow = vk_shed_hold.observe(raw_shed_flow, t_pol_now);
                                         vk->set_flow_steps_suspended(shed_flow);
                                         const bool now_flow_susp = vk->flow_steps_suspended();
@@ -26015,9 +26022,9 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_contend_shed_flow = true; // Default ON: suspends GPU flow_steps under Tier >= 1 contention (--no-vk-contend-shed-flow opt-out)
     bool vk_shed_cpu_steps = true;  // Default ON (r37 Option A): background-thread CPU short steps + SSBO GPU catch-up (--no-vk-shed-cpu-steps opt-out)
     bool vk_catchup_time_scale = false; // r38 Step 2: Time-scaled single CPU catch-up step (default OFF)
-    int vk_catchup_radius = 2;          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+    int vk_catchup_radius = 4;          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
-    bool vk_inline_gpu_step = false;    // r38 Step 3A: Record GPU short-step inline inside drawCmd (default OFF)
+    bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)

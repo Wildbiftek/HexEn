@@ -53,10 +53,10 @@ struct AsyncVk {
         bool vkTileMem = true;          // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
         bool evalFlowReadback = false;  // r37 Step 1: Opt-in GPU flowImg readback for --eval-motion-match (default OFF)
         bool catchupTimeScale = false;  // r38 Step 2: Time-scaled single CPU catch-up step in vk_apex_flow.comp (default OFF)
-        int catchupRadius = 2;          // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+        int catchupRadius = 4;          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
         float catchupScaleMax = 2.5f;   // r38 Step 2: Upper clamp on time-scale ratio (default 2.5)
         double catchupMaxStepAgeMs = 100.0; // r38 Step 2: Reject CPU steps older than this at draw time
-        bool inlineGpuFlowStep = false; // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default OFF)
+        bool inlineGpuFlowStep = true;  // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -215,6 +215,7 @@ struct AsyncVk {
         bool valid = false;
     };
     virtual bool flow_steps_gpu_active() const { return false; }
+    virtual bool flow_steps_inline_active() const { return false; }
     virtual bool flow_catchup_available() const { return flow_steps_gpu_active(); }
     virtual void set_flow_steps_suspended(bool /*suspend*/) {}
     virtual bool flow_steps_suspended() const { return false; }

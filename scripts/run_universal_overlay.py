@@ -926,11 +926,11 @@ def main() -> int:
     ap.add_argument("--vk-catchup-time-scale", action=argparse.BooleanOptionalAction, default=None,
                     help="Scale single CPU catch-up step by (t_draw - t_cpu_aligned)/dt_step in Vulkan flow shader (default: off)")
     ap.add_argument("--vk-catchup-radius", type=int, default=None,
-                    help="Catch-up search radius in Vulkan flow shader: 2, 4, or 6 (default: 2)")
+                    help="CPU fallback catch-up search radius in Vulkan flow shader: 2, 4, or 6 (default: 4)")
     ap.add_argument("--vk-catchup-scale-max", type=float, default=None,
                     help="Upper clamp on catch-up time-scale ratio (default: 2.5)")
     ap.add_argument("--vk-inline-gpu-step", action=argparse.BooleanOptionalAction, default=None,
-                    help="Record GPU short-step inside drawCmd with zero extra batches/semaphores (default: off)")
+                    help="Record GPU short-step inside drawCmd with zero extra batches/semaphores (default: on)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
                     help="Minimum hold time (ms) between flow shedding transitions (default: 0)")
     ap.add_argument("--eval-motion-match", type=int, nargs="?", const=8, default=None,

@@ -236,6 +236,7 @@ struct ApexRenderer final : AsyncVk {
     bool flowStepsSuspended = false;
     bool flowStepsRunning() const { return flowStepsActive && !flowStepsSuspended; }
     bool flowCatchupRunning() const { return flowCatchupActive && !flowStepsSuspended; }
+    bool inlineFlowStepsActive() const { return cfg.inline_gpu_flow_step && flowStepsRunning() && !verifyMode; }
     // Two most recent submitted short steps (index 0 = newest, index 1 = previous) for --flow-catchup.
     uint32_t recentStepSlots[2]{0, 0};
     uint64_t recentStepTickets[2]{0, 0};
@@ -1805,9 +1806,9 @@ struct ApexRenderer final : AsyncVk {
             }
         }
 
-        // r38 Step 3A: Opt-in inline GPU short-step right inside drawCmd (after proxy, before flowCatchupPipe).
+        // r38 Step 3A: Inline GPU short-step right inside drawCmd (after proxy, before flowCatchupPipe).
         // Zero 2nd VkSubmitInfo2 batch, zero stepDoneSem wait, zero delay to proxyDoneSem for Hexagon V81!
-        if (cfg.inline_gpu_flow_step && flowStepsRunning() && !verifyMode) {
+        if (inlineFlowStepsActive()) {
             VkImageView stepCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view)
                 ? s.compactHostImg.view : s.compactImg.view;
             const uint32_t qStep = uint32_t(slotIdx) * 12u + 10u;
@@ -3847,7 +3848,7 @@ struct ApexRenderer final : AsyncVk {
         s.stepProduced = false;
         s.stepInlineInDraw = false;
         s.hasStepTs = false;
-        if (flowStepsRunning() && !cfg.inline_gpu_flow_step) {
+        if (flowStepsRunning() && !inlineFlowStepsActive()) {
             vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step)");
             vk_check(vkBeginCommandBuffer(s.stepCmd, &bi), "BeginCmd(step)");
             const uint32_t qStep = uint32_t(slotIdx) * 12u + 10u;
@@ -4580,11 +4581,11 @@ struct ApexRenderer final : AsyncVk {
             if (caps.host_image_copy && cfg.use_host_image_copy) {
                 uploadCompactHost(dstCompact, dx12Ps.host_rgba16f);
                 hostGridsUpdated = true;
-                const bool needUma = (flowStepsRunning() && !cfg.inline_gpu_flow_step) ||
+                const bool needUma = (flowStepsRunning() && !inlineFlowStepsActive()) ||
                                      (cfg.eval_flow_readback && pendingFlowReadbackSeq > 0ull);
                 if (needUma && s.umaProxy.mapped) {
                     std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
-                    if (flowStepsRunning() && !cfg.inline_gpu_flow_step) {
+                    if (flowStepsRunning() && !inlineFlowStepsActive()) {
                         flushHostWrites(s.umaProxy);
                         dx12StepNeedUma = true;
                     }
@@ -4593,7 +4594,7 @@ struct ApexRenderer final : AsyncVk {
                 std::memcpy(s.umaProxy.mapped, dx12Ps.host_rgba16f, compactBytes);
                 flushHostWrites(s.umaProxy);
                 s.compactNeedsCopyFromUma = true;
-                dx12StepNeedUma = flowStepsRunning() && !cfg.inline_gpu_flow_step;
+                dx12StepNeedUma = flowStepsRunning() && !inlineFlowStepsActive();
             }
             s.uploadCpuMs += nowMs() - tu0;
         }
@@ -4656,7 +4657,7 @@ struct ApexRenderer final : AsyncVk {
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0};
         }
         // Step 5: draw waits for stepDoneSem ONLY when --flow-catchup is enabled AND flow catch-up ran (never needed for inline step)!
-        if (!cfg.inline_gpu_flow_step && flowCatchupRunning() && s.hasFlowTs && pendingFrame.pad[1] > 0 && recentStepCount > 0 && recentStepTickets[0] > 0) {
+        if (!inlineFlowStepsActive() && flowCatchupRunning() && s.hasFlowTs && pendingFrame.pad[1] > 0 && recentStepCount > 0 && recentStepTickets[0] > 0) {
             uint64_t stepDoneVal = 0;
             const bool alreadyDone = (vkGetSemaphoreCounterValue(dev, stepDoneSem, &stepDoneVal) == VK_SUCCESS &&
                                       stepDoneVal >= recentStepTickets[0]);
@@ -4698,7 +4699,7 @@ struct ApexRenderer final : AsyncVk {
                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         VkSemaphoreSubmitInfo stepSig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, stepDoneSem, 0,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        if ((includeProxy || dx12StepNeedUma) && flowStepsRunning() && !cfg.inline_gpu_flow_step) {
+        if ((includeProxy || dx12StepNeedUma) && flowStepsRunning() && !inlineFlowStepsActive()) {
             const uint64_t prevStepSeq = stepSeq;
             vk_check(vkResetCommandBuffer(s.stepGfxCmd, 0), "ResetCmd(step-single)");
             VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -4976,6 +4977,7 @@ struct ApexRenderer final : AsyncVk {
     }
 
     bool flow_steps_gpu_active() const override { return flowStepsRunning(); }
+    bool flow_steps_inline_active() const override { return flowStepsActive && cfg.inline_gpu_flow_step && !verifyMode; }
 
     void set_flow_steps_suspended(bool suspend) override {
         if (!flowStepsActive || suspend == flowStepsSuspended) return;

@@ -868,8 +868,10 @@ int main(int argc, char** argv) {
     print_table("REAL-FRAME REPLAY: " + clip_path, rows);
 
     if (!json_out.empty()) {
+        std::string safe_clip = clip_path;
+        std::replace(safe_clip.begin(), safe_clip.end(), '\\', '/');
         std::ofstream ofs(json_out, std::ios::trunc);
-        ofs << "{\n  \"clip\": \"" << clip_path << "\",\n"
+        ofs << "{\n  \"clip\": \"" << safe_clip << "\",\n"
             << "  \"grid_w\": " << clip.grid_w << ", \"grid_h\": " << clip.grid_h << ",\n"
             << "  \"proxies\": " << clip.proxies.size() << ", \"draws\": " << clip.draws.size() << ",\n"
             << "  \"modes\": [\n";

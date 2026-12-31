@@ -83,7 +83,7 @@ ComPtr<ID3D11Texture2D> make_shifted_hdr_tex(ID3D11Device* dev, int w, int h, fl
     return tex;
 }
 
-void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit) {
+void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit, bool use_dx12_input = false) {
     const int W = 960, H = 540, GW = 384, GH = 224;
     const float src_shift_per_frame = 8.0f * (float(W) / float(GW)); // exactly +8.0 grid pixels/frame
 
@@ -112,6 +112,10 @@ void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit) {
     cfg.enable_flow_steps = true;
     cfg.enable_flow_catchup = true;
     cfg.inline_gpu_flow_step = true;
+    if (use_dx12_input) {
+        cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        cfg.dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
+    }
 
     hexen::vk_apex::Caps caps{};
     AsyncVk::DirectStats dstats{};
@@ -163,17 +167,22 @@ void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit) {
     vk->drain();
     CloseHandle(wake);
 
-    std::printf("[vk_inline_step_check] mode=%-12s | inlineDraws=%llu catchupWaits=%llu ready=%llu validSteps=%d/10 dx8Ok=%d/10 pickups=%d\n",
-                single_submit ? "single-GMEM" : "split-submit",
+    const char* mode_lbl = use_dx12_input ? "dx12-input" : (single_submit ? "single-GMEM" : "split-submit");
+    const auto dx_st = vk->dx12_input_stats();
+    std::printf("[vk_inline_step_check] mode=%-12s | inlineDraws=%llu catchupWaits=%llu ready=%llu dx12Submits=%llu validSteps=%d/10 dx8Ok=%d/10 pickups=%d\n",
+                mode_lbl,
                 static_cast<unsigned long long>(dstats.flowStepInlineDraws),
                 static_cast<unsigned long long>(dstats.flowCatchupWaits),
                 static_cast<unsigned long long>(dstats.flowCatchupAlreadyReady),
+                static_cast<unsigned long long>(dx_st.submits),
                 valid_steps, good_dx_steps, pickups.load());
 
     if (dstats.flowStepInlineDraws < 10)
         throw std::runtime_error("flowStepInlineDraws < 10");
     if (dstats.flowCatchupWaits != 0 || dstats.flowCatchupAlreadyReady != 0)
         throw std::runtime_error("inline GPU step unexpectedly waited on stepDoneSem");
+    if (use_dx12_input && dx_st.submits < 10)
+        throw std::runtime_error("dx12-input inline GPU step did not use DX12 producer");
     if (valid_steps < 9 || good_dx_steps < 9)
         throw std::runtime_error("inline GPU step failed +8 px/frame accuracy check");
     if (pickups.load() < 10)
@@ -191,8 +200,9 @@ int main() try {
                                D3D11_SDK_VERSION, &dev, &fl, &ctx),
              "D3D11CreateDevice");
     HWND hwnd = make_hidden_window(960, 540);
-    run_mode(dev.Get(), hwnd, true);
-    run_mode(dev.Get(), hwnd, false);
+    run_mode(dev.Get(), hwnd, true, false);
+    run_mode(dev.Get(), hwnd, false, false);
+    run_mode(dev.Get(), hwnd, false, true);
     DestroyWindow(hwnd);
     std::printf("[vk_inline_step_check] ALL STEP 3A INLINE GPU STEP CHECKS PASSED\n");
     return 0;

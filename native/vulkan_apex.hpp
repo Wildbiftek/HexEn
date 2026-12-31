@@ -118,10 +118,10 @@ struct Config {
     uint64_t present_wait_test_delay_ms = 0; // Test-only extra delay during FIFO present wait (0 in production)
     bool eval_flow_readback = false;       // r37 Step 1: Opt-in flowImg host readback (--eval-motion-match, default OFF)
     bool catchup_time_scale = false;       // r38 Step 2: Time-scaled single CPU catch-up step (default OFF)
-    int catchup_radius = 2;                // r38 Step 2: Catch-up search radius (2, 4, or 6; default 2)
+    int catchup_radius = 4;                // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     float catchup_scale_max = 2.5f;        // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     double catchup_max_step_age_ms = 100.0;// r38 Step 2: Skip CPU catch-up steps older than this at draw time
-    bool inline_gpu_flow_step = false;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (no 2nd batch/stepDoneSem; default OFF)
+    bool inline_gpu_flow_step = true;      // r38 Step 3A: Record GPU short-step inline inside drawCmd (no 2nd batch/stepDoneSem; default ON)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).

@@ -924,11 +924,11 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             f"r38 Step 2 Catch-Up Motion (orbit, scorer ON, {n_blocks} blocks): r37 vs unscaled r{r38_new_rad} vs time-scaled r{r38_new_rad}",
             mirrored_schedule([
                 ("r38_s2o_r37", "async", "vulkan", "1x_640",
-                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
                 (f"r38_s2o_u_r{r38_new_rad}", "async", "vulkan", "1x_640",
-                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)] + r38_mme, False),
                 (f"r38_s2o_ts_r{r38_new_rad}", "async", "vulkan", "1x_640",
-                 ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad), "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad), "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
             ], blocks=n_blocks),
         ))
 
@@ -938,11 +938,11 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             f"r38 Step 2 Catch-Up Motion (var_speed, scorer ON, {n_blocks} blocks): r37 vs unscaled r{r38_new_rad} vs time-scaled r{r38_new_rad}",
             mirrored_schedule([
                 ("r38_s2v_r37", "async", "vulkan", "1x_640",
-                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
                 (f"r38_s2v_u_r{r38_new_rad}", "async", "vulkan", "1x_640",
-                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)] + r38_mme, False),
                 (f"r38_s2v_ts_r{r38_new_rad}", "async", "vulkan", "1x_640",
-                 ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad), "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad), "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
             ], blocks=n_blocks),
         ))
 
@@ -952,7 +952,7 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             f"r38 Step 3A Pure Vulkan GPU Step Dissection (KCD II, dx12 off, pb off, {n_blocks} blocks): Step2-CPU vs subs[1]-GPU vs inline-drawCmd-GPU",
             mirrored_schedule([
                 ("r38_s3a_cpu_ts", "async", "vulkan", "1x_640",
-                 ["--vk-dx12-input", "off", "--no-vk-pace-before-capture", "--vk-contend-shed-flow", "--vk-shed-cpu-steps"] + list(r38_new_motion_flags) + r38_mme, False),
+                 ["--vk-dx12-input", "off", "--no-vk-pace-before-capture", "--no-vk-inline-gpu-step", "--vk-contend-shed-flow", "--vk-shed-cpu-steps"] + list(r38_new_motion_flags) + r38_mme, False),
                 ("r38_s3a_gpu_sub1", "async", "vulkan", "1x_640",
                  ["--vk-dx12-input", "off", "--no-vk-pace-before-capture", "--no-vk-contend-shed-flow", "--no-vk-inline-gpu-step"] + r38_mme, False),
                 ("r38_s3a_gpu_inline", "async", "vulkan", "1x_640",
@@ -1013,12 +1013,12 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r38_step7a_motion" in want:
         plan.append((
             "r38_step7a_motion_640",
-            f"r38 Step 7a Final Motion Gate (var_speed, scorer ON, {n_blocks} blocks): r37 vs new catch-up",
+            f"r38 Step 7a Final Motion Gate (var_speed, scorer ON, {n_blocks} blocks): r37 vs shipped r38 inline GPU step",
             mirrored_schedule([
                 ("r38_7a_r37", "async", "vulkan", "1x_640",
-                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
+                 ["--no-vk-inline-gpu-step", "--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
                 ("r38_7a_new", "async", "vulkan", "1x_640",
-                 list(r38_new_motion_flags) + r38_mme, False),
+                 list(r38_mme), False),
             ], blocks=n_blocks),
         ))
 
