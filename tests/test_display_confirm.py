@@ -822,6 +822,23 @@ class DisplayConfirmTests(unittest.TestCase):
             for arm in by_id[pid]:
                 self.assertIn("--eval-motion-match", arm[5], f"{pid} must run scorer ON")
 
+    def test_var_speed_camera_macro_focused_pct_not_penalized_by_stops(self):
+        from scripts import camera_macro as cm
+        # Simulate var_speed ticks: 100% focused, ~70% active (30% intentional zero-dx stops)
+        sent: list[int] = []
+        r = cm.CameraMacroRunner(
+            hwnd=1234,
+            cfg=cm.CameraMacroConfig(mode="var_speed", dx=6, hz=60.0),
+            send_fn=lambda d: (sent.append(d), True)[1],
+            foreground_fn=lambda: 1234,
+        )
+        r._ticks_total = 480
+        r._ticks_sent = 336
+        r._ticks_paused = 0
+        st = r.stats()
+        self.assertAlmostEqual(st["active_pct"], 70.0, places=1)
+        self.assertAlmostEqual(st["focused_pct"], 100.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

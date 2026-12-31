@@ -646,6 +646,8 @@ std::vector<ModeConfig> default_modes() {
     return {
         {"shed_only",       CatchupMode::ShedOnly,        2, 2.5f},
         {"r37_unscaled",    CatchupMode::R37Unscaled,     2, 2.5f},
+        {"unscaled_r4",     CatchupMode::R37Unscaled,     4, 2.5f},
+        {"unscaled_r6",     CatchupMode::R37Unscaled,     6, 2.5f},
         {"time_scaled_c15", CatchupMode::TimeScaled,      2, 1.5f},
         {"time_scaled_c20", CatchupMode::TimeScaled,      2, 2.0f},
         {"time_scaled_c25", CatchupMode::TimeScaled,      2, 2.5f},
@@ -656,6 +658,96 @@ std::vector<ModeConfig> default_modes() {
         {"measured_drawn",  CatchupMode::MeasuredDrawn,   2, 2.5f},
         {"gpu_flow_noshed", CatchupMode::GpuFlowNoShed,   2, 2.5f},
     };
+}
+
+void print_step_dt_diagnostics(const LoadedClip& clip, const std::vector<StepResult>& steps) {
+    // Measure per-frame median (dx, dy) of accepted tiles and test whether real pixel motion
+    // scales with capture_ms interval dt or stays closer to constant-per-frame.
+    std::vector<double> dts, mags, dxs;
+    std::vector<double> err_unscaled, err_scaled, err_zero;
+    int within2_u = 0, within2_s = 0, within4_u = 0, within4_s = 0, total_pairs = 0;
+    auto median_dx_dy = [](const StepResult& sr, double& mdx, double& mdy) -> bool {
+        if (sr.tiles.empty()) return false;
+        std::vector<int> xs, ys;
+        xs.reserve(sr.tiles.size());
+        ys.reserve(sr.tiles.size());
+        for (uint32_t p : sr.tiles) {
+            if (((p >> 16u) & 1u) != 0u) {
+                xs.push_back(int(int8_t(p & 0xFFu)));
+                ys.push_back(int(int8_t((p >> 8u) & 0xFFu)));
+            }
+        }
+        if (xs.size() < 20) return false;
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        mdx = double(xs[xs.size() / 2]);
+        mdy = double(ys[ys.size() / 2]);
+        return true;
+    };
+    std::vector<double> f_dx(steps.size(), 0.0), f_dy(steps.size(), 0.0), f_dt(steps.size(), 0.0);
+    std::vector<bool> f_ok(steps.size(), false);
+    for (size_t i = 1; i < steps.size(); ++i) {
+        double mdx = 0.0, mdy = 0.0;
+        const double dt = steps[i].to_ms - steps[i].from_ms;
+        if (dt > 1.0 && dt <= 100.0 && median_dx_dy(steps[i], mdx, mdy)) {
+            f_dx[i] = mdx; f_dy[i] = mdy; f_dt[i] = dt; f_ok[i] = true;
+            const double mag = std::hypot(mdx, mdy);
+            if (mag >= 2.0) {
+                dts.push_back(dt);
+                mags.push_back(mag);
+                dxs.push_back(mdx);
+            }
+        }
+    }
+    for (size_t i = 2; i < steps.size(); ++i) {
+        if (!f_ok[i] || !f_ok[i - 1]) continue;
+        const double mag = std::hypot(f_dx[i], f_dy[i]);
+        if (mag < 2.0) continue; // moving frames only
+        const double ratio = std::clamp(f_dt[i] / f_dt[i - 1], 0.0, 2.5);
+        const double eu = std::hypot(f_dx[i] - f_dx[i - 1], f_dy[i] - f_dy[i - 1]);
+        const double es = std::hypot(f_dx[i] - f_dx[i - 1] * ratio, f_dy[i] - f_dy[i - 1] * ratio);
+        const double ez = mag;
+        err_unscaled.push_back(eu);
+        err_scaled.push_back(es);
+        err_zero.push_back(ez);
+        if (std::fabs(f_dx[i] - f_dx[i - 1]) <= 2.0 && std::fabs(f_dy[i] - f_dy[i - 1]) <= 2.0) ++within2_u;
+        if (std::fabs(f_dx[i] - std::round(f_dx[i - 1] * ratio)) <= 2.0 &&
+            std::fabs(f_dy[i] - std::round(f_dy[i - 1] * ratio)) <= 2.0) ++within2_s;
+        if (std::fabs(f_dx[i] - f_dx[i - 1]) <= 4.0 && std::fabs(f_dy[i] - f_dy[i - 1]) <= 4.0) ++within4_u;
+        if (std::fabs(f_dx[i] - std::round(f_dx[i - 1] * ratio)) <= 4.0 &&
+            std::fabs(f_dy[i] - std::round(f_dy[i - 1] * ratio)) <= 4.0) ++within4_s;
+        ++total_pairs;
+    }
+    double pearson_r = 0.0;
+    if (dts.size() >= 10) {
+        double mt = 0, mm = 0;
+        for (size_t i = 0; i < dts.size(); ++i) { mt += dts[i]; mm += mags[i]; }
+        mt /= double(dts.size()); mm /= double(mags.size());
+        double num = 0, dt2 = 0, dm2 = 0;
+        for (size_t i = 0; i < dts.size(); ++i) {
+            num += (dts[i] - mt) * (mags[i] - mm);
+            dt2 += (dts[i] - mt) * (dts[i] - mt);
+            dm2 += (mags[i] - mm) * (mags[i] - mm);
+        }
+        if (dt2 > 1e-9 && dm2 > 1e-9) pearson_r = num / std::sqrt(dt2 * dm2);
+    }
+    auto avg = [](const std::vector<double>& v) {
+        if (v.empty()) return 0.0;
+        double s = 0; for (double x : v) s += x; return s / double(v.size());
+    };
+    auto p50 = [](std::vector<double> v) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end()); return v[v.size() / 2];
+    };
+    std::printf("[step-vs-dt] moving_pairs=%d | corr(|step|, dt)=%+.3f | median |step|=%.2f px (dt p50=%.1f ms)\n",
+                total_pairs, pearson_r, p50(mags), p50(dts));
+    if (total_pairs > 0) {
+        std::printf("[step-vs-dt] pred MAE: unscaled=%.2f px vs time_scaled=%.2f px (zero=%.2f px) | "
+                    "within +-2px: unscaled=%.1f%% vs scaled=%.1f%% | within +-4px: unscaled=%.1f%% vs scaled=%.1f%%\n",
+                    avg(err_unscaled), avg(err_scaled), avg(err_zero),
+                    100.0 * within2_u / total_pairs, 100.0 * within2_s / total_pairs,
+                    100.0 * within4_u / total_pairs, 100.0 * within4_s / total_pairs);
+    }
 }
 
 int run_self_test() {
@@ -698,8 +790,8 @@ int run_self_test() {
         }
         print_table("GENERATED SCENE: steady_uneven_dt (256x144, 15..38 ms dt)", rows);
         const double r37_bad = rows[1].eval.overall.bad_moving_pct();
-        const double ts_bad  = rows[4].eval.overall.bad_moving_pct();
-        const double md_bad  = rows[9].eval.overall.bad_moving_pct();
+        const double ts_bad  = rows[6].eval.overall.bad_moving_pct();
+        const double md_bad  = rows[11].eval.overall.bad_moving_pct();
         if (!(ts_bad < r37_bad - 5.0)) {
             std::fprintf(stderr, "FAIL: expected time_scaled (%.2f%%) to clearly beat r37 (%.2f%%) on steady_uneven\n",
                          ts_bad, r37_bad);
@@ -725,8 +817,8 @@ int run_self_test() {
         }
         print_table("GENERATED SCENE: accel_decel_stops (256x144, 0.4x..1.6x + stops + rev)", rows);
         const double r37_all = rows[1].eval.overall.bad_pct();
-        const double r4_all  = rows[7].eval.overall.bad_pct();
-        const double md_all  = rows[9].eval.overall.bad_pct();
+        const double r4_all  = rows[9].eval.overall.bad_pct();
+        const double md_all  = rows[11].eval.overall.bad_pct();
         if (!(md_all <= r37_all && r4_all <= r37_all + 0.5)) {
             std::fprintf(stderr, "FAIL: accel_decel ordering unexpected (r37=%.2f%% r4=%.2f%% md=%.2f%%)\n",
                          r37_all, r4_all, md_all);
@@ -768,6 +860,7 @@ int main(int argc, char** argv) {
     std::vector<std::vector<float>> f32s(clip.proxies.size());
     for (size_t i = 0; i < clip.proxies.size(); ++i) f32s[i] = clip.proxies[i].to_f32();
     auto steps = precompute_consecutive_steps(clip);
+    print_step_dt_diagnostics(clip, steps);
     std::vector<ReplayStats> rows;
     for (const auto& mc : default_modes()) {
         rows.push_back(replay_mode(clip, f32s, steps, mc, stride));

@@ -3530,9 +3530,10 @@ struct ApexRenderer final : AsyncVk {
 
     uint64_t slot_proxy_ticket(int slotIdx) const override {
         if (slotIdx < 0 || slotIdx >= 3) return 0;
-        const auto& s = slots[slotIdx];
-        if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0) return s.dx12InFlightTicket;
-        return s.proxyTicket;
+        // Return the monotonic per-capture frameSeq so slot identity stays invariant across
+        // DX12 completion (which clears dx12InFlightTicket) and inline DX12->Vulkan timeout
+        // fallback (which mints a fresh Vulkan proxyTicket), while strictly changing on reuse.
+        return slots[slotIdx].frameSeq;
     }
 
     void drain() override {
@@ -3983,11 +3984,13 @@ struct ApexRenderer final : AsyncVk {
     void* await_proxy(int slotIdx, uint64_t timeout_ms = 500) override {
         if (slotIdx < 0 || slotIdx >= 3) return nullptr;
         auto& s = slots[slotIdx];
-        if (s.dx12JobSubmitted && s.dx12HostPtr) {
+        const bool injectTimeoutNow = s.dx12JobSubmitted &&
+            shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout);
+        if (s.dx12JobSubmitted && s.dx12HostPtr && !injectTimeoutNow) {
             s.drawUsesDx12Compact = true;
             return s.dx12HostPtr;
         }
-        if (s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
+        if (s.dx12JobSubmitted && (s.dx12InFlightTicket > 0 || injectTimeoutNow) && inputProducer && !dx12DisabledFatal.load(std::memory_order_acquire)) {
             hexen::vk_input::ProducedSlot ps{};
             bool waitOk = false;
             bool fatalLoss = false;
@@ -3996,7 +3999,7 @@ struct ApexRenderer final : AsyncVk {
             const uint64_t dxWaitMs = std::min<uint64_t>(
                 timeout_ms, std::max<uint64_t>(cfg.dx12_wait_timeout_ms * 3ull, 120ull));
             try {
-                if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
+                if (injectTimeoutNow) {
                     waitOk = false;
                     dx12TimeoutsExtra.fetch_add(1, std::memory_order_relaxed);
                 } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {

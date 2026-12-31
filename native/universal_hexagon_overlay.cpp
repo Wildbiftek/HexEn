@@ -10228,8 +10228,9 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
     }
 
     // Step 5 / r38 Step 5 verification: 6-frame multi-slot overlapped Vulkan Sync
-    // tested BOTH with Pure Vulkan + ticketed ION ring (2x_320_384) AND with DX12 Compute input (1x_384).
-    auto run_overlap_case = [&](const char* case_name, int ov_pidx, bool use_dx12_input) -> Json {
+    // tested with Pure Vulkan + ticketed ION ring (2x_320_384), DX12 Compute input (1x_384),
+    // AND DX12 Compute input with an injected timeout forcing inline DX12->Vulkan fallback.
+    auto run_overlap_case = [&](const char* case_name, int ov_pidx, bool use_dx12_input, bool inject_dx12_timeout = false) -> Json {
         model.engine.configure(W, H);
         model.engine.set_foveation(ov_pidx, true, 1, foveated::Settings{});
         const auto& pr = model.engine.working(ov_pidx);
@@ -10253,6 +10254,10 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         if (use_dx12_input) {
             cfg.dx12_input_mode = hexen::vk_input::Mode::On;
             cfg.dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
+            if (inject_dx12_timeout) {
+                cfg.dx12_fault_inject = hexen::vk_input::FaultInject::Timeout;
+                cfg.dx12_fault_after_frames = 2;
+            }
         }
         auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, g1w, g1h, g2w, g2h, cfg, true, 2, nullptr, nullptr, {});
         HybridStats hs{};
@@ -10427,13 +10432,17 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
             worst_max = std::max(worst_max, max_err);
         }
         const auto dx_st = vk->dx12_input_stats();
-        const bool dx_ok = !use_dx12_input || (dx_st.submits >= 6 && dx_st.fallbacks == 0 && dx_st.timeouts == 0);
+        const bool dx_ok = !use_dx12_input
+            || (inject_dx12_timeout
+                ? (dx_st.submits >= 2 && dx_st.timeouts >= 1 && dx_st.fallbacks >= 1)
+                : (dx_st.submits >= 6 && dx_st.fallbacks == 0 && dx_st.timeouts == 0));
         const bool ov_ok = (tracker.overlapped_frames == 5) && (slot_collisions == 0) &&
                            (ion_collisions == 0) && (ion_u16_diffs == 0) &&
                            (!ion_active || ion_ring.all_free()) && dx_ok &&
                            (worst_rms < 0.0025) && (worst_max < 0.025);
         return Json{
             {"case", case_name}, {"preset", pr.id}, {"dx12_input", use_dx12_input},
+            {"inject_dx12_timeout", inject_dx12_timeout},
             {"dx12_submits", dx_st.submits}, {"dx12_fallbacks", dx_st.fallbacks},
             {"dx12_timeouts", dx_st.timeouts}, {"dx12_busy_skips", dx_st.busy_skips},
             {"overlapped_frames", tracker.overlapped_frames},
@@ -10447,6 +10456,7 @@ bool run_verify_vk_sync_core(WorkerModel& model, Json* out_rep = nullptr) {
         const int ov_pidx = (p2x >= 0 && model.hex.unified_presets[size_t(p2x)].id == "2x_320_384") ? p2x : p384;
         cases.push_back(run_overlap_case("hdr_overlap_multi_slot", ov_pidx, false));
         cases.push_back(run_overlap_case("hdr_overlap_multi_slot_dx12_input", p384, true));
+        cases.push_back(run_overlap_case("hdr_overlap_multi_slot_dx12_timeout_fallback", p384, true, true));
     }
 
     bool all_ok = true;

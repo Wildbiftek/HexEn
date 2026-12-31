@@ -241,6 +241,8 @@ class CameraMacroRunner:
     def stats(self) -> dict:
         dur = max(0.0, (self._end_t or time.perf_counter()) - self._start_t) if self._start_t > 0.0 else 0.0
         active_pct = (100.0 * self._ticks_sent / self._ticks_total) if self._ticks_total > 0 else 0.0
+        focused_ticks = max(0, self._ticks_total - self._ticks_paused)
+        focused_pct = (100.0 * focused_ticks / self._ticks_total) if self._ticks_total > 0 else 0.0
         return {
             "mode": self.cfg.mode,
             "dx": int(self.cfg.dx),
@@ -253,6 +255,7 @@ class CameraMacroRunner:
             "send_errors": int(self._send_errors),
             "net_dx": int(self._net_dx),
             "active_pct": round(active_pct, 1),
+            "focused_pct": round(focused_pct, 1),
         }
 
 

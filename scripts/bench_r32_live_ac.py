@@ -895,8 +895,13 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     r38_mme = ["--eval-motion-match", str(max(1, int(getattr(args, "eval_motion_match", 8) or 8)))]
     r38_new_rad = int(getattr(args, "r38_catchup_radius", 4))
     r38_new_smax = float(getattr(args, "r38_catchup_scale_max", 2.5))
-    r38_new_motion_flags = ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad),
-                            "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"]
+    r38_use_ts = bool(getattr(args, "r38_catchup_time_scale", False))
+    r38_new_motion_flags = (
+        ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad),
+         "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"]
+        if r38_use_ts else
+        ["--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)]
+    )
 
     if "r38_record_clips" in want:
         clip_dir = (getattr(args, "out_dir", ROOT / "results" / "probes" / "r38_live_ac") / "clips")
@@ -916,28 +921,28 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r38_step2_orbit" in want:
         plan.append((
             "r38_step2_orbit_640",
-            f"r38 Step 2 Catch-Up Motion (orbit, scorer ON, {n_blocks} blocks): r37 vs time-scaled r2 vs r{r38_new_rad}",
+            f"r38 Step 2 Catch-Up Motion (orbit, scorer ON, {n_blocks} blocks): r37 vs unscaled r{r38_new_rad} vs time-scaled r{r38_new_rad}",
             mirrored_schedule([
                 ("r38_s2o_r37", "async", "vulkan", "1x_640",
                  ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
-                ("r38_s2o_ts_r2", "async", "vulkan", "1x_640",
-                 ["--vk-catchup-time-scale", "--vk-catchup-radius", "2", "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
+                (f"r38_s2o_u_r{r38_new_rad}", "async", "vulkan", "1x_640",
+                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)] + r38_mme, False),
                 (f"r38_s2o_ts_r{r38_new_rad}", "async", "vulkan", "1x_640",
-                 list(r38_new_motion_flags) + r38_mme, False),
+                 ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad), "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
             ], blocks=n_blocks),
         ))
 
     if "r38_step2_var" in want:
         plan.append((
             "r38_step2_var_640",
-            f"r38 Step 2 Catch-Up Motion (var_speed, scorer ON, {n_blocks} blocks): r37 vs time-scaled r2 vs r{r38_new_rad}",
+            f"r38 Step 2 Catch-Up Motion (var_speed, scorer ON, {n_blocks} blocks): r37 vs unscaled r{r38_new_rad} vs time-scaled r{r38_new_rad}",
             mirrored_schedule([
                 ("r38_s2v_r37", "async", "vulkan", "1x_640",
                  ["--no-vk-catchup-time-scale", "--vk-catchup-radius", "2"] + r38_mme, False),
-                ("r38_s2v_ts_r2", "async", "vulkan", "1x_640",
-                 ["--vk-catchup-time-scale", "--vk-catchup-radius", "2", "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
+                (f"r38_s2v_u_r{r38_new_rad}", "async", "vulkan", "1x_640",
+                 ["--no-vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad)] + r38_mme, False),
                 (f"r38_s2v_ts_r{r38_new_rad}", "async", "vulkan", "1x_640",
-                 list(r38_new_motion_flags) + r38_mme, False),
+                 ["--vk-catchup-time-scale", "--vk-catchup-radius", str(r38_new_rad), "--vk-catchup-scale-max", f"{r38_new_smax:.2f}"] + r38_mme, False),
             ], blocks=n_blocks),
         ))
 
@@ -1700,12 +1705,19 @@ def run_arm(
         require_presentmon=use_presentmon,
         pm_summary=pm_summary,
     )
-    if macro_stats and float(macro_stats.get("active_pct") or 0.0) < 90.0:
-        validity["inconclusive"].append(
-            f"CAMERA_MACRO_UNFOCUSED(active={macro_stats.get('active_pct')}%,paused={macro_stats.get('ticks_paused_unfocused')})"
-        )
-        if validity["status"] == "VALID":
-            validity["status"] = "INCONCLUSIVE"
+    if macro_stats:
+        if "focused_pct" in macro_stats and macro_stats["focused_pct"] is not None:
+            _focused_pct = float(macro_stats["focused_pct"])
+        else:
+            _tt = int(macro_stats.get("ticks_total") or 0)
+            _tp = int(macro_stats.get("ticks_paused_unfocused") or 0)
+            _focused_pct = (100.0 * max(0, _tt - _tp) / _tt) if _tt > 0 else 0.0
+        if _focused_pct < 90.0:
+            validity["inconclusive"].append(
+                f"CAMERA_MACRO_UNFOCUSED(focused={_focused_pct:.1f}%,active={macro_stats.get('active_pct')}%,paused={macro_stats.get('ticks_paused_unfocused')})"
+            )
+            if validity["status"] == "VALID":
+                validity["status"] = "INCONCLUSIVE"
     row["validity"] = validity
     row["issues"] = list(validity["failures"]) + list(validity["inconclusive"])
     if pm_summary is not None:
@@ -1993,6 +2005,8 @@ def main() -> int:
                     help="Recording seconds per clip for r38_record_clips (default: 20s)")
     ap.add_argument("--r38-catchup-radius", type=int, default=4,
                     help="Catch-up radius for r38 Step 2 / Step 7a candidate arm (2, 4, or 6; default: 4)")
+    ap.add_argument("--r38-catchup-time-scale", action=argparse.BooleanOptionalAction, default=False,
+                    help="Enable --vk-catchup-time-scale on Step 3A / Step 7a candidate arm (default: False; unscaled r4 won Clair Obscur replay)")
     ap.add_argument("--r38-catchup-scale-max", type=float, default=2.5,
                     help="Upper clamp on catch-up time-scale ratio for r38 Step 2 / Step 7a (default: 2.5)")
     ap.add_argument("--camera-macro", choices=["off", "orbit", "sweep", "var_speed"], default="off",
@@ -2167,10 +2181,11 @@ def main() -> int:
                 all_arms.append(row)
             if pid == "r38_record_clips_640":
                 replay_exe = ROOT / "results" / "tests" / "motion_replay" / "motion_replay.exe"
-                if not replay_exe.is_file():
+                replay_src = ROOT / "tests" / "motion_replay.cpp"
+                if (not replay_exe.is_file()) or (replay_src.stat().st_mtime > replay_exe.stat().st_mtime):
                     replay_exe.parent.mkdir(parents=True, exist_ok=True)
                     subprocess.run([
-                        str(ruo.COMPILER), "-std=c++17", "-O2", "-static",
+                        str(ruo.COMPILER), "-std=c++17", "-O3", "-ffp-contract=off", "-static",
                         "-march=armv8.6-a+fp16+dotprod+i8mm", "-Inative",
                         "tests/motion_replay.cpp", "-o", str(replay_exe),
                     ], cwd=ROOT, check=True, timeout=120)
@@ -2178,8 +2193,9 @@ def main() -> int:
                 for cname in ("orbit.hxmclip", "sweep.hxmclip", "var_speed.hxmclip"):
                     cp = clip_dir / cname
                     if cp.is_file():
+                        jout = clip_dir / f"replay_{cp.stem}.json"
                         print(f"\n  === Offline Motion Replay [{cname}] ===", flush=True)
-                        subprocess.run([str(replay_exe), str(cp)], cwd=ROOT, check=False)
+                        subprocess.run([str(replay_exe), "--clip", str(cp), "--json-out", str(jout)], cwd=ROOT, check=False)
             all_summaries[pid] = print_phase_summary(pid, desc, phase_rows)
             by_grp: dict[str, list[dict]] = {}
             for pr in phase_rows:
