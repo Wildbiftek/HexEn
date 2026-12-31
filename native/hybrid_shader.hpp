@@ -1256,6 +1256,7 @@ void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
 
     int stepCount = clamp(viewPad.y, 0, 4);
     bool stepOk = false;
+    bool subHasZero = false;
     int2 stepDelta = int2(0, 0);
     if (stepCount > 0) {
         int stepCols = (grid2.x + 7) / 8;
@@ -1272,6 +1273,7 @@ void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
                 int rx = min(subBase.x + sx, stepCols - 1);
                 uint p = stepTiles0.Load(uint(ry * stepCols + rx) * 4u);
                 if (((p >> 16u) & 1u) != 0u) {
+                    if ((p & 0xFFFFu) == 0u) subHasZero = true;
                     uint c = (p >> 17u) & 0x7FFFu;
                     if (c < bestC0) { bestC0 = c; bestP0 = p; }
                 }
@@ -1321,8 +1323,13 @@ void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
         stepDelta = center - pos;
     }
 
-    // r39 Direct Step-Guided Flow fast path (+-1 around verified GPU stepDelta, 9 cands vs 106)
+    // r39/r40 Direct Step-Guided Flow fast path (+-1 around verified GPU stepDelta, 9 cands vs 106;
+    // still-safe sub-tile/zero-step veto + 0.77*initial / 0.020 margin matching Vulkan Apex).
     if (stepGuided && stepOk) {
+        if (subHasZero || (stepDelta.x == 0 && stepDelta.y == 0)) {
+            compactOutput[tile] = float4(0, 0, 0, 0);
+            return;
+        }
         float best = initial;
         int2 chosen = int2(0, 0);
         [loop] for (uint k = 0u; k < 9u; ++k) {
@@ -1339,7 +1346,7 @@ void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
             cost += .008 * dot(abs(float2(d2)), float2(1, 1));
             if (cost < best) { best = cost; chosen = d; }
         }
-        float req = min(initial * .85, initial - .015);
+        float req = min(initial * .77, initial - .020);
         if ((chosen.x != 0 || chosen.y != 0) && best < req && best < 1.15) {
             compactOutput[tile] = float4(float2(prior + chosen) - displacement, 0, 0);
         } else {

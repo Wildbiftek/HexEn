@@ -42,19 +42,32 @@ struct FlowCpuConfig {
     int sample_spacing = 6;         // 3x3 patch sample spacing (6 for 16x16; 3/4/6 for 8x8)
     bool require_complete_chain = false; // r40 Step 2: suppress guided if needed_steps > max_steps or short history
 
-    // Guided accept test parameters (defaults = exact r39 vk_apex_flow.comp):
-    float guided_ratio = 0.85f;         // best < initial * guided_ratio
-    float guided_abs_margin = 0.015f;   // best < initial - guided_abs_margin
+    // Guided accept test parameters (defaults = r40 Step 2/3 still-safe vk_apex_flow.comp):
+    float guided_ratio = 0.77f;         // best < initial * guided_ratio
+    float guided_abs_margin = 0.020f;   // best < initial - guided_abs_margin
     float guided_max_cost = 1.15f;      // best < guided_max_cost
-    float guided_runner_margin = 0.0f;  // optional runner - best >= guided_runner_margin (0 = disabled, r39)
+    bool guided_zero_step_veto = true;  // r40 Step 2: if stepDelta==(0,0), output (0,0) without +-1 jitter
+    bool guided_subtile_zero_veto = true; // r40 Step 2 (16x16 only): veto dragging if any 8x8 sub-tile is (0,0)
+    float guided_runner_margin = 0.0f;  // optional runner - best >= guided_runner_margin (0 = disabled)
     float guided_zero_margin_abs = 0.0f;// optional extra abs margin vs initial (0 = disabled)
     // Optional stricter test when tile already matches fairly well at zero motion (initial < low_init_thresh):
     float guided_low_init_thresh = 0.0f;
-    float guided_low_init_ratio = 0.85f;
-    float guided_low_init_margin = 0.015f;
+    float guided_low_init_ratio = 0.77f;
+    float guided_low_init_margin = 0.020f;
     float guided_low_init_max_cost = 1.15f;
     float guided_still_floor = 0.05f;   // initial < guided_still_floor => instant still short-circuit
     bool guided_include_zero_in_runner = false; // track initial in runner-up margin if runner_margin > 0
+
+    static FlowCpuConfig r39_legacy() {
+        FlowCpuConfig c{};
+        c.step_guided = true;
+        c.guided_ratio = 0.85f;
+        c.guided_abs_margin = 0.015f;
+        c.guided_max_cost = 1.15f;
+        c.guided_zero_step_veto = false;
+        c.guided_subtile_zero_veto = false;
+        return c;
+    }
 };
 
 struct FlowCpuCounts {
@@ -157,6 +170,7 @@ inline FlowCpuCounts run_vk_flow_shader_cpu(
 
             // Chain 1..4 GPU short steps backwards from drawn frame -> aligned frame.
             bool step_ok = false;
+            bool sub_has_zero = false;
             int step_dx = 0, step_dy = 0;
             if (clamped_steps > 0 && step_tiles && step_tiles[0]) {
                 int pos_x = cx, pos_y = cy;
@@ -181,6 +195,7 @@ inline FlowCpuCounts run_vk_flow_shader_cpu(
                             const int rx = std::min(sub_x + sx, step_cols - 1);
                             const uint32_t p = step_tiles[0][size_t(ry) * size_t(step_cols) + size_t(rx)];
                             if (((p >> 16u) & 1u) != 0u) {
+                                if ((p & 0xFFFFu) == 0u) sub_has_zero = true;
                                 const uint32_t c = (p >> 17u) & 0x7FFFu;
                                 if (c < bestC0) { bestC0 = c; bestP0 = p; }
                             }
@@ -224,35 +239,40 @@ inline FlowCpuCounts run_vk_flow_shader_cpu(
                 step_dy = cy - pos_y;
             }
 
-            // r39 Direct Step-Guided fast path (+-1 around chained GPU stepDelta).
+            // r39/r40 Direct Step-Guided fast path (+-1 around chained GPU stepDelta).
             if (eff_guided && step_ok) {
                 handled_direct = true;
                 float g_runner = cfg.guided_include_zero_in_runner ? initial : 1e4f;
-                for (int k = 0; k < 9; ++k) {
-                    const int d2x = (k % 3) - 1;
-                    const int d2y = (k / 3) - 1;
-                    const int dx = step_dx + d2x;
-                    const int dy = step_dy + d2y;
-                    if (dx == 0 && dy == 0) continue;
-                    float cost = 0.0f;
-                    for (int j = 0; j < 9; ++j) {
-                        float ref[4];
-                        sample_guide_rgba(guide_rgb, guide_alpha, w, h,
-                                          spx[j] - prior_x - dx, spy[j] - prior_y - dy, ref);
-                        const float err = std::fabs(nowP[j][0] - ref[0]) +
-                                          std::fabs(nowP[j][1] - ref[1]) +
-                                          std::fabs(nowP[j][2] - ref[2]);
-                        cost += (ref[3] > 0.5f) ? std::min(0.25f, err) : 0.25f;
-                    }
-                    cost += 0.008f * float(std::abs(d2x) + std::abs(d2y));
-                    if (cost < best) {
-                        g_runner = best;
-                        best = cost;
-                        chosen_x = dx;
-                        chosen_y = dy;
-                        won_catchup = true;
-                    } else {
-                        g_runner = std::min(g_runner, cost);
+                const bool veto_still =
+                    (cfg.guided_subtile_zero_veto && ts == 16 && sub_has_zero) ||
+                    (cfg.guided_zero_step_veto && step_dx == 0 && step_dy == 0);
+                if (!veto_still) {
+                    for (int k = 0; k < 9; ++k) {
+                        const int d2x = (k % 3) - 1;
+                        const int d2y = (k / 3) - 1;
+                        const int dx = step_dx + d2x;
+                        const int dy = step_dy + d2y;
+                        if (dx == 0 && dy == 0) continue;
+                        float cost = 0.0f;
+                        for (int j = 0; j < 9; ++j) {
+                            float ref[4];
+                            sample_guide_rgba(guide_rgb, guide_alpha, w, h,
+                                              spx[j] - prior_x - dx, spy[j] - prior_y - dy, ref);
+                            const float err = std::fabs(nowP[j][0] - ref[0]) +
+                                              std::fabs(nowP[j][1] - ref[1]) +
+                                              std::fabs(nowP[j][2] - ref[2]);
+                            cost += (ref[3] > 0.5f) ? std::min(0.25f, err) : 0.25f;
+                        }
+                        cost += 0.008f * float(std::abs(d2x) + std::abs(d2y));
+                        if (cost < best) {
+                            g_runner = best;
+                            best = cost;
+                            chosen_x = dx;
+                            chosen_y = dy;
+                            won_catchup = true;
+                        } else {
+                            g_runner = std::min(g_runner, cost);
+                        }
                     }
                 }
 

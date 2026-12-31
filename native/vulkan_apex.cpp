@@ -1901,7 +1901,10 @@ struct ApexRenderer final : AsyncVk {
             if (useGpuCatchup || useCpuCatchup) {
                 Frame fc = f;
                 if (useGpuCatchup) {
-                    fc.pad[0] = cfg.flow_step_guided ? 0x200000 : 0;
+                    // r40 Step 2: only treat the chained GPU steps as a complete guided chain when
+                    // the true needed step count fits in 1..4 AND we actually hold that many steps.
+                    const bool chainComplete = (f.pad[1] >= 1 && f.pad[1] <= 4 && recentStepCount >= f.pad[1]);
+                    fc.pad[0] = (cfg.flow_step_guided && chainComplete) ? 0x200000 : 0;
                     fc.pad[1] = std::min(f.pad[1], std::min(4, recentStepCount));
                 } else {
                     fc.pad[0] = cpuPad0;

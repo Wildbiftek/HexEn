@@ -50,7 +50,8 @@ enum class CatchupMode {
     MeasuredDrawn,
     GpuFlowNoShed,
     R38GpuInline,   // r38 shipped: up to 4 exact GPU short steps, +-4 + catchup (unguided)
-    R39GpuGuided,   // r39 shipped: up to 4 exact GPU short steps, Direct Step-Guided (+-1)
+    R39GpuGuided,   // r39 shipped: up to 4 exact GPU short steps, Direct Step-Guided (+-1, legacy accept)
+    R40GpuGuided,   // r40 Step 2: 16x16 still-safe guided (subtile/zero-step veto, 0.77/0.020, chain guard)
 };
 
 struct ModeConfig {
@@ -241,7 +242,8 @@ ReplayStats replay_mode(const LoadedClip& clip,
         // - CPU-step modes: background worker has steps through aln_idx (or aln_idx-1 if lag)
         const bool is_gpu_steps = (cfg.mode == CatchupMode::GpuFlowNoShed ||
                                    cfg.mode == CatchupMode::R38GpuInline ||
-                                   cfg.mode == CatchupMode::R39GpuGuided);
+                                   cfg.mode == CatchupMode::R39GpuGuided ||
+                                   cfg.mode == CatchupMode::R40GpuGuided);
         const size_t target_ingest = is_gpu_steps ? draw_idx : aln_idx;
         while (ingested_up_to <= target_ingest && ingested_up_to < consec_steps.size()) {
             const auto& sr = consec_steps[ingested_up_to];
@@ -295,7 +297,9 @@ ReplayStats replay_mode(const LoadedClip& clip,
                 sbs[1] = consec_steps[draw_idx - 1].tiles.data();
                 step_count = 2;
             }
-        } else if (cfg.mode == CatchupMode::R38GpuInline || cfg.mode == CatchupMode::R39GpuGuided) {
+        } else if (cfg.mode == CatchupMode::R38GpuInline ||
+                   cfg.mode == CatchupMode::R39GpuGuided ||
+                   cfg.mode == CatchupMode::R40GpuGuided) {
             // Exact r38/r39 GPU inline short steps: up to 4 consecutive steps draw_idx, draw_idx-1, ...
             const int want = std::min(4, frame_gap);
             int avail = 0;
@@ -357,7 +361,7 @@ ReplayStats replay_mode(const LoadedClip& clip,
         }
 
         FlowCpuConfig fcfg = cfg.flow_cfg;
-        fcfg.step_guided = (cfg.mode == CatchupMode::R39GpuGuided);
+        fcfg.step_guided = (cfg.mode == CatchupMode::R39GpuGuided || cfg.mode == CatchupMode::R40GpuGuided);
         fcfg.use_time_scale = use_time_scale;
         fcfg.time_scale = time_scale;
         fcfg.catchup_radius = cfg.radius;
@@ -475,6 +479,9 @@ void print_table(const std::string& title, const std::vector<ReplayStats>& rows)
 }
 
 std::vector<ModeConfig> default_modes() {
+    FlowCpuConfig r40_16{};
+    r40_16.step_guided = true;
+    r40_16.require_complete_chain = true;
     return {
         {"shed_only",       CatchupMode::ShedOnly,        2, 2.5f},
         {"r37_unscaled",    CatchupMode::R37Unscaled,     2, 2.5f},
@@ -490,7 +497,8 @@ std::vector<ModeConfig> default_modes() {
         {"measured_drawn",  CatchupMode::MeasuredDrawn,   2, 2.5f},
         {"gpu_flow_noshed", CatchupMode::GpuFlowNoShed,   2, 2.5f},
         {"r38_gpu_inline",  CatchupMode::R38GpuInline,    2, 2.5f},
-        {"r39_gpu_guided",  CatchupMode::R39GpuGuided,    2, 2.5f},
+        {"r39_gpu_guided",  CatchupMode::R39GpuGuided,    2, 2.5f, FlowCpuConfig::r39_legacy()},
+        {"r40_gpu_guided",  CatchupMode::R40GpuGuided,    2, 2.5f, r40_16},
     };
 }
 
@@ -660,6 +668,33 @@ int run_self_test() {
         }
         std::printf("[PASS] accel_decel_stops: r37_all=%.2f%% -> r4_all=%.2f%% -> measured_drawn=%.2f%%\n",
                     r37_all, r4_all, md_all);
+    }
+
+    // 4. r40 Step 2 short-chain guard: needed_steps > 4 or needed_steps > avail must disable guided mode
+    {
+        const int w = 64, h = 64;
+        std::vector<float> ref, cur;
+        render_synthetic_scene(w, h, 0.0f, ref);
+        render_synthetic_scene(w, h, -3.0f, cur); // dx=+3 shift (within +-4 fallback, NOT at bogus +24 step!)
+        const uint32_t bogus_step = (uint32_t(uint8_t(int8_t(12))) & 0xFFu) | (1u << 16u);
+        std::vector<uint32_t> sbuf(size_t((w + 7) / 8) * size_t((h + 7) / 8), bogus_step);
+        const uint32_t* sbs[4] = {sbuf.data(), sbuf.data(), sbuf.data(), sbuf.data()};
+        FlowCpuConfig guarded{};
+        guarded.step_guided = true;
+        guarded.require_complete_chain = true;
+        std::vector<uint16_t> fl_short, fl_stale;
+        int fw = 0, fh = 0;
+        // Case A: needed=3, avail=2 (short history) -> guided MUST fall back to +-4 and recover dx=+3!
+        const auto c_short = run_vk_flow_shader_cpu(cur.data(), ref.data(), nullptr, w, h, 0, 0, 2, sbs, guarded, fl_short, fw, fh, /*needed_steps_true=*/3);
+        // Case B: needed=5, avail=4 (>4 frames old) -> guided MUST fall back to +-4 and recover dx=+3!
+        const auto c_stale = run_vk_flow_shader_cpu(cur.data(), ref.data(), nullptr, w, h, 0, 0, 4, sbs, guarded, fl_stale, fw, fh, /*needed_steps_true=*/5);
+        if (c_short.moved_tiles == 0 || c_stale.moved_tiles == 0) {
+            std::fprintf(stderr, "FAIL: short-chain guard failed to fall back to +-4 (short=%llu stale=%llu)\n",
+                         (unsigned long long)c_short.moved_tiles, (unsigned long long)c_stale.moved_tiles);
+            return 1;
+        }
+        std::printf("[PASS] short-chain guard: needed=3/avail=2 (moved=%llu) and needed=5/avail=4 (moved=%llu) fell back cleanly\n",
+                    (unsigned long long)c_short.moved_tiles, (unsigned long long)c_stale.moved_tiles);
     }
 
     std::printf("[motion_replay] ALL SELF-TESTS PASSED\n");

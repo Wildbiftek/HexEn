@@ -118,6 +118,7 @@ void main() {
         const int cRad = (rawRad >= 2 && rawRad <= 6) ? rawRad : 2;
 
         bool stepOk = false;
+        bool subHasZero = false;
         ivec2 stepDelta = ivec2(0);
         if (!isStill && stepCount > 0) {
             int stepCols = (pc.grid2.x + 7) / 8;
@@ -126,6 +127,8 @@ void main() {
             stepOk = true;
 
             // Step 0: pick the lowest-cost accepted 8x8 step among the 4 sub-tiles covering this 16x16 tile.
+            // r40 Step 2: if any valid 8x8 sub-tile measured (0,0), flag subHasZero so a straddling 16x16
+            // block does not drag a stationary HUD/object sub-tile along with a moving background.
             ivec2 subBase = clamp(tile * 2, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
             uint bestP0 = 0u;
             uint bestC0 = 0xFFFFFFFFu;
@@ -135,6 +138,7 @@ void main() {
                     int rx = min(subBase.x + sx, stepCols - 1);
                     uint p = stepTiles0[ry * stepCols + rx];
                     if (((p >> 16u) & 1u) != 0u) {
+                        if ((p & 0xFFFFu) == 0u) subHasZero = true;
                         uint c = (p >> 17u) & 0x7FFFu;
                         if (c < bestC0) { bestC0 = c; bestP0 = p; }
                     }
@@ -188,31 +192,33 @@ void main() {
             stepDelta = center - pos;
         }
 
-        // r39 Direct Step-Guided Flow fast path (when measured GPU step is accepted):
-        // Search only +-1 (9 cands) around stepDelta; accept if strictly better than (0,0) with margin
-        // so half-pixel pans & textured gradients keep the verified 64-pixel SAD vector instead of
-        // giving up to (0,0), while static HUD and scene cuts remain 100% protected.
+        // r39/r40 Direct Step-Guided Flow fast path (when measured GPU step is accepted):
+        // Search only +-1 (9 cands) around stepDelta; veto straddling 16x16 blocks with a still 8x8
+        // sub-tile and veto +-1 jitter when stepDelta==(0,0); require 0.77*initial and 0.020 margin
+        // so still HUD/edges stay locked while half-pixel moving pans keep the 64-px SAD vector.
         if (!isStill && stepGuided && stepOk) {
             handledDirect = true;
-            for (uint k = 0u; k < 9u; ++k) {
-                ivec2 d2 = ivec2(int(k % 3u) - 1, int(k / 3u) - 1);
-                ivec2 d = stepDelta + d2;
-                if (d.x == 0 && d.y == 0) continue;
-                float16_t cost = 0.0hf;
-                [[unroll]] for (int j = 0; j < 9; ++j) {
-                    f16vec4 ref = guideAt(samplePos[j] - prior - d);
-                    f16vec3 ad = abs(nowP[j] - ref.rgb);
-                    float16_t err = ad.x + ad.y + ad.z;
-                    cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
-                }
-                cost += 0.008hf * float16_t(abs(d2.x) + abs(d2.y));
-                if (cost < best) {
-                    best = cost;
-                    chosen = d;
-                    wonCatchup = true;
+            if (!subHasZero && (stepDelta.x != 0 || stepDelta.y != 0)) {
+                for (uint k = 0u; k < 9u; ++k) {
+                    ivec2 d2 = ivec2(int(k % 3u) - 1, int(k / 3u) - 1);
+                    ivec2 d = stepDelta + d2;
+                    if (d.x == 0 && d.y == 0) continue;
+                    float16_t cost = 0.0hf;
+                    [[unroll]] for (int j = 0; j < 9; ++j) {
+                        f16vec4 ref = guideAt(samplePos[j] - prior - d);
+                        f16vec3 ad = abs(nowP[j] - ref.rgb);
+                        float16_t err = ad.x + ad.y + ad.z;
+                        cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
+                    }
+                    cost += 0.008hf * float16_t(abs(d2.x) + abs(d2.y));
+                    if (cost < best) {
+                        best = cost;
+                        chosen = d;
+                        wonCatchup = true;
+                    }
                 }
             }
-            float16_t req = min(initial * 0.85hf, initial - 0.015hf);
+            float16_t req = min(initial * 0.77hf, initial - 0.020hf);
             if ((chosen.x != 0 || chosen.y != 0) && best < req && best < 1.15hf) {
                 vec2 outDelta = vec2(prior + chosen) - pc.displacement;
                 imageStore(flowOut, tile, vec4(outDelta, 0.0, 0.0));

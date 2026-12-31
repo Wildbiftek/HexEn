@@ -2370,7 +2370,9 @@ struct Dx12Hybrid {
             auto srv_h = base_gpu; srv_h.ptr += si * (15u * i + 5u);
             auto uav_h = base_gpu; uav_h.ptr += si * (flow_uav_base + i);
             if (use_catchup) {
-                if (flow_step_guided) gv_flow.pad0 |= 4;
+                // r40 Step 2: suppress step-guided mode when the chain is incomplete (>4 steps or short history).
+                const bool chain_complete = (catchup_steps >= 1 && catchup_steps <= 4 && s.step_count >= catchup_steps);
+                if (flow_step_guided && chain_complete) gv_flow.pad0 |= 4;
                 gv_flow.pad1 = std::min(catchup_steps, std::min(4, s.step_count));
                 cmd->SetComputeRootSignature(flow_catchup_root.Get());
                 cmd->SetPipelineState(flow_catchup_pso.Get());
