@@ -913,6 +913,9 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r38_dx12_catchup" in want:
         want.discard("r38_dx12_catchup")
         want.update({"r38_dx12_motion", "r38_dx12_orbit", "r38_dx12_sync"})
+    if "r38_dx12_node1" in want:
+        want.discard("r38_dx12_node1")
+        want.update({"r38_dx12_n1_motion", "r38_dx12_n1_orbit"})
 
     r38_7c_s = max(30, int(getattr(args, "r38_7c_seconds", 60)))
     r38_clip_s = max(15, int(getattr(args, "r38_clip_seconds", 20)))
@@ -1117,6 +1120,34 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
                 ("r38_ds_base", "sync", "dx12", "1x_384", ["--no-dx12-discard"], False),
                 ("r38_ds_disc", "sync", "dx12", "1x_384", ["--dx12-discard"], False),
             ], blocks=sync_blocks),
+        ))
+
+    if "r38_dx12_n1_motion" in want:
+        plan.append((
+            "r38_dx12_n1_motion_640",
+            f"r38 DX12 Node-1 Compute Step Motion Gate (var_speed, scorer ON, {n_blocks} blocks): dx12_base vs dx12_n1_early vs vk_ship",
+            mirrored_schedule([
+                ("r38_n1m_dx12_base", "async", "dx12", "1x_640",
+                 ["--no-dx12-inline-gpu-step", "--no-dx12-early-pickup", "--dx12-draw-timers"] + r38_mme, False),
+                ("r38_n1m_dx12_n1", "async", "dx12", "1x_640",
+                 ["--dx12-inline-gpu-step", "--dx12-early-pickup", "--dx12-draw-timers"] + r38_mme, False),
+                ("r38_n1m_vk_ship", "async", "vulkan", "1x_640",
+                 list(r38_mme), False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r38_dx12_n1_orbit" in want:
+        plan.append((
+            "r38_dx12_n1_orbit_640",
+            f"r38 DX12 Node-1 Compute Step Orbit Ablation (scorer OFF, {n_blocks} blocks): dx12_base vs dx12_early vs dx12_n1_early",
+            mirrored_schedule([
+                ("r38_n1o_base", "async", "dx12", "1x_640",
+                 ["--no-dx12-inline-gpu-step", "--no-dx12-early-pickup"], False),
+                ("r38_n1o_early", "async", "dx12", "1x_640",
+                 ["--no-dx12-inline-gpu-step", "--dx12-early-pickup"], False),
+                ("r38_n1o_n1_early", "async", "dx12", "1x_640",
+                 ["--dx12-inline-gpu-step", "--dx12-early-pickup"], False),
+            ], blocks=n_blocks),
         ))
 
     if "r36_kcd2_gap" in want:
@@ -2063,6 +2094,7 @@ def main() -> int:
                              "r38_step5_sync", "r38_step6_fw", "r38_step6_light",
                              "r38_final", "r38_step7a_motion", "r38_step7b_orbit", "r38_step7c_still", "r38_step7d_sync",
                              "r38_dx12_catchup", "r38_dx12_motion", "r38_dx12_orbit", "r38_dx12_sync",
+                             "r38_dx12_node1", "r38_dx12_n1_motion", "r38_dx12_n1_orbit",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
@@ -2154,10 +2186,10 @@ def main() -> int:
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if args.camera_macro != "off":
             return cam_cfg
-        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640"):
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640"):
             return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
-        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640"):
+        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640"):
             return cm.CameraMacroConfig(mode="var_speed", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         return cam_cfg

@@ -383,10 +383,11 @@ int main() try {
         hyb.harvest_draw_timers();
         CloseHandle(ev2);
         const auto dsum = hyb.draw_timers->summarize();
-        std::printf("[dx12_inline_step_check] e2e timers: step_p50=%.3fms flow_p50=%.3fms recon_p50=%.3fms total_p50=%.3fms\n",
-                    dsum.step_ms_p50, dsum.flow_ms_p50, dsum.recon_ms_p50, dsum.gpu_start_to_end_p50_ms);
-        if (!(dsum.step_ms_p50 > 0.0 && dsum.flow_ms_p50 > 0.0 && dsum.recon_ms_p50 > 0.0)) {
-            throw std::runtime_error("Expected positive step/flow/recon timers in e2e DX12 inline check");
+        std::printf("[dx12_inline_step_check] e2e timers (Node-0 Direct): step_p50=%.3fms flow_p50=%.3fms recon_p50=%.3fms total_p50=%.3fms inlineDraws=%llu\n",
+                    dsum.step_ms_p50, dsum.flow_ms_p50, dsum.recon_ms_p50, dsum.gpu_start_to_end_p50_ms,
+                    (unsigned long long)hyb.inline_step_draws);
+        if (!(hyb.inline_step_draws >= 3 && dsum.step_ms_p50 == 0.0 && dsum.flow_ms_p50 > 0.0 && dsum.recon_ms_p50 > 0.0)) {
+            throw std::runtime_error("Expected Node-1 compute inline steps (0.0ms Node-0 step) + positive flow/recon timers");
         }
     }
 

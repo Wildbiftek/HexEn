@@ -78,6 +78,8 @@ struct Dx12Hybrid {
         int opportunity=-1;
         double submitted=0, delta=0;
         int origin_x=0, origin_y=0, pair=-1;
+        int step_count=0;
+        uint32_t step_slot0=0, step_slot1=0;
     };
     struct GridPair {
         Resource edit, guide, upload;
@@ -1691,8 +1693,16 @@ struct Dx12Hybrid {
         check(s.compute_alloc->Reset(),"reset proxy allocator");
         check(cmd->Reset(s.compute_alloc.Get(), area_proxy ? mid_pso.Get() : compute_pso.Get()),"reset proxy");
         if (trace) trace->compute_mark(cmd,i,0);
+        const bool run_step_on_compute = (work == Work::Full && inline_gpu_flow_step && flow_steps && flow_steps->ready());
+        auto transition=[&](D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition={s.compact.Get(),0,before,after};
+            cmd->ResourceBarrier(1,&b);
+        };
         if (area_proxy) {
-            dispatch_area_proxy(cmd, i, params, pose, D3D12_RESOURCE_STATE_COMMON);
+            dispatch_area_proxy(cmd, i, params, pose,
+                                run_step_on_compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                    : D3D12_RESOURCE_STATE_COMMON);
         } else {
             cmd->SetComputeRootSignature(compute_root.Get());
             ID3D12DescriptorHeap* heaps[]={srv.Get()};
@@ -1715,21 +1725,33 @@ struct Dx12Hybrid {
             table.ptr+=si*(15*slots+2*i);
             cmd->SetComputeRootDescriptorTable(4,table);
             cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
-            auto transition=[&](D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Transition={s.compact.Get(),0,before,after};
-                cmd->ResourceBarrier(1,&b);
-            };
             transition(D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (discard_targets) cmd->DiscardResource(s.compact.Get(),nullptr);
             cmd->Dispatch((compact_w+7)/8,(compact_h+7)/8,1);
             if (shared_input) {
-                transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+                transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           run_step_on_compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                               : D3D12_RESOURCE_STATE_COMMON);
             } else {
                 transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
                 copy_compact_to_read(cmd, s);
-                transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+                transition(D3D12_RESOURCE_STATE_COPY_SOURCE,
+                           run_step_on_compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                               : D3D12_RESOURCE_STATE_COMMON);
             }
+        }
+        if (run_step_on_compute) {
+            // Run the 3-level SAD short-step directly on Node-1 async compute right after
+            // compact_compute produces s.compact (hot in L2, 0 Node-0 graphics work, 0 extra
+            // submits or fences; Direct already waits on proxy_done before render()).
+            const auto rec = flow_steps->record(cmd, i, compact_g2_only ? 0u : grid1_h, /*cross_queue_out=*/true);
+            if (rec.produced_step) ++inline_step_draws;
+            s.step_count = flow_steps->recent_step_count();
+            s.step_slot0 = flow_steps->recent_step_slot(0);
+            s.step_slot1 = flow_steps->recent_step_slot(1);
+            transition(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        } else {
+            s.step_count = 0;
         }
         if (trace) trace->compute_mark(cmd,i,1);
         check(cmd->Close(),"close proxy list");
@@ -2295,20 +2317,33 @@ struct Dx12Hybrid {
             ++grid_reuses;
         }
         const auto outputState=blit ? D3D12_RESOURCE_STATE_COPY_DEST : rt;
-        // DX12 Catch-Up: Inline GPU short-step right inside s.list (0 extra ExecuteCommandLists,
-        // 0 extra fences, 0 delay to Node-1 proxy compute!).
+        // When an async compute queue exists, short-step already ran on Node-1 inside
+        // compact_compute() (zero Node-0 graphics overhead!). Only fall back to inline
+        // Direct execution when no compute queue exists.
         if (!blit && work == Work::Full && inline_gpu_flow_step && flow_steps && flow_steps->ready()) {
-            if (draw_timers) draw_timers->mark_step_begin(cmd, i);
-            const auto rec = flow_steps->record(cmd, i, compact_g2_only ? 0u : grid1_h);
-            if (draw_timers) draw_timers->mark_step_end(cmd, i);
-            if (rec.produced_step) ++inline_step_draws;
-            ID3D12DescriptorHeap* heaps[] = {srv.Get()};
-            cmd->SetDescriptorHeaps(1, heaps);
-            if (!refine || !flow_pso) {
-                cmd->SetGraphicsRootSignature(root.Get());
-                cmd->SetPipelineState(output_pso.Get());
-                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if (!compute) {
+                if (draw_timers) draw_timers->mark_step_begin(cmd, i);
+                const auto rec = flow_steps->record(cmd, i, compact_g2_only ? 0u : grid1_h, /*cross_queue_out=*/false);
+                if (draw_timers) draw_timers->mark_step_end(cmd, i);
+                if (rec.produced_step) ++inline_step_draws;
+                s.step_count = flow_steps->recent_step_count();
+                s.step_slot0 = flow_steps->recent_step_slot(0);
+                s.step_slot1 = flow_steps->recent_step_slot(1);
+                ID3D12DescriptorHeap* heaps[] = {srv.Get()};
+                cmd->SetDescriptorHeaps(1, heaps);
+                if (!refine || !flow_pso) {
+                    cmd->SetGraphicsRootSignature(root.Get());
+                    cmd->SetPipelineState(output_pso.Get());
+                    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
+            } else if (!s.async_proxy) {
+                // Graphics-lane frame (e.g. startup baseline window before Compute lane):
+                // reset compute-owned step history without touching its internal textures on Direct.
+                s.step_count = 0;
+                if (flow_steps->recent_step_count() > 0) flow_steps->reset_history();
             }
+        } else {
+            s.step_count = 0;
         }
         bool cs_flow_ran = false;
         const bool want_flow_rb = eval_flow_readback && pending_flow_readback_seq != 0u && s.flow_readback != nullptr;
@@ -2316,7 +2351,7 @@ struct Dx12Hybrid {
             // Compute flow directly on Direct queue: avoids a full TBDR render pass + ROP resolve!
             barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             const bool use_catchup = inline_gpu_flow_step && flow_catchup_pso && flow_steps &&
-                                     flow_steps->ready() && catchup_steps > 0 && flow_steps->recent_step_count() > 0;
+                                     flow_steps->ready() && catchup_steps > 0 && s.step_count > 0;
             auto fp = params;
             auto fa = pose;
             fa.cx = s.origin_x; fa.cy = s.origin_y;
@@ -2326,7 +2361,7 @@ struct Dx12Hybrid {
             auto srv_h = base_gpu; srv_h.ptr += si * (15u * i + 5u);
             auto uav_h = base_gpu; uav_h.ptr += si * (flow_uav_base + i);
             if (use_catchup) {
-                gv_flow.pad1 = std::min(catchup_steps, std::min(2, flow_steps->recent_step_count()));
+                gv_flow.pad1 = std::min(catchup_steps, std::min(2, s.step_count));
                 cmd->SetComputeRootSignature(flow_catchup_root.Get());
                 cmd->SetPipelineState(flow_catchup_pso.Get());
                 cmd->SetComputeRoot32BitConstants(0, 8, &fp, 0);
@@ -2334,8 +2369,8 @@ struct Dx12Hybrid {
                 cmd->SetComputeRoot32BitConstants(2, 8, &gv_flow, 0);
                 cmd->SetComputeRootDescriptorTable(3, srv_h);
                 cmd->SetComputeRootDescriptorTable(4, uav_h);
-                cmd->SetComputeRootShaderResourceView(5, flow_steps->tile_buffer(flow_steps->recent_step_slot(0))->GetGPUVirtualAddress());
-                cmd->SetComputeRootShaderResourceView(6, flow_steps->tile_buffer(flow_steps->recent_step_slot(1))->GetGPUVirtualAddress());
+                cmd->SetComputeRootShaderResourceView(5, flow_steps->tile_buffer(s.step_slot0)->GetGPUVirtualAddress());
+                cmd->SetComputeRootShaderResourceView(6, flow_steps->tile_buffer(s.step_slot1)->GetGPUVirtualAddress());
             } else {
                 cmd->SetComputeRootSignature(compute_root.Get());
                 cmd->SetPipelineState(flow_pso.Get());

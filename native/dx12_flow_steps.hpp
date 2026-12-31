@@ -675,6 +675,7 @@ void csStepMatchF(uint3 groupId : SV_GroupID, uint tid : SV_GroupIndex) {
 class Engine {
 public:
     static constexpr uint32_t kRing = 4u;
+    static constexpr uint32_t kOutRing = 6u; // >= max in-flight Direct draws (3) + 2 recent reads
     static constexpr uint32_t kPad0 = 40u;
     static constexpr uint32_t kPad1 = 24u;
     static constexpr uint32_t kPad2 = 16u;
@@ -723,6 +724,7 @@ public:
         has_prev_ = false;
         has_last_step_ = false;
         cur_slot_ = 0;
+        out_cur_slot_ = 0;
         prev_slot_ = 0;
         last_step_slot_ = 0;
         recent_count_ = 0;
@@ -731,7 +733,7 @@ public:
     }
 
     ID3D12Resource* tile_buffer(uint32_t step_slot) const {
-        return out_tiles_[step_slot % kRing].Get();
+        return out_tiles_[step_slot % kOutRing].Get();
     }
     int recent_step_count() const { return recent_count_; }
     uint32_t recent_step_slot(int idx) const {
@@ -754,13 +756,15 @@ public:
         }
     }
 
-    // Record inline inside caller's existing Direct command list (0 extra submits, 0 fences).
-    // Caller must ensure `srcCompact[compact_slot]` is readable in NON_PIXEL_SHADER_RESOURCE
-    // (or COMMON, which implicitly promotes on read). Leaves `out_tiles[step_slot]` in
-    // NON_PIXEL_SHADER_RESOURCE ready for immediate root-SRV binding in csFlowCatchup!
-    RecordInfo record(ID3D12GraphicsCommandList* cmd, uint32_t compact_slot, uint32_t y_offset) {
+    // Record inside caller's existing Compute (cross_queue_out=true) or Direct (cross_queue_out=false)
+    // command list (0 extra submits, 0 fences). Caller must ensure `srcCompact[compact_slot]` is in
+    // NON_PIXEL_SHADER_RESOURCE (or COMMON). When cross_queue_out=true, out_tiles_[out_slot] decays
+    // to COMMON so Direct's csFlowCatchup can implicitly promote & read it across queues cleanly.
+    RecordInfo record(ID3D12GraphicsCommandList* cmd, uint32_t compact_slot, uint32_t y_offset,
+                      bool cross_queue_out = false) {
         if (!ready_ || !cmd) return {};
         const uint32_t slot = cur_slot_;
+        const uint32_t out_slot = out_cur_slot_;
         const bool do_match = has_prev_;
         const uint32_t pslot = prev_slot_;
 
@@ -954,15 +958,15 @@ public:
                 cmd->Dispatch(c_[1], r_[1], 1u);
             }
 
-            // 6. Full L0 match (1 workgroup per tile, 1 pixel per thread) -> out_tiles_[slot]
+            // 6. Full L0 match (1 workgroup per tile, 1 pixel per thread) -> out_tiles_[out_slot]
             {
                 D3D12_RESOURCE_BARRIER bars[2]{};
                 UINT nb = 0;
                 bars[nb++] = tr_bar(h_buf_.Get(), h_state_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 h_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                if (out_state_[slot] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-                    bars[nb++] = tr_bar(out_tiles_[slot].Get(), out_state_[slot], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    out_state_[slot] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                if (out_state_[out_slot] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                    bars[nb++] = tr_bar(out_tiles_[out_slot].Get(), out_state_[out_slot], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    out_state_[out_slot] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 }
                 cmd->ResourceBarrier(nb, bars);
 
@@ -976,34 +980,38 @@ public:
                 cmd->SetComputeRootShaderResourceView(4, meta_buf_->GetGPUVirtualAddress());
                 cmd->SetComputeRootShaderResourceView(5, h_buf_->GetGPUVirtualAddress());
                 cmd->SetComputeRootShaderResourceView(6, out_tiles_[last_step_slot_]->GetGPUVirtualAddress());
-                cmd->SetComputeRootUnorderedAccessView(7, out_tiles_[slot]->GetGPUVirtualAddress());
+                cmd->SetComputeRootUnorderedAccessView(7, out_tiles_[out_slot]->GetGPUVirtualAddress());
                 cmd->Dispatch(c_[0], r_[0], 1u);
 
-                // Transition out_tiles_[slot] -> NON_PIXEL_SRV (ready for csFlowCatchup!)
+                // Transition out_tiles_[out_slot] -> COMMON (cross-queue Compute->Direct) or NON_PIXEL_SRV (same queue)
                 // and meta_buf_ -> UNORDERED_ACCESS (ready for next frame!)
+                const D3D12_RESOURCE_STATES out_dst = cross_queue_out
+                    ? D3D12_RESOURCE_STATE_COMMON
+                    : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 D3D12_RESOURCE_BARRIER fin[2]{
-                    tr_bar(out_tiles_[slot].Get(), out_state_[slot], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    tr_bar(out_tiles_[out_slot].Get(), out_state_[out_slot], out_dst),
                     tr_bar(meta_buf_.Get(),
                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 };
-                out_state_[slot] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                out_state_[out_slot] = out_dst;
                 cmd->ResourceBarrier(2, fin);
             }
         }
 
         RecordInfo info{};
-        info.step_slot = slot;
+        info.step_slot = out_slot;
         info.produced_step = do_match;
         info.tile_count = c_[0] * r_[0];
-        info.out_tiles_buf = out_tiles_[slot].Get();
+        info.out_tiles_buf = out_tiles_[out_slot].Get();
 
         if (do_match) {
-            last_step_slot_ = slot;
+            last_step_slot_ = out_slot;
             has_last_step_ = true;
             recent_slots_[1] = recent_slots_[0];
-            recent_slots_[0] = slot;
+            recent_slots_[0] = out_slot;
             recent_count_ = std::min(2, recent_count_ + 1);
+            out_cur_slot_ = (out_slot + 1u) % kOutRing;
         }
         prev_slot_ = slot;
         has_prev_ = true;
@@ -1013,7 +1021,7 @@ public:
 
     // Optional test/diagnostic helper: copy out_tiles_[step_slot] to a caller readback buffer.
     void record_readback_copy(ID3D12GraphicsCommandList* cmd, uint32_t step_slot, ID3D12Resource* dst_readback) {
-        const uint32_t s = step_slot % kRing;
+        const uint32_t s = step_slot % kOutRing;
         auto prevSt = out_state_[s];
         auto b0 = tr_bar(out_tiles_[s].Get(), prevSt, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmd->ResourceBarrier(1, &b0);
@@ -1304,9 +1312,9 @@ private:
         h_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
         const UINT64 tileBytes = UINT64(c_[0]) * UINT64(r_[0]) * 4u;
-        for (uint32_t s = 0; s < kRing; ++s) {
-            out_tiles_[s] = make_uav_buf(tileBytes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            out_state_[s] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        for (uint32_t s = 0; s < kOutRing; ++s) {
+            out_tiles_[s] = make_uav_buf(tileBytes, D3D12_RESOURCE_STATE_COMMON);
+            out_state_[s] = D3D12_RESOURCE_STATE_COMMON;
         }
     }
 
@@ -1322,19 +1330,19 @@ private:
 
     PyrSlot ring_[kRing];
     PyrSlot adj_;
-    ComPtr<ID3D12Resource> meta_buf_, q_buf_, h_buf_, out_tiles_[kRing];
+    ComPtr<ID3D12Resource> meta_buf_, q_buf_, h_buf_, out_tiles_[kOutRing];
     D3D12_RESOURCE_STATES q_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     D3D12_RESOURCE_STATES h_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    D3D12_RESOURCE_STATES out_state_[kRing] = {
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATES out_state_[kOutRing] = {
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
     };
 
     bool has_prev_ = false;
     bool has_last_step_ = false;
     uint32_t cur_slot_ = 0;
+    uint32_t out_cur_slot_ = 0;
     uint32_t prev_slot_ = 0;
     uint32_t last_step_slot_ = 0;
     int recent_count_ = 0;
