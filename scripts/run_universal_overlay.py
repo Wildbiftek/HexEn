@@ -225,6 +225,7 @@ SOURCES = [
     NATIVE_DIR / "coop_alignment.hpp",
     NATIVE_DIR / "pipeline_panel.hpp",
     NATIVE_DIR / "dx12_hybrid.hpp",
+    NATIVE_DIR / "dx12_flow_steps.hpp",
     NATIVE_DIR / "slipstream.hpp",
     NATIVE_DIR / "dx12_queue_trace.hpp",
     NATIVE_DIR / "submission_window.hpp",

@@ -153,6 +153,7 @@ struct HybridStats {
     std::vector<std::array<double,3>> pack_wakes;
     uint64_t skipped_proxy_bytes=0;
     uint64_t dx12_grid_uploads=0, dx12_grid_reuses=0, dx12_host_grid_writes=0, identity_align_skips=0;
+    uint64_t dx12_inline_step_draws=0;
     std::string reason;
     AsyncVk::DirectStats vk_direct{};
     Json report() const {
@@ -285,6 +286,7 @@ struct HybridStats {
                 {"dx12_frames",dx12_frames},{"dx12_input_bytes",dx12_bytes},{"direct_inputs",direct_inputs},{"dx12_busy",dx12_pressure},{"frames", frames},
                 {"skipped_proxy_bytes",skipped_proxy_bytes},{"dx12_grid_uploads",dx12_grid_uploads},{"dx12_grid_reuses",dx12_grid_reuses},
                 {"dx12_host_grid_writes",dx12_host_grid_writes},{"identity_align_skips",identity_align_skips},
+                {"dx12_flow",{{"inline_step_draws",dx12_inline_step_draws}}},
                 {"submitted", submitted},
                 {"mapped", mapped},
                 {"skipped", skipped},
@@ -554,7 +556,7 @@ struct LiveHybrid {
         ComPtr<ID3D11VertexShader> vs;
         ComPtr<ID3D11PixelShader> ps;
     };
-    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr,bool draw_fit=false,bool resident_guide=false,bool sync_draw=false,bool linear_edit=false,ComPtr<ID3DBlob>* flow_cs=nullptr) {
+    static std::pair<ComPtr<ID3DBlob>,ComPtr<ID3DBlob>> bytecode(ComPtr<ID3DBlob>* cs=nullptr,ComPtr<ID3DBlob>* resolve=nullptr,ComPtr<ID3DBlob>* final_ps=nullptr,bool uma_proxy=false,bool compact_g2_only=false,bool area_proxy=false,bool wide_refine=false,ComPtr<ID3DBlob>* area_mid=nullptr,bool slip=false,ComPtr<ID3DBlob>* camera_ps=nullptr,bool cubic=false,ComPtr<ID3DBlob>* hold_cs=nullptr,bool draw_fit=false,bool resident_guide=false,bool sync_draw=false,bool linear_edit=false,ComPtr<ID3DBlob>* flow_cs=nullptr,ComPtr<ID3DBlob>* flow_catchup_cs=nullptr) {
         // Leave the CPU player usable on systems without the shader compiler.
         // Returned blobs keep their COM vtables in the compiler module.
         static HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -563,7 +565,7 @@ struct LiveHybrid {
         auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(dll, "D3DCompile"));
         if (!compile)
             throw std::runtime_error("No D3DCompile");
-        auto build = [&](const char* entry, const char* profile,bool projected=false,bool is_hold=false) {
+        auto build = [&](const char* entry, const char* profile,bool projected=false,bool is_hold=false,bool is_catchup=false) {
             const bool is_cs = profile[0]=='c';
             std::vector<D3D_SHADER_MACRO> defines;
             defines.push_back({"HEXEN_LIVE", "1"});
@@ -578,6 +580,7 @@ struct LiveHybrid {
                 defines.push_back({"HEXEN_ADAPT_INPUT", "1"});
             if (is_cs && !is_hold && compact_g2_only) defines.push_back({"HEXEN_COMPACT_G2_ONLY", "1"});
             if (area_proxy && !is_hold) defines.push_back({"HEXEN_AREA_PROXY", "1"});
+            if (is_catchup) defines.push_back({"HEXEN_FLOW_CATCHUP", "1"});
             // Keep projection branches and the larger register footprint off
             // the real reconstruction. Only the extra draw uses the field.
             const bool camera=camera_ps && (is_cs || projected || is_hold);
@@ -620,6 +623,7 @@ struct LiveHybrid {
         if (final_ps) *final_ps=build("psFinal","ps_5_0");
         if (resolve) *resolve=build("csResolve","cs_5_0");
         if (flow_cs) *flow_cs=build("csFlow","cs_5_0");
+        if (flow_catchup_cs) *flow_catchup_cs=build("csFlowCatchup","cs_5_0",false,false,true);
         return {v,p};
     }
     void compile_shaders() {
@@ -1939,20 +1943,26 @@ struct LiveHybrid {
             vk->render(f,guide.data.data(),edit.data.data(),grid_version);
         } else if(dx) {
             int slot=dx->pending;
+            const uint64_t cur_dx_seq = vk_capture_seq + 1u;
+            const int catchup_steps = (refine && dx->inline_gpu_flow_step && cur_dx_seq > vk_last_polled_seq)
+                ? int(std::min<uint64_t>(2u, cur_dx_seq - vk_last_polled_seq)) : 0;
             dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                        pose,match.accept,refine,
                        direct_dx12_pack?nullptr:edit.data.data(),
                        direct_dx12_pack?nullptr:guide.data.data(),
-                       false,nullptr,grid_version,split_x,split_mode);
+                       false,nullptr,grid_version,split_x,split_mode,
+                       nullptr,-1,0,nullptr,catchup_steps);
             stats.skipped_proxy_bytes = dx->skipped_proxy_bytes;
             stats.dx12_grid_uploads = dx->grid_uploads;
             stats.dx12_grid_reuses = dx->grid_reuses;
             stats.dx12_host_grid_writes = dx->host_grid_writes;
+            stats.dx12_inline_step_draws = dx->inline_step_draws;
             // Event is a hint only. poll() rechecks the completed fence.
             if(wake && wake_queue && FAILED(dx->proxy_fence(slot)->SetEventOnCompletion(dx->ring[slot].proxy,wake)))
                 wake_queue.Reset();
             ring[slot].stamp=sampled_at;
             ring[slot].lead=dx_lead;
+            ring[slot].capture_seq=++vk_capture_seq;
             ++stats.submitted;
             ++stats.dx12_frames;
         } else {

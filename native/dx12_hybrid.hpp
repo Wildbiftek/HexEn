@@ -3,6 +3,7 @@
 #include "submission_window.hpp"
 #include "slipstream.hpp"
 #include "foveated_nr.hpp"
+#include "dx12_flow_steps.hpp"
 // Native FP16 DX12 Hybrid renderer. The default imports owned crops.
 // In the timed 11on12 trial WGC and rendering share a single direct queue.
 struct Dx12Hybrid {
@@ -91,8 +92,11 @@ struct Dx12Hybrid {
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandQueue> compute;
     ComPtr<ID3D12Fence> proxy_done;
-    ComPtr<ID3D12RootSignature> compute_root, hold_root;
-    ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso, flow_pso;
+    ComPtr<ID3D12RootSignature> compute_root, hold_root, flow_catchup_root;
+    ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso, flow_pso, flow_catchup_pso;
+    std::unique_ptr<dx12_flow_steps::Engine> flow_steps;
+    bool inline_gpu_flow_step = false;
+    uint64_t inline_step_draws = 0;
     Resource hold_mask;
     Resource fovea_cb;
     BYTE* fovea_mapped = nullptr;
@@ -812,7 +816,7 @@ struct Dx12Hybrid {
             check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&final_pso)),"final draw PSO");
         }
     }
-    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve,bool async_queue,ID3DBlob *area_mid,bool high_proxy,ID3DBlob *flow_cs=nullptr) {
+    void compute_pipeline(ID3DBlob *cs,ID3DBlob *resolve,bool async_queue,ID3DBlob *area_mid,bool high_proxy,ID3DBlob *flow_cs=nullptr,ID3DBlob *flow_catchup_cs=nullptr) {
         if (async_queue) {
             if (!interop) throw std::runtime_error("Compute proxy requires direct WGC");
             create_queue(dev.Get(),compute,high_proxy,D3D12_COMMAND_LIST_TYPE_COMPUTE);
@@ -875,6 +879,35 @@ struct Dx12Hybrid {
             check(dev->CreateComputePipelineState(&p,IID_PPV_ARGS(&flow_pso)), "compute flow PSO");
             flow_pso->SetName(L"HexEn::ComputeFlowPSO");
         }
+        if (flow_catchup_cs && !resolve) {
+            D3D12_DESCRIPTOR_RANGE cr[2]{
+                {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5u, 0, 0, 0},
+                {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0, 0, 0},
+            };
+            D3D12_ROOT_PARAMETER cp[7]{};
+            for (UINT n = 0; n < 3; ++n) {
+                cp[n].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                cp[n].Constants = {n, 0, 8};
+            }
+            cp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            cp[3].DescriptorTable = {1, &cr[0]};
+            cp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            cp[4].DescriptorTable = {1, &cr[1]};
+            cp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            cp[5].Descriptor = {6u, 0};
+            cp[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            cp[6].Descriptor = {7u, 0};
+            D3D12_ROOT_SIGNATURE_DESC crs{7u, cp, 0, nullptr, kCsRootFlags};
+            ComPtr<ID3DBlob> cb, ce;
+            check(D3D12SerializeRootSignature(&crs, D3D_ROOT_SIGNATURE_VERSION_1, &cb, &ce), "flow catchup root");
+            check(dev->CreateRootSignature(0, cb->GetBufferPointer(), cb->GetBufferSize(),
+                                           IID_PPV_ARGS(&flow_catchup_root)), "flow catchup signature");
+            D3D12_COMPUTE_PIPELINE_STATE_DESC fp{};
+            fp.pRootSignature = flow_catchup_root.Get();
+            fp.CS = {flow_catchup_cs->GetBufferPointer(), flow_catchup_cs->GetBufferSize()};
+            check(dev->CreateComputePipelineState(&fp, IID_PPV_ARGS(&flow_catchup_pso)), "compute flow catchup PSO");
+            flow_catchup_pso->SetName(L"HexEn::ComputeFlowCatchupPSO");
+        }
     }
     void hold_pipeline(ID3DBlob* hold_cs) {
         D3D12_DESCRIPTOR_RANGE ranges[3]{
@@ -917,7 +950,7 @@ struct Dx12Hybrid {
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
                DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr,
                bool enable_uma_proxy=false, bool enable_grid_ring=false, bool enable_host_grid=false,
-               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false, ID3DBlob* flow_cs=nullptr)
+               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false, ID3DBlob* flow_cs=nullptr, ID3DBlob* flow_catchup_cs=nullptr)
         : uma_proxy(enable_uma_proxy), grid_ring(enable_grid_ring || enable_host_grid), host_grid(enable_host_grid),
           discard_targets(enable_discard), area_proxy(area_mid_cs != nullptr),
           fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
@@ -990,7 +1023,7 @@ struct Dx12Hybrid {
         pipeline(vs, ps, final_ps, camera_ps);
         if (resolve && !cs) throw std::runtime_error("Missing compute proxy");
         if (high_proxy && !cs) throw std::runtime_error("Proxy priority requires a compute queue");
-        if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs, high_proxy, flow_cs);
+        if (proxy_cs) compute_pipeline(proxy_cs, resolve, cs != nullptr, area_mid_cs, high_proxy, flow_cs, flow_catchup_cs);
         if (camera && hold_cs) hold_pipeline(hold_cs);
         si = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const UINT base_slots = slots * (resolve ? 18u : proxy_cs ? 17u : 15u) + UINT(resolve ? 5u : 0u);
@@ -1216,11 +1249,23 @@ struct Dx12Hybrid {
             CloseHandle(event);
         }
     }
+    void enable_inline_flow_steps() {
+        if (resident_guide || resolve_pso || !flow_catchup_pso || grid2_w < 64u || grid2_h < 64u) return;
+        if (!flow_steps) {
+            flow_steps = std::make_unique<dx12_flow_steps::Engine>();
+            flow_steps->init(dev.Get(), grid2_w, grid2_h);
+            ID3D12Resource* ctexs[slots]{};
+            for (UINT i = 0; i < slots; ++i) ctexs[i] = ring[i].compact.Get();
+            flow_steps->register_compact_srvs(ctexs, slots, kGridFmt);
+        }
+        inline_gpu_flow_step = true;
+    }
     void invalidate_grids() {
         for (auto &s : ring) { s.grid_version = 0; s.pair = -1; }
         for (auto &p : pairs) { p.version = 0; p.uploaded = false; p.direct_packed = false; }
         active_pair = -1;
         if (slip) { slip->last_real_slot = -1; slip->prev_real_slot = -1; }
+        if (flow_steps) flow_steps->reset_history();
     }
     // One outstanding registration per renderer. A stale signal is only
     // a hint. The capture thread checks the actual value again before use.
@@ -2028,7 +2073,7 @@ struct Dx12Hybrid {
                 ID3D12Resource* borrowed=nullptr, uint64_t grid_version=0,
                 int split_x=0, int split_mode=0, EditGate* gate=nullptr,
                 int explicit_slot = -1, uint64_t expected_proxy_serial = 0,
-                ID3D12Resource* offscreen_rt = nullptr) {
+                ID3D12Resource* offscreen_rt = nullptr, int catchup_steps = 0) {
         const int slot_i = (explicit_slot >= 0) ? explicit_slot : pending;
         if (slot_i < 0 || slot_i >= int(slots))
             throw std::runtime_error("DX12 missing source");
@@ -2133,8 +2178,11 @@ struct Dx12Hybrid {
         bool direct_area_read = false;
         auto execute = [&] {
             if (direct_area_read) {
+                const auto cmp_read = (inline_gpu_flow_step || flow_pso)
+                    ? D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | read)
+                    : read;
                 D3D12_RESOURCE_BARRIER db[2]{
-                    tr_bar(s.compact.Get(), read, D3D12_RESOURCE_STATE_COMMON),
+                    tr_bar(s.compact.Get(), cmp_read, D3D12_RESOURCE_STATE_COMMON),
                     tr_bar(s.current_input ? s.current_input : s.compact.Get(), read, D3D12_RESOURCE_STATE_COMMON),
                 };
                 cmd->ResourceBarrier(s.current_input ? 2u : 1u, db);
@@ -2165,7 +2213,12 @@ struct Dx12Hybrid {
         } else if (!split_proxy || proxy_only) {
             if (trace) trace->mark(cmd,i,0);
             if (area_proxy) {
-                dispatch_area_proxy(cmd, i, params, pose, proxy_only ? D3D12_RESOURCE_STATE_COMMON : read);
+                const auto cmp_dst = proxy_only
+                    ? D3D12_RESOURCE_STATE_COMMON
+                    : ((inline_gpu_flow_step || flow_pso)
+                        ? D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | read)
+                        : read);
+                dispatch_area_proxy(cmd, i, params, pose, cmp_dst);
                 if (!proxy_only) {
                     direct_area_read = true;
                     if (s.current_input)
@@ -2242,26 +2295,57 @@ struct Dx12Hybrid {
             ++grid_reuses;
         }
         const auto outputState=blit ? D3D12_RESOURCE_STATE_COPY_DEST : rt;
+        // DX12 Catch-Up: Inline GPU short-step right inside s.list (0 extra ExecuteCommandLists,
+        // 0 extra fences, 0 delay to Node-1 proxy compute!).
+        if (!blit && work == Work::Full && inline_gpu_flow_step && flow_steps && flow_steps->ready()) {
+            if (draw_timers) draw_timers->mark_step_begin(cmd, i);
+            const auto rec = flow_steps->record(cmd, i, compact_g2_only ? 0u : grid1_h);
+            if (draw_timers) draw_timers->mark_step_end(cmd, i);
+            if (rec.produced_step) ++inline_step_draws;
+            ID3D12DescriptorHeap* heaps[] = {srv.Get()};
+            cmd->SetDescriptorHeaps(1, heaps);
+            if (!refine || !flow_pso) {
+                cmd->SetGraphicsRootSignature(root.Get());
+                cmd->SetPipelineState(output_pso.Get());
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
+        }
         bool cs_flow_ran = false;
         const bool want_flow_rb = eval_flow_readback && pending_flow_readback_seq != 0u && s.flow_readback != nullptr;
         if (refine && flow_pso) {
             // Compute flow directly on Direct queue: avoids a full TBDR render pass + ROP resolve!
             barrier(s, s.flow.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            cmd->SetComputeRootSignature(compute_root.Get());
-            cmd->SetPipelineState(flow_pso.Get());
+            const bool use_catchup = inline_gpu_flow_step && flow_catchup_pso && flow_steps &&
+                                     flow_steps->ready() && catchup_steps > 0 && flow_steps->recent_step_count() > 0;
             auto fp = params;
             auto fa = pose;
             fa.cx = s.origin_x; fa.cy = s.origin_y;
             fp.out_width = int(flow_w); fp.out_height = int(flow_h); fp.action = 2;
-            cmd->SetComputeRoot32BitConstants(0, 8, &fp, 0);
-            cmd->SetComputeRoot32BitConstants(1, 8, &fa, 0);
-            cmd->SetComputeRoot32BitConstants(2, 8, &gv, 0);
+            auto gv_flow = gv;
             auto base_gpu = srv->GetGPUDescriptorHandleForHeapStart();
             auto srv_h = base_gpu; srv_h.ptr += si * (15u * i + 5u);
             auto uav_h = base_gpu; uav_h.ptr += si * (flow_uav_base + i);
-            cmd->SetComputeRootDescriptorTable(3, srv_h);
-            cmd->SetComputeRootDescriptorTable(4, uav_h);
-            cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
+            if (use_catchup) {
+                gv_flow.pad1 = std::min(catchup_steps, std::min(2, flow_steps->recent_step_count()));
+                cmd->SetComputeRootSignature(flow_catchup_root.Get());
+                cmd->SetPipelineState(flow_catchup_pso.Get());
+                cmd->SetComputeRoot32BitConstants(0, 8, &fp, 0);
+                cmd->SetComputeRoot32BitConstants(1, 8, &fa, 0);
+                cmd->SetComputeRoot32BitConstants(2, 8, &gv_flow, 0);
+                cmd->SetComputeRootDescriptorTable(3, srv_h);
+                cmd->SetComputeRootDescriptorTable(4, uav_h);
+                cmd->SetComputeRootShaderResourceView(5, flow_steps->tile_buffer(flow_steps->recent_step_slot(0))->GetGPUVirtualAddress());
+                cmd->SetComputeRootShaderResourceView(6, flow_steps->tile_buffer(flow_steps->recent_step_slot(1))->GetGPUVirtualAddress());
+            } else {
+                cmd->SetComputeRootSignature(compute_root.Get());
+                cmd->SetPipelineState(flow_pso.Get());
+                cmd->SetComputeRoot32BitConstants(0, 8, &fp, 0);
+                cmd->SetComputeRoot32BitConstants(1, 8, &fa, 0);
+                cmd->SetComputeRoot32BitConstants(2, 8, &gv_flow, 0);
+                cmd->SetComputeRootDescriptorTable(3, srv_h);
+                cmd->SetComputeRootDescriptorTable(4, uav_h);
+                cmd->SetComputeRootConstantBufferView(area_proxy ? 7u : 5u, fovea_cb->GetGPUVirtualAddress());
+            }
             if (draw_timers) draw_timers->mark_flow_begin(cmd, i);
             cmd->Dispatch((flow_w + 7u) / 8u, (flow_h + 7u) / 8u, 1);
             if (draw_timers) draw_timers->mark_flow_end(cmd, i);

@@ -1215,6 +1215,135 @@ void csFlow(uint3 id:SV_DispatchThreadID) {
     if (any(id.xy>=uint2(outputSize))) return;
     compactOutput[id.xy]=refineMotion(int2(id.xy));
 }
+#ifdef HEXEN_FLOW_CATCHUP
+ByteAddressBuffer stepTiles0 : register(t6);
+ByteAddressBuffer stepTiles1 : register(t7);
+int signExt8Step(uint v) {
+    int s = int(v & 0xFFu);
+    return (s >= 128) ? (s - 256) : s;
+}
+[numthreads(8,8,1)]
+void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
+    int2 tile = int2(id.xy);
+    if (any(tile >= outputSize)) return;
+    int2 center = min(tile * 16 + 8, grid2 - 7);
+    int2 prior = int2(round(displacement));
+    int yOff = (viewPad.x & 1) ? 0 : grid1.y;
+
+    float3 nowP[9];
+    int2 samplePos[9];
+    [unroll] for (int j = 0; j < 9; ++j) {
+        int2 p = clamp(center + int2(j % 3 - 1, j / 3 - 1) * 6, 0, grid2 - 1);
+        samplePos[j] = p;
+        nowP[j] = currentProxy.Load(int3(p + int2(0, yOff), 0)).rgb;
+    }
+
+    float best = 1e5, runner = 1e5, initial = 0;
+    int2 chosen = 0;
+#ifdef HEXEN_WIDE_REFINE
+    const int kCount = 289;
+    const int kSpan = 17;
+    const int kHalf = 8;
+    const int kZeroIdx = 144;
+#else
+    const int kCount = 81;
+    const int kSpan = 9;
+    const int kHalf = 4;
+    const int kZeroIdx = 40;
+#endif
+
+    [loop] for (int i = -1; i < kCount; ++i) {
+        if (i == kZeroIdx) continue;
+        int2 d = (i < 0) ? int2(0, 0) : int2(i % kSpan - kHalf, i / kSpan - kHalf);
+        float cost = 0;
+        [unroll] for (int j = 0; j < 9; ++j) {
+            int2 gp = samplePos[j] - prior - d;
+            float4 ref = (all(gp >= 0) && all(gp < grid2)) ? guides.Load(int3(gp, 0)) : float4(0, 0, 0, 0);
+            float err = dot(abs(nowP[j] - ref.rgb), float3(1, 1, 1));
+            cost += ref.a > .5 ? min(.25, err) : .25;
+        }
+        if (i < 0) {
+            initial = cost;
+            if (cost < .05) {
+                compactOutput[tile] = float4(0, 0, 0, 0);
+                return;
+            }
+        }
+        cost += .012 * dot(abs(float2(d)), float2(1, 1));
+        if (cost < best) { runner = best; best = cost; chosen = d; }
+        else runner = min(runner, cost);
+    }
+
+    int stepCount = clamp(viewPad.y, 0, 2);
+    if (stepCount > 0) {
+        int stepCols = (grid2.x + 7) / 8;
+        int stepRows = (grid2.y + 7) / 8;
+        int2 pos = center;
+        bool stepOk = true;
+
+        int2 subBase = clamp(tile * 2, int2(0, 0), int2(stepCols - 1, stepRows - 1));
+        uint bestP0 = 0u;
+        uint bestC0 = 0xFFFFFFFFu;
+        [unroll] for (int sy = 0; sy < 2; ++sy) {
+            int ry = min(subBase.y + sy, stepRows - 1);
+            [unroll] for (int sx = 0; sx < 2; ++sx) {
+                int rx = min(subBase.x + sx, stepCols - 1);
+                uint p = stepTiles0.Load(uint(ry * stepCols + rx) * 4u);
+                if (((p >> 16u) & 1u) != 0u) {
+                    uint c = (p >> 17u) & 0x7FFFu;
+                    if (c < bestC0) { bestC0 = c; bestP0 = p; }
+                }
+            }
+        }
+        if (bestC0 == 0xFFFFFFFFu) {
+            stepOk = false;
+        } else {
+            int2 v0 = int2(signExt8Step(bestP0), signExt8Step(bestP0 >> 8u));
+            pos -= v0;
+            if (any(pos < 0) || any(pos >= grid2)) stepOk = false;
+        }
+
+        if (stepOk && stepCount == 2) {
+            int2 st1 = clamp(pos / 8, int2(0, 0), int2(stepCols - 1, stepRows - 1));
+            uint p1 = stepTiles1.Load(uint(st1.y * stepCols + st1.x) * 4u);
+            if (((p1 >> 16u) & 1u) == 0u) {
+                stepOk = false;
+            } else {
+                int2 v1 = int2(signExt8Step(p1), signExt8Step(p1 >> 8u));
+                pos -= v1;
+                if (any(pos < 0) || any(pos >= grid2)) stepOk = false;
+            }
+        }
+
+        int2 stepDelta = center - pos;
+        const int cRad = 2;
+        const int minMag = max(0, kHalf - cRad);
+        if (stepOk && (abs(stepDelta.x) > minMag || abs(stepDelta.y) > minMag)) {
+            [loop] for (uint k = 0u; k < 25u; ++k) {
+                int2 d2 = int2(int(k % 5u) - 2, int(k / 5u) - 2);
+                int2 d = stepDelta + d2;
+                if (abs(d.x) <= kHalf && abs(d.y) <= kHalf) continue;
+                float cost = 0;
+                [unroll] for (int j = 0; j < 9; ++j) {
+                    int2 gp = samplePos[j] - prior - d;
+                    float4 ref = (all(gp >= 0) && all(gp < grid2)) ? guides.Load(int3(gp, 0)) : float4(0, 0, 0, 0);
+                    float err = dot(abs(nowP[j] - ref.rgb), float3(1, 1, 1));
+                    cost += ref.a > .5 ? min(.25, err) : .25;
+                }
+                cost += .012 * dot(abs(float2(d2)), float2(1, 1));
+                if (cost < best) { runner = best; best = cost; chosen = d; }
+                else runner = min(runner, cost);
+            }
+        }
+    }
+
+    if (best >= .77 * initial || best > .82 || runner - best < .020) {
+        compactOutput[tile] = float4(0, 0, 0, 0);
+    } else {
+        compactOutput[tile] = float4(float2(prior + chosen) - displacement, 0, 0);
+    }
+}
+#endif
 #endif
 #endif
 #endif

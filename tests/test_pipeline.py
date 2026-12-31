@@ -1283,6 +1283,22 @@ class PipelineTests(unittest.TestCase):
         for p in vk_arms:
             self.assertNotIn("--no-framewarp", p["cmd"])
 
+    def test_dx12_inline_step_check(self):
+        if os.name != "nt":
+            self.skipTest("Adreno DX12 inline HLSL short-step parity test")
+        from scripts.run_universal_overlay import COMPILER
+        if not COMPILER.is_file() or not COMPILER.name.startswith("aarch64"):
+            self.skipTest("requires ARM64 Windows toolchain")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "dx12_inline_step_check.exe"
+            subprocess.run([
+                COMPILER, "-std=c++17", "-O2", "-static",
+                "-march=armv8.6-a+fp16+dotprod+i8mm",
+                "-Inative", "tests/dx12_inline_step_check.cpp", "-o", exe,
+                "-ld3d11", "-ld3d12", "-ldxgi", "-ld3dcompiler", "-lole32", "-luuid",
+            ], cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
+            subprocess.run([exe], cwd=folder, check=True, timeout=60)
+
     def test_run_universal_overlay_vulkan_and_r30_flags(self):
         import sys
         from unittest import mock
