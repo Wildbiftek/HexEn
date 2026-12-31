@@ -14932,10 +14932,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                          st.active_rate()==hexen::Rate::Full))
                         pipe.host_rate.reset();
                     if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || (prev_src_sig.empty() && !gpu_frame)) {
+                        const bool allow_async_1x_fov = st.async_1x_foveate.load(std::memory_order_relaxed);
                         if (hex.is_unified && (engine.foveated_preset>=0 ||
-                                               (cur_cfg_key.foveation.enabled && (sync_now || foveated::first_only(cur_cfg_key.foveation.pair))))) {
+                                               (cur_cfg_key.foveation.enabled && (sync_now || allow_async_1x_fov || foveated::first_only(cur_cfg_key.foveation.pair))))) {
                             pipe.flush();
-                            engine.set_foveation(active_preset_cur,sync_now,passes,cur_cfg_key.foveation);
+                            engine.set_foveation(active_preset_cur,sync_now,passes,cur_cfg_key.foveation,allow_async_1x_fov);
                             last_sync_out_gidx=-1;
                         }
                         std::lock_guard<std::mutex> lock(st.lock);
