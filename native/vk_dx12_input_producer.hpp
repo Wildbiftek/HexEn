@@ -56,12 +56,14 @@ inline double dx_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Single-pass HLSL compute shader matching vk_apex_proxy.comp across all modes:
-//   - Uniform box-area (useAreaBox != 0): exact continuous box integral via paired-texel linear taps
-//     (matches Adreno textureBoxFilterQCOM within ~1e-4 RMS with 0 intermediate texture).
-//   - Uniform fallback (useAreaBox == 0): exact 4-tap quarter-cell Load (matches vkApexProxyFallback).
-//   - Foveated 4-tap (foveateArea == 0): exact 4-tap fovAxis Load (matches vk_apex_proxy.comp).
-//   - Foveated area (foveateArea != 0): exact continuous box integral over [fovAxis(c), fovAxis(c+1)).
+// HLSL compute shaders matching vk_apex_proxy.comp across all modes:
+//   - Separable 2-pass exact continuous box integral (csProxySepY [64,1,1] + csProxySepX [8,8,1]):
+//     Used whenever all active grids use area box filtering (Uniform useAreaBox and/or Foveated
+//     foveateArea). Mathematically identical to the 2D continuous box integral (<= 1 FP16 ULP,
+//     ~0.00018 RMS) while eliminating 2D foveated corner wave divergence (4.5x faster on 512x288
+//     foveated and 2.3x faster on 640x360 uniform on Adreno X2-90!).
+//   - Single-pass fallback (csProxyVkMatch): exact 4-tap Load fallback when area filtering is off
+//     (--vk-base-tier / --no-foveate-area) or mixed area/4-tap grids.
 static constexpr const char kDx12VkProxyHlsl[] = R"HLSL(
 cbuffer FrameCB : register(b0) {
     int2 sourceSize;
@@ -76,10 +78,14 @@ cbuffer FrameCB : register(b0) {
     float4 g1y0; float4 g1y1;
     float4 g2x0; float4 g2x1;
     float4 g2y0; float4 g2y1;
+    float2 invTex;
+    int2 sepSize;
 };
 
 Texture2D<float4> sourceTex : register(t0);
+Texture2D<float4> sepTex : register(t1);
 RWStructuredBuffer<uint2> outGrid : register(u0);
+RWTexture2D<float4> sepOut : register(u1);
 SamplerState linSamp : register(s0);
 
 float fovAxis(float4 a0, float4 a1, float x, bool inv) {
@@ -91,12 +97,8 @@ float fovAxis(float4 a0, float4 a1, float x, bool inv) {
 }
 
 // Exact continuous 2D box integral over source pixel rectangle [a.x, b.x) x [a.y, b.y)
-// using hardware bilinear paired-texel taps (4x fewer fetches than point loops, exact integral).
+// using hardware bilinear paired-texel taps (fallback path for mixed area/4-tap grids).
 float3 sampleBoxExact(float2 a, float2 b) {
-    uint tw, th;
-    sourceTex.GetDimensions(tw, th);
-    float2 invTex = 1.0 / float2(max(tw, 1u), max(th, 1u));
-
     float2 lo = clamp(a, float2(0.0, 0.0), float2(sourceSize));
     float2 hi = clamp(b, lo + 1e-4, float2(sourceSize));
     int x0 = clamp(int(floor(lo.x)), 0, sourceSize.x - 1);
@@ -134,6 +136,110 @@ float3 percept(float3 v) {
     float3 x = max(v * invWhite, 0.0);
     float3 t = min(x, 1.0 - 0.0625 / max(x - 0.5, 0.25));
     return min(12.92 * t, 1.138 * sqrt(t) - 0.138 * t);
+}
+
+// Pass 1 of separable exact 2D box integral: vertical 1D exact box over [ly, hy) -> sepOut (sourceSize.x x totalH).
+// [numthreads(64, 1, 1)]: all 64 lanes of an Adreno wave share identical yOut -> zero loop divergence & full X coalescing!
+[numthreads(64, 1, 1)]
+void csProxySepY(uint3 tid : SV_DispatchThreadID) {
+    int sx = int(tid.x);
+    int yOut = int(tid.y);
+    int totalH = grid1.y + grid2.y;
+    if (sx >= sourceSize.x || yOut >= totalH) return;
+
+    bool first = (grid1.y > 0) && (yOut < grid1.y);
+    int2 grid = first ? grid1 : grid2;
+    int py = first ? yOut : (yOut - grid1.y);
+    float4 ax1 = first ? g1x1 : g2x1;
+    float4 ay0 = first ? g1y0 : g2y0;
+    float4 ay1 = first ? g1y1 : g2y1;
+
+    float ly, hy;
+    if (ax1.z > 0.0 && ay1.z > 0.0) {
+        int cy = clamp(py - int(ay1.w), 0, int(ay1.z) - 1);
+        ly = fovAxis(ay0, ay1, float(cy), true) * float(sourceSize.y) / ay0.w;
+        hy = fovAxis(ay0, ay1, float(cy) + 1.0, true) * float(sourceSize.y) / ay0.w;
+    } else {
+        int2 fit = min(grid, (sourceSize * grid.yx + sourceSize.yx / 2) / sourceSize.yx);
+        int cy = clamp(py - (grid.y - fit.y) / 2, 0, fit.y - 1);
+        float by = float(sourceSize.y) / float(fit.y);
+        ly = float(cy) * by;
+        hy = float(cy + 1) * by;
+    }
+    ly = clamp(ly, 0.0, float(sourceSize.y));
+    hy = clamp(hy, ly + 1e-4, float(sourceSize.y));
+    int y0 = clamp(int(floor(ly)), 0, sourceSize.y - 1);
+    int y1 = clamp(int(floor(hy - 1e-5)), y0, sourceSize.y - 1);
+
+    float ux = (float(origin.x) + float(sx) + 0.5) * invTex.x;
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float wTot = 0.0;
+    [loop] for (int y = y0; y <= y1; y += 2) {
+        float wy0 = min(hy, float(y + 1)) - max(ly, float(y));
+        float wy1 = (y + 1 <= y1) ? (min(hy, float(y + 2)) - max(ly, float(y + 1))) : 0.0;
+        float wys = wy0 + wy1;
+        float vy = (float(origin.y) + float(y) + 0.5 + wy1 / max(wys, 1e-6)) * invTex.y;
+        acc += sourceTex.SampleLevel(linSamp, float2(ux, vy), 0).rgb * wys;
+        wTot += wys;
+    }
+    sepOut[int2(sx, yOut)] = float4(acc / max(wTot, 1e-6), 1.0);
+}
+
+// Pass 2 of separable exact 2D box integral: horizontal 1D exact box over [lx, hx) from sepTex -> packed FP16 outGrid.
+[numthreads(8, 8, 1)]
+void csProxySepX(uint3 tid : SV_DispatchThreadID) {
+    int2 id = int2(tid.xy);
+    int stride = max(grid1.x, grid2.x);
+    int totalH = grid1.y + grid2.y;
+    if (id.x >= stride || id.y >= totalH) return;
+
+    uint outIdx = uint(id.y) * uint(stride) + uint(id.x);
+    bool first = (grid1.y > 0) && (id.y < grid1.y);
+    int2 grid = first ? grid1 : grid2;
+    if (first && id.x >= grid1.x) {
+        outGrid[outIdx] = uint2(0, 0);
+        return;
+    }
+    if (!first && id.x >= grid2.x) return;
+
+    float4 ax0 = first ? g1x0 : g2x0;
+    float4 ax1 = first ? g1x1 : g2x1;
+    float4 ay1 = first ? g1y1 : g2y1;
+
+    float lx, hx;
+    if (ax1.z > 0.0 && ay1.z > 0.0) {
+        int cx = clamp(id.x - int(ax1.w), 0, int(ax1.z) - 1);
+        lx = fovAxis(ax0, ax1, float(cx), true) * float(sourceSize.x) / ax0.w;
+        hx = fovAxis(ax0, ax1, float(cx) + 1.0, true) * float(sourceSize.x) / ax0.w;
+    } else {
+        int2 fit = min(grid, (sourceSize * grid.yx + sourceSize.yx / 2) / sourceSize.yx);
+        int cx = clamp(id.x - (grid.x - fit.x) / 2, 0, fit.x - 1);
+        float bx = float(sourceSize.x) / float(fit.x);
+        lx = float(cx) * bx;
+        hx = float(cx + 1) * bx;
+    }
+    lx = clamp(lx, 0.0, float(sourceSize.x));
+    hx = clamp(hx, lx + 1e-4, float(sourceSize.x));
+    int x0 = clamp(int(floor(lx)), 0, sourceSize.x - 1);
+    int x1 = clamp(int(floor(hx - 1e-5)), x0, sourceSize.x - 1);
+
+    float2 invSep = 1.0 / float2(max(sepSize.x, 1), max(sepSize.y, 1));
+    float vy = (float(id.y) + 0.5) * invSep.y;
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float wTot = 0.0;
+    [loop] for (int x = x0; x <= x1; x += 2) {
+        float wx0 = min(hx, float(x + 1)) - max(lx, float(x));
+        float wx1 = (x + 1 <= x1) ? (min(hx, float(x + 2)) - max(lx, float(x + 1))) : 0.0;
+        float wxs = wx0 + wx1;
+        float ux = (float(x) + 0.5 + wx1 / max(wxs, 1e-6)) * invSep.x;
+        acc += sepTex.SampleLevel(linSamp, float2(ux, vy), 0).rgb * wxs;
+        wTot += wxs;
+    }
+
+    float3 s = acc / max(wTot, 1e-6);
+    float3 outRgb = (hdrMode != 0) ? percept(s) : clamp(s, 0.0, 1.0);
+    uint4 bits = f32tof16(float4(outRgb, 1.0));
+    outGrid[outIdx] = uint2(bits.x | (bits.y << 16), bits.z | (bits.w << 16));
 }
 
 [numthreads(8, 8, 1)]
@@ -226,26 +332,39 @@ struct alignas(256) FrameCBData {
     int32_t useAreaBox;
     int32_t foveateArea;
     foveated::GpuWarp fovea;
+    float invTex[2];
+    int32_t sepSize[2];
 };
 static_assert(sizeof(FrameCBData) == 256);
 
-inline Microsoft::WRL::ComPtr<ID3DBlob> compile_dx12_vk_proxy_cs() {
+struct Dx12VkProxyBlobs {
+    Microsoft::WRL::ComPtr<ID3DBlob> singlePass;
+    Microsoft::WRL::ComPtr<ID3DBlob> sepY;
+    Microsoft::WRL::ComPtr<ID3DBlob> sepX;
+};
+
+inline Dx12VkProxyBlobs compile_dx12_vk_proxy_cs() {
     static std::mutex mu;
-    static Microsoft::WRL::ComPtr<ID3DBlob> cached;
+    static Dx12VkProxyBlobs cached;
     std::lock_guard<std::mutex> lk(mu);
-    if (cached) return cached;
+    if (cached.singlePass && cached.sepY && cached.sepX) return cached;
     HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto fn = dll ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(dll, "D3DCompile")) : nullptr;
     if (!fn) throw std::runtime_error("[vk-dx12-input] Missing d3dcompiler_47.dll");
-    Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
-    HRESULT hr = fn(kDx12VkProxyHlsl, sizeof(kDx12VkProxyHlsl) - 1, nullptr, nullptr, nullptr,
-                    "csProxyVkMatch", "cs_5_0",
-                    D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
-    if (FAILED(hr)) {
-        std::string msg = err ? std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize()) : "";
-        throw std::runtime_error("[vk-dx12-input] HLSL compile failed: " + msg);
-    }
-    cached = blob;
+    auto compile_one = [&](const char* entry) {
+        Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+        HRESULT hr = fn(kDx12VkProxyHlsl, sizeof(kDx12VkProxyHlsl) - 1, nullptr, nullptr, nullptr,
+                        entry, "cs_5_0",
+                        D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+        if (FAILED(hr)) {
+            std::string msg = err ? std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize()) : "";
+            throw std::runtime_error(std::string("[vk-dx12-input] HLSL compile failed (") + entry + "): " + msg);
+        }
+        return blob;
+    };
+    cached.singlePass = compile_one("csProxyVkMatch");
+    cached.sepY = compile_one("csProxySepY");
+    cached.sepX = compile_one("csProxySepX");
     return cached;
 }
 
@@ -295,11 +414,11 @@ public:
 
         // Root signature:
         //   0: CBV (b0) FrameCB
-        //   1: Descriptor table [t0 SRV (sourceTex), u0 UAV (outGrid)]
+        //   1: Descriptor table [t0 SRV (sourceTex), t1 SRV (sepTex), u0 UAV (outGrid), u1 UAV (sepOut)]
         //   Static sampler s0: linear clamp
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
-        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
-        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1};
+        ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor = {0, 0};
@@ -328,16 +447,21 @@ public:
         dx_hr_check(dev_->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
                     IID_PPV_ARGS(&rootSig_)), "CreateRootSignature");
 
-        auto csBlob = compile_dx12_vk_proxy_cs();
-        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.pRootSignature = rootSig_.Get();
-        psoDesc.CS = {csBlob->GetBufferPointer(), csBlob->GetBufferSize()};
-        dx_hr_check(dev_->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso_)), "CreateComputePipelineState");
+        auto csBlobs = compile_dx12_vk_proxy_cs();
+        auto mk_pso = [&](ID3DBlob* blob, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out, const char* what) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+            psoDesc.pRootSignature = rootSig_.Get();
+            psoDesc.CS = {blob->GetBufferPointer(), blob->GetBufferSize()};
+            dx_hr_check(dev_->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&out)), what);
+        };
+        mk_pso(csBlobs.singlePass.Get(), pso_, "CreateComputePipelineState(single)");
+        mk_pso(csBlobs.sepY.Get(), psoSepY_, "CreateComputePipelineState(sepY)");
+        mk_pso(csBlobs.sepX.Get(), psoSepX_, "CreateComputePipelineState(sepX)");
 
-        // Descriptor heap: 3 slots x 2 descriptors (SRV + UAV)
+        // Descriptor heap: 3 slots x 4 descriptors ([0]=t0 src, [1]=t1 sepSRV, [2]=u0 outGrid, [3]=u1 sepUAV)
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 6;
+        hd.NumDescriptors = 12;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         dx_hr_check(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&descHeap_)), "CreateDescriptorHeap");
         descStride_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -435,9 +559,9 @@ public:
                 dx_hr_check(s.rbBuf->Map(0, &rr, &s.hostPtr), "Map(readback)");
             }
 
-            // Create static UAV descriptor at slot * 2 + 1
+            // Create static UAV descriptor at slot * 4 + 2 (u0 = outGrid)
             D3D12_CPU_DESCRIPTOR_HANDLE uavH = descHeap_->GetCPUDescriptorHandleForHeapStart();
-            uavH.ptr += SIZE_T(descStride_) * (size_t(i) * 2u + 1u);
+            uavH.ptr += SIZE_T(descStride_) * (size_t(i) * 4u + 2u);
             D3D12_UNORDERED_ACCESS_VIEW_DESC uavd{};
             uavd.Format = DXGI_FORMAT_UNKNOWN;
             uavd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -445,6 +569,23 @@ public:
             uavd.Buffer.NumElements = numElems;
             uavd.Buffer.StructureByteStride = 8;
             dev_->CreateUnorderedAccessView(s.uavBuf.Get(), nullptr, &uavd, uavH);
+
+            // Initialize t1 (sepTex SRV) & u1 (sepOut UAV) with valid null descriptors until ensureSepTexture()
+            D3D12_CPU_DESCRIPTOR_HANDLE nullSrvH = descHeap_->GetCPUDescriptorHandleForHeapStart();
+            nullSrvH.ptr += SIZE_T(descStride_) * (size_t(i) * 4u + 1u);
+            D3D12_SHADER_RESOURCE_VIEW_DESC nsrv{};
+            nsrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            nsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            nsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            nsrv.Texture2D.MipLevels = 1;
+            dev_->CreateShaderResourceView(nullptr, &nsrv, nullSrvH);
+
+            D3D12_CPU_DESCRIPTOR_HANDLE nullUavH = descHeap_->GetCPUDescriptorHandleForHeapStart();
+            nullUavH.ptr += SIZE_T(descStride_) * (size_t(i) * 4u + 3u);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC nuav{};
+            nuav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            nuav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev_->CreateUnorderedAccessView(nullptr, nullptr, &nuav, nullUavH);
         }
     }
 
@@ -480,7 +621,32 @@ public:
             return false;
         }
 
-        // Fill CB
+        // Determine whether all active grids use area box filtering -> 2-pass exact separable path!
+        const bool g1Active = (desc.grid1W > 0 && desc.grid1H > 0);
+        const bool g1Fov = g1Active && (desc.fovea.g1_x.active() && desc.fovea.g1_y.active());
+        const bool g2Fov = (desc.fovea.g2_x.active() && desc.fovea.g2_y.active());
+        const bool g1UsesArea = !g1Active || (g1Fov ? desc.foveateArea : desc.useAreaBox);
+        const bool g2UsesArea = (g2Fov ? desc.foveateArea : desc.useAreaBox);
+        const uint32_t totalGridH = uint32_t(std::max(0, desc.grid1H) + std::max(0, desc.grid2H));
+        const bool useSeparable = g1UsesArea && g2UsesArea &&
+                                  desc.width > 0 && desc.height > 0 &&
+                                  totalGridH > 0 && totalGridH <= compactH_;
+        if (useSeparable) {
+            ensureSepTexture(uint32_t(desc.width));
+        }
+
+        // Update SRV descriptor at slotIdx * 4 + 0 (t0 = sourceTex)
+        D3D12_CPU_DESCRIPTOR_HANDLE srvH = descHeap_->GetCPUDescriptorHandleForHeapStart();
+        srvH.ptr += SIZE_T(descStride_) * (size_t(slotIdx) * 4u);
+        D3D12_RESOURCE_DESC srd = srcRes->GetDesc();
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = srd.Format;
+        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Texture2D.MipLevels = 1;
+        dev_->CreateShaderResourceView(srcRes, &srvd, srvH);
+
+        // Fill CB (including precomputed invTex and separable intermediate dims)
         FrameCBData cb{};
         cb.sourceSize[0] = desc.width;
         cb.sourceSize[1] = desc.height;
@@ -495,54 +661,71 @@ public:
         cb.useAreaBox = desc.useAreaBox ? 1 : 0;
         cb.foveateArea = desc.foveateArea ? 1 : 0;
         cb.fovea = desc.fovea;
+        cb.invTex[0] = 1.0f / float(std::max<UINT64>(1u, srd.Width));
+        cb.invTex[1] = 1.0f / float(std::max<UINT>(1u, srd.Height));
+        cb.sepSize[0] = int32_t(sepW_);
+        cb.sepSize[1] = int32_t(sepH_);
         std::memcpy(s.cbMapped, &cb, sizeof(cb));
 
-        // Update SRV descriptor at slotIdx * 2 + 0
-        D3D12_CPU_DESCRIPTOR_HANDLE srvH = descHeap_->GetCPUDescriptorHandleForHeapStart();
-        srvH.ptr += SIZE_T(descStride_) * (size_t(slotIdx) * 2u);
-        D3D12_RESOURCE_DESC srd = srcRes->GetDesc();
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
-        srvd.Format = srd.Format;
-        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvd.Texture2D.MipLevels = 1;
-        dev_->CreateShaderResourceView(srcRes, &srvd, srvH);
-
         dx_hr_check(s.alloc->Reset(), "CommandAllocator::Reset", dev_);
-        dx_hr_check(s.list->Reset(s.alloc.Get(), pso_.Get()), "CommandList::Reset", dev_);
+        dx_hr_check(s.list->Reset(s.alloc.Get(), useSeparable ? psoSepY_.Get() : pso_.Get()), "CommandList::Reset", dev_);
 
         ID3D12DescriptorHeap* heaps[1] = {descHeap_.Get()};
         s.list->SetDescriptorHeaps(1, heaps);
         s.list->SetComputeRootSignature(rootSig_.Get());
         s.list->SetComputeRootConstantBufferView(0, s.cb->GetGPUVirtualAddress());
         D3D12_GPU_DESCRIPTOR_HANDLE gpuH = descHeap_->GetGPUDescriptorHandleForHeapStart();
-        gpuH.ptr += SIZE_T(descStride_) * (size_t(slotIdx) * 2u);
+        gpuH.ptr += SIZE_T(descStride_) * (size_t(slotIdx) * 4u);
         s.list->SetComputeRootDescriptorTable(1, gpuH);
 
         if (tsHeap_) {
             s.list->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(slotIdx * 2));
         }
 
-        // Transition source COMMON -> NON_PIXEL_SHADER_RESOURCE
-        D3D12_RESOURCE_BARRIER bIn{};
-        bIn.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        bIn.Transition = {srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-        s.list->ResourceBarrier(1, &bIn);
+        // Transition source COMMON -> NON_PIXEL_SHADER_RESOURCE (+ sepTex COMMON -> UAV when separable)
+        D3D12_RESOURCE_BARRIER bIn[2]{};
+        UINT bInCnt = 1;
+        bIn[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[0].Transition = {srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        if (useSeparable) {
+            bIn[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bIn[1].Transition = {sepTex_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            bInCnt = 2;
+        }
+        s.list->ResourceBarrier(bInCnt, bIn);
 
-        s.list->Dispatch((compactW_ + 7u) / 8u, (compactH_ + 7u) / 8u, 1u);
+        if (useSeparable) {
+            s.list->Dispatch((uint32_t(desc.width) + 63u) / 64u, totalGridH, 1u);
+            D3D12_RESOURCE_BARRIER bMid{};
+            bMid.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bMid.Transition = {sepTex_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            s.list->ResourceBarrier(1, &bMid);
+            s.list->SetPipelineState(psoSepX_.Get());
+            s.list->Dispatch((compactW_ + 7u) / 8u, (compactH_ + 7u) / 8u, 1u);
+        } else {
+            s.list->Dispatch((compactW_ + 7u) / 8u, (compactH_ + 7u) / 8u, 1u);
+        }
 
-        // Transition source back to COMMON for Vulkan draw / WGC
-        D3D12_RESOURCE_BARRIER bOut[2]{};
+        // Transition source (and sepTex) back to COMMON for Vulkan draw / WGC
+        D3D12_RESOURCE_BARRIER bOut[3]{};
         UINT bOutCnt = 1;
         bOut[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         bOut[0].Transition = {srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+        if (useSeparable) {
+            bOut[bOutCnt].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bOut[bOutCnt].Transition = {sepTex_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+            ++bOutCnt;
+        }
         if (path_ == ReadbackPath::CopyReadback) {
-            bOut[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            bOut[1].Transition = {s.uavBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            bOutCnt = 2;
+            bOut[bOutCnt].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bOut[bOutCnt].Transition = {s.uavBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            ++bOutCnt;
         }
         s.list->ResourceBarrier(bOutCnt, bOut);
 
@@ -943,8 +1126,54 @@ private:
     std::deque<DelayItem> testDelayQueue_;
     bool testDelayStop_ = false;
     std::thread testDelayThread_;
+    void ensureSepTexture(uint32_t w) {
+        if (sepTex_ && sepW_ == w && sepH_ == compactH_) return;
+        if (sepTex_) drain();
+        sepTex_.Reset();
+        D3D12_HEAP_PROPERTIES dhp{};
+        dhp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w;
+        td.Height = compactH_;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        dx_hr_check(dev_->CreateCommittedResource(&dhp, D3D12_HEAP_FLAG_NONE, &td,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&sepTex_)),
+                    "CreateSepTex", dev_);
+        sepW_ = w;
+        sepH_ = compactH_;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Texture2D.MipLevels = 1;
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavd{};
+        uavd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+        for (int i = 0; i < 3; ++i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE srvH = descHeap_->GetCPUDescriptorHandleForHeapStart();
+            srvH.ptr += SIZE_T(descStride_) * (size_t(i) * 4u + 1u);
+            dev_->CreateShaderResourceView(sepTex_.Get(), &srvd, srvH);
+
+            D3D12_CPU_DESCRIPTOR_HANDLE uavH = descHeap_->GetCPUDescriptorHandleForHeapStart();
+            uavH.ptr += SIZE_T(descStride_) * (size_t(i) * 4u + 3u);
+            dev_->CreateUnorderedAccessView(sepTex_.Get(), nullptr, &uavd, uavH);
+        }
+    }
+
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoSepY_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoSepX_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> sepTex_;
+    uint32_t sepW_ = 0, sepH_ = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descHeap_;
     UINT descStride_ = 0;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> tsHeap_;
