@@ -57,6 +57,7 @@ struct AsyncVk {
         float catchupScaleMax = 2.5f;   // r38 Step 2: Upper clamp on time-scale ratio (default 2.5)
         double catchupMaxStepAgeMs = 100.0; // r38 Step 2: Reject CPU steps older than this at draw time
         bool inlineGpuFlowStep = true;  // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
+        bool flowStepGuided = false;    // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -216,6 +217,8 @@ struct AsyncVk {
     };
     virtual bool flow_steps_gpu_active() const { return false; }
     virtual bool flow_steps_inline_active() const { return false; }
+    virtual void set_inline_gpu_flow_step(bool /*enable*/) {}
+    virtual void set_flow_step_guided(bool /*enable*/) {}
     virtual bool flow_catchup_available() const { return flow_steps_gpu_active(); }
     virtual void set_flow_steps_suspended(bool /*suspend*/) {}
     virtual bool flow_steps_suspended() const { return false; }

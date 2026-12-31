@@ -3249,6 +3249,7 @@ struct OverlayState {
     std::atomic<int> vk_catchup_radius{4};          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     std::atomic<float> vk_catchup_scale_max{2.5f};  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     std::atomic<bool> vk_inline_gpu_step{true};     // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
+    std::atomic<bool> flow_step_guided{false};      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; opt-in --flow-step-guided)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
     std::atomic<int> eval_motion_match_stride{0};   // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -8894,6 +8895,7 @@ struct SessionTelemetry {
             {"vk_flow_steps_shed_switches", vk_flow_steps_shed_switches},
             {"vk_flow_catchup", {
                 {"inline_gpu_step", st.vk_inline_gpu_step.load()},
+                {"step_guided", st.flow_step_guided.load()},
                 {"time_scale", st.vk_catchup_time_scale.load()},
                 {"radius", st.vk_catchup_radius.load()},
                 {"scale_max", st.vk_catchup_scale_max.load()},
@@ -9125,7 +9127,7 @@ struct SessionTelemetry {
             {"quiet_worker",st.quiet_worker},{"quiet_present",st.quiet_present},
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
-            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},{"dx12_early_pickup",st.dx12_early_pickup},
+            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},
             {"dx12_draw_timers", st.dx12_draw_timers ? Json{
                 {"enabled", true},
                 {"samples", dx12_draw_timers.samples},
@@ -13626,6 +13628,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 r->foveate_area = st.dx12_foveate_area;
                                                 r->eval_flow_readback = (st.eval_motion_match_stride.load(std::memory_order_relaxed) > 0);
                                                 r->router.steady_compute = st.dx12_early_pickup;
+                                                r->flow_step_guided = st.flow_step_guided.load(std::memory_order_relaxed);
                                                 if (use_inline_step) r->enable_inline_flow_steps();
                                                 if (st.dx12_draw_timers) r->enable_draw_timers();
 #ifdef HEXEN_SCANOUT_LAB
@@ -13861,6 +13864,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_catchup_scale_max.load(std::memory_order_relaxed);
                                         vk_trial_cfg.inlineGpuFlowStep =
                                             st.vk_inline_gpu_step.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.flowStepGuided =
+                                            st.flow_step_guided.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -15434,7 +15439,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         dm.cpu_dx = float(aligned.dx) + aligned.sub_dx;
                                         dm.cpu_dy = float(aligned.dy) + aligned.sub_dy;
                                         dm.catchup_steps = (aligned.accept && !aligned.ambient_only && gpu->vk->flow_catchup_available() && dm.draw_seq > dm.aligned_seq)
-                                            ? int32_t(std::min<uint64_t>(2u, dm.draw_seq - dm.aligned_seq)) : 0;
+                                            ? int32_t(std::min<uint64_t>(4u, dm.draw_seq - dm.aligned_seq)) : 0;
                                         dm.flags = (aligned.accept ? 1u : 0u) |
                                                    (aligned.ambient_only ? 2u : 0u) |
                                                    (gpu->vk->flow_steps_suspended() ? 8u : 0u);
@@ -26067,6 +26072,7 @@ int wmain(int argc, wchar_t** argv) {
     int vk_catchup_radius = 4;          // r38 Step 2/3A: CPU fallback catch-up search radius (2, 4, or 6; default 4)
     float vk_catchup_scale_max = 2.5f;  // r38 Step 2: Upper clamp on catch-up time-scale ratio (default 2.5)
     bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
+    bool flow_step_guided = false;      // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta, opt-in)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
     int eval_motion_match_stride = 0; // r37 Step 1: Opt-in sampled final-field alignment scorer (0=off, default OFF)
@@ -26483,6 +26489,8 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--vk-inline-gpu-step") vk_inline_gpu_step = true;
             else if (arg == L"--no-vk-inline-gpu-step") vk_inline_gpu_step = false;
+            else if (arg == L"--flow-step-guided") flow_step_guided = true;
+            else if (arg == L"--no-flow-step-guided") flow_step_guided = false;
             else if (arg == L"--vk-shed-hold-ms" || arg.rfind(L"--vk-shed-hold-ms=", 0) == 0) {
                 vk_shed_hold_ms = std::max(0.0, std::stod(arg == L"--vk-shed-hold-ms" ? need() : std::wstring(arg.substr(18))));
             }
@@ -27643,6 +27651,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_catchup_radius.store(vk_catchup_radius);
         st.vk_catchup_scale_max.store(vk_catchup_scale_max);
         st.vk_inline_gpu_step.store(vk_inline_gpu_step);
+        st.flow_step_guided.store(flow_step_guided);
         st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);
         st.eval_motion_match_stride.store(eval_motion_match_stride);

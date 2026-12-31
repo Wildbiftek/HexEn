@@ -83,7 +83,7 @@ ComPtr<ID3D11Texture2D> make_shifted_hdr_tex(ID3D11Device* dev, int w, int h, fl
     return tex;
 }
 
-void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit, bool use_dx12_input = false) {
+void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit, bool use_dx12_input = false, bool step_guided = false) {
     const int W = 960, H = 540, GW = 384, GH = 224;
     const float src_shift_per_frame = 8.0f * (float(W) / float(GW)); // exactly +8.0 grid pixels/frame
 
@@ -112,6 +112,7 @@ void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit, bool use_dx12_in
     cfg.enable_flow_steps = true;
     cfg.enable_flow_catchup = true;
     cfg.inline_gpu_flow_step = true;
+    cfg.flow_step_guided = step_guided;
     if (use_dx12_input) {
         cfg.dx12_input_mode = hexen::vk_input::Mode::On;
         cfg.dx12_readback = hexen::vk_input::ReadbackPath::CopyReadback;
@@ -139,7 +140,7 @@ void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit, bool use_dx12_in
         fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
         fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.rounded = 1;
         fr.gridW = GW; fr.gridH = GH; fr.regional = 5;
-        fr.pad[1] = (f >= 2) ? 1 : 0;
+        fr.pad[1] = (f >= 5) ? 4 : ((f >= 2) ? 1 : 0);
         vk->render(fr, guide.data(), edit.data(), uint64_t(f + 1));
         const bool ok = vk->present(
             wake,
@@ -167,7 +168,7 @@ void run_mode(ID3D11Device* dev, HWND hwnd, bool single_submit, bool use_dx12_in
     vk->drain();
     CloseHandle(wake);
 
-    const char* mode_lbl = use_dx12_input ? "dx12-input" : (single_submit ? "single-GMEM" : "split-submit");
+    const char* mode_lbl = step_guided ? "step-guided4" : (use_dx12_input ? "dx12-input" : (single_submit ? "single-GMEM" : "split-submit"));
     const auto dx_st = vk->dx12_input_stats();
     std::printf("[vk_inline_step_check] mode=%-12s | inlineDraws=%llu catchupWaits=%llu ready=%llu dx12Submits=%llu validSteps=%d/10 dx8Ok=%d/10 pickups=%d\n",
                 mode_lbl,
@@ -200,9 +201,10 @@ int main() try {
                                D3D11_SDK_VERSION, &dev, &fl, &ctx),
              "D3D11CreateDevice");
     HWND hwnd = make_hidden_window(960, 540);
-    run_mode(dev.Get(), hwnd, true, false);
-    run_mode(dev.Get(), hwnd, false, false);
-    run_mode(dev.Get(), hwnd, false, true);
+    run_mode(dev.Get(), hwnd, true, false, false);
+    run_mode(dev.Get(), hwnd, false, false, false);
+    run_mode(dev.Get(), hwnd, false, true, false);
+    run_mode(dev.Get(), hwnd, true, false, true);
     DestroyWindow(hwnd);
     std::printf("[vk_inline_step_check] ALL STEP 3A INLINE GPU STEP CHECKS PASSED\n");
     return 0;

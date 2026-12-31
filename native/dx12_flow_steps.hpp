@@ -840,7 +840,7 @@ void csStepMatchF(uint3 groupId : SV_GroupID, uint3 gtid : SV_GroupThreadID, uin
 class Engine {
 public:
     static constexpr uint32_t kRing = 4u;
-    static constexpr uint32_t kOutRing = 6u; // >= max in-flight Direct draws (3) + 2 recent reads
+    static constexpr uint32_t kOutRing = 8u; // >= max in-flight Direct draws (3) + 4 recent reads
     static constexpr uint32_t kPad0 = 40u;
     static constexpr uint32_t kPad1 = 24u;
     static constexpr uint32_t kPad2 = 16u;
@@ -896,6 +896,8 @@ public:
         recent_count_ = 0;
         recent_slots_[0] = 0;
         recent_slots_[1] = 0;
+        recent_slots_[2] = 0;
+        recent_slots_[3] = 0;
     }
 
     ID3D12Resource* tile_buffer(uint32_t step_slot) const {
@@ -903,7 +905,8 @@ public:
     }
     int recent_step_count() const { return recent_count_; }
     uint32_t recent_step_slot(int idx) const {
-        return recent_slots_[(idx == 1 && recent_count_ >= 2) ? 1 : 0];
+        if (idx >= 0 && idx < recent_count_) return recent_slots_[idx];
+        return recent_slots_[0];
     }
 
     // Bind up to 3 persistent source compact textures (caller's 3-slot ring) once after init.
@@ -1124,9 +1127,11 @@ public:
         if (do_match) {
             last_step_slot_ = out_slot;
             has_last_step_ = true;
+            recent_slots_[3] = recent_slots_[2];
+            recent_slots_[2] = recent_slots_[1];
             recent_slots_[1] = recent_slots_[0];
             recent_slots_[0] = out_slot;
-            recent_count_ = std::min(2, recent_count_ + 1);
+            recent_count_ = std::min(4, recent_count_ + 1);
             out_cur_slot_ = (out_slot + 1u) % kOutRing;
         }
         prev_slot_ = slot;
@@ -1444,6 +1449,7 @@ private:
         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
     };
 
     bool has_prev_ = false;
@@ -1454,7 +1460,7 @@ private:
     uint32_t prev_slot_ = 0;
     uint32_t last_step_slot_ = 0;
     int recent_count_ = 0;
-    uint32_t recent_slots_[2] = {0, 0};
+    uint32_t recent_slots_[4] = {0, 0, 0, 0};
 };
 
 } // namespace dx12_flow_steps

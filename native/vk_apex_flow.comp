@@ -42,6 +42,8 @@ layout(set = 0, binding = 3, std430) buffer FlowStats {
 #ifdef APEX_FLOW_CATCHUP
 layout(set = 0, binding = 4, std430) readonly buffer StepBuf0 { uint stepTiles0[]; };
 layout(set = 0, binding = 5, std430) readonly buffer StepBuf1 { uint stepTiles1[]; };
+layout(set = 0, binding = 6, std430) readonly buffer StepBuf2 { uint stepTiles2[]; };
+layout(set = 0, binding = 7, std430) readonly buffer StepBuf3 { uint stepTiles3[]; };
 #endif
 
 shared uint sStill;
@@ -80,74 +82,48 @@ void main() {
             nowP[j] = f16vec3(imageLoad(compactImg, ivec2(p.x, p.y + yOff)).rgb);
         }
 
-        float16_t best = 1e4hf;
-        float16_t runner = 1e4hf;
+        // Evaluate (0,0) first: instant still/HUD short-circuit for every mode!
         float16_t initial = 0.0hf;
-        ivec2 chosen = ivec2(0);
-        bool isStill = false;
-        bool wonCatchup = false;
-
-#ifdef APEX_WIDE_REFINE
-        const int kCount = 289;
-        const int kSpan = 17;
-        const int kHalf = 8;
-        const int kZeroIdx = 144;
-#else
-        const int kCount = 81;
-        const int kSpan = 9;
-        const int kHalf = 4;
-        const int kZeroIdx = 40;
-#endif
-
-        for (int i = -1; i < kCount; ++i) {
-            if (i == kZeroIdx) continue;
-            ivec2 d = (i < 0) ? ivec2(0) : ivec2(i % kSpan - kHalf, i / kSpan - kHalf);
-            float16_t cost = 0.0hf;
-            [[unroll]] for (int j = 0; j < 9; ++j) {
-                f16vec4 ref = guideAt(samplePos[j] - prior - d);
-                f16vec3 ad = abs(nowP[j] - ref.rgb);
-                float16_t err = ad.x + ad.y + ad.z;
-                cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
-            }
-            if (i < 0) {
-                initial = cost;
-                if (cost < 0.05hf) {
-                    imageStore(flowOut, tile, vec4(0.0));
-                    atomicAdd(sStill, 1u);
-                    isStill = true;
-                    break;
-                }
-            }
-            cost += 0.012hf * float16_t(abs(d.x) + abs(d.y));
-            if (cost < best) {
-                runner = best;
-                best = cost;
-                chosen = d;
-            } else {
-                runner = min(runner, cost);
-            }
+        [[unroll]] for (int j = 0; j < 9; ++j) {
+            f16vec4 ref = guideAt(samplePos[j] - prior);
+            f16vec3 ad = abs(nowP[j] - ref.rgb);
+            float16_t err = ad.x + ad.y + ad.z;
+            initial += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
+        }
+        bool isStill = (initial < 0.05hf);
+        if (isStill) {
+            imageStore(flowOut, tile, vec4(0.0));
+            atomicAdd(sStill, 1u);
         }
 
+        bool handledDirect = false;
+        bool wonCatchup = false;
+        float16_t best = initial;
+        float16_t runner = 1e4hf;
+        ivec2 chosen = ivec2(0);
+
 #ifdef APEX_FLOW_CATCHUP
-        // Step 5 / r38 Step 2 Measured & Time-Scaled Catch-Up:
-        // Search +-cRad cells around (prior + short steps since CPU's measured frame, 0..2 steps max).
-        // pc.viewPad.x packing (0 => legacy r37 exact behavior: unscaled 1.0, radius=2):
-        //   bit 20    : useTimeScale (scales unpacked int8 step0 by Q4.12 factor in bits 0..15)
+        // pc.viewPad.x packing:
+        //   bit 21     : stepGuided (r39 Direct Step-Guided Flow: +-1 around measured GPU stepDelta,
+        //                9 cands vs 106, skips legacy runner-up throwaway on half-pixel pans!)
+        //   bit 20     : useTimeScale (scales unpacked int8 step0 by Q4.12 factor in bits 0..15)
         //   bits 16..19: catch-up search radius (0 => default 2; else clamp 2..6)
         //   bits 0..15 : timeScaleQ12 = clamp(round(scale * 4096.0), 1, 65535)
-        // Strict deduplication skips any position already scored in [-kHalf..+kHalf] so the
-        // (runner - best) uniqueness gate is never poisoned by a duplicate hit.
-        // Distance penalty is measured from the second start (stepDelta).
-        int stepCount = clamp(pc.viewPad.y, 0, 2);
+        // pc.viewPad.y: stepCount (0..4 chained GPU steps; 0..2 for CPU fallback)
+        int stepCount = clamp(pc.viewPad.y, 0, 4);
+        const bool stepGuided = ((pc.viewPad.x & 0x200000) != 0);
         const bool useTimeScale = ((pc.viewPad.x & 0x100000) != 0);
         const float timeScale = useTimeScale ? (float(pc.viewPad.x & 0xFFFF) / 4096.0) : 1.0;
         const int rawRad = (pc.viewPad.x >> 16) & 0xF;
         const int cRad = (rawRad >= 2 && rawRad <= 6) ? rawRad : 2;
+
+        bool stepOk = false;
+        ivec2 stepDelta = ivec2(0);
         if (!isStill && stepCount > 0) {
             int stepCols = (pc.grid2.x + 7) / 8;
             int stepRows = (pc.grid2.y + 7) / 8;
             ivec2 pos = center;
-            bool stepOk = true;
+            stepOk = true;
 
             // Step 0: pick the lowest-cost accepted 8x8 step among the 4 sub-tiles covering this 16x16 tile.
             ivec2 subBase = clamp(tile * 2, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
@@ -175,8 +151,8 @@ void main() {
                 if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
             }
 
-            // Step 1 (optional, GPU-step or legacy unscaled CPU path): preceding short step (cur-2 -> cur-1)
-            if (stepOk && stepCount == 2) {
+            // Steps 1..3: backwards Lagrangian chain through preceding short steps (up to 4 total).
+            if (stepOk && stepCount >= 2) {
                 ivec2 st1 = clamp(pos / 8, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
                 uint p1 = stepTiles1[st1.y * stepCols + st1.x];
                 if (((p1 >> 16u) & 1u) == 0u) {
@@ -187,16 +163,108 @@ void main() {
                     if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
                 }
             }
+            if (stepOk && stepCount >= 3) {
+                ivec2 st2 = clamp(pos / 8, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
+                uint p2 = stepTiles2[st2.y * stepCols + st2.x];
+                if (((p2 >> 16u) & 1u) == 0u) {
+                    stepOk = false;
+                } else {
+                    ivec2 v2 = ivec2(bitfieldExtract(int(p2), 0, 8), bitfieldExtract(int(p2), 8, 8));
+                    pos -= v2;
+                    if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
+                }
+            }
+            if (stepOk && stepCount >= 4) {
+                ivec2 st3 = clamp(pos / 8, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
+                uint p3 = stepTiles3[st3.y * stepCols + st3.x];
+                if (((p3 >> 16u) & 1u) == 0u) {
+                    stepOk = false;
+                } else {
+                    ivec2 v3 = ivec2(bitfieldExtract(int(p3), 0, 8), bitfieldExtract(int(p3), 8, 8));
+                    pos -= v3;
+                    if (pos.x < 0 || pos.y < 0 || pos.x >= pc.grid2.x || pos.y >= pc.grid2.y) stepOk = false;
+                }
+            }
+            stepDelta = center - pos;
+        }
 
-            ivec2 stepDelta = center - pos;
+        // r39 Direct Step-Guided Flow fast path (when measured GPU step is accepted):
+        // Search only +-1 (9 cands) around stepDelta; accept if strictly better than (0,0) with margin
+        // so half-pixel pans & textured gradients keep the verified 64-pixel SAD vector instead of
+        // giving up to (0,0), while static HUD and scene cuts remain 100% protected.
+        if (!isStill && stepGuided && stepOk) {
+            handledDirect = true;
+            for (uint k = 0u; k < 9u; ++k) {
+                ivec2 d2 = ivec2(int(k % 3u) - 1, int(k / 3u) - 1);
+                ivec2 d = stepDelta + d2;
+                if (d.x == 0 && d.y == 0) continue;
+                float16_t cost = 0.0hf;
+                [[unroll]] for (int j = 0; j < 9; ++j) {
+                    f16vec4 ref = guideAt(samplePos[j] - prior - d);
+                    f16vec3 ad = abs(nowP[j] - ref.rgb);
+                    float16_t err = ad.x + ad.y + ad.z;
+                    cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
+                }
+                cost += 0.008hf * float16_t(abs(d2.x) + abs(d2.y));
+                if (cost < best) {
+                    best = cost;
+                    chosen = d;
+                    wonCatchup = true;
+                }
+            }
+            float16_t req = min(initial * 0.85hf, initial - 0.015hf);
+            if ((chosen.x != 0 || chosen.y != 0) && best < req && best < 1.15hf) {
+                vec2 outDelta = vec2(prior + chosen) - pc.displacement;
+                imageStore(flowOut, tile, vec4(outDelta, 0.0, 0.0));
+                atomicAdd(sMoved, 1u);
+                if (wonCatchup) atomicAdd(sCatchup, 1u);
+            } else {
+                imageStore(flowOut, tile, vec4(0.0));
+                atomicAdd(sGaveUp, 1u);
+            }
+        }
+#endif
+
+        if (!isStill && !handledDirect) {
+#ifdef APEX_WIDE_REFINE
+            const int kCount = 289;
+            const int kSpan = 17;
+            const int kHalf = 8;
+            const int kZeroIdx = 144;
+#else
+            const int kCount = 81;
+            const int kSpan = 9;
+            const int kHalf = 4;
+            const int kZeroIdx = 40;
+#endif
+            for (int i = 0; i < kCount; ++i) {
+                if (i == kZeroIdx) continue;
+                ivec2 d = ivec2(i % kSpan - kHalf, i / kSpan - kHalf);
+                float16_t cost = 0.0hf;
+                [[unroll]] for (int j = 0; j < 9; ++j) {
+                    f16vec4 ref = guideAt(samplePos[j] - prior - d);
+                    f16vec3 ad = abs(nowP[j] - ref.rgb);
+                    float16_t err = ad.x + ad.y + ad.z;
+                    cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
+                }
+                cost += 0.012hf * float16_t(abs(d.x) + abs(d.y));
+                if (cost < best) {
+                    runner = best;
+                    best = cost;
+                    chosen = d;
+                } else {
+                    runner = min(runner, cost);
+                }
+            }
+
+#ifdef APEX_FLOW_CATCHUP
             const int minMag = max(0, kHalf - cRad);
-            if (stepOk && (abs(stepDelta.x) > minMag || abs(stepDelta.y) > minMag)) {
+            if (!stepGuided && stepOk && (abs(stepDelta.x) > minMag || abs(stepDelta.y) > minMag)) {
                 const uint cSpan = uint(2 * cRad + 1);
                 const uint cCount = cSpan * cSpan;
                 for (uint k = 0u; k < cCount; ++k) {
                     ivec2 d2 = ivec2(int(k % cSpan) - cRad, int(k / cSpan) - cRad);
                     ivec2 d = stepDelta + d2;
-                    // Never score any candidate already evaluated in the primary [-kHalf..+kHalf] box.
                     if (abs(d.x) <= kHalf && abs(d.y) <= kHalf) continue;
                     float16_t cost = 0.0hf;
                     [[unroll]] for (int j = 0; j < 9; ++j) {
@@ -205,7 +273,6 @@ void main() {
                         float16_t err = ad.x + ad.y + ad.z;
                         cost += (ref.a > 0.5hf) ? min(0.25hf, err) : 0.25hf;
                     }
-                    // Distance penalty measured from the second start (stepDelta).
                     cost += 0.012hf * float16_t(abs(d2.x) + abs(d2.y));
                     if (cost < best) {
                         runner = best;
@@ -217,10 +284,8 @@ void main() {
                     }
                 }
             }
-        }
 #endif
 
-        if (!isStill) {
             if (best >= 0.77hf * initial || best > 0.82hf || (runner - best) < 0.020hf) {
                 imageStore(flowOut, tile, vec4(0.0));
                 atomicAdd(sGaveUp, 1u);

@@ -1923,7 +1923,7 @@ struct LiveHybrid {
         if(vk) {
             const uint64_t cur_vk_seq = vk_capture_seq + 1u;
             const int catchup_steps = (refine && vk->flow_catchup_available() && cur_vk_seq > vk_last_polled_seq)
-                ? int(std::min<uint64_t>(2u, cur_vk_seq - vk_last_polled_seq)) : 0;
+                ? int(std::min<uint64_t>(4u, cur_vk_seq - vk_last_polled_seq)) : 0;
             AsyncVk::Frame f{width,height,width,height,match.accept?7:0,is_hdr()?1:0,is_hdr()?white:1.f,1,
                 pose.dx,pose.dy,pose.gain,pose.age,0,0,lock,pose.regional|(refine?4:0),
                 grid1_w,grid1_h,grid2_w,grid2_h,split_x,split_mode,{0,catchup_steps}};
@@ -1945,7 +1945,7 @@ struct LiveHybrid {
             int slot=dx->pending;
             const uint64_t cur_dx_seq = vk_capture_seq + 1u;
             const int catchup_steps = (refine && dx->inline_gpu_flow_step && cur_dx_seq > vk_last_polled_seq)
-                ? int(std::min<uint64_t>(2u, cur_dx_seq - vk_last_polled_seq)) : 0;
+                ? int(std::min<uint64_t>(4u, cur_dx_seq - vk_last_polled_seq)) : 0;
             dx->render(chain,Settings{width,height,width,height,0,is_hdr()?1:0,is_hdr()?white:1.f,1},
                        pose,match.accept,refine,
                        direct_dx12_pack?nullptr:edit.data.data(),

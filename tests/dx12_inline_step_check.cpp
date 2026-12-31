@@ -463,6 +463,64 @@ int main() try {
         if (!(hyb.inline_step_draws >= 3 && dsum.step_ms_p50 == 0.0 && dsum.flow_ms_p50 > 0.0 && dsum.recon_ms_p50 > 0.0)) {
             throw std::runtime_error("Expected Node-1 compute inline steps (0.0ms Node-0 step) + positive flow/recon timers");
         }
+
+        // --- Test 3: 4-step chaining (+32 cells = 4 x +8 cells!) + Direct Step-Guided Flow speedup & accuracy ---
+        hyb.invalidate_grids();
+        std::vector<ComPtr<ID3D11Texture2D>> chainTexs;
+        for (int s = 0; s < 5; ++s) {
+            std::vector<__fp16> imgS;
+            make_textured_scene(FW, FH, s * 16, 0, 1.0f, tmpRgb, imgS); // +16 src px = +8 grid cells per step!
+            chainTexs.push_back(make_tex11(imgS));
+        }
+        std::vector<__fp16> guideChain0(size_t(GW) * size_t(GH) * 4u);
+        HANDLE ev3 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        for (int mode = 0; mode < 2; ++mode) {
+            hyb.invalidate_grids();
+            hyb.flow_step_guided = (mode == 1);
+            hyb.draw_timers->flow_ms_samples.clear();
+            hyb.draw_timers->flow_write_idx = 0;
+            for (int f = 0; f < 5; ++f) {
+                Dx12Hybrid::Lease lease;
+                while (!hyb.begin(chainTexs[size_t(f)].Get(), 0, 0, &lease)) Sleep(1);
+                hyb.render(nullptr, st, po, false, false, nullptr, nullptr, /*proxy_only=*/true);
+                if (f == 0) {
+                    while (!hyb.motion_ready(hyb.ring[hyb.pending])) Sleep(1);
+                    const BYTE* mp = hyb.ring[hyb.pending].mapped;
+                    for (int y = 0; y < GH; ++y)
+                        std::memcpy(guideChain0.data() + size_t(y) * size_t(GW) * 4u,
+                                    mp + size_t(y) * size_t(hyb.compact_pitch), size_t(GW) * 8u);
+                }
+                const uint64_t rbSeq = (f == 4) ? uint64_t(880 + mode) : 0u;
+                if (rbSeq) hyb.arm_flow_readback_next_draw(rbSeq);
+                hyb.render(nullptr, st, po, true, true, edit0.data(), guideChain0.data(),
+                           false, nullptr, uint64_t(100 + mode * 10 + f), 0, 0, nullptr, -1, 0, rt.Get(),
+                           /*catchup_steps=*/(f == 4) ? 4 : f);
+                if (hyb.retired() < hyb.serial) {
+                    hyb.completed->SetEventOnCompletion(hyb.serial, ev3);
+                    WaitForSingleObject(ev3, 3000);
+                }
+                if (rbSeq) {
+                    const auto rb = hyb.poll_flow_readback(rbSeq);
+                    if (!rb.valid || !rb.rgba16f) throw std::runtime_error("4-step flow readback missing");
+                    int dx32Hits = 0;
+                    const int nF = rb.flow_w * rb.flow_h;
+                    for (int k = 0; k < nF; ++k) {
+                        const float fx = float(reinterpret_cast<const __fp16*>(rb.rgba16f)[k * 4 + 0]);
+                        const float fy = float(reinterpret_cast<const __fp16*>(rb.rgba16f)[k * 4 + 1]);
+                        if (std::fabs(fx - 32.0f) <= 2.0f && std::fabs(fy) <= 2.0f) ++dx32Hits;
+                    }
+                    hyb.harvest_draw_timers();
+                    const auto ts = hyb.draw_timers->summarize();
+                    std::printf("[dx12_inline_step_check] 4-step dx=+32 (step_guided=%d): %d/%d tiles | flow_p50=%.3fms\n",
+                                mode, dx32Hits, nF, ts.flow_ms_p50);
+                    if (dx32Hits < nF / 2) {
+                        throw std::runtime_error("4-step csFlowCatchup failed to recover +32 cell shift!");
+                    }
+                }
+                lease.release();
+            }
+        }
+        CloseHandle(ev3);
     }
 
     std::printf("[dx12_inline_step_check] ALL DX12 INLINE GPU SHORT-STEP PARITY & E2E CHECKS PASSED\n");

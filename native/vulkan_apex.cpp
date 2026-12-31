@@ -237,10 +237,21 @@ struct ApexRenderer final : AsyncVk {
     bool flowStepsRunning() const { return flowStepsActive && !flowStepsSuspended; }
     bool flowCatchupRunning() const { return flowCatchupActive && !flowStepsSuspended; }
     bool inlineFlowStepsActive() const { return cfg.inline_gpu_flow_step && flowStepsRunning() && !verifyMode; }
-    // Two most recent submitted short steps (index 0 = newest, index 1 = previous) for --flow-catchup.
-    uint32_t recentStepSlots[2]{0, 0};
-    uint64_t recentStepTickets[2]{0, 0};
+    // Up to 4 most recent submitted short steps (index 0 = newest .. index 3 = oldest) for --flow-catchup.
+    uint32_t recentStepSlots[4]{0, 0, 0, 0};
+    uint64_t recentStepTickets[4]{0, 0, 0, 0};
     int recentStepCount = 0;
+    void pushRecentStep(uint32_t stepSlot, uint64_t ticket) {
+        recentStepSlots[3] = recentStepSlots[2];
+        recentStepSlots[2] = recentStepSlots[1];
+        recentStepSlots[1] = recentStepSlots[0];
+        recentStepTickets[3] = recentStepTickets[2];
+        recentStepTickets[2] = recentStepTickets[1];
+        recentStepTickets[1] = recentStepTickets[0];
+        recentStepSlots[0] = stepSlot;
+        recentStepTickets[0] = ticket;
+        recentStepCount = std::min(4, recentStepCount + 1);
+    }
 
     uint32_t width = 0, height = 0;
     uint32_t grid1W = 0, grid1H = 0, grid2W = 0, grid2H = 0;
@@ -1823,11 +1834,7 @@ struct ApexRenderer final : AsyncVk {
             s.stepProduced = rec.produced_step;
             s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
             if (rec.produced_step) {
-                recentStepSlots[1] = recentStepSlots[0];
-                recentStepTickets[1] = recentStepTickets[0];
-                recentStepSlots[0] = rec.step_slot;
-                recentStepTickets[0] = 0;
-                recentStepCount = std::min(2, recentStepCount + 1);
+                pushRecentStep(rec.step_slot, 0);
                 if (direct) ++direct->flowStepInlineDraws;
             }
         }
@@ -1894,8 +1901,8 @@ struct ApexRenderer final : AsyncVk {
             if (useGpuCatchup || useCpuCatchup) {
                 Frame fc = f;
                 if (useGpuCatchup) {
-                    fc.pad[0] = 0;
-                    fc.pad[1] = std::min(f.pad[1], std::min(2, recentStepCount));
+                    fc.pad[0] = cfg.flow_step_guided ? 0x200000 : 0;
+                    fc.pad[1] = std::min(f.pad[1], std::min(4, recentStepCount));
                 } else {
                     fc.pad[0] = cpuPad0;
                     fc.pad[1] = cpuEffSteps;
@@ -1906,26 +1913,32 @@ struct ApexRenderer final : AsyncVk {
                     }
                     ++catchupStepsGuessed;
                 }
+                auto gpuSlotBuf = [&](int idx) -> VkBuffer {
+                    const uint32_t sl = (idx < recentStepCount) ? recentStepSlots[idx] : recentStepSlots[0];
+                    return flowStepsEngine.tile_buffer(sl);
+                };
                 VkDescriptorBufferInfo sb0{
-                    useGpuCatchup
-                        ? flowStepsEngine.tile_buffer(recentStepSlots[0])
-                        : cpuStepBufs[cpuStepRecent[0]].buf,
-                    0, VK_WHOLE_SIZE};
+                    useGpuCatchup ? gpuSlotBuf(0) : cpuStepBufs[cpuStepRecent[0]].buf, 0, VK_WHOLE_SIZE};
                 VkDescriptorBufferInfo sb1{
-                    useGpuCatchup
-                        ? flowStepsEngine.tile_buffer(recentStepCount >= 2 ? recentStepSlots[1] : recentStepSlots[0])
-                        : cpuStepBufs[(cpuEffSteps >= 2 && cpuStepCount >= 2) ? cpuStepRecent[1] : cpuStepRecent[0]].buf,
+                    useGpuCatchup ? gpuSlotBuf(1)
+                                  : cpuStepBufs[(cpuEffSteps >= 2 && cpuStepCount >= 2) ? cpuStepRecent[1] : cpuStepRecent[0]].buf,
                     0, VK_WHOLE_SIZE};
-                VkWriteDescriptorSet fw6[6]{
+                VkDescriptorBufferInfo sb2{
+                    useGpuCatchup ? gpuSlotBuf(2) : sb1.buffer, 0, VK_WHOLE_SIZE};
+                VkDescriptorBufferInfo sb3{
+                    useGpuCatchup ? gpuSlotBuf(3) : sb1.buffer, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet fw8[8]{
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpInfo, nullptr, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiInfo, nullptr, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwInfo, nullptr, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stInfo, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb1, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb2, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb3, nullptr},
                 };
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipe);
-                vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipeLayout, 0, 6, fw6);
+                vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipeLayout, 0, 8, fw8);
                 vkCmdPushConstants(cmd, flowCatchupPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &fc);
             } else {
                 VkWriteDescriptorSet fw[4]{
@@ -2842,16 +2855,18 @@ struct ApexRenderer final : AsyncVk {
         };
         makePushLayout(flowB, 4, VK_SHADER_STAGE_COMPUTE_BIT, flowSetLayout, flowPipeLayout);
 
-        // Flow catch-up compute pipeline (Step 5: +2 short-step SSBO bindings)
-        VkDescriptorSetLayoutBinding flowCB[6]{
+        // Flow catch-up compute pipeline (Step 5 / r39 Track 2: +4 short-step SSBO bindings)
+        VkDescriptorSetLayoutBinding flowCB[8]{
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        makePushLayout(flowCB, 6, VK_SHADER_STAGE_COMPUTE_BIT, flowCatchupSetLayout, flowCatchupPipeLayout);
+        makePushLayout(flowCB, 8, VK_SHADER_STAGE_COMPUTE_BIT, flowCatchupSetLayout, flowCatchupPipeLayout);
 
         // Fragment reconstruct pipeline (VK_KHR_dynamic_rendering)
         VkDescriptorSetLayoutBinding drawB[6]{
@@ -3864,11 +3879,7 @@ struct ApexRenderer final : AsyncVk {
             s.stepProduced = rec.produced_step;
             s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
             if (rec.produced_step) {
-                recentStepSlots[1] = recentStepSlots[0];
-                recentStepTickets[1] = recentStepTickets[0];
-                recentStepSlots[0] = rec.step_slot;
-                recentStepTickets[0] = s.stepTicket;
-                recentStepCount = std::min(2, recentStepCount + 1);
+                pushRecentStep(rec.step_slot, s.stepTicket);
             }
             runStepBatch = true;
         }
@@ -4717,11 +4728,7 @@ struct ApexRenderer final : AsyncVk {
             s.stepProduced = rec.produced_step;
             s.hasStepTs = (queryPool != VK_NULL_HANDLE && direct != nullptr && rec.produced_step);
             if (rec.produced_step) {
-                recentStepSlots[1] = recentStepSlots[0];
-                recentStepTickets[1] = recentStepTickets[0];
-                recentStepSlots[0] = rec.step_slot;
-                recentStepTickets[0] = s.stepTicket;
-                recentStepCount = std::min(2, recentStepCount + 1);
+                pushRecentStep(rec.step_slot, s.stepTicket);
             }
             const bool waitPrevStep = hasDedicatedCompute && !lastStepOnGfx && prevStepSeq > 0;
             stepWait.value = prevStepSeq;
@@ -4978,6 +4985,16 @@ struct ApexRenderer final : AsyncVk {
 
     bool flow_steps_gpu_active() const override { return flowStepsRunning(); }
     bool flow_steps_inline_active() const override { return flowStepsActive && cfg.inline_gpu_flow_step && !verifyMode; }
+    void set_inline_gpu_flow_step(bool enable) override {
+        if (cfg.inline_gpu_flow_step == enable) return;
+        cfg.inline_gpu_flow_step = enable;
+        if (flowStepsActive) {
+            flowStepsEngine.reset_history();
+            recentStepCount = 0;
+            for (int k = 0; k < 4; ++k) { recentStepSlots[k] = 0; recentStepTickets[k] = 0; }
+        }
+    }
+    void set_flow_step_guided(bool enable) override { cfg.flow_step_guided = enable; }
 
     void set_flow_steps_suspended(bool suspend) override {
         if (!flowStepsActive || suspend == flowStepsSuspended) return;
@@ -5102,8 +5119,7 @@ struct ApexRenderer final : AsyncVk {
             sl.stepTicket = 0;
         }
         recentStepCount = 0;
-        recentStepSlots[0] = recentStepSlots[1] = 0;
-        recentStepTickets[0] = recentStepTickets[1] = 0;
+        for (int k = 0; k < 4; ++k) { recentStepSlots[k] = 0; recentStepTickets[k] = 0; }
         clear_cpu_flow_steps();
     }
 
@@ -5621,6 +5637,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.catchup_scale_max = trial.catchupScaleMax;
     cfg.catchup_max_step_age_ms = trial.catchupMaxStepAgeMs;
     cfg.inline_gpu_flow_step = trial.inlineGpuFlowStep;
+    cfg.flow_step_guided = trial.flowStepGuided;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

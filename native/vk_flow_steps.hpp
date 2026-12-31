@@ -98,6 +98,7 @@ inline bool supports_r8_block_match(VkPhysicalDevice phys,
 class Engine {
 public:
     static constexpr uint32_t kRing = 4u;
+    static constexpr uint32_t kOutRing = 8u; // >= max 3 in-flight draws + 4 bound recent step buffers
     static constexpr uint32_t kPad0 = 40u;
     static constexpr uint32_t kPad1 = 24u;
     static constexpr uint32_t kPad2 = 16u;
@@ -238,7 +239,7 @@ public:
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false);
 
         const VkDeviceSize tileBytes = VkDeviceSize(c_[0]) * VkDeviceSize(r_[0]) * 4u;
-        for (uint32_t s = 0; s < kRing; ++s) {
+        for (uint32_t s = 0; s < kOutRing; ++s) {
             out_tiles_[s] = make_buffer(tileBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true);
             if (out_tiles_[s].mapped) std::memset(out_tiles_[s].mapped, 0, size_t(tileBytes));
         }
@@ -281,6 +282,7 @@ public:
         has_prev_ = false;
         has_last_step_ = false;
         cur_slot_ = 0;
+        out_cur_slot_ = 0;
         prev_slot_ = 0;
         last_step_slot_ = 0;
     }
@@ -303,7 +305,7 @@ public:
 
     // Read packed 32-bit tiles from host-cached memory AFTER the caller's timeline semaphore completes.
     const uint32_t* read_tiles(uint32_t step_slot) const {
-        const auto& b = out_tiles_[step_slot % kRing];
+        const auto& b = out_tiles_[step_slot % kOutRing];
         if (!b.mapped) return nullptr;
         if (b.host_cached && !b.host_coherent) {
             VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b.mem, 0, VK_WHOLE_SIZE};
@@ -313,7 +315,7 @@ public:
     }
 
     VkBuffer tile_buffer(uint32_t step_slot) const {
-        return out_tiles_[step_slot % kRing].buf;
+        return out_tiles_[step_slot % kOutRing].buf;
     }
 
     VkImage l0_image(uint32_t step_slot) const {
@@ -565,6 +567,7 @@ private:
                              uint32_t src_stride_px, uint32_t y_offset,
                              VkQueryPool query_pool, uint32_t query_start) {
         const uint32_t slot = cur_slot_;
+        const uint32_t out_slot = out_cur_slot_;
         PyrSlot& cur = ring_[slot];
         const bool do_match = has_prev_;
         const uint32_t pslot = prev_slot_;
@@ -837,7 +840,7 @@ private:
                 VkDescriptorBufferInfo mi{meta_buf_.buf, 0, VK_WHOLE_SIZE};
                 VkDescriptorBufferInfo hi{h_buf_.buf, 0, VK_WHOLE_SIZE};
                 VkDescriptorBufferInfo li{out_tiles_[last_step_slot_].buf, 0, VK_WHOLE_SIZE};
-                VkDescriptorBufferInfo oi{out_tiles_[slot].buf, 0, VK_WHOLE_SIZE};
+                VkDescriptorBufferInfo oi{out_tiles_[out_slot].buf, 0, VK_WHOLE_SIZE};
                 VkWriteDescriptorSet w[7]{
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &c0i, nullptr, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &p0i, nullptr, nullptr},
@@ -859,7 +862,8 @@ private:
             }
 
             has_last_step_ = true;
-            last_step_slot_ = slot;
+            last_step_slot_ = out_slot;
+            out_cur_slot_ = (out_slot + 1u) % kOutRing;
         }
 
         if (query_pool && fn_.cmdWriteTimestamp2) {
@@ -871,10 +875,10 @@ private:
         cur_slot_ = (cur_slot_ + 1u) % kRing;
 
         RecordInfo info{};
-        info.step_slot = slot;
+        info.step_slot = out_slot;
         info.produced_step = do_match;
         info.tile_count = c_[0] * r_[0];
-        info.out_tiles_buf = out_tiles_[slot].buf;
+        info.out_tiles_buf = out_tiles_[out_slot].buf;
         return info;
     }
 
@@ -901,11 +905,12 @@ private:
     PyrSlot ring_[kRing]{};
     PyrSlot adj_prev_{};
     BufObj meta_buf_{}, q_buf_{}, h_buf_{};
-    BufObj out_tiles_[kRing]{};
+    BufObj out_tiles_[kOutRing]{};
 
     bool has_prev_ = false;
     bool has_last_step_ = false;
     uint32_t cur_slot_ = 0;
+    uint32_t out_cur_slot_ = 0;
     uint32_t prev_slot_ = 0;
     uint32_t last_step_slot_ = 0;
 };

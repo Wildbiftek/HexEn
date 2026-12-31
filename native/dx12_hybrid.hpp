@@ -79,7 +79,7 @@ struct Dx12Hybrid {
         double submitted=0, delta=0;
         int origin_x=0, origin_y=0, pair=-1;
         int step_count=0;
-        uint32_t step_slot0=0, step_slot1=0;
+        uint32_t step_slot[4]{0, 0, 0, 0};
     };
     struct GridPair {
         Resource edit, guide, upload;
@@ -98,6 +98,7 @@ struct Dx12Hybrid {
     ComPtr<ID3D12PipelineState> compute_pso, mid_pso, resolve_pso, hold_pso, flow_pso, flow_catchup_pso;
     std::unique_ptr<dx12_flow_steps::Engine> flow_steps;
     bool inline_gpu_flow_step = false;
+    bool flow_step_guided = false;
     uint64_t inline_step_draws = 0;
     Resource hold_mask;
     Resource fovea_cb;
@@ -886,7 +887,7 @@ struct Dx12Hybrid {
                 {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5u, 0, 0, 0},
                 {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0, 0, 0},
             };
-            D3D12_ROOT_PARAMETER cp[7]{};
+            D3D12_ROOT_PARAMETER cp[9]{};
             for (UINT n = 0; n < 3; ++n) {
                 cp[n].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
                 cp[n].Constants = {n, 0, 8};
@@ -895,11 +896,11 @@ struct Dx12Hybrid {
             cp[3].DescriptorTable = {1, &cr[0]};
             cp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             cp[4].DescriptorTable = {1, &cr[1]};
-            cp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-            cp[5].Descriptor = {6u, 0};
-            cp[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-            cp[6].Descriptor = {7u, 0};
-            D3D12_ROOT_SIGNATURE_DESC crs{7u, cp, 0, nullptr, kCsRootFlags};
+            for (UINT k = 0; k < 4; ++k) {
+                cp[5u + k].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                cp[5u + k].Descriptor = {6u + k, 0};
+            }
+            D3D12_ROOT_SIGNATURE_DESC crs{9u, cp, 0, nullptr, kCsRootFlags};
             ComPtr<ID3DBlob> cb, ce;
             check(D3D12SerializeRootSignature(&crs, D3D_ROOT_SIGNATURE_VERSION_1, &cb, &ce), "flow catchup root");
             check(dev->CreateRootSignature(0, cb->GetBufferPointer(), cb->GetBufferSize(),
@@ -1747,8 +1748,7 @@ struct Dx12Hybrid {
             const auto rec = flow_steps->record(cmd, i, compact_g2_only ? 0u : grid1_h, /*cross_queue_out=*/true);
             if (rec.produced_step) ++inline_step_draws;
             s.step_count = flow_steps->recent_step_count();
-            s.step_slot0 = flow_steps->recent_step_slot(0);
-            s.step_slot1 = flow_steps->recent_step_slot(1);
+            for (int k = 0; k < 4; ++k) s.step_slot[k] = flow_steps->recent_step_slot(k);
             transition(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         } else {
             s.step_count = 0;
@@ -2327,8 +2327,7 @@ struct Dx12Hybrid {
                 if (draw_timers) draw_timers->mark_step_end(cmd, i);
                 if (rec.produced_step) ++inline_step_draws;
                 s.step_count = flow_steps->recent_step_count();
-                s.step_slot0 = flow_steps->recent_step_slot(0);
-                s.step_slot1 = flow_steps->recent_step_slot(1);
+                for (int k = 0; k < 4; ++k) s.step_slot[k] = flow_steps->recent_step_slot(k);
                 ID3D12DescriptorHeap* heaps[] = {srv.Get()};
                 cmd->SetDescriptorHeaps(1, heaps);
                 if (!refine || !flow_pso) {
@@ -2361,7 +2360,8 @@ struct Dx12Hybrid {
             auto srv_h = base_gpu; srv_h.ptr += si * (15u * i + 5u);
             auto uav_h = base_gpu; uav_h.ptr += si * (flow_uav_base + i);
             if (use_catchup) {
-                gv_flow.pad1 = std::min(catchup_steps, std::min(2, s.step_count));
+                if (flow_step_guided) gv_flow.pad0 |= 4;
+                gv_flow.pad1 = std::min(catchup_steps, std::min(4, s.step_count));
                 cmd->SetComputeRootSignature(flow_catchup_root.Get());
                 cmd->SetPipelineState(flow_catchup_pso.Get());
                 cmd->SetComputeRoot32BitConstants(0, 8, &fp, 0);
@@ -2369,8 +2369,9 @@ struct Dx12Hybrid {
                 cmd->SetComputeRoot32BitConstants(2, 8, &gv_flow, 0);
                 cmd->SetComputeRootDescriptorTable(3, srv_h);
                 cmd->SetComputeRootDescriptorTable(4, uav_h);
-                cmd->SetComputeRootShaderResourceView(5, flow_steps->tile_buffer(s.step_slot0)->GetGPUVirtualAddress());
-                cmd->SetComputeRootShaderResourceView(6, flow_steps->tile_buffer(s.step_slot1)->GetGPUVirtualAddress());
+                for (UINT k = 0; k < 4u; ++k) {
+                    cmd->SetComputeRootShaderResourceView(5u + k, flow_steps->tile_buffer(s.step_slot[k])->GetGPUVirtualAddress());
+                }
             } else {
                 cmd->SetComputeRootSignature(compute_root.Get());
                 cmd->SetPipelineState(flow_pso.Get());
