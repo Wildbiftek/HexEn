@@ -36,7 +36,7 @@ struct PolicyConfig {
     double max_budget_ms = 22.0;          // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640)
     double queue_safety_reserve_ms = 4.0; // Leave >= 4 ms GPU queue headroom so Adreno never goes dry
     double min_queue_slack_ms = 2.0;      // Do not engage below 2 ms of usable queue slack (light-load guard)
-    double cadence_fraction_cap = 0.65;   // Leave >= 35% of capture interval before next WGC frame
+    double cadence_fraction_cap = 0.72;   // Leave >= 28% of capture interval before next WGC frame
     double npu_decode_margin_ms = 2.5;    // Headroom for post-HTP CPU decode + publish jitter
     double eta_miss_tolerance_ms = 2.0;   // Skip waiting if predicted NPU finish exceeds window by > 2 ms
     bool auto_backoff = true;             // Disable waits temporarily if hit rate < 25% over 60 attempts

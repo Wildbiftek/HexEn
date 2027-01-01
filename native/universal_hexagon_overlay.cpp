@@ -11312,6 +11312,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::vk_contention::AdaptiveDx12Wait vk_dx12_adapt_wait;
                 hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
                 hexen::late_apex::LateApexPolicy vk_late_apex_policy;
+                double vk_la_prev_cap_ms = 0.0;
                 hexen::vk_contention::FlowShedHold vk_shed_hold;
                 double vk_cont_prev_src_ms = 0.0;
                 uint64_t vk_cont_dropped_accum = 0;
@@ -14110,6 +14111,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     st.vk_late_apex_mode.load(std::memory_order_relaxed));
                                                 lcfg.max_budget_ms = st.vk_late_apex_budget_ms.load(std::memory_order_relaxed);
                                                 vk_late_apex_policy.configure(lcfg);
+                                                vk_la_prev_cap_ms = 0.0;
                                             }
                                             vk_shed_hold.configure(st.vk_shed_hold_ms.load(std::memory_order_relaxed));
                                             vk_cont_prev_src_ms = 0.0;
@@ -15596,6 +15598,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             // The newest effect can already belong to this frame. Never
                             // match it against an older alignment grid. Its input timeline
                             // must have completed for the producer to publish that effect.
+                            // Save whether cur_eff belonged to this frame BEFORE gpu->poll()
+                            // advances gpu->last up to cur_eff->capture_ms!
+                            const bool vk_eff_was_ahead = late && st.vk_pickup && cur_eff &&
+                                (cur_eff->capture_ms > gpu->last ||
+                                 (cur_eff->capture_ms > 0.0 && cur_eff->capture_ms >= t_frame0 - 2.0));
                             if(late && st.vk_pickup && cur_eff && cur_eff->capture_ms>gpu->last) {
                                 const auto& pair=engine.working(gpu->preset);
                                 const bool mixed=pair.is_2x && pair.pass2_idx>=0 && pair.pass2_idx!=pair.pass1_idx;
@@ -15603,7 +15610,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 gpu->poll(mixed ? engine.unified_engines[size_t(pair.pass1_idx)].get() : nullptr,
                                           *engine.unified_engines[size_t(disp_gidx)],pool,hexen::Rate::Full);
                             }
-                            const bool vk_eff_ahead = late && st.vk_pickup && cur_eff && cur_eff->capture_ms > gpu->last;
+                            const bool vk_eff_ahead = vk_eff_was_ahead || (late && st.vk_pickup && cur_eff && cur_eff->capture_ms > gpu->last);
                             have_edit=(gpu->ready || vk_eff_ahead) && cur_eff && cur_eff->out_gidx==disp_gidx &&
                                 cur_eff->proxy.size()==size_t(gpu->grid2_w)*gpu->grid2_h*3 &&
                                 cur_eff->edit.size()==size_t(gpu->grid2_w)*gpu->grid2_h*3;
@@ -15622,6 +15629,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     gpu->generated = nullptr;
                                     gpu->predicted_at = 0;
                                     ++hs.identity_align_skips;
+                                    if (pipe.alignment.match_eval.enabled() && gpu->second.size() == cur_eff->proxy.size()) {
+                                        const auto& e_mme = *engine.unified_engines[size_t(disp_gidx)];
+                                        pipe.alignment.observe_match_eval(
+                                            cur_eff->proxy, gpu->second.data(),
+                                            e_mme.grid_w(), e_mme.grid_h(), aligned,
+                                            std::max(0.0, gpu->last - cur_eff->capture_ms),
+                                            (gpu->vk && !st.hybrid_check) ? gpu->vk : nullptr,
+                                            (gpu->dx && !st.hybrid_check) ? gpu->dx : nullptr);
+                                    }
                                 } else {
                                     // Borrow live Framewarp 5x3 native-resolution patch velocity (zero extra GPU work)
                                     // as an extra multi-layer coarse seed when DX12 Overlap has an active Slipstream field.
@@ -16500,11 +16516,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         hexen::late_apex::PolicyInputs pin{};
                                         pin.now_ms = started;
                                         pin.capture_ms = t_frame0;
-                                        pin.npu_busy = pipe.npu_busy_atomic.load(std::memory_order_acquire);
-                                        pin.npu_start_ms = pipe.npu_start_ms_atomic.load(std::memory_order_acquire);
+                                        const bool htp_busy = pipe.npu_busy_atomic.load(std::memory_order_acquire);
+                                        const bool job_armed = detached && !vk_no_npu_cur;
+                                        pin.npu_busy = htp_busy || job_armed;
+                                        const double raw_start = pipe.npu_start_ms_atomic.load(std::memory_order_acquire);
+                                        pin.npu_start_ms = (htp_busy && raw_start > 0.0)
+                                            ? raw_start
+                                            : std::min(started, t_frame0 + 1.8);
                                         pin.npu_ema_ms = pipe.npu_ema_ms_atomic.load(std::memory_order_acquire);
                                         pin.queue_wait_ms = vk->last_draw_queue_wait_ms();
-                                        pin.cadence_ms = gpu->cadence.interval;
+                                        const double real_cad_ms = (vk_la_prev_cap_ms > 0.0 && t_frame0 > vk_la_prev_cap_ms)
+                                            ? (t_frame0 - vk_la_prev_cap_ms) : gpu->cadence.interval;
+                                        vk_la_prev_cap_ms = t_frame0;
+                                        pin.cadence_ms = real_cad_ms;
                                         pin.current_corr_age_ms = (pipe.disp_capture_ms > 0.0 && t_frame0 >= pipe.disp_capture_ms)
                                             ? (t_frame0 - pipe.disp_capture_ms) : 999.0;
                                         const auto dec = vk_late_apex_policy.decide(pin);
