@@ -467,6 +467,7 @@ struct ApexRenderer final : AsyncVk {
         double drawSubmitWallMs = 0.0;
         uint64_t drawSubmitHostTick = 0;
         double drawCaptureWallMs = 0.0;
+        double drawLaWaitMs = 0.0;
         int64_t drawPresentQpc = 0;
         hexen::late_apex::DrawMetaTag drawMeta{};
         ImageObj compactImg;     // Pure Vulkan compact proxy (always UBWC / GMEM tile-eligible!)
@@ -565,6 +566,8 @@ struct ApexRenderer final : AsyncVk {
     uint64_t dx12WaitOver40Ms = 0;
     std::vector<double> presentWaitSamples;
     double armedFrameCaptureWallMs = 0.0;
+    double armedDrawLaWaitMs = 0.0;
+    std::atomic<double> lastDrawTotalSlackMs{-1.0};
     std::vector<FrameStageSplitSample> frameStageSplit;
     hexen::late_apex::ShadowTracker* lateApexShadow = nullptr;
     hexen::late_apex::DrawMetaTag armedDrawMeta{};
@@ -1567,6 +1570,7 @@ struct ApexRenderer final : AsyncVk {
                     const auto timing = drawClock.compute_submit_timing(s.drawSubmitHostTick, dts[4], dts[5]);
                     if (timing.valid) {
                         lastDrawQueueWaitMs.store(timing.queue_wait_ms, std::memory_order_relaxed);
+                        lastDrawTotalSlackMs.store(timing.queue_wait_ms + s.drawLaWaitMs, std::memory_order_relaxed);
                         lastDrawServiceMs.store(timing.service_ms, std::memory_order_relaxed);
                         if (s.drawPresentQpc > 0 && s.drawSubmitWallMs > 0.0 && frameStageSplit.size() < 16384u) {
                             const double capWall = (s.drawCaptureWallMs > 0.0) ? s.drawCaptureWallMs : s.captureWallMs;
@@ -1616,6 +1620,7 @@ struct ApexRenderer final : AsyncVk {
         s.drawSubmitHostTick = 0ull;
         s.drawSubmitWallMs = 0.0;
         s.drawCaptureWallMs = 0.0;
+        s.drawLaWaitMs = 0.0;
         s.drawPresentQpc = 0;
         s.drawMeta = {};
     }
@@ -5016,6 +5021,8 @@ struct ApexRenderer final : AsyncVk {
         }
         s.drawSubmitHostTick = uint64_t(subQpc.QuadPart);
         s.drawSubmitWallMs = subWallMs;
+        s.drawLaWaitMs = armedDrawLaWaitMs;
+        armedDrawLaWaitMs = 0.0;
         s.drawSubmitSeq = ++drawSubmitCounter;
         s.drawMeta = armedDrawMeta;
         if (s.drawMeta.draw_seq == 0) s.drawMeta.draw_seq = s.drawSubmitSeq;
@@ -5692,6 +5699,14 @@ struct ApexRenderer final : AsyncVk {
 
     double last_draw_queue_wait_ms() const override {
         return lastDrawQueueWaitMs.load(std::memory_order_relaxed);
+    }
+
+    double last_draw_total_slack_ms() const override {
+        return lastDrawTotalSlackMs.load(std::memory_order_relaxed);
+    }
+
+    void set_next_draw_la_wait_ms(double wait_ms) override {
+        armedDrawLaWaitMs = std::max(0.0, wait_ms);
     }
 
     std::string queue_families_summary() const override { return queueFamiliesSummary; }

@@ -33,12 +33,12 @@ enum class Mode : int {
 
 struct PolicyConfig {
     Mode mode = Mode::Off;
-    double max_budget_ms = 22.0;          // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640)
-    double queue_safety_reserve_ms = 4.0; // Leave >= 4 ms GPU queue headroom so Adreno never goes dry
+    double max_budget_ms = 25.0;          // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640)
+    double queue_safety_reserve_ms = 3.0; // Leave >= 3 ms GPU queue headroom so Adreno never goes dry
     double min_queue_slack_ms = 2.0;      // Do not engage below 2 ms of usable queue slack (light-load guard)
     double cadence_fraction_cap = 0.72;   // Leave >= 28% of capture interval before next WGC frame
-    double npu_decode_margin_ms = 2.5;    // Headroom for post-HTP CPU decode + publish jitter
-    double eta_miss_tolerance_ms = 2.0;   // Skip waiting if predicted NPU finish exceeds window by > 2 ms
+    double npu_decode_margin_ms = 2.0;    // Headroom for post-HTP CPU decode + publish jitter
+    double eta_miss_tolerance_ms = 2.5;   // Skip waiting if predicted NPU finish exceeds window by > 2.5 ms
     bool auto_backoff = true;             // Disable waits temporarily if hit rate < 25% over 60 attempts
     uint32_t backoff_window = 60;
     double backoff_min_hit_rate = 0.25;
@@ -51,7 +51,8 @@ struct PolicyInputs {
     bool npu_busy = false;
     double npu_start_ms = 0.0;
     double npu_ema_ms = 0.0;
-    double queue_wait_ms = -1.0;          // Latest calibrated submit->GPU start ms (<0 if unavailable)
+    double queue_wait_ms = -1.0;          // Raw post-wait submit->GPU start ms (<0 if unavailable)
+    double total_slack_ms = -1.0;         // Invariant unwaited slack = submit->GPU + that draw's la_wait (<0 => use queue_wait_ms)
     double cadence_ms = 0.0;              // Latest capture interval ms
     double current_corr_age_ms = 0.0;     // capture_ms - currently displayed correction source_ms
 };
@@ -100,8 +101,10 @@ public:
     void reset() noexcept {
         stats_ = {};
         queue_wait_ema_ms_ = 0.0;
+        raw_qw_ema_ms_ = 0.0;
         cadence_ema_ms_ = 0.0;
         has_queue_ema_ = false;
+        has_raw_qw_ema_ = false;
         has_cadence_ema_ = false;
         win_attempts_ = 0;
         win_hits_ = 0;
@@ -112,13 +115,21 @@ public:
         PolicyDecision d{};
         ++stats_.frames_observed;
 
-        // Update smoothed queue wait and cadence EMAs even in shadow mode.
-        if (in.queue_wait_ms >= 0.0 && in.queue_wait_ms < 250.0) {
+        // Track INVARIANT unwaited GPU queue slack (submit->GPU + that draw's own late-apex wait)
+        // so consuming queue slack via CPU waiting does NOT feed back and cause 50/50 frame ping-pong!
+        const double eff_slack_sample = (in.total_slack_ms >= 0.0) ? in.total_slack_ms : in.queue_wait_ms;
+        if (eff_slack_sample >= 0.0 && eff_slack_sample < 250.0) {
             queue_wait_ema_ms_ = has_queue_ema_
-                ? (0.80 * queue_wait_ema_ms_ + 0.20 * in.queue_wait_ms)
-                : in.queue_wait_ms;
+                ? (0.85 * queue_wait_ema_ms_ + 0.15 * eff_slack_sample)
+                : eff_slack_sample;
             has_queue_ema_ = true;
             stats_.queue_wait_ema_ms = queue_wait_ema_ms_;
+        }
+        if (in.queue_wait_ms >= 0.0 && in.queue_wait_ms < 250.0) {
+            raw_qw_ema_ms_ = has_raw_qw_ema_
+                ? (0.85 * raw_qw_ema_ms_ + 0.15 * in.queue_wait_ms)
+                : in.queue_wait_ms;
+            has_raw_qw_ema_ = true;
         }
         if (in.cadence_ms >= 4.0 && in.cadence_ms < 250.0) {
             cadence_ema_ms_ = has_cadence_ema_
@@ -153,7 +164,9 @@ public:
             return d;
         }
 
-        d.queue_slack_ms = std::max(0.0, queue_wait_ema_ms_ - cfg_.queue_safety_reserve_ms);
+        // Smooth safety trim if raw post-wait GPU queue wait approaches dry (< 2.0 ms).
+        const double dry_trim = (has_raw_qw_ema_ && raw_qw_ema_ms_ < 2.0) ? (2.0 - raw_qw_ema_ms_) : 0.0;
+        d.queue_slack_ms = std::max(0.0, queue_wait_ema_ms_ - cfg_.queue_safety_reserve_ms - dry_trim);
         if (d.queue_slack_ms < cfg_.min_queue_slack_ms) {
             ++stats_.skips_light_gpu;
             d.reason = "light_gpu";
@@ -179,7 +192,7 @@ public:
             return d;
         }
 
-        d.wait_budget_ms = std::min(safe_window, d.npu_rem_est_ms + 1.5);
+        d.wait_budget_ms = std::min(safe_window, d.npu_rem_est_ms + 2.0);
         d.reason = "wait";
         return d;
     }
@@ -213,8 +226,10 @@ private:
     PolicyConfig cfg_{};
     PolicyStats stats_{};
     double queue_wait_ema_ms_ = 0.0;
+    double raw_qw_ema_ms_ = 0.0;
     double cadence_ema_ms_ = 0.0;
     bool has_queue_ema_ = false;
+    bool has_raw_qw_ema_ = false;
     bool has_cadence_ema_ = false;
     uint32_t win_attempts_ = 0;
     uint32_t win_hits_ = 0;
