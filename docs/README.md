@@ -1,6 +1,6 @@
 # HexEn field guide
 
-**[r41 Late Apex](R41_RELEASE.md)** ([validation report](R41_VALIDATION_AND_FINDINGS.md)) is the latest release, introducing a GPU-fenced 4-slot immutable `CorrectionRing` and capture-decoupled Vulkan Async **`--vk-late-apex deferred` (Default ON, `--no-vk-late-apex` opt-out)** that slashes UE5 `1×` foveated confirmed age **`−34.4 / −32.2 ms` (`80.6/125.6 → 45.2/90.8 ms`)**, cuts `recon_p95` **`51.0 → 2.00 ms`**, drops variable-speed mismatch **`−84%` (`6.54 → 1.04%`, `0.00%` still)**, beats DX12 Overlap `7/7 PASS` in *Clair Obscur*, and stands down `97.2%` cleanly on CryEngine *KCD II* (`7/7 Primary + 4/4 Picture PASS`). **[r40 Contact Patch](R40_RELEASE.md)** ([validation report](R40_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r41 history.
+**[r42 Speed Trap](R42_RELEASE.md)** ([validation report](R42_VALIDATION_AND_FINDINGS.md), [r43 swapchain-bypass plan](R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md)) is the latest release, proving **Hypothesis B** (Qualcomm's Windows `vkQueuePresentKHR` WSI tax: `+8.6–8.8 ms` *KCD II*, `+3.6–3.7 ms` *Clair Obscur*, reproduced on a 0-shader minimal probe after `0.10–0.14 ms` `drawDoneSem`), fixing Pure Vulkan's *Clair Obscur* foveated inversion (`13.1 → 20.97/s`, `+5.95/s`), confirming DX12 `8×8` flow (`3/3` picture IMPROVED, `0` regressions), sweeping **`7/7 PRIMARY IMPROVED`** vs DX12 in *Clair Obscur* `1x_512`, and passing `808/808` idle-GPU repo tests + `10/10` HW suites + `6/6` `--verify-*`. **[r41 Late Apex](R41_RELEASE.md)** ([validation report](R41_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r42 history.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -9,8 +9,9 @@ For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
 For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
 
-## Recent releases & validation (r30–r41)
+## Recent releases & validation (r30–r42)
 
+- [r42 · Speed Trap release notes](R42_RELEASE.md), [two-game forensics & Pure Vulkan validation](R42_VALIDATION_AND_FINDINGS.md), & [r43 Windows Vulkan swapchain-bypass plan](R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md)
 - [r41 · Late Apex release notes](R41_RELEASE.md) & [two-game live AC validation & Late-Apex scheduling report](R41_VALIDATION_AND_FINDINGS.md)
 - [r40 · Contact Patch release notes](R40_RELEASE.md) & [two-game live AC validation & 8×8 flow report](R40_VALIDATION_AND_FINDINGS.md)
 - [r39 · Slingshot release notes](R39_RELEASE.md) & [two-game live AC validation & separable proxy audit](R39_VALIDATION_AND_FINDINGS.md)
