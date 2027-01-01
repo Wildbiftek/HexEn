@@ -3552,6 +3552,7 @@ struct OverlayState {
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
     std::atomic<int> vk_pace_before_capture_mode{1}; // r36: 0=off, 1=auto (DEFAULT), 2=on (--no-vk-pace-before-capture opt-out)
     std::atomic<int> vk_draw_pace_mode{0};           // r40 Step 4b: 0=off (DEFAULT), 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
+    std::atomic<bool> vk_draw_complete_watch{false}; // r42 Step 1a: per-frame host drawDoneSem watcher (--vk-draw-complete-watch)
     std::atomic<int> vk_late_apex_mode{2};           // r41: 0=off, 1=shadow, 2=deferred (DEFAULT ON; --no-vk-late-apex to opt out)
     std::atomic<double> vk_late_apex_budget_ms{28.0}; // r41 Step 2d: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
@@ -9207,18 +9208,26 @@ struct SessionTelemetry {
             }()},
             {"frame_stage_split", [&]() -> Json {
                 Json rows = Json::array();
+                auto r3 = [](double v) -> double { return (v < -0.5) ? -1.0 : (std::round(v * 1000.0) * 0.001); };
                 for (const auto& sp : frame_stage_split) {
                     rows.push_back({
                         sp.present_qpc,
                         std::round(sp.cap_to_submit_ms * 1000.0) * 0.001,
                         std::round(sp.submit_to_gpu_start_ms * 1000.0) * 0.001,
                         std::round(sp.gpu_start_to_end_ms * 1000.0) * 0.001,
-                        std::round(sp.submit_to_present_ms * 1000.0) * 0.001
+                        std::round(sp.submit_to_present_ms * 1000.0) * 0.001,
+                        r3(sp.submit_to_host_complete_ms),
+                        r3(sp.acquire_wait_gpu_ms),
+                        r3(sp.recon_after_acq_ms),
+                        (sp.submit_to_host_complete_ms >= 0.0)
+                            ? (std::round(sp.draw_end_to_host_complete_ms * 1000.0) * 0.001) : -1.0
                     });
                 }
                 return Json{
                     {"columns", {"present_qpc", "cap_to_submit_ms", "submit_to_gpu_start_ms",
-                                 "gpu_start_to_end_ms", "submit_to_present_ms"}},
+                                 "gpu_start_to_end_ms", "submit_to_present_ms",
+                                 "submit_to_host_complete_ms", "acquire_wait_gpu_ms",
+                                 "recon_after_acq_ms", "draw_end_to_host_complete_ms"}},
                     {"rows", std::move(rows)},
                 };
             }()},
@@ -14096,6 +14105,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_flow_8x8.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkDrawPaceMode =
                                             want_vk_sync ? 0 : st.vk_draw_pace_mode.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkDrawCompleteWatch =
+                                            st.vk_draw_complete_watch.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -26510,6 +26521,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_hide_present_wait = false;
     hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
     hexen::vk_contention::DrawPaceMode vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
+    bool vk_draw_complete_watch = false;
     hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Deferred;
     double vk_late_apex_budget_ms = 28.0;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
@@ -26975,6 +26987,8 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-draw-pace off|fence|late_depth1|both");
             }
             else if (arg == L"--no-vk-draw-pace") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
+            else if (arg == L"--vk-draw-complete-watch") vk_draw_complete_watch = true;
+            else if (arg == L"--no-vk-draw-complete-watch") vk_draw_complete_watch = false;
             else if (arg == L"--vk-late-apex" || arg.rfind(L"--vk-late-apex=", 0) == 0) {
                 const std::string v = to_lower_ascii(utf8_from_wide(
                     arg == L"--vk-late-apex" ? need() : std::wstring(arg.substr(15))));
@@ -28141,6 +28155,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_hide_present_wait.store(vk_hide_present_wait);
         st.vk_pace_before_capture_mode.store(int(vk_pace_before_capture_mode));
         st.vk_draw_pace_mode.store(int(vk_draw_pace_mode));
+        st.vk_draw_complete_watch.store(vk_draw_complete_watch);
     st.vk_late_apex_mode.store(int(vk_late_apex_mode));
     st.vk_late_apex_budget_ms.store(vk_late_apex_budget_ms);
         st.vk_pace_before_wait_bonus_ms.store(vk_pace_before_wait_bonus_ms);

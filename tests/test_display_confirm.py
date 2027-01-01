@@ -880,6 +880,56 @@ class DisplayConfirmTests(unittest.TestCase):
             self.assertAlmostEqual(sp["capture_to_on_screen_ms"]["p50"], 19.0, places=2)
             self.assertAlmostEqual(sp["present_to_on_screen_ms"]["p50"], 15.8, places=2)
 
+    def test_r42_step1_post_draw_hypothesis_a_vs_b_and_over10(self):
+        freq = 10_000_000
+        pid = 9002
+        base_qpc = 400 * freq
+
+        def run_case(sub_to_host_ms: float, pm_render_present_ms: float, acq_wait_ms: float, recon_after_ms: float):
+            pm_rows = []
+            split_rows = []
+            # 10 frames: c2s=2.0, s2g=4.0, g2e=2.0 (so gpu_end_rel=6.0), s2p=0.2,
+            # ud=18.0. Half the frames have s2g=12.0 so over10_pct=50.0% on s2g.
+            for i in range(10):
+                t = base_qpc + int(round(i * 0.038 * freq))
+                s2g = 12.0 if i < 5 else 4.0
+                g2e = 2.0
+                gpu_end = s2g + g2e
+                s2hc = gpu_end + sub_to_host_ms
+                pm_rp = (gpu_end + pm_render_present_ms) - 0.2  # sub_to_pm_gpu = s2p + pm_rp
+                pm_rows.append((pid, freq, t, 1, 38.0 if i else "", 24.0, 0, 8, pm_rp, 0.2))
+                split_rows.append([t, 2.0, s2g, g2e, 0.2, s2hc, acq_wait_ms, recon_after_ms, sub_to_host_ms])
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "pm_ab.csv"
+                _write_csv(p, pm_rows)
+                res = dc.parse_presentmon_csv(
+                    p,
+                    pid=pid,
+                    qpc_window=(base_qpc - freq, base_qpc + 2 * freq),
+                    qpc_frequency=freq,
+                    expected_duration_s=0.35,
+                    expected_real_presents=10,
+                    stage_split_rows=split_rows,
+                )
+            return res["stage_split"]
+
+        # Hypothesis A: host completion is ALSO late (+6.0 ms after qBase+7), PM GPU complete matches host (+0.2 ms)
+        sp_a = run_case(sub_to_host_ms=6.0, pm_render_present_ms=6.2, acq_wait_ms=11.0, recon_after_ms=1.5)
+        self.assertAlmostEqual(sp_a["gpu_end_to_host_complete_ms"]["mean"], 6.0, places=2)
+        self.assertAlmostEqual(sp_a["host_complete_to_pm_gpu_ms"]["mean"], 0.2, places=2)
+        self.assertAlmostEqual(sp_a["gpu_end_to_pm_gpu_ms"]["mean"], 6.2, places=2)
+        self.assertAlmostEqual(sp_a["acquire_wait_gpu_ms"]["mean"], 11.0, places=2)
+        self.assertAlmostEqual(sp_a["acquire_wait_gpu_ms"]["over10_pct"], 100.0, places=1)
+        self.assertAlmostEqual(sp_a["recon_after_acq_ms"]["mean"], 1.5, places=2)
+        self.assertAlmostEqual(sp_a["recon_after_acq_ms"]["over10_pct"], 0.0, places=1)
+        self.assertAlmostEqual(sp_a["submit_to_gpu_start_ms"]["over10_pct"], 50.0, places=1)
+
+        # Hypothesis B: host completion is EARLY (+0.2 ms after qBase+7), only PresentMon GPU complete is late (+6.0 ms)
+        sp_b = run_case(sub_to_host_ms=0.2, pm_render_present_ms=6.2, acq_wait_ms=0.1, recon_after_ms=1.6)
+        self.assertAlmostEqual(sp_b["gpu_end_to_host_complete_ms"]["mean"], 0.2, places=2)
+        self.assertAlmostEqual(sp_b["host_complete_to_pm_gpu_ms"]["mean"], 6.0, places=2)
+        self.assertAlmostEqual(sp_b["gpu_end_to_pm_gpu_ms"]["mean"], 6.2, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

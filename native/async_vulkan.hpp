@@ -63,6 +63,7 @@ struct AsyncVk {
         bool flowStepGuided = true;     // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
         bool vkFlow8x8 = true;          // r40 Step 3: 8x8 Vulkan flow field (default ON; --no-vk-flow-8x8 opt-out)
         int vkDrawPaceMode = 0;         // r40 Step 4b: 0=off, 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
+        bool vkDrawCompleteWatch = false; // r42 Step 1a: Dedicated thread watches drawDoneSem per frame (default OFF)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -372,6 +373,11 @@ struct AsyncVk {
         double submit_to_gpu_start_ms = 0.0;
         double gpu_start_to_end_ms = 0.0;
         double submit_to_present_ms = 0.0;
+        // r42 Step 1a + 1c optional fields (-1.0 when not measured):
+        double submit_to_host_complete_ms = -1.0;
+        double acquire_wait_gpu_ms = -1.0;
+        double recon_after_acq_ms = -1.0;
+        double draw_end_to_host_complete_ms = -1.0;
     };
     virtual PresentPacingStats present_pacing_stats() const { return {}; }
     virtual uint64_t pace_before_capture_wait_count() const { return 0; }

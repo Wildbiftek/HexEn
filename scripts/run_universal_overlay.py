@@ -935,6 +935,8 @@ def main() -> int:
                     help="Bounded Async draw wait for DX12 compute proxy before Pure Vulkan fallback: 0..40 ms or 'auto' (default: 6)")
     ap.add_argument("--vk-draw-pace", choices=["off", "fence", "late_depth1", "both"], default=None,
                     help="Experimental Vulkan draw-time / unfinished-draw pacing trigger (off|fence|late_depth1|both; default: off)")
+    ap.add_argument("--vk-draw-complete-watch", action="store_true", default=False,
+                    help="Opt-in per-frame host drawDoneSem watcher thread for post-draw latency forensics (default: off)")
     ap.add_argument("--inject-dx12-input-fault", default=None,
                     help="Test switch: inject DX12 input fault (init|timeout|device_lost[:after_frames])")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
@@ -1493,6 +1495,8 @@ def main() -> int:
         cmd += ["--vk-dx12-async-wait", str(args.vk_dx12_async_wait)]
     if args.vk_draw_pace is not None:
         cmd += ["--vk-draw-pace", args.vk_draw_pace]
+    if args.vk_draw_complete_watch:
+        cmd.append("--vk-draw-complete-watch")
     if args.inject_dx12_input_fault:
         cmd += ["--inject-dx12-input-fault", args.inject_dx12_input_fault]
     if args.vk_adaptive_contention is not None:

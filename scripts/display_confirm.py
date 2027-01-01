@@ -30,7 +30,7 @@ def _pct(values: list[float], q: float) -> float | None:
 
 def _dist(values: list[float]) -> dict[str, float | int | None]:
     if not values:
-        return {"n": 0, "p50": None, "p95": None, "p99": None, "max": None, "mean": None}
+        return {"n": 0, "p50": None, "p95": None, "p99": None, "max": None, "mean": None, "over10_pct": None}
     return {
         "n": len(values),
         "p50": _pct(values, 0.50),
@@ -38,6 +38,7 @@ def _dist(values: list[float]) -> dict[str, float | int | None]:
         "p99": _pct(values, 0.99),
         "max": round(max(values), 3),
         "mean": round(sum(values) / len(values), 3),
+        "over10_pct": round(100.0 * sum(1 for v in values if v > 10.0) / len(values), 2),
     }
 
 
@@ -370,13 +371,13 @@ def parse_presentmon_csv(
     joined_age_dist["total_session_presents"] = join_total
     joined_age_dist["match_rate_pct"] = join_match_rate
 
-    # r40 Step 4a: Per-frame QPC join of [present_qpc, cap_to_submit, submit_to_gpu_start,
-    # gpu_start_to_end, submit_to_present] against PresentMon confirmed display times.
-    # Splits each displayed frame cleanly into:
-    #   capture -> submit -> GPU start -> GPU end -> on screen.
+    # r40 Step 4a + r42 Step 1a/1c/1d: Per-frame QPC join of
+    # [present_qpc, cap_to_submit, submit_to_gpu_start, gpu_start_to_end, submit_to_present,
+    #  opt: submit_to_host_complete, acquire_wait_gpu, recon_after_acq, draw_end_to_host_complete]
+    # against PresentMon render_present_ms (GPU complete) and until_displayed_ms (on screen).
     stage_split_summary: dict[str, Any] | None = None
     if stage_split_rows:
-        parsed_sp: list[tuple[int, float, float, float, float]] = []
+        parsed_sp: list[tuple[int, float, float, float, float, float | None, float | None, float | None]] = []
         for sp_item in stage_split_rows:
             if not isinstance(sp_item, (list, tuple)) or len(sp_item) < 5:
                 continue
@@ -386,13 +387,21 @@ def parse_presentmon_csv(
                 s2g = float(sp_item[2])
                 g2e = float(sp_item[3])
                 s2p = float(sp_item[4])
+                s2hc = float(sp_item[5]) if len(sp_item) >= 6 and sp_item[5] is not None else -1.0
+                acqw = float(sp_item[6]) if len(sp_item) >= 7 and sp_item[6] is not None else -1.0
+                raca = float(sp_item[7]) if len(sp_item) >= 8 and sp_item[7] is not None else -1.0
             except (TypeError, ValueError):
                 continue
             if pq <= 0 or not all(math.isfinite(x) for x in (c2s, s2g, g2e, s2p)):
                 continue
             if qpc_window is not None and not (lo <= pq <= hi):
                 continue
-            parsed_sp.append((pq, c2s, s2g, g2e, s2p))
+            parsed_sp.append((
+                pq, c2s, s2g, g2e, s2p,
+                s2hc if (math.isfinite(s2hc) and s2hc >= 0.0) else None,
+                acqw if (math.isfinite(acqw) and acqw >= 0.0) else None,
+                raca if (math.isfinite(raca) and raca >= 0.0) else None,
+            ))
         parsed_sp.sort(key=lambda x: x[0])
         sp_c2s: list[float] = []
         sp_s2g: list[float] = []
@@ -400,11 +409,17 @@ def parse_presentmon_csv(
         sp_e2o: list[float] = []
         sp_c2o: list[float] = []
         sp_p2o: list[float] = []
+        sp_e2hc: list[float] = []
+        sp_hc2pm: list[float] = []
+        sp_e2pm: list[float] = []
+        sp_pm2o: list[float] = []
+        sp_acqw: list[float] = []
+        sp_raca: list[float] = []
         sp_matched = 0
         tol_ticks = int(round((join_tolerance_ms * 0.001) * freq))
         ev_idx = 0
         n_ev = len(events)
-        for pq, c2s, s2g, g2e, s2p in parsed_sp:
+        for pq, c2s, s2g, g2e, s2p, s2hc, acqw, raca in parsed_sp:
             while ev_idx < n_ev and events[ev_idx]["tick"] < pq - tol_ticks:
                 ev_idx += 1
             best_i = -1
@@ -425,7 +440,8 @@ def parse_presentmon_csv(
             ud = ev["until_displayed_ms"]
             skew_ms = ((ev["tick"] - pq) / freq) * 1000.0
             sub_to_on_screen = s2p + skew_ms + ud
-            gpu_end_to_on_screen = sub_to_on_screen - (s2g + g2e)
+            gpu_end_rel = s2g + g2e
+            gpu_end_to_on_screen = sub_to_on_screen - gpu_end_rel
             cap_to_on_screen = c2s + sub_to_on_screen
             sp_c2s.append(c2s)
             sp_s2g.append(s2g)
@@ -433,6 +449,19 @@ def parse_presentmon_csv(
             sp_e2o.append(gpu_end_to_on_screen)
             sp_c2o.append(cap_to_on_screen)
             sp_p2o.append(ud)
+            if s2hc is not None:
+                sp_e2hc.append(s2hc - gpu_end_rel)
+            rp = ev.get("render_present_ms")
+            if rp is not None:
+                sub_to_pm_gpu = s2p + skew_ms + rp
+                sp_e2pm.append(sub_to_pm_gpu - gpu_end_rel)
+                sp_pm2o.append(ud - rp)
+                if s2hc is not None:
+                    sp_hc2pm.append(sub_to_pm_gpu - s2hc)
+            if acqw is not None:
+                sp_acqw.append(acqw)
+            if raca is not None:
+                sp_raca.append(raca)
             sp_matched += 1
         stage_split_summary = {
             "total_rows": len(parsed_sp),
@@ -444,6 +473,12 @@ def parse_presentmon_csv(
             "gpu_end_to_on_screen_ms": _dist(sp_e2o),
             "capture_to_on_screen_ms": _dist(sp_c2o),
             "present_to_on_screen_ms": _dist(sp_p2o),
+            "gpu_end_to_host_complete_ms": _dist(sp_e2hc),
+            "host_complete_to_pm_gpu_ms": _dist(sp_hc2pm),
+            "gpu_end_to_pm_gpu_ms": _dist(sp_e2pm),
+            "pm_gpu_to_on_screen_ms": _dist(sp_pm2o),
+            "acquire_wait_gpu_ms": _dist(sp_acqw),
+            "recon_after_acq_ms": _dist(sp_raca),
         }
 
     return {

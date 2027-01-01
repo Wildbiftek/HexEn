@@ -47,6 +47,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "vkApexProxyBox.hpp"
@@ -343,6 +344,10 @@ struct ApexRenderer final : AsyncVk {
     std::condition_variable drawObsCv;
     std::deque<DrawObsItem> drawObsQueue;
     bool drawObsQuit = false;
+    std::mutex drawHostCompleteMu;
+    std::unordered_map<uint64_t, double> drawHostCompleteMap;
+    static constexpr uint32_t kSlotQueries = 14u;
+    static constexpr uint32_t kFillQBase = kSlotQueries * 3u;
     uint64_t autoOnTransitions = 0;
     uint64_t autoOffTransitions = 0;
     bool dynamicSingleSubmit = false;
@@ -469,6 +474,7 @@ struct ApexRenderer final : AsyncVk {
         double drawCaptureWallMs = 0.0;
         double drawLaWaitMs = 0.0;
         int64_t drawPresentQpc = 0;
+        uint64_t drawWatchTicket = 0;
         hexen::late_apex::DrawMetaTag drawMeta{};
         ImageObj compactImg;     // Pure Vulkan compact proxy (always UBWC / GMEM tile-eligible!)
         ImageObj compactHostImg; // Dedicated host-upload target only when DX12 input producer is active
@@ -571,6 +577,7 @@ struct ApexRenderer final : AsyncVk {
     std::mutex drawSlackMu;
     std::vector<DrawSlackSample> retiredDrawSlackSamples;
     std::vector<FrameStageSplitSample> frameStageSplit;
+    std::vector<uint64_t> frameStageTickets;
     hexen::late_apex::ShadowTracker* lateApexShadow = nullptr;
     hexen::late_apex::DrawMetaTag armedDrawMeta{};
     std::string lateApexCapsSummary;
@@ -1530,8 +1537,9 @@ struct ApexRenderer final : AsyncVk {
         auto span = [&](uint64_t a, uint64_t b) -> double {
             return double((b - a) & tsMask) * tickMs;
         };
-        const uint32_t qBase = uint32_t(slotIdx) * 12u;
+        const uint32_t qBase = uint32_t(slotIdx) * kSlotQueries;
         double proxyMs = 0.0, flowMs = 0.0, reconMs = 0.0, drawMs = 0.0;
+        double preAcqWaitMs = -1.0, reconAfterAcqMs = -1.0;
         bool gotDraw = false;
         if (s.hasProxyTs) {
             uint64_t pts[2]{};
@@ -1563,6 +1571,18 @@ struct ApexRenderer final : AsyncVk {
                 flowMs = s.hasFlowTs ? span(dts[0], dts[1]) : 0.0;
                 reconMs = span(dts[2], dts[3]);
                 drawMs = span(dts[4], dts[5]);
+                // r42 Step 1c: Separate swapchain acquireSem wait (pre-scPre -> post-scPre)
+                // from true recon renderpass execution (post-scPre -> post-EndRendering).
+                uint64_t acqTs[2]{};
+                if (vkGetQueryPoolResults(dev, queryPool, qBase + 12u, 2, sizeof(acqTs), acqTs,
+                                          sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                    // acqTs[0] = qBase+12 (post-scPre COLOR_ATTACHMENT_OUTPUT)
+                    // acqTs[1] = qBase+13 (pre-scPre COMPUTE_SHADER)
+                    const double aw = span(acqTs[1], acqTs[0]);
+                    const double ra = span(acqTs[0], dts[3]);
+                    if (aw >= 0.0 && aw < 250.0) preAcqWaitMs = aw;
+                    if (ra >= 0.0 && ra < 250.0) reconAfterAcqMs = ra;
+                }
                 if (drawMs >= 0.0 && drawMs < 200.0) {
                     lastRealGpuMs.store(drawMs, std::memory_order_relaxed);
                     drawLateDepth1.observe_draw_gpu_ms(drawMs);
@@ -1586,7 +1606,28 @@ struct ApexRenderer final : AsyncVk {
                                 const double capToSub = std::max(0.0, s.drawSubmitWallMs - capWall);
                                 const double subToPres = double(s.drawPresentQpc) * qpcMs - s.drawSubmitWallMs;
                                 if (capToSub < 500.0 && subToPres >= -5.0 && subToPres < 500.0) {
-                                    frameStageSplit.push_back({s.drawPresentQpc, capToSub, timing.queue_wait_ms, timing.gpu_exec_ms, subToPres});
+                                    double subToHost = -1.0;
+                                    double endToHost = -1.0;
+                                    if (s.drawWatchTicket > 0) {
+                                        std::lock_guard<std::mutex> hlk(drawHostCompleteMu);
+                                        auto it = drawHostCompleteMap.find(s.drawWatchTicket);
+                                        if (it != drawHostCompleteMap.end()) {
+                                            subToHost = it->second;
+                                            endToHost = subToHost - (timing.queue_wait_ms + timing.gpu_exec_ms);
+                                        }
+                                    }
+                                    FrameStageSplitSample sp{};
+                                    sp.present_qpc = s.drawPresentQpc;
+                                    sp.cap_to_submit_ms = capToSub;
+                                    sp.submit_to_gpu_start_ms = timing.queue_wait_ms;
+                                    sp.gpu_start_to_end_ms = timing.gpu_exec_ms;
+                                    sp.submit_to_present_ms = subToPres;
+                                    sp.submit_to_host_complete_ms = subToHost;
+                                    sp.acquire_wait_gpu_ms = preAcqWaitMs;
+                                    sp.recon_after_acq_ms = reconAfterAcqMs;
+                                    sp.draw_end_to_host_complete_ms = endToHost;
+                                    frameStageSplit.push_back(sp);
+                                    frameStageTickets.push_back(s.drawWatchTicket);
                                 }
                             }
                         }
@@ -1630,13 +1671,14 @@ struct ApexRenderer final : AsyncVk {
         s.drawCaptureWallMs = 0.0;
         s.drawLaWaitMs = 0.0;
         s.drawPresentQpc = 0;
+        s.drawWatchTicket = 0;
         s.drawMeta = {};
     }
 
     void harvestFillTimestamps() {
         if (!queryPool || tickMs <= 0.0 || !hasFillTs) return;
         uint64_t ts[2]{};
-        if (vkGetQueryPoolResults(dev, queryPool, 36u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+        if (vkGetQueryPoolResults(dev, queryPool, kFillQBase, 2u, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             const double ms = double((ts[1] - ts[0]) & tsMask) * tickMs;
             if (ms > 0.0 && ms < 200.0) lastFillGpuMs.store(ms, std::memory_order_relaxed);
@@ -1705,7 +1747,7 @@ struct ApexRenderer final : AsyncVk {
         writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcLinInfo, nullptr, nullptr};
 
-        const uint32_t qBase = uint32_t(slotIdx) * 12u;
+        const uint32_t qBase = uint32_t(slotIdx) * kSlotQueries;
         Frame pf = f;
         pf.pad[0] = cfg.foveate_area ? 1 : 0;
         const uint32_t rawMaxW = caps.qcom_max_box_w ? caps.qcom_max_box_w : 64u;
@@ -1781,10 +1823,11 @@ struct ApexRenderer final : AsyncVk {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
 
-        const uint32_t qBase = uint32_t(slotIdx) * 12u;
+        const uint32_t qBase = uint32_t(slotIdx) * kSlotQueries;
         if (queryPool) {
             if (includeProxy) vkCmdResetQueryPool(cmd, queryPool, qBase, 10);
             else vkCmdResetQueryPool(cmd, queryPool, qBase + 2u, 6);
+            vkCmdResetQueryPool(cmd, queryPool, qBase + 12u, 2);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, qBase + 6u);
         }
 
@@ -1917,7 +1960,7 @@ struct ApexRenderer final : AsyncVk {
         if (inlineFlowStepsActive()) {
             VkImageView stepCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view)
                 ? s.compactHostImg.view : s.compactImg.view;
-            const uint32_t qStep = uint32_t(slotIdx) * 12u + 10u;
+            const uint32_t qStep = uint32_t(slotIdx) * kSlotQueries + 10u;
             if (queryPool && direct) vkCmdResetQueryPool(cmd, queryPool, qStep, 2);
             const auto rec = flowStepsEngine.record_from_image(
                 cmd, stepCmpView, grid1H,
@@ -2105,6 +2148,13 @@ struct ApexRenderer final : AsyncVk {
             }
         }
 
+        // r42 Step 1c: Stamp pre-scPre (COMPUTE_SHADER_BIT, before acquireSem wait) and
+        // post-scPre (COLOR_ATTACHMENT_OUTPUT_BIT, after acquireSem wait + layout transition)
+        // so swapchain image wait is separated from true recon fragment execution.
+        if (queryPool) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 13u);
+        }
+
         // Transition swapchain image -> GENERAL (or COLOR_ATTACHMENT_OPTIMAL) via Sync2
         VkImageMemoryBarrier2 scPre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         scPre.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -2118,6 +2168,9 @@ struct ApexRenderer final : AsyncVk {
         VkDependencyInfo preDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         preDep.imageMemoryBarrierCount = 1; preDep.pImageMemoryBarriers = &scPre;
         vkCmdPipelineBarrier2(cmd, &preDep);
+        if (queryPool) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, queryPool, qBase + 12u);
+        }
 
         // VK_KHR_dynamic_rendering — zero VkRenderPass / VkFramebuffer objects!
         VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2737,7 +2790,8 @@ struct ApexRenderer final : AsyncVk {
         if (tickMs > 0.0 && qpcMs > 0.0) {
             drawClock.configure(tickMs, tsMask, qpcMs, 500.0);
         }
-        if (!refreshDrawClock(true)) {
+        const bool calibratedOk = refreshDrawClock(true);
+        if (!calibratedOk || cfg.draw_complete_watch) {
             VkSemaphoreTypeCreateInfo dst{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
             VkSemaphoreCreateInfo dsci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &dst};
             if (vkCreateSemaphore(dev, &dsci, nullptr, &drawDoneSem) == VK_SUCCESS) {
@@ -2757,10 +2811,19 @@ struct ApexRenderer final : AsyncVk {
                         if (wr == VK_SUCCESS && item.submitWallMs > 0.0) {
                             const double svc = std::max(0.0, nowMs() - item.submitWallMs);
                             if (svc < 500.0) {
-                                lastDrawServiceMs.store(svc, std::memory_order_relaxed);
-                                const double g = lastRealGpuMs.load(std::memory_order_relaxed);
-                                if (g >= 0.0 && g < 200.0) {
-                                    lastDrawQueueWaitMs.store(std::max(0.0, svc - g), std::memory_order_relaxed);
+                                {
+                                    std::lock_guard<std::mutex> hlk(drawHostCompleteMu);
+                                    if (drawHostCompleteMap.size() > 16384u) {
+                                        drawHostCompleteMap.clear();
+                                    }
+                                    drawHostCompleteMap[item.ticket] = svc;
+                                }
+                                if (!drawClock.valid()) {
+                                    lastDrawServiceMs.store(svc, std::memory_order_relaxed);
+                                    const double g = lastRealGpuMs.load(std::memory_order_relaxed);
+                                    if (g >= 0.0 && g < 200.0) {
+                                        lastDrawQueueWaitMs.store(std::max(0.0, svc - g), std::memory_order_relaxed);
+                                    }
                                 }
                             }
                         }
@@ -2911,7 +2974,7 @@ struct ApexRenderer final : AsyncVk {
         if (tickMs > 0.0) {
             VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qpci.queryCount = 38; // 12 timestamps x 3 slots + 2 fill timestamps (36..37)
+            qpci.queryCount = kFillQBase + 2u; // 14 timestamps x 3 slots + 2 fill timestamps (42..43)
             vkCreateQueryPool(dev, &qpci, nullptr, &queryPool);
         }
 
@@ -4058,8 +4121,8 @@ struct ApexRenderer final : AsyncVk {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(s.proxyCmd, &bi), "BeginCmd(proxy)");
         if (queryPool) {
-            vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(slotIdx) * 12u, 2);
-            vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(slotIdx) * 12u + 8u, 2);
+            vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(slotIdx) * kSlotQueries, 2);
+            vkCmdResetQueryPool(s.proxyCmd, queryPool, uint32_t(slotIdx) * kSlotQueries + 8u, 2);
         }
         if (tileMem != VK_NULL_HANDLE && pCmdBindTileMemoryQCOM && compactInTileMem) {
             VkTileMemoryBindInfoQCOM tbi{VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM, nullptr, tileMem};
@@ -4079,7 +4142,7 @@ struct ApexRenderer final : AsyncVk {
         if (flowStepsRunning() && !inlineFlowStepsActive()) {
             vk_check(vkResetCommandBuffer(s.stepCmd, 0), "ResetCmd(step)");
             vk_check(vkBeginCommandBuffer(s.stepCmd, &bi), "BeginCmd(step)");
-            const uint32_t qStep = uint32_t(slotIdx) * 12u + 10u;
+            const uint32_t qStep = uint32_t(slotIdx) * kSlotQueries + 10u;
             if (queryPool && direct) vkCmdResetQueryPool(s.stepCmd, queryPool, qStep, 2);
             const auto rec = flowStepsEngine.record_from_uma_buffer(
                 s.stepCmd, s.umaProxy.buf, compactW, grid1H,
@@ -4965,9 +5028,9 @@ struct ApexRenderer final : AsyncVk {
             sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         }
-        const bool useFenceFallback = !drawClock.valid() && drawDoneSem != VK_NULL_HANDLE;
+        const bool watchDrawDone = (cfg.draw_complete_watch || !drawClock.valid()) && drawDoneSem != VK_NULL_HANDLE;
         uint64_t drawTicket = 0;
-        if (useFenceFallback) {
+        if (watchDrawDone) {
             drawTicket = ++drawSeq;
             sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, drawDoneSem, drawTicket,
                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
@@ -4991,7 +5054,7 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkResetCommandBuffer(s.stepGfxCmd, 0), "ResetCmd(step-single)");
             VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
             vk_check(vkBeginCommandBuffer(s.stepGfxCmd, &sbi), "BeginCmd(step-single)");
-            const uint32_t qStep = uint32_t(drawSlot) * 12u + 10u;
+            const uint32_t qStep = uint32_t(drawSlot) * kSlotQueries + 10u;
             if (queryPool && direct) vkCmdResetQueryPool(s.stepGfxCmd, queryPool, qStep, 2);
             const auto rec = flowStepsEngine.record_from_uma_buffer(
                 s.stepGfxCmd, s.umaProxy.buf, compactW, grid1H,
@@ -5032,6 +5095,7 @@ struct ApexRenderer final : AsyncVk {
         s.drawLaWaitMs = armedDrawLaWaitMs;
         armedDrawLaWaitMs = 0.0;
         s.drawSubmitSeq = ++drawSubmitCounter;
+        s.drawWatchTicket = drawTicket;
         s.drawMeta = armedDrawMeta;
         if (s.drawMeta.draw_seq == 0) s.drawMeta.draw_seq = s.drawSubmitSeq;
         armedDrawMeta = {};
@@ -5039,7 +5103,7 @@ struct ApexRenderer final : AsyncVk {
         if (includeProxy) lastProxyOnGfx = true;
         if (runStepBatch) lastStepOnGfx = true;
         s.submitCpuMs = nowMs() - ts0;
-        if (useFenceFallback && drawTicket > 0) {
+        if (watchDrawDone && drawTicket > 0) {
             {
                 std::lock_guard<std::mutex> lk(drawObsMu);
                 drawObsQueue.push_back(DrawObsItem{drawTicket, subWallMs});
@@ -5497,8 +5561,8 @@ struct ApexRenderer final : AsyncVk {
         vk_check(vkBeginCommandBuffer(fillCmd, &bi), "vkBeginCommandBuffer(fill)");
 
         if (queryPool) {
-            vkCmdResetQueryPool(fillCmd, queryPool, 36u, 2u);
-            vkCmdWriteTimestamp2(fillCmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, 36u);
+            vkCmdResetQueryPool(fillCmd, queryPool, kFillQBase, 2u);
+            vkCmdWriteTimestamp2(fillCmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queryPool, kFillQBase);
         }
 
         // Ensure any image bound into warpPipe that was skipped on a passthrough frame is in GENERAL layout.
@@ -5632,7 +5696,7 @@ struct ApexRenderer final : AsyncVk {
         }
 
         if (queryPool) {
-            vkCmdWriteTimestamp2(fillCmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool, 37u);
+            vkCmdWriteTimestamp2(fillCmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool, kFillQBase + 1u);
             hasFillTs = true;
         }
         vk_check(vkEndCommandBuffer(fillCmd), "vkEndCommandBuffer(fill)");
@@ -5837,6 +5901,22 @@ struct ApexRenderer final : AsyncVk {
                 }
             }
         }
+        // Final patch pass for any host-watched completions that arrived right after harvestTimestamps().
+        if (!frameStageTickets.empty()) {
+            std::lock_guard<std::mutex> hlk(drawHostCompleteMu);
+            const size_t n = std::min(frameStageSplit.size(), frameStageTickets.size());
+            for (size_t i = 0; i < n; ++i) {
+                if (frameStageSplit[i].submit_to_host_complete_ms < 0.0 && frameStageTickets[i] > 0) {
+                    auto it = drawHostCompleteMap.find(frameStageTickets[i]);
+                    if (it != drawHostCompleteMap.end()) {
+                        frameStageSplit[i].submit_to_host_complete_ms = it->second;
+                        frameStageSplit[i].draw_end_to_host_complete_ms =
+                            it->second - (frameStageSplit[i].submit_to_gpu_start_ms +
+                                          frameStageSplit[i].gpu_start_to_end_ms);
+                    }
+                }
+            }
+        }
         return frameStageSplit;
     }
 
@@ -5979,6 +6059,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.flow_step_guided = trial.flowStepGuided;
     cfg.vk_flow_8x8 = trial.vkFlow8x8;
     cfg.draw_pace_mode = trial.vkDrawPaceMode;
+    cfg.draw_complete_watch = trial.vkDrawCompleteWatch;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif
