@@ -568,6 +568,8 @@ struct ApexRenderer final : AsyncVk {
     double armedFrameCaptureWallMs = 0.0;
     double armedDrawLaWaitMs = 0.0;
     std::atomic<double> lastDrawTotalSlackMs{-1.0};
+    std::mutex drawSlackMu;
+    std::vector<DrawSlackSample> retiredDrawSlackSamples;
     std::vector<FrameStageSplitSample> frameStageSplit;
     hexen::late_apex::ShadowTracker* lateApexShadow = nullptr;
     hexen::late_apex::DrawMetaTag armedDrawMeta{};
@@ -1572,6 +1574,12 @@ struct ApexRenderer final : AsyncVk {
                         lastDrawQueueWaitMs.store(timing.queue_wait_ms, std::memory_order_relaxed);
                         lastDrawTotalSlackMs.store(timing.queue_wait_ms + s.drawLaWaitMs, std::memory_order_relaxed);
                         lastDrawServiceMs.store(timing.service_ms, std::memory_order_relaxed);
+                        {
+                            std::lock_guard<std::mutex> lk(drawSlackMu);
+                            if (retiredDrawSlackSamples.size() < 64u) {
+                                retiredDrawSlackSamples.push_back({timing.queue_wait_ms, s.drawLaWaitMs});
+                            }
+                        }
                         if (s.drawPresentQpc > 0 && s.drawSubmitWallMs > 0.0 && frameStageSplit.size() < 16384u) {
                             const double capWall = (s.drawCaptureWallMs > 0.0) ? s.drawCaptureWallMs : s.captureWallMs;
                             if (capWall > 0.0) {
@@ -5707,6 +5715,14 @@ struct ApexRenderer final : AsyncVk {
 
     void set_next_draw_la_wait_ms(double wait_ms) override {
         armedDrawLaWaitMs = std::max(0.0, wait_ms);
+    }
+
+    size_t drain_draw_slack_samples(DrawSlackSample* out, size_t cap) override {
+        std::lock_guard<std::mutex> lk(drawSlackMu);
+        const size_t n = std::min(cap, retiredDrawSlackSamples.size());
+        for (size_t i = 0; i < n; ++i) out[i] = retiredDrawSlackSamples[i];
+        retiredDrawSlackSamples.clear();
+        return n;
     }
 
     std::string queue_families_summary() const override { return queueFamiliesSummary; }

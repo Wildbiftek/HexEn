@@ -3,23 +3,24 @@
 //
 // Portable C++20 policy header (zero Windows/Vulkan/D3D12 dependencies).
 //
-// Key design principle (learned from r40 Step 4b's capture-starvation failure):
-// - NEVER delay WGC capture or Hexagon V81 NPU kickoff!
-// - AFTER early NPU kickoff (armDx12Observer), present wait, DX12 proxy wait, and swapchain acquire,
-//   decide whether waiting briefly on pipe.ready_event before select()/recordDrawInto()/vkQueueSubmit2
-//   is predicted to catch a fresher Hexagon V81 correction INSIDE existing GPU queue residence without
-//   starving the next WGC capture or adding latency on an idle/light-load GPU!
-//
-// Safety invariants:
-// 1. Idle / light-load GPU (submit->GPU queue wait < kMinQueueWaitMs): ALWAYS returns 0.0 ms.
-// 2. Already have a zero-age correction (current_corr_age_ms < 4.0 ms): returns 0.0 ms.
-// 3. Hexagon V81 idle (no in-flight job): returns 0.0 ms.
-// 4. Predicted remaining NPU time exceeds the safe window: returns 0.0 ms (never wastes wait time!).
-// 5. Capture-cadence guard: leaves at least 35% of the frame interval before the next WGC capture.
-// 6. Auto-backoff guard: if realized hit rate over a 60-frame window falls below 25%, backs off
-//    for 15 s (with periodic bounded re-probe) so unfavorable workloads pay zero steady-state cost.
+// Key design principles (proven across UE5 Clair Obscur 24 FPS & CryEngine KCD II 46 FPS):
+// 1. NEVER delay WGC capture or Hexagon V81 NPU kickoff.
+// 2. Ground-truth unwaited queue slack: NEVER estimate slack via (submit_to_gpu + la_wait),
+//    which causes runaway positive feedback when GPU queue depth does not absorb CPU waits!
+//    Instead, measure true unwaited submit->GPU latency directly during startup calibration,
+//    on every naturally skipped frame, and via rare 4-frame periodic probe bursts (~1.6% of
+//    frames, below p95 and phase-safe across 2-frame alternating rhythms).
+// 3. Live Possibility-1 Absorption Guard: verify that waiting W ms actually shrinks raw
+//    post-wait submit->GPU latency by at least 28% of W. If waiting does NOT shrink GPU
+//    queue residence, back off immediately so non-absorbing engines pay zero FPS penalty.
+// 4. Drop-adjusted true game cadence + WGC Drop-Rate Guard: track true capture cadence
+//    divided by (dropped + 1), and back off if > 12% of waited frames trigger WGC drops.
+// 5. Dry-floor fast transition guard: if raw post-wait submit->GPU falls below 2 ms for
+//    8 consecutive draws (e.g., entering pause menu / 120 FPS light load), trigger immediate
+//    unwaited recalibration so light-load scenes drop to 0.0 ms wait within < 0.3 s.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 
@@ -33,13 +34,20 @@ enum class Mode : int {
 
 struct PolicyConfig {
     Mode mode = Mode::Off;
-    double max_budget_ms = 28.0;          // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640 tail)
-    double queue_safety_reserve_ms = 3.0; // Leave >= 3 ms GPU queue headroom so Adreno never goes dry
-    double min_queue_slack_ms = 2.0;      // Do not engage below 2 ms of usable queue slack (light-load guard)
-    double cadence_fraction_cap = 0.84;   // Leave >= 16% of capture interval (~6.5 ms @ 24 FPS, ~3.2 ms @ 50 FPS)
-    double npu_decode_margin_ms = 2.5;    // Headroom for post-HTP CPU decode + publish jitter
-    double eta_miss_tolerance_ms = 3.0;   // Skip waiting if predicted NPU finish exceeds window by > 3.0 ms
-    bool auto_backoff = true;             // Disable waits temporarily if hit rate < 25% over 60 attempts
+    double max_budget_ms = 28.0;           // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640 tail)
+    double queue_safety_reserve_ms = 3.0;  // Leave >= 3 ms GPU queue headroom so Adreno never goes dry
+    double min_queue_slack_ms = 2.0;       // Do not engage below 2 ms of usable queue slack (light-load guard)
+    double deep_queue_threshold_ms = 14.0; // Above 14 ms median unwaited s2g, use p60 anchor (handles UE5 bimodal s2g)
+    double cadence_fraction_cap = 0.84;    // Leave >= 16% of true game cadence for post-wait submit + WGC
+    double npu_decode_margin_ms = 2.5;     // Headroom for post-HTP CPU decode + publish jitter
+    double eta_miss_tolerance_ms = 3.0;    // Skip waiting if predicted NPU finish exceeds window by > 3.0 ms
+    uint32_t init_calibration_frames = 24; // Initial unwaited draws (~0.5-1.0 s inside warmup)
+    uint32_t probe_interval_frames = 240;  // Waited frames between 4-frame unwaited anchor refreshes (~1.6% overhead)
+    uint32_t probe_burst_frames = 4;       // Consecutive unwaited probe frames (defeats 2-frame phase aliasing)
+    uint32_t recal_burst_frames = 12;      // Unwaited frames after dry-floor or backoff recalibration
+    double min_absorption_ratio = 0.28;    // Waiting W ms must shrink raw s2g by >= 28% of W (Possibility-1 proof)
+    double max_waited_drop_rate = 0.12;    // Back off if > 12% of waited frames are followed by WGC frame drops
+    bool auto_backoff = true;
     uint32_t backoff_window = 60;
     double backoff_min_hit_rate = 0.25;
     double backoff_duration_ms = 15000.0;
@@ -51,9 +59,8 @@ struct PolicyInputs {
     bool npu_busy = false;
     double npu_start_ms = 0.0;
     double npu_ema_ms = 0.0;
-    double queue_wait_ms = -1.0;          // Raw post-wait submit->GPU start ms (<0 if unavailable)
-    double total_slack_ms = -1.0;         // Invariant unwaited slack = submit->GPU + that draw's la_wait (<0 => use queue_wait_ms)
-    double cadence_ms = 0.0;              // Latest capture interval ms
+    double cadence_ms = 0.0;              // Drop-adjusted true game frame interval ms
+    uint64_t dropped_since_prev = 0;      // WGC frames dropped since previous processed frame
     double current_corr_age_ms = 0.0;     // capture_ms - currently displayed correction source_ms
 };
 
@@ -75,11 +82,16 @@ struct PolicyStats {
     uint64_t skips_already_fresh = 0;
     uint64_t skips_eta_too_far = 0;
     uint64_t skips_backoff = 0;
+    uint64_t skips_probe = 0;             // Startup calibration / periodic unwaited anchor refresh
     uint64_t backoff_trips = 0;
+    uint64_t absorption_backoffs = 0;     // Backoffs caused by Possibility-1 absorption failure
+    uint64_t drop_backoffs = 0;           // Backoffs caused by WGC drop rate > 12% on waited frames
     uint64_t own_frame_catches = 0;
     double wait_ms_total = 0.0;
-    double queue_wait_ema_ms = 0.0;
-    double cadence_ema_ms = 0.0;
+    double queue_wait_ema_ms = 0.0;       // Reported ground-truth unwaited s2g anchor (ms)
+    double unwaited_s2g_p50_ms = 0.0;
+    double waited_s2g_p50_ms = 0.0;
+    double cadence_ema_ms = 0.0;          // Reported drop-adjusted median game cadence (ms)
 
     double hit_rate_pct() const noexcept {
         return wait_attempts > 0 ? (100.0 * double(wait_hits) / double(wait_attempts)) : 0.0;
@@ -100,43 +112,88 @@ public:
 
     void reset() noexcept {
         stats_ = {};
-        queue_wait_ema_ms_ = 0.0;
-        raw_qw_ema_ms_ = 0.0;
-        cadence_ema_ms_ = 0.0;
-        has_queue_ema_ = false;
-        has_raw_qw_ema_ = false;
-        has_cadence_ema_ = false;
+        unwaited_s2g_.clear();
+        waited_s2g_.clear();
+        waited_la_.clear();
+        cadence_ring_.clear();
+        waited_since_probe_ = 0;
+        recal_frames_left_ = 0;
+        dry_streak_ = 0;
         win_attempts_ = 0;
         win_hits_ = 0;
+        drop_win_attempts_ = 0;
+        drop_win_drops_ = 0;
+        prev_frame_waited_ = false;
         backoff_until_ms_ = 0.0;
+    }
+
+    // Feed EVERY retired Vulkan draw's exact slot-matched (submit->GPU wait, CPU late-apex wait).
+    // Strictly separates unwaited ground-truth draws from waited draws so positive feedback is impossible!
+    void observe_retired_draw(double queue_wait_ms, double la_wait_ms, double now_ms) noexcept {
+        if (!(queue_wait_ms >= 0.0 && queue_wait_ms < 250.0)) return;
+        if (la_wait_ms < 0.5) {
+            unwaited_s2g_.push(queue_wait_ms);
+            dry_streak_ = 0;
+            stats_.unwaited_s2g_p50_ms = unwaited_s2g_.quantile(0.50);
+            stats_.queue_wait_ema_ms = unwaited_anchor_ms();
+            return;
+        }
+        // Waited draw: check dry-floor fast transition AND accumulate Possibility-1 absorption window.
+        if (queue_wait_ms < 2.0) {
+            if (++dry_streak_ >= 8u && recal_frames_left_ == 0u) {
+                recal_frames_left_ = cfg_.recal_burst_frames;
+                dry_streak_ = 0;
+            }
+        } else {
+            dry_streak_ = 0;
+        }
+
+        if (la_wait_ms >= 2.0) {
+            waited_s2g_.push(queue_wait_ms);
+            waited_la_.push(la_wait_ms);
+            stats_.waited_s2g_p50_ms = waited_s2g_.quantile(0.50);
+            if (cfg_.auto_backoff && waited_s2g_.full() && unwaited_s2g_.count >= 12u) {
+                const double uw_med = unwaited_s2g_.quantile(0.50);
+                const double w_s2g_med = waited_s2g_.quantile(0.50);
+                const double w_la_med = waited_la_.quantile(0.50);
+                const double absorbed = uw_med - w_s2g_med;
+                if (w_la_med >= 2.5 && absorbed < cfg_.min_absorption_ratio * w_la_med) {
+                    backoff_until_ms_ = now_ms + cfg_.backoff_duration_ms;
+                    ++stats_.absorption_backoffs;
+                    ++stats_.backoff_trips;
+                    recal_frames_left_ = cfg_.recal_burst_frames;
+                }
+                waited_s2g_.clear();
+                waited_la_.clear();
+            }
+        }
     }
 
     PolicyDecision decide(const PolicyInputs& in) noexcept {
         PolicyDecision d{};
         ++stats_.frames_observed;
 
-        // Track INVARIANT unwaited GPU queue slack (submit->GPU + that draw's own late-apex wait)
-        // so consuming queue slack via CPU waiting does NOT feed back and cause 50/50 frame ping-pong!
-        const double eff_slack_sample = (in.total_slack_ms >= 0.0) ? in.total_slack_ms : in.queue_wait_ms;
-        if (eff_slack_sample >= 0.0 && eff_slack_sample < 250.0) {
-            queue_wait_ema_ms_ = has_queue_ema_
-                ? (0.85 * queue_wait_ema_ms_ + 0.15 * eff_slack_sample)
-                : eff_slack_sample;
-            has_queue_ema_ = true;
-            stats_.queue_wait_ema_ms = queue_wait_ema_ms_;
-        }
-        if (in.queue_wait_ms >= 0.0 && in.queue_wait_ms < 250.0) {
-            raw_qw_ema_ms_ = has_raw_qw_ema_
-                ? (0.85 * raw_qw_ema_ms_ + 0.15 * in.queue_wait_ms)
-                : in.queue_wait_ms;
-            has_raw_qw_ema_ = true;
-        }
         if (in.cadence_ms >= 4.0 && in.cadence_ms < 250.0) {
-            cadence_ema_ms_ = has_cadence_ema_
-                ? (0.80 * cadence_ema_ms_ + 0.20 * in.cadence_ms)
-                : in.cadence_ms;
-            has_cadence_ema_ = true;
-            stats_.cadence_ema_ms = cadence_ema_ms_;
+            cadence_ring_.push(in.cadence_ms);
+            stats_.cadence_ema_ms = cadence_ring_.quantile(0.50);
+        }
+
+        // Check whether the previous waited frame triggered a WGC frame drop.
+        if (prev_frame_waited_) {
+            prev_frame_waited_ = false;
+            ++drop_win_attempts_;
+            if (in.dropped_since_prev > 0) ++drop_win_drops_;
+            if (cfg_.auto_backoff && drop_win_attempts_ >= 32u) {
+                const double drop_rate = double(drop_win_drops_) / double(drop_win_attempts_);
+                if (drop_rate > cfg_.max_waited_drop_rate) {
+                    backoff_until_ms_ = in.now_ms + cfg_.backoff_duration_ms;
+                    ++stats_.drop_backoffs;
+                    ++stats_.backoff_trips;
+                    recal_frames_left_ = cfg_.recal_burst_frames;
+                }
+                drop_win_attempts_ = 0;
+                drop_win_drops_ = 0;
+            }
         }
 
         if (cfg_.mode != Mode::Deferred) {
@@ -148,6 +205,27 @@ public:
             d.reason = "backoff";
             return d;
         }
+
+        // Ground-truth startup calibration, dry-floor recalibration, or periodic 4-frame probe burst.
+        if (unwaited_s2g_.count < cfg_.init_calibration_frames) {
+            ++stats_.skips_probe;
+            d.reason = "calibrating";
+            return d;
+        }
+        if (recal_frames_left_ > 0u) {
+            --recal_frames_left_;
+            ++stats_.skips_probe;
+            d.reason = "recal_probe";
+            return d;
+        }
+        if (cfg_.probe_interval_frames > 0u && waited_since_probe_ >= cfg_.probe_interval_frames) {
+            waited_since_probe_ = 0;
+            recal_frames_left_ = (cfg_.probe_burst_frames > 1u) ? (cfg_.probe_burst_frames - 1u) : 0u;
+            ++stats_.skips_probe;
+            d.reason = "periodic_probe";
+            return d;
+        }
+
         if (!in.npu_busy || in.npu_ema_ms <= 0.5 || in.npu_start_ms <= 0.0) {
             ++stats_.skips_npu_idle;
             d.reason = "npu_idle";
@@ -158,15 +236,10 @@ public:
             d.reason = "already_fresh";
             return d;
         }
-        if (!has_queue_ema_) {
-            ++stats_.skips_light_gpu;
-            d.reason = "no_queue_ema";
-            return d;
-        }
 
-        // Smooth safety trim if raw post-wait GPU queue wait approaches dry (< 2.0 ms).
-        const double dry_trim = (has_raw_qw_ema_ && raw_qw_ema_ms_ < 2.0) ? (2.0 - raw_qw_ema_ms_) : 0.0;
-        d.queue_slack_ms = std::max(0.0, queue_wait_ema_ms_ - cfg_.queue_safety_reserve_ms - dry_trim);
+        const double anchor_s2g = unwaited_anchor_ms();
+        stats_.queue_wait_ema_ms = anchor_s2g;
+        d.queue_slack_ms = std::max(0.0, anchor_s2g - cfg_.queue_safety_reserve_ms);
         if (d.queue_slack_ms < cfg_.min_queue_slack_ms) {
             ++stats_.skips_light_gpu;
             d.reason = "light_gpu";
@@ -175,7 +248,7 @@ public:
 
         const double elapsed_cap = (in.capture_ms > 0.0 && in.now_ms >= in.capture_ms)
             ? (in.now_ms - in.capture_ms) : 0.0;
-        const double eff_cadence = has_cadence_ema_ ? cadence_ema_ms_ : 33.3;
+        const double eff_cadence = (cadence_ring_.count > 0u) ? cadence_ring_.quantile(0.50) : 33.3;
         d.cadence_slack_ms = std::max(0.0, eff_cadence * cfg_.cadence_fraction_cap - elapsed_cap);
         const double safe_window = std::min({cfg_.max_budget_ms, d.queue_slack_ms, d.cadence_slack_ms});
         if (safe_window < 1.0) {
@@ -201,6 +274,8 @@ public:
                          double actual_wait_ms, double now_ms) noexcept {
         ++stats_.wait_attempts;
         stats_.wait_ms_total += std::max(0.0, actual_wait_ms);
+        ++waited_since_probe_;
+        prev_frame_waited_ = (actual_wait_ms >= 1.5);
         ++win_attempts_;
         if (woke_with_fresher) {
             ++stats_.wait_hits;
@@ -214,6 +289,7 @@ public:
             if (rate < cfg_.backoff_min_hit_rate) {
                 backoff_until_ms_ = now_ms + cfg_.backoff_duration_ms;
                 ++stats_.backoff_trips;
+                recal_frames_left_ = cfg_.recal_burst_frames;
             }
             win_attempts_ = 0;
             win_hits_ = 0;
@@ -223,16 +299,51 @@ public:
     PolicyStats stats() const noexcept { return stats_; }
 
 private:
+    template <size_t N>
+    struct Ring {
+        std::array<double, N> data{};
+        size_t head = 0;
+        size_t count = 0;
+        void clear() noexcept { head = 0; count = 0; }
+        bool full() const noexcept { return count == N; }
+        void push(double v) noexcept {
+            data[head] = v;
+            head = (head + 1u) % N;
+            if (count < N) ++count;
+        }
+        double quantile(double q) const noexcept {
+            if (count == 0) return 0.0;
+            std::array<double, N> tmp{};
+            for (size_t i = 0; i < count; ++i) tmp[i] = data[i];
+            std::sort(tmp.begin(), tmp.begin() + std::ptrdiff_t(count));
+            const size_t idx = std::min(count - 1u, size_t(std::floor(q * double(count - 1u) + 0.5)));
+            return tmp[idx];
+        }
+    };
+
+    double unwaited_anchor_ms() const noexcept {
+        if (unwaited_s2g_.count == 0u) return 0.0;
+        const double p50 = unwaited_s2g_.quantile(0.50);
+        if (p50 >= cfg_.deep_queue_threshold_ms) {
+            return unwaited_s2g_.quantile(0.60);
+        }
+        return p50;
+    }
+
     PolicyConfig cfg_{};
     PolicyStats stats_{};
-    double queue_wait_ema_ms_ = 0.0;
-    double raw_qw_ema_ms_ = 0.0;
-    double cadence_ema_ms_ = 0.0;
-    bool has_queue_ema_ = false;
-    bool has_raw_qw_ema_ = false;
-    bool has_cadence_ema_ = false;
+    Ring<31> unwaited_s2g_{};
+    Ring<32> waited_s2g_{};
+    Ring<32> waited_la_{};
+    Ring<15> cadence_ring_{};
+    uint32_t waited_since_probe_ = 0;
+    uint32_t recal_frames_left_ = 0;
+    uint32_t dry_streak_ = 0;
     uint32_t win_attempts_ = 0;
     uint32_t win_hits_ = 0;
+    uint32_t drop_win_attempts_ = 0;
+    uint32_t drop_win_drops_ = 0;
+    bool prev_frame_waited_ = false;
     double backoff_until_ms_ = 0.0;
 };
 

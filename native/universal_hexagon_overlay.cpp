@@ -9072,8 +9072,13 @@ struct SessionTelemetry {
                 {"skips_already_fresh", vk_late_apex_policy_stats.skips_already_fresh},
                 {"skips_eta_too_far", vk_late_apex_policy_stats.skips_eta_too_far},
                 {"skips_backoff", vk_late_apex_policy_stats.skips_backoff},
+                {"skips_probe", vk_late_apex_policy_stats.skips_probe},
                 {"backoff_trips", vk_late_apex_policy_stats.backoff_trips},
+                {"absorption_backoffs", vk_late_apex_policy_stats.absorption_backoffs},
+                {"drop_backoffs", vk_late_apex_policy_stats.drop_backoffs},
                 {"queue_wait_ema_ms", vk_late_apex_policy_stats.queue_wait_ema_ms},
+                {"unwaited_s2g_p50_ms", vk_late_apex_policy_stats.unwaited_s2g_p50_ms},
+                {"waited_s2g_p50_ms", vk_late_apex_policy_stats.waited_s2g_p50_ms},
                 {"cadence_ema_ms", vk_late_apex_policy_stats.cadence_ema_ms},
             }},
             {"late_apex_shadow", [&]() -> Json {
@@ -11313,6 +11318,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
                 hexen::late_apex::LateApexPolicy vk_late_apex_policy;
                 double vk_la_prev_cap_ms = 0.0;
+                uint64_t vk_la_dropped_accum = 0;
                 hexen::vk_contention::FlowShedHold vk_shed_hold;
                 double vk_cont_prev_src_ms = 0.0;
                 uint64_t vk_cont_dropped_accum = 0;
@@ -13280,6 +13286,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 ? &captured_source_ms : nullptr);
 #ifdef HEXEN_ASYNC_VK
                             vk_cont_dropped_accum += uint64_t(dropped);
+                            vk_la_dropped_accum += uint64_t(dropped);
 #endif
 #ifdef HEXEN_ASYNC_VK
                             if (vk_did_pace_before_capture && sess_enabled) {
@@ -14112,6 +14119,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 lcfg.max_budget_ms = st.vk_late_apex_budget_ms.load(std::memory_order_relaxed);
                                                 vk_late_apex_policy.configure(lcfg);
                                                 vk_la_prev_cap_ms = 0.0;
+                                                vk_la_dropped_accum = 0;
                                             }
                                             vk_shed_hold.configure(st.vk_shed_hold_ms.load(std::memory_order_relaxed));
                                             vk_cont_prev_src_ms = 0.0;
@@ -14643,6 +14651,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 } else if (active_matched_sync) {
 #ifdef HEXEN_VK_APEX
                                     vk_cont_dropped_accum = 0;
+                                    vk_la_dropped_accum = 0;
                                     const auto dx_in_mode = static_cast<hexen::vk_input::Mode>(
                                         st.vk_dx12_input_mode.load(std::memory_order_relaxed));
                                     if (vk && dx_in_mode == hexen::vk_input::Mode::Auto) {
@@ -16513,6 +16522,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     double la_wait_ms = 0.0;
                                     const uint64_t la_prev_disp_seq = pipe.disp_seq;
                                     if (la_mode == hexen::late_apex::Mode::Deferred && pipe.ready_event) {
+                                        AsyncVk::DrawSlackSample dss[16];
+                                        const size_t n_dss = vk->drain_draw_slack_samples(dss, 16);
+                                        for (size_t di = 0; di < n_dss; ++di) {
+                                            vk_late_apex_policy.observe_retired_draw(
+                                                dss[di].queue_wait_ms, dss[di].la_wait_ms, started);
+                                        }
                                         hexen::late_apex::PolicyInputs pin{};
                                         pin.now_ms = started;
                                         pin.capture_ms = t_frame0;
@@ -16524,13 +16539,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             ? raw_start
                                             : std::min(started, t_frame0 + 1.8);
                                         pin.npu_ema_ms = pipe.npu_ema_ms_atomic.load(std::memory_order_acquire);
-                                        pin.queue_wait_ms = vk->last_draw_queue_wait_ms();
-                                        pin.total_slack_ms = vk->last_draw_total_slack_ms();
+                                        const uint64_t la_drop = vk_la_dropped_accum;
+                                        vk_la_dropped_accum = 0;
                                         const double cad_stamp = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
                                         const double real_cad_ms = (vk_la_prev_cap_ms > 0.0 && cad_stamp > vk_la_prev_cap_ms)
-                                            ? (cad_stamp - vk_la_prev_cap_ms) : gpu->cadence.interval;
+                                            ? ((cad_stamp - vk_la_prev_cap_ms) / double(std::max<uint64_t>(1, la_drop + 1)))
+                                            : gpu->cadence.interval;
                                         vk_la_prev_cap_ms = cad_stamp;
                                         pin.cadence_ms = real_cad_ms;
+                                        pin.dropped_since_prev = la_drop;
                                         pin.current_corr_age_ms = (pipe.disp_capture_ms > 0.0 && t_frame0 >= pipe.disp_capture_ms)
                                             ? (t_frame0 - pipe.disp_capture_ms) : 999.0;
                                         const auto dec = vk_late_apex_policy.decide(pin);

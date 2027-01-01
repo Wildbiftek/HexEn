@@ -297,9 +297,14 @@ struct AsyncVk {
     virtual double last_proxy_service_ms() const { return 0.0; }
     virtual double last_proxy_gpu_ms() const { return 0.0; }
     virtual double last_draw_service_ms() const { return 0.0; }
+    struct DrawSlackSample {
+        double queue_wait_ms = -1.0;
+        double la_wait_ms = 0.0;
+    };
     virtual double last_draw_queue_wait_ms() const { return -1.0; }
     virtual double last_draw_total_slack_ms() const { return -1.0; }
     virtual void set_next_draw_la_wait_ms(double /*wait_ms*/) {}
+    virtual size_t drain_draw_slack_samples(DrawSlackSample* /*out*/, size_t /*cap*/) { return 0; }
     virtual bool draw_timing_calibrated() const { return false; }
     virtual std::string queue_families_summary() const { return ""; }
     virtual std::string late_apex_caps_summary() const { return ""; }
