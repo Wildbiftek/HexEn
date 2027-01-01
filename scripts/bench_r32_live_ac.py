@@ -2294,10 +2294,10 @@ def main() -> int:
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if args.camera_macro != "off":
             return cam_cfg
-        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640"):
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512"):
             return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
-        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640"):
+        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640", "r41_late_apex_mme640"):
             return cm.CameraMacroConfig(mode="var_speed", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         return cam_cfg
