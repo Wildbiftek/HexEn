@@ -353,8 +353,12 @@ public:
                     float fx = disp_x, fy = disp_y;
                     if (has_gpu_flow) {
                         // flowImg is either 16x16 tiles (r38/r39) or 8x8 tiles (r40 Step 3).
-                        // cols == w / 8, so flow_w >= cols unambiguously selects 8x8 lookup.
-                        const int flow_ts = (flow_w >= cols) ? 8 : 16;
+                        // Distinguish explicitly via ceil(w/8) vs ceil(w/16) so tiny or non-divisible
+                        // dimensions never misclassify a 16x16 flow buffer as 8x8.
+                        const int expected_w8  = (w + 7) / 8;
+                        const int expected_w16 = (w + 15) / 16;
+                        const int flow_ts = (flow_w == expected_w8 && flow_w != expected_w16)
+                            ? 8 : ((flow_w > expected_w16) ? 8 : 16);
                         const int ftx = std::min(flow_w - 1, px0 / flow_ts);
                         const int fty = std::min(flow_h - 1, py0 / flow_ts);
                         const uint16_t* fp = gpu_flow_rgba16f + (size_t(fty) * size_t(flow_w) + size_t(ftx)) * 4u;

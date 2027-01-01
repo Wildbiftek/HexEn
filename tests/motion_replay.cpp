@@ -706,20 +706,341 @@ int run_self_test() {
                     (unsigned long long)c_short.moved_tiles, (unsigned long long)c_stale.moved_tiles);
     }
 
+    // 5. r41 Step 0b: Comprehensive 8x8 synthetic edge-case matrix (Section 4.2):
+    //    fractional motion, diagonal pan, HUD overlay, fg/bg parallax, thin lines + repeated texture,
+    //    occlusion + hard scene cut, irregular intervals, and non-multiple-of-8 partial-tile dimensions.
+    {
+        auto render_rich_scene = [](int w, int h, float cam_x, float cam_y,
+                                    bool hud, bool parallax_fg, float fg_shift,
+                                    bool repeated_thin, bool hard_cut,
+                                    std::vector<float>& out) {
+            out.resize(size_t(w) * size_t(h) * 3u);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const float u = float(x) + cam_x + (hard_cut ? 500.0f : 0.0f);
+                    const float v = float(y) + cam_y + (hard_cut ? 300.0f : 0.0f);
+                    float r = 0.0f, g = 0.0f, b = 0.0f;
+                    if (hard_cut) {
+                        r = 0.55f + 0.35f * std::cos(u * 0.11f - v * 0.17f);
+                        g = 0.25f + 0.20f * std::sin(u * 0.29f);
+                        b = 0.65f + 0.25f * std::sin(v * 0.19f);
+                    } else if (repeated_thin) {
+                        const bool thin_v = (std::fmod(std::fabs(u), 16.0f) < 1.5f);
+                        const bool thin_h = (std::fmod(std::fabs(v), 12.0f) < 1.5f);
+                        const float chk = (((int(std::floor(u / 8.0f)) + int(std::floor(v / 8.0f))) & 1) ? 0.65f : 0.25f);
+                        r = thin_v ? 0.95f : chk;
+                        g = thin_h ? 0.95f : (0.5f * chk + 0.25f * std::sin(u * 0.07f));
+                        b = (thin_v || thin_h) ? 0.90f : (0.35f + 0.25f * std::cos(v * 0.09f));
+                    } else {
+                        const float g1 = 0.5f + 0.5f * std::sin(u * 0.19f + std::sin(v * 0.11f) * 1.4f);
+                        const float g2 = 0.5f + 0.5f * std::cos(v * 0.23f - std::sin(u * 0.07f) * 2.1f);
+                        const float bricks = (((int(std::floor(u / 13.0f)) + int(std::floor(v / 9.0f))) & 1) ? 0.22f : -0.18f);
+                        r = 0.18f + 0.42f * g1 + 0.18f * g2 + bricks;
+                        g = 0.16f + 0.35f * g2 + 0.22f * g1 - 0.5f * bricks;
+                        b = 0.14f + 0.28f * (g1 * g2) + 0.20f * std::sin((u + v) * 0.13f);
+                    }
+                    // Foreground parallax / occluding block moving independently of background
+                    if (parallax_fg) {
+                        const float bx0 = float(w) * 0.35f + fg_shift;
+                        const float by0 = float(h) * 0.30f;
+                        if (float(x) >= bx0 && float(x) < bx0 + 48.0f &&
+                            float(y) >= by0 && float(y) < by0 + 48.0f) {
+                            const float lu = float(x) - bx0, lv = float(y) - by0;
+                            r = 0.78f - 0.35f * std::sin(lu * 0.31f + lv * 0.13f);
+                            g = 0.30f + 0.35f * std::cos(lv * 0.29f);
+                            b = 0.22f + 0.25f * std::sin((lu - lv) * 0.21f);
+                        }
+                    }
+                    // Stationary high-contrast HUD bar in top-left corner (must NEVER drag!)
+                    if (hud && x >= 8 && x < 96 && y >= 8 && y < 40) {
+                        const bool glyph = (((x / 4) + (y / 4)) & 1) != 0 && (x % 8 < 5) && (y % 8 < 5);
+                        r = glyph ? 0.96f : 0.08f;
+                        g = glyph ? 0.96f : 0.10f;
+                        b = glyph ? 0.92f : 0.12f;
+                    }
+                    const size_t idx = (size_t(y) * size_t(w) + size_t(x)) * 3u;
+                    out[idx + 0] = std::clamp(r, 0.02f, 0.98f);
+                    out[idx + 1] = std::clamp(g, 0.02f, 0.98f);
+                    out[idx + 2] = std::clamp(b, 0.02f, 0.98f);
+                }
+            }
+        };
+
+        FlowCpuConfig r40_8{};
+        r40_8.step_guided = true;
+        r40_8.require_complete_chain = true;
+        r40_8.tile_size = 8;
+        r40_8.sample_spacing = 3;
+        ModeConfig mc8{"r40_gpu_8x8", CatchupMode::R40Gpu8x8, 2, 2.5f, r40_8};
+        ModeConfig mc38{"r38_gpu_inline", CatchupMode::R38GpuInline, 2, 2.5f};
+
+        struct EdgeCase {
+            const char* name;
+            int w, h, n;
+            float vx, vy;
+            bool hud, parallax, repeated, cut_mid, irregular;
+            double max_still_bad;
+        };
+        const EdgeCase cases[] = {
+            {"fractional_0p5px",    192, 112, 16,  0.5f,  0.5f, false, false, false, false, false, 1.0},
+            {"diagonal_hud_lock",   256, 144, 18,  4.0f, -3.0f, true,  false, false, false, false, 0.25},
+            {"parallax_occlusion",  256, 144, 18,  3.0f,  0.0f, true,  true,  false, false, false, 1.0},
+            {"thin_repeated_tex",   256, 144, 16,  5.0f,  0.0f, false, false, true,  false, false, 2.0},
+            {"hard_cut_irregular",  224, 128, 18,  6.0f,  2.0f, true,  false, false, true,  true,  2.0},
+            {"odd_dim_324x196",     324, 196, 14,  6.0f, -2.0f, true,  true,  false, false, false, 1.0},
+            {"odd_dim_420x236",     420, 236, 14, -5.0f,  3.0f, true,  false, false, false, true,  1.0},
+            {"odd_dim_508x284",     508, 284, 14,  7.0f,  0.0f, true,  true,  false, false, false, 1.0},
+        };
+        const double irreg_dts[5] = {12.0, 48.0, 16.0, 62.0, 22.0};
+        for (const auto& ec : cases) {
+            LoadedClip clip{};
+            clip.grid_w = uint32_t(ec.w);
+            clip.grid_h = uint32_t(ec.h);
+            double t = 0.0;
+            float cx = 0.0f, cy = 0.0f, fg = 0.0f;
+            for (int i = 0; i < ec.n; ++i) {
+                const bool cut = ec.cut_mid && (i >= ec.n / 2);
+                const bool is_cut_edge = ec.cut_mid && (i == ec.n / 2);
+                if (i > 0) {
+                    t += ec.irregular ? irreg_dts[i % 5] : 24.0;
+                    cx += ec.vx;
+                    cy += ec.vy;
+                    fg -= ec.vx * 1.5f;
+                }
+                std::vector<float> rgb;
+                render_rich_scene(ec.w, ec.h, cx, cy, ec.hud, ec.parallax, fg, ec.repeated, cut, rgb);
+                LoadedProxy lp{};
+                lp.meta.seq = uint64_t(i + 1);
+                lp.meta.capture_ms = t;
+                lp.meta.is_cut = is_cut_edge ? 1u : 0u;
+                lp.rgb16.resize(rgb.size());
+                for (size_t k = 0; k < rgb.size(); ++k) lp.rgb16[k] = f32_to_fp16(rgb[k]);
+                clip.seq_to_proxy[lp.meta.seq] = clip.proxies.size();
+                clip.proxies.push_back(std::move(lp));
+            }
+            std::vector<std::vector<float>> f32s(clip.proxies.size());
+            for (size_t i = 0; i < clip.proxies.size(); ++i) f32s[i] = clip.proxies[i].to_f32();
+            auto steps = precompute_consecutive_steps(clip);
+            const auto st38 = replay_mode(clip, f32s, steps, mc38, 1);
+            const auto st8  = replay_mode(clip, f32s, steps, mc8, 1);
+            std::printf("[EDGE %-18s %dx%d] r38 All/Mov/Stl=%5.2f/%5.2f/%4.2f%% -> 8x8=%5.2f/%5.2f/%4.2f%%\n",
+                        ec.name, ec.w, ec.h,
+                        st38.eval.overall.bad_pct(), st38.eval.overall.bad_moving_pct(), st38.eval.overall.bad_still_pct(),
+                        st8.eval.overall.bad_pct(), st8.eval.overall.bad_moving_pct(), st8.eval.overall.bad_still_pct());
+            if (st8.frames_evaluated == 0) {
+                std::fprintf(stderr, "FAIL: edge case %s evaluated 0 frames\n", ec.name);
+                return 1;
+            }
+            if (ec.hud && st8.eval.overall.bad_still_pct() > ec.max_still_bad) {
+                std::fprintf(stderr, "FAIL: edge case %s bad_still_pct=%.2f%% > %.2f%%\n",
+                             ec.name, st8.eval.overall.bad_still_pct(), ec.max_still_bad);
+                return 1;
+            }
+            if (!ec.repeated && !ec.cut_mid && st8.eval.overall.bad_moving_pct() > st38.eval.overall.bad_moving_pct() + 1.0) {
+                std::fprintf(stderr, "FAIL: edge case %s 8x8 regressed vs r38 (%.2f%% vs %.2f%%)\n",
+                             ec.name, st8.eval.overall.bad_moving_pct(), st38.eval.overall.bad_moving_pct());
+                return 1;
+            }
+        }
+        std::printf("[PASS] r41 Step 0b: all 8 synthetic & partial-tile 8x8 edge cases verified\n");
+    }
+
     std::printf("[motion_replay] ALL SELF-TESTS PASSED\n");
     return 0;
+}
+
+// r41 Step 0b (Section 4.3 + Section 9): Residual mismatch attribution & causal Late-Apex freshness
+// oracle on recorded real clips. Breaks down remaining r40 8x8 bad tiles by age bucket, frame gap,
+// and failure cause (gave-up/OOB vs rejected-zero vs non-zero residual), and quantifies how much
+// picture error disappears when Late Apex shifts corr_idx +1 frame fresher or to zero-age (draw_idx).
+void run_residual_attribution(const LoadedClip& clip,
+                              const std::vector<std::vector<float>>& proxies_f32,
+                              const std::vector<StepResult>& consec_steps,
+                              int sample_stride,
+                              const std::string& label) {
+    const int w = int(clip.grid_w);
+    const int h = int(clip.grid_h);
+    FlowCpuConfig r40_8{};
+    r40_8.step_guided = true;
+    r40_8.require_complete_chain = true;
+    r40_8.tile_size = 8;
+    r40_8.sample_spacing = 3;
+
+    auto run_with_corr_advance = [&](int advance_frames, const char* tag, bool detailed) {
+        Evaluator eval;
+        eval.reset(std::max(1, sample_stride));
+        StepChainHistory history;
+        size_t ingested = 0;
+        std::vector<float> guide_rgb;
+        std::vector<uint16_t> flow_rgba16f;
+        ChainField chain_field;
+
+        // Per-gap buckets (0, 1, 2, 3, 4+ frames between corr_idx and draw_idx)
+        std::array<AgeBucket, 5> by_gap{};
+        // Per-cause counters on detailed baseline pass
+        uint64_t bad_gave_up = 0, bad_zero_vec = 0, bad_nonzero_vec = 0;
+        double age_sum_ms = 0.0;
+        uint64_t frames_eval = 0;
+
+        for (const auto& dm : clip.draws) {
+            if ((dm.flags & 1u) == 0u || (dm.flags & 2u) != 0u) continue;
+            auto it_draw = clip.seq_to_proxy.find(dm.draw_seq);
+            auto it_aln = clip.seq_to_proxy.find(dm.aligned_seq);
+            if (it_draw == clip.seq_to_proxy.end() || it_aln == clip.seq_to_proxy.end()) continue;
+            const size_t draw_idx = it_draw->second;
+            size_t aln_idx = it_aln->second;
+            size_t corr_idx = SIZE_MAX;
+            if (dm.corr_seq > 0) {
+                auto it_c = clip.seq_to_proxy.find(dm.corr_seq);
+                if (it_c != clip.seq_to_proxy.end()) corr_idx = it_c->second;
+            }
+            if (corr_idx == SIZE_MAX) {
+                const auto* cp = clip.find_proxy_by_time(dm.corr_ms, 3.0);
+                if (cp) corr_idx = clip.seq_to_proxy.at(cp->meta.seq);
+            }
+            if (corr_idx == SIZE_MAX || corr_idx > aln_idx || aln_idx > draw_idx) continue;
+
+            // Shift correction fresher for causal Late-Apex oracle
+            if (advance_frames < 0) {
+                // Zero-age oracle: correction produced from the drawn frame itself!
+                corr_idx = draw_idx;
+                aln_idx = draw_idx;
+            } else if (advance_frames > 0) {
+                corr_idx = std::min(draw_idx, corr_idx + size_t(advance_frames));
+                if (aln_idx < corr_idx) aln_idx = corr_idx;
+            }
+
+            while (ingested <= draw_idx && ingested < consec_steps.size()) {
+                const auto& sr = consec_steps[ingested];
+                if (!sr.tiles.empty()) {
+                    history.ingest_gpu_step(sr.width, sr.height, sr.from_frame, sr.to_frame,
+                                            sr.from_ms, sr.to_ms, sr.tiles.data(), uint32_t(sr.tiles.size()));
+                }
+                ++ingested;
+            }
+
+            const bool chain_ok = (corr_idx < aln_idx) &&
+                history.build_chain_by_time(clip.proxies[corr_idx].meta.capture_ms,
+                                            clip.proxies[aln_idx].meta.capture_ms,
+                                            chain_field, false);
+            const float disp_x = (corr_idx == draw_idx || chain_ok) ? 0.0f : dm.cpu_dx;
+            const float disp_y = (corr_idx == draw_idx || chain_ok) ? 0.0f : dm.cpu_dy;
+            build_cpu_aligned_guide(proxies_f32[corr_idx].data(), w, h,
+                                    chain_ok ? &chain_field : nullptr, disp_x, disp_y, guide_rgb);
+
+            const int frame_gap = int(draw_idx - aln_idx);
+            int step_count = 0;
+            const uint32_t* sbs[4]{nullptr, nullptr, nullptr, nullptr};
+            if (frame_gap > 0) {
+                const int want = std::min(4, frame_gap);
+                for (int k = 0; k < want; ++k) {
+                    if (draw_idx >= size_t(k) && !consec_steps[draw_idx - size_t(k)].tiles.empty())
+                        sbs[step_count++] = consec_steps[draw_idx - size_t(k)].tiles.data();
+                    else break;
+                }
+            }
+            int fw = 0, fh = 0;
+            if (corr_idx < draw_idx) {
+                run_vk_flow_shader_cpu(proxies_f32[draw_idx].data(), guide_rgb.data(), nullptr,
+                                       w, h, disp_x, disp_y, step_count, sbs, r40_8,
+                                       flow_rgba16f, fw, fh, frame_gap);
+            } else {
+                fw = (w + 7) / 8; fh = (h + 7) / 8;
+                flow_rgba16f.assign(size_t(fw) * size_t(fh) * 4u, 0u);
+            }
+
+            if (eval.should_sample()) {
+                const float* g_ptr = guide_rgb.data();
+                const int stride3 = w * 3;
+                const double age_ms = std::max(0.0, clip.proxies[draw_idx].meta.capture_ms - clip.proxies[corr_idx].meta.capture_ms);
+                const FrameScore fs = eval.evaluate(
+                    proxies_f32[corr_idx].data(),
+                    [g_ptr, stride3](int y) { return g_ptr + size_t(y) * size_t(stride3); },
+                    proxies_f32[draw_idx].data(),
+                    w, h, disp_x, disp_y, true, false, age_ms,
+                    flow_rgba16f.data(), fw, fh);
+                age_sum_ms += age_ms;
+                ++frames_eval;
+                const int total_gap = std::min(4, int(draw_idx - corr_idx));
+                AgeBucket& gb = by_gap[size_t(total_gap)];
+                gb.frames += 1;
+                gb.tiles_total += fs.tiles_total;
+                gb.tiles_bad += fs.tiles_bad;
+                gb.tiles_gave_up += fs.tiles_gave_up;
+                gb.tiles_moving += fs.tiles_moving;
+                gb.tiles_moving_bad += fs.tiles_moving_bad;
+                gb.tiles_still += fs.tiles_still;
+                gb.tiles_still_bad += fs.tiles_still_bad;
+                if (detailed) {
+                    bad_gave_up += fs.tiles_gave_up;
+                    const uint64_t non_gu_bad = (fs.tiles_bad > fs.tiles_gave_up) ? (fs.tiles_bad - fs.tiles_gave_up) : 0;
+                    // Estimate share of flow tiles that wrote (0,0) vs non-zero vector
+                    uint64_t zf = 0, nz = 0;
+                    for (int i = 0; i < fw * fh; ++i) {
+                        const uint16_t hx = flow_rgba16f[size_t(i) * 4 + 0];
+                        const uint16_t hy = flow_rgba16f[size_t(i) * 4 + 1];
+                        if ((hx & 0x7FFFu) == 0 && (hy & 0x7FFFu) == 0) ++zf; else ++nz;
+                    }
+                    const double zfrac = (zf + nz > 0) ? double(zf) / double(zf + nz) : 0.0;
+                    bad_zero_vec += uint64_t(std::llround(double(non_gu_bad) * zfrac));
+                    bad_nonzero_vec += non_gu_bad - uint64_t(std::llround(double(non_gu_bad) * zfrac));
+                }
+            }
+        }
+
+        const auto sum = eval.summary();
+        const double mean_age = frames_eval > 0 ? age_sum_ms / double(frames_eval) : 0.0;
+        std::printf("  %-22s | ageMean=%5.1fms | BadAll=%5.2f%% | BadMov=%5.2f%% | BadStl=%5.3f%% | GaveUp=%5.2f%% | n=%llu\n",
+                    tag, mean_age, sum.overall.bad_pct(), sum.overall.bad_moving_pct(),
+                    sum.overall.bad_still_pct(), sum.overall.gave_up_pct(),
+                    static_cast<unsigned long long>(frames_eval));
+        if (detailed) {
+            std::printf("    [by age bucket]   ");
+            for (int i = 0; i < 4; ++i) {
+                const auto& b = sum.by_age[size_t(i)];
+                if (b.frames > 0)
+                    std::printf("%s: n=%llu Mov=%.2f%% Stl=%.2f%%  ", Summary::age_label(i),
+                                static_cast<unsigned long long>(b.frames), b.bad_moving_pct(), b.bad_still_pct());
+            }
+            std::printf("\n    [by corr->draw gap]");
+            for (int g = 0; g < 5; ++g) {
+                const auto& b = by_gap[size_t(g)];
+                if (b.frames > 0)
+                    std::printf(" gap=%d%s: n=%llu All=%.2f%% Mov=%.2f%%", g, g == 4 ? "+" : "",
+                                static_cast<unsigned long long>(b.frames), b.bad_pct(), b.bad_moving_pct());
+            }
+            const uint64_t tb = bad_gave_up + bad_zero_vec + bad_nonzero_vec;
+            if (tb > 0) {
+                std::printf("\n    [bad cause est]   gave_up/OOB=%.1f%% | residual_bad=%.1f%% (zero-flow-share~%.1f%%, nonzero-vec~%.1f%%)\n",
+                            100.0 * double(bad_gave_up) / double(tb),
+                            100.0 * double(bad_zero_vec + bad_nonzero_vec) / double(tb),
+                            100.0 * double(bad_zero_vec) / double(tb),
+                            100.0 * double(bad_nonzero_vec) / double(tb));
+            } else {
+                std::printf("\n");
+            }
+        }
+    };
+
+    std::printf("\n=== RESIDUAL MISMATCH & LATE-APEX FRESHNESS ATTRIBUTION: %s ===\n", label.c_str());
+    run_with_corr_advance(0,  "r40_8x8_recorded",     true);
+    run_with_corr_advance(1,  "late_apex_+1_frame",   false);
+    run_with_corr_advance(2,  "late_apex_+2_frames",  false);
+    run_with_corr_advance(-1, "late_apex_zero_age",   false);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     bool self_test = false;
+    bool attribute = false;
     std::string clip_path;
     std::string json_out;
     int stride = 1;
     for (int i = 1; i < argc; ++i) {
         std::string a(argv[i]);
         if (a == "--self-test") self_test = true;
+        else if (a == "--attribute") attribute = true;
         else if (a == "--clip" && i + 1 < argc) clip_path = argv[++i];
         else if (a == "--json-out" && i + 1 < argc) json_out = argv[++i];
         else if (a == "--stride" && i + 1 < argc) stride = std::max(1, std::atoi(argv[++i]));
@@ -738,6 +1059,10 @@ int main(int argc, char** argv) {
     std::vector<std::vector<float>> f32s(clip.proxies.size());
     for (size_t i = 0; i < clip.proxies.size(); ++i) f32s[i] = clip.proxies[i].to_f32();
     auto steps = precompute_consecutive_steps(clip);
+    if (attribute) {
+        run_residual_attribution(clip, f32s, steps, stride, clip_path);
+        return 0;
+    }
     print_step_dt_diagnostics(clip, steps);
     std::vector<ReplayStats> rows;
     for (const auto& mc : default_modes()) {

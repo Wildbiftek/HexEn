@@ -1178,6 +1178,9 @@ int main(int argc, char** argv) try {
     std::printf("[vk_catchup_bench] Device: %s | tick_ms=%.6f\n", vk.device_name.c_str(), vk.tick_ms);
     run_grid_bench(vk, 640, 360, quick);
     run_grid_bench(vk, 384, 224, quick);
+    // r41 Step 0b: non-multiple-of-8 partial-tile boundary parity on real Adreno SPIR-V
+    run_grid_bench(vk, 324, 196, /*quick=*/true);
+    run_grid_bench(vk, 508, 284, /*quick=*/true);
     std::printf("[vk_catchup_bench] ALL STEP 5 CATCH-UP GATES PASSED\n");
     return 0;
 } catch (const std::exception& ex) {
