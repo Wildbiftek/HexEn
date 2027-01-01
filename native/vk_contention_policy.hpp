@@ -756,21 +756,23 @@ private:
 
 // r40 Step 5: Adaptive Async DX12 input draw-wait cap (platform-neutral, zero heap alloc, O(1) hot path).
 // Sets the bounded wait cap [min_wait_ms..max_wait_ms] from measured GPU-stamped DX12 compute service p95
-// plus a small margin, rising immediately on late draws and decaying slowly (-1 ms / 2 s) when clean:
+// plus a small margin, debouncing isolated single-frame late draws and decaying slowly (-1 ms / 3 s) when clean:
 //   - Clair Obscur (svc p95 ~1.8-2.1 ms): decays smoothly 6 -> 3 ms, halving worst-case draw wait
-//   - KCD II       (svc p95 ~5.2-5.5 ms): holds 6-7 ms with <=0.5% late draws and 0 backoffs
+//   - KCD II       (svc p95 ~4.9-5.4 ms): holds steady at 6 ms (max_wait_ms=6) with 0 flaps & <=0.35% late draws
 // Passing an explicit `--vk-dx12-async-wait <N>` disables adaptive mode and locks fixed N ms.
 struct AdaptiveDx12WaitConfig {
-    uint64_t initial_wait_ms = 6;     // Safe startup cap matching r39 default
-    uint64_t min_wait_ms = 2;         // Floor (Clair Obscur light compute floor)
-    uint64_t max_wait_ms = 8;         // Hard ceiling to prevent long frame-gap stalls
-    double margin_ms = 0.85;          // Headroom above measured service p95
-    double decay_hyst_ms = 0.15;      // Extra hysteresis deadband before stepping down 1 ms
-    int window_size = 64;             // Rolling window (<= 64, fixed stack array)
-    int min_samples_decay = 48;       // Clean samples required before decaying below initial
-    int eval_stride = 8;              // Recompute p95 every N clean samples (or immediately on late draw)
-    double decay_interval_ms = 2000.0;// Slow decay: at most -1 ms every 2.0 s with zero late draws
-    double rise_cooldown_ms = 500.0;  // Debounce for p95-only rises (late draws rise immediately)
+    uint64_t initial_wait_ms = 6;        // Safe startup cap matching r39 default
+    uint64_t min_wait_ms = 2;            // Floor (Clair Obscur light compute floor)
+    uint64_t max_wait_ms = 6;            // Ceiling: 6 ms holds KCD II <=0.35% late draws without >10ms draw stalls
+    double margin_ms = 0.55;             // Headroom above measured service p95 (p95<=2.1->3ms, p95>=4.5->6ms)
+    double decay_hyst_ms = 0.35;         // Deadband before stepping down 1 ms (6->5 requires p95<=4.10 ms)
+    int window_size = 64;                // Rolling window (<= 64, fixed stack array)
+    int min_samples_decay = 48;          // Clean samples required before decaying below initial
+    int eval_stride = 8;                 // Recompute p95 every N clean samples (or immediately on late draw)
+    double decay_interval_ms = 3000.0;   // Slow decay: at most -1 ms every 3.0 s with zero late draws
+    double rise_cooldown_ms = 1000.0;    // Debounce for p95-only rises
+    double late_rise_window_ms = 2000.0; // Window for counting late-draw bursts
+    int late_rise_threshold = 2;         // Require >=2 late draws within window to bump +1 ms immediately
 };
 
 class AdaptiveDx12Wait {
@@ -795,6 +797,8 @@ public:
         prev_late_fb_ = 0;
         last_adjust_ms_ = -1e9;
         last_late_ms_ = -1e9;
+        late_window_start_ms_ = -1e9;
+        late_window_count_ = 0;
         last_p95_ms_ = 0.0;
         rises_ = 0;
         decays_ = 0;
@@ -851,13 +855,22 @@ public:
         }
 
         if (late_hit) {
-            const uint64_t bumped = std::min(hi, std::max(current_ms_ + 1u, target));
-            if (bumped > current_ms_) {
-                current_ms_ = bumped;
-                ++rises_;
-            }
             last_late_ms_ = now_ms;
-            last_adjust_ms_ = now_ms;
+            if (late_window_count_ == 0 || (now_ms - late_window_start_ms_) > cfg_.late_rise_window_ms) {
+                late_window_start_ms_ = now_ms;
+                late_window_count_ = int(d_late);
+            } else {
+                late_window_count_ += int(d_late);
+            }
+            if (late_window_count_ >= std::max(1, cfg_.late_rise_threshold)) {
+                const uint64_t bumped = std::min(hi, std::max(current_ms_ + 1u, target));
+                if (bumped > current_ms_) {
+                    current_ms_ = bumped;
+                    ++rises_;
+                    last_adjust_ms_ = now_ms;
+                }
+                late_window_count_ = 0;
+            }
             return current_ms_;
         }
 
@@ -893,6 +906,8 @@ private:
     uint64_t current_ms_ = 6;
     double last_adjust_ms_ = -1e9;
     double last_late_ms_ = -1e9;
+    double late_window_start_ms_ = -1e9;
+    int late_window_count_ = 0;
     double last_p95_ms_ = 0.0;
     uint64_t rises_ = 0;
     uint64_t decays_ = 0;

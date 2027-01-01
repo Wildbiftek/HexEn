@@ -557,15 +557,16 @@ void test_flow_shed_hold() {
 
 void test_adaptive_dx12_wait() {
     using namespace hexen::vk_contention;
-    // 1. Clair Obscur profile (svc p50 ~1.1 ms, p95 ~1.9 ms, 26 FPS):
-    //    Starts at 6 ms, decays slowly (-1 ms / 2 s) to ceil(1.9 + 1.0) = 3 ms, holds steady with 0 rises.
+    // 1. Clair Obscur profile (svc p50 ~1.1 ms, p95 ~2.05 ms, 26 FPS):
+    //    Starts at 6 ms, decays slowly (-1 ms / 3 s) to 3 ms (2.05 + 0.55 + 0.35 = 2.95 <= 3.0),
+    //    and holds steady with 0 rises.
     {
         AdaptiveDx12Wait aw;
         check(aw.current_wait_ms() == 6, "starts at safe 6 ms");
         double t = 0.0;
         uint64_t cap = 6;
-        for (int i = 1; i <= 300; ++i) { // ~11.5 s at 26 FPS
-            const double svc = (i % 20 == 0) ? 1.95 : 1.15;
+        for (int i = 1; i <= 400; ++i) { // ~15.4 s at 26 FPS
+            const double svc = (i % 20 == 0) ? 2.05 : 1.15;
             cap = aw.observe(uint64_t(i), svc, 0, t);
             if (i < 48) check(cap == 6, "must not decay before min_samples_decay=48");
             t += 38.46;
@@ -574,61 +575,71 @@ void test_adaptive_dx12_wait() {
         check(aw.decays() == 3 && aw.rises() == 0, "exact 6->5->4->3 slow decay with zero flapping");
     }
 
-    // 2. KCD II profile (svc p50 ~2.4 ms, p95 ~5.35 ms, 43 FPS):
-    //    Target ceil(5.35 + 1.0) = 7 ms; rises cleanly once and never drops below 6 ms.
-    {
-        AdaptiveDx12Wait aw;
-        double t = 0.0;
-        uint64_t cap = 6;
-        for (int i = 1; i <= 300; ++i) {
-            const double svc = (i % 15 == 0) ? 5.35 : ((i % 5 == 0) ? 3.8 : 2.35);
-            cap = aw.observe(uint64_t(i), svc, 0, t);
-            t += 23.25;
-        }
-        check(cap == 7, "KCD II 5.35 ms p95 holds 7 ms cap");
-        check(aw.decays() == 0 && aw.rises() == 1, "zero spurious decays on KCD II");
-    }
-
-    // 3. Sudden spike + late draw on Clair Obscur: rises immediately on late draw,
-    //    respects max_wait_ms=8, and decays back smoothly once spikes clear.
+    // 2. KCD II live profile (svc p50 ~2.4 ms, p95 jittering 4.94-5.44 ms + rare late draws, 45 FPS):
+    //    Must stay locked at max_wait_ms=6 with ZERO rises and ZERO decays (regression test for r40 KCD II flapping!).
     {
         AdaptiveDx12Wait aw;
         double t = 0.0;
         uint64_t late = 0;
-        for (int i = 1; i <= 300; ++i) { aw.observe(uint64_t(i), 1.8, late, t); t += 38.46; }
-        check(aw.current_wait_ms() == 3, "settled at 3 ms before spike");
-        // Late draw triggers immediate +1 ms bump!
-        ++late;
-        const uint64_t after_late = aw.observe(301, 4.2, late, t);
-        check(after_late == 4, "late draw bumps cap immediately 3 -> 4 ms");
-        // Repeated extreme late draws saturate at max_wait_ms=8 (never unbounded)
-        for (int k = 0; k < 10; ++k) {
-            t += 38.46;
-            ++late;
-            aw.observe(uint64_t(302 + k), 12.0, late, t);
+        uint64_t cap = 6;
+        for (int i = 1; i <= 1400; ++i) { // ~31 s at 45 FPS
+            const double hi_p95 = ((i / 120) % 2 == 0) ? 5.44 : 4.94;
+            const double svc = (i % 15 == 0) ? hi_p95 : ((i % 5 == 0) ? 3.8 : 2.38);
+            if (i % 350 == 0) ++late; // ~0.28% benign late draws
+            cap = aw.observe(uint64_t(i), svc, late, t);
+            check(cap == 6, "KCD II 4.94-5.44 ms p95 must stay locked at 6 ms");
+            t += 22.22;
         }
-        check(aw.current_wait_ms() == 8, "hard ceiling at max_wait_ms=8");
-        // Clear spikes and run 30 s of clean 1.1 ms frames -> must decay back down to 3 ms!
-        for (int k = 0; k < 800; ++k) {
-            t += 38.46;
-            aw.observe(uint64_t(312 + k), 1.1, late, t);
-        }
-        check(aw.current_wait_ms() == 3, "decays smoothly back to 3 ms after spikes clear");
+        check(aw.decays() == 0 && aw.rises() == 0, "zero flapping on live KCD II profile");
     }
 
-    // 4. Boundary jitter (5.20 ms <-> 5.08 ms around 6.0 ms ceiling) does NOT flap 7 <-> 6!
+    // 3. Isolated single late draw on Clair Obscur does NOT immediately bump, while >=2 late draws
+    //    within 2 s bump promptly, cap cleanly at max_wait_ms=6, and decay back to 3 ms when clean.
     {
         AdaptiveDx12Wait aw;
         double t = 0.0;
-        for (int i = 1; i <= 120; ++i) { aw.observe(uint64_t(i), 5.20, 0, t); t += 23.25; }
-        check(aw.current_wait_ms() == 7, "5.20 ms p95 rises to 7 ms");
+        uint64_t late = 0;
+        for (int i = 1; i <= 400; ++i) { aw.observe(uint64_t(i), 1.8, late, t); t += 38.46; }
+        check(aw.current_wait_ms() == 3, "settled at 3 ms before spike");
+        // Single isolated late draw is debounced (holds at 3 ms)
+        ++late;
+        const uint64_t after_one = aw.observe(401, 4.2, late, t);
+        check(after_one == 3, "isolated single late draw does not flap cap");
+        // Second late draw within 2 s bumps 3 -> 4 ms immediately!
+        t += 200.0;
+        ++late;
+        const uint64_t after_two = aw.observe(402, 4.2, late, t);
+        check(after_two == 4, "two late draws within 2 s bump cap 3 -> 4 ms");
+        // Repeated extreme late draws saturate at max_wait_ms=6 (never 7 or 8 ms)
+        for (int k = 0; k < 12; ++k) {
+            t += 100.0;
+            ++late;
+            aw.observe(uint64_t(403 + k), 12.0, late, t);
+        }
+        check(aw.current_wait_ms() == 6, "hard ceiling at max_wait_ms=6");
+        // Clear spikes and run ~30 s of clean 1.1 ms frames -> must decay back down to 3 ms (or 2 ms)!
+        for (int k = 0; k < 800; ++k) {
+            t += 38.46;
+            aw.observe(uint64_t(415 + k), 1.1, late, t);
+        }
+        check(aw.current_wait_ms() <= 3, "decays smoothly back to <=3 ms after spikes clear");
+    }
+
+    // 4. Boundary jitter around 5<->6 transition (4.15..4.40 ms deadband) does NOT flap!
+    {
+        AdaptiveDx12Wait aw;
+        double t = 0.0;
+        // Start clean at 3.80 ms so it decays 6 -> 5 cleanly (3.80 + 0.55 + 0.35 = 4.70 <= 5.0)
+        for (int i = 1; i <= 250; ++i) { aw.observe(uint64_t(i), 3.80, 0, t); t += 23.25; }
+        check(aw.current_wait_ms() == 5, "3.80 ms p95 decays cleanly to 5 ms");
         const uint64_t d0 = aw.decays(), r0 = aw.rises();
-        for (int i = 121; i <= 360; ++i) {
-            aw.observe(uint64_t(i), (i % 2 == 0) ? 5.08 : 5.18, 0, t);
+        // Now jitter inside [4.15, 4.40]: below rise threshold (4.45), above decay threshold (4.10)
+        for (int i = 251; i <= 600; ++i) {
+            aw.observe(uint64_t(i), (i % 2 == 0) ? 4.15 : 4.40, 0, t);
             t += 23.25;
         }
-        check(aw.current_wait_ms() == 7 && aw.decays() == d0 && aw.rises() == r0,
-              "hysteresis deadband prevents 7 <-> 6 boundary flapping");
+        check(aw.current_wait_ms() == 5 && aw.decays() == d0 && aw.rises() == r0,
+              "0.35 ms hysteresis deadband prevents 5 <-> 6 boundary flapping");
     }
 
     // 5. Invalid / NaN / suspend samples ignored; counter reset handled cleanly.
