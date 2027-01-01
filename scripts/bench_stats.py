@@ -57,6 +57,25 @@ PRIMARY_METRICS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Picture-quality gate metrics: ALL THREE must pass when picture validation is required,
+# and any statistically established regression on ANY of the three blocks promotion.
+PICTURE_METRICS: tuple[str, ...] = (
+    "mme_bad_pct",
+    "mme_bad_moving_pct",
+    "mme_bad_still_pct",
+)
+
+PROMOTION_MIN_BLOCKS: int = 6
+
+VALID_VERDICTS: tuple[str, ...] = (
+    "IMPROVED",
+    "NO MEANINGFUL LOSS",
+    "REGRESSED",
+    "INCONCLUSIVE",
+    "INVALID",
+    "NOT APPLICABLE",
+)
+
 # Directionality for EVERY reported metric: True = higher is better, False = lower is better.
 METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "fresh_s": True,
@@ -148,7 +167,7 @@ def classify_ci_verdict(
       4. INCONCLUSIVE:       anything else (never a pass!).
     """
     if not (math.isfinite(ci_lo) and math.isfinite(ci_hi)):
-        return "INSUFFICIENT_PAIRS"
+        return "INVALID"
     if higher_is_better:
         if ci_lo > 0.0:
             return "IMPROVED"
@@ -227,10 +246,13 @@ def paired_metric_diff(
     aa_sdc: float | None = None,
     allowed_loss: float | None = None,
     require_valid: bool = True,
+    required: bool = True,
 ) -> dict[str, Any]:
     """Compute paired (B - A) differences across matching blocks with a 95% Student-t CI.
 
-    r35 Step 6: Verdicts use fixed pre-declared allowed-loss limits (NEVER waived by aa_sdc).
+    r35 Step 6 + r41 Step 0: Verdicts use fixed pre-declared allowed-loss limits (NEVER waived
+    by aa_sdc), distinguishing IMPROVED, NO MEANINGFUL LOSS, REGRESSED, INCONCLUSIVE, INVALID,
+    and NOT APPLICABLE.
     """
     map_a = _index_by_block(rows_a)
     map_b = _index_by_block(rows_b)
@@ -274,7 +296,7 @@ def paired_metric_diff(
             "half_width_95": None,
             "allowed_loss": None,
             "aa_sdc": aa_sdc,
-            "verdict": "UNAVAILABLE",
+            "verdict": "INVALID" if required else "NOT APPLICABLE",
             "passed": False,
         }
 
@@ -300,7 +322,7 @@ def paired_metric_diff(
     verdict = (
         classify_ci_verdict(ci_lo, ci_hi, higher_is_better=higher_better, allowed_loss=eff_limit)
         if n >= 2
-        else "INSUFFICIENT_PAIRS"
+        else "INVALID"
     )
 
     return {
@@ -390,24 +412,63 @@ def paired_comparison(
     metrics: tuple[str, ...] = ALL_REPORT_METRICS,
     aa_noise: dict[str, dict[str, Any]] | None = None,
     require_valid: bool = True,
+    require_picture: bool = False,
+    experiment_type: str | None = None,
+    min_blocks: int = PROMOTION_MIN_BLOCKS,
+    enforce_min_blocks: bool = False,
 ) -> dict[str, Any]:
-    """Compare arm B against baseline arm A across ALL metrics using fixed non-inferiority limits,
-    explicitly listing every REGRESSED and INCONCLUSIVE metric.
+    """Compare arm B against baseline arm A across ALL metrics using fixed non-inferiority limits.
+
+    r41 Step 0 hardening:
+    - Enforces ALL three picture-quality metrics (mme_bad_pct, mme_bad_moving_pct,
+      mme_bad_still_pct): any statistically established regression on ANY of the three blocks
+      promotion, and when require_picture=True (or experiment_type in ('picture', 'combined')),
+      missing/insufficient/inconclusive picture metrics ALSO block promotion.
+    - Never silently shrinks the mandatory primary denominator: every required primary metric
+      must have >= 2 valid paired blocks and pass; missing/invalid primary metrics are reported
+      explicitly and block promotion.
+    - Clearly distinguishes speed-only experiments (picture_gate_verdict='NOT APPLICABLE',
+      picture_validated=False) from picture-validated comparisons.
     """
+    if experiment_type is not None:
+        et = str(experiment_type).lower().strip()
+        if et in ("picture", "combined"):
+            require_picture = True
+        elif et == "speed":
+            require_picture = False
+        else:
+            raise ValueError(f"Unknown experiment_type: {experiment_type!r}")
+    else:
+        et = "combined" if require_picture else "speed"
+
     primary = PRIMARY_METRICS.get(mode, PRIMARY_METRICS["async"])
+    metric_set = set(metrics)
+    required_primary = [m for m in primary if m in metric_set]
     per_metric: dict[str, dict[str, Any]] = {}
     regressions: list[str] = []
     improvements: list[str] = []
     no_meaningful_loss: list[str] = []
     inconclusive: list[str] = []
+    invalid_metrics: list[str] = []
+    not_applicable: list[str] = []
+
     primary_measured = 0
     primary_passed = 0
+    primary_missing: list[str] = []
+    primary_invalid: list[str] = []
+
     for m in metrics:
         sdc = None
         if aa_noise and m in aa_noise:
             sdc = aa_noise[m].get("sdc_95")
-        entry = paired_metric_diff(rows_a, rows_b, m, aa_sdc=sdc, require_valid=require_valid)
-        entry["is_primary"] = m in primary
+        is_primary = m in primary
+        is_req_picture = require_picture and (m in PICTURE_METRICS)
+        entry = paired_metric_diff(
+            rows_a, rows_b, m, aa_sdc=sdc, require_valid=require_valid,
+            required=(is_primary or is_req_picture),
+        )
+        entry["is_primary"] = is_primary
+        entry["is_picture_gate"] = m in PICTURE_METRICS
         per_metric[m] = entry
         v = entry["verdict"]
         if v == "REGRESSED":
@@ -418,35 +479,117 @@ def paired_comparison(
             no_meaningful_loss.append(m)
         elif v == "INCONCLUSIVE":
             inconclusive.append(m)
-        if entry["is_primary"] and entry["n_pairs"] > 0:
-            primary_measured += 1
-            if entry["passed"]:
-                primary_passed += 1
-    pic_mov_entry = per_metric.get("mme_bad_moving_pct")
-    pic_all_entry = per_metric.get("mme_bad_pct")
-    picture_verdict: str | None = None
-    picture_overall_verdict: str | None = None
-    picture_regressed = False
-    if isinstance(pic_mov_entry, dict) and pic_mov_entry.get("n_pairs", 0) >= 2:
-        picture_verdict = str(pic_mov_entry["verdict"])
-        if picture_verdict == "REGRESSED":
-            picture_regressed = True
-    if isinstance(pic_all_entry, dict) and pic_all_entry.get("n_pairs", 0) >= 2:
-        picture_overall_verdict = str(pic_all_entry["verdict"])
-        if picture_overall_verdict == "REGRESSED":
-            picture_regressed = True
-    all_primary_ok = (primary_measured > 0 and primary_passed == primary_measured) and not picture_regressed
+        elif v == "INVALID":
+            invalid_metrics.append(m)
+        elif v == "NOT APPLICABLE":
+            not_applicable.append(m)
+
+        if is_primary:
+            if entry["n_pairs"] >= 2:
+                primary_measured += 1
+                if entry["passed"]:
+                    primary_passed += 1
+            else:
+                primary_invalid.append(m)
+                if entry["n_pairs"] == 0:
+                    primary_missing.append(m)
+
+    # Picture-quality gate: inspect ALL THREE metrics (overall, moving, stationary).
+    picture_verdicts: dict[str, str] = {}
+    picture_regressions: list[str] = []
+    picture_inconclusive: list[str] = []
+    picture_invalid: list[str] = []
+    picture_measured = 0
+    picture_passed = 0
+    for pk in PICTURE_METRICS:
+        entry = per_metric.get(pk)
+        if not isinstance(entry, dict):
+            picture_verdicts[pk] = "INVALID" if require_picture else "NOT APPLICABLE"
+            if require_picture:
+                picture_invalid.append(pk)
+            continue
+        pv = str(entry["verdict"])
+        picture_verdicts[pk] = pv
+        if entry.get("n_pairs", 0) >= 2:
+            picture_measured += 1
+            if entry.get("passed"):
+                picture_passed += 1
+            if pv == "REGRESSED":
+                picture_regressions.append(pk)
+            elif pv == "INCONCLUSIVE":
+                picture_inconclusive.append(pk)
+        elif require_picture:
+            picture_invalid.append(pk)
+
+    picture_regressed = bool(picture_regressions)
+    picture_validated = (picture_measured == len(PICTURE_METRICS)) and (picture_passed == len(PICTURE_METRICS))
+    if picture_regressed:
+        picture_gate_verdict = "REGRESSED"
+    elif require_picture and picture_invalid:
+        picture_gate_verdict = "INVALID"
+    elif require_picture and picture_inconclusive:
+        picture_gate_verdict = "INCONCLUSIVE"
+    elif picture_validated:
+        picture_gate_verdict = "PASS"
+    elif picture_measured > 0 and picture_inconclusive:
+        picture_gate_verdict = "INCONCLUSIVE"
+    elif picture_measured > 0:
+        picture_gate_verdict = "INVALID"
+    else:
+        picture_gate_verdict = "NOT APPLICABLE"
+
+    # Backward-compatible per-metric picture verdict shortcuts (None if NOT APPLICABLE).
+    def _opt_pic(key: str) -> str | None:
+        v = picture_verdicts.get(key)
+        return None if v in (None, "NOT APPLICABLE") else v
+
+    primary_required = len(required_primary)
+    primary_pair_counts = [per_metric[m]["n_pairs"] for m in required_primary if m in per_metric]
+    min_paired_blocks = min(primary_pair_counts) if primary_pair_counts else 0
+    meets_min_blocks = (min_paired_blocks >= min_blocks) if primary_required > 0 else False
+
+    speed_primary_ok = (
+        primary_required > 0
+        and primary_measured == primary_required
+        and primary_passed == primary_required
+    )
+    picture_ok = (not picture_regressed) and (
+        (not require_picture) or (picture_gate_verdict == "PASS")
+    )
+    coverage_ok = (not enforce_min_blocks) or meets_min_blocks
+    all_primary_ok = speed_primary_ok and picture_ok and coverage_ok
+
     return {
         "mode": mode,
-        "primary_metrics": list(primary),
+        "experiment_type": et,
+        "require_picture": require_picture,
+        "primary_metrics": required_primary,
+        "primary_required": primary_required,
+        "primary_measured": primary_measured,
+        "primary_passed": primary_passed,
+        "primary_missing": primary_missing,
+        "primary_invalid": primary_invalid,
+        "min_blocks_recommended": min_blocks,
+        "min_paired_blocks": min_paired_blocks,
+        "meets_min_blocks": meets_min_blocks,
         "metrics": per_metric,
         "improvements": improvements,
         "no_meaningful_loss": no_meaningful_loss,
         "regressions": regressions,
         "inconclusive": inconclusive,
-        "picture_verdict": picture_verdict,
-        "picture_overall_verdict": picture_overall_verdict,
+        "invalid_metrics": invalid_metrics,
+        "not_applicable": not_applicable,
+        "picture_metrics": list(PICTURE_METRICS),
+        "picture_verdicts": picture_verdicts,
+        "picture_verdict": _opt_pic("mme_bad_moving_pct"),
+        "picture_overall_verdict": _opt_pic("mme_bad_pct"),
+        "picture_still_verdict": _opt_pic("mme_bad_still_pct"),
+        "picture_regressions": picture_regressions,
+        "picture_inconclusive": picture_inconclusive,
+        "picture_invalid": picture_invalid,
         "picture_regressed": picture_regressed,
+        "picture_validated": picture_validated,
+        "picture_gate_verdict": picture_gate_verdict,
         "all_primary_passed": all_primary_ok,
     }
 
@@ -456,16 +599,16 @@ def format_comparison_table(
     label_b: str,
     comp: dict[str, Any],
 ) -> str:
-    """Format every metric column (never hiding REGRESSED, INCONCLUSIVE, or secondary metrics)."""
+    """Format every metric column (never hiding REGRESSED, INCONCLUSIVE, INVALID, or secondary metrics)."""
     lines = [
-        f"Paired comparison ({comp['mode']}): {label_b} vs baseline {label_a}",
+        f"Paired comparison ({comp['mode']}, type={comp.get('experiment_type', 'speed')}): {label_b} vs baseline {label_a}",
         f"{'Metric':<28} | {'Pri':<3} | {'N':>2} | {'Base med':>9} | {'Cand med':>9} | {'Mean diff':>9} | {'95% CI':<19} | {'Limit':>7} | Verdict",
         "-" * 120,
     ]
     for m, d in comp["metrics"].items():
-        if d["n_pairs"] == 0 and d["a_med"] is None:
+        if d["n_pairs"] == 0 and d["a_med"] is None and d["verdict"] == "NOT APPLICABLE":
             continue
-        pri = "*" if d.get("is_primary") else ""
+        pri = "*" if d.get("is_primary") else ("P" if d.get("is_picture_gate") else "")
         ci = f"[{d['ci95_low']:+.2f}, {d['ci95_high']:+.2f}]" if d["ci95_low"] is not None else "n/a"
         lim = f"{d['allowed_loss']:.2f}" if d.get("allowed_loss") is not None else "n/a"
         a_s = f"{d['a_med']:.2f}" if d["a_med"] is not None else "n/a"
@@ -474,13 +617,15 @@ def format_comparison_table(
         lines.append(
             f"{m:<28} | {pri:<3} | {d['n_pairs']:>2} | {a_s:>9} | {b_s:>9} | {dm:>9} | {ci:<19} | {lim:>7} | {d['verdict']}"
         )
+    if comp.get("primary_invalid"):
+        lines.append("MISSING / INVALID PRIMARY METRICS: " + ", ".join(comp["primary_invalid"]))
     if comp.get("regressions"):
         lines.append("REGRESSIONS DETECTED: " + ", ".join(comp["regressions"]))
     if comp.get("inconclusive"):
         lines.append("INCONCLUSIVE (NOT A PASS): " + ", ".join(comp["inconclusive"]))
     if comp.get("picture_regressed"):
         parts: list[str] = []
-        for pk in ("mme_bad_pct", "mme_bad_moving_pct"):
+        for pk in PICTURE_METRICS:
             pm = comp["metrics"].get(pk) or {}
             if pm.get("verdict") == "REGRESSED":
                 parts.append(
@@ -488,5 +633,20 @@ def format_comparison_table(
                     f"[{pm.get('ci95_low', 0.0):+.2f}, {pm.get('ci95_high', 0.0):+.2f}]"
                 )
         lines.append("PICTURE TRADE (DOES NOT PASS ON ITS OWN): " + "; ".join(parts))
-    lines.append(f"PRIMARY GATE: {'PASS' if comp.get('all_primary_passed') else 'FAIL / INCONCLUSIVE'}")
+    pg = comp.get("picture_gate_verdict", "NOT APPLICABLE")
+    lines.append(f"PICTURE GATE: {pg} (validated={comp.get('picture_validated', False)})")
+    if comp.get("primary_required", 0) > 0 and not comp.get("meets_min_blocks", True):
+        lines.append(
+            f"COVERAGE NOTE: min paired blocks={comp.get('min_paired_blocks', 0)} "
+            f"< recommended promotion minimum ({comp.get('min_blocks_recommended', PROMOTION_MIN_BLOCKS)})"
+        )
+    if comp.get("all_primary_passed"):
+        gate_label = "PASS"
+    elif comp.get("primary_invalid") or (comp.get("require_picture") and pg == "INVALID"):
+        gate_label = "FAIL (INVALID / MISSING REQUIRED METRICS)"
+    elif comp.get("regressions") or comp.get("picture_regressed"):
+        gate_label = "FAIL (REGRESSED)"
+    else:
+        gate_label = "FAIL / INCONCLUSIVE"
+    lines.append(f"PRIMARY GATE: {gate_label}")
     return "\n".join(lines)

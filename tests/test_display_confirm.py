@@ -540,18 +540,20 @@ class DisplayConfirmTests(unittest.TestCase):
 
         # 1. Picture-matching gate: improving speed while clearly worsening bad_moving_pct MUST NOT pass!
         base_rows = [
-            {"block": i + 1, "fresh_s": 25.0, "age_p95_ms": 80.0, "gap_p95_ms": 50.0,
+            {"block": i + 1, "fresh_s": 25.0, "age_p95_ms": 80.0, "confirmed_age_p95_ms": 110.0, "gap_p95_ms": 50.0,
              "game_fps": 35.0, "confirmed_displayed_fps": 35.0, "joules_per_confirmed_display": 1.4,
-             "mme_bad_moving_pct": 9.0 + 0.1 * (i % 2), "validity": {"status": "VALID"}}
+             "mme_bad_pct": 6.0 + 0.05 * (i % 2), "mme_bad_moving_pct": 9.0 + 0.1 * (i % 2),
+             "mme_bad_still_pct": 0.15 + 0.01 * (i % 2), "validity": {"status": "VALID"}}
             for i in range(6)
         ]
         cand_rows = [
-            {"block": i + 1, "fresh_s": 30.0, "age_p95_ms": 65.0, "gap_p95_ms": 42.0,
+            {"block": i + 1, "fresh_s": 30.0, "age_p95_ms": 65.0, "confirmed_age_p95_ms": 95.0, "gap_p95_ms": 42.0,
              "game_fps": 42.0, "confirmed_displayed_fps": 42.0, "joules_per_confirmed_display": 1.2,
-             "mme_bad_moving_pct": 16.5 + 0.1 * (i % 2), "validity": {"status": "VALID"}}
+             "mme_bad_pct": 11.0 + 0.05 * (i % 2), "mme_bad_moving_pct": 16.5 + 0.1 * (i % 2),
+             "mme_bad_still_pct": 0.15 + 0.01 * (i % 2), "validity": {"status": "VALID"}}
             for i in range(6)
         ]
-        comp_trade = bs.paired_comparison(base_rows, cand_rows, mode="async")
+        comp_trade = bs.paired_comparison(base_rows, cand_rows, mode="async", require_picture=True)
         self.assertEqual(comp_trade["metrics"]["game_fps"]["verdict"], "IMPROVED")
         self.assertEqual(comp_trade["metrics"]["mme_bad_moving_pct"]["verdict"], "REGRESSED")
         self.assertTrue(comp_trade["picture_regressed"])
@@ -560,8 +562,11 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertIn("PICTURE TRADE", tbl)
 
         # When moving-tile matching is equal/better, all_primary_passed holds.
-        cand_clean = [dict(r, mme_bad_moving_pct=8.8 + 0.1 * (i % 2)) for i, r in enumerate(cand_rows)]
-        comp_ok = bs.paired_comparison(base_rows, cand_clean, mode="async")
+        cand_clean = [
+            dict(r, mme_bad_pct=5.8 + 0.05 * (i % 2), mme_bad_moving_pct=8.8 + 0.1 * (i % 2))
+            for i, r in enumerate(cand_rows)
+        ]
+        comp_ok = bs.paired_comparison(base_rows, cand_clean, mode="async", require_picture=True)
         self.assertFalse(comp_ok["picture_regressed"])
         self.assertTrue(comp_ok["all_primary_passed"])
 
@@ -569,7 +574,7 @@ class DisplayConfirmTests(unittest.TestCase):
         # overall mme_bad_pct regressing MUST fail the picture gate!
         base_rev = [dict(r, mme_bad_pct=5.0 + 0.05 * (i % 2), mme_bad_moving_pct=15.0 + 0.1 * (i % 2)) for i, r in enumerate(base_rows)]
         cand_rev = [dict(r, mme_bad_pct=7.2 + 0.05 * (i % 2), mme_bad_moving_pct=11.0 + 0.1 * (i % 2)) for i, r in enumerate(cand_rows)]
-        comp_rev = bs.paired_comparison(base_rev, cand_rev, mode="async")
+        comp_rev = bs.paired_comparison(base_rev, cand_rev, mode="async", require_picture=True)
         self.assertEqual(comp_rev["metrics"]["mme_bad_moving_pct"]["verdict"], "IMPROVED")
         self.assertEqual(comp_rev["metrics"]["mme_bad_pct"]["verdict"], "REGRESSED")
         self.assertEqual(comp_rev["picture_overall_verdict"], "REGRESSED")

@@ -2364,7 +2364,17 @@ def main() -> int:
                     matched_aa = resolve_aa_noise(aa_noise_by_key, pmode, ppreset)
                     comps = {}
                     for cand_g in gnames[1:]:
-                        c = bs.paired_comparison(by_grp[base_g], by_grp[cand_g], mode=pmode, aa_noise=matched_aa)
+                        # Auto-require full 3-metric picture gate whenever either arm enabled motion scoring.
+                        has_mme = any(
+                            (r.get("mme_bad_pct") is not None) or (r.get("mme_bad_moving_pct") is not None)
+                            for r in (by_grp[base_g] + by_grp[cand_g])
+                        )
+                        c = bs.paired_comparison(
+                            by_grp[base_g], by_grp[cand_g],
+                            mode=pmode, aa_noise=matched_aa,
+                            require_picture=has_mme,
+                            min_blocks=max(bs.PROMOTION_MIN_BLOCKS, int(args.blocks)),
+                        )
                         c["aa_key"] = [pmode, ppreset]
                         comps[f"{cand_g}_vs_{base_g}"] = c
                         print("\n" + bs.format_comparison_table(base_g, cand_g, c), flush=True)
