@@ -97,49 +97,53 @@ int main() {
                     d_spike.wait_budget_ms);
     }
 
-    // 4. KCD II regime (21.8 ms cadence, 7.6 ms unwaited s2g with 12% 35 ms preemption spikes):
-    //    - MUST NEVER enter positive-feedback runaway (queue_slack stays ~4.6 ms, NOT 33 ms!)
-    //    - Far-ETA (Frame N just started, rem ~ 15 ms): MUST skip (0.0 ms)!
-    //    - Close-ETA (Frame N-1 3 ms from finish): waits <= 4.6 ms cleanly!
-    //    - If waiting does NOT shrink s2g (Possibility-1 violated: waited s2g stays 8.4 ms >= unwaited 7.6 ms):
-    //      Absorption Guard MUST trip backoff within 32 waited draws!
+    // 4. KCD II regime (21.8 ms cadence, 7.6 ms unwaited s2g with 12% 35 ms spikes, and active WSI pacing):
+    //    - Shallow 7.6 ms queue (< 10 ms min_unwaited_s2g_ms): skips cleanly (0.0 ms) from frame 1!
+    //    - Active pace_before_active (swapchain fifo_wait2 backpressure): skips cleanly (0.0 ms) even with deep s2g!
+    //    - Mid-deep 12 ms non-absorbing GPU (waited s2g stays 12.5 ms >= unwaited 12 ms):
+    //      Absorption Guard MUST trip backoff within 16 waited draws!
     {
         LateApexPolicy p;
         PolicyConfig cfg{};
         cfg.mode = Mode::Deferred;
         p.configure(cfg);
-        // Seed realistic KCD II unwaited trace: 7.6 ms typical with 12% 35 ms spikes
         for (int i = 0; i < 24; ++i) {
             const double s2g = (i % 8 == 0) ? 35.0 : ((i % 2 == 0) ? 7.6 : 5.4);
             p.observe_retired_draw(s2g, 0.0, double(i) * 21.8);
         }
-        // Far ETA (Frame N just started) -> MUST skip!
-        PolicyInputs far_in{206.0, 200.0, true, 205.0, 15.0, 21.8, 0, 40.0};
-        const auto d_far = p.decide(far_in);
-        CHECK(d_far.wait_budget_ms == 0.0 && d_far.queue_slack_ms <= 6.0 && p.stats().skips_eta_too_far == 1,
-              "KCD II far-ETA must skip cleanly with bounded slack (got budget=%.2f slack=%.2f)",
-              d_far.wait_budget_ms, d_far.queue_slack_ms);
+        PolicyInputs kcd_in{206.0, 200.0, true, 195.0, 14.5, 21.8, 0, 40.0, false};
+        const auto d_kcd = p.decide(kcd_in);
+        CHECK(d_kcd.wait_budget_ms == 0.0 && p.stats().skips_light_gpu == 1,
+              "KCD II 7.6 ms shallow queue must skip cleanly (got budget=%.2f)", d_kcd.wait_budget_ms);
 
-        // Close ETA (Frame N-1 3 ms away) -> waits cleanly, THEN simulate non-absorbing GPU (s2g stays 8.4 ms!)
+        // Active WSI pace_before_capture must ALWAYS skip even on deep GPU queue!
+        p.reset();
+        seed_unwaited(p, 24, 28.0);
+        PolicyInputs wsi_in{206.0, 200.0, true, 201.8, 14.5, 40.0, 0, 40.0, true};
+        CHECK(p.decide(wsi_in).wait_budget_ms == 0.0 && p.stats().skips_wsi_paced == 1,
+              "Active WSI pace_before_capture must skip Late Apex waiting");
+
+        // Mid-deep 12 ms non-absorbing engine -> 16-frame Absorption Guard trips!
+        p.reset();
+        seed_unwaited(p, 24, 12.0);
         double t = 1000.0;
-        for (int i = 0; i < 32; ++i) {
-            PolicyInputs close_in{t + 5.0, t, true, t - 10.0, 14.5, 21.8, 0, 40.0};
+        for (int i = 0; i < 16; ++i) {
+            PolicyInputs close_in{t + 4.0, t, true, t - 8.0, 14.5, 25.0, 0, 40.0, false};
             const auto d = p.decide(close_in);
-            CHECK(d.wait_budget_ms > 0.0 && d.wait_budget_ms <= 6.0,
-                  "KCD II close-ETA wait must stay <= 6 ms (got %.2f ms)", d.wait_budget_ms);
-            p.observe_outcome(true, false, 3.8, t + 8.8);
-            p.observe_retired_draw(8.4, 3.8, t + 18.0); // NON-ABSORBING! s2g did NOT shrink!
-            t += 21.8;
+            CHECK(d.wait_budget_ms > 0.0 && d.wait_budget_ms <= 9.5,
+                  "12 ms queue wait must stay bounded <= 9.5 ms (got %.2f ms)", d.wait_budget_ms);
+            p.observe_outcome(true, false, 6.0, t + 10.0);
+            p.observe_retired_draw(12.2, 6.0, t + 20.0); // NON-ABSORBING! s2g did NOT shrink!
+            t += 25.0;
         }
-        CHECK(p.stats().absorption_backoffs == 1, "Possibility-1 Absorption Guard MUST trip when s2g does not shrink!");
-        PolicyInputs post_bo{t + 5.0, t, true, t - 10.0, 14.5, 21.8, 0, 40.0};
+        CHECK(p.stats().absorption_backoffs == 1, "Possibility-1 Absorption Guard MUST trip within 16 draws!");
+        PolicyInputs post_bo{t + 4.0, t, true, t - 8.0, 14.5, 25.0, 0, 40.0, false};
         CHECK(p.decide(post_bo).wait_budget_ms == 0.0 && p.stats().skips_backoff == 1,
               "Must hold 0.0 ms during absorption backoff");
-        std::printf("[PASS] KCD II bounded slack (%.2f ms), zero runaway, and Absorption Guard tripped cleanly\n",
-                    d_far.queue_slack_ms);
+        std::printf("[PASS] KCD II shallow-queue skip, WSI pace-before gate, and 16-draw Absorption Guard passed\n");
     }
 
-    // 5. WGC Drop-Rate Guard trips if waited frames repeatedly trigger WGC drops (> 12%)
+    // 5. WGC Drop-Rate Guard trips within 16 waited frames if > 12% drop WGC
     {
         LateApexPolicy p;
         PolicyConfig cfg{};
@@ -147,8 +151,8 @@ int main() {
         p.configure(cfg);
         seed_unwaited(p, 24, 28.0);
         double t = 2000.0;
-        for (int i = 0; i < 33; ++i) {
-            PolicyInputs in{t + 4.0, t, true, t + 1.0, 14.5, 40.0, (i > 0 && i % 4 == 0) ? 1ull : 0ull, 40.0};
+        for (int i = 0; i < 17; ++i) {
+            PolicyInputs in{t + 4.0, t, true, t + 1.0, 14.5, 40.0, (i > 0 && i % 4 == 0) ? 1ull : 0ull, 40.0, false};
             const auto d = p.decide(in);
             if (d.wait_budget_ms > 0.0) {
                 p.observe_outcome(true, true, 14.0, t + 18.0);
@@ -157,7 +161,7 @@ int main() {
             t += 40.0;
         }
         CHECK(p.stats().drop_backoffs == 1, "WGC Drop-Rate Guard MUST trip when 25%% of waited frames drop WGC");
-        std::printf("[PASS] WGC Drop-Rate Guard tripped cleanly at 25%% drop rate\n");
+        std::printf("[PASS] WGC Drop-Rate Guard tripped cleanly in 16 draws at 25%% drop rate\n");
     }
 
     // 6. Heavy -> Light Load transition (pause menu / 120 FPS): dry-floor recalibrates to 0.0 ms fast!

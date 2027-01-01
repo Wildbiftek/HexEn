@@ -9073,6 +9073,7 @@ struct SessionTelemetry {
                 {"skips_eta_too_far", vk_late_apex_policy_stats.skips_eta_too_far},
                 {"skips_backoff", vk_late_apex_policy_stats.skips_backoff},
                 {"skips_probe", vk_late_apex_policy_stats.skips_probe},
+                {"skips_wsi_paced", vk_late_apex_policy_stats.skips_wsi_paced},
                 {"backoff_trips", vk_late_apex_policy_stats.backoff_trips},
                 {"absorption_backoffs", vk_late_apex_policy_stats.absorption_backoffs},
                 {"drop_backoffs", vk_late_apex_policy_stats.drop_backoffs},
@@ -16548,6 +16549,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk_la_prev_cap_ms = cad_stamp;
                                         pin.cadence_ms = real_cad_ms;
                                         pin.dropped_since_prev = la_drop;
+                                        pin.pace_before_active = vk->pace_before_capture_active();
                                         pin.current_corr_age_ms = (pipe.disp_capture_ms > 0.0 && t_frame0 >= pipe.disp_capture_ms)
                                             ? (t_frame0 - pipe.disp_capture_ms) : 999.0;
                                         const auto dec = vk_late_apex_policy.decide(pin);

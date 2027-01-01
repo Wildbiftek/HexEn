@@ -37,6 +37,7 @@ struct PolicyConfig {
     double max_budget_ms = 28.0;           // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640 tail)
     double queue_safety_reserve_ms = 3.0;  // Leave >= 3 ms GPU queue headroom so Adreno never goes dry
     double min_queue_slack_ms = 2.0;       // Do not engage below 2 ms of usable queue slack (light-load guard)
+    double min_unwaited_s2g_ms = 10.0;     // Require >= 10 ms median unwaited GPU queue wait before deferring submits
     double deep_queue_threshold_ms = 14.0; // Above 14 ms median unwaited s2g, use p60 anchor (handles UE5 bimodal s2g)
     double cadence_fraction_cap = 0.84;    // Leave >= 16% of true game cadence for post-wait submit + WGC
     double npu_decode_margin_ms = 2.5;     // Headroom for post-HTP CPU decode + publish jitter
@@ -50,7 +51,7 @@ struct PolicyConfig {
     bool auto_backoff = true;
     uint32_t backoff_window = 60;
     double backoff_min_hit_rate = 0.25;
-    double backoff_duration_ms = 15000.0;
+    double backoff_duration_ms = 45000.0;  // Match Dx12ServiceBackoff; resets early if GPU queue deepens by >= +8 ms
 };
 
 struct PolicyInputs {
@@ -62,6 +63,7 @@ struct PolicyInputs {
     double cadence_ms = 0.0;              // Drop-adjusted true game frame interval ms
     uint64_t dropped_since_prev = 0;      // WGC frames dropped since previous processed frame
     double current_corr_age_ms = 0.0;     // capture_ms - currently displayed correction source_ms
+    bool pace_before_active = false;      // True when swapchain fifo_wait2 is actively pacing before capture
 };
 
 struct PolicyDecision {
@@ -83,6 +85,7 @@ struct PolicyStats {
     uint64_t skips_eta_too_far = 0;
     uint64_t skips_backoff = 0;
     uint64_t skips_probe = 0;             // Startup calibration / periodic unwaited anchor refresh
+    uint64_t skips_wsi_paced = 0;         // Skipped because swapchain fifo_wait2 pace_before_capture is active
     uint64_t backoff_trips = 0;
     uint64_t absorption_backoffs = 0;     // Backoffs caused by Possibility-1 absorption failure
     uint64_t drop_backoffs = 0;           // Backoffs caused by WGC drop rate > 12% on waited frames
@@ -125,6 +128,7 @@ public:
         drop_win_drops_ = 0;
         prev_frame_waited_ = false;
         backoff_until_ms_ = 0.0;
+        backoff_base_s2g_ms_ = 0.0;
     }
 
     // Feed EVERY retired Vulkan draw's exact slot-matched (submit->GPU wait, CPU late-apex wait).
@@ -134,8 +138,17 @@ public:
         if (la_wait_ms < 0.5) {
             unwaited_s2g_.push(queue_wait_ms);
             dry_streak_ = 0;
-            stats_.unwaited_s2g_p50_ms = unwaited_s2g_.quantile(0.50);
+            const double uw_p50 = unwaited_s2g_.quantile(0.50);
+            stats_.unwaited_s2g_p50_ms = uw_p50;
             stats_.queue_wait_ema_ms = unwaited_anchor_ms();
+            // Early wake-up from backoff ONLY if GPU queue deepens sharply (>= +8 ms) into deep-queue territory.
+            if (backoff_until_ms_ > 0.0 && now_ms < backoff_until_ms_ &&
+                unwaited_s2g_.count >= 16u && uw_p50 >= cfg_.deep_queue_threshold_ms &&
+                backoff_base_s2g_ms_ > 0.0 && uw_p50 >= backoff_base_s2g_ms_ + 8.0) {
+                backoff_until_ms_ = 0.0;
+                backoff_base_s2g_ms_ = 0.0;
+                recal_frames_left_ = 0;
+            }
             return;
         }
         // Waited draw: check dry-floor fast transition AND accumulate Possibility-1 absorption window.
@@ -159,6 +172,7 @@ public:
                 const double absorbed = uw_med - w_s2g_med;
                 if (w_la_med >= 2.5 && absorbed < cfg_.min_absorption_ratio * w_la_med) {
                     backoff_until_ms_ = now_ms + cfg_.backoff_duration_ms;
+                    backoff_base_s2g_ms_ = uw_med;
                     ++stats_.absorption_backoffs;
                     ++stats_.backoff_trips;
                     recal_frames_left_ = cfg_.recal_burst_frames;
@@ -183,10 +197,11 @@ public:
             prev_frame_waited_ = false;
             ++drop_win_attempts_;
             if (in.dropped_since_prev > 0) ++drop_win_drops_;
-            if (cfg_.auto_backoff && drop_win_attempts_ >= 32u) {
+            if (cfg_.auto_backoff && drop_win_attempts_ >= 16u) {
                 const double drop_rate = double(drop_win_drops_) / double(drop_win_attempts_);
                 if (drop_rate > cfg_.max_waited_drop_rate) {
                     backoff_until_ms_ = in.now_ms + cfg_.backoff_duration_ms;
+                    backoff_base_s2g_ms_ = unwaited_s2g_.quantile(0.50);
                     ++stats_.drop_backoffs;
                     ++stats_.backoff_trips;
                     recal_frames_left_ = cfg_.recal_burst_frames;
@@ -198,6 +213,12 @@ public:
 
         if (cfg_.mode != Mode::Deferred) {
             d.reason = (cfg_.mode == Mode::Shadow) ? "shadow_only" : "off";
+            return d;
+        }
+        // Never stack a pre-submit CPU sleep on top of active swapchain fifo_wait2 backpressure!
+        if (in.pace_before_active) {
+            ++stats_.skips_wsi_paced;
+            d.reason = "wsi_paced";
             return d;
         }
         if (cfg_.auto_backoff && backoff_until_ms_ > 0.0 && in.now_ms < backoff_until_ms_) {
@@ -237,12 +258,13 @@ public:
             return d;
         }
 
+        const double uw_p50 = unwaited_s2g_.quantile(0.50);
         const double anchor_s2g = unwaited_anchor_ms();
         stats_.queue_wait_ema_ms = anchor_s2g;
         d.queue_slack_ms = std::max(0.0, anchor_s2g - cfg_.queue_safety_reserve_ms);
-        if (d.queue_slack_ms < cfg_.min_queue_slack_ms) {
+        if (uw_p50 < cfg_.min_unwaited_s2g_ms || d.queue_slack_ms < cfg_.min_queue_slack_ms) {
             ++stats_.skips_light_gpu;
-            d.reason = "light_gpu";
+            d.reason = (uw_p50 < cfg_.min_unwaited_s2g_ms) ? "shallow_gpu_queue" : "light_gpu";
             return d;
         }
 
@@ -333,8 +355,8 @@ private:
     PolicyConfig cfg_{};
     PolicyStats stats_{};
     Ring<31> unwaited_s2g_{};
-    Ring<32> waited_s2g_{};
-    Ring<32> waited_la_{};
+    Ring<16> waited_s2g_{};
+    Ring<16> waited_la_{};
     Ring<15> cadence_ring_{};
     uint32_t waited_since_probe_ = 0;
     uint32_t recal_frames_left_ = 0;
@@ -345,6 +367,7 @@ private:
     uint32_t drop_win_drops_ = 0;
     bool prev_frame_waited_ = false;
     double backoff_until_ms_ = 0.0;
+    double backoff_base_s2g_ms_ = 0.0;
 };
 
 } // namespace hexen::late_apex
