@@ -70,7 +70,15 @@ int main() {
             CHECK(p.stats().own_frame_catches == 40 && p.stats().skips_eta_too_far == 0,
                   "expected 40/40 steady-state own-frame catches with 0 ping-pong skips");
         }
-        std::printf("[PASS] Clair Obscur steady-state 40/40 catches (1x_512 & 1x_640) with ZERO feedback ping-pong\n");
+        // Step 2d: 1x_640 tail spike (22.5 ms QNN + 3.0 ms decode/jitter = 25.5 ms total) at 39 ms cadence
+        // and 30 ms total GPU slack MUST receive >= 25.5 ms wait budget without artificial clipping!
+        p.reset();
+        PolicyInputs spike_in{104.6, 100.0, true, 101.8, 22.5, 8.5, 30.0, 39.0, 39.0};
+        const auto d_spike = p.decide(spike_in);
+        CHECK(d_spike.wait_budget_ms >= 25.5 && d_spike.wait_budget_ms <= cfg.max_budget_ms,
+              "1x_640 tail spike must not clip below 25.5 ms (got %.2f ms)", d_spike.wait_budget_ms);
+        std::printf("[PASS] Clair Obscur steady-state 40/40 catches (1x_512 & 1x_640) + 25.5 ms tail spike (budget=%.2f ms)\n",
+                    d_spike.wait_budget_ms);
     }
 
     // 4. KCD II regime (20 ms cadence, 8 ms queue wait, 22 ms NPU):

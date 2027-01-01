@@ -3553,7 +3553,7 @@ struct OverlayState {
     std::atomic<int> vk_pace_before_capture_mode{1}; // r36: 0=off, 1=auto (DEFAULT), 2=on (--no-vk-pace-before-capture opt-out)
     std::atomic<int> vk_draw_pace_mode{0};           // r40 Step 4b: 0=off (DEFAULT), 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
     std::atomic<int> vk_late_apex_mode{0};           // r41 Step 2: 0=off (DEFAULT), 1=shadow, 2=deferred (--vk-late-apex)
-    std::atomic<double> vk_late_apex_budget_ms{25.0}; // r41 Step 2: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
+    std::atomic<double> vk_late_apex_budget_ms{28.0}; // r41 Step 2d: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
     std::atomic<bool> vk_no_npu{false};        // r36 Step 4 diagnostic: Vulkan overlay presenting with NPU work off
@@ -16526,9 +16526,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         pin.npu_ema_ms = pipe.npu_ema_ms_atomic.load(std::memory_order_acquire);
                                         pin.queue_wait_ms = vk->last_draw_queue_wait_ms();
                                         pin.total_slack_ms = vk->last_draw_total_slack_ms();
-                                        const double real_cad_ms = (vk_la_prev_cap_ms > 0.0 && t_frame0 > vk_la_prev_cap_ms)
-                                            ? (t_frame0 - vk_la_prev_cap_ms) : gpu->cadence.interval;
-                                        vk_la_prev_cap_ms = t_frame0;
+                                        const double cad_stamp = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
+                                        const double real_cad_ms = (vk_la_prev_cap_ms > 0.0 && cad_stamp > vk_la_prev_cap_ms)
+                                            ? (cad_stamp - vk_la_prev_cap_ms) : gpu->cadence.interval;
+                                        vk_la_prev_cap_ms = cad_stamp;
                                         pin.cadence_ms = real_cad_ms;
                                         pin.current_corr_age_ms = (pipe.disp_capture_ms > 0.0 && t_frame0 >= pipe.disp_capture_ms)
                                             ? (t_frame0 - pipe.disp_capture_ms) : 999.0;
@@ -26491,7 +26492,7 @@ int wmain(int argc, wchar_t** argv) {
     hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
     hexen::vk_contention::DrawPaceMode vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
     hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Off;
-    double vk_late_apex_budget_ms = 25.0;
+    double vk_late_apex_budget_ms = 28.0;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
     int vk_tier2_gate = 0;
     bool vk_no_npu = false;

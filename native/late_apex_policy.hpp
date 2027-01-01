@@ -33,12 +33,12 @@ enum class Mode : int {
 
 struct PolicyConfig {
     Mode mode = Mode::Off;
-    double max_budget_ms = 25.0;          // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640)
+    double max_budget_ms = 28.0;          // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640 tail)
     double queue_safety_reserve_ms = 3.0; // Leave >= 3 ms GPU queue headroom so Adreno never goes dry
     double min_queue_slack_ms = 2.0;      // Do not engage below 2 ms of usable queue slack (light-load guard)
-    double cadence_fraction_cap = 0.72;   // Leave >= 28% of capture interval before next WGC frame
-    double npu_decode_margin_ms = 2.0;    // Headroom for post-HTP CPU decode + publish jitter
-    double eta_miss_tolerance_ms = 2.5;   // Skip waiting if predicted NPU finish exceeds window by > 2.5 ms
+    double cadence_fraction_cap = 0.84;   // Leave >= 16% of capture interval (~6.5 ms @ 24 FPS, ~3.2 ms @ 50 FPS)
+    double npu_decode_margin_ms = 2.5;    // Headroom for post-HTP CPU decode + publish jitter
+    double eta_miss_tolerance_ms = 3.0;   // Skip waiting if predicted NPU finish exceeds window by > 3.0 ms
     bool auto_backoff = true;             // Disable waits temporarily if hit rate < 25% over 60 attempts
     uint32_t backoff_window = 60;
     double backoff_min_hit_rate = 0.25;
@@ -192,7 +192,7 @@ public:
             return d;
         }
 
-        d.wait_budget_ms = std::min(safe_window, d.npu_rem_est_ms + 2.0);
+        d.wait_budget_ms = std::min(safe_window, d.npu_rem_est_ms + 3.5);
         d.reason = "wait";
         return d;
     }
