@@ -1,4 +1,4 @@
-# HexEn r40 · Pinpoint — Validation Report, 8×8 Flow Field & Two-Game Live Findings
+# HexEn r40 · Contact Patch — Validation Report, 8×8 Flow Field & Two-Game Live Findings
 
 - **Branch:** `vk-r40` (base: `origin/main` `e56e782`, tag `portable-20261231-r39`)
 - **Final Native Commit:** `39ffa75` (10 native/harness/doc commits ahead of `e56e782`, `dirty=False`; plus `994e2ae` test-only stabilization in `tests/vk_dx12_async_late_check.cpp` touching zero native/shader code)

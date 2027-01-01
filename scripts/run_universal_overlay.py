@@ -920,8 +920,10 @@ def main() -> int:
                     help="Windows DX12 Node-1 compute proxy bridge into Vulkan draw (off|auto|on; default: auto on Windows, off for Pure Vulkan)")
     ap.add_argument("--vk-dx12-readback", choices=["copy", "direct"], default=None,
                     help="Readback path for --vk-dx12-input (copy|direct; default: copy)")
-    ap.add_argument("--vk-dx12-async-wait", type=int, default=None,
-                    help="Bounded Async draw wait (ms, 0..40) for DX12 compute proxy before Pure Vulkan fallback (default: 6)")
+    ap.add_argument("--vk-dx12-async-wait", type=str, default=None,
+                    help="Bounded Async draw wait for DX12 compute proxy before Pure Vulkan fallback: 0..40 ms or 'auto' (default: 6)")
+    ap.add_argument("--vk-draw-pace", choices=["off", "fence", "late_depth1", "both"], default=None,
+                    help="Experimental Vulkan draw-time / unfinished-draw pacing trigger (off|fence|late_depth1|both; default: off)")
     ap.add_argument("--inject-dx12-input-fault", default=None,
                     help="Test switch: inject DX12 input fault (init|timeout|device_lost[:after_frames])")
     ap.add_argument("--vk-adaptive-contention", action=argparse.BooleanOptionalAction, default=None,
@@ -940,6 +942,10 @@ def main() -> int:
                     help="Record GPU short-step inside drawCmd with zero extra batches/semaphores (default: on)")
     ap.add_argument("--flow-step-guided", action=argparse.BooleanOptionalAction, default=None,
                     help="Direct Step-Guided Flow (+-1 around verified 4-step GPU vector on Vulkan & DX12; default: on; --no-flow-step-guided to opt out)")
+    ap.add_argument("--vk-flow-8x8", action=argparse.BooleanOptionalAction, default=None,
+                    help="Dense 8x8 still-safe step-guided flow field on Vulkan (default: on; --no-vk-flow-8x8 to opt out)")
+    ap.add_argument("--dx12-flow-8x8", action=argparse.BooleanOptionalAction, default=None,
+                    help="Dense 8x8 still-safe step-guided flow field on DX12 Overlap (default: on; --no-dx12-flow-8x8 to opt out)")
     ap.add_argument("--async-1x-foveate", action=argparse.BooleanOptionalAction, default=None,
                     help="Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (default: on; --no-async-1x-foveate to opt out; Foveated NR remains off by default)")
     ap.add_argument("--vk-shed-hold-ms", type=float, default=None,
@@ -1465,7 +1471,9 @@ def main() -> int:
     if args.vk_dx12_readback is not None:
         cmd += ["--vk-dx12-readback", args.vk_dx12_readback]
     if args.vk_dx12_async_wait is not None:
-        cmd += ["--vk-dx12-async-wait", str(int(args.vk_dx12_async_wait))]
+        cmd += ["--vk-dx12-async-wait", str(args.vk_dx12_async_wait)]
+    if args.vk_draw_pace is not None:
+        cmd += ["--vk-draw-pace", args.vk_draw_pace]
     if args.inject_dx12_input_fault:
         cmd += ["--inject-dx12-input-fault", args.inject_dx12_input_fault]
     if args.vk_adaptive_contention is not None:
@@ -1484,6 +1492,10 @@ def main() -> int:
         cmd.append("--vk-inline-gpu-step" if args.vk_inline_gpu_step else "--no-vk-inline-gpu-step")
     if args.flow_step_guided is not None:
         cmd.append("--flow-step-guided" if args.flow_step_guided else "--no-flow-step-guided")
+    if args.vk_flow_8x8 is not None:
+        cmd.append("--vk-flow-8x8" if args.vk_flow_8x8 else "--no-vk-flow-8x8")
+    if args.dx12_flow_8x8 is not None:
+        cmd.append("--dx12-flow-8x8" if args.dx12_flow_8x8 else "--no-dx12-flow-8x8")
     if args.async_1x_foveate is not None:
         cmd.append("--async-1x-foveate" if args.async_1x_foveate else "--no-async-1x-foveate")
     if args.vk_shed_hold_ms is not None and args.vk_shed_hold_ms >= 0.0:

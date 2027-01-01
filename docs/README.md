@@ -1,6 +1,6 @@
 # HexEn field guide
 
-**[r39 Slingshot](R39_RELEASE.md)** ([validation report](R39_VALIDATION_AND_FINDINGS.md)) is the latest release, adding 4-step GPU chaining + Direct Step-Guided Flow (`--flow-step-guided`, default ON) across Vulkan and DX12, a `4.56×` faster exact 2-pass separable DX12 input proxy + `--vk-dx12-async-wait 6` default, a `2.2×` faster bit-exact SM 5.0 DX12 short-step shader, a live in-game **Direct Drive** toggle, and single-pass `1×` Async foveation unlocked in both engine and HUD (`--async-1x-foveate` default ON; Foveated NR stays OFF by default). **[r38 Direct Drive](R38_RELEASE.md)** ([validation report](R38_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r39 history.
+**[r40 Contact Patch](R40_RELEASE.md)** ([validation report](R40_VALIDATION_AND_FINDINGS.md)) is the latest release, promoting a dense **`8×8` still-safe step-guided optical flow field** to default ON across both Vulkan and DX12 (`--vk-flow-8x8` / `--dx12-flow-8x8`, `24,720/24,720` bit-exact Adreno SPIR-V parity at `0.078–0.102 ms`, restoring stationary HUD accuracy while slashing moving error), adding QPC-joined per-frame `capture → submit → GPU → on screen` stage forensics, auditing `1×` Async Foveation picture quality on matched `2880×1800` crops (Foveated NR stays OFF by default), and verifying `797/797` idle-GPU repo tests + `200/200 VALID` live AC arms. **[r39 Slingshot](R39_RELEASE.md)** ([validation report](R39_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r40 history.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -9,8 +9,9 @@ For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
 For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
 
-## Recent releases & validation (r30–r39)
+## Recent releases & validation (r30–r40)
 
+- [r40 · Contact Patch release notes](R40_RELEASE.md) & [two-game live AC validation & 8×8 flow report](R40_VALIDATION_AND_FINDINGS.md)
 - [r39 · Slingshot release notes](R39_RELEASE.md) & [two-game live AC validation & separable proxy audit](R39_VALIDATION_AND_FINDINGS.md)
 - [r38 · Direct Drive release notes](R38_RELEASE.md) & [two-game live AC validation & DX12 catch-up](R38_VALIDATION_AND_FINDINGS.md)
 - [r37 · Downforce release notes](R37_RELEASE.md) & [two-game live AC validation](R37_VALIDATION_AND_FINDINGS.md)

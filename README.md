@@ -23,35 +23,35 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r39 · SLINGSHOT](docs/R39_RELEASE.md)**
+**[RELEASE r40 · CONTACT PATCH](docs/R40_RELEASE.md)**
 
-*4-Step Guided GPU Optical Flow (`10.5%` CryEngine / `15.3%` UE5 Moving-Tile Error — Cut in HALF Again, `−32% to −51%` Flow GPU Time), `4.56×` Faster Exact Separable DX12 Input Proxy + `6 ms` Async Wait (`0.1%` Late Draws, `0` Backoffs), `2.2×` Faster Bit-Exact DX12 Short-Step, Live Direct Drive HUD Toggle, and `1×` Async Foveation Unlocked in Engine & HUD (`7/7 ALL IMPROVED` in KCD II: `45.5 FPS`, `37.0/s`, `57.9 ms` Age95, `−3.1 W`).*
+*Dense `8×8` Still-Safe Step-Guided Optical Flow Default ON on Both Vulkan & DX12 (`14.5%` UE5 / `7.7%` CryEngine Vulkan Moving Error, `8.4%` DX12 CryEngine `7/7 PASS`, Stationary Text Restored to `0.10%` UE5 / `0.28%` KCD II, `24,720/24,720` Bit-Exact Adreno SPIR-V at `0.102 ms`), Per-Frame `capture → submit → GPU → on screen` Forensics, Matched `2880×1800` `1×` Foveation Crop Audit, and `797/797` Idle-GPU Test Gate.*
 
 ```text
-  // HEXEN R39 · SLINGSHOT               [166/166 LIVE AC ARMS VALID | 0 FAULTS | 0 BACKOFFS*]
+  // HEXEN R40 · CONTACT PATCH           [200/200 LIVE AC ARMS VALID | 0 FAULTS | 0 BACKOFFS]
   ────────────────────────────────────────────────────────────────────────────────────────────
-   STEP-GUIDED FLOW [KCD2 ] ████████████  10.5% MOV ERR (-12.6pt) | 0.042ms FLOW (-51%) | 7/7
-   STEP-GUIDED FLOW [UE5  ] ████████████  15.3% MOV ERR (-14.3pt) | 0.045ms FLOW (-46%) | 7/7*
-   SEPARABLE PROXY  [X2-90] ████████████   4.56x FOV / 2.32x UNI  | <=1 ULP | 0.1% LATE | 0 BO
-   1x ASYNC FOVEATE [KCD2 ] ████████████  45.5 FPS (+2.3) | 37.0/s | 57.9ms AGE95 | -3.1W | 7/7
-   1x ASYNC FOVEATE [UE5  ] ████████████  50.3ms AGE95 (-18.3ms)  | -1.5W SoC | 1.77 J/dsp
+   8x8 FLOW FIELD [UE5  ] ████████████  VK 14.5% (-18.5pt) | DX12 11.6% | STILL 0.10% | 0.11ms
+   8x8 FLOW FIELD [KCD2 ] ████████████  VK  7.7% (-13.0pt) | DX12  8.4% | STILL 0.28% | 7/7*
+   ADRENO SPIR-V  [X2-90] ████████████  24,720/24,720 EXACT (100%) | 0.102ms FULL PAN (<=0.16)
+   STAGE SPLIT    [4a   ] ████████████  CAPTURE -> SUBMIT -> GPU START -> GPU END -> ON SCREEN
+   IDLE-GPU GATE  [FULL ] ████████████  797/797 REPO TESTS | 8/8 HW SUITES | 4/4 VERIFY PASS
   ────────────────────────────────────────────────────────────────────────────────────────────
-   Auto -> DX12 Overlap (step-guided ON, 2.2x faster step) | Vulkan: separable proxy + 6ms wait
-   1x Async Foveation (Step & 640+) unlocked in Insert -> Quality -> Foveation (Foveated NR OFF)
+   Auto -> DX12 Overlap (8x8 flow ON) | Vulkan: 8x8 flow ON + separable proxy + 6ms + fifo_wait2
+   1x Async Foveation tested on matched 2880x1800 crops (38.7-40.0 dB center) | Foveated NR OFF
 ```
 
-**r38 locked steering directly onto the asphalt. r39 pulls out of the slipstream and blows straight past the rev limiter — on both Vulkan and DX12.**
+**r39 brought the boost. r40 puts four times as many tires on the tarmac — packing a dense `8×8` still-safe optical flow field into both Vulkan and DX12 so HexEn grips through variable-speed corners while keeping stationary HUD text locked down.**
 
-In **r39 · Slingshot**, we ran **166 live AC arms (`166/166 VALID`, `0` faults)** across **CryEngine** (*Kingdom Come: Deliverance II*) and **Unreal Engine 5** (*Clair Obscur: Expedition 33*) plus Adreno X2-90 microbenchmarks and synthetic 120 Hz HDR probes, kept **`Auto → DX12 Overlap`** as the Windows default (**Pure Vulkan `--vk-dx12-input off`** one flag away), and shipped five hardware-verified wins across both backends (every promoted default keeps a `--no-*` or value CLI opt-out):
+In **r40 · Contact Patch**, we audited **200 live AC arms (`200/200 VALID`, `0` faults, `0` backoffs)** across **Unreal Engine 5** (*Clair Obscur: Expedition 33*) and **CryEngine** (*Kingdom Come: Deliverance II*), 6-clip aligned & offset offline replays, QPC-joined per-frame stage forensics, matched `2880×1800` foveation crops, and **797/797** idle-GPU tests, keeping **`Auto → DX12 Overlap`** as the Windows default (**Pure Vulkan `--vk-dx12-input off`** one flag away) and shipping dense `8×8` still-safe motion tracking across both backends (every new default keeps a `--no-*` CLI opt-out):
 
-- **4-Step GPU Chaining + Direct Step-Guided Flow (`--flow-step-guided`, Default ON) & `2.2×` Faster DX12 Short-Step:**
-  Chains up to **4 measured GPU short steps** (`±128 px` horizon) and runs a targeted `±1` micro-refinement around the verified step vector on both Vulkan and DX12, paired with a **`2.15–2.25×` faster `100.000%` bit-exact** SM 5.0 DX12 short-step shader (`493,200/493,200` tiles). Cuts variable-speed moving-tile error in **HALF AGAIN** while slashing flow GPU time `32–51%`: *KCD II* DX12 **`22.99% → 10.48%` (`−12.61 pp`, `Flow50 0.042 ms`, `7/7 PASS`)** / Vulkan **`27.97% → 13.22%`**; *Clair Obscur* Vulkan **`31.38% → 17.06%` (`−14.22 pp`, `Gap95 −5.66 ms`, `7/7 PASS`)** / DX12 **`29.63% → 15.31%` (`Flow50 0.045 ms`, `0` regressions)**. Opt-out: `--no-flow-step-guided`.
-- **Exact 2-Pass Separable DX12 Input Proxy & `--vk-dx12-async-wait 6` Default:**
-  Replaces the divergent 2D box loop in `Dx12ComputeInputProducer` with an exact 2-pass separable box integral (`4.56×` faster foveated `512×288`, `2.32×` faster uniform `640×360`, `<= 1` FP16 ULP, `0.000000` flicker) and raises the Async wait cap `4 → 6 ms` (`--vk-dx12-async-wait <N>` override), cutting *KCD II* late draws **`15.9% → 0.1%`**, backoffs **`4/4 → 0/4`**, and uniform `Age95 −13.2 ms` (`0/18` backoffs and `0.13%` late draws in *Clair Obscur*).
-- **`1×` Async Foveation Unlocked in Engine & HUD (`--async-1x-foveate` ON; Foveated NR stays OFF) + Live Direct Drive Toggle:**
-  Toggle **Foveated NR** under **Insert → Quality → Foveation** (or `--foveate step` / `640+`) right in Async `1×` on both backends (`640×360 → 512×288`, `QNN 22.1 → 14.5 ms`), plus switch **Direct Drive GPU motion** live under **Insert → Motion**. *KCD II* Vulkan passes **`7/7 PRIMARY METRICS STRICTLY IMPROVED`** (`45.5` Game/Disp FPS, `37.0` fresh/s, `57.9 ms` Age95, `117.7 ms` cAge95, `−3.09 W`, `1.10 J/disp`); DX12 Overlap passes **`7/7`** in *both* *KCD II* (`cAge95 −13.5 ms`, `−3.16 W`) and *Clair Obscur* (`Age95 −18.3 ms`, `−1.49 W`, `J/disp 1.79`; Vulkan `6/7` primary IMPROVED, `1.77 J/disp`). See the [full r39 validation report](docs/R39_VALIDATION_AND_FINDINGS.md) and sanitized benchmark JSONs ([KCD II](docs/benchmarks/r39_kcd2_summary.json), [Clair Obscur](docs/benchmarks/r39_clair_summary.json)).
+- **Dense `8×8` Still-Safe Step-Guided Flow Field on Both Vulkan & DX12 (`--vk-flow-8x8` & `--dx12-flow-8x8`, Default ON):**
+  Quadruples motion-vector grid density (`16×16 → 8×8`, `3 px` spacing, 1:1 with `8×8` measured short steps) with a stricter still-safe accept gate (`stepDelta==(0,0)` & 4-subtile zero veto + `0.77×initial` / `0.020` margin) and unclipped short-chain guard — **`24,720/24,720` (`100.00%`)** bit-exact Adreno SPIR-V parity at **`0.078–0.102 ms`** (`640×360`, **35–51% faster** than r38's `0.158 ms` shader). On frozen `39ffa75` (`var_speed`): Vulkan cuts moving error **`32.88% → 14.54%` (`−18.53 pp`)** in *Clair Obscur* (still restored to `0.10%`) and **`20.75% → 7.66%` (`−12.98 pp`)** in *KCD II* (still `0.28%`, `0` regressions); DX12 `8×8` vs `16×16` passes **`PRIMARY GATE: PASS (7/7 + 4/4 picture)`** in *KCD II* (`Mov 10.14% → 8.39%`, `Stl 0.45% → 0.34%`) and strictly improves *Clair Obscur* `Stl` (`0.18% → 0.11%`) and `GU` (`0.30% → 0.13%`). Opt-out: `--no-vk-flow-8x8` / `--no-dx12-flow-8x8`.
+- **Per-Frame `capture → submit → GPU → on screen` Forensics & Disciplined Default Gate:**
+  Added 1:1 QPC-joined per-frame stage split + queue-depth telemetry across both backends (`--dx12-draw-timers`), pinpointing Vulkan's UE5 `cAge50` gap to `+12.8 ms` longer `submit → GPU start` queue wait (`1.81` vs `1.75 ms` GPU exec). Tested and **rejected as defaults** `fifo_wait1`, `--vk-draw-pace fence|late_depth1|both` (all starved ~24 FPS UE5), and `--vk-dx12-async-wait auto` (`0.65%` late draws vs `0.07%` fixed `6 ms`) — keeping proven **`fifo_wait2`**, **`--vk-draw-pace off`**, and fixed **`--vk-dx12-async-wait 6`** (opt-in flags retained).
+- **Matched `2880×1800` `1×` Foveation Picture Audit, Pure Vulkan Controls & Full Idle-GPU Gate:**
+  Verified `1×` Async Foveation (`1x_512`) keeps `38.74–39.96 dB` in the protected `60%×60%` center (`36.09–36.64 dB` moving outer/HUD; **Foveated NR remains OFF by default**), verified Pure Vulkan (`--vk-dx12-input off`) controls across both games, and passed **797/797** repo tests (`skipped=17`), **8/8** standalone idle-GPU hardware suites, and **4/4** `--verify-*` parity checks. See the [full r40 validation report](docs/R40_VALIDATION_AND_FINDINGS.md) and sanitized benchmark JSONs ([Clair Obscur](docs/benchmarks/r40_clair_summary.json), [KCD II](docs/benchmarks/r40_kcd2_summary.json)).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r38 Direct Drive](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261231-r38)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r39 Slingshot](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261231-r39)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without
