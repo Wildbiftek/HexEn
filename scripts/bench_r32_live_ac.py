@@ -1254,8 +1254,8 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             "r42_step4_uni_640",
             f"r42 Step 4 Select/DX12 Overlap A/B + DX12 Control Uniform 1x_640 (scorer OFF, {n_blocks} blocks)",
             mirrored_schedule([
-                ("r42_s4_vk_ovl", "async", "vulkan", "1x_640", ["--vk-draw-complete-watch"], False),
-                ("r42_s4_vk_ser", "async", "vulkan", "1x_640", ["--vk-draw-complete-watch", "--no-vk-overlap-select-dx12"], False),
+                ("r42_s4_vk_ser", "async", "vulkan", "1x_640", ["--vk-draw-complete-watch"], False),
+                ("r42_s4_vk_ovl", "async", "vulkan", "1x_640", ["--vk-draw-complete-watch", "--vk-overlap-select-dx12"], False),
                 ("r42_s4_dx12", "async", "dx12", "1x_640", ["--dx12-draw-timers"], False),
             ], blocks=n_blocks),
         ))
@@ -1265,8 +1265,8 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             "r42_step4_fov_512",
             f"r42 Step 4 Select/DX12 Overlap A/B + DX12 Control 1x Foveated 1x_512 (scorer OFF, {n_blocks} blocks)",
             mirrored_schedule([
-                ("r42_s4f_vk_ovl", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-draw-complete-watch"], True),
-                ("r42_s4f_vk_ser", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-draw-complete-watch", "--no-vk-overlap-select-dx12"], True),
+                ("r42_s4f_vk_ser", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-draw-complete-watch"], True),
+                ("r42_s4f_vk_ovl", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-draw-complete-watch", "--vk-overlap-select-dx12"], True),
                 ("r42_s4f_dx12", "async", "dx12", "1x_640", ["--foveate", "step", "--dx12-draw-timers"], True),
             ], blocks=n_blocks),
         ))

@@ -126,7 +126,7 @@ struct Config {
     bool vk_flow_8x8 = true;               // r40 Step 3: 8x8 flow field (3 px patch spacing, 1:1 with 8x8 short steps; default ON, --no-vk-flow-8x8 opt-out)
     int draw_pace_mode = 0;                // r40 Step 4b: 0=off, 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
     bool draw_complete_watch = false;      // r42 Step 1a: Dedicated thread watches drawDoneSem per frame (default OFF)
-    bool overlap_select_dx12_wait = true;  // r42 Step 4: Overlap CPU select() alignment with Node-1 DX12 compute (default ON; --no-vk-overlap-select-dx12 opt-out)
+    bool overlap_select_dx12_wait = false; // r42 Step 4: Opt-in CPU select() before dx12_wait (default OFF; --vk-overlap-select-dx12 opt-in)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).
