@@ -867,6 +867,76 @@ void test_step8_non_front_lease_retirement(ID3D11Device* dev, HWND hwnd,
     require(st.fallbacks == 1, "step8: stuck job must trigger cooldown EXACTLY ONCE!");
 }
 
+// r42 Step 4: Verify select()-before-dx12_wait overlaps CPU alignment with Node-1 DX12 compute
+// (and leaves NPU pickup, late-draw rate, and service timing completely intact).
+void test_r42_step4_select_dx12_overlap(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
+                                        const std::vector<uint16_t>& guide,
+                                        const std::vector<uint16_t>& edit) {
+    const int W = 640, H = 360, GW = 384, GH = 224;
+    AsyncVk::Frame fr{};
+    fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
+    fr.action = 7; fr.hdr = 1; fr.white = 1.0f; fr.gain = 1.0f; fr.age = 1.0f;
+    fr.firstW = GW; fr.firstH = GH; fr.gridW = GW; fr.gridH = GH;
+
+    auto runCase = [&](bool overlapOn) -> std::pair<double, double> {
+        hexen::vk_apex::Config cfg{};
+        cfg.hdr = true;
+        cfg.use_fifo_latest = true;
+        cfg.present_wait_depth = 0;
+        cfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        cfg.dx12_async_draw_wait_ms = 8;
+        cfg.dx12_test_delay_ms = 5;
+        cfg.overlap_select_dx12_wait = overlapOn;
+        auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
+
+        HANDLE wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        require(wakeEv != nullptr, "CreateEventW(r42_step4)");
+        std::atomic<uint64_t> pickups{0};
+        const int N = 16;
+        for (int f = 0; f < N; ++f) {
+            const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "r42_step4 capture");
+            vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(vk->present(wakeEv, [&pickups](const void* p) {
+                if (p) pickups.fetch_add(1, std::memory_order_relaxed);
+            }, [&]() -> bool {
+                // Simulate ~6 ms Oryon CPU alignment running inside select()
+                LARGE_INTEGER freq{}, t0{}, t1{};
+                QueryPerformanceFrequency(&freq);
+                QueryPerformanceCounter(&t0);
+                const double targetMs = 6.0;
+                for (;;) {
+                    QueryPerformanceCounter(&t1);
+                    if (double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) >= targetMs) break;
+                    SwitchToThread();
+                }
+                vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+                return true;
+            }, nullptr, false), "r42_step4 present");
+            Sleep(12);
+        }
+        Sleep(80);
+        const auto c2s = vk->c2s_breakdown_stats();
+        const auto st = vk->dx12_input_stats();
+        vk->drain();
+        CloseHandle(wakeEv);
+        std::printf("  [overlap=%d] dx12_wait_p50=%.2fms select_p50=%.2fms total_c2s_p50=%.2fms "
+                    "late_fb=%llu pickups=%llu/%d\n",
+                    int(overlapOn), c2s.dx12_wait.p50_ms, c2s.select_wait.p50_ms, c2s.total_c2s.p50_ms,
+                    (unsigned long long)st.late_draw_fallbacks, (unsigned long long)pickups.load(), N);
+        require(st.late_draw_fallbacks == 0, "r42_step4: unexpected late draw fallback");
+        require(pickups.load() >= uint64_t(N - 1) && pickups.load() <= uint64_t(N),
+                "r42_step4: NPU pickups must stay 1-per-frame");
+        return {c2s.dx12_wait.p50_ms, c2s.total_c2s.p50_ms};
+    };
+
+    const auto [serialDxWait, serialC2s] = runCase(false);
+    const auto [ovlDxWait, ovlC2s] = runCase(true);
+    require(serialDxWait >= 3.5, "r42_step4: expected serial dx12_wait >= 3.5 ms under 5 ms test delay");
+    require(ovlDxWait <= 1.5, "r42_step4: overlapped dx12_wait must drop <= 1.5 ms behind 6 ms select()");
+    require(serialC2s - ovlC2s >= 3.0, "r42_step4: overlapped total_c2s must improve by >= 3.0 ms");
+}
+
 } // namespace
 
 int main() {
@@ -899,6 +969,9 @@ int main() {
 
         std::printf("\n=== [vk_dx12_async_late_check] 6. r35 Step 8 Non-Front Lease Retirement & Cooldown Dedup ===\n");
         test_step8_non_front_lease_retirement(dev.Get(), hwnd, guide384, edit384);
+
+        std::printf("\n=== [vk_dx12_async_late_check] 7. r42 Step 4 select()-before-dx12_wait Overlap ===\n");
+        test_r42_step4_select_dx12_overlap(dev.Get(), hwnd, tex640.Get(), guide384, edit384);
 
         DestroyWindow(hwnd);
         std::printf("\n[vk_dx12_async_late_check] ALL HARDWARE CHECKS PASSED\n");

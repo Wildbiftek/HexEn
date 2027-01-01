@@ -64,6 +64,7 @@ struct AsyncVk {
         bool vkFlow8x8 = true;          // r40 Step 3: 8x8 Vulkan flow field (default ON; --no-vk-flow-8x8 opt-out)
         int vkDrawPaceMode = 0;         // r40 Step 4b: 0=off, 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
         bool vkDrawCompleteWatch = false; // r42 Step 1a: Dedicated thread watches drawDoneSem per frame (default OFF)
+        bool vkOverlapSelectDx12 = true;  // r42 Step 4: Run select() CPU alignment before dx12_wait to overlap Node-1 compute (default ON; --no-vk-overlap-select-dx12 opt-out)
     } trial;
     float inputWhite=1;
     double sourceTime=0;

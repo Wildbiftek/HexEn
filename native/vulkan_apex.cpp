@@ -4688,6 +4688,7 @@ struct ApexRenderer final : AsyncVk {
         s.drawPresentQpc = 0;
         lastPresentWaits = {};
         double thisPresentWaitMs = 0.0;
+        double thisInPresentWaitMs = 0.0;
         double thisDx12WaitMs = 0.0;
         double thisAcquireMs = 0.0;
         double thisSelectWaitMs = 0.0;
@@ -4802,6 +4803,7 @@ struct ApexRenderer final : AsyncVk {
                                                             didWait, aborted, thisPresentWaitMs);
                     if (didWait) {
                         didPresentWait = true;
+                        thisInPresentWaitMs = thisPresentWaitMs;
                         lastPacedWaitId = waitId;
                         lastPresentWaits.present_wait_ms = thisPresentWaitMs;
                     }
@@ -4821,76 +4823,92 @@ struct ApexRenderer final : AsyncVk {
             return abortPresent();
         }
 
-        // r34 Step 3: At Async draw time, poll the DX12 job WITHOUT stalling (or bounded 2-4 ms if
-        // configured). If ready, use it. If late, draw builds the input in Vulkan (includeProxy),
-        // leaves the DX12 job running for the NPU, NEVER zeroes dx12InFlightTicket, and starts NO
-        // cooldown! (Sync frames or early-ready Async frames already set dx12Ready = true above.)
-        if (!dx12Ready && !dx12FaultTrippedHere && s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer) {
-            bool waitOk = false;
-            bool isError = false;
-            bool fatalLoss = false;
-            const double tdx0 = nowMs();
-            const uint64_t effAsyncDrawWaitMs = dx12AsyncDrawWaitMs.load(std::memory_order_relaxed) +
-                (skippedWaitFromBeforeCapture ? cfg.dx12_pace_before_wait_bonus_ms : 0ull);
-            if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
-                try {
-                    if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
-                        waitOk = false;
-                        isError = true;
-                        dx12TimeoutsExtra.fetch_add(1, std::memory_order_relaxed);
-                    } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
-                        throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on draw poll");
-                    } else if (effAsyncDrawWaitMs > 0) {
-                        waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, effAsyncDrawWaitMs, dx12Ps,
-                                                     /*count_timeout=*/false, /*after_present_wait=*/didPresentWait) &&
-                                 dx12Ps.host_rgba16f != nullptr;
-                    } else {
-                        waitOk = inputProducer->poll(drawSlot, s.dx12InFlightTicket, dx12Ps,
-                                                     /*after_present_wait=*/didPresentWait) &&
-                                 dx12Ps.host_rgba16f != nullptr;
-                    }
-                } catch (const hexen::vk_input::DeviceRemovedError& e) {
-                    std::fprintf(stderr, "[vk-apex] DX12 device removed on draw poll (%s); disabling DX12 input\n", e.what());
-                    waitOk = false;
-                    isError = true;
-                    fatalLoss = true;
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[vk-apex] DX12 input poll fault (%s); falling back inline to Pure Vulkan\n", e.what());
-                    waitOk = false;
-                    isError = true;
-                    fatalLoss = false;
-                }
-            } else {
-                isError = true;
-            }
-            thisDx12WaitMs = std::max(0.0, nowMs() - tdx0);
-            ++dx12WaitCalls;
-            pushRingSample(dx12WaitSamples, dx12WaitWriteIdx, thisDx12WaitMs);
-            if (thisDx12WaitMs > dx12WaitMaxMs) dx12WaitMaxMs = thisDx12WaitMs;
-            if (thisDx12WaitMs > 5.0) ++dx12WaitOver5Ms;
-            if (thisDx12WaitMs > 40.0) ++dx12WaitOver40Ms;
-            lastPresentWaits.dx12_wait_ms = thisDx12WaitMs;
-            if (waitOk) {
+        // r34 Step 3 / r42 Step 4: At Async draw time, poll/wait boundedly on the DX12 job.
+        // If ready, use it. If late, draw builds the input in Vulkan (includeProxy), leaves the
+        // DX12 job running for the NPU, NEVER zeroes dx12InFlightTicket, and starts NO cooldown!
+        auto runDx12DrawWait = [&](bool afterSelect) {
+            if (!dx12Ready && !dx12FaultTrippedHere && s.dx12JobSubmitted && s.dx12HostPtr) {
+                // completed(drawSlot) may have polled and retired s.dx12InFlightTicket during select().
                 dx12Ready = true;
                 s.drawUsesDx12Compact = true;
-                if (dx12Ps.gpu_exec_ms > 0.0 && dx12Ps.gpu_exec_ms < 200.0) {
-                    lastProxyGpuMs.store(dx12Ps.gpu_exec_ms, std::memory_order_relaxed);
-                }
-                s.dx12HostPtr = dx12Ps.host_rgba16f;
-                s.dx12InFlightTicket = 0;
-            } else {
-                // Late DX12 job or fault: draw uses Vulkan includeProxy on s.compactImg.
-                // NEVER zero s.dx12InFlightTicket here so leases & slot reuse stay safe!
-                s.drawUsesDx12Compact = false;
-                s.dx12HostPtr = nullptr;
-                s.proxyRecorded = false;
-                if (isError) {
-                    dx12FaultTrippedHere = true;
-                    tripDx12Cooldown(fatalLoss, s.dx12InFlightTicket);
+                dx12Ps.host_rgba16f = s.dx12HostPtr;
+                return;
+            }
+            if (!dx12Ready && !dx12FaultTrippedHere && s.dx12JobSubmitted && s.dx12InFlightTicket > 0 && inputProducer) {
+                bool waitOk = false;
+                bool isError = false;
+                bool fatalLoss = false;
+                const double tdx0 = nowMs();
+                const uint64_t effAsyncDrawWaitMs = dx12AsyncDrawWaitMs.load(std::memory_order_relaxed) +
+                    (skippedWaitFromBeforeCapture ? cfg.dx12_pace_before_wait_bonus_ms : 0ull);
+                const bool postWaitFlag = didPresentWait || (afterSelect && thisSelectWaitMs > 0.2);
+                if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
+                    try {
+                        if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::Timeout)) {
+                            waitOk = false;
+                            isError = true;
+                            dx12TimeoutsExtra.fetch_add(1, std::memory_order_relaxed);
+                        } else if (shouldInjectDx12Fault(hexen::vk_input::FaultInject::DeviceLost)) {
+                            throw hexen::vk_input::DeviceRemovedError("[vk-dx12-input] injected DX12 device_lost on draw poll");
+                        } else if (effAsyncDrawWaitMs > 0) {
+                            waitOk = inputProducer->wait(drawSlot, s.dx12InFlightTicket, effAsyncDrawWaitMs, dx12Ps,
+                                                         /*count_timeout=*/false, /*after_present_wait=*/postWaitFlag) &&
+                                     dx12Ps.host_rgba16f != nullptr;
+                        } else {
+                            waitOk = inputProducer->poll(drawSlot, s.dx12InFlightTicket, dx12Ps,
+                                                         /*after_present_wait=*/postWaitFlag) &&
+                                     dx12Ps.host_rgba16f != nullptr;
+                        }
+                    } catch (const hexen::vk_input::DeviceRemovedError& e) {
+                        std::fprintf(stderr, "[vk-apex] DX12 device removed on draw poll (%s); disabling DX12 input\n", e.what());
+                        waitOk = false;
+                        isError = true;
+                        fatalLoss = true;
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[vk-apex] DX12 input poll fault (%s); falling back inline to Pure Vulkan\n", e.what());
+                        waitOk = false;
+                        isError = true;
+                        fatalLoss = false;
+                    }
                 } else {
-                    dx12LateDrawFallbacks.fetch_add(1, std::memory_order_relaxed);
+                    isError = true;
+                }
+                thisDx12WaitMs = std::max(0.0, nowMs() - tdx0);
+                ++dx12WaitCalls;
+                pushRingSample(dx12WaitSamples, dx12WaitWriteIdx, thisDx12WaitMs);
+                if (thisDx12WaitMs > dx12WaitMaxMs) dx12WaitMaxMs = thisDx12WaitMs;
+                if (thisDx12WaitMs > 5.0) ++dx12WaitOver5Ms;
+                if (thisDx12WaitMs > 40.0) ++dx12WaitOver40Ms;
+                lastPresentWaits.dx12_wait_ms = thisDx12WaitMs;
+                if (waitOk) {
+                    dx12Ready = true;
+                    s.drawUsesDx12Compact = true;
+                    if (dx12Ps.gpu_exec_ms > 0.0 && dx12Ps.gpu_exec_ms < 200.0) {
+                        lastProxyGpuMs.store(dx12Ps.gpu_exec_ms, std::memory_order_relaxed);
+                    }
+                    s.dx12HostPtr = dx12Ps.host_rgba16f;
+                    s.dx12InFlightTicket = 0;
+                } else {
+                    // Late DX12 job or fault: draw uses Vulkan includeProxy on s.compactImg.
+                    // NEVER zero s.dx12InFlightTicket here so leases & slot reuse stay safe!
+                    s.drawUsesDx12Compact = false;
+                    s.dx12HostPtr = nullptr;
+                    s.proxyRecorded = false;
+                    if (isError) {
+                        dx12FaultTrippedHere = true;
+                        tripDx12Cooldown(fatalLoss, s.dx12InFlightTicket);
+                    } else {
+                        dx12LateDrawFallbacks.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
+        };
+
+        // r42 Step 4: Overlap pure-CPU select() alignment with Adreno Node-1 DX12 compute proxy!
+        // Running vkAcquireNextImageKHR + select() before dx12_wait executes ~2.4-5.6 ms of Oryon
+        // CPU alignment in parallel with Node-1 compute instead of sleeping serially beforehand.
+        if (!cfg.overlap_select_dx12_wait) {
+            runDx12DrawWait(/*afterSelect=*/false);
         }
 
         uint32_t imgIdx = 0;
@@ -4916,6 +4934,10 @@ struct ApexRenderer final : AsyncVk {
             const double tsel0 = nowMs();
             select();
             thisSelectWaitMs = std::max(0.0, nowMs() - tsel0);
+        }
+
+        if (cfg.overlap_select_dx12_wait) {
+            runDx12DrawWait(/*afterSelect=*/true);
         }
 
         // Direct Vulkan 1.4 Host Image Copy (vkCopyMemoryToImage) for tiled guide & edit (edit-only when resident guide!)
@@ -5170,7 +5192,7 @@ struct ApexRenderer final : AsyncVk {
             size_t i0 = c2sWriteIdx, i1 = c2sWriteIdx, i2 = c2sWriteIdx, i3 = c2sWriteIdx;
             size_t i4 = c2sWriteIdx, i5 = c2sWriteIdx, i6 = c2sWriteIdx, i7 = c2sWriteIdx, i8 = c2sWriteIdx;
             pushRingSample(c2sEntrySamples, i0, thisCapToEntryMs);
-            pushRingSample(c2sPresWaitSamples, i1, thisPresentWaitMs);
+            pushRingSample(c2sPresWaitSamples, i1, thisInPresentWaitMs);
             pushRingSample(c2sDx12WaitSamples, i2, thisDx12WaitMs);
             pushRingSample(c2sAcquireSamples, i3, thisAcquireMs);
             pushRingSample(c2sSelectWaitSamples, i4, thisSelectWaitMs);
@@ -6152,6 +6174,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.vk_flow_8x8 = trial.vkFlow8x8;
     cfg.draw_pace_mode = trial.vkDrawPaceMode;
     cfg.draw_complete_watch = trial.vkDrawCompleteWatch;
+    cfg.overlap_select_dx12_wait = trial.vkOverlapSelectDx12;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif
