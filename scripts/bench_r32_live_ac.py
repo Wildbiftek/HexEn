@@ -1743,6 +1743,7 @@ def run_arm(
         row["preset"] = preset
 
     pjoin = (sess.get("present_join") or {}).get("rows")
+    ssplit = (sess.get("frame_stage_split") or {}).get("rows")
     if pjoin:
         row["wait_gap_correlation"] = dc.analyze_wait_gap_correlation(pjoin)
 
@@ -1761,6 +1762,7 @@ def run_arm(
                 expected_real_presents=presents,
                 submitted_fills=int(row["fills_presented"]),
                 present_join_rows=pjoin,
+                stage_split_rows=ssplit,
             )
         else:
             pm_summary = {"status": "unavailable", "reason": "Session JSON missing qpc_window/qpc_frequency"}
@@ -1829,6 +1831,8 @@ def run_arm(
     row["issues"] = list(validity["failures"]) + list(validity["inconclusive"])
     if pm_summary is not None:
         row["presentmon"] = pm_summary
+        if pm_summary.get("stage_split"):
+            row["stage_split"] = pm_summary["stage_split"]
     row.update(dc.enrich_energy_and_display_age(row, pm_summary))
 
     def _fmt(v, spec: str = "", suffix: str = "") -> str:

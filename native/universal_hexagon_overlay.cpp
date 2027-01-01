@@ -8210,6 +8210,7 @@ struct SessionTelemetry {
         double overlay_gap_ms = 0.0;
     };
     std::vector<PresentJoinSample> present_join_samples;
+    std::vector<AsyncVk::FrameStageSplitSample> frame_stage_split;
     uint64_t present_join_dropped = 0;
     double last_join_real_ok_s = -1.0;
     hexen::lifecycle::Log lifecycle;
@@ -8510,6 +8511,7 @@ struct SessionTelemetry {
         game_intervals.clear();
         presents.clear();
         present_join_samples.clear();
+        frame_stage_split.clear();
         present_join_dropped = 0;
         last_join_real_ok_s = -1.0;
         vk_actual_present_mode.clear();
@@ -9068,6 +9070,41 @@ struct SessionTelemetry {
                     {"dropped", present_join_dropped},
                     {"rows", std::move(rows)},
                 };
+            }()},
+            {"frame_stage_split", [&]() -> Json {
+                Json rows = Json::array();
+                for (const auto& sp : frame_stage_split) {
+                    rows.push_back({
+                        sp.present_qpc,
+                        std::round(sp.cap_to_submit_ms * 1000.0) * 0.001,
+                        std::round(sp.submit_to_gpu_start_ms * 1000.0) * 0.001,
+                        std::round(sp.gpu_start_to_end_ms * 1000.0) * 0.001,
+                        std::round(sp.submit_to_present_ms * 1000.0) * 0.001
+                    });
+                }
+                return Json{
+                    {"columns", {"present_qpc", "cap_to_submit_ms", "submit_to_gpu_start_ms",
+                                 "gpu_start_to_end_ms", "submit_to_present_ms"}},
+                    {"rows", std::move(rows)},
+                };
+            }()},
+            {"effective_queue_depth", [&]() -> int {
+                if (!vk_actual_present_mode.empty()) {
+                    if (vk_actual_present_mode == "fifo_wait1" || vk_actual_present_mode == "fifo_fence1") return 1;
+                    if (vk_actual_present_mode == "fifo_wait2" || vk_actual_present_mode == "fifo_fence2") return 2;
+                    return 0;
+                }
+                return std::abs(readback.queue);
+            }()},
+            {"pace_wait_placement", [&]() -> std::string {
+                if (!vk_actual_present_mode.empty()) {
+                    const std::string pbm = hexen::vk_contention::pace_before_mode_name(
+                        static_cast<hexen::vk_contention::PaceBeforeMode>(st.vk_pace_before_capture_mode.load()));
+                    if (pbm == "on") return "before_capture";
+                    if (pbm == "auto") return (vk_pace_before_active_frames > 0) ? "auto(on)" : "auto(off)";
+                    return "in_present";
+                }
+                return (readback.queue > 0) ? "before_capture" : "none";
             }()},
             {"overlap_recovery", st.overlap_recovery_enabled.load() ? [&]() {
                 std::lock_guard<std::mutex> lk(st.overlap_recovery_mu);
@@ -11064,6 +11101,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (dt.samples > 0 || sess_tel.dx12_draw_timers.samples == 0) {
                                 sess_tel.dx12_draw_timers = dt;
                             }
+                            if (sess_enabled && !dx12->draw_timers->stage_splits.empty() &&
+                                dx12->draw_timers->stage_splits.size() >= sess_tel.frame_stage_split.size()) {
+                                sess_tel.frame_stage_split.clear();
+                                sess_tel.frame_stage_split.reserve(dx12->draw_timers->stage_splits.size());
+                                for (const auto& sp : dx12->draw_timers->stage_splits) {
+                                    sess_tel.frame_stage_split.push_back({
+                                        sp.present_qpc, sp.cap_to_submit_ms,
+                                        sp.submit_to_gpu_start_ms, sp.gpu_start_to_end_ms,
+                                        sp.submit_to_present_ms
+                                    });
+                                }
+                            }
                         } catch (...) {}
                     }
                     if (!vk) return;
@@ -11074,6 +11123,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (ps.present_samples > 0 || ps.wait_calls > 0 ||
                                 sess_tel.vk_present_pacing.present_samples == 0) {
                                 sess_tel.vk_present_pacing = ps;
+                            }
+                            const auto sps = vk->frame_stage_split_samples();
+                            if (!sps.empty() && sps.size() >= sess_tel.frame_stage_split.size()) {
+                                sess_tel.frame_stage_split = sps;
                             }
                             const char* pm = vk->active_present_mode_name();
                             if (pm && pm[0] != '\0') sess_tel.vk_actual_present_mode = pm;
@@ -16169,7 +16222,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         AsyncVk::Frame input{cw,ch,cw,ch,0,gpu->is_hdr()?1:0,gpu->white,1,
                                             0,0,0,0,0,0,0,0,gpu->grid1_w,gpu->grid1_h,gpu->grid2_w,gpu->grid2_h,0,0,{}};
                                         vk->render(input,nullptr,nullptr,0);
-                                    } else finish_hybrid(back.Get());
+                                    } else {
+                                        if (sess_enabled && dx12 && dx12->draw_timers) {
+                                            dx12->draw_timers->set_capture_ms(t_frame0);
+                                        }
+                                        finish_hybrid(back.Get());
+                                    }
                                     ov_slot_done = borrowed.slot ? borrowed.slot->done : (dx12 ? dx12->serial : 0);
                                     ov_src_ms = gpu->sampled_at;
                                     if(borrowed.owner && dx12 && dx12->slip && !dx12->split_proxy && !npu_hold_off())
@@ -16231,6 +16289,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if (sess_enabled && !vk) {
                                     async_pres_qpc = begin_call.QuadPart;
                                     async_pres_start_ms = now_ms();
+                                    if (dx12 && dx12->draw_timers) {
+                                        dx12->draw_timers->set_last_present_qpc(async_pres_qpc);
+                                    }
                                 }
                             }
 #ifdef HEXEN_SCANOUT_LAB
@@ -16273,6 +16334,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 };
                                 if(st.vk_smooth) sess_tel.hybrid.vk_pacing.trim=st.vk_trim;
                                 vk->sourceTime=captured_source_ms;
+                                if (sess_enabled) vk->set_frame_capture_wall_ms(t_frame0);
                                 if((late_select && !cadence_select && !detached) || !vk->present(gpu->wake,std::move(pickup),std::move(select),
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
                                     snapshot_vk_session_stats();

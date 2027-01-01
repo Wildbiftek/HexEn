@@ -345,10 +345,19 @@ struct AsyncVk {
         double present_wait_ms = 0.0;
         double acquire_ms = 0.0;
     };
+    struct FrameStageSplitSample {
+        int64_t present_qpc = 0;
+        double cap_to_submit_ms = 0.0;
+        double submit_to_gpu_start_ms = 0.0;
+        double gpu_start_to_end_ms = 0.0;
+        double submit_to_present_ms = 0.0;
+    };
     virtual PresentPacingStats present_pacing_stats() const { return {}; }
     virtual uint64_t pace_before_capture_wait_count() const { return 0; }
     virtual void seed_pacing_samples_for_test(size_t /*count*/) {}
     virtual LastPresentWaitTimes last_present_wait_times() const { return {}; }
+    virtual void set_frame_capture_wall_ms(double /*wall_ms*/) {}
+    virtual std::vector<FrameStageSplitSample> frame_stage_split_samples() { return {}; }
     virtual void set_pace_before_capture(bool /*enable*/) {}
     virtual bool pace_before_capture_active() const { return false; }
     virtual int64_t last_present_start_qpc() const { return 0; }

@@ -459,6 +459,8 @@ struct ApexRenderer final : AsyncVk {
         bool compactNeedsCopyFromUma = false;
         double drawSubmitWallMs = 0.0;
         uint64_t drawSubmitHostTick = 0;
+        double drawCaptureWallMs = 0.0;
+        int64_t drawPresentQpc = 0;
         ImageObj compactImg;     // Pure Vulkan compact proxy (always UBWC / GMEM tile-eligible!)
         ImageObj compactHostImg; // Dedicated host-upload target only when DX12 input producer is active
         ImageObj flowImg;        // Always GMEM tile heap when tile_memory_heap active!
@@ -523,6 +525,8 @@ struct ApexRenderer final : AsyncVk {
     uint64_t dx12WaitOver5Ms = 0;
     uint64_t dx12WaitOver40Ms = 0;
     std::vector<double> presentWaitSamples;
+    double armedFrameCaptureWallMs = 0.0;
+    std::vector<FrameStageSplitSample> frameStageSplit;
     std::vector<double> presentAcquireSamples;
     std::vector<double> dx12WaitSamples;
     std::vector<double> presentCallSamples;
@@ -1521,6 +1525,16 @@ struct ApexRenderer final : AsyncVk {
                     if (timing.valid) {
                         lastDrawQueueWaitMs.store(timing.queue_wait_ms, std::memory_order_relaxed);
                         lastDrawServiceMs.store(timing.service_ms, std::memory_order_relaxed);
+                        if (s.drawPresentQpc > 0 && s.drawSubmitWallMs > 0.0 && frameStageSplit.size() < 16384u) {
+                            const double capWall = (s.drawCaptureWallMs > 0.0) ? s.drawCaptureWallMs : s.captureWallMs;
+                            if (capWall > 0.0) {
+                                const double capToSub = std::max(0.0, s.drawSubmitWallMs - capWall);
+                                const double subToPres = double(s.drawPresentQpc) * qpcMs - s.drawSubmitWallMs;
+                                if (capToSub < 500.0 && subToPres >= -5.0 && subToPres < 500.0) {
+                                    frameStageSplit.push_back({s.drawPresentQpc, capToSub, timing.queue_wait_ms, timing.gpu_exec_ms, subToPres});
+                                }
+                            }
+                        }
                     } else {
                         drawClockForceRefresh = true;
                     }
@@ -1543,6 +1557,8 @@ struct ApexRenderer final : AsyncVk {
         s.proxySubmitHostTick = 0ull;
         s.drawSubmitHostTick = 0ull;
         s.drawSubmitWallMs = 0.0;
+        s.drawCaptureWallMs = 0.0;
+        s.drawPresentQpc = 0;
     }
 
     void harvestFillTimestamps() {
@@ -4388,6 +4404,9 @@ struct ApexRenderer final : AsyncVk {
             return false;
         }
         auto& s = slots[drawSlot];
+        s.drawCaptureWallMs = (armedFrameCaptureWallMs > 0.0) ? armedFrameCaptureWallMs : s.captureWallMs;
+        armedFrameCaptureWallMs = 0.0;
+        s.drawPresentQpc = 0;
         lastPresentWaits = {};
         double thisPresentWaitMs = 0.0;
         double thisDx12WaitMs = 0.0;
@@ -4839,6 +4858,7 @@ struct ApexRenderer final : AsyncVk {
             QueryPerformanceCounter(&pq);
             lastPresentStartQpc.store(pq.QuadPart, std::memory_order_relaxed);
             lastPresentStartWallMs.store(double(pq.QuadPart) * qpcMs, std::memory_order_relaxed);
+            s.drawPresentQpc = pq.QuadPart;
         }
         const double tpc0 = nowMs();
         VkResult pr = vkQueuePresentKHR(gfxQueue, &pi);
@@ -5545,6 +5565,22 @@ struct ApexRenderer final : AsyncVk {
 
     LastPresentWaitTimes last_present_wait_times() const override {
         return lastPresentWaits;
+    }
+
+    void set_frame_capture_wall_ms(double wall_ms) override {
+        armedFrameCaptureWallMs = wall_ms;
+    }
+
+    std::vector<FrameStageSplitSample> frame_stage_split_samples() override {
+        if (dev) {
+            for (int i = 0; i < 3; ++i) {
+                if (slots[i].hasTimestamps && slots[i].drawFence &&
+                    vkGetFenceStatus(dev, slots[i].drawFence) == VK_SUCCESS) {
+                    harvestTimestamps(i);
+                }
+            }
+        }
+        return frameStageSplit;
     }
 
     void set_pace_before_capture(bool enable) override {

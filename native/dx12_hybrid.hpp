@@ -248,6 +248,13 @@ struct Dx12Hybrid {
         UINT64 cal_gpu = 0, cal_cpu = 0;
         double cal_at_ms = 0.0;
         double qpc_to_ms = 0.0;
+        struct StageSplitSample {
+            int64_t present_qpc = 0;
+            double cap_to_submit_ms = 0.0;
+            double submit_to_gpu_start_ms = 0.0;
+            double gpu_start_to_end_ms = 0.0;
+            double submit_to_present_ms = 0.0;
+        };
         struct PendingSlot {
             bool armed = false;
             bool has_step = false;
@@ -255,15 +262,21 @@ struct Dx12Hybrid {
             bool has_recon = false;
             uint64_t fence = 0;
             double submit_ms = 0.0;
+            double capture_ms = 0.0;
+            int64_t present_qpc = 0;
             UINT64 cal_gpu = 0;
             UINT64 cal_cpu = 0;
         } pending[slots]{};
+        double armed_capture_ms = 0.0;
+        UINT last_submitted_slot = 0;
+        bool has_last_submitted = false;
         static constexpr size_t kMaxSamples = 16384;
         std::vector<double> wait_ms_samples;
         std::vector<double> gpu_ms_samples;
         std::vector<double> step_ms_samples;
         std::vector<double> flow_ms_samples;
         std::vector<double> recon_ms_samples;
+        std::vector<StageSplitSample> stage_splits;
         size_t wait_write_idx = 0;
         size_t gpu_write_idx = 0;
         size_t step_write_idx = 0;
@@ -286,6 +299,11 @@ struct Dx12Hybrid {
             step_ms_samples.reserve(2048);
             flow_ms_samples.reserve(2048);
             recon_ms_samples.reserve(2048);
+            stage_splits.reserve(2048);
+        }
+        void set_capture_ms(double ms) { armed_capture_ms = ms; }
+        void set_last_present_qpc(int64_t pq) {
+            if (has_last_submitted && pq > 0) pending[last_submitted_slot].present_qpc = pq;
         }
         static void push_ring(std::vector<double>& v, size_t& widx, double x) {
             if (v.size() < kMaxSamples) v.push_back(x);
@@ -351,7 +369,10 @@ struct Dx12Hybrid {
             const bool hs = pending[i].has_step;
             const bool hf = pending[i].has_flow;
             const bool hr = pending[i].has_recon;
-            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, cal_gpu, cal_cpu};
+            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu};
+            armed_capture_ms = 0.0;
+            last_submitted_slot = i;
+            has_last_submitted = true;
         }
         void harvest(UINT i, uint64_t retired_val) {
             auto& p = pending[i];
@@ -371,6 +392,14 @@ struct Dx12Hybrid {
                     double(int64_t(t0 - p.cal_gpu)) * inv;
                 wait_ms = std::max(0.0, gpu_start_wall - p.submit_ms);
                 if (wait_ms > 500.0) wait_ms = 0.0;
+                if (p.present_qpc > 0 && p.capture_ms > 0.0 && p.submit_ms >= p.capture_ms &&
+                    stage_splits.size() < kMaxSamples) {
+                    const double cap_to_sub = std::max(0.0, p.submit_ms - p.capture_ms);
+                    const double sub_to_pres = double(p.present_qpc) * qpc_to_ms - p.submit_ms;
+                    if (cap_to_sub < 500.0 && sub_to_pres >= -5.0 && sub_to_pres < 500.0) {
+                        stage_splits.push_back({p.present_qpc, cap_to_sub, wait_ms, gpu_ms, sub_to_pres});
+                    }
+                }
             }
             push_ring(gpu_ms_samples, gpu_write_idx, gpu_ms);
             push_ring(wait_ms_samples, wait_write_idx, wait_ms);

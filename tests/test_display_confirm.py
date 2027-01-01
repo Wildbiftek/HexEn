@@ -839,6 +839,42 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertAlmostEqual(st["active_pct"], 70.0, places=1)
         self.assertAlmostEqual(st["focused_pct"], 100.0, places=1)
 
+    def test_step4a_per_frame_stage_split_join(self):
+        freq = 10_000_000
+        pid = 9001
+        base_qpc = 300 * freq
+        pm_rows = []
+        split_rows = []
+        # 10 frames with known per-frame stage split:
+        #   capture->submit = 3.0 ms, submit->gpu_start = 4.0 ms, gpu_start->end = 2.0 ms,
+        #   submit->present = 0.2 ms, present->on_screen = 15.8 ms
+        # => sub_to_on_screen = 16.0 ms, gpu_end->on_screen = 10.0 ms, capture->on_screen = 19.0 ms!
+        for i in range(10):
+            t = base_qpc + int(round(i * 0.038 * freq))
+            pm_rows.append((pid, freq, t, 1, 38.0 if i else "", 15.8, 0, 8, 2.0, 0.2))
+            split_rows.append([t, 3.0, 4.0, 2.0, 0.2])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pm_split.csv"
+            _write_csv(p, pm_rows)
+            res = dc.parse_presentmon_csv(
+                p,
+                pid=pid,
+                qpc_window=(base_qpc - freq, base_qpc + 2 * freq),
+                qpc_frequency=freq,
+                expected_duration_s=0.35,
+                expected_real_presents=10,
+                stage_split_rows=split_rows,
+            )
+            sp = res["stage_split"]
+            self.assertIsNotNone(sp)
+            self.assertEqual(sp["matched_n"], 10)
+            self.assertAlmostEqual(sp["capture_to_submit_ms"]["p50"], 3.0, places=2)
+            self.assertAlmostEqual(sp["submit_to_gpu_start_ms"]["p50"], 4.0, places=2)
+            self.assertAlmostEqual(sp["gpu_start_to_end_ms"]["p50"], 2.0, places=2)
+            self.assertAlmostEqual(sp["gpu_end_to_on_screen_ms"]["p50"], 10.0, places=2)
+            self.assertAlmostEqual(sp["capture_to_on_screen_ms"]["p50"], 19.0, places=2)
+            self.assertAlmostEqual(sp["present_to_on_screen_ms"]["p50"], 15.8, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,7 @@ def parse_presentmon_csv(
     refresh_period_ms: float = 8.3333,
     source_period_ms: float | None = None,
     present_join_rows: list[list[Any]] | None = None,
+    stage_split_rows: list[list[Any]] | None = None,
     join_tolerance_ms: float = 5.0,
 ) -> dict[str, Any]:
     """Parse PresentMon CSV into confirmed display, superseded/dropped, unresolved,
@@ -369,6 +370,82 @@ def parse_presentmon_csv(
     joined_age_dist["total_session_presents"] = join_total
     joined_age_dist["match_rate_pct"] = join_match_rate
 
+    # r40 Step 4a: Per-frame QPC join of [present_qpc, cap_to_submit, submit_to_gpu_start,
+    # gpu_start_to_end, submit_to_present] against PresentMon confirmed display times.
+    # Splits each displayed frame cleanly into:
+    #   capture -> submit -> GPU start -> GPU end -> on screen.
+    stage_split_summary: dict[str, Any] | None = None
+    if stage_split_rows:
+        parsed_sp: list[tuple[int, float, float, float, float]] = []
+        for sp_item in stage_split_rows:
+            if not isinstance(sp_item, (list, tuple)) or len(sp_item) < 5:
+                continue
+            try:
+                pq = int(sp_item[0])
+                c2s = float(sp_item[1])
+                s2g = float(sp_item[2])
+                g2e = float(sp_item[3])
+                s2p = float(sp_item[4])
+            except (TypeError, ValueError):
+                continue
+            if pq <= 0 or not all(math.isfinite(x) for x in (c2s, s2g, g2e, s2p)):
+                continue
+            if qpc_window is not None and not (lo <= pq <= hi):
+                continue
+            parsed_sp.append((pq, c2s, s2g, g2e, s2p))
+        parsed_sp.sort(key=lambda x: x[0])
+        sp_c2s: list[float] = []
+        sp_s2g: list[float] = []
+        sp_g2e: list[float] = []
+        sp_e2o: list[float] = []
+        sp_c2o: list[float] = []
+        sp_p2o: list[float] = []
+        sp_matched = 0
+        tol_ticks = int(round((join_tolerance_ms * 0.001) * freq))
+        ev_idx = 0
+        n_ev = len(events)
+        for pq, c2s, s2g, g2e, s2p in parsed_sp:
+            while ev_idx < n_ev and events[ev_idx]["tick"] < pq - tol_ticks:
+                ev_idx += 1
+            best_i = -1
+            best_dt = tol_ticks + 1
+            k = ev_idx
+            while k < n_ev and events[k]["tick"] <= pq + tol_ticks:
+                dt = abs(events[k]["tick"] - pq)
+                if dt < best_dt:
+                    best_dt = dt
+                    best_i = k
+                k += 1
+            if best_i < 0:
+                continue
+            ev = events[best_i]
+            ev_idx = best_i + 1
+            if ev["dropped"] == 1 or ev["until_displayed_ms"] is None:
+                continue
+            ud = ev["until_displayed_ms"]
+            skew_ms = ((ev["tick"] - pq) / freq) * 1000.0
+            sub_to_on_screen = s2p + skew_ms + ud
+            gpu_end_to_on_screen = sub_to_on_screen - (s2g + g2e)
+            cap_to_on_screen = c2s + sub_to_on_screen
+            sp_c2s.append(c2s)
+            sp_s2g.append(s2g)
+            sp_g2e.append(g2e)
+            sp_e2o.append(gpu_end_to_on_screen)
+            sp_c2o.append(cap_to_on_screen)
+            sp_p2o.append(ud)
+            sp_matched += 1
+        stage_split_summary = {
+            "total_rows": len(parsed_sp),
+            "matched_n": sp_matched,
+            "match_rate_pct": round(100.0 * sp_matched / max(1, len(parsed_sp)), 2) if parsed_sp else 0.0,
+            "capture_to_submit_ms": _dist(sp_c2s),
+            "submit_to_gpu_start_ms": _dist(sp_s2g),
+            "gpu_start_to_end_ms": _dist(sp_g2e),
+            "gpu_end_to_on_screen_ms": _dist(sp_e2o),
+            "capture_to_on_screen_ms": _dist(sp_c2o),
+            "present_to_on_screen_ms": _dist(sp_p2o),
+        }
+
     return {
         "status": "measured",
         "swap_chain_count": len(rows_by_chain),
@@ -397,6 +474,7 @@ def parse_presentmon_csv(
         "real_dropped_joined": int(real_dropped_joined),
         "fill_confirmed_joined": int(fill_confirmed_joined),
         "fill_dropped_joined": int(fill_dropped_joined),
+        "stage_split": stage_split_summary,
         "framewarp_confirmed": {
             "submitted_fills": int(submitted_fills),
             "confirmed_fills_est": int(confirmed_fills_est),
