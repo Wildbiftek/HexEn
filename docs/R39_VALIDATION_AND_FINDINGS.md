@@ -58,12 +58,14 @@
 ## 4. Live AC Game Validation — *Kingdom Come: Deliverance II* (CryEngine, `112/112 VALID`)
 
 ### 4.1 Phase 1 — `--flow-step-guided` (`87a61b2`, `var_speed`, Scorer ON, 6×30 s mirrored)
-| Group | Game FPS | Disp FPS | Fresh/s | Age95 | cAge95 | Gap95 | Flow50 (ms) | BadMov% | BadAll% | SoC W | J/disp | Verdict vs r38 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `p1_dx12_r38` | 44.28 | 43.51 | 33.83 | 75.2 | 120.5 | 40.8 | 0.086 | 22.99 | 15.94 | 52.9 | 1.219 | Baseline |
-| **`p1_dx12_guided`** | **44.39** | **43.90** | **34.12** | **75.1** | **116.7** | **39.9** | **0.042** | **10.48** | **7.33** | 52.9 | **1.209** | **`PRIMARY GATE: PASS (7/7)`** (`BadMov −12.61 pp`) |
-| `p1_vk_r38` | 41.73 | 42.01 | 30.83 | 121.6 | 174.6 | 43.7 | 0.158 | 27.97 | 19.16 | 51.9 | 1.230 | Baseline |
-| **`p1_vk_guided`** | **42.10** | 41.85 | **31.26** | **110.4** | **164.9** | **43.6** | **0.099** | **13.22** | **9.00** | 51.8 | 1.237 | **`BadMov −14.09 pp`, `Flow50 −37%`** (`Age95`/`cAge95` `INCONCLUSIVE` pre-separable fix) |
+| Group | Game FPS | Disp FPS | Fresh/s | Age95 | cAge95 | Gap95 | Flow50 (ms) | BadMov% | BadAll% | BadStl% | SoC W | J/disp | Verdict vs r38 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `p1_dx12_r38` | 44.28 | 43.51 | 33.83 | 75.2 | 120.5 | 40.8 | 0.086 | 22.99 | 15.94 | 0.440 | 52.9 | 1.219 | Baseline |
+| **`p1_dx12_guided`** | **44.39** | **43.90** | **34.12** | **75.1** | **116.7** | **39.9** | **0.042** | **10.48** | **7.33** | 0.485 | 52.9 | **1.209** | **`PRIMARY GATE: PASS (7/7)`** (`BadMov −12.61 pp`, `BadStl +0.045 pp`) |
+| `p1_vk_r38` | 41.73 | 42.01 | 30.83 | 121.6 | 174.6 | 43.7 | 0.158 | 27.97 | 19.16 | 0.410 | 51.9 | 1.230 | Baseline |
+| **`p1_vk_guided`** | **42.10** | 41.85 | **31.26** | **110.4** | **164.9** | **43.6** | **0.099** | **13.22** | **9.00** | 0.420 | 51.8 | 1.237 | **`BadMov −14.09 pp`, `Flow50 −37%`** (`BadStl` flat; `Age95`/`cAge95` `INCONCLUSIVE` pre-separable fix) |
+
+*Note on guided fallback semantics: both `vk_apex_flow.comp` and DX12 `csFlowCatchup` fall back to the `±4` search ONLY when no valid step chain exists (`!stepOk`); when a valid step chain exists and fails the guided `±1` accept test, the shader writes zero motion `(0,0)` (no `±4` fallback after a rejected guided match).*
 
 ### 4.2 Phase 2A/2B & Phase 3 (`87a61b2`, `1x_640`, 6×30 s `orbit` & 4×25 s `var_speed`)
 - **DX12 Overlap `1×` Foveation (`p2a_dx12_fov_step` vs `p2a_dx12_uni`) — `PRIMARY GATE: PASS (7/7, 5 IMPROVED)`:** `QNN 22.1 → 14.5 ms`, `Age95 74.7 → 62.2 ms`, `cAge95 121.7 → 108.3 ms (−13.5 ms)`, `DispFPS 43.62 → 44.42 (+0.84)`, `GameFPS 44.50 → 44.85`, `SoC 53.87 → 50.72 W (−3.16 W)`, `J/disp 1.238 → 1.137`.
@@ -74,8 +76,8 @@
 ### 4.3 Separable Proxy & Wait-Ms Resolution (`911b12f`, `18/18` + `16/16` VALID, `orbit`)
 - **Separable fix on Uniform `1x_640` (`r39_kcd2_sep_verify`):** Dropped DX12 backoffs `1/6 → 0/6`, raised active DX12 share `84.8% → 99.2%`, cut `dxGpu50` `2.73 → 2.35 ms`, and slashed `Age95` **`89.2 → 76.0 ms` (`−13.2 ms`)** and `cAge95` `141.9 → 134.2 ms`.
 - **Wait-Ms Probe (`r39_kcd2_wait_probe`, 4 mirrored 30 s blocks, `orbit`):**
-  - `w6_uni` vs `w4_uni`: `late%` **`15.9% → 0.1%`**, backoffs **`4/4 → 0/4`**, active share **`84.6% → 99.4%`**, `Age95` `83.8 → 75.6 ms`, `cAge95` `137.5 → 132.1 ms`, `GameFPS` flat (`43.3 → 43.2`).
-  - **`w6_fov_guid` vs `w6_uni` — `PRIMARY GATE: PASS — 7/7 PRIMARY METRICS STRICTLY IMPROVED`:** `GameFPS 43.2 → 45.5 (+2.25)`, `DispFPS 43.1 → 45.5 (+2.44)`, `Fresh/s 33.1 → 37.0/s (+3.75/s)`, `Age50/95 55.1/75.6 → 44.0/57.9 ms (−11.2 / −17.9 ms)`, `cAge50/95 79.9/132.1 → 63.6/117.7 ms (−16.3 / −14.6 ms)`, `Gap95 41.1 → 38.5 ms (−2.70 ms)`, `SoC 53.4 → 50.3 W (−3.09 W)`, `J/disp 1.24 → 1.10 (−11.3%)`, `late% 0.1%`, `bo=0/4`.
+  - `w6_uni` vs `w4_uni`: `late%` **`15.9% → 0.1%` (`−15.46 pp [−17.93, −12.99]` IMPROVED)**, backoffs **`4/4 → 0/4`**, active share **`84.6% → 99.4%`**, `GameFPS` flat (`43.3 → 43.2`, `−0.13 [−0.53, +0.28]`). Point medians improved on `Age95` (`83.8 → 75.6 ms`, paired `−13.66 [−35.86, +8.54]`) and `cAge95` (`137.5 → 132.1 ms`, paired `−11.05 [−31.21, +9.11]`), but both age CIs cross zero and are **`INCONCLUSIVE`** at `n=4` (only the late-draw/backoff fix is statistically proven).
+  - **`w6_fov_guid` vs `w6_uni` — `PRIMARY GATE: PASS — 7/7 PRIMARY METRICS STRICTLY IMPROVED`:** `GameFPS 43.2 → 45.5 (+2.25)`, `DispFPS 43.1 → 45.5 (+2.44)`, `Fresh/s 33.1 → 37.0/s (+3.75/s)`, `Age50/95 55.1/75.6 → 44.0/57.9 ms (−11.2 / −17.9 ms)`, `cAge50/95 79.9/132.1 → 63.6/117.7 ms (−16.3 / −14.6 ms)`, `Gap95 41.1 → 38.5 ms (−2.70 ms)`, `SoC 53.4 → 50.3 W (−3.09 W)`, `J/disp 1.24 → 1.10 (−11.3%)`, `late% 0.1%`, `bo=0/4`. (Note: `w6_fov_guid` is foveated `1x_512` and must not be compared cross-session against `p1`/`p2a` uniform DX12 Overlap.)
 
 ---
 
@@ -89,8 +91,8 @@
 | `co_dx12_r38` (`--no-flow-step-guided`) | 25.4 | 26.7 | 22.8 | 75.2 | 129.8 | 48.5 | 0.083 | 29.63 | 18.71 | 0.12 | n/a | 49.0 | 1.836 |
 | **`co_dx12_r39` (shipped r39)** | **25.5** | 26.7 | 22.7 | 75.5 | 129.7 | 48.6 | **0.045** | **15.31** | **9.89** | 0.40 | n/a | 48.9 | **1.831** |
 
-- **Vulkan r39 vs r38 (`PRIMARY GATE: PASS`):** `BadMov −14.22 pp [−14.76, −13.68]` (IMPROVED), `BadAll −8.33 pp [−8.95, −7.71]` (IMPROVED), `Gap95 −5.66 ms [−9.22, −2.10]` (IMPROVED), `GameFPS +0.16` (IMPROVED), `DispFPS +0.16` (IMPROVED), `real_ptd_p95 −7.81 ms` (IMPROVED). Only `dx12_wait_max_ms` rose `+2.13 ms` (`4.87 → 6.98 ms`) as the direct mechanical result of raising the wait cap `4 → 6 ms` (`dx12_wait_p95` dropped `2.07 → 2.02 ms`).
-- **DX12 r39 vs r38 (0 regressions):** `BadMov −14.26 pp [−15.07, −13.45]` (IMPROVED), `BadAll −8.94 pp [−9.52, −8.36]` (IMPROVED), `GameFPS +0.08` (IMPROVED). Primary gate marked `INCONCLUSIVE` strictly on `Age95` (`[-4.14, +10.34]`) and `cAge95` (`[-6.30, +14.24]`) from a single block-4 NPU pickup spike (`co_dx12_r39_b4`, `pick95 = 29.8 ms`); medians were flat (`75.2 → 75.5` / `129.8 → 129.7 ms`).
+- **Vulkan r39 vs r38 (`PRIMARY GATE: PASS`):** `BadMov −14.22 pp [−14.76, −13.68]` (IMPROVED), `BadAll −8.33 pp [−8.95, −7.71]` (IMPROVED), `Gap95 −5.66 ms [−9.22, −2.10]` (IMPROVED), `GameFPS +0.16` (IMPROVED), `DispFPS +0.16` (IMPROVED), `real_ptd_p95 −7.81 ms` (IMPROVED). Disclosed trade-offs: still-tile bad rate ticked up **`0.115% → 0.425%` (`+0.31 pp`)** under r39's guided accept rule (addressed in r40 Steps 2 & 3), and `dx12_wait_max_ms` rose `+2.13 ms` (`4.87 → 6.98 ms`) as the direct mechanical result of raising the wait cap `4 → 6 ms` (`dx12_wait_p95` dropped `2.07 → 2.02 ms`).
+- **DX12 r39 vs r38 (`0` speed/delay regressions):** `BadMov −14.26 pp [−15.07, −13.45]` (IMPROVED), `BadAll −8.94 pp [−9.52, −8.36]` (IMPROVED), `GameFPS +0.08` (IMPROVED). Disclosed trade-off: still-tile bad rate ticked up **`0.115% → 0.400%` (`+0.285 pp`)** (addressed in r40 Step 2). Primary gate marked `INCONCLUSIVE` strictly on `Age95` (`[-4.14, +10.34]`) and `cAge95` (`[-6.30, +14.24]`) from a single block-4 NPU pickup spike (`co_dx12_r39_b4`, `pick95 = 29.8 ms`); medians were flat (`75.2 → 75.5` / `129.8 → 129.7 ms`).
 
 ### 5.2 Phase 2 — Speed / Latency / Power + Default-ON `1×` Async Foveation (`orbit`, Scorer OFF, 6×30 s)
 | Group | Fov Grid | Game FPS | Disp FPS | Fresh/s | QNN | Age50 | Age95 | cAge95 | Gap95 | Pick50 | late% | SoC W | J/disp |
