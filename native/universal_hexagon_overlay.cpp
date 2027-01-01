@@ -45,6 +45,8 @@
 #include "npu_recovery.hpp"
 #include "motion_match_eval.hpp"
 #include "late_apex_telemetry.hpp"
+#include "correction_ring.hpp"
+#include "late_apex_policy.hpp"
 #include "motion_clip.hpp"
 #include "partition_abort.hpp"
 #include "sync_cadence.hpp"
@@ -3550,6 +3552,8 @@ struct OverlayState {
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
     std::atomic<int> vk_pace_before_capture_mode{1}; // r36: 0=off, 1=auto (DEFAULT), 2=on (--no-vk-pace-before-capture opt-out)
     std::atomic<int> vk_draw_pace_mode{0};           // r40 Step 4b: 0=off (DEFAULT), 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
+    std::atomic<int> vk_late_apex_mode{0};           // r41 Step 2: 0=off (DEFAULT), 1=shadow, 2=deferred (--vk-late-apex)
+    std::atomic<double> vk_late_apex_budget_ms{22.0}; // r41 Step 2: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
     std::atomic<bool> vk_no_npu{false};        // r36 Step 4 diagnostic: Vulkan overlay presenting with NPU work off
@@ -8213,6 +8217,8 @@ struct SessionTelemetry {
     std::string vk_queue_families;
     std::string vk_late_apex_caps;
     hexen::late_apex::ShadowTracker late_apex_shadow;
+    hexen::late_apex::PolicyStats vk_late_apex_policy_stats{};
+    hexen::late_apex::RingLedger vk_corr_ring_ledger{};
     AsyncVk::PresentPacingStats vk_present_pacing{};
     uint64_t vk_pace_before_newer_frame = 0;
     uint64_t vk_pace_before_same_frame = 0;
@@ -8539,6 +8545,8 @@ struct SessionTelemetry {
         vk_queue_families.clear();
         vk_late_apex_caps.clear();
         late_apex_shadow.reset(false);
+        vk_late_apex_policy_stats = {};
+        vk_corr_ring_ledger = {};
         vk_present_pacing = {};
         vk_dx12_input_stats = {};
         vk_dx12_input_active = false;
@@ -9035,6 +9043,39 @@ struct SessionTelemetry {
             {"vk_actual_present_mode", vk_actual_present_mode.empty() ? Json(nullptr) : Json(vk_actual_present_mode)},
             {"vk_queue_families", vk_queue_families.empty() ? Json(nullptr) : Json(vk_queue_families)},
             {"vk_late_apex_caps", vk_late_apex_caps.empty() ? Json(nullptr) : Json(vk_late_apex_caps)},
+            {"vk_corr_ring", {
+                {"slots", 4},
+                {"uploads_performed", vk_corr_ring_ledger.uploads_performed},
+                {"uploads_reused", vk_corr_ring_ledger.uploads_reused},
+                {"write_slot_busy_fallbacks", vk_corr_ring_ledger.write_slot_busy_fallbacks},
+                {"bytes_uploaded", vk_corr_ring_ledger.bytes_uploaded},
+                {"bytes_saved_by_reuse", vk_corr_ring_ledger.bytes_saved_by_reuse},
+            }},
+            {"vk_late_apex", {
+                {"mode", [&]() -> const char* {
+                    switch (static_cast<hexen::late_apex::Mode>(st.vk_late_apex_mode.load(std::memory_order_relaxed))) {
+                        case hexen::late_apex::Mode::Shadow: return "shadow";
+                        case hexen::late_apex::Mode::Deferred: return "deferred";
+                        default: return "off";
+                    }
+                }()},
+                {"budget_ms", st.vk_late_apex_budget_ms.load(std::memory_order_relaxed)},
+                {"frames_observed", vk_late_apex_policy_stats.frames_observed},
+                {"wait_attempts", vk_late_apex_policy_stats.wait_attempts},
+                {"wait_hits", vk_late_apex_policy_stats.wait_hits},
+                {"wait_timeouts", vk_late_apex_policy_stats.wait_timeouts},
+                {"hit_rate_pct", vk_late_apex_policy_stats.hit_rate_pct()},
+                {"mean_wait_ms", vk_late_apex_policy_stats.mean_wait_ms()},
+                {"own_frame_catches", vk_late_apex_policy_stats.own_frame_catches},
+                {"skips_light_gpu", vk_late_apex_policy_stats.skips_light_gpu},
+                {"skips_npu_idle", vk_late_apex_policy_stats.skips_npu_idle},
+                {"skips_already_fresh", vk_late_apex_policy_stats.skips_already_fresh},
+                {"skips_eta_too_far", vk_late_apex_policy_stats.skips_eta_too_far},
+                {"skips_backoff", vk_late_apex_policy_stats.skips_backoff},
+                {"backoff_trips", vk_late_apex_policy_stats.backoff_trips},
+                {"queue_wait_ema_ms", vk_late_apex_policy_stats.queue_wait_ema_ms},
+                {"cadence_ema_ms", vk_late_apex_policy_stats.cadence_ema_ms},
+            }},
             {"late_apex_shadow", [&]() -> Json {
                 const auto la = late_apex_shadow.summarize();
                 if (!la.enabled) return Json{{"enabled", false}};
@@ -11223,6 +11264,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (!qfs.empty()) sess_tel.vk_queue_families = qfs;
                             const auto lac = vk->late_apex_caps_summary();
                             if (!lac.empty()) sess_tel.vk_late_apex_caps = lac;
+                            const auto crl = vk->corr_ring_ledger();
+                            if (crl.uploads_performed > 0 || crl.uploads_reused > 0 ||
+                                sess_tel.vk_corr_ring_ledger.uploads_performed == 0) {
+                                sess_tel.vk_corr_ring_ledger = crl;
+                            }
                         }
                         const auto dx_st = vk->dx12_input_stats();
                         if (dx_st.submits > 0 || dx_st.fallbacks > 0 || dx_st.timeouts > 0 ||
@@ -11265,6 +11311,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::vk_contention::Dx12ServiceBackoff vk_dx12_backoff;
                 hexen::vk_contention::AdaptiveDx12Wait vk_dx12_adapt_wait;
                 hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
+                hexen::late_apex::LateApexPolicy vk_late_apex_policy;
                 hexen::vk_contention::FlowShedHold vk_shed_hold;
                 double vk_cont_prev_src_ms = 0.0;
                 uint64_t vk_cont_dropped_accum = 0;
@@ -14057,6 +14104,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             vk_dx12_backoff.reset();
                                             vk_dx12_adapt_wait.reset();
                                             vk_pace_before_policy.reset();
+                                            {
+                                                hexen::late_apex::PolicyConfig lcfg{};
+                                                lcfg.mode = static_cast<hexen::late_apex::Mode>(
+                                                    st.vk_late_apex_mode.load(std::memory_order_relaxed));
+                                                lcfg.max_budget_ms = st.vk_late_apex_budget_ms.load(std::memory_order_relaxed);
+                                                vk_late_apex_policy.configure(lcfg);
+                                            }
                                             vk_shed_hold.configure(st.vk_shed_hold_ms.load(std::memory_order_relaxed));
                                             vk_cont_prev_src_ms = 0.0;
                                             vk_cont_dropped_accum = 0;
@@ -16434,7 +16488,55 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     if(gen!=st.target_generation.load() || !st.should_capture || !st.enabled ||
                                        st.sync_mode || st.active_rate()!=selection_rate) return false;
                                     const double started=now_ms();
+                                    // r41 Step 2 (Candidates B+D, opt-in --vk-late-apex deferred):
+                                    // Early NPU kickoff already fired in vk->present(); wait boundedly on
+                                    // pipe.ready_event ONLY inside predicted GPU queue & cadence slack.
+                                    const auto la_mode = static_cast<hexen::late_apex::Mode>(
+                                        st.vk_late_apex_mode.load(std::memory_order_relaxed));
+                                    bool la_waited = false;
+                                    double la_wait_ms = 0.0;
+                                    const uint64_t la_prev_disp_seq = pipe.disp_seq;
+                                    if (la_mode == hexen::late_apex::Mode::Deferred && pipe.ready_event) {
+                                        hexen::late_apex::PolicyInputs pin{};
+                                        pin.now_ms = started;
+                                        pin.capture_ms = t_frame0;
+                                        pin.npu_busy = pipe.npu_busy_atomic.load(std::memory_order_acquire);
+                                        pin.npu_start_ms = pipe.npu_start_ms_atomic.load(std::memory_order_acquire);
+                                        pin.npu_ema_ms = pipe.npu_ema_ms_atomic.load(std::memory_order_acquire);
+                                        pin.queue_wait_ms = vk->last_draw_queue_wait_ms();
+                                        pin.cadence_ms = gpu->cadence.interval;
+                                        pin.current_corr_age_ms = (pipe.disp_capture_ms > 0.0 && t_frame0 >= pipe.disp_capture_ms)
+                                            ? (t_frame0 - pipe.disp_capture_ms) : 999.0;
+                                        const auto dec = vk_late_apex_policy.decide(pin);
+                                        if (dec.wait_budget_ms >= 0.5) {
+                                            bool already_own = false;
+                                            {
+                                                std::lock_guard<std::mutex> lk(pipe.mu);
+                                                if (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
+                                                    pipe.ready_effect->capture_ms >= t_frame0 - 2.0) {
+                                                    already_own = true;
+                                                } else {
+                                                    ResetEvent(pipe.ready_event);
+                                                }
+                                            }
+                                            if (!already_own) {
+                                                const double tw0 = now_ms();
+                                                const DWORD wait_dw = DWORD(std::max<int>(1, int(std::ceil(dec.wait_budget_ms))));
+                                                WaitForSingleObject(pipe.ready_event, wait_dw);
+                                                la_wait_ms = std::max(0.0, now_ms() - tw0);
+                                                la_waited = true;
+                                            }
+                                        }
+                                    }
                                     select_hybrid(true);
+                                    if (la_waited) {
+                                        const bool got_fresher = (pipe.disp_seq > la_prev_disp_seq);
+                                        const bool caught_own = got_fresher && (pipe.disp_capture_ms >= t_frame0 - 2.0);
+                                        vk_late_apex_policy.observe_outcome(got_fresher, caught_own, la_wait_ms, now_ms());
+                                    }
+                                    if (sess_enabled) {
+                                        sess_tel.vk_late_apex_policy_stats = vk_late_apex_policy.stats();
+                                    }
                                     finish_hybrid(nullptr);
                                     if (sess_enabled && sess_tel.late_apex_shadow.enabled()) {
                                         const float wn = (st.hdr_white_nits_override > 0.0f)
@@ -26362,6 +26464,8 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_hide_present_wait = false;
     hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
     hexen::vk_contention::DrawPaceMode vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
+    hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Off;
+    double vk_late_apex_budget_ms = 22.0;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
     int vk_tier2_gate = 0;
     bool vk_no_npu = false;
@@ -26825,6 +26929,21 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-draw-pace off|fence|late_depth1|both");
             }
             else if (arg == L"--no-vk-draw-pace") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
+            else if (arg == L"--vk-late-apex" || arg.rfind(L"--vk-late-apex=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-late-apex" ? need() : std::wstring(arg.substr(15))));
+                if (v == "off") vk_late_apex_mode = hexen::late_apex::Mode::Off;
+                else if (v == "shadow") { vk_late_apex_mode = hexen::late_apex::Mode::Shadow; late_apex_shadow = true; }
+                else if (v == "deferred") { vk_late_apex_mode = hexen::late_apex::Mode::Deferred; late_apex_shadow = true; }
+                else throw std::runtime_error("Expected --vk-late-apex off|shadow|deferred");
+            }
+            else if (arg == L"--no-vk-late-apex") vk_late_apex_mode = hexen::late_apex::Mode::Off;
+            else if (arg == L"--vk-late-apex-budget-ms" || arg.rfind(L"--vk-late-apex-budget-ms=", 0) == 0) {
+                const double bms = std::stod(utf8_from_wide(
+                    arg == L"--vk-late-apex-budget-ms" ? need() : std::wstring(arg.substr(25))));
+                if (!(bms >= 0.0 && bms <= 35.0)) throw std::runtime_error("Expected --vk-late-apex-budget-ms 0..35");
+                vk_late_apex_budget_ms = bms;
+            }
             else if (arg == L"--vk-pace-before-wait-bonus" || arg.rfind(L"--vk-pace-before-wait-bonus=", 0) == 0) {
                 const int bms = std::stoi(arg == L"--vk-pace-before-wait-bonus" ? need() : std::wstring(arg.substr(28)));
                 if (bms < 0 || bms > 10) throw std::runtime_error("Expected --vk-pace-before-wait-bonus 0..10");
@@ -27976,6 +28095,8 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_hide_present_wait.store(vk_hide_present_wait);
         st.vk_pace_before_capture_mode.store(int(vk_pace_before_capture_mode));
         st.vk_draw_pace_mode.store(int(vk_draw_pace_mode));
+    st.vk_late_apex_mode.store(int(vk_late_apex_mode));
+    st.vk_late_apex_budget_ms.store(vk_late_apex_budget_ms);
         st.vk_pace_before_wait_bonus_ms.store(vk_pace_before_wait_bonus_ms);
         st.vk_tier2_gate.store(vk_tier2_gate);
         st.vk_no_npu.store(vk_no_npu);

@@ -472,8 +472,8 @@ struct ApexRenderer final : AsyncVk {
         ImageObj compactImg;     // Pure Vulkan compact proxy (always UBWC / GMEM tile-eligible!)
         ImageObj compactHostImg; // Dedicated host-upload target only when DX12 input producer is active
         ImageObj flowImg;        // Always GMEM tile heap when tile_memory_heap active!
-        ImageObj guideImg;   // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
-        ImageObj editImg;    // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
+        int activeCorrSlot = 0;  // Index into 4-slot immutable corrRingImgs[4]
+        bool pendingStageUpload = false;
         BufferObj umaProxy;  // Host-cached UMA or VK_EXT_external_memory_host zero-copy ION proxy output!
         BufferObj gridStage; // Fallback staging buffer only if host_image_copy unavailable
         BufferObj flowReadback; // r37 Step 1: flowImg readback buffer (allocated ONLY when cfg.eval_flow_readback)
@@ -512,6 +512,37 @@ struct ApexRenderer final : AsyncVk {
         double uploadCpuMs = 0.0;
         double submitCpuMs = 0.0;
     } slots[3];
+
+    // r41 Step 2 (Candidate A): 4-slot versioned immutable correction resource ring decoupled from
+    // the 3 draw slots. Eliminates redundant per-draw-slot vkCopyMemoryToImage uploads and enforces
+    // strict GPU reader fence retirement before any slot overwrite.
+    struct CorrImgPair {
+        ImageObj guideImg;
+        ImageObj editImg;
+    };
+    CorrImgPair corrRingImgs[4]{};
+    hexen::late_apex::CorrectionRing<4> corrRing;
+    int lastResidentGuideSlot = 0;
+    uint64_t fillSubmitSeq = 0;
+    uint64_t completedDrawSeq = 0;
+
+    uint64_t refreshCompletedDrawSeq() {
+        if (!dev) return completedDrawSeq;
+        uint64_t minInFlight = UINT64_MAX;
+        for (int i = 0; i < 3; ++i) {
+            if (slots[i].drawSubmitSeq > 0 && slots[i].drawFence &&
+                vkGetFenceStatus(dev, slots[i].drawFence) != VK_SUCCESS) {
+                minInFlight = std::min(minInFlight, slots[i].drawSubmitSeq);
+            }
+        }
+        if (fillSubmitSeq > 0 && fillFence &&
+            vkGetFenceStatus(dev, fillFence) != VK_SUCCESS) {
+            minInFlight = std::min(minInFlight, fillSubmitSeq);
+        }
+        const uint64_t done = (minInFlight == UINT64_MAX) ? drawSubmitCounter : (minInFlight - 1u);
+        if (done > completedDrawSeq) completedDrawSeq = done;
+        return completedDrawSeq;
+    }
 
     int curSlot = 0;
     int pendingDrawSlot = -1;
@@ -1796,8 +1827,9 @@ struct ApexRenderer final : AsyncVk {
             vkCmdPipelineBarrier2(cmd, &hdep);
         }
 
-        // If host_image_copy is not active, copy staged guide/edit into tiled images (edit-only when resident guide!)
-        if (!(caps.host_image_copy && cfg.use_host_image_copy) && pendingEdit && pendingVersion != s.uploadedVersion) {
+        // If host_image_copy is not active, copy staged guide/edit into the acquired immutable corrRing slot.
+        auto& activeCorr = corrRingImgs[std::clamp(s.activeCorrSlot, 0, 3)];
+        if (!(caps.host_image_copy && cfg.use_host_image_copy) && pendingEdit && s.pendingStageUpload) {
             const bool copyGuide = (pendingGuide != nullptr);
             if (copyGuide) std::memcpy(s.gridStage.mapped, pendingGuide, gridBytes);
             std::memcpy(static_cast<uint8_t*>(s.gridStage.mapped) + gridBytes, pendingEdit, gridBytes);
@@ -1815,8 +1847,8 @@ struct ApexRenderer final : AsyncVk {
                 gimg.initialized = true;
                 ++tbc;
             };
-            if (copyGuide) pushInit(s.guideImg);
-            pushInit(s.editImg);
+            if (copyGuide) pushInit(activeCorr.guideImg);
+            pushInit(activeCorr.editImg);
             VkDependencyInfo tdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             tdep.imageMemoryBarrierCount = tbc; tdep.pImageMemoryBarriers = tb;
             vkCmdPipelineBarrier2(cmd, &tdep);
@@ -1824,10 +1856,10 @@ struct ApexRenderer final : AsyncVk {
             reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             reg.imageExtent = {grid2W, grid2H, 1};
             if (copyGuide) {
-                vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.guideImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+                vkCmdCopyBufferToImage(cmd, s.gridStage.buf, activeCorr.guideImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
             }
             reg.bufferOffset = gridBytes;
-            vkCmdCopyBufferToImage(cmd, s.gridStage.buf, s.editImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+            vkCmdCopyBufferToImage(cmd, s.gridStage.buf, activeCorr.editImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
             VkMemoryBarrier2 postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             postCopy.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
             postCopy.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -1836,6 +1868,7 @@ struct ApexRenderer final : AsyncVk {
             VkDependencyInfo pdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             pdep.memoryBarrierCount = 1; pdep.pMemoryBarriers = &postCopy;
             vkCmdPipelineBarrier2(cmd, &pdep);
+            s.pendingStageUpload = false;
             s.uploadedVersion = pendingVersion;
         }
         // Ensure any bound sampled image that was skipped (e.g. resident-guide Sync or passthrough) is in GENERAL layout.
@@ -1855,8 +1888,8 @@ struct ApexRenderer final : AsyncVk {
                 im.initialized = true;
                 ++ibc;
             };
-            ensureGen(s.guideImg);
-            ensureGen(s.editImg);
+            ensureGen(activeCorr.guideImg);
+            ensureGen(activeCorr.editImg);
             if (!s.hasFlowTs) ensureGen(s.flowImg);
             if (ibc > 0) {
                 VkDependencyInfo idep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -1907,7 +1940,7 @@ struct ApexRenderer final : AsyncVk {
 
             VkImageView activeCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
             VkDescriptorImageInfo cmpInfo{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo guiInfo{VK_NULL_HANDLE, activeCorr.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo flwInfo{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo stInfo{flowStatsBuf.buf, 0, 16};
             const bool useGpuCatchup = flowCatchupRunning() && flowCatchupPipe != VK_NULL_HANDLE &&
@@ -2094,8 +2127,8 @@ struct ApexRenderer final : AsyncVk {
         vkCmdSetScissor(cmd, 0, 1, &scissor);
 
         VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dGui{VK_NULL_HANDLE, activeCorr.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, activeCorr.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkImageView activeCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -3211,11 +3244,6 @@ struct ApexRenderer final : AsyncVk {
             compactInTileMem = compactInTileMem || s.compactImg.inTileHeap;
             flowInTileMem = flowInTileMem || s.flowImg.inTileHeap;
 
-            // Keep host-copied guide/edit grids uncompressed (allowUbwc=false) when VK_KHR_host_image_copy
-            // writes directly from CPU so Adreno texture cache & UBWC metadata stay 100% coherent!
-            const bool gridUbwc = !(caps.host_image_copy && cfg.use_host_image_copy);
-            s.guideImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, gridUbwc);
-            s.editImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, gridUbwc);
             if (cfg.use_external_host_proxy && caps.external_memory_host && pGetMemoryHostPointerProperties) {
                 s.umaProxy = makeExternalHostBuffer(umaBytes, umaUsage);
             } else {
@@ -3245,6 +3273,17 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkCreateFence(dev, &fci, nullptr, &s.drawFence), "vkCreateFence(slot)");
             VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             vk_check(vkCreateSemaphore(dev, &smci, nullptr, &s.imageAvail), "vkCreateSemaphore(avail)");
+        }
+        // Create 4-slot immutable correction resource ring (guide + edit RGBA16F pairs).
+        // Keep uncompressed (allowUbwc=false) when host_image_copy writes directly from CPU.
+        {
+            const bool gridUbwc = !(caps.host_image_copy && cfg.use_host_image_copy);
+            for (int ci = 0; ci < 4; ++ci) {
+                corrRingImgs[ci].guideImg = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, gridUbwc);
+                corrRingImgs[ci].editImg  = makeImage(grid2W, grid2H, VK_FORMAT_R16G16B16A16_SFLOAT, gridUsage, false, nullptr, gridUbwc);
+            }
+            corrRing.reset();
+            lastResidentGuideSlot = 0;
         }
 
         flowStatsBuf = makeBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false);
@@ -3355,14 +3394,17 @@ struct ApexRenderer final : AsyncVk {
                 destroyImage(s.compactImg);
                 destroyImage(s.compactHostImg);
                 destroyImage(s.flowImg);
-                destroyImage(s.guideImg);
-                destroyImage(s.editImg);
                 destroyBuffer(s.umaProxy);
                 destroyBuffer(s.gridStage);
                 destroyBuffer(s.flowReadback);
                 if (s.drawFence) vkDestroyFence(dev, s.drawFence, nullptr);
                 if (s.imageAvail) vkDestroySemaphore(dev, s.imageAvail, nullptr);
             }
+            for (auto& ci : corrRingImgs) {
+                destroyImage(ci.guideImg);
+                destroyImage(ci.editImg);
+            }
+            corrRing.reset();
             for (auto& si : swapImages) {
                 if (si.view) vkDestroyImageView(dev, si.view, nullptr);
                 if (si.renderFinished) vkDestroySemaphore(dev, si.renderFinished, nullptr);
@@ -4770,14 +4812,74 @@ struct ApexRenderer final : AsyncVk {
             }
             s.uploadCpuMs += nowMs() - tu0;
         }
-        if (caps.host_image_copy && cfg.use_host_image_copy && pendingEdit && pendingVersion != s.uploadedVersion) {
-            const double tu0 = nowMs();
-            if (pendingGuide) uploadGridHost(s.guideImg, pendingGuide);
-            uploadGridHost(s.editImg, pendingEdit);
-            s.uploadCpuMs += nowMs() - tu0;
-            s.uploadedVersion = pendingVersion;
-            hostGridsUpdated = true;
-            if (direct) { ++direct->gridWrites; direct->hostCopyMs += s.uploadCpuMs; }
+        // r41 Step 2 (Candidate A): Bind or upload correction via 4-slot immutable CorrectionRing!
+        // Reuses already-resident versions across draw slots with ZERO redundant uploads, and
+        // strictly verifies GPU reader fence retirement before overwriting any ring slot.
+        const uint64_t nextDrawSeq = drawSubmitCounter + 1u;
+        s.pendingStageUpload = false;
+        if (pendingEdit && pendingVersion > 0) {
+            const uint64_t uploadBytes = uint64_t(gridBytes) * (pendingGuide ? 2ull : 1ull);
+            const uint64_t doneSeq = refreshCompletedDrawSeq();
+            int targetCorrSlot = -1;
+            bool alreadyResident = false;
+            if (pendingGuide == nullptr) {
+                // Resident-guide Sync update: reuse the slot holding the resident guide image.
+                targetCorrSlot = std::clamp(lastResidentGuideSlot, 0, 3);
+                alreadyResident = (corrRing.find_resident(pendingVersion) == targetCorrSlot);
+                if (!alreadyResident && corrRing.slot_state(size_t(targetCorrSlot)).last_reader_draw_seq > doneSeq) {
+                    for (int i = 0; i < 3; ++i) {
+                        if (slots[i].drawFence && slots[i].drawSubmitSeq >= corrRing.slot_state(size_t(targetCorrSlot)).last_reader_draw_seq) {
+                            vkWaitForFences(dev, 1, &slots[i].drawFence, VK_TRUE, 500000000ull);
+                        }
+                    }
+                    refreshCompletedDrawSeq();
+                }
+            } else {
+                targetCorrSlot = corrRing.acquire_write_slot(pendingVersion, doneSeq, uploadBytes, alreadyResident);
+                if (targetCorrSlot < 0) {
+                    uint64_t oldestSeq = UINT64_MAX;
+                    VkFence oldestFence = VK_NULL_HANDLE;
+                    for (int i = 0; i < 3; ++i) {
+                        if (slots[i].drawFence && slots[i].drawSubmitSeq > doneSeq && slots[i].drawSubmitSeq < oldestSeq) {
+                            oldestSeq = slots[i].drawSubmitSeq;
+                            oldestFence = slots[i].drawFence;
+                        }
+                    }
+                    if (oldestFence) vkWaitForFences(dev, 1, &oldestFence, VK_TRUE, 500000000ull);
+                    const uint64_t doneSeq2 = refreshCompletedDrawSeq();
+                    targetCorrSlot = corrRing.acquire_write_slot(pendingVersion, doneSeq2, uploadBytes, alreadyResident);
+                    if (targetCorrSlot < 0) targetCorrSlot = 0;
+                }
+            }
+            s.activeCorrSlot = targetCorrSlot;
+            if (alreadyResident) {
+                if (direct) ++direct->gridReuse;
+            } else {
+                auto& dstCorr = corrRingImgs[targetCorrSlot];
+                hexen::late_apex::CorrSlotMeta cmeta{};
+                cmeta.corr_gen = pendingVersion;
+                cmeta.source_capture_ms = armedDrawMeta.selected_corr_source_ms;
+                cmeta.out_gidx = armedDrawMeta.out_gidx;
+                cmeta.history_gen = armedDrawMeta.history_gen;
+                cmeta.fovea_hash = armedDrawMeta.fovea_hash;
+                cmeta.has_guide = (pendingGuide != nullptr) || corrRing.slot_state(size_t(targetCorrSlot)).meta.has_guide;
+                if (caps.host_image_copy && cfg.use_host_image_copy) {
+                    const double tu0 = nowMs();
+                    if (pendingGuide) uploadGridHost(dstCorr.guideImg, pendingGuide);
+                    uploadGridHost(dstCorr.editImg, pendingEdit);
+                    s.uploadCpuMs += nowMs() - tu0;
+                    s.uploadedVersion = pendingVersion;
+                    hostGridsUpdated = true;
+                    if (direct) { ++direct->gridWrites; direct->hostCopyMs += s.uploadCpuMs; }
+                } else {
+                    s.pendingStageUpload = true;
+                }
+                corrRing.commit_upload(targetCorrSlot, cmeta, uploadBytes);
+                if (pendingGuide) lastResidentGuideSlot = targetCorrSlot;
+            }
+            corrRing.pin_slot(targetCorrSlot, nextDrawSeq);
+        } else {
+            corrRing.pin_slot(std::clamp(s.activeCorrSlot, 0, 3), nextDrawSeq);
         }
 
         const double ts0 = nowMs();
@@ -5401,8 +5503,9 @@ struct ApexRenderer final : AsyncVk {
                 im.initialized = true;
                 ++ibc;
             };
-            ensureGen(s.guideImg, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            ensureGen(s.editImg, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            auto& fillCorr = corrRingImgs[std::clamp(s.activeCorrSlot, 0, 3)];
+            ensureGen(fillCorr.guideImg, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            ensureGen(fillCorr.editImg, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             ensureGen(s.flowImg, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             if (ibc > 0) {
                 VkDependencyInfo idep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -5444,9 +5547,10 @@ struct ApexRenderer final : AsyncVk {
         vkCmdSetViewport(fillCmd, 0, 1, &vp);
         vkCmdSetScissor(fillCmd, 0, 1, &scissor);
 
+        auto& fillCorrBind = corrRingImgs[std::clamp(s.activeCorrSlot, 0, 3)];
         VkDescriptorImageInfo dSrc{VK_NULL_HANDLE, s.activeSrcView ? s.activeSrcView : s.srcImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo dGui{VK_NULL_HANDLE, s.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, s.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dGui{VK_NULL_HANDLE, fillCorrBind.guideImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dEdt{VK_NULL_HANDLE, fillCorrBind.editImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkImageView activeCmpView = (s.drawUsesDx12Compact && s.compactHostImg.view) ? s.compactHostImg.view : s.compactImg.view;
         VkDescriptorImageInfo dCmp{VK_NULL_HANDLE, activeCmpView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo dFlw{VK_NULL_HANDLE, s.flowImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -5527,6 +5631,8 @@ struct ApexRenderer final : AsyncVk {
         sub.waitSemaphoreInfoCount = 1; sub.pWaitSemaphoreInfos = &waitInfo;
         sub.commandBufferInfoCount = 1; sub.pCommandBufferInfos = &cbs;
         sub.signalSemaphoreInfoCount = 1; sub.pSignalSemaphoreInfos = &sigInfo;
+        fillSubmitSeq = ++drawSubmitCounter;
+        corrRing.pin_slot(std::clamp(s.activeCorrSlot, 0, 3), fillSubmitSeq);
         vk_check(vkQueueSubmit2(gfxQueue, 1, &sub, fillFence), "vkQueueSubmit2(fill)");
         fillSlot = curSlot;
         lastVerifyWasFill = true;
@@ -5592,6 +5698,7 @@ struct ApexRenderer final : AsyncVk {
     std::string late_apex_caps_summary() const override { return lateApexCapsSummary; }
     void set_late_apex_shadow(hexen::late_apex::ShadowTracker* tracker) override { lateApexShadow = tracker; }
     void set_next_draw_meta(const hexen::late_apex::DrawMetaTag& meta) override { armedDrawMeta = meta; }
+    hexen::late_apex::RingLedger corr_ring_ledger() const override { return corrRing.ledger(); }
     bool draw_timing_calibrated() const override {
         return drawClock.valid();
     }

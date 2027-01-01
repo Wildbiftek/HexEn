@@ -546,6 +546,13 @@ def extract_session_metrics(
         "late_apex_recov_age_p50_ms": (_r(float(sess["late_apex_shadow"]["recoverable_feasible_p50_hit_ms"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_newer_feasible", 0) > 0 else None),
         "late_apex_unused_inf_pct": (_r(float(sess["late_apex_shadow"]["unused_inference_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("corrections_published", 0) > 0 else None),
         "late_apex_recon_preempted_pct": (_r(float(sess["late_apex_shadow"]["recon_preempted_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_gpu_ts", 0) > 0 else None),
+        "vk_late_apex_mode": (sess["vk_late_apex"].get("mode") if isinstance(sess.get("vk_late_apex"), dict) else None),
+        "vk_late_apex_hits": (int(sess["vk_late_apex"].get("wait_hits") or 0) if isinstance(sess.get("vk_late_apex"), dict) and sess["vk_late_apex"].get("mode") == "deferred" else None),
+        "vk_late_apex_own_catches": (int(sess["vk_late_apex"].get("own_frame_catches") or 0) if isinstance(sess.get("vk_late_apex"), dict) and sess["vk_late_apex"].get("mode") == "deferred" else None),
+        "vk_late_apex_hit_rate_pct": (_r(float(sess["vk_late_apex"]["hit_rate_pct"]), 1) if isinstance(sess.get("vk_late_apex"), dict) and sess["vk_late_apex"].get("mode") == "deferred" and sess["vk_late_apex"].get("wait_attempts", 0) > 0 else None),
+        "vk_corr_ring_uploads": (int(sess["vk_corr_ring"].get("uploads_performed") or 0) if isinstance(sess.get("vk_corr_ring"), dict) else None),
+        "vk_corr_ring_reused": (int(sess["vk_corr_ring"].get("uploads_reused") or 0) if isinstance(sess.get("vk_corr_ring"), dict) else None),
+        "vk_corr_ring_saved_mb": (_r(float(sess["vk_corr_ring"].get("bytes_saved_by_reuse") or 0) / (1024.0 * 1024.0), 1) if isinstance(sess.get("vk_corr_ring"), dict) else None),
         "effective_queue_depth": (
             (2 if vk_actual_present_mode == "fifo_wait2" else (1 if vk_actual_present_mode == "fifo_wait1" else (0 if vk_actual_present_mode in ("fifo", "fifo_latest") else None)))
             if presentation == "vulkan"
@@ -1166,6 +1173,48 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
                  ["--no-dx12-inline-gpu-step", "--dx12-early-pickup"], False),
                 ("r38_n1o_n1_early", "async", "dx12", "1x_640",
                  ["--dx12-inline-gpu-step", "--dx12-early-pickup"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r41_shadow" in want or "r41_all" in want:
+        plan.append((
+            "r41_shadow_640",
+            f"r41 Step 1 Read-Only Late-Apex Shadow & Preemption Forensics (1x_640, {n_blocks} blocks): Vulkan vs DX12 Overlap",
+            mirrored_schedule([
+                ("r41_sh_vk", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"], False),
+                ("r41_sh_dx12", "async", "dx12", "1x_640", ["--late-apex-shadow", "--dx12-draw-timers"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r41_late_apex" in want or "r41_all" in want:
+        plan.append((
+            "r41_late_apex_640",
+            f"r41 Step 3 Late Apex Uniform 1x_640 (scorer OFF, {n_blocks} blocks): vk_shadow (off) vs vk_deferred vs dx12_overlap",
+            mirrored_schedule([
+                ("r41_vk_off", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"], False),
+                ("r41_vk_def", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred"], False),
+                ("r41_dx12", "async", "dx12", "1x_640", ["--late-apex-shadow", "--dx12-draw-timers"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r41_late_apex_fov" in want or "r41_all" in want:
+        plan.append((
+            "r41_late_apex_fov512",
+            f"r41 Step 3 Late Apex 1x Foveated 1x_512 (scorer OFF, {n_blocks} blocks): vk_shadow (off) vs vk_deferred vs dx12_fov",
+            mirrored_schedule([
+                ("r41_fov_vk_off", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "shadow"], True),
+                ("r41_fov_vk_def", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred"], True),
+                ("r41_fov_dx12", "async", "dx12", "1x_640", ["--foveate", "step", "--late-apex-shadow", "--dx12-draw-timers"], True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r41_late_apex_mme" in want or "r41_all" in want:
+        plan.append((
+            "r41_late_apex_mme640",
+            f"r41 Step 3 Late Apex Picture Gate (var_speed, scorer ON, {n_blocks} blocks): vk_off vs vk_deferred",
+            mirrored_schedule([
+                ("r41_mme_vk_off", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"] + r38_mme, False),
+                ("r41_mme_vk_def", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred"] + r38_mme, False),
             ], blocks=n_blocks),
         ))
 
@@ -2043,6 +2092,28 @@ def print_phase_summary(phase_id: str, desc: str, phase_rows: list[dict]) -> dic
             vd50 = statistics.median(r["vk_stage_draw_p50_ms"] for r in vk_stg_rows)
             vd95 = statistics.median(r["vk_stage_draw_p95_ms"] for r in vk_stg_rows)
             extras.append(f"VK_DRAW draw={vd50:.2f}/{vd95:.2f}ms recon={vr50:.2f}/{vr95:.2f}ms >10ms={vro10:.2f}%")
+        la_rows = [r for r in by_group[g] if r.get("late_apex_hit_feasible_pct") is not None]
+        if la_rows:
+            ho = statistics.median(r["late_apex_hit_oracle_pct"] for r in la_rows)
+            hf = statistics.median(r["late_apex_hit_feasible_pct"] for r in la_rows)
+            ow = statistics.median(r["late_apex_own_frame_pct"] for r in la_rows)
+            pr = statistics.median(r["late_apex_recon_preempted_pct"] for r in la_rows)
+            un_vals = [r["late_apex_unused_inf_pct"] for r in la_rows if r.get("late_apex_unused_inf_pct") is not None]
+            un = statistics.median(un_vals) if un_vals else 0.0
+            extras.append(f"LATE_APEX_SHADOW hit(orc/feas)={ho:.1f}/{hf:.1f}% own={ow:.1f}% unused={un:.1f}% preempt={pr:.1f}%")
+        ld_rows = [r for r in by_group[g] if r.get("vk_late_apex_mode") == "deferred"]
+        if ld_rows:
+            lh = statistics.median(r["vk_late_apex_hits"] for r in ld_rows if r.get("vk_late_apex_hits") is not None)
+            lo = statistics.median(r["vk_late_apex_own_catches"] for r in ld_rows if r.get("vk_late_apex_own_catches") is not None)
+            lr_vals = [r["vk_late_apex_hit_rate_pct"] for r in ld_rows if r.get("vk_late_apex_hit_rate_pct") is not None]
+            lr = statistics.median(lr_vals) if lr_vals else 0.0
+            extras.append(f"VK_LATE_APEX_DEF hits={lh:.0f} ({lr:.1f}%) own={lo:.0f}")
+        cr_rows = [r for r in by_group[g] if r.get("vk_corr_ring_uploads") is not None]
+        if cr_rows:
+            cu = statistics.median(r["vk_corr_ring_uploads"] for r in cr_rows)
+            cr = statistics.median(r["vk_corr_ring_reused"] for r in cr_rows)
+            cs = statistics.median(r["vk_corr_ring_saved_mb"] for r in cr_rows)
+            extras.append(f"CORR_RING up={cu:.0f} reuse={cr:.0f} saved={cs:.1f}MiB")
         ssb_rows = [r["sync_stage_breakdown"] for r in by_group[g] if isinstance(r.get("sync_stage_breakdown"), dict)]
         if ssb_rows:
             def _smed(k: str, pct: str) -> float:
@@ -2131,6 +2202,7 @@ def main() -> int:
                              "r38_final", "r38_step7a_motion", "r38_step7b_orbit", "r38_step7c_still", "r38_step7d_sync",
                              "r38_dx12_catchup", "r38_dx12_motion", "r38_dx12_orbit", "r38_dx12_sync",
                              "r38_dx12_node1", "r38_dx12_n1_motion", "r38_dx12_n1_orbit",
+                             "r41_all", "r41_shadow", "r41_late_apex", "r41_late_apex_fov", "r41_late_apex_mme",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
