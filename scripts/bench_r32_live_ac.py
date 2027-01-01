@@ -539,6 +539,13 @@ def extract_session_metrics(
         "vk_dx12_adaptive_wait_svc_p95_ms": (_r(float(sess["vk_dx12_input"]["adaptive_wait_svc_p95_ms"]), 2) if isinstance(sess.get("vk_dx12_input"), dict) and sess["vk_dx12_input"].get("adaptive_wait_svc_p95_ms") is not None else None),
         "vk_flow_8x8": (bool((sess.get("vk_flow_catchup") or {}).get("vk_flow_8x8")) if isinstance(sess.get("vk_flow_catchup"), dict) and "vk_flow_8x8" in sess["vk_flow_catchup"] else None),
         "dx12_flow_8x8": (bool(sess["dx12_flow_8x8"]) if "dx12_flow_8x8" in sess else None),
+        "vk_late_apex_caps": (sess.get("vk_late_apex_caps") if isinstance(sess.get("vk_late_apex_caps"), str) else None),
+        "late_apex_hit_oracle_pct": (_r(float(sess["late_apex_shadow"]["hit_rate_oracle_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_gpu_ts", 0) > 0 else None),
+        "late_apex_hit_feasible_pct": (_r(float(sess["late_apex_shadow"]["hit_rate_feasible_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_gpu_ts", 0) > 0 else None),
+        "late_apex_own_frame_pct": (_r(float(sess["late_apex_shadow"]["own_frame_hit_feasible_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_gpu_ts", 0) > 0 else None),
+        "late_apex_recov_age_p50_ms": (_r(float(sess["late_apex_shadow"]["recoverable_feasible_p50_hit_ms"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_newer_feasible", 0) > 0 else None),
+        "late_apex_unused_inf_pct": (_r(float(sess["late_apex_shadow"]["unused_inference_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("corrections_published", 0) > 0 else None),
+        "late_apex_recon_preempted_pct": (_r(float(sess["late_apex_shadow"]["recon_preempted_pct"]), 2) if isinstance(sess.get("late_apex_shadow"), dict) and sess["late_apex_shadow"].get("enabled") and sess["late_apex_shadow"].get("draws_with_gpu_ts", 0) > 0 else None),
         "effective_queue_depth": (
             (2 if vk_actual_present_mode == "fifo_wait2" else (1 if vk_actual_present_mode == "fifo_wait1" else (0 if vk_actual_present_mode in ("fifo", "fifo_latest") else None)))
             if presentation == "vulkan"

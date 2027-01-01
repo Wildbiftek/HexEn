@@ -811,6 +811,8 @@ def main() -> int:
                     help="Use continuous per-cell area box filtering for foveated grids on DX12 (default: on; --no-dx12-foveate-area to opt out).")
     ap.add_argument("--dx12-draw-timers", action=argparse.BooleanOptionalAction, default=None,
                     help="Off-by-default DX12 GPU draw timers: submit-to-start, GPU start-to-end, share >10ms (default: off).")
+    ap.add_argument("--late-apex-shadow", action=argparse.BooleanOptionalAction, default=None,
+                    help="r41 Step 1: Read-only late-selection shadow telemetry & long-draw preemption forensics (default: off).")
     ap.add_argument("--dx12-inline-gpu-step", action=argparse.BooleanOptionalAction, default=None,
                     help="Node-1 async compute HLSL 3-level SAD short-step + catch-up on DX12 Overlap (default: on; --no-dx12-inline-gpu-step to opt out).")
     ap.add_argument("--dx12-early-pickup", action=argparse.BooleanOptionalAction, default=None,
@@ -1353,6 +1355,8 @@ def main() -> int:
         cmd.append("--dx12-foveate-area" if args.dx12_foveate_area else "--no-dx12-foveate-area")
     if args.dx12_draw_timers is not None:
         cmd.append("--dx12-draw-timers" if args.dx12_draw_timers else "--no-dx12-draw-timers")
+    if args.late_apex_shadow is not None:
+        cmd.append("--late-apex-shadow" if args.late_apex_shadow else "--no-late-apex-shadow")
     if args.dx12_inline_gpu_step is not None:
         cmd.append("--dx12-inline-gpu-step" if args.dx12_inline_gpu_step else "--no-dx12-inline-gpu-step")
     if args.dx12_early_pickup is not None:

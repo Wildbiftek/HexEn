@@ -44,6 +44,7 @@
 #include "vk_recovery.hpp"
 #include "npu_recovery.hpp"
 #include "motion_match_eval.hpp"
+#include "late_apex_telemetry.hpp"
 #include "motion_clip.hpp"
 #include "partition_abort.hpp"
 #include "sync_cadence.hpp"
@@ -3609,7 +3610,7 @@ struct OverlayState {
     }
     std::atomic<double> ground_fresh_until{0};
     std::atomic<double> slip_eco_until{0};
-    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, dx12_early_pickup=true, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
+    bool dx12_uma_proxy=false, dx12_grid_ring=false, dx12_host_grid=false, dx12_host_grid_fallback=false, dx12_discard=false, dx12_compute_flow=true, dx12_render_pass=true, dx12_defer_join=false, dx12_area_proxy=false, dx12_foveate_area=true, dx12_wide_refine=false, dx12_draw_timers=false, dx12_early_pickup=true, late_apex_shadow=false, identity_align_skip=false, slack_eco=false, force_pass1_slipstream=false;
     double align_cap_ms=3.8;
     bool predictive=false, long_backoff=false, all_slot_waits=false;
     bool capture_clock=false,proxy_prime=false,proxy_stage=false,thermal_fresh=true,refresh_lock=false;
@@ -5862,6 +5863,7 @@ struct AsyncTeacherRunner {
     std::condition_variable cv_out;
     HANDLE ready_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE align_timer=nullptr;
+    hexen::late_apex::ShadowTracker* late_apex_shadow = nullptr;
     hexen::coop::Alignment coop_clock;
     // Only the display thread waits here. Release mu while sleeping so the
     // worker can publish the actual result, including its CPU decode.
@@ -7433,6 +7435,21 @@ struct AsyncTeacherRunner {
                         ready_time=source_time;
                         if (source_time.source>0) ready_time.published=now_ms();
                         record_overlap_shadow_publish(local_capture_ms, ready_time.published > 0.0 ? ready_time.published : now_ms());
+                        if (late_apex_shadow && late_apex_shadow->enabled() && !repeat) {
+                            const float wn = (st.hdr_white_nits_override > 0.0f)
+                                ? st.hdr_white_nits_override
+                                : float(st.os_sdr_white_nits.load(std::memory_order_relaxed));
+                            const uint64_t fhash = hexen::late_apex::hash_fovea_exposure(
+                                eng.focus_plan.active(), output.grid_w(), output.grid_h(),
+                                eng.focus_plan.active() ? 0.6f : 1.0f,
+                                eng.focus_plan.active() ? 0.6f : 1.0f,
+                                wn, st.live_hdr_active.load(std::memory_order_relaxed), 7);
+                            late_apex_shadow->record_npu_completion({
+                                ready_seq, 0ull, local_capture_ms,
+                                ready_time.published > 0.0 ? ready_time.published : now_ms(),
+                                out_gidx, st.target_generation.load(std::memory_order_relaxed), fhash
+                            });
+                        }
                         if (st.refresh_lock && source_time.full_work)
                             phase.completed(pidx,ready_time.published-last_infer_start_ms);
                         last_front_ms = f_ms;
@@ -8194,6 +8211,8 @@ struct SessionTelemetry {
     double vk_dx12_adaptive_wait_svc_p95_ms = 0.0;
     std::string vk_actual_present_mode;
     std::string vk_queue_families;
+    std::string vk_late_apex_caps;
+    hexen::late_apex::ShadowTracker late_apex_shadow;
     AsyncVk::PresentPacingStats vk_present_pacing{};
     uint64_t vk_pace_before_newer_frame = 0;
     uint64_t vk_pace_before_same_frame = 0;
@@ -8518,6 +8537,8 @@ struct SessionTelemetry {
         last_join_real_ok_s = -1.0;
         vk_actual_present_mode.clear();
         vk_queue_families.clear();
+        vk_late_apex_caps.clear();
+        late_apex_shadow.reset(false);
         vk_present_pacing = {};
         vk_dx12_input_stats = {};
         vk_dx12_input_active = false;
@@ -9013,6 +9034,62 @@ struct SessionTelemetry {
             }()},
             {"vk_actual_present_mode", vk_actual_present_mode.empty() ? Json(nullptr) : Json(vk_actual_present_mode)},
             {"vk_queue_families", vk_queue_families.empty() ? Json(nullptr) : Json(vk_queue_families)},
+            {"vk_late_apex_caps", vk_late_apex_caps.empty() ? Json(nullptr) : Json(vk_late_apex_caps)},
+            {"late_apex_shadow", [&]() -> Json {
+                const auto la = late_apex_shadow.summarize();
+                if (!la.enabled) return Json{{"enabled", false}};
+                return Json{
+                    {"enabled", true},
+                    {"draws_total", la.draws_total},
+                    {"draws_with_gpu_ts", la.draws_with_gpu_ts},
+                    {"draws_with_newer_oracle", la.draws_with_newer_oracle},
+                    {"draws_with_newer_feasible", la.draws_with_newer_feasible},
+                    {"draws_with_own_frame_oracle", la.draws_with_own_frame_oracle},
+                    {"draws_with_own_frame_feasible", la.draws_with_own_frame_feasible},
+                    {"rejected_incompatible_count", la.rejected_incompatible_count},
+                    {"rejected_future_frame_count", la.rejected_future_frame_count},
+                    {"hit_rate_oracle_pct", la.hit_rate_oracle_pct},
+                    {"hit_rate_feasible_pct", la.hit_rate_feasible_pct},
+                    {"own_frame_hit_oracle_pct", la.own_frame_hit_oracle_pct},
+                    {"own_frame_hit_feasible_pct", la.own_frame_hit_feasible_pct},
+                    {"base_age_p50_ms", la.base_age_p50_ms},
+                    {"base_age_p95_ms", la.base_age_p95_ms},
+                    {"oracle_age_p50_ms", la.oracle_age_p50_ms},
+                    {"oracle_age_p95_ms", la.oracle_age_p95_ms},
+                    {"feasible_age_p50_ms", la.feasible_age_p50_ms},
+                    {"feasible_age_p95_ms", la.feasible_age_p95_ms},
+                    {"recoverable_oracle_mean_all_ms", la.recoverable_oracle_mean_all_ms},
+                    {"recoverable_oracle_p50_hit_ms", la.recoverable_oracle_p50_hit_ms},
+                    {"recoverable_oracle_p95_hit_ms", la.recoverable_oracle_p95_hit_ms},
+                    {"recoverable_feasible_mean_all_ms", la.recoverable_feasible_mean_all_ms},
+                    {"recoverable_feasible_p50_hit_ms", la.recoverable_feasible_p50_hit_ms},
+                    {"recoverable_feasible_p95_hit_ms", la.recoverable_feasible_p95_hit_ms},
+                    {"corrections_published", la.corrections_published},
+                    {"corrections_displayed", la.corrections_displayed},
+                    {"corrections_superseded_unused", la.corrections_superseded_unused},
+                    {"unused_inference_pct", la.unused_inference_pct},
+                    {"missed_first_draw_count", la.missed_first_draw_count},
+                    {"avoided_catchup_steps_oracle", la.avoided_catchup_steps_oracle},
+                    {"avoided_catchup_steps_feasible", la.avoided_catchup_steps_feasible},
+                    {"long_draws_over_10ms", la.long_draws_over_10ms},
+                    {"long_draw_pct", la.long_draw_pct},
+                    {"recon_preempted_count", la.recon_preempted_count},
+                    {"recon_preempted_pct", la.recon_preempted_pct},
+                    {"flow_stalled_count", la.flow_stalled_count},
+                    {"submit_to_gpu_p50_ms", la.submit_to_gpu_p50_ms},
+                    {"submit_to_gpu_p95_ms", la.submit_to_gpu_p95_ms},
+                    {"gpu_exec_p50_ms", la.gpu_exec_p50_ms},
+                    {"gpu_exec_p95_ms", la.gpu_exec_p95_ms},
+                    {"recon_p50_ms", la.recon_p50_ms},
+                    {"recon_p95_ms", la.recon_p95_ms},
+                    {"long_draw_recon_p50_ms", la.long_draw_recon_p50_ms},
+                    {"long_draw_recon_p95_ms", la.long_draw_recon_p95_ms},
+                    {"long_draw_queue_wait_p50_ms", la.long_draw_queue_wait_p50_ms},
+                    {"normal_draw_queue_wait_p50_ms", la.normal_draw_queue_wait_p50_ms},
+                    {"inter_submit_gap_p50_ms", la.inter_submit_gap_p50_ms},
+                    {"prev_end_to_gpu_start_p50_ms", la.prev_end_to_gpu_start_p50_ms},
+                };
+            }()},
             {"vk_present_pacing", {
                 {"using_fence_fallback", vk_present_pacing.using_fence_fallback},
                 {"wait_calls", vk_present_pacing.wait_calls},
@@ -10756,6 +10833,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         const bool sess_enabled = !st.session_log_path.empty();
         if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
         sess_tel.begin(sess_enabled);
+        sess_tel.late_apex_shadow.reset(sess_enabled && st.late_apex_shadow);
         sess_tel.lifecycle.reset(sess_enabled && st.trace_lifecycle, 0.0001);
         sess_tel.capabilities={{"profile",profile.name()},{"adreno_driver",gpu_driver},{"npu_driver",npu_driver},
             {"neon",bool(IsProcessorFeaturePresent(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE))},
@@ -10770,6 +10848,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
         // Kept outside the D3D11/Capture recovery loop so Hexagon V81 stays hot across display mode switches!
         AsyncTeacherRunner pipe;
+        pipe.late_apex_shadow = &sess_tel.late_apex_shadow;
         if (!st.test_synth_capture_active.load(std::memory_order_relaxed)) {
             pipe.alignment.pan_mode = pan::Mode::Guarded;
             pipe.alignment.continuous_fallback = !st.hybrid_check;
@@ -11142,6 +11221,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (pm && pm[0] != '\0') sess_tel.vk_actual_present_mode = pm;
                             const auto qfs = vk->queue_families_summary();
                             if (!qfs.empty()) sess_tel.vk_queue_families = qfs;
+                            const auto lac = vk->late_apex_caps_summary();
+                            if (!lac.empty()) sess_tel.vk_late_apex_caps = lac;
                         }
                         const auto dx_st = vk->dx12_input_stats();
                         if (dx_st.submits > 0 || dx_st.fallbacks > 0 || dx_st.timeouts > 0 ||
@@ -13714,7 +13795,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 r->router.steady_compute = st.dx12_early_pickup;
                                                 r->flow_step_guided = st.flow_step_guided.load(std::memory_order_relaxed);
                                                 if (use_inline_step) r->enable_inline_flow_steps();
-                                                if (st.dx12_draw_timers) r->enable_draw_timers();
+                                                if (st.dx12_draw_timers || sess_tel.late_apex_shadow.enabled()) {
+                                                    r->enable_draw_timers();
+                                                    if (r->draw_timers && sess_tel.late_apex_shadow.enabled()) {
+                                                        r->draw_timers->set_late_apex_shadow(&sess_tel.late_apex_shadow);
+                                                    }
+                                                }
 #ifdef HEXEN_SCANOUT_LAB
                                                 r->join_at_draw = st.dx12_defer_join || st.join_at_draw;
 #else
@@ -13984,6 +14070,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         if (vk && sess_enabled) {
                                             sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
                                             sess_tel.vk_queue_families = vk->queue_families_summary();
+                                            sess_tel.vk_late_apex_caps = vk->late_apex_caps_summary();
+                                            if (sess_tel.late_apex_shadow.enabled()) {
+                                                vk->set_late_apex_shadow(&sess_tel.late_apex_shadow);
+                                            }
                                         }
                                         st.vk_high_priority_active.store(vk && vk->high_priority_active(), std::memory_order_relaxed);
                                         const bool vk_fw_fovea_ok = st.vk_framewarp_foveate.load(std::memory_order_relaxed)
@@ -16238,6 +16328,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     } else {
                                         if (sess_enabled && dx12 && dx12->draw_timers) {
                                             dx12->draw_timers->set_capture_ms(t_frame0);
+                                            if (sess_tel.late_apex_shadow.enabled()) {
+                                                const float wn = (st.hdr_white_nits_override > 0.0f)
+                                                    ? st.hdr_white_nits_override
+                                                    : float(st.os_sdr_white_nits.load(std::memory_order_relaxed));
+                                                const uint64_t fhash = hexen::late_apex::hash_fovea_exposure(
+                                                    engine.focus_plan.active(), gpu->grid2_w, gpu->grid2_h,
+                                                    engine.focus_plan.active() ? 0.6f : 1.0f,
+                                                    engine.focus_plan.active() ? 0.6f : 1.0f,
+                                                    wn, st.live_hdr_active.load(std::memory_order_relaxed), 7);
+                                                dx12->draw_timers->set_next_draw_meta({
+                                                    0ull, 0ull, t_frame0,
+                                                    pipe.disp_seq, pipe.disp_capture_ms,
+                                                    pipe.disp_out_gidx, gen, fhash
+                                                });
+                                            }
                                         }
                                         finish_hybrid(back.Get());
                                     }
@@ -16331,6 +16436,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     const double started=now_ms();
                                     select_hybrid(true);
                                     finish_hybrid(nullptr);
+                                    if (sess_enabled && sess_tel.late_apex_shadow.enabled()) {
+                                        const float wn = (st.hdr_white_nits_override > 0.0f)
+                                            ? st.hdr_white_nits_override
+                                            : float(st.os_sdr_white_nits.load(std::memory_order_relaxed));
+                                        const uint64_t fhash = hexen::late_apex::hash_fovea_exposure(
+                                            engine.focus_plan.active(), gpu->grid2_w, gpu->grid2_h,
+                                            engine.focus_plan.active() ? 0.6f : 1.0f,
+                                            engine.focus_plan.active() ? 0.6f : 1.0f,
+                                            wn, st.live_hdr_active.load(std::memory_order_relaxed), 7);
+                                        vk->set_next_draw_meta({
+                                            0ull, 0ull, t_frame0,
+                                            pipe.disp_seq, pipe.disp_capture_ms,
+                                            pipe.disp_out_gidx, gen, fhash
+                                        });
+                                    }
                                     if(st.vk_lane==3) vk->routing.observe(selection_at,
                                         selection_at-pipe.display_time.source,aligned.accept,got_new_ready);
                                     if(gpu->compare_output) close_winrt(frame);
@@ -16347,7 +16467,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 };
                                 if(st.vk_smooth) sess_tel.hybrid.vk_pacing.trim=st.vk_trim;
                                 vk->sourceTime=captured_source_ms;
-                                if (sess_enabled) vk->set_frame_capture_wall_ms(t_frame0);
+                                if (sess_enabled) {
+                                    vk->set_frame_capture_wall_ms(t_frame0);
+                                    if (sess_tel.late_apex_shadow.enabled()) {
+                                        const float wn = (st.hdr_white_nits_override > 0.0f)
+                                            ? st.hdr_white_nits_override
+                                            : float(st.os_sdr_white_nits.load(std::memory_order_relaxed));
+                                        const uint64_t fhash = hexen::late_apex::hash_fovea_exposure(
+                                            engine.focus_plan.active(), gpu->grid2_w, gpu->grid2_h,
+                                            engine.focus_plan.active() ? 0.6f : 1.0f,
+                                            engine.focus_plan.active() ? 0.6f : 1.0f,
+                                            wn, st.live_hdr_active.load(std::memory_order_relaxed), 7);
+                                        vk->set_next_draw_meta({
+                                            0ull, 0ull, t_frame0,
+                                            pipe.disp_seq, pipe.disp_capture_ms,
+                                            pipe.disp_out_gidx, gen, fhash
+                                        });
+                                    }
+                                }
                                 if((late_select && !cadence_select && !detached) || !vk->present(gpu->wake,std::move(pickup),std::move(select),
                                         late_select && st.vk_smooth ? &sess_tel.hybrid.vk_pacing : nullptr,late_select && st.vk_batch)) {
                                     snapshot_vk_session_stats();
@@ -26238,6 +26375,7 @@ int wmain(int argc, wchar_t** argv) {
     bool dx12_uma_proxy = false, dx12_grid_ring = false, dx12_host_grid = false, dx12_discard = false, dx12_wide_refine = false;
     bool dx12_foveate_area = true; // Default ON whenever foveation is active (--no-dx12-foveate-area opt-out)
     bool dx12_draw_timers = false; // r38 Step 4: Off-by-default DX12 draw GPU timers (--dx12-draw-timers)
+    bool late_apex_shadow = false; // r41 Step 1: Off-by-default read-only late-selection shadow & preemption telemetry (--late-apex-shadow)
     bool dx12_inline_gpu_step = true; // DX12 catch-up (r38): Node-1 async compute HLSL 3-level SAD short-step + catch-up (default ON; --no-dx12-inline-gpu-step opt-out)
     bool dx12_early_pickup = true; // DX12 catch-up (r38): post-Present1/pre-WGC non-blocking proxy wake + steady ProxyRouter (default ON; --no-dx12-early-pickup opt-out)
     bool dx12_compute_flow = true, dx12_render_pass = true, dx12_defer_join = false;
@@ -27035,6 +27173,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-dx12-foveate-area") dx12_foveate_area=false;
             else if (arg == L"--dx12-draw-timers") dx12_draw_timers=true;
             else if (arg == L"--no-dx12-draw-timers") dx12_draw_timers=false;
+            else if (arg == L"--late-apex-shadow") late_apex_shadow=true;
+            else if (arg == L"--no-late-apex-shadow") late_apex_shadow=false;
             else if (arg == L"--dx12-inline-gpu-step") { dx12_inline_gpu_step=true; has_direct_drive_arg = true; }
             else if (arg == L"--no-dx12-inline-gpu-step") { dx12_inline_gpu_step=false; has_direct_drive_arg = true; }
             else if (arg == L"--dx12-early-pickup") dx12_early_pickup=true;
@@ -28096,6 +28236,7 @@ int wmain(int argc, wchar_t** argv) {
     st.foveate_area=foveate_area;
     st.dx12_foveate_area=dx12_foveate_area;
     st.dx12_draw_timers=dx12_draw_timers;
+    st.late_apex_shadow=late_apex_shadow;
     st.trace_lifecycle=trace_lifecycle;
         st.sync_selfcheck=sync_selfcheck;
         st.sync_sdr=sync_sdr;

@@ -3,6 +3,7 @@
 #include "submission_window.hpp"
 #include "slipstream.hpp"
 #include "foveated_nr.hpp"
+#include "late_apex_telemetry.hpp"
 #include "dx12_flow_steps.hpp"
 // Native FP16 DX12 Hybrid renderer. The default imports owned crops.
 // In the timed 11on12 trial WGC and rendering share a single direct queue.
@@ -266,8 +267,11 @@ struct Dx12Hybrid {
             int64_t present_qpc = 0;
             UINT64 cal_gpu = 0;
             UINT64 cal_cpu = 0;
+            hexen::late_apex::DrawMetaTag meta{};
         } pending[slots]{};
         double armed_capture_ms = 0.0;
+        hexen::late_apex::DrawMetaTag armed_meta{};
+        hexen::late_apex::ShadowTracker* late_apex_shadow = nullptr;
         UINT last_submitted_slot = 0;
         bool has_last_submitted = false;
         static constexpr size_t kMaxSamples = 16384;
@@ -302,6 +306,8 @@ struct Dx12Hybrid {
             stage_splits.reserve(2048);
         }
         void set_capture_ms(double ms) { armed_capture_ms = ms; }
+        void set_late_apex_shadow(hexen::late_apex::ShadowTracker* tr) { late_apex_shadow = tr; }
+        void set_next_draw_meta(const hexen::late_apex::DrawMetaTag& m) { armed_meta = m; }
         void set_last_present_qpc(int64_t pq) {
             if (has_last_submitted && pq > 0) pending[last_submitted_slot].present_qpc = pq;
         }
@@ -369,8 +375,9 @@ struct Dx12Hybrid {
             const bool hs = pending[i].has_step;
             const bool hf = pending[i].has_flow;
             const bool hr = pending[i].has_recon;
-            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu};
+            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu, armed_meta};
             armed_capture_ms = 0.0;
+            armed_meta = {};
             last_submitted_slot = i;
             has_last_submitted = true;
         }
@@ -386,12 +393,14 @@ struct Dx12Hybrid {
             const double gpu_ms = double(t1 - t0) * inv;
             if (gpu_ms < 0.0 || gpu_ms > 500.0) return;
             double wait_ms = 0.0;
+            bool cal_ok = false;
             if (p.cal_cpu > 0) {
                 const double gpu_start_wall =
                     double(p.cal_cpu) * qpc_to_ms +
                     double(int64_t(t0 - p.cal_gpu)) * inv;
                 wait_ms = std::max(0.0, gpu_start_wall - p.submit_ms);
                 if (wait_ms > 500.0) wait_ms = 0.0;
+                else cal_ok = true;
                 if (p.present_qpc > 0 && p.capture_ms > 0.0 && p.submit_ms >= p.capture_ms &&
                     stage_splits.size() < kMaxSamples) {
                     const double cap_to_sub = std::max(0.0, p.submit_ms - p.capture_ms);
@@ -403,17 +412,32 @@ struct Dx12Hybrid {
             }
             push_ring(gpu_ms_samples, gpu_write_idx, gpu_ms);
             push_ring(wait_ms_samples, wait_write_idx, wait_ms);
+            double flow_ms = 0.0, recon_ms = 0.0;
             if (p.has_step && ticks[base + 2u] >= ticks[base + 1u]) {
                 const double sm = double(ticks[base + 2u] - ticks[base + 1u]) * inv;
                 if (sm >= 0.0 && sm <= 200.0) push_ring(step_ms_samples, step_write_idx, sm);
             }
             if (p.has_flow && ticks[base + 4u] >= ticks[base + 3u]) {
                 const double fm = double(ticks[base + 4u] - ticks[base + 3u]) * inv;
-                if (fm >= 0.0 && fm <= 200.0) push_ring(flow_ms_samples, flow_write_idx, fm);
+                if (fm >= 0.0 && fm <= 200.0) { flow_ms = fm; push_ring(flow_ms_samples, flow_write_idx, fm); }
             }
             if (p.has_recon && ticks[base + 6u] >= ticks[base + 5u]) {
                 const double rm = double(ticks[base + 6u] - ticks[base + 5u]) * inv;
-                if (rm >= 0.0 && rm <= 500.0) push_ring(recon_ms_samples, recon_write_idx, rm);
+                if (rm >= 0.0 && rm <= 500.0) { recon_ms = rm; push_ring(recon_ms_samples, recon_write_idx, rm); }
+            }
+            if (late_apex_shadow && late_apex_shadow->enabled() && cal_ok && p.submit_ms > 0.0) {
+                hexen::late_apex::DrawCompleteEvent ev{};
+                ev.meta = p.meta;
+                if (ev.meta.source_capture_ms <= 0.0) ev.meta.source_capture_ms = p.capture_ms;
+                if (ev.meta.draw_seq == 0) ev.meta.draw_seq = p.fence;
+                ev.cpu_submit_ms = p.submit_ms;
+                ev.gpu_start_ms = p.submit_ms + wait_ms;
+                ev.gpu_end_ms = ev.gpu_start_ms + gpu_ms;
+                ev.flow_gpu_ms = flow_ms;
+                ev.recon_gpu_ms = recon_ms;
+                ev.present_qpc_ms = (p.present_qpc > 0) ? (double(p.present_qpc) * qpc_to_ms) : 0.0;
+                ev.gpu_ts_valid = true;
+                late_apex_shadow->record_draw_complete(ev);
             }
             ++total_samples;
             if (gpu_ms > 10.0) ++draws_over_10ms;

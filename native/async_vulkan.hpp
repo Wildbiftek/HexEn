@@ -9,6 +9,7 @@
 #include "vk_ion_ring.hpp"
 #include "vk_input_producer.hpp"
 #include "foveated_nr.hpp"
+#include "late_apex_telemetry.hpp"
 
 // Worker-thread only. VK headers and loader stay out of the release build.
 struct AsyncVk {
@@ -297,6 +298,9 @@ struct AsyncVk {
     virtual double last_draw_queue_wait_ms() const { return -1.0; }
     virtual bool draw_timing_calibrated() const { return false; }
     virtual std::string queue_families_summary() const { return ""; }
+    virtual std::string late_apex_caps_summary() const { return ""; }
+    virtual void set_late_apex_shadow(hexen::late_apex::ShadowTracker* /*tracker*/) {}
+    virtual void set_next_draw_meta(const hexen::late_apex::DrawMetaTag& /*meta*/) {}
     virtual void poll_completed_timestamps() {}
     virtual const char* active_present_mode_name() const { return "unknown"; }
     static std::string present_mode_label(const std::string& m) {

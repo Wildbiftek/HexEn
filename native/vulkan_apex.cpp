@@ -468,6 +468,7 @@ struct ApexRenderer final : AsyncVk {
         uint64_t drawSubmitHostTick = 0;
         double drawCaptureWallMs = 0.0;
         int64_t drawPresentQpc = 0;
+        hexen::late_apex::DrawMetaTag drawMeta{};
         ImageObj compactImg;     // Pure Vulkan compact proxy (always UBWC / GMEM tile-eligible!)
         ImageObj compactHostImg; // Dedicated host-upload target only when DX12 input producer is active
         ImageObj flowImg;        // Always GMEM tile heap when tile_memory_heap active!
@@ -534,6 +535,9 @@ struct ApexRenderer final : AsyncVk {
     std::vector<double> presentWaitSamples;
     double armedFrameCaptureWallMs = 0.0;
     std::vector<FrameStageSplitSample> frameStageSplit;
+    hexen::late_apex::ShadowTracker* lateApexShadow = nullptr;
+    hexen::late_apex::DrawMetaTag armedDrawMeta{};
+    std::string lateApexCapsSummary;
     std::vector<double> presentAcquireSamples;
     std::vector<double> dx12WaitSamples;
     std::vector<double> presentCallSamples;
@@ -1543,6 +1547,21 @@ struct ApexRenderer final : AsyncVk {
                                 }
                             }
                         }
+                        if (lateApexShadow && lateApexShadow->enabled() && s.drawSubmitWallMs > 0.0) {
+                            hexen::late_apex::DrawCompleteEvent ev{};
+                            ev.meta = s.drawMeta;
+                            if (ev.meta.source_capture_ms <= 0.0) {
+                                ev.meta.source_capture_ms = (s.drawCaptureWallMs > 0.0) ? s.drawCaptureWallMs : s.captureWallMs;
+                            }
+                            ev.cpu_submit_ms = s.drawSubmitWallMs;
+                            ev.gpu_start_ms = s.drawSubmitWallMs + timing.queue_wait_ms;
+                            ev.gpu_end_ms = ev.gpu_start_ms + timing.gpu_exec_ms;
+                            ev.flow_gpu_ms = flowMs;
+                            ev.recon_gpu_ms = reconMs;
+                            ev.present_qpc_ms = (s.drawPresentQpc > 0) ? (double(s.drawPresentQpc) * qpcMs) : 0.0;
+                            ev.gpu_ts_valid = true;
+                            lateApexShadow->record_draw_complete(ev);
+                        }
                     } else {
                         drawClockForceRefresh = true;
                     }
@@ -1567,6 +1586,7 @@ struct ApexRenderer final : AsyncVk {
         s.drawSubmitWallMs = 0.0;
         s.drawCaptureWallMs = 0.0;
         s.drawPresentQpc = 0;
+        s.drawMeta = {};
     }
 
     void harvestFillTimestamps() {
@@ -2310,6 +2330,26 @@ struct ApexRenderer final : AsyncVk {
             ((caps.subgroup_ops & kReqSubgroupOps) == kReqSubgroupOps) &&
             ((caps.proxy_required_subgroup_size >= 64u) || (caps.subgroup_size >= 64u));
         caps.shader_float16 = (v12f.shaderFloat16 != 0);
+        // r41 Step 1 (Section 10/22): Record real Adreno Vulkan 1.2/1.4 memory-model & descriptor
+        // capabilities for Candidate C feasibility verification without assuming unsupported features.
+        {
+            char cbuf[256];
+            std::snprintf(
+                cbuf, sizeof(cbuf),
+                "vmm=%d,vmmDevScope=%d,descIdx=%d,nonUniformImg=%d,runtimeArr=%d,bda=%d,timeline=%d,hostImgCopy=%d,calTs=%d,pw2=%d",
+                int(v12f.vulkanMemoryModel != 0),
+                int(v12f.vulkanMemoryModelDeviceScope != 0),
+                int(v12f.descriptorIndexing != 0),
+                int(v12f.shaderSampledImageArrayNonUniformIndexing != 0),
+                int(v12f.runtimeDescriptorArray != 0),
+                int(v12f.bufferDeviceAddress != 0),
+                int(v12f.timelineSemaphore != 0),
+                int(!baseTier && v14f.hostImageCopy != 0),
+                int(hasExt(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)),
+                int(!baseTier && hasExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && pw2f.presentWait2 != 0));
+            lateApexCapsSummary = cbuf;
+            std::fprintf(stderr, "[vk-apex] Late-Apex caps: %s\n", lateApexCapsSummary.c_str());
+        }
         caps.present_id = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && (pidf.presentId != 0);
         caps.present_wait = !cfg.disable_present_wait && hasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && (pwf.presentWait != 0);
         caps.acquire_unmodified = hasExt(VK_EXT_EXTERNAL_MEMORY_ACQUIRE_UNMODIFIED_EXTENSION_NAME);
@@ -4875,6 +4915,9 @@ struct ApexRenderer final : AsyncVk {
         s.drawSubmitHostTick = uint64_t(subQpc.QuadPart);
         s.drawSubmitWallMs = subWallMs;
         s.drawSubmitSeq = ++drawSubmitCounter;
+        s.drawMeta = armedDrawMeta;
+        if (s.drawMeta.draw_seq == 0) s.drawMeta.draw_seq = s.drawSubmitSeq;
+        armedDrawMeta = {};
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
         if (includeProxy) lastProxyOnGfx = true;
         if (runStepBatch) lastStepOnGfx = true;
@@ -5546,6 +5589,9 @@ struct ApexRenderer final : AsyncVk {
     }
 
     std::string queue_families_summary() const override { return queueFamiliesSummary; }
+    std::string late_apex_caps_summary() const override { return lateApexCapsSummary; }
+    void set_late_apex_shadow(hexen::late_apex::ShadowTracker* tracker) override { lateApexShadow = tracker; }
+    void set_next_draw_meta(const hexen::late_apex::DrawMetaTag& meta) override { armedDrawMeta = meta; }
     bool draw_timing_calibrated() const override {
         return drawClock.valid();
     }
