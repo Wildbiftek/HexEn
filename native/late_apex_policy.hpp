@@ -46,7 +46,7 @@ struct PolicyConfig {
     uint32_t probe_interval_frames = 240;  // Waited frames between 4-frame unwaited anchor refreshes (~1.6% overhead)
     uint32_t probe_burst_frames = 4;       // Consecutive unwaited probe frames (defeats 2-frame phase aliasing)
     uint32_t recal_burst_frames = 12;      // Unwaited frames after dry-floor or backoff recalibration
-    double min_absorption_ratio = 0.28;    // Waiting W ms must shrink raw s2g by >= 28% of W (Possibility-1 proof)
+    double min_absorption_ratio = 0.15;    // Waiting W ms must shrink raw s2g by >= 15% of W (Possibility-1 proof)
     double max_waited_drop_rate = 0.12;    // Back off if > 12% of waited frames are followed by WGC frame drops
     bool auto_backoff = true;
     uint32_t backoff_window = 60;
@@ -166,13 +166,13 @@ public:
             waited_la_.push(la_wait_ms);
             stats_.waited_s2g_p50_ms = waited_s2g_.quantile(0.50);
             if (cfg_.auto_backoff && waited_s2g_.full() && unwaited_s2g_.count >= 12u) {
-                const double uw_med = unwaited_s2g_.quantile(0.50);
+                const double uw_ref = unwaited_anchor_ms();
                 const double w_s2g_med = waited_s2g_.quantile(0.50);
                 const double w_la_med = waited_la_.quantile(0.50);
-                const double absorbed = uw_med - w_s2g_med;
+                const double absorbed = uw_ref - w_s2g_med;
                 if (w_la_med >= 2.5 && absorbed < cfg_.min_absorption_ratio * w_la_med) {
                     backoff_until_ms_ = now_ms + cfg_.backoff_duration_ms;
-                    backoff_base_s2g_ms_ = uw_med;
+                    backoff_base_s2g_ms_ = uw_ref;
                     ++stats_.absorption_backoffs;
                     ++stats_.backoff_trips;
                     recal_frames_left_ = cfg_.recal_burst_frames;
@@ -355,8 +355,8 @@ private:
     PolicyConfig cfg_{};
     PolicyStats stats_{};
     Ring<31> unwaited_s2g_{};
-    Ring<16> waited_s2g_{};
-    Ring<16> waited_la_{};
+    Ring<32> waited_s2g_{};
+    Ring<32> waited_la_{};
     Ring<15> cadence_ring_{};
     uint32_t waited_since_probe_ = 0;
     uint32_t recal_frames_left_ = 0;

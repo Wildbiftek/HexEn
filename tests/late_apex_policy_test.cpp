@@ -123,11 +123,11 @@ int main() {
         CHECK(p.decide(wsi_in).wait_budget_ms == 0.0 && p.stats().skips_wsi_paced == 1,
               "Active WSI pace_before_capture must skip Late Apex waiting");
 
-        // Mid-deep 12 ms non-absorbing engine -> 16-frame Absorption Guard trips!
+        // Mid-deep 12 ms non-absorbing engine -> 32-frame Absorption Guard trips!
         p.reset();
         seed_unwaited(p, 24, 12.0);
         double t = 1000.0;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 32; ++i) {
             PolicyInputs close_in{t + 4.0, t, true, t - 8.0, 14.5, 25.0, 0, 40.0, false};
             const auto d = p.decide(close_in);
             CHECK(d.wait_budget_ms > 0.0 && d.wait_budget_ms <= 9.5,
@@ -136,11 +136,11 @@ int main() {
             p.observe_retired_draw(12.2, 6.0, t + 20.0); // NON-ABSORBING! s2g did NOT shrink!
             t += 25.0;
         }
-        CHECK(p.stats().absorption_backoffs == 1, "Possibility-1 Absorption Guard MUST trip within 16 draws!");
+        CHECK(p.stats().absorption_backoffs == 1, "Possibility-1 Absorption Guard MUST trip within 32 draws!");
         PolicyInputs post_bo{t + 4.0, t, true, t - 8.0, 14.5, 25.0, 0, 40.0, false};
         CHECK(p.decide(post_bo).wait_budget_ms == 0.0 && p.stats().skips_backoff == 1,
               "Must hold 0.0 ms during absorption backoff");
-        std::printf("[PASS] KCD II shallow-queue skip, WSI pace-before gate, and 16-draw Absorption Guard passed\n");
+        std::printf("[PASS] KCD II shallow-queue skip, WSI pace-before gate, and 32-draw Absorption Guard passed\n");
     }
 
     // 5. WGC Drop-Rate Guard trips within 16 waited frames if > 12% drop WGC
