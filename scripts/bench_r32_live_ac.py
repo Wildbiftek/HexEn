@@ -1189,10 +1189,10 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r41_late_apex" in want or "r41_all" in want:
         plan.append((
             "r41_late_apex_640",
-            f"r41 Step 3 Late Apex Uniform 1x_640 (scorer OFF, {n_blocks} blocks): vk_shadow (off) vs vk_deferred vs dx12_overlap",
+            f"r41 Final Late Apex Uniform 1x_640 (scorer OFF, {n_blocks} blocks): vk_off vs vk_shipped (deferred default) vs dx12_overlap",
             mirrored_schedule([
                 ("r41_vk_off", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"], False),
-                ("r41_vk_def", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred"], False),
+                ("r41_vk_def", "async", "vulkan", "1x_640", ["--late-apex-shadow"], False),
                 ("r41_dx12", "async", "dx12", "1x_640", ["--late-apex-shadow", "--dx12-draw-timers"], False),
             ], blocks=n_blocks),
         ))
@@ -1200,10 +1200,10 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r41_late_apex_fov" in want or "r41_all" in want:
         plan.append((
             "r41_late_apex_fov512",
-            f"r41 Step 3 Late Apex 1x Foveated 1x_512 (scorer OFF, {n_blocks} blocks): vk_shadow (off) vs vk_deferred vs dx12_fov",
+            f"r41 Final Late Apex 1x Foveated 1x_512 (scorer OFF, {n_blocks} blocks): vk_off vs vk_shipped (deferred default) vs dx12_fov",
             mirrored_schedule([
                 ("r41_fov_vk_off", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "shadow"], True),
-                ("r41_fov_vk_def", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred"], True),
+                ("r41_fov_vk_def", "async", "vulkan", "1x_640", ["--foveate", "step", "--late-apex-shadow"], True),
                 ("r41_fov_dx12", "async", "dx12", "1x_640", ["--foveate", "step", "--late-apex-shadow", "--dx12-draw-timers"], True),
             ], blocks=n_blocks),
         ))
@@ -1211,20 +1211,20 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
     if "r41_late_apex_mme" in want or "r41_all" in want:
         plan.append((
             "r41_late_apex_mme640",
-            f"r41 Step 3 Late Apex Picture Gate Uniform 1x_640 (var_speed, scorer ON, {n_blocks} blocks): vk_off vs vk_deferred",
+            f"r41 Final Late Apex Picture Gate Uniform 1x_640 (var_speed, scorer ON, {n_blocks} blocks): vk_off vs vk_shipped",
             mirrored_schedule([
                 ("r41_mme_vk_off", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"] + r38_mme, False),
-                ("r41_mme_vk_def", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred"] + r38_mme, False),
+                ("r41_mme_vk_def", "async", "vulkan", "1x_640", ["--late-apex-shadow"] + r38_mme, False),
             ], blocks=n_blocks),
         ))
 
     if "r41_late_apex_mme_fov" in want or "r41_all" in want:
         plan.append((
             "r41_late_apex_mme_fov512",
-            f"r41 Step 3 Late Apex Picture Gate 1x Foveated 1x_512 (var_speed, scorer ON, {n_blocks} blocks): vk_off vs vk_deferred",
+            f"r41 Final Late Apex Picture Gate 1x Foveated 1x_512 (var_speed, scorer ON, {n_blocks} blocks): vk_off vs vk_shipped",
             mirrored_schedule([
                 ("r41_mme_fov_off", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "shadow"] + r38_mme, True),
-                ("r41_mme_fov_def", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred"] + r38_mme, True),
+                ("r41_mme_fov_def", "async", "vulkan", "1x_640", ["--foveate", "step", "--late-apex-shadow"] + r38_mme, True),
             ], blocks=n_blocks),
         ))
 

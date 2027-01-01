@@ -35,7 +35,8 @@ enum class Mode : int {
 struct PolicyConfig {
     Mode mode = Mode::Off;
     double max_budget_ms = 28.0;           // Hard upper cap on pre-submit wait (covers 1x_512 & 1x_640 tail)
-    double queue_safety_reserve_ms = 3.0;  // Leave >= 3 ms GPU queue headroom so Adreno never goes dry
+    double queue_safety_reserve_ms = 3.0;  // Leave >= 3 ms GPU queue headroom on shallow/medium queues
+    double deep_queue_reserve_ms = 1.5;    // Tighter reserve on deep GPU queues (>= 14 ms) where 6-10 ms residual s2g remains
     double min_queue_slack_ms = 2.0;       // Do not engage below 2 ms of usable queue slack (light-load guard)
     double min_unwaited_s2g_ms = 10.0;     // Require >= 10 ms median unwaited GPU queue wait before deferring submits
     double deep_queue_threshold_ms = 14.0; // Above 14 ms median unwaited s2g, use p60 anchor (handles UE5 bimodal s2g)
@@ -261,7 +262,9 @@ public:
         const double uw_p50 = unwaited_s2g_.quantile(0.50);
         const double anchor_s2g = unwaited_anchor_ms();
         stats_.queue_wait_ema_ms = anchor_s2g;
-        d.queue_slack_ms = std::max(0.0, anchor_s2g - cfg_.queue_safety_reserve_ms);
+        const double reserve_ms = (uw_p50 >= cfg_.deep_queue_threshold_ms)
+            ? cfg_.deep_queue_reserve_ms : cfg_.queue_safety_reserve_ms;
+        d.queue_slack_ms = std::max(0.0, anchor_s2g - reserve_ms);
         if (uw_p50 < cfg_.min_unwaited_s2g_ms || d.queue_slack_ms < cfg_.min_queue_slack_ms) {
             ++stats_.skips_light_gpu;
             d.reason = (uw_p50 < cfg_.min_unwaited_s2g_ms) ? "shallow_gpu_queue" : "light_gpu";

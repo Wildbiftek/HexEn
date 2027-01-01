@@ -3552,7 +3552,7 @@ struct OverlayState {
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
     std::atomic<int> vk_pace_before_capture_mode{1}; // r36: 0=off, 1=auto (DEFAULT), 2=on (--no-vk-pace-before-capture opt-out)
     std::atomic<int> vk_draw_pace_mode{0};           // r40 Step 4b: 0=off (DEFAULT), 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
-    std::atomic<int> vk_late_apex_mode{0};           // r41 Step 2: 0=off (DEFAULT), 1=shadow, 2=deferred (--vk-late-apex)
+    std::atomic<int> vk_late_apex_mode{2};           // r41: 0=off, 1=shadow, 2=deferred (DEFAULT ON; --no-vk-late-apex to opt out)
     std::atomic<double> vk_late_apex_budget_ms{28.0}; // r41 Step 2d: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
@@ -26510,7 +26510,7 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_hide_present_wait = false;
     hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
     hexen::vk_contention::DrawPaceMode vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
-    hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Off;
+    hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Deferred;
     double vk_late_apex_budget_ms = 28.0;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
     int vk_tier2_gate = 0;

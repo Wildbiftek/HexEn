@@ -102,8 +102,16 @@ int main() {
         CHECK(d_spike.wait_budget_ms >= 25.5 && d_spike.wait_budget_ms <= cfg.max_budget_ms,
               "1x_640 tail spike under 120Hz quantized cadence must not clip below 25.5 ms (got %.2f ms, cad=%.2f)",
               d_spike.wait_budget_ms, p.stats().cadence_ema_ms);
-        std::printf("[PASS] Clair Obscur steady-state 60/60 (1x_512 & 1x_640) + 120Hz quantized tail spike (cad=%.2f, budget=%.2f ms, 0 backoffs)\n",
-                    p.stats().cadence_ema_ms, d_spike.wait_budget_ms);
+        // Deep-queue reserve polish check: anchor=26.3 ms (p50>=14) uses 1.5 ms reserve -> queue_slack=24.8 ms!
+        p.reset();
+        seed_unwaited(p, 24, 26.3);
+        PolicyInputs deep_in{4104.6, 4100.0, true, 4101.8, 22.5, 40.0, 0, 40.0, false};
+        const auto d_deep = p.decide(deep_in);
+        CHECK(d_deep.queue_slack_ms >= 24.7 && d_deep.wait_budget_ms >= 24.7,
+              "deep-queue 1.5 ms reserve must grant >= 24.7 ms at anchor=26.3 (got slack=%.2f budget=%.2f)",
+              d_deep.queue_slack_ms, d_deep.wait_budget_ms);
+        std::printf("[PASS] Clair Obscur steady-state 60/60 + 120Hz quantized tail spike (cad=%.2f, budget=%.2f ms) + deep reserve (slack=%.2f ms)\n",
+                    p.stats().cadence_ema_ms, d_spike.wait_budget_ms, d_deep.queue_slack_ms);
     }
 
     // 4. KCD II regime (21.8 ms cadence, 7.6 ms unwaited s2g with 12% 35 ms spikes, and active WSI pacing):

@@ -817,9 +817,11 @@ def main() -> int:
     ap.add_argument("--late-apex-shadow", action=argparse.BooleanOptionalAction, default=None,
                     help="r41 Step 1: Read-only late-selection shadow telemetry & long-draw preemption forensics (default: off).")
     ap.add_argument("--vk-late-apex", choices=("off", "shadow", "deferred"), default=None,
-                    help="r41 Step 2: Capture-decoupled late pre-submit NPU latch on Vulkan Async (default: off).")
+                    help="r41 Late Apex capture-decoupled pre-submit NPU latch on Vulkan Async (default: deferred; --no-vk-late-apex or --vk-late-apex off to opt out).")
+    ap.add_argument("--no-vk-late-apex", action="store_true",
+                    help="Disable Vulkan Async Late Apex deferred pre-submit waiting (equivalent to --vk-late-apex off).")
     ap.add_argument("--vk-late-apex-budget-ms", type=float, default=None,
-                    help="r41 Step 2: Max bounded pre-submit wait budget in ms for --vk-late-apex deferred (0..35, default: 22).")
+                    help="r41 Late Apex max bounded pre-submit wait budget in ms (0..35, default: 28).")
     ap.add_argument("--dx12-inline-gpu-step", action=argparse.BooleanOptionalAction, default=None,
                     help="Node-1 async compute HLSL 3-level SAD short-step + catch-up on DX12 Overlap (default: on; --no-dx12-inline-gpu-step to opt out).")
     ap.add_argument("--dx12-early-pickup", action=argparse.BooleanOptionalAction, default=None,
@@ -1364,7 +1366,9 @@ def main() -> int:
         cmd.append("--dx12-draw-timers" if args.dx12_draw_timers else "--no-dx12-draw-timers")
     if args.late_apex_shadow is not None:
         cmd.append("--late-apex-shadow" if args.late_apex_shadow else "--no-late-apex-shadow")
-    if args.vk_late_apex is not None:
+    if args.no_vk_late_apex:
+        cmd.append("--no-vk-late-apex")
+    elif args.vk_late_apex is not None:
         cmd.extend(["--vk-late-apex", args.vk_late_apex])
     if args.vk_late_apex_budget_ms is not None:
         cmd.extend(["--vk-late-apex-budget-ms", f"{args.vk_late_apex_budget_ms:.1f}"])
