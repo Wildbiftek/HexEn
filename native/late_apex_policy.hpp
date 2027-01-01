@@ -189,7 +189,7 @@ public:
 
         if (in.cadence_ms >= 4.0 && in.cadence_ms < 250.0) {
             cadence_ring_.push(in.cadence_ms);
-            stats_.cadence_ema_ms = cadence_ring_.quantile(0.50);
+            stats_.cadence_ema_ms = cadence_ring_.trimmed_mean();
         }
 
         // Check whether the previous waited frame triggered a WGC frame drop.
@@ -270,7 +270,7 @@ public:
 
         const double elapsed_cap = (in.capture_ms > 0.0 && in.now_ms >= in.capture_ms)
             ? (in.now_ms - in.capture_ms) : 0.0;
-        const double eff_cadence = (cadence_ring_.count > 0u) ? cadence_ring_.quantile(0.50) : 33.3;
+        const double eff_cadence = (cadence_ring_.count > 0u) ? cadence_ring_.trimmed_mean() : 33.3;
         d.cadence_slack_ms = std::max(0.0, eff_cadence * cfg_.cadence_fraction_cap - elapsed_cap);
         const double safe_window = std::min({cfg_.max_budget_ms, d.queue_slack_ms, d.cadence_slack_ms});
         if (safe_window < 1.0) {
@@ -340,6 +340,18 @@ private:
             std::sort(tmp.begin(), tmp.begin() + std::ptrdiff_t(count));
             const size_t idx = std::min(count - 1u, size_t(std::floor(q * double(count - 1u) + 0.5)));
             return tmp[idx];
+        }
+        // Trimmed mean (drop 1 min & 1 max when count >= 5): immune to single outlier spikes AND
+        // avoids 120 Hz vsync-quantization snapping (e.g. {33.33, 41.67} ms snapping to 33.33 ms).
+        double trimmed_mean() const noexcept {
+            if (count == 0) return 0.0;
+            std::array<double, N> tmp{};
+            for (size_t i = 0; i < count; ++i) tmp[i] = data[i];
+            std::sort(tmp.begin(), tmp.begin() + std::ptrdiff_t(count));
+            const size_t trim = (count >= 5u) ? 1u : 0u;
+            double sum = 0.0;
+            for (size_t i = trim; i < count - trim; ++i) sum += tmp[i];
+            return sum / double(count - 2u * trim);
         }
     };
 

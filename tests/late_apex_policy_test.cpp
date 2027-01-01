@@ -83,18 +83,27 @@ int main() {
             CHECK(p.stats().own_frame_catches == 60 && p.stats().absorption_backoffs == 0 && p.stats().backoff_trips == 0,
                   "expected 60/60 steady-state own-frame catches with 0 backoffs");
         }
-        // Tail spike check: 1x_640 22.5 ms QNN + 3.0 ms decode = 25.5 ms must not clip!
+        // Tail spike check: 1x_640 22.5 ms QNN + 3.0 ms decode = 25.5 ms must not clip even under
+        // 120 Hz vsync-quantized {33.33, 41.67} ms intervals (~26 FPS -> 38.0 ms true mean, 33.33 median)!
         p.reset();
         for (int i = 0; i < 24; ++i) {
             const double s2g = (i % 3 == 0) ? 9.0 : (28.5 + double(i % 4));
-            p.observe_retired_draw(s2g, 0.0, double(i) * 40.0);
+            p.observe_retired_draw(s2g, 0.0, double(i) * 38.0);
         }
-        PolicyInputs spike_in{104.6, 100.0, true, 101.8, 22.5, 39.0, 0, 39.0};
+        // Feed 15 quantized 120 Hz intervals: 8x 33.33 ms + 7x 41.67 ms (median=33.33, trimmed_mean=37.18 ms)
+        for (int i = 0; i < 15; ++i) {
+            const double qcad = (i % 2 == 0) ? 33.333 : 41.667;
+            PolicyInputs qin{2000.0 + double(i) * 38.0 + 4.6, 2000.0 + double(i) * 38.0,
+                             false, 0.0, 22.5, qcad, 0, 38.0, false};
+            p.decide(qin);
+        }
+        PolicyInputs spike_in{3104.6, 3100.0, true, 3101.8, 22.5, 41.667, 0, 38.0, false};
         const auto d_spike = p.decide(spike_in);
         CHECK(d_spike.wait_budget_ms >= 25.5 && d_spike.wait_budget_ms <= cfg.max_budget_ms,
-              "1x_640 tail spike must not clip below 25.5 ms (got %.2f ms)", d_spike.wait_budget_ms);
-        std::printf("[PASS] Clair Obscur steady-state 60/60 (1x_512 & 1x_640) + tail spike (budget=%.2f ms, 0 backoffs)\n",
-                    d_spike.wait_budget_ms);
+              "1x_640 tail spike under 120Hz quantized cadence must not clip below 25.5 ms (got %.2f ms, cad=%.2f)",
+              d_spike.wait_budget_ms, p.stats().cadence_ema_ms);
+        std::printf("[PASS] Clair Obscur steady-state 60/60 (1x_512 & 1x_640) + 120Hz quantized tail spike (cad=%.2f, budget=%.2f ms, 0 backoffs)\n",
+                    p.stats().cadence_ema_ms, d_spike.wait_budget_ms);
     }
 
     // 4. KCD II regime (21.8 ms cadence, 7.6 ms unwaited s2g with 12% 35 ms spikes, and active WSI pacing):
