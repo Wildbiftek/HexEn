@@ -872,6 +872,22 @@ void test_step8_non_front_lease_retirement(ID3D11Device* dev, HWND hwnd,
 void test_r42_step4_select_dx12_overlap(ID3D11Device* dev, HWND hwnd, ID3D11Texture2D* tex,
                                         const std::vector<uint16_t>& guide,
                                         const std::vector<uint16_t>& edit) {
+    struct TimerGuard {
+        HMODULE winmm = LoadLibraryW(L"winmm.dll");
+        using Fn = UINT(WINAPI*)(UINT);
+        Fn endFn = nullptr;
+        TimerGuard() {
+            if (winmm) {
+                auto beginFn = reinterpret_cast<Fn>(GetProcAddress(winmm, "timeBeginPeriod"));
+                endFn = reinterpret_cast<Fn>(GetProcAddress(winmm, "timeEndPeriod"));
+                if (beginFn) beginFn(1);
+            }
+        }
+        ~TimerGuard() {
+            if (endFn) endFn(1);
+            if (winmm) FreeLibrary(winmm);
+        }
+    } tg;
     const int W = 640, H = 360, GW = 384, GH = 224;
     AsyncVk::Frame fr{};
     fr.width = W; fr.height = H; fr.outWidth = W; fr.outHeight = H;
@@ -884,8 +900,8 @@ void test_r42_step4_select_dx12_overlap(ID3D11Device* dev, HWND hwnd, ID3D11Text
         cfg.use_fifo_latest = true;
         cfg.present_wait_depth = 0;
         cfg.dx12_input_mode = hexen::vk_input::Mode::On;
-        cfg.dx12_async_draw_wait_ms = 8;
-        cfg.dx12_test_delay_ms = 5;
+        cfg.dx12_async_draw_wait_ms = 18;
+        cfg.dx12_test_delay_ms = 6;
         cfg.overlap_select_dx12_wait = overlapOn;
         auto vk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, cfg, false, 0, nullptr, nullptr, {});
 
@@ -900,11 +916,11 @@ void test_r42_step4_select_dx12_overlap(ID3D11Device* dev, HWND hwnd, ID3D11Text
             require(vk->present(wakeEv, [&pickups](const void* p) {
                 if (p) pickups.fetch_add(1, std::memory_order_relaxed);
             }, [&]() -> bool {
-                // Simulate ~6 ms Oryon CPU alignment running inside select()
+                // Simulate ~9 ms Oryon CPU alignment running inside select()
                 LARGE_INTEGER freq{}, t0{}, t1{};
                 QueryPerformanceFrequency(&freq);
                 QueryPerformanceCounter(&t0);
-                const double targetMs = 6.0;
+                const double targetMs = 9.0;
                 for (;;) {
                     QueryPerformanceCounter(&t1);
                     if (double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) >= targetMs) break;
@@ -932,9 +948,9 @@ void test_r42_step4_select_dx12_overlap(ID3D11Device* dev, HWND hwnd, ID3D11Text
 
     const auto [serialDxWait, serialC2s] = runCase(false);
     const auto [ovlDxWait, ovlC2s] = runCase(true);
-    require(serialDxWait >= 3.5, "r42_step4: expected serial dx12_wait >= 3.5 ms under 5 ms test delay");
-    require(ovlDxWait <= 1.5, "r42_step4: overlapped dx12_wait must drop <= 1.5 ms behind 6 ms select()");
-    require(serialC2s - ovlC2s >= 3.0, "r42_step4: overlapped total_c2s must improve by >= 3.0 ms");
+    require(serialDxWait >= 4.0, "r42_step4: expected serial dx12_wait >= 4.0 ms under 6 ms test delay");
+    require(ovlDxWait <= 1.5, "r42_step4: overlapped dx12_wait must drop <= 1.5 ms behind 9 ms select()");
+    require(serialC2s - ovlC2s >= 4.0, "r42_step4: overlapped total_c2s must improve by >= 4.0 ms");
 }
 
 } // namespace
