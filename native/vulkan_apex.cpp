@@ -346,6 +346,7 @@ struct ApexRenderer final : AsyncVk {
     std::atomic<uint64_t> dx12Fallbacks{0};
     std::atomic<uint64_t> dx12CooldownSkips{0};
     std::atomic<uint64_t> dx12TimeoutsExtra{0};
+    std::atomic<uint64_t> dx12AsyncDrawWaitMs{6};
     std::atomic<uint64_t> dx12LateDrawFallbacks{0};
     std::mutex dx12CooldownMu;
     uint64_t dx12LastCooldownTicket = 0;
@@ -2138,6 +2139,7 @@ struct ApexRenderer final : AsyncVk {
           verifyMode(verify), clocks(clks) {
         direct = dirStats;
         trial = tr;
+        dx12AsyncDrawWaitMs.store(cfg.dx12_async_draw_wait_ms, std::memory_order_relaxed);
         swapFmt = cfg.hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
         swapSpace = cfg.hdr ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 
@@ -4529,7 +4531,7 @@ struct ApexRenderer final : AsyncVk {
             bool isError = false;
             bool fatalLoss = false;
             const double tdx0 = nowMs();
-            const uint64_t effAsyncDrawWaitMs = cfg.dx12_async_draw_wait_ms +
+            const uint64_t effAsyncDrawWaitMs = dx12AsyncDrawWaitMs.load(std::memory_order_relaxed) +
                 (skippedWaitFromBeforeCapture ? cfg.dx12_pace_before_wait_bonus_ms : 0ull);
             if (!dx12DisabledFatal.load(std::memory_order_acquire)) {
                 try {
@@ -5579,6 +5581,14 @@ struct ApexRenderer final : AsyncVk {
             else ++autoOffTransitions;
         }
         dx12InputActive = enable;
+    }
+
+    void set_dx12_async_draw_wait_ms(uint64_t wait_ms) override {
+        dx12AsyncDrawWaitMs.store(std::min<uint64_t>(40ull, wait_ms), std::memory_order_relaxed);
+    }
+
+    uint64_t dx12_async_draw_wait_ms() const override {
+        return dx12AsyncDrawWaitMs.load(std::memory_order_relaxed);
     }
 
     bool dx12_input_active() const override {

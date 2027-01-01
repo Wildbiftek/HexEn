@@ -3540,7 +3540,8 @@ struct OverlayState {
     std::atomic<bool> vk_dx12_skip_wait{true}; // Skip DX12 capture fence wait when already signaled
     std::atomic<int> vk_dx12_fault_inject{0};  // 0=none, 1=init, 2=timeout, 3=device_lost
     std::atomic<uint32_t> vk_dx12_fault_after{8};
-    std::atomic<uint64_t> vk_dx12_async_wait_ms{6}; // r39: bounded Async draw wait (6 ms default; 0 = pure poll, --vk-dx12-async-wait <N> override)
+    std::atomic<uint64_t> vk_dx12_async_wait_ms{6}; // r39: bounded Async draw wait (6 ms default; 0 = pure poll, --vk-dx12-async-wait <N>|auto)
+    std::atomic<bool> vk_dx12_async_wait_adaptive{false}; // r40 Step 5: opt-in adaptive wait cap (--vk-dx12-async-wait auto; fixed N overrides)
     std::atomic<int> vk_present_mode{2};       // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     std::atomic<int> vk_async_present_mode{2}; // Independent Async present mode default (fifo_wait2)
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
@@ -8184,6 +8185,11 @@ struct SessionTelemetry {
     uint64_t vk_dx12_service_reprobe_recoveries = 0;
     uint64_t vk_dx12_service_reprobe_frames = 0;
     bool vk_dx12_service_backed_off = false;
+    bool vk_dx12_adaptive_wait_enabled = false;
+    uint64_t vk_dx12_adaptive_wait_ms_last = 6;
+    uint64_t vk_dx12_adaptive_wait_rises = 0;
+    uint64_t vk_dx12_adaptive_wait_decays = 0;
+    double vk_dx12_adaptive_wait_svc_p95_ms = 0.0;
     std::string vk_actual_present_mode;
     std::string vk_queue_families;
     AsyncVk::PresentPacingStats vk_present_pacing{};
@@ -8962,6 +8968,11 @@ struct SessionTelemetry {
                 {"service_reprobe_recoveries", vk_dx12_service_reprobe_recoveries},
                 {"service_reprobe_frames", vk_dx12_service_reprobe_frames},
                 {"service_backed_off", vk_dx12_service_backed_off},
+                {"adaptive_wait_enabled", vk_dx12_adaptive_wait_enabled},
+                {"adaptive_wait_ms_last", vk_dx12_adaptive_wait_ms_last},
+                {"adaptive_wait_rises", vk_dx12_adaptive_wait_rises},
+                {"adaptive_wait_decays", vk_dx12_adaptive_wait_decays},
+                {"adaptive_wait_svc_p95_ms", vk_dx12_adaptive_wait_svc_p95_ms},
                 {"last_gpu_ms", vk_dx12_input_stats.last_gpu_ms},
                 {"last_service_ms", vk_dx12_input_stats.last_service_ms},
                 {"service_ms_p50", vk_dx12_input_stats.service_ms_p50},
@@ -11108,6 +11119,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 } vk_slip;
                 hexen::vk_contention::Policy vk_cont_policy;
                 hexen::vk_contention::Dx12ServiceBackoff vk_dx12_backoff;
+                hexen::vk_contention::AdaptiveDx12Wait vk_dx12_adapt_wait;
                 hexen::vk_contention::PaceBeforePolicy vk_pace_before_policy;
                 hexen::vk_contention::FlowShedHold vk_shed_hold;
                 double vk_cont_prev_src_ms = 0.0;
@@ -13891,6 +13903,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             }
                                             vk_cont_policy.configure(ccfg);
                                             vk_dx12_backoff.reset();
+                                            vk_dx12_adapt_wait.reset();
                                             vk_pace_before_policy.reset();
                                             vk_shed_hold.configure(st.vk_shed_hold_ms.load(std::memory_order_relaxed));
                                             vk_cont_prev_src_ms = 0.0;
@@ -14514,6 +14527,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             ? vk_cont_policy.observe(svc, gpu_est, st.vk_trial.piggybackProxy, inst_game_fps, t_pol_now)
                                             : vk_cont_policy.current(st.vk_trial.piggybackProxy);
                                         const bool adapt_on = st.vk_adaptive_contention.load(std::memory_order_relaxed);
+                                        const bool adapt_wait_on = st.vk_dx12_async_wait_adaptive.load(std::memory_order_relaxed);
                                         if (dx_in_mode == hexen::vk_input::Mode::Auto) {
                                             if (dec.tier == hexen::vk_contention::Tier::Light) {
                                                 vk_dx12_backoff.on_load_cleared();
@@ -14523,7 +14537,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                     dx_st_fast.submits, dx_st_fast.late_draw_fallbacks,
                                                     dx_st_fast.busy_skips, dx_st_fast.backoff_service_samples,
                                                     dx_st_fast.last_backoff_service_ms, t_pol_now);
+                                                if (adapt_wait_on) {
+                                                    const uint64_t new_wait_ms = vk_dx12_adapt_wait.observe(
+                                                        dx_st_fast.backoff_service_samples,
+                                                        dx_st_fast.last_backoff_service_ms,
+                                                        dx_st_fast.late_draw_fallbacks, t_pol_now);
+                                                    vk->set_dx12_async_draw_wait_ms(new_wait_ms);
+                                                }
                                             }
+                                        } else if (dx_in_mode == hexen::vk_input::Mode::On && adapt_wait_on && using_dx_in) {
+                                            const auto dx_st_fast = vk->dx12_input_fast_stats();
+                                            const uint64_t new_wait_ms = vk_dx12_adapt_wait.observe(
+                                                dx_st_fast.backoff_service_samples,
+                                                dx_st_fast.last_backoff_service_ms,
+                                                dx_st_fast.late_draw_fallbacks, t_pol_now);
+                                            vk->set_dx12_async_draw_wait_ms(new_wait_ms);
                                         }
                                         const bool dx12_svc_backed_off =
                                             (dx_in_mode == hexen::vk_input::Mode::Auto) &&
@@ -14552,6 +14580,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             sess_tel.vk_dx12_service_reprobe_recoveries = vk_dx12_backoff.reprobe_recoveries();
                                             sess_tel.vk_dx12_service_reprobe_frames = vk_dx12_backoff.total_reprobe_frames();
                                             sess_tel.vk_dx12_service_backed_off = dx12_svc_backed_off;
+                                            sess_tel.vk_dx12_adaptive_wait_enabled = adapt_wait_on;
+                                            sess_tel.vk_dx12_adaptive_wait_ms_last = vk->dx12_async_draw_wait_ms();
+                                            sess_tel.vk_dx12_adaptive_wait_rises = vk_dx12_adapt_wait.rises();
+                                            sess_tel.vk_dx12_adaptive_wait_decays = vk_dx12_adapt_wait.decays();
+                                            sess_tel.vk_dx12_adaptive_wait_svc_p95_ms = vk_dx12_adapt_wait.last_service_p95_ms();
                                         }
                                         if (adapt_on) {
                                             vk->set_dynamic_single_submit(dec.use_single_submit && !dx_in_running);
@@ -26109,6 +26142,7 @@ int wmain(int argc, wchar_t** argv) {
     hexen::vk_input::FaultInject vk_dx12_fault_inject = hexen::vk_input::FaultInject::None;
     uint32_t vk_dx12_fault_after = 8;
     uint64_t vk_dx12_async_wait_ms = 6;
+    bool vk_dx12_async_wait_adaptive = false;
     int vk_present_mode = 2; // 0=fifo_latest, 1=fifo, 2=fifo_wait2 (DEFAULT), 3=fifo_wait1
     int vk_async_present_mode = 2;
     int vk_sync_present_mode = 2;
@@ -26446,10 +26480,20 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--vk-dx12-no-skip-wait") vk_dx12_skip_wait = false;
             else if (arg == L"--vk-dx12-async-wait" || arg.rfind(L"--vk-dx12-async-wait=", 0) == 0) {
-                const int wms = std::stoi(arg == L"--vk-dx12-async-wait" ? need() : std::wstring(arg.substr(21)));
-                if (wms < 0 || wms > 40) throw std::runtime_error("Expected --vk-dx12-async-wait 0..40");
-                vk_dx12_async_wait_ms = uint64_t(wms);
+                const std::string raw = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-dx12-async-wait" ? need() : std::wstring(arg.substr(21))));
+                if (raw == "auto") {
+                    vk_dx12_async_wait_adaptive = true;
+                    vk_dx12_async_wait_ms = 6;
+                } else {
+                    const int wms = std::stoi(raw);
+                    if (wms < 0 || wms > 40) throw std::runtime_error("Expected --vk-dx12-async-wait 0..40|auto");
+                    vk_dx12_async_wait_ms = uint64_t(wms);
+                    vk_dx12_async_wait_adaptive = false;
+                }
             }
+            else if (arg == L"--vk-dx12-adaptive-wait") vk_dx12_async_wait_adaptive = true;
+            else if (arg == L"--no-vk-dx12-adaptive-wait") vk_dx12_async_wait_adaptive = false;
             else if (arg == L"--inject-dx12-input-fault" || arg.rfind(L"--inject-dx12-input-fault=", 0) == 0) {
                 std::string spec = to_lower_ascii(utf8_from_wide(
                     arg == L"--inject-dx12-input-fault" ? need() : std::wstring(arg.substr(26))));
@@ -27695,6 +27739,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_dx12_fault_inject.store(int(vk_dx12_fault_inject));
         st.vk_dx12_fault_after.store(vk_dx12_fault_after);
         st.vk_dx12_async_wait_ms.store(vk_dx12_async_wait_ms);
+        st.vk_dx12_async_wait_adaptive.store(vk_dx12_async_wait_adaptive);
         st.vk_present_mode.store(vk_present_mode);
         st.vk_async_present_mode.store(vk_async_present_mode);
         st.vk_sync_present_mode.store(vk_sync_present_mode);

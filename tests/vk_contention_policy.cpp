@@ -555,6 +555,93 @@ void test_flow_shed_hold() {
     }
 }
 
+void test_adaptive_dx12_wait() {
+    using namespace hexen::vk_contention;
+    // 1. Clair Obscur profile (svc p50 ~1.1 ms, p95 ~1.9 ms, 26 FPS):
+    //    Starts at 6 ms, decays slowly (-1 ms / 2 s) to ceil(1.9 + 1.0) = 3 ms, holds steady with 0 rises.
+    {
+        AdaptiveDx12Wait aw;
+        check(aw.current_wait_ms() == 6, "starts at safe 6 ms");
+        double t = 0.0;
+        uint64_t cap = 6;
+        for (int i = 1; i <= 300; ++i) { // ~11.5 s at 26 FPS
+            const double svc = (i % 20 == 0) ? 1.95 : 1.15;
+            cap = aw.observe(uint64_t(i), svc, 0, t);
+            if (i < 48) check(cap == 6, "must not decay before min_samples_decay=48");
+            t += 38.46;
+        }
+        check(cap == 3, "Clair Obscur profile settles cleanly to 3 ms");
+        check(aw.decays() == 3 && aw.rises() == 0, "exact 6->5->4->3 slow decay with zero flapping");
+    }
+
+    // 2. KCD II profile (svc p50 ~2.4 ms, p95 ~5.35 ms, 43 FPS):
+    //    Target ceil(5.35 + 1.0) = 7 ms; rises cleanly once and never drops below 6 ms.
+    {
+        AdaptiveDx12Wait aw;
+        double t = 0.0;
+        uint64_t cap = 6;
+        for (int i = 1; i <= 300; ++i) {
+            const double svc = (i % 15 == 0) ? 5.35 : ((i % 5 == 0) ? 3.8 : 2.35);
+            cap = aw.observe(uint64_t(i), svc, 0, t);
+            t += 23.25;
+        }
+        check(cap == 7, "KCD II 5.35 ms p95 holds 7 ms cap");
+        check(aw.decays() == 0 && aw.rises() == 1, "zero spurious decays on KCD II");
+    }
+
+    // 3. Sudden spike + late draw on Clair Obscur: rises immediately on late draw,
+    //    respects max_wait_ms=8, and decays back smoothly once spikes clear.
+    {
+        AdaptiveDx12Wait aw;
+        double t = 0.0;
+        uint64_t late = 0;
+        for (int i = 1; i <= 300; ++i) { aw.observe(uint64_t(i), 1.8, late, t); t += 38.46; }
+        check(aw.current_wait_ms() == 3, "settled at 3 ms before spike");
+        // Late draw triggers immediate +1 ms bump!
+        ++late;
+        const uint64_t after_late = aw.observe(301, 4.2, late, t);
+        check(after_late == 4, "late draw bumps cap immediately 3 -> 4 ms");
+        // Repeated extreme late draws saturate at max_wait_ms=8 (never unbounded)
+        for (int k = 0; k < 10; ++k) {
+            t += 38.46;
+            ++late;
+            aw.observe(uint64_t(302 + k), 12.0, late, t);
+        }
+        check(aw.current_wait_ms() == 8, "hard ceiling at max_wait_ms=8");
+        // Clear spikes and run 30 s of clean 1.1 ms frames -> must decay back down to 3 ms!
+        for (int k = 0; k < 800; ++k) {
+            t += 38.46;
+            aw.observe(uint64_t(312 + k), 1.1, late, t);
+        }
+        check(aw.current_wait_ms() == 3, "decays smoothly back to 3 ms after spikes clear");
+    }
+
+    // 4. Boundary jitter (5.20 ms <-> 5.08 ms around 6.0 ms ceiling) does NOT flap 7 <-> 6!
+    {
+        AdaptiveDx12Wait aw;
+        double t = 0.0;
+        for (int i = 1; i <= 120; ++i) { aw.observe(uint64_t(i), 5.20, 0, t); t += 23.25; }
+        check(aw.current_wait_ms() == 7, "5.20 ms p95 rises to 7 ms");
+        const uint64_t d0 = aw.decays(), r0 = aw.rises();
+        for (int i = 121; i <= 360; ++i) {
+            aw.observe(uint64_t(i), (i % 2 == 0) ? 5.08 : 5.18, 0, t);
+            t += 23.25;
+        }
+        check(aw.current_wait_ms() == 7 && aw.decays() == d0 && aw.rises() == r0,
+              "hysteresis deadband prevents 7 <-> 6 boundary flapping");
+    }
+
+    // 5. Invalid / NaN / suspend samples ignored; counter reset handled cleanly.
+    {
+        AdaptiveDx12Wait aw;
+        aw.observe(1, 2.0, 0, 0.0);
+        aw.observe(2, std::numeric_limits<double>::quiet_NaN(), 0, 40.0);
+        aw.observe(3, -5.0, 0, 80.0);
+        aw.observe(4, 900.0, 0, 120.0);
+        check(aw.current_wait_ms() == 6, "invalid samples do not perturb cap");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -569,6 +656,7 @@ int main() {
     test_pace_before_policy();
     test_honest_source_fps_with_drops();
     test_flow_shed_hold();
+    test_adaptive_dx12_wait();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }
