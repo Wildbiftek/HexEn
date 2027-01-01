@@ -123,7 +123,7 @@ struct Config {
     double catchup_max_step_age_ms = 100.0;// r38 Step 2: Skip CPU catch-up steps older than this at draw time
     bool inline_gpu_flow_step = true;      // r38 Step 3A: Record GPU short-step inline inside drawCmd (no 2nd batch/stepDoneSem; default ON)
     bool flow_step_guided = true;          // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
-    bool vk_flow_8x8 = false;              // r40 Step 3: 8x8 flow field (3 px patch spacing, 1:1 with 8x8 short steps; opt-in --vk-flow-8x8 until live PASS)
+    bool vk_flow_8x8 = true;               // r40 Step 3: 8x8 flow field (3 px patch spacing, 1:1 with 8x8 short steps; default ON, --no-vk-flow-8x8 opt-out)
     int draw_pace_mode = 0;                // r40 Step 4b: 0=off, 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
 };
 

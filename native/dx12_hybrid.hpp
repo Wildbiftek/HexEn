@@ -42,7 +42,7 @@ struct Dx12Hybrid {
     bool camera=false, camera_shadow=false, recover_motion=false, prime_motion=false;
     bool legacy_slots=false;
     bool slow_prime=false, pack_graphics=false, prepare_motion=true, player_warp=false, bypass_warp=false;
-    bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false, discard_targets=false, area_proxy=false, foveate_area=false;
+    bool uma_proxy=false, compact_g2_only=false, grid_ring=false, host_grid=false, host_grid_fallback=false, discard_targets=false, area_proxy=false, foveate_area=false, flow_8x8=true;
     hexen::FinalDrawPolicy final_policy;
     hexen::FinalDrawPolicy::Stats* final_stats=nullptr;
     bool adaptive_final=false, use_final=false, draw_fit=false;
@@ -982,12 +982,13 @@ struct Dx12Hybrid {
                ID3DBlob* resolve=nullptr, UINT g1_w=320, UINT g1_h=192, UINT g2_w=384, UINT g2_h=224,
                DXGI_FORMAT output_fmt=kGridFmt, ID3DBlob* final_ps=nullptr,
                bool enable_uma_proxy=false, bool enable_grid_ring=false, bool enable_host_grid=false,
-               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false, ID3DBlob* flow_cs=nullptr, ID3DBlob* flow_catchup_cs=nullptr)
+               bool enable_discard=false, ID3DBlob* area_mid_cs=nullptr, ID3DBlob* area_out_cs=nullptr, ID3DBlob *camera_ps=nullptr, ID3DBlob *hold_cs=nullptr, bool matched_guide=false, bool adaptive=false, bool linear=false, bool high_proxy=false, ID3DBlob* flow_cs=nullptr, ID3DBlob* flow_catchup_cs=nullptr, bool enable_flow_8x8=true)
         : uma_proxy(enable_uma_proxy), grid_ring(enable_grid_ring || enable_host_grid), host_grid(enable_host_grid),
-          discard_targets(enable_discard), area_proxy(area_mid_cs != nullptr),
+          discard_targets(enable_discard), area_proxy(area_mid_cs != nullptr), flow_8x8(enable_flow_8x8),
           fmt(output_fmt), grid1_w(g1_w), grid1_h(g1_h), grid2_w(g2_w), grid2_h(g2_h),
           compact_w(std::max(g1_w, g2_w)), compact_h(g1_h + g2_h),
-          flow_w((g2_w + 15u) / 16u), flow_h((g2_h + 15u) / 16u),
+          flow_w(enable_flow_8x8 ? (g2_w + 7u) / 8u : (g2_w + 15u) / 16u),
+          flow_h(enable_flow_8x8 ? (g2_h + 7u) / 8u : (g2_h + 15u) / 16u),
           compact_pitch(enable_uma_proxy ? compact_w * 8u : ((compact_w * 8u + 255u) & ~255u)),
           grid_pitch((g2_w * 8u + 255u) & ~255u),
           grid_bytes(grid_pitch * g2_h),
@@ -1896,6 +1897,7 @@ struct Dx12Hybrid {
             cmd->Dispatch((w+7)/8,(h+7)/8,1);
         };
         if (refine) {
+            if (flow_8x8) pose.regional |= 256;
             transition(s.flow.Get(),common,uav);
             dispatch(2,flow_w,flow_h,1,17*slots+i);
             transition(s.flow.Get(),uav,common);
@@ -2393,6 +2395,7 @@ struct Dx12Hybrid {
             auto fp = params;
             auto fa = pose;
             fa.cx = s.origin_x; fa.cy = s.origin_y;
+            if (flow_8x8) fa.regional |= 256;
             fp.out_width = int(flow_w); fp.out_height = int(flow_h); fp.action = 2;
             auto gv_flow = gv;
             auto base_gpu = srv->GetGPUDescriptorHandleForHeapStart();
@@ -2450,9 +2453,10 @@ struct Dx12Hybrid {
             cmd->SetGraphicsRootSignature(root.Get());
             cmd->SetPipelineState(output_pso.Get());
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            pose.regional |= 4;
+            pose.regional |= flow_8x8 ? (4 | 256) : 4;
             cs_flow_ran = true;
         } else if (refine) {
+            if (flow_8x8) pose.regional |= 256;
             barrier(s, s.flow.Get(), read, rt);
             if (discard_targets && !(use_render_pass && s.list4)) cmd->DiscardResource(s.flow.Get(), nullptr);
             if (draw_timers) draw_timers->mark_flow_begin(cmd, i);

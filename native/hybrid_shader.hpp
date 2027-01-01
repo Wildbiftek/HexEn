@@ -440,14 +440,18 @@ Texture2D<float4> residualFlow:register(t4);
 #endif
 #ifdef HEXEN_LIVE
 // The CPU fits the last completed proxy. Refine against this capture before
-// lighting it, without waiting for its readback. One vector per 16x16 tile.
+// lighting it, without waiting for its readback. One vector per 8x8 (regional&256) or 16x16 tile.
 #ifdef HEXEN_WIDE_REFINE
 float4 refineMotion(int2 tile) {
-    int2 center=min(tile*16+8,grid2-7);
+    const bool flow8x8 = ((regional & 256) != 0);
+    const int kTile = flow8x8 ? 8 : 16;
+    const int kHalfTile = flow8x8 ? 4 : 8;
+    const int kStep = flow8x8 ? 3 : 6;
+    int2 center=min(tile*kTile+kHalfTile,grid2-(kStep+1));
     int2 prior=int2(round(displacement));
     float3 now[9];
     [unroll] for(int j=0;j<9;j++) {
-        int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
+        int2 p=clamp(center+int2(j%3-1,j/3-1)*kStep,0,grid2-1);
 #ifdef HEXEN_ASYNC_VK
         now[j]=currentAt(p);
 #else
@@ -461,7 +465,7 @@ float4 refineMotion(int2 tile) {
         if(i==144) continue;
         float cost=0;
         [unroll] for(int j=0;j<9;j++) {
-            int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
+            int2 p=clamp(center+int2(j%3-1,j/3-1)*kStep,0,grid2-1);
             float4 ref=guides.Load(int3(p-prior-d,0));
             float err=dot(abs(now[j]-ref.rgb),float3(1,1,1));
             cost+=ref.a>.5 ? min(.25,err) : .25;
@@ -480,7 +484,11 @@ float4 refineMotion(int2 tile) {
 }
 #else
 float4 refineMotion(int2 tile) {
-    int2 center=min(tile*16+8,grid2-7);
+    const bool flow8x8 = ((regional & 256) != 0);
+    const int kTile = flow8x8 ? 8 : 16;
+    const int kHalfTile = flow8x8 ? 4 : 8;
+    const int kStep = flow8x8 ? 3 : 6;
+    int2 center=min(tile*kTile+kHalfTile,grid2-(kStep+1));
     int2 prior=int2(round(displacement));
     float best=1e5, runner=1e5, initial=0;
     int2 chosen=0;
@@ -489,7 +497,7 @@ float4 refineMotion(int2 tile) {
         if(i==40) continue;
         float cost=0;
         [unroll] for(int j=0;j<9;j++) {
-            int2 p=clamp(center+int2(j%3-1,j/3-1)*6,0,grid2-1);
+            int2 p=clamp(center+int2(j%3-1,j/3-1)*kStep,0,grid2-1);
 #ifdef HEXEN_ASYNC_VK
             float3 now=currentAt(p);
             float4 ref=guideAt(p-prior-d);
@@ -748,7 +756,7 @@ float4 reconstruct(int2 p) {
 #ifdef HEXEN_ASYNC_VK
     if(regional & 4) coord-=unpackPixel(flowBytes.Load2(flowIndex(cell/16))).xy;
 #else
-    if(regional & 4) coord-=residualFlow.Load(int3(cell/16,0)).xy;
+    if(regional & 4) coord-=residualFlow.Load(int3((regional & 256) ? (cell >> 3) : (cell >> 4),0)).xy;
 #endif
     const bool contAsync = (regional & 8) != 0;
     float borderKeep = 1.0;
@@ -1228,7 +1236,11 @@ int signExt8Step(uint v) {
 void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
     int2 tile = int2(id.xy);
     if (any(tile >= outputSize)) return;
-    int2 center = min(tile * 16 + 8, grid2 - 7);
+    const bool flow8x8 = ((regional & 256) != 0);
+    const int kTile = flow8x8 ? 8 : 16;
+    const int kHalfTile = flow8x8 ? 4 : 8;
+    const int kStep = flow8x8 ? 3 : 6;
+    int2 center = min(tile * kTile + kHalfTile, grid2 - (kStep + 1));
     int2 prior = int2(round(displacement));
     int yOff = (viewPad.x & 1) ? 0 : grid1.y;
     bool stepGuided = ((viewPad.x & 4) != 0);
@@ -1236,7 +1248,7 @@ void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
     float3 nowP[9];
     int2 samplePos[9];
     [unroll] for (int j = 0; j < 9; ++j) {
-        int2 p = clamp(center + int2(j % 3 - 1, j / 3 - 1) * 6, 0, grid2 - 1);
+        int2 p = clamp(center + int2(j % 3 - 1, j / 3 - 1) * kStep, 0, grid2 - 1);
         samplePos[j] = p;
         nowP[j] = currentProxy.Load(int3(p + int2(0, yOff), 0)).rgb;
     }
@@ -1264,18 +1276,25 @@ void csFlowCatchup(uint3 id:SV_DispatchThreadID) {
         int2 pos = center;
         stepOk = true;
 
-        int2 subBase = clamp(tile * 2, int2(0, 0), int2(stepCols - 1, stepRows - 1));
         uint bestP0 = 0u;
         uint bestC0 = 0xFFFFFFFFu;
-        [unroll] for (int sy = 0; sy < 2; ++sy) {
-            int ry = min(subBase.y + sy, stepRows - 1);
-            [unroll] for (int sx = 0; sx < 2; ++sx) {
-                int rx = min(subBase.x + sx, stepCols - 1);
-                uint p = stepTiles0.Load(uint(ry * stepCols + rx) * 4u);
-                if (((p >> 16u) & 1u) != 0u) {
-                    if ((p & 0xFFFFu) == 0u) subHasZero = true;
-                    uint c = (p >> 17u) & 0x7FFFu;
-                    if (c < bestC0) { bestC0 = c; bestP0 = p; }
+        if (flow8x8) {
+            // r40 Step 3: 1:1 with the 8x8 short-step grid (zero sub-tile straddling!).
+            int2 st0 = clamp(tile, int2(0, 0), int2(stepCols - 1, stepRows - 1));
+            bestP0 = stepTiles0.Load(uint(st0.y * stepCols + st0.x) * 4u);
+            bestC0 = (((bestP0 >> 16u) & 1u) != 0u) ? ((bestP0 >> 17u) & 0x7FFFu) : 0xFFFFFFFFu;
+        } else {
+            int2 subBase = clamp(tile * 2, int2(0, 0), int2(stepCols - 1, stepRows - 1));
+            [unroll] for (int sy = 0; sy < 2; ++sy) {
+                int ry = min(subBase.y + sy, stepRows - 1);
+                [unroll] for (int sx = 0; sx < 2; ++sx) {
+                    int rx = min(subBase.x + sx, stepCols - 1);
+                    uint p = stepTiles0.Load(uint(ry * stepCols + rx) * 4u);
+                    if (((p >> 16u) & 1u) != 0u) {
+                        if ((p & 0xFFFFu) == 0u) subHasZero = true;
+                        uint c = (p >> 17u) & 0x7FFFu;
+                        if (c < bestC0) { bestC0 = c; bestP0 = p; }
+                    }
                 }
             }
         }

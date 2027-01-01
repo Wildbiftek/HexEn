@@ -3252,7 +3252,8 @@ struct OverlayState {
     std::atomic<bool> dx12_inline_gpu_step{true};   // r38 DX12 catch-up: Node-1 async compute 3-level SAD short-step (default ON, --no-dx12-inline-gpu-step opt-out)
     bool saved_direct_drive = true;                 // Persisted UI Direct Drive preference (shared across DX12 & Vulkan)
     std::atomic<bool> flow_step_guided{true};       // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
-    std::atomic<bool> vk_flow_8x8{false};           // r40 Step 3: 8x8 Vulkan flow field (opt-in --vk-flow-8x8 until live PASS)
+    std::atomic<bool> vk_flow_8x8{true};            // r40 Step 3: 8x8 Vulkan flow field (default ON; --no-vk-flow-8x8 opt-out)
+    std::atomic<bool> dx12_flow_8x8{true};          // r40 Step 3: 8x8 DX12 flow field (default ON; --no-dx12-flow-8x8 opt-out)
     std::atomic<bool> async_1x_foveate{true};       // r39 Track 3: Allow single-pass 1x foveation (e.g. 1x_640->512 or Super640) in Async mode (default ON; --no-async-1x-foveate opt-out; Foveated NR itself remains OFF by default)
     std::atomic<double> vk_shed_hold_ms{0.0};      // r37 Step 5: Optional hold time (ms) for flow shedding transitions (default 0 = pass-through)
     std::atomic<bool> vk_tile_mem{true};            // r36 Track 1: VK_QCOM_tile_memory_heap GMEM binding (default ON; --no-vk-tile-mem opt-out)
@@ -9190,7 +9191,7 @@ struct SessionTelemetry {
             {"quiet_worker",st.quiet_worker},{"quiet_present",st.quiet_present},
             {"proxy_batches",st.proxy_batches.load()},{"inline_batches",st.inline_batches.load()},
             {"worker_wakes",st.worker_wakes.load()},{"merged_waits",st.merged_waits},{"precision_waits",st.precision_waits},
-            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step.load(std::memory_order_relaxed)},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},{"async_1x_foveate",st.async_1x_foveate.load()},
+            {"fence_pack",st.fence_pack},{"draw_fit",st.draw_fit},{"dx12_uma_proxy",st.dx12_uma_proxy},{"dx12_grid_ring",st.dx12_grid_ring || (st.framewarp_player && !hybrid.slip_sizes.empty())},{"framewarp_player",st.framewarp_player},{"dx12_host_grid",st.dx12_host_grid},{"dx12_host_grid_fallback",st.dx12_host_grid_fallback},{"dx12_discard",st.dx12_discard},{"dx12_compute_flow",st.dx12_compute_flow},{"dx12_render_pass",st.dx12_render_pass},{"dx12_defer_join",st.dx12_defer_join},{"dx12_area_proxy",st.dx12_area_proxy && (!ran_player_sync || !st.sync_verify)},{"dx12_foveate_area",st.dx12_foveate_area},{"dx12_wide_refine",st.dx12_wide_refine},{"dx12_inline_gpu_step",st.dx12_inline_gpu_step.load(std::memory_order_relaxed)},{"dx12_flow_8x8",st.dx12_flow_8x8.load(std::memory_order_relaxed)},{"dx12_early_pickup",st.dx12_early_pickup},{"flow_step_guided",st.flow_step_guided.load()},{"async_1x_foveate",st.async_1x_foveate.load()},
             {"dx12_draw_timers", st.dx12_draw_timers ? Json{
                 {"enabled", true},
                 {"samples", dx12_draw_timers.samples},
@@ -13705,7 +13706,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #else
                                                     false,
 #endif
-                                                    flow_cs.Get(), flow_catchup_cs.Get());
+                                                    flow_cs.Get(), flow_catchup_cs.Get(),
+                                                    st.dx12_flow_8x8.load(std::memory_order_relaxed));
                                                 r->use_render_pass = st.dx12_render_pass;
                                                 r->foveate_area = st.dx12_foveate_area;
                                                 r->eval_flow_readback = (st.eval_motion_match_stride.load(std::memory_order_relaxed) > 0);
@@ -26197,7 +26199,8 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_inline_gpu_step = true;     // r38 Step 3A: Record GPU short-step inline inside drawCmd (default ON; --no-vk-inline-gpu-step opt-out)
     bool has_direct_drive_arg = false;
     bool flow_step_guided = true;       // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
-    bool vk_flow_8x8 = false;           // r40 Step 3: 8x8 Vulkan flow field (opt-in --vk-flow-8x8 until live PASS)
+    bool vk_flow_8x8 = true;            // r40 Step 3: 8x8 Vulkan flow field (default ON; --no-vk-flow-8x8 opt-out)
+    bool dx12_flow_8x8 = true;          // r40 Step 3: 8x8 DX12 flow field (default ON; --no-dx12-flow-8x8 opt-out)
     bool async_1x_foveate = true;       // r39 Track 3: Single-pass 1x Async foveation (default ON; --no-async-1x-foveate opt-out; Foveated NR itself remains OFF by default)
     double vk_shed_hold_ms = 0.0;
     bool vk_tile_mem = true;
@@ -26631,6 +26634,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-flow-step-guided") flow_step_guided = false;
             else if (arg == L"--vk-flow-8x8") vk_flow_8x8 = true;
             else if (arg == L"--no-vk-flow-8x8") vk_flow_8x8 = false;
+            else if (arg == L"--dx12-flow-8x8") dx12_flow_8x8 = true;
+            else if (arg == L"--no-dx12-flow-8x8") dx12_flow_8x8 = false;
             else if (arg == L"--async-1x-foveate") async_1x_foveate = true;
             else if (arg == L"--no-async-1x-foveate") async_1x_foveate = false;
             else if (arg == L"--vk-shed-hold-ms" || arg.rfind(L"--vk-shed-hold-ms=", 0) == 0) {
@@ -27810,6 +27815,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_inline_gpu_step.store(vk_inline_gpu_step);
         st.flow_step_guided.store(flow_step_guided);
         st.vk_flow_8x8.store(vk_flow_8x8);
+        st.dx12_flow_8x8.store(dx12_flow_8x8);
         st.async_1x_foveate.store(async_1x_foveate);
         st.vk_shed_hold_ms.store(vk_shed_hold_ms);
         st.vk_tile_mem.store(vk_tile_mem);

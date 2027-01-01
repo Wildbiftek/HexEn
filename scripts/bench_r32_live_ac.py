@@ -538,6 +538,7 @@ def extract_session_metrics(
         "vk_dx12_adaptive_wait_decays": (int(sess["vk_dx12_input"].get("adaptive_wait_decays") or 0) if isinstance(sess.get("vk_dx12_input"), dict) and "adaptive_wait_decays" in sess["vk_dx12_input"] else None),
         "vk_dx12_adaptive_wait_svc_p95_ms": (_r(float(sess["vk_dx12_input"]["adaptive_wait_svc_p95_ms"]), 2) if isinstance(sess.get("vk_dx12_input"), dict) and sess["vk_dx12_input"].get("adaptive_wait_svc_p95_ms") is not None else None),
         "vk_flow_8x8": (bool((sess.get("vk_flow_catchup") or {}).get("vk_flow_8x8")) if isinstance(sess.get("vk_flow_catchup"), dict) and "vk_flow_8x8" in sess["vk_flow_catchup"] else None),
+        "dx12_flow_8x8": (bool(sess["dx12_flow_8x8"]) if "dx12_flow_8x8" in sess else None),
         "effective_queue_depth": (
             (2 if vk_actual_present_mode == "fifo_wait2" else (1 if vk_actual_present_mode == "fifo_wait1" else (0 if vk_actual_present_mode in ("fifo", "fifo_latest") else None)))
             if presentation == "vulkan"
