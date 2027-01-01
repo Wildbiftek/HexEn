@@ -16575,9 +16575,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const bool job_armed = detached && !vk_no_npu_cur;
                                         pin.npu_busy = htp_busy || job_armed;
                                         const double raw_start = pipe.npu_start_ms_atomic.load(std::memory_order_acquire);
+                                        const double est_proxy_lead = vk->dx12_input_active()
+                                            ? 1.8
+                                            : std::clamp(vk->last_proxy_service_ms(), 1.8, 30.0);
                                         pin.npu_start_ms = (htp_busy && raw_start > 0.0)
                                             ? raw_start
-                                            : std::min(started, t_frame0 + 1.8);
+                                            : std::min(started, t_frame0 + est_proxy_lead);
                                         pin.npu_ema_ms = pipe.npu_ema_ms_atomic.load(std::memory_order_acquire);
                                         const uint64_t la_drop = vk_la_dropped_accum;
                                         vk_la_dropped_accum = 0;

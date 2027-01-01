@@ -1229,6 +1229,47 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             ], blocks=n_blocks),
         ))
 
+    if "r42_step1_uni" in want or "r42_all" in want:
+        plan.append((
+            "r42_step1_uni_640",
+            f"r42 Step 1+4 Uniform 1x_640 (scorer OFF, {n_blocks} blocks): Vulkan (+draw-complete-watch) vs DX12 Overlap",
+            mirrored_schedule([
+                ("r42_uni_vk", "async", "vulkan", "1x_640", ["--vk-draw-complete-watch"], False),
+                ("r42_uni_dx12", "async", "dx12", "1x_640", ["--dx12-draw-timers"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r42_step1_fov" in want or "r42_all" in want:
+        plan.append((
+            "r42_step1_fov_512",
+            f"r42 Step 1+4 1x Foveated 1x_512 (scorer OFF, {n_blocks} blocks): Vulkan (+draw-complete-watch) vs DX12 Overlap",
+            mirrored_schedule([
+                ("r42_fov_vk", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-draw-complete-watch"], True),
+                ("r42_fov_dx12", "async", "dx12", "1x_640", ["--foveate", "step", "--dx12-draw-timers"], True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r42_step5a_pure_vk" in want or "r42_all" in want:
+        plan.append((
+            "r42_step5a_pure_vk",
+            f"r42 Step 5a Pure Vulkan Android/Linux Path ({n_blocks} blocks): uni vs fov (Late Apex ON) vs fov (Late Apex OFF)",
+            mirrored_schedule([
+                ("r42_pvk_uni", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off", "--vk-draw-complete-watch"], False),
+                ("r42_pvk_fov", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off", "--foveate", "step", "--vk-draw-complete-watch"], True),
+                ("r42_pvk_fov_nola", "async", "vulkan", "1x_640", ["--vk-dx12-input", "off", "--foveate", "step", "--no-vk-late-apex", "--vk-draw-complete-watch"], True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r42_step5b_dx12_8x8" in want or "r42_all" in want:
+        plan.append((
+            "r42_step5b_dx12_8x8",
+            f"r42 Step 5b DX12 8x8 vs 16x16 Repeat Gate (var_speed, scorer ON, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r42_dx12_16x16", "async", "dx12", "1x_640", ["--no-dx12-flow-8x8", "--dx12-draw-timers"] + r38_mme, False),
+                ("r42_dx12_8x8", "async", "dx12", "1x_640", ["--dx12-draw-timers"] + r38_mme, False),
+            ], blocks=n_blocks),
+        ))
+
     if "r36_kcd2_gap" in want:
         plan.append((
             "r36_kcd2_gap_640",
@@ -2214,6 +2255,7 @@ def main() -> int:
                              "r38_dx12_catchup", "r38_dx12_motion", "r38_dx12_orbit", "r38_dx12_sync",
                              "r38_dx12_node1", "r38_dx12_n1_motion", "r38_dx12_n1_orbit",
                              "r41_all", "r41_shadow", "r41_late_apex", "r41_late_apex_fov", "r41_late_apex_mme", "r41_late_apex_mme_fov",
+                             "r42_all", "r42_step1_uni", "r42_step1_fov", "r42_step5a_pure_vk", "r42_step5b_dx12_8x8",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
@@ -2305,10 +2347,10 @@ def main() -> int:
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if args.camera_macro != "off":
             return cam_cfg
-        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512"):
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512", "r42_step1_uni_640", "r42_step1_fov_512", "r42_step5a_pure_vk"):
             return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
-        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640", "r41_late_apex_mme640", "r41_late_apex_mme_fov512"):
+        if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640", "r41_late_apex_mme640", "r41_late_apex_mme_fov512", "r42_step5b_dx12_8x8"):
             return cm.CameraMacroConfig(mode="var_speed", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         return cam_cfg

@@ -4445,6 +4445,30 @@ struct ApexRenderer final : AsyncVk {
                                 }
                             }
                         }
+                        // r42 Step 5a: On Pure Vulkan under heavy GPU contention, back-to-back proxies
+                        // from a delayed graphics-queue burst can drain < 2 ms apart. If a newer proxy
+                        // was already armed (obsSeq > seenSeq) AND has already completed on the GPU,
+                        // skip delivering the stale superseded frame so Hexagon V81 does not burn an
+                        // inference that the newer frame would overwrite before the next display.
+                        {
+                            uint64_t newerTick = 0;
+                            bool hasNewer = false;
+                            {
+                                std::lock_guard<std::mutex> lk(obsMu);
+                                if (!obsQuit && obsSeq > seenSeq && obsRequested > vkTick) {
+                                    hasNewer = true;
+                                    newerTick = obsRequested;
+                                }
+                            }
+                            if (hasNewer) {
+                                uint64_t curDone = 0;
+                                if (vkGetSemaphoreCounterValue(dev, proxyDoneSem, &curDone) == VK_SUCCESS &&
+                                    curDone >= newerTick) {
+                                    if (direct) ++direct->superseded;
+                                    continue;
+                                }
+                            }
+                        }
                         if (slot >= 0 && slot < 3 && tryClaimDelivery(fseq, del)) {
                             std::lock_guard<std::mutex> plk(pickupInvokeMu);
                             if (cb && *cb) {
