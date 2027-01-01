@@ -379,7 +379,26 @@ struct AsyncVk {
         double recon_after_acq_ms = -1.0;
         double draw_end_to_host_complete_ms = -1.0;
     };
+    struct C2SStageStat {
+        double mean_ms = 0.0;
+        double p50_ms = 0.0;
+        double p95_ms = 0.0;
+        double over10_pct = 0.0;
+    };
+    struct C2SBreakdownStats {
+        uint64_t samples = 0;
+        C2SStageStat cap_to_present_entry;
+        C2SStageStat present_wait;
+        C2SStageStat dx12_wait;
+        C2SStageStat acquire;
+        C2SStageStat select_wait;
+        C2SStageStat upload_cpu;
+        C2SStageStat record_cmd;
+        C2SStageStat submit_cpu;
+        C2SStageStat total_c2s;
+    };
     virtual PresentPacingStats present_pacing_stats() const { return {}; }
+    virtual C2SBreakdownStats c2s_breakdown_stats() const { return {}; }
     virtual uint64_t pace_before_capture_wait_count() const { return 0; }
     virtual void seed_pacing_samples_for_test(size_t /*count*/) {}
     virtual LastPresentWaitTimes last_present_wait_times() const { return {}; }

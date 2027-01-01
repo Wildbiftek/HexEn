@@ -8221,6 +8221,7 @@ struct SessionTelemetry {
     hexen::late_apex::PolicyStats vk_late_apex_policy_stats{};
     hexen::late_apex::RingLedger vk_corr_ring_ledger{};
     AsyncVk::PresentPacingStats vk_present_pacing{};
+    AsyncVk::C2SBreakdownStats vk_c2s_breakdown{};
     uint64_t vk_pace_before_newer_frame = 0;
     uint64_t vk_pace_before_same_frame = 0;
     uint64_t vk_pace_before_no_frame = 0;
@@ -8549,6 +8550,7 @@ struct SessionTelemetry {
         vk_late_apex_policy_stats = {};
         vk_corr_ring_ledger = {};
         vk_present_pacing = {};
+        vk_c2s_breakdown = {};
         vk_dx12_input_stats = {};
         vk_dx12_input_active = false;
         vk_cont_stats = {};
@@ -9185,6 +9187,28 @@ struct SessionTelemetry {
                 {"proxy_piggybacked", vk_present_pacing.proxy_piggybacked},
                 {"proxy_early", vk_present_pacing.proxy_early},
             }},
+            {"vk_c2s_breakdown", [&]() -> Json {
+                auto mk = [](const AsyncVk::C2SStageStat& st) -> Json {
+                    return Json{
+                        {"mean_ms", std::round(st.mean_ms * 1000.0) * 0.001},
+                        {"p50_ms", std::round(st.p50_ms * 1000.0) * 0.001},
+                        {"p95_ms", std::round(st.p95_ms * 1000.0) * 0.001},
+                        {"over10_pct", std::round(st.over10_pct * 100.0) * 0.01},
+                    };
+                };
+                return Json{
+                    {"samples", vk_c2s_breakdown.samples},
+                    {"cap_to_present_entry", mk(vk_c2s_breakdown.cap_to_present_entry)},
+                    {"present_wait", mk(vk_c2s_breakdown.present_wait)},
+                    {"dx12_wait", mk(vk_c2s_breakdown.dx12_wait)},
+                    {"acquire", mk(vk_c2s_breakdown.acquire)},
+                    {"select_wait", mk(vk_c2s_breakdown.select_wait)},
+                    {"upload_cpu", mk(vk_c2s_breakdown.upload_cpu)},
+                    {"record_cmd", mk(vk_c2s_breakdown.record_cmd)},
+                    {"submit_cpu", mk(vk_c2s_breakdown.submit_cpu)},
+                    {"total_c2s", mk(vk_c2s_breakdown.total_c2s)},
+                };
+            }()},
             {"present_join", [&]() -> Json {
                 Json rows = Json::array();
                 for (const auto& pj : present_join_samples) {
@@ -11268,6 +11292,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (ps.present_samples > 0 || ps.wait_calls > 0 ||
                                 sess_tel.vk_present_pacing.present_samples == 0) {
                                 sess_tel.vk_present_pacing = ps;
+                            }
+                            const auto c2s = vk->c2s_breakdown_stats();
+                            if (c2s.samples > 0 || sess_tel.vk_c2s_breakdown.samples == 0) {
+                                sess_tel.vk_c2s_breakdown = c2s;
                             }
                             const auto sps = vk->frame_stage_split_samples();
                             if (!sps.empty() && sps.size() >= sess_tel.frame_stage_split.size()) {

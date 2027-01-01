@@ -589,6 +589,33 @@ struct ApexRenderer final : AsyncVk {
     size_t dx12WaitWriteIdx = 0;
     size_t presentCallWriteIdx = 0;
     LastPresentWaitTimes lastPresentWaits{};
+    // r42 Step 4: O(1) ring buffers for per-frame capture -> submit sub-stage breakdown
+    // (sorted only once at session flush inside c2s_breakdown_stats()).
+    std::vector<double> c2sEntrySamples;
+    std::vector<double> c2sPresWaitSamples;
+    std::vector<double> c2sDx12WaitSamples;
+    std::vector<double> c2sAcquireSamples;
+    std::vector<double> c2sSelectWaitSamples;
+    std::vector<double> c2sUploadSamples;
+    std::vector<double> c2sRecordSamples;
+    std::vector<double> c2sSubmitOnlySamples;
+    std::vector<double> c2sTotalSamples;
+    size_t c2sWriteIdx = 0;
+
+    static C2SStageStat summarizeC2S(const std::vector<double>& src) {
+        C2SStageStat st{};
+        if (src.empty()) return st;
+        double sum = 0.0;
+        size_t over10 = 0;
+        for (double v : src) {
+            sum += v;
+            if (v > 10.0) ++over10;
+        }
+        st.mean_ms = sum / double(src.size());
+        st.over10_pct = 100.0 * double(over10) / double(src.size());
+        samplePctPair(src, st.p50_ms, st.p95_ms);
+        return st;
+    }
 
     static void pushRingSample(std::vector<double>& buf, size_t& idx, double val) {
         constexpr size_t kMax = 4096;
@@ -4630,13 +4657,16 @@ struct ApexRenderer final : AsyncVk {
             return false;
         }
         auto& s = slots[drawSlot];
+        const double tPresEntry = nowMs();
         s.drawCaptureWallMs = (armedFrameCaptureWallMs > 0.0) ? armedFrameCaptureWallMs : s.captureWallMs;
         armedFrameCaptureWallMs = 0.0;
+        const double thisCapToEntryMs = (s.drawCaptureWallMs > 0.0) ? std::max(0.0, tPresEntry - s.drawCaptureWallMs) : 0.0;
         s.drawPresentQpc = 0;
         lastPresentWaits = {};
         double thisPresentWaitMs = 0.0;
         double thisDx12WaitMs = 0.0;
         double thisAcquireMs = 0.0;
+        double thisSelectWaitMs = 0.0;
         auto abortPresent = [&]() -> bool {
             for (auto& lease : wgcLeases) {
                 if (lease.slot == drawSlot) lease.drawSubmitted = true;
@@ -4858,7 +4888,11 @@ struct ApexRenderer final : AsyncVk {
         }
 
         // Allow late selection of the freshest NPU correction right after WSI admission!
-        if (select) select();
+        if (select) {
+            const double tsel0 = nowMs();
+            select();
+            thisSelectWaitMs = std::max(0.0, nowMs() - tsel0);
+        }
 
         // Direct Vulkan 1.4 Host Image Copy (vkCopyMemoryToImage) for tiled guide & edit (edit-only when resident guide!)
         s.uploadCpuMs = 0.0;
@@ -5099,10 +5133,29 @@ struct ApexRenderer final : AsyncVk {
         s.drawMeta = armedDrawMeta;
         if (s.drawMeta.draw_seq == 0) s.drawMeta.draw_seq = s.drawSubmitSeq;
         armedDrawMeta = {};
+        const double tSubCall0 = nowMs();
+        const double thisRecordCmdMs = std::max(0.0, tSubCall0 - ts0);
         vk_check(vkQueueSubmit2(gfxQueue, runStepBatch ? 2u : 1u, subs, s.drawFence), "vkQueueSubmit2(draw)");
+        const double tSubCall1 = nowMs();
+        const double thisSubmitOnlyMs = std::max(0.0, tSubCall1 - tSubCall0);
         if (includeProxy) lastProxyOnGfx = true;
         if (runStepBatch) lastStepOnGfx = true;
-        s.submitCpuMs = nowMs() - ts0;
+        s.submitCpuMs = tSubCall1 - ts0;
+        if (s.drawCaptureWallMs > 0.0) {
+            const double thisTotalC2sMs = std::max(0.0, subWallMs - s.drawCaptureWallMs);
+            size_t i0 = c2sWriteIdx, i1 = c2sWriteIdx, i2 = c2sWriteIdx, i3 = c2sWriteIdx;
+            size_t i4 = c2sWriteIdx, i5 = c2sWriteIdx, i6 = c2sWriteIdx, i7 = c2sWriteIdx, i8 = c2sWriteIdx;
+            pushRingSample(c2sEntrySamples, i0, thisCapToEntryMs);
+            pushRingSample(c2sPresWaitSamples, i1, thisPresentWaitMs);
+            pushRingSample(c2sDx12WaitSamples, i2, thisDx12WaitMs);
+            pushRingSample(c2sAcquireSamples, i3, thisAcquireMs);
+            pushRingSample(c2sSelectWaitSamples, i4, thisSelectWaitMs);
+            pushRingSample(c2sUploadSamples, i5, s.uploadCpuMs);
+            pushRingSample(c2sRecordSamples, i6, thisRecordCmdMs);
+            pushRingSample(c2sSubmitOnlySamples, i7, thisSubmitOnlyMs);
+            pushRingSample(c2sTotalSamples, i8, thisTotalC2sMs);
+            ++c2sWriteIdx;
+        }
         if (watchDrawDone && drawTicket > 0) {
             {
                 std::lock_guard<std::mutex> lk(drawObsMu);
@@ -5850,6 +5903,21 @@ struct ApexRenderer final : AsyncVk {
         ps.proxy_piggybacked = proxyPiggybackedCount;
         ps.proxy_early = proxyEarlyCount;
         return ps;
+    }
+
+    C2SBreakdownStats c2s_breakdown_stats() const override {
+        C2SBreakdownStats out{};
+        out.samples = uint64_t(c2sTotalSamples.size());
+        out.cap_to_present_entry = summarizeC2S(c2sEntrySamples);
+        out.present_wait = summarizeC2S(c2sPresWaitSamples);
+        out.dx12_wait = summarizeC2S(c2sDx12WaitSamples);
+        out.acquire = summarizeC2S(c2sAcquireSamples);
+        out.select_wait = summarizeC2S(c2sSelectWaitSamples);
+        out.upload_cpu = summarizeC2S(c2sUploadSamples);
+        out.record_cmd = summarizeC2S(c2sRecordSamples);
+        out.submit_cpu = summarizeC2S(c2sSubmitOnlySamples);
+        out.total_c2s = summarizeC2S(c2sTotalSamples);
+        return out;
     }
 
     uint64_t pace_before_capture_wait_count() const override {

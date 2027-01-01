@@ -553,6 +553,7 @@ def extract_session_metrics(
         "vk_corr_ring_uploads": (int(sess["vk_corr_ring"].get("uploads_performed") or 0) if isinstance(sess.get("vk_corr_ring"), dict) else None),
         "vk_corr_ring_reused": (int(sess["vk_corr_ring"].get("uploads_reused") or 0) if isinstance(sess.get("vk_corr_ring"), dict) else None),
         "vk_corr_ring_saved_mb": (_r(float(sess["vk_corr_ring"].get("bytes_saved_by_reuse") or 0) / (1024.0 * 1024.0), 1) if isinstance(sess.get("vk_corr_ring"), dict) else None),
+        "vk_c2s_breakdown": (sess["vk_c2s_breakdown"] if isinstance(sess.get("vk_c2s_breakdown"), dict) and int(sess["vk_c2s_breakdown"].get("samples") or 0) > 0 else None),
         "effective_queue_depth": (
             (2 if vk_actual_present_mode == "fifo_wait2" else (1 if vk_actual_present_mode == "fifo_wait1" else (0 if vk_actual_present_mode in ("fifo", "fifo_latest") else None)))
             if presentation == "vulkan"
