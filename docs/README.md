@@ -1,6 +1,6 @@
 # HexEn field guide
 
-**[r40 Contact Patch](R40_RELEASE.md)** ([validation report](R40_VALIDATION_AND_FINDINGS.md)) is the latest release, promoting a dense **`8×8` still-safe step-guided optical flow field** to default ON across both Vulkan and DX12 (`--vk-flow-8x8` / `--dx12-flow-8x8`, `24,720/24,720` bit-exact Adreno SPIR-V parity at `0.078–0.102 ms`, restoring stationary HUD accuracy while slashing moving error), adding QPC-joined per-frame `capture → submit → GPU → on screen` stage forensics, auditing `1×` Async Foveation picture quality on matched `2880×1800` crops (Foveated NR stays OFF by default), and verifying `797/797` idle-GPU repo tests + `200/200 VALID` live AC arms. **[r39 Slingshot](R39_RELEASE.md)** ([validation report](R39_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r40 history.
+**[r41 Late Apex](R41_RELEASE.md)** ([validation report](R41_VALIDATION_AND_FINDINGS.md)) is the latest release, introducing a GPU-fenced 4-slot immutable `CorrectionRing` and capture-decoupled Vulkan Async **`--vk-late-apex deferred` (Default ON, `--no-vk-late-apex` opt-out)** that slashes UE5 `1×` foveated confirmed age **`−34.4 / −32.2 ms` (`80.6/125.6 → 45.2/90.8 ms`)**, cuts `recon_p95` **`51.0 → 2.00 ms`**, drops variable-speed mismatch **`−84%` (`6.54 → 1.04%`, `0.00%` still)**, beats DX12 Overlap `7/7 PASS` in *Clair Obscur*, and stands down `97.2%` cleanly on CryEngine *KCD II* (`7/7 Primary + 4/4 Picture PASS`). **[r40 Contact Patch](R40_RELEASE.md)** ([validation report](R40_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r41 history.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -9,8 +9,9 @@ For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
 For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
 
-## Recent releases & validation (r30–r40)
+## Recent releases & validation (r30–r41)
 
+- [r41 · Late Apex release notes](R41_RELEASE.md) & [two-game live AC validation & Late-Apex scheduling report](R41_VALIDATION_AND_FINDINGS.md)
 - [r40 · Contact Patch release notes](R40_RELEASE.md) & [two-game live AC validation & 8×8 flow report](R40_VALIDATION_AND_FINDINGS.md)
 - [r39 · Slingshot release notes](R39_RELEASE.md) & [two-game live AC validation & separable proxy audit](R39_VALIDATION_AND_FINDINGS.md)
 - [r38 · Direct Drive release notes](R38_RELEASE.md) & [two-game live AC validation & DX12 catch-up](R38_VALIDATION_AND_FINDINGS.md)

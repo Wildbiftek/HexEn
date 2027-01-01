@@ -23,35 +23,35 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r40 · CONTACT PATCH](docs/R40_RELEASE.md)**
+**[RELEASE r41 · LATE APEX](docs/R41_RELEASE.md)**
 
-*Dense `8×8` Still-Safe Step-Guided Optical Flow Default ON on Both Vulkan & DX12 (`14.5%` UE5 / `7.7%` CryEngine Vulkan Moving Error, `8.4%` DX12 CryEngine `7/7 PASS`, Stationary Text Restored to `0.10%` UE5 / `0.28%` KCD II, `24,720/24,720` Bit-Exact Adreno SPIR-V at `0.102 ms`), Per-Frame `capture → submit → GPU → on screen` Forensics, Matched `2880×1800` `1×` Foveation Crop Audit, and `797/797` Idle-GPU Test Gate.*
+*Capture-Decoupled Late-Apex Vulkan Async Scheduling Default ON (`--vk-late-apex deferred`, `--no-vk-late-apex` opt-out) on a 4-Slot Immutable GPU-Fenced `CorrectionRing`: UE5 Confirmed Age `80.6/125.6 → 45.2/90.8 ms` (`−34.4 / −32.2 ms`), `99.5–99.7%` Own-Frame Catch Rate, `var_speed` Mismatch `6.54% → 1.04%` (`−84%`, Still `0.00%`), `recon` Preemption Tail `51.0 → 2.00 ms` (`25×` Lower), `7/7 PASS` Beating DX12 Overlap in UE5 (`+1.22` FPS, `−23.4 ms` cAge95, `−0.34 W`), and `97.2%` Self-Validating Stand-Down in CryEngine (`7/7` + `4/4` Picture PASS).*
 
 ```text
-  // HEXEN R40 · CONTACT PATCH           [200/200 LIVE AC ARMS VALID | 0 FAULTS | 0 BACKOFFS]
-  ────────────────────────────────────────────────────────────────────────────────────────────
-   8x8 FLOW FIELD [UE5  ] ████████████  VK 14.5% (-18.5pt) | DX12 11.6% | STILL 0.10% | 0.11ms
-   8x8 FLOW FIELD [KCD2 ] ████████████  VK  7.7% (-13.0pt) | DX12  8.4% | STILL 0.28% | 7/7*
-   ADRENO SPIR-V  [X2-90] ████████████  24,720/24,720 EXACT (100%) | 0.102ms FULL PAN (<=0.16)
-   STAGE SPLIT    [4a   ] ████████████  CAPTURE -> SUBMIT -> GPU START -> GPU END -> ON SCREEN
-   IDLE-GPU GATE  [FULL ] ████████████  797/797 REPO TESTS | 8/8 HW SUITES | 4/4 VERIFY PASS
-  ────────────────────────────────────────────────────────────────────────────────────────────
-   Auto -> DX12 Overlap (8x8 flow ON) | Vulkan: 8x8 flow ON + separable proxy + 6ms + fifo_wait2
-   1x Async Foveation tested on matched 2880x1800 crops (38.7-40.0 dB center) | Foveated NR OFF
+  // HEXEN GRAND PRIX R41 · LATE APEX    [FROZEN 9aabe30 | 88/90 FINAL AC ARMS VALID | 0 FAULTS]
+  ──────────────────────────────────────────────────────────────────────────────────────────────
+   LATE APEX [UE5 512] ████████████  cAge50 -34.4ms (45.2) | cAge95 -32.2ms (90.8) | 99.5% HIT
+   PICTURE   [UE5 VAR] ████████████  BAD TILES 6.54 -> 1.04% (-84%) | STILL 0.00% | 0 BACKOFFS
+   GPU STALL [RECON  ] ████████████  RECON p95 51.0 -> 2.00ms (25x LOWER) | +0.18 GAME FPS
+   VS DX12   [UE5 512] ████████████  7/7 PASS: +1.22 FPS | +1.12/s FRESH | -23.4ms cAge95 | -0.34W
+   AUTO-SAFE [KCD2   ] ████████████  97.2% STAND-DOWN | 7/7 PRIMARY PASS | 4/4 PICTURE PASS
+  ──────────────────────────────────────────────────────────────────────────────────────────────
+   Auto -> DX12 Overlap (unchanged) | Vulkan Async: --vk-late-apex deferred ON (--no-vk-late-apex)
+   4-slot immutable CorrectionRing | Ground-truth s2g anchor + Possibility-1 Absorption Guard
 ```
 
-**r39 brought the boost. r40 puts four times as many tires on the tarmac — packing a dense `8×8` still-safe optical flow field into both Vulkan and DX12 so HexEn grips through variable-speed corners while keeping stationary HUD text locked down.**
+**r40 put four times as many tires on the tarmac. r41 teaches HexEn how to brake late — holding Vulkan Async draws right to the apex of Adreno's graphics queue so Hexagon V81's brand-new lighting correction latches onto the *exact frame being drawn* instead of arriving one lap too late.**
 
-In **r40 · Contact Patch**, we audited **200 live AC arms (`200/200 VALID`, `0` faults, `0` backoffs)** across **Unreal Engine 5** (*Clair Obscur: Expedition 33*) and **CryEngine** (*Kingdom Come: Deliverance II*), 6-clip aligned & offset offline replays, QPC-joined per-frame stage forensics, matched `2880×1800` foveation crops, and **797/797** idle-GPU tests, keeping **`Auto → DX12 Overlap`** as the Windows default (**Pure Vulkan `--vk-dx12-input off`** one flag away) and shipping dense `8×8` still-safe motion tracking across both backends (every new default keeps a `--no-*` CLI opt-out):
+In **r41 · Late Apex**, we built a **4-slot immutable GPU-fenced `CorrectionRing`** (`native/correction_ring.hpp`), read-only shadow/preemption telemetry (`--late-apex-shadow`), and a **capture-decoupled, self-validating `LateApexPolicy`** (`native/late_apex_policy.hpp`, **Default ON** on Vulkan Async; opt out anytime with `--no-vk-late-apex`), frozen on `9aabe30` and verified across **Unreal Engine 5** (*Clair Obscur: Expedition 33*) and **CryEngine** (*Kingdom Come: Deliverance II*), while keeping **`Auto → DX12 Overlap`** as the Windows default:
 
-- **Dense `8×8` Still-Safe Step-Guided Flow Field on Both Vulkan & DX12 (`--vk-flow-8x8` & `--dx12-flow-8x8`, Default ON):**
-  Quadruples motion-vector grid density (`16×16 → 8×8`, `3 px` spacing, 1:1 with `8×8` measured short steps) with a stricter still-safe accept gate (`stepDelta==(0,0)` & 4-subtile zero veto + `0.77×initial` / `0.020` margin) and unclipped short-chain guard — **`24,720/24,720` (`100.00%`)** bit-exact Adreno SPIR-V parity at **`0.078–0.102 ms`** (`640×360`, **35–51% faster** than r38's `0.158 ms` shader). On frozen `39ffa75` (`var_speed`): Vulkan cuts moving error **`32.88% → 14.54%` (`−18.53 pp`)** in *Clair Obscur* (still restored to `0.10%`) and **`20.75% → 7.66%` (`−12.98 pp`)** in *KCD II* (still `0.28%`, `0` regressions); DX12 `8×8` vs `16×16` passes **`PRIMARY GATE: PASS (7/7 + 4/4 picture)`** in *KCD II* (`Mov 10.14% → 8.39%`, `Stl 0.45% → 0.34%`) and strictly improves *Clair Obscur* `Stl` (`0.18% → 0.11%`) and `GU` (`0.30% → 0.13%`). Opt-out: `--no-vk-flow-8x8` / `--no-dx12-flow-8x8`.
-- **Per-Frame `capture → submit → GPU → on screen` Forensics & Disciplined Default Gate:**
-  Added 1:1 QPC-joined per-frame stage split + queue-depth telemetry across both backends (`--dx12-draw-timers`), pinpointing Vulkan's UE5 `cAge50` gap to `+12.8 ms` longer `submit → GPU start` queue wait (`1.81` vs `1.75 ms` GPU exec). Tested and **rejected as defaults** `fifo_wait1`, `--vk-draw-pace fence|late_depth1|both` (all starved ~24 FPS UE5), and `--vk-dx12-async-wait auto` (`0.65%` late draws vs `0.07%` fixed `6 ms`) — keeping proven **`fifo_wait2`**, **`--vk-draw-pace off`**, and fixed **`--vk-dx12-async-wait 6`** (opt-in flags retained).
-- **Matched `2880×1800` `1×` Foveation Picture Audit, Pure Vulkan Controls & Full Idle-GPU Gate:**
-  Verified `1×` Async Foveation (`1x_512`) keeps `38.74–39.96 dB` in the protected `60%×60%` center (`36.09–36.64 dB` moving outer/HUD; **Foveated NR remains OFF by default**), verified Pure Vulkan (`--vk-dx12-input off`) controls across both games, and passed **797/797** repo tests (`skipped=17`), **8/8** standalone idle-GPU hardware suites, and **4/4** `--verify-*` parity checks. See the [full r40 validation report](docs/R40_VALIDATION_AND_FINDINGS.md) and sanitized benchmark JSONs ([Clair Obscur](docs/benchmarks/r40_clair_summary.json), [KCD II](docs/benchmarks/r40_kcd2_summary.json)).
+- **Capture-Decoupled Late-Apex Vulkan Async Scheduling (`--vk-late-apex deferred`, Default ON):**
+  WGC capture and DX12 proxy → Hexagon V81 dispatch still kick off immediately at frame start so capture and the NPU never starve. Only right before `vkQueueSubmit2` does Vulkan wait boundedly on `pipe.ready_event` inside *already-unavoidable* Adreno queue residence. On shipped default `1×` Foveated (`1x_512`) in *Clair Obscur* (`9aabe30`, `6×30 s` mirrored): **`7/7 PRIMARY GATE PASS`** vs r40 Vulkan (`cAge50/95 80.6/125.6 → 45.2/90.8 ms`, `age50/95 43.6/54.8 → 20.6/46.3 ms`, `recon_p95 51.02 → 2.00 ms`, `+0.18` game FPS, `+0.20` disp FPS, `99.5%` hit rate, `0` backoffs), **`−84%` overall `var_speed` mismatch** (`6.54% → 1.04%`, still `0.00%`), AND **`7/7 PRIMARY GATE PASS` beating DX12 Overlap** (`+1.22` game FPS, `+1.12/s` fresh, `−23.4 ms` cAge95, `−0.34 W` SoC). Opt-out: `--no-vk-late-apex` / `--vk-late-apex off`.
+- **Self-Validating Multi-Engine Safety Across CryEngine & Light Loads:**
+  Guided by a **ground-truth unwaited `s2g` anchor** (slot-matched retired draw timestamps), active WSI `pace_before_capture` gate, `10 ms` shallow-queue gate, 32-draw bimodal-safe **Possibility-1 Absorption Guard**, 16-draw **WGC Drop-Rate Guard**, 8-draw **Dry-Floor `< 0.3 s` heavy → light guard**, and **120 Hz trimmed-mean cadence**, Late Apex automatically stands down on **`97.2%`** of CryEngine *KCD II* frames (`9aabe30`: **`7/7 PRIMARY GATE PASS`** + **`4/4 PICTURE GATE PASS`**) and **`99.2%`** on lighter `50–53 FPS` loads (`100%` at `60/120 FPS`). DX12 Overlap still leads *KCD II* on `cAge95` (`106.0 vs 117.8 ms`) and `gap99` (`42.7 vs 58.4 ms`), so **`Auto → DX12 Overlap`** stays default on Windows.
+- **Hardened Promotion Gate, Partial-Tile `8×8` Parity & Full Idle-GPU Gate:**
+  Hardened `scripts/bench_stats.py` so stationary-tile regressions (`> 0.10 pp`) always block promotion (`10` new unit tests), verified **`41,365/41,365` (`100.00%`)** bit-exact Adreno X2-90 `8×8` partial-tile SPIR-V parity (`324×196` & `508×284`), passed **`807/807`** idle-GPU repo tests (`skipped=17`), **`10/10`** standalone C++/Adreno suites, **`4/4`** `--verify-*` parity checks, and committed full methodology, caveats (including optional uniform `1x_640` `fresh/gap95` trade-offs), and sanitized benchmark JSONs: [R41_VALIDATION_AND_FINDINGS.md](docs/R41_VALIDATION_AND_FINDINGS.md), [Clair Obscur](docs/benchmarks/r41_clair_summary.json), [KCD II](docs/benchmarks/r41_kcd2_summary.json).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r39 Slingshot](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261231-r39)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r40 Contact Patch](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261231-r40)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without
