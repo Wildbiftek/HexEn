@@ -409,23 +409,24 @@ void test_step2_early_pickup_fifo_wait2(ID3D11Device* dev, HWND hwnd, ID3D11Text
         HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         const int N = 8;
         std::vector<std::atomic<int>> perFrame(N);
+        std::vector<std::atomic<double>> delivAt(N);
         for (auto& a : perFrame) a.store(0);
+        for (auto& a : delivAt) a.store(0.0);
         int earlyBeforeWaitEnd = 0;
         for (int f = 0; f < N; ++f) {
             const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
             require(sl >= 0, "step2 case1 capture");
             Sleep(12); // ensure DX12 finishes BEFORE present()!
             vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
-            std::atomic<double> delivAt{0.0};
             const double t0 = now_ms();
             require(vk->present(wake, [&perFrame, f, &delivAt, &now_ms](const void* p) {
                 require(p != nullptr, "step2 case1 null proxy");
                 perFrame[f].fetch_add(1, std::memory_order_relaxed);
-                delivAt.store(now_ms(), std::memory_order_release);
+                delivAt[f].store(now_ms(), std::memory_order_release);
             }, {}, nullptr, false), "step2 case1 present");
             const double t1 = now_ms();
             if (f >= 2 && (t1 - t0) >= 15.0) {
-                const double td = delivAt.load(std::memory_order_acquire);
+                const double td = delivAt[f].load(std::memory_order_acquire);
                 if (td > 0.0 && td < t1 - 5.0) ++earlyBeforeWaitEnd;
             }
         }
@@ -446,24 +447,29 @@ void test_step2_early_pickup_fifo_wait2(ID3D11Device* dev, HWND hwnd, ID3D11Text
         HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         const int N = 8;
         std::vector<std::atomic<int>> perFrame(N);
+        std::vector<std::atomic<double>> delivAt(N);
         for (auto& a : perFrame) a.store(0);
+        for (auto& a : delivAt) a.store(0.0);
         int deliveredDuringWait = 0;
         double worstPickupFromPresStart = 0.0;
         for (int f = 0; f < N; ++f) {
             const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
             require(sl >= 0, "step2 case2 capture");
             vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
-            std::atomic<double> delivAt{0.0};
             const double t0 = now_ms();
             require(vk->present(wake, [&perFrame, f, &delivAt, &now_ms](const void* p) {
                 require(p != nullptr, "step2 case2 null proxy");
                 perFrame[f].fetch_add(1, std::memory_order_relaxed);
-                delivAt.store(now_ms(), std::memory_order_release);
+                delivAt[f].store(now_ms(), std::memory_order_release);
             }, {}, nullptr, false), "step2 case2 present");
             const double t1 = now_ms();
-            if (f >= 2) {
+            if (f < 2) {
+                // Depth-2 FIFO hasn't started waiting yet on f=0,1; allow the 4 ms DX12 job to complete
+                // before queuing the next frame so it isn't superseded in the latest-frame NPU handoff.
+                Sleep(20);
+            } else {
                 require((t1 - t0) >= 18.0, "step2 case2: fifo_wait2 delayed present must actually wait >= 18 ms!");
-                const double td = delivAt.load(std::memory_order_acquire);
+                const double td = delivAt[f].load(std::memory_order_acquire);
                 if (td > 0.0) {
                     const double lat = td - t0;
                     if (lat > worstPickupFromPresStart) worstPickupFromPresStart = lat;
@@ -638,6 +644,25 @@ void test_step3_gpu_timestamp_service_timer(ID3D11Device* dev, HWND hwnd, ID3D11
 
     // 5a: Worst-case delayed first look (wake=nullptr so first DX12 poll happens ONLY after
     // vkWaitForPresent2KHR + present_wait_test_delay_ms of 0, 8, 15, 20 ms!).
+    // Stabilize Adreno DVFS P-state before hold=0 so a cold idle clock on the first arm
+    // (~2.5-3.5 ms gpu_p50) cannot artificially inflate baseSvcP50 relative to warm arms (~0.39 ms).
+    {
+        hexen::vk_apex::Config wcfg{};
+        wcfg.hdr = true;
+        wcfg.use_fifo_latest = false;
+        wcfg.present_wait_depth = 2;
+        wcfg.present_wait_test_delay_ms = 0;
+        wcfg.dx12_input_mode = hexen::vk_input::Mode::On;
+        wcfg.dx12_async_draw_wait_ms = 4;
+        auto wvk = hexen::vk_apex::make_vulkan_apex(hwnd, dev, W, H, 0, 0, GW, GH, wcfg, false, 0, nullptr, nullptr, {});
+        for (int f = 0; f < 30; ++f) {
+            const int sl = wvk->capture(tex, 0, 0, nullptr, nullptr);
+            require(sl >= 0, "step3 5a warmup capture");
+            wvk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
+            require(wvk->present(nullptr, {}, {}, nullptr, false), "step3 5a warmup present");
+        }
+        wvk->drain();
+    }
     double baseSvcP50 = 0.0;
     uint64_t totalGpuStamps = 0;
     for (int holdMs : {0, 8, 15, 20}) {
@@ -652,6 +677,7 @@ void test_step3_gpu_timestamp_service_timer(ID3D11Device* dev, HWND hwnd, ID3D11
         hexen::vk_contention::Dx12ServiceBackoff bo;
         const int N = 60;
         for (int f = 0; f < N; ++f) {
+            const double ft0 = test_now_ms();
             const int sl = vk->capture(tex, 0, 0, nullptr, nullptr);
             require(sl >= 0, "step3 5a capture");
             vk->render_slot(sl, fr, guide.data(), edit.data(), uint64_t(f + 1));
@@ -659,6 +685,10 @@ void test_step3_gpu_timestamp_service_timer(ID3D11Device* dev, HWND hwnd, ID3D11
             const auto st = vk->dx12_input_stats();
             bo.observe(st.submits, st.late_draw_fallbacks, st.busy_skips,
                        st.backoff_service_samples, st.last_backoff_service_ms, test_now_ms());
+            // Keep submission cadence constant (~36 Hz / 28 ms period) across hold=0/8/15/20 ms so
+            // hold=0 doesn't run unthrottled back-to-back behind Vulkan draws on Adreno Node-0.
+            const double rem = 28.0 - (test_now_ms() - ft0);
+            if (rem >= 1.0) Sleep(DWORD(rem));
         }
         const auto st = vk->dx12_input_stats();
         vk->drain();
