@@ -108,11 +108,11 @@ ALLOWED_LOSS_SPEC: dict[str, tuple[str, float]] = {
     "joules_per_fresh": ("pct", 0.03),
     "confirmed_displayed_fps": ("pct", 0.03),
     "fresh_s": ("pct", 0.03),
-    # r37/r38 picture-matching gate: gate on BOTH overall bad % (fixes reversal blind spot)
-    # and bad-moving %. >0.5 pp overall or >1.0 pp moving worsening is REGRESSED.
+    # r37/r38/r40 picture-matching gate: gate on overall bad %, bad-moving %, and bad-still %.
+    # >0.5 pp overall, >1.0 pp moving, or >0.1 pp still worsening is REGRESSED.
     "mme_bad_pct": ("abs", 0.5),
     "mme_bad_moving_pct": ("abs", 1.0),
-    "mme_bad_still_pct": ("abs", 0.5),
+    "mme_bad_still_pct": ("abs", 0.1),
     "mme_gave_up_pct": ("abs", 1.0),
 }
 

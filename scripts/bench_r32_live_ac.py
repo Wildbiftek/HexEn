@@ -532,6 +532,17 @@ def extract_session_metrics(
         "vk_dx12_gpu_p95_ms": _r(vk_dx12_gpu_p95, 2),
         "vk_dx12_auto_on": vk_dx12_auto_on,
         "vk_dx12_auto_off": vk_dx12_auto_off,
+        "vk_dx12_adaptive_wait_enabled": (bool(sess["vk_dx12_input"].get("adaptive_wait_enabled")) if isinstance(sess.get("vk_dx12_input"), dict) and "adaptive_wait_enabled" in sess["vk_dx12_input"] else None),
+        "vk_dx12_adaptive_wait_ms_last": (int(sess["vk_dx12_input"].get("adaptive_wait_ms_last") or 0) if isinstance(sess.get("vk_dx12_input"), dict) and "adaptive_wait_ms_last" in sess["vk_dx12_input"] else None),
+        "vk_dx12_adaptive_wait_rises": (int(sess["vk_dx12_input"].get("adaptive_wait_rises") or 0) if isinstance(sess.get("vk_dx12_input"), dict) and "adaptive_wait_rises" in sess["vk_dx12_input"] else None),
+        "vk_dx12_adaptive_wait_decays": (int(sess["vk_dx12_input"].get("adaptive_wait_decays") or 0) if isinstance(sess.get("vk_dx12_input"), dict) and "adaptive_wait_decays" in sess["vk_dx12_input"] else None),
+        "vk_dx12_adaptive_wait_svc_p95_ms": (_r(float(sess["vk_dx12_input"]["adaptive_wait_svc_p95_ms"]), 2) if isinstance(sess.get("vk_dx12_input"), dict) and sess["vk_dx12_input"].get("adaptive_wait_svc_p95_ms") is not None else None),
+        "vk_flow_8x8": (bool((sess.get("vk_flow_catchup") or {}).get("vk_flow_8x8")) if isinstance(sess.get("vk_flow_catchup"), dict) and "vk_flow_8x8" in sess["vk_flow_catchup"] else None),
+        "effective_queue_depth": (
+            (2 if vk_actual_present_mode == "fifo_wait2" else (1 if vk_actual_present_mode == "fifo_wait1" else (0 if vk_actual_present_mode in ("fifo", "fifo_latest") else None)))
+            if presentation == "vulkan"
+            else (2 if mode == "async" else 1)
+        ),
         "pace_wait_placement": pace_wait_placement,
         "pace_before_mode": (vk_pace.get("pace_before_capture_mode") if isinstance(vk_pace, dict) else None),
         "pace_before_auto_on": (int(vk_pace.get("pace_before_capture_auto_on") or 0) if isinstance(vk_pace, dict) and "pace_before_capture_auto_on" in vk_pace else None),
@@ -1911,6 +1922,19 @@ def summarize_group(rows: list[dict]) -> dict:
         "mme_bad_moving_pct": med_spread("mme_bad_moving_pct"),
         "mme_bad_still_pct": med_spread("mme_bad_still_pct"),
         "mme_gave_up_pct": med_spread("mme_gave_up_pct"),
+        "mme_by_age": {
+            bucket: {
+                "bad_moving_pct": round(statistics.median(mvs), 2) if mvs else None,
+                "bad_still_pct": round(statistics.median(sts), 2) if sts else None,
+                "frames_med": round(statistics.median(frs), 1) if frs else None,
+            }
+            for bucket in ("lt_40ms", "40_80ms", "80_120ms", "ge_120ms")
+            for mvs in [[float(r["mme_by_age"][bucket]["bad_moving_pct"]) for r in rows if isinstance(r.get("mme_by_age"), dict) and isinstance(r["mme_by_age"].get(bucket), dict) and r["mme_by_age"][bucket].get("bad_moving_pct") is not None]]
+            for sts in [[float(r["mme_by_age"][bucket]["bad_still_pct"]) for r in rows if isinstance(r.get("mme_by_age"), dict) and isinstance(r["mme_by_age"].get(bucket), dict) and r["mme_by_age"][bucket].get("bad_still_pct") is not None]]
+            for frs in [[float(r["mme_by_age"][bucket]["frames"]) for r in rows if isinstance(r.get("mme_by_age"), dict) and isinstance(r["mme_by_age"].get(bucket), dict) and r["mme_by_age"][bucket].get("frames") is not None]]
+            if frs
+        } or None,
+        "vk_dx12_adaptive_wait_ms_last": med_spread("vk_dx12_adaptive_wait_ms_last"),
         "soc_w": med_spread("soc_w"),
         "gpu_w": med_spread("gpu_w"),
         "npu_w": med_spread("npu_w"),
