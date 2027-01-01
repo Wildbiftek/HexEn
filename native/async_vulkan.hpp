@@ -59,6 +59,7 @@ struct AsyncVk {
         bool inlineGpuFlowStep = true;  // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
         bool flowStepGuided = true;     // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
         bool vkFlow8x8 = false;         // r40 Step 3: 8x8 Vulkan flow field (--vk-flow-8x8 opt-in until live PASS)
+        int vkDrawPaceMode = 0;         // r40 Step 4b: 0=off, 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -337,6 +338,12 @@ struct AsyncVk {
         bool pace_before_capture = false;
         uint64_t pace_before_capture_waits = 0;
         uint64_t pace_before_capture_skipped_in_present = 0;
+        uint64_t draw_fence_waits = 0;
+        uint64_t draw_fence_already_ready = 0;
+        double draw_fence_wait_ms_p50 = 0.0;
+        double draw_fence_wait_ms_p95 = 0.0;
+        uint64_t draw_late_depth1_triggers = 0;
+        uint64_t draw_late_depth1_waits = 0;
         uint64_t proxy_piggybacked = 0;
         uint64_t proxy_early = 0;
     };
@@ -360,6 +367,7 @@ struct AsyncVk {
     virtual std::vector<FrameStageSplitSample> frame_stage_split_samples() { return {}; }
     virtual void set_pace_before_capture(bool /*enable*/) {}
     virtual bool pace_before_capture_active() const { return false; }
+    virtual bool draw_pace_active() const { return false; }
     virtual int64_t last_present_start_qpc() const { return 0; }
     virtual double last_present_start_wall_ms() const { return 0.0; }
     virtual void set_dx12_input_active(bool /*enable*/) {}

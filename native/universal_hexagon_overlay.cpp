@@ -3547,6 +3547,7 @@ struct OverlayState {
     std::atomic<int> vk_sync_present_mode{2};  // Independent Sync present mode default (fifo_wait2)
     std::atomic<bool> vk_hide_present_wait{false}; // Test switch: hide present_wait/present_wait2 capabilities
     std::atomic<int> vk_pace_before_capture_mode{1}; // r36: 0=off, 1=auto (DEFAULT), 2=on (--no-vk-pace-before-capture opt-out)
+    std::atomic<int> vk_draw_pace_mode{0};           // r40 Step 4b: 0=off (DEFAULT), 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
     std::atomic<bool> vk_no_npu{false};        // r36 Step 4 diagnostic: Vulkan overlay presenting with NPU work off
@@ -9047,6 +9048,14 @@ struct SessionTelemetry {
                 {"pace_before_capture_newer_frame", vk_pace_before_newer_frame},
                 {"pace_before_capture_same_frame", vk_pace_before_same_frame},
                 {"pace_before_capture_no_frame", vk_pace_before_no_frame},
+                {"draw_pace_mode", hexen::vk_contention::draw_pace_mode_name(
+                    static_cast<hexen::vk_contention::DrawPaceMode>(st.vk_draw_pace_mode.load()))},
+                {"draw_fence_waits", vk_present_pacing.draw_fence_waits},
+                {"draw_fence_already_ready", vk_present_pacing.draw_fence_already_ready},
+                {"draw_fence_wait_ms_p50", vk_present_pacing.draw_fence_wait_ms_p50},
+                {"draw_fence_wait_ms_p95", vk_present_pacing.draw_fence_wait_ms_p95},
+                {"draw_late_depth1_triggers", vk_present_pacing.draw_late_depth1_triggers},
+                {"draw_late_depth1_waits", vk_present_pacing.draw_late_depth1_waits},
                 {"proxy_piggybacked", vk_present_pacing.proxy_piggybacked},
                 {"proxy_early", vk_present_pacing.proxy_early},
             }},
@@ -13087,7 +13096,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #ifdef HEXEN_ASYNC_VK
                             bool vk_did_pace_before_capture = false;
                             double vk_wgc_latest_before_pace = 0.0;
-                            if (vk && (vk->trial.pre || vk->pace_before_capture_active()) &&
+                            if (vk && (vk->trial.pre || vk->pace_before_capture_active() || vk->draw_pace_active()) &&
                                 st.vk_active && st.enabled && !st.sync_mode) {
                                 // No WGC surface is held here. Wait in responsive slices so stop/resize
                                 // stay immediate, then re-check target, generation, and capture state.
@@ -13941,6 +13950,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.flow_step_guided.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkFlow8x8 =
                                             st.vk_flow_8x8.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkDrawPaceMode =
+                                            want_vk_sync ? 0 : st.vk_draw_pace_mode.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -26210,6 +26221,7 @@ int wmain(int argc, wchar_t** argv) {
     int vk_sync_present_mode = 2;
     bool vk_hide_present_wait = false;
     hexen::vk_contention::PaceBeforeMode vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Auto;
+    hexen::vk_contention::DrawPaceMode vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
     int vk_tier2_gate = 0;
     bool vk_no_npu = false;
@@ -26660,6 +26672,16 @@ int wmain(int argc, wchar_t** argv) {
                 }
             }
             else if (arg == L"--no-vk-pace-before-capture") vk_pace_before_capture_mode = hexen::vk_contention::PaceBeforeMode::Off;
+            else if (arg == L"--vk-draw-pace" || arg.rfind(L"--vk-draw-pace=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-draw-pace" ? need() : std::wstring(arg.substr(15))));
+                if (v == "off") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
+                else if (v == "fence") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Fence;
+                else if (v == "late_depth1") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::LateDepth1;
+                else if (v == "both") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Both;
+                else throw std::runtime_error("Expected --vk-draw-pace off|fence|late_depth1|both");
+            }
+            else if (arg == L"--no-vk-draw-pace") vk_draw_pace_mode = hexen::vk_contention::DrawPaceMode::Off;
             else if (arg == L"--vk-pace-before-wait-bonus" || arg.rfind(L"--vk-pace-before-wait-bonus=", 0) == 0) {
                 const int bms = std::stoi(arg == L"--vk-pace-before-wait-bonus" ? need() : std::wstring(arg.substr(28)));
                 if (bms < 0 || bms > 10) throw std::runtime_error("Expected --vk-pace-before-wait-bonus 0..10");
@@ -27807,6 +27829,7 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_sync_present_mode.store(vk_sync_present_mode);
         st.vk_hide_present_wait.store(vk_hide_present_wait);
         st.vk_pace_before_capture_mode.store(int(vk_pace_before_capture_mode));
+        st.vk_draw_pace_mode.store(int(vk_draw_pace_mode));
         st.vk_pace_before_wait_bonus_ms.store(vk_pace_before_wait_bonus_ms);
         st.vk_tier2_gate.store(vk_tier2_gate);
         st.vk_no_npu.store(vk_no_npu);

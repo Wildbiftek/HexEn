@@ -913,4 +913,72 @@ private:
     uint64_t decays_ = 0;
 };
 
+// r40 Step 4b: Draw-time / unfinished-draw pacing trigger for Vulkan Async.
+// When the previous draw is still unfinished on the GPU (Fence) or recent draw GPU time
+// exceeded late_threshold_ms (LateDepth1), holds the next capture before draining WGC instead
+// of queueing behind a stalled draw, and returns immediately to depth 2 once draws are on time.
+enum class DrawPaceMode : int {
+    Off = 0,
+    Fence = 1,
+    LateDepth1 = 2,
+    Both = 3,
+};
+
+inline const char* draw_pace_mode_name(DrawPaceMode m) {
+    switch (m) {
+        case DrawPaceMode::Fence: return "fence";
+        case DrawPaceMode::LateDepth1: return "late_depth1";
+        case DrawPaceMode::Both: return "both";
+        default: return "off";
+    }
+}
+
+struct DrawLateDepth1Config {
+    double late_threshold_ms = 10.0;  // Draw GPU duration indicating preemption/stall
+    double clean_threshold_ms = 6.0;  // On-time draw GPU duration to step down hold
+    int hold_frames = 3;              // Consecutive clean draws required to return to depth 2
+};
+
+class DrawLateDepth1Policy {
+public:
+    DrawLateDepth1Policy() = default;
+    explicit DrawLateDepth1Policy(const DrawLateDepth1Config& cfg) : cfg_(cfg) {}
+
+    void configure(const DrawLateDepth1Config& cfg) {
+        cfg_ = cfg;
+        reset();
+    }
+
+    void reset() {
+        hold_remaining_ = 0;
+        triggers_ = 0;
+        active_frames_ = 0;
+    }
+
+    bool observe_draw_gpu_ms(double gpu_ms) {
+        if (!std::isfinite(gpu_ms) || gpu_ms < 0.0 || gpu_ms > 500.0) {
+            return hold_remaining_ > 0;
+        }
+        if (gpu_ms >= cfg_.late_threshold_ms) {
+            if (hold_remaining_ == 0) ++triggers_;
+            hold_remaining_ = std::max(1, cfg_.hold_frames);
+        } else if (hold_remaining_ > 0 && gpu_ms <= cfg_.clean_threshold_ms) {
+            --hold_remaining_;
+        }
+        if (hold_remaining_ > 0) ++active_frames_;
+        return hold_remaining_ > 0;
+    }
+
+    bool want_depth1() const { return hold_remaining_ > 0; }
+    int hold_remaining() const { return hold_remaining_; }
+    uint64_t triggers() const { return triggers_; }
+    uint64_t active_frames() const { return active_frames_; }
+
+private:
+    DrawLateDepth1Config cfg_{};
+    int hold_remaining_ = 0;
+    uint64_t triggers_ = 0;
+    uint64_t active_frames_ = 0;
+};
+
 } // namespace hexen::vk_contention

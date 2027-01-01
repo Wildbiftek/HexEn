@@ -22,6 +22,7 @@
 
 #include "vulkan_apex.hpp"
 #include "vk_clock.hpp"
+#include "vk_contention_policy.hpp"
 #include "vk_recovery.hpp"
 #include "vk_flow_steps.hpp"
 #include "vk_input_producer.hpp"
@@ -229,6 +230,12 @@ struct ApexRenderer final : AsyncVk {
     uint64_t lastPacedWaitId = 0;
     uint64_t paceBeforeCaptureWaits = 0;
     uint64_t paceBeforeCaptureSkippedInPresent = 0;
+    uint64_t drawFenceWaits = 0;
+    uint64_t drawFenceAlreadyReady = 0;
+    std::vector<double> drawFenceWaitSamples;
+    size_t drawFenceWaitWriteIdx = 0;
+    hexen::vk_contention::DrawLateDepth1Policy drawLateDepth1;
+    uint64_t drawLateDepth1Waits = 0;
     uint64_t proxyPiggybackedCount = 0;
     uint64_t proxyEarlyCount = 0;
     double lastBeforeCaptureWaitMs = 0.0;
@@ -1518,6 +1525,7 @@ struct ApexRenderer final : AsyncVk {
                 drawMs = span(dts[4], dts[5]);
                 if (drawMs >= 0.0 && drawMs < 200.0) {
                     lastRealGpuMs.store(drawMs, std::memory_order_relaxed);
+                    drawLateDepth1.observe_draw_gpu_ms(drawMs);
                     gotDraw = true;
                 }
                 if (drawClock.valid() && s.drawSubmitHostTick != 0ull) {
@@ -3444,12 +3452,72 @@ struct ApexRenderer final : AsyncVk {
     bool beforeCapture() override {
         pollDx12SlotsNonBlocking();
         if (dev) retireLeases(false, -1, SIZE_MAX, false);
+        const int dpMode = cfg.draw_pace_mode;
+        // r40 Step 4b (Fence / Both): if the previous GPU draw itself is still unfinished on Adreno,
+        // wait in responsive 5 ms slices BEFORE draining WGC so we capture the freshest game frame
+        // instead of queueing a stale capture behind a stalled draw (0.000 ms wait when draw is done).
+        if ((dpMode == 1 || dpMode == 3) && dev && lastDrawnSlot >= 0 && lastDrawnSlot < 3 &&
+            slots[lastDrawnSlot].drawFence) {
+            const VkFence f = slots[lastDrawnSlot].drawFence;
+            const VkResult st = vkGetFenceStatus(dev, f);
+            if (st == VK_SUCCESS) {
+                ++drawFenceAlreadyReady;
+            } else if (st == VK_NOT_READY) {
+                const double tw0 = nowMs();
+                constexpr double kFenceBudgetMs = 120.0;
+                constexpr uint64_t kFenceSliceNs = 5000000ull; // 5 ms slices
+                VkResult wr = VK_TIMEOUT;
+                for (;;) {
+                    if (stopRequested && stopRequested()) return true;
+                    const double elapsed = nowMs() - tw0;
+                    const double rem = kFenceBudgetMs - elapsed;
+                    if (rem <= 0.0) break;
+                    const uint64_t ns = uint64_t(std::min(rem, 5.0) * 1e6);
+                    wr = vkWaitForFences(dev, 1, &f, VK_TRUE, std::min(kFenceSliceNs, std::max<uint64_t>(ns, 100000ull)));
+                    if (wr == VK_SUCCESS || wr == VK_ERROR_DEVICE_LOST) break;
+                }
+                if (wr == VK_ERROR_DEVICE_LOST) {
+                    throw std::runtime_error("vkWaitForFences(beforeCapture) failed (VK_ERROR_DEVICE_LOST)");
+                }
+                const double waitMs = std::max(0.0, nowMs() - tw0);
+                ++drawFenceWaits;
+                pushRingSample(drawFenceWaitSamples, drawFenceWaitWriteIdx, waitMs);
+            } else if (st == VK_ERROR_DEVICE_LOST) {
+                throw std::runtime_error("vkGetFenceStatus(beforeCapture) failed (VK_ERROR_DEVICE_LOST)");
+            }
+        }
+        // r40 Step 4b (LateDepth1 / Both): when a recent draw's GPU time exceeded 10 ms,
+        // temporarily drop pacing depth from 2 -> 1 in beforeCapture() until draws return on time.
+        const bool wantLateDepth1 = (dpMode == 2 || dpMode == 3) && drawLateDepth1.want_depth1() &&
+            activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR &&
+            cfg.present_wait_depth >= 2 && dev && swapchain && lastRealPresentId > 0u;
+        if (wantLateDepth1 && lastRealPresentId > lastPacedWaitId) {
+            bool didWait = false;
+            bool aborted = false;
+            double waitMs = 0.0;
+            const VkResult wr = waitPresentIdSliced(lastRealPresentId, 1u, /*drawSlotForFence=*/-1,
+                                                    didWait, aborted, waitMs);
+            if (wr == VK_ERROR_DEVICE_LOST) {
+                throw std::runtime_error("vkWaitForPresent(beforeCapture/lateDepth1) failed (VK_ERROR_DEVICE_LOST)");
+            }
+            if (wr == VK_ERROR_OUT_OF_DATE_KHR || wr == VK_ERROR_SURFACE_LOST_KHR) {
+                return false;
+            }
+            if (aborted) return true;
+            if (didWait) {
+                lastPacedWaitId = lastRealPresentId;
+                lastBeforeCaptureWaitMs = waitMs;
+                ++paceBeforeCaptureWaits;
+                ++drawLateDepth1Waits;
+            }
+            return true;
+        }
         if (cfg.pace_before_capture &&
             activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR &&
             cfg.present_wait_depth > 0 && dev && swapchain) {
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
             const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
-            if (waitId > 0u && waitId != lastPacedWaitId) {
+            if (waitId > 0u && waitId > lastPacedWaitId) {
                 bool didWait = false;
                 bool aborted = false;
                 double waitMs = 0.0;
@@ -4509,7 +4577,7 @@ struct ApexRenderer final : AsyncVk {
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
             const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
             if (waitId > 0u) {
-                if (waitId == lastPacedWaitId) {
+                if (lastPacedWaitId >= waitId) {
                     ++paceBeforeCaptureSkippedInPresent;
                     skippedWaitFromBeforeCapture = true;
                     thisPresentWaitMs = lastBeforeCaptureWaitMs;
@@ -5526,6 +5594,11 @@ struct ApexRenderer final : AsyncVk {
         ps.pace_before_capture = cfg.pace_before_capture;
         ps.pace_before_capture_waits = paceBeforeCaptureWaits;
         ps.pace_before_capture_skipped_in_present = paceBeforeCaptureSkippedInPresent;
+        ps.draw_fence_waits = drawFenceWaits;
+        ps.draw_fence_already_ready = drawFenceAlreadyReady;
+        samplePctPair(drawFenceWaitSamples, ps.draw_fence_wait_ms_p50, ps.draw_fence_wait_ms_p95);
+        ps.draw_late_depth1_triggers = drawLateDepth1.triggers();
+        ps.draw_late_depth1_waits = drawLateDepth1Waits;
         ps.proxy_piggybacked = proxyPiggybackedCount;
         ps.proxy_early = proxyEarlyCount;
         return ps;
@@ -5589,6 +5662,10 @@ struct ApexRenderer final : AsyncVk {
 
     bool pace_before_capture_active() const override {
         return cfg.pace_before_capture;
+    }
+
+    bool draw_pace_active() const override {
+        return cfg.draw_pace_mode != 0;
     }
 
     int64_t last_present_start_qpc() const override {
@@ -5717,6 +5794,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.inline_gpu_flow_step = trial.inlineGpuFlowStep;
     cfg.flow_step_guided = trial.flowStepGuided;
     cfg.vk_flow_8x8 = trial.vkFlow8x8;
+    cfg.draw_pace_mode = trial.vkDrawPaceMode;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

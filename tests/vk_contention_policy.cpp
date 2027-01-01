@@ -653,6 +653,27 @@ void test_adaptive_dx12_wait() {
     }
 }
 
+void test_draw_late_depth1_policy() {
+    using namespace hexen::vk_contention;
+    DrawLateDepth1Policy pol;
+    check(!pol.want_depth1(), "starts at depth 2");
+    for (int i = 0; i < 20; ++i) {
+        check(!pol.observe_draw_gpu_ms(1.8), "on-time 1.8 ms draws stay at depth 2");
+    }
+    check(pol.triggers() == 0, "no triggers on healthy draws");
+    // Late 62 ms preempted draw triggers temporary depth-1 hold for 3 clean draws
+    check(pol.observe_draw_gpu_ms(62.0), "62 ms draw triggers depth-1 hold");
+    check(pol.triggers() == 1 && pol.hold_remaining() == 3, "hold initialized to 3 frames");
+    // Borderline 8 ms draw neither re-triggers nor decays hold
+    check(pol.observe_draw_gpu_ms(8.0), "8 ms draw keeps hold");
+    check(pol.hold_remaining() == 3, "8 ms does not decrement hold");
+    // Three clean 1.8 ms draws return cleanly to depth 2
+    check(pol.observe_draw_gpu_ms(1.8) && pol.hold_remaining() == 2, "clean 1/3");
+    check(pol.observe_draw_gpu_ms(1.8) && pol.hold_remaining() == 1, "clean 2/3");
+    check(!pol.observe_draw_gpu_ms(1.8) && pol.hold_remaining() == 0, "clean 3/3 returns to depth 2");
+    check(pol.triggers() == 1, "single trigger count across entire episode");
+}
+
 } // namespace
 
 int main() {
@@ -668,6 +689,7 @@ int main() {
     test_honest_source_fps_with_drops();
     test_flow_shed_hold();
     test_adaptive_dx12_wait();
+    test_draw_late_depth1_policy();
     std::printf("[vk_contention_policy] ALL TESTS PASSED\n");
     return 0;
 }
