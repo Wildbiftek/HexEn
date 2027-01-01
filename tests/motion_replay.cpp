@@ -52,6 +52,7 @@ enum class CatchupMode {
     R38GpuInline,   // r38 shipped: up to 4 exact GPU short steps, +-4 + catchup (unguided)
     R39GpuGuided,   // r39 shipped: up to 4 exact GPU short steps, Direct Step-Guided (+-1, legacy accept)
     R40GpuGuided,   // r40 Step 2: 16x16 still-safe guided (subtile/zero-step veto, 0.77/0.020, chain guard)
+    R40Gpu8x8,      // r40 Step 3: 8x8 flow field (3 px sample spacing, 1:1 short steps, still-safe guided)
 };
 
 struct ModeConfig {
@@ -243,7 +244,8 @@ ReplayStats replay_mode(const LoadedClip& clip,
         const bool is_gpu_steps = (cfg.mode == CatchupMode::GpuFlowNoShed ||
                                    cfg.mode == CatchupMode::R38GpuInline ||
                                    cfg.mode == CatchupMode::R39GpuGuided ||
-                                   cfg.mode == CatchupMode::R40GpuGuided);
+                                   cfg.mode == CatchupMode::R40GpuGuided ||
+                                   cfg.mode == CatchupMode::R40Gpu8x8);
         const size_t target_ingest = is_gpu_steps ? draw_idx : aln_idx;
         while (ingested_up_to <= target_ingest && ingested_up_to < consec_steps.size()) {
             const auto& sr = consec_steps[ingested_up_to];
@@ -299,7 +301,8 @@ ReplayStats replay_mode(const LoadedClip& clip,
             }
         } else if (cfg.mode == CatchupMode::R38GpuInline ||
                    cfg.mode == CatchupMode::R39GpuGuided ||
-                   cfg.mode == CatchupMode::R40GpuGuided) {
+                   cfg.mode == CatchupMode::R40GpuGuided ||
+                   cfg.mode == CatchupMode::R40Gpu8x8) {
             // Exact r38/r39 GPU inline short steps: up to 4 consecutive steps draw_idx, draw_idx-1, ...
             const int want = std::min(4, frame_gap);
             int avail = 0;
@@ -361,7 +364,9 @@ ReplayStats replay_mode(const LoadedClip& clip,
         }
 
         FlowCpuConfig fcfg = cfg.flow_cfg;
-        fcfg.step_guided = (cfg.mode == CatchupMode::R39GpuGuided || cfg.mode == CatchupMode::R40GpuGuided);
+        fcfg.step_guided = (cfg.mode == CatchupMode::R39GpuGuided ||
+                            cfg.mode == CatchupMode::R40GpuGuided ||
+                            cfg.mode == CatchupMode::R40Gpu8x8);
         fcfg.use_time_scale = use_time_scale;
         fcfg.time_scale = time_scale;
         fcfg.catchup_radius = cfg.radius;
@@ -482,6 +487,9 @@ std::vector<ModeConfig> default_modes() {
     FlowCpuConfig r40_16{};
     r40_16.step_guided = true;
     r40_16.require_complete_chain = true;
+    FlowCpuConfig r40_8 = r40_16;
+    r40_8.tile_size = 8;
+    r40_8.sample_spacing = 3;
     return {
         {"shed_only",       CatchupMode::ShedOnly,        2, 2.5f},
         {"r37_unscaled",    CatchupMode::R37Unscaled,     2, 2.5f},
@@ -499,6 +507,7 @@ std::vector<ModeConfig> default_modes() {
         {"r38_gpu_inline",  CatchupMode::R38GpuInline,    2, 2.5f},
         {"r39_gpu_guided",  CatchupMode::R39GpuGuided,    2, 2.5f, FlowCpuConfig::r39_legacy()},
         {"r40_gpu_guided",  CatchupMode::R40GpuGuided,    2, 2.5f, r40_16},
+        {"r40_gpu_8x8",     CatchupMode::R40Gpu8x8,       2, 2.5f, r40_8},
     };
 }
 

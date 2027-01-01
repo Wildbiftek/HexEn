@@ -229,7 +229,7 @@ void main() {
     ivec2 cell = clamp(ivec2(floor(coord + 0.5)), ivec2(0), grid - 1);
     coord -= pc.displacement;
     if ((pc.regional & 4) != 0) {
-        coord -= texelFetch(flowImg, cell / 16, 0).xy;
+        coord -= texelFetch(flowImg, ((pc.reserved & 4) != 0) ? (cell >> 3) : (cell >> 4), 0).xy;
     }
 
     bool contAsync = (pc.regional & 8) != 0;

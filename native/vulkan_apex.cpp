@@ -55,6 +55,7 @@
 #include "vkApexFlow.hpp"
 #include "vkApexFlowWide.hpp"
 #include "vkApexFlowCatchup.hpp"
+#include "vkApexFlowCatchup8x8.hpp"
 #include "vkApexFsVert.hpp"
 #include "vkApexReconstruct.hpp"
 #include "vkApexWarp.hpp"
@@ -188,6 +189,7 @@ struct ApexRenderer final : AsyncVk {
     VkPipeline ionLiftPipe = VK_NULL_HANDLE;
     VkPipeline flowPipe = VK_NULL_HANDLE;
     VkPipeline flowCatchupPipe = VK_NULL_HANDLE;
+    VkPipeline flowCatchup8x8Pipe = VK_NULL_HANDLE;
     VkPipeline drawPipe = VK_NULL_HANDLE;
     VkPipeline warpPipe = VK_NULL_HANDLE;
 
@@ -257,6 +259,7 @@ struct ApexRenderer final : AsyncVk {
     uint32_t grid1W = 0, grid1H = 0, grid2W = 0, grid2H = 0;
     uint32_t compactW = 0, compactH = 0;
     uint32_t flowW = 0, flowH = 0;
+    uint32_t flowImgW = 0, flowImgH = 0;
     uint32_t gridBytes = 0;
     bool verifyMode = false;
     Clocks* clocks = nullptr;
@@ -462,8 +465,9 @@ struct ApexRenderer final : AsyncVk {
         ImageObj editImg;    // Tiled RGBA16F uploaded via vkCopyMemoryToImage (zero staging!)
         BufferObj umaProxy;  // Host-cached UMA or VK_EXT_external_memory_host zero-copy ION proxy output!
         BufferObj gridStage; // Fallback staging buffer only if host_image_copy unavailable
-        BufferObj flowReadback; // r37 Step 1: Tiny 7.3 KiB flowImg readback buffer (allocated ONLY when cfg.eval_flow_readback)
+        BufferObj flowReadback; // r37 Step 1: flowImg readback buffer (allocated ONLY when cfg.eval_flow_readback)
         uint64_t flowReadbackSeq = 0;
+        uint32_t flowReadbackW = 0, flowReadbackH = 0;
         bool hasFlowReadback = false;
         bool flowReadbackRan = false;
         VkCommandBuffer proxyCmd = VK_NULL_HANDLE;
@@ -1683,7 +1687,7 @@ struct ApexRenderer final : AsyncVk {
         vkCmdPipelineBarrier2(cmd, &depOut);
     }
 
-    void recordDrawInto(VkCommandBuffer cmd, int slotIdx, Slot& s, SwapImage& target, const Frame& f, bool includeProxy, bool hostGridsUpdated) {
+    void recordDrawInto(VkCommandBuffer cmd, int slotIdx, Slot& s, SwapImage& target, Frame& f, bool includeProxy, bool hostGridsUpdated) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(draw)");
@@ -1839,8 +1843,9 @@ struct ApexRenderer final : AsyncVk {
             }
         }
 
-        // Residual motion refinement pass (16x16 tiles) -> writes directly into GMEM flowImg!
+        // Residual motion refinement pass (16x16 or r40 Step 3 8x8 tiles) -> writes directly into GMEM flowImg!
         s.hasFlowTs = (f.action != 0 && (f.regional & 4) != 0);
+        bool flowUsed8x8 = false;
         if (s.hasFlowTs) {
             VkImageMemoryBarrier2 fb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             fb.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -1898,14 +1903,22 @@ struct ApexRenderer final : AsyncVk {
                     }
                 }
             }
+            uint32_t activeFlowW = flowW;
+            uint32_t activeFlowH = flowH;
             if (useGpuCatchup || useCpuCatchup) {
                 Frame fc = f;
                 if (useGpuCatchup) {
                     // r40 Step 2: only treat the chained GPU steps as a complete guided chain when
                     // the true needed step count fits in 1..4 AND we actually hold that many steps.
                     const bool chainComplete = (f.pad[1] >= 1 && f.pad[1] <= 4 && recentStepCount >= f.pad[1]);
-                    fc.pad[0] = (cfg.flow_step_guided && chainComplete) ? 0x200000 : 0;
+                    const bool useGuided = cfg.flow_step_guided && chainComplete;
+                    fc.pad[0] = useGuided ? 0x200000 : 0;
                     fc.pad[1] = std::min(f.pad[1], std::min(4, recentStepCount));
+                    if (useGuided && cfg.vk_flow_8x8 && flowCatchup8x8Pipe != VK_NULL_HANDLE) {
+                        flowUsed8x8 = true;
+                        activeFlowW = flowImgW;
+                        activeFlowH = flowImgH;
+                    }
                 } else {
                     fc.pad[0] = cpuPad0;
                     fc.pad[1] = cpuEffSteps;
@@ -1940,7 +1953,7 @@ struct ApexRenderer final : AsyncVk {
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb2, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb3, nullptr},
                 };
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipe);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowUsed8x8 ? flowCatchup8x8Pipe : flowCatchupPipe);
                 vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flowCatchupPipeLayout, 0, 8, fw8);
                 vkCmdPushConstants(cmd, flowCatchupPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &fc);
             } else {
@@ -1955,7 +1968,7 @@ struct ApexRenderer final : AsyncVk {
                 vkCmdPushConstants(cmd, flowPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &f);
             }
             if (queryPool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 2u);
-            vkCmdDispatch(cmd, (flowW + 7) / 8, (flowH + 7) / 8, 1);
+            vkCmdDispatch(cmd, (activeFlowW + 7u) / 8u, (activeFlowH + 7u) / 8u, 1);
             if (queryPool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queryPool, qBase + 3u);
 
             VkMemoryBarrier2 flowDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1971,7 +1984,7 @@ struct ApexRenderer final : AsyncVk {
             if (cfg.eval_flow_readback && pendingFlowReadbackSeq != 0ull && s.flowReadback.buf != VK_NULL_HANDLE) {
                 VkBufferImageCopy reg{};
                 reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                reg.imageExtent = {flowW, flowH, 1};
+                reg.imageExtent = {activeFlowW, activeFlowH, 1};
                 vkCmdCopyImageToBuffer(cmd, s.flowImg.image, VK_IMAGE_LAYOUT_GENERAL, s.flowReadback.buf, 1, &reg);
                 VkMemoryBarrier2 rbDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 rbDone.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -1982,6 +1995,8 @@ struct ApexRenderer final : AsyncVk {
                 rbDep.memoryBarrierCount = 1; rbDep.pMemoryBarriers = &rbDone;
                 vkCmdPipelineBarrier2(cmd, &rbDep);
                 s.flowReadbackSeq = pendingFlowReadbackSeq;
+                s.flowReadbackW = activeFlowW;
+                s.flowReadbackH = activeFlowH;
                 s.hasFlowReadback = true;
                 s.flowReadbackRan = true;
                 pendingFlowReadbackSeq = 0ull;
@@ -2048,6 +2063,9 @@ struct ApexRenderer final : AsyncVk {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &dFlw, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dFov, nullptr},
         };
+        // Bit 2 of Frame::rounded (pc.reserved) signals 8x8 vs 16x16 flowImg lookup in reconstruct & warp shaders.
+        if (flowUsed8x8) f.rounded |= 4;
+        else f.rounded &= ~4;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe);
         vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipeLayout, 0, 6, dw);
         vkCmdPushConstants(cmd, drawPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Frame), &f);
@@ -2114,6 +2132,8 @@ struct ApexRenderer final : AsyncVk {
           grid2W(uint32_t(g2w)), grid2H(uint32_t(g2h)),
           compactW(uint32_t(std::max(g1w, g2w))), compactH(uint32_t(std::max(0, g1h) + g2h)),
           flowW(uint32_t((g2w + 15) / 16)), flowH(uint32_t((g2h + 15) / 16)),
+          flowImgW(userCfg.vk_flow_8x8 ? uint32_t((g2w + 7) / 8) : uint32_t((g2w + 15) / 16)),
+          flowImgH(userCfg.vk_flow_8x8 ? uint32_t((g2h + 7) / 8) : uint32_t((g2h + 15) / 16)),
           gridBytes(uint32_t(g2w) * uint32_t(g2h) * 8u),
           verifyMode(verify), clocks(clks) {
         direct = dirStats;
@@ -2930,6 +2950,14 @@ struct ApexRenderer final : AsyncVk {
             vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &flowCatchupPipe), "vkCreateComputePipelines(flowCatchup)");
             vkDestroyShaderModule(dev, fcm, nullptr);
 
+            if (cfg.vk_flow_8x8) {
+                VkShaderModule fcm8 = makeShader(vkApexFlowCatchup8x8_spv, sizeof(vkApexFlowCatchup8x8_spv));
+                cp.stage.module = fcm8;
+                cp.layout = flowCatchupPipeLayout;
+                vk_check(vkCreateComputePipelines(dev, pipeCache, 1, &cp, nullptr, &flowCatchup8x8Pipe), "vkCreateComputePipelines(flowCatchup8x8)");
+                vkDestroyShaderModule(dev, fcm8, nullptr);
+            }
+
             VkShaderModule lm = makeShader(vkApexIonLift_spv, sizeof(vkApexIonLift_spv));
             cp.stage.module = lm;
             cp.layout = ionLiftPipeLayout;
@@ -3106,12 +3134,12 @@ struct ApexRenderer final : AsyncVk {
                 s.compactHostImg = makeImage(compactW, compactH, VK_FORMAT_R16G16B16A16_SFLOAT,
                                              compactHostUsage, false, nullptr, compactHostUbwc);
             }
-            s.flowImg = makeImage(flowW, flowH, VK_FORMAT_R16G16B16A16_SFLOAT,
+            s.flowImg = makeImage(flowImgW, flowImgH, VK_FORMAT_R16G16B16A16_SFLOAT,
                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                       (cfg.eval_flow_readback ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
                                   flowTileAllowed, &tileOff, false);
             if (cfg.eval_flow_readback) {
-                s.flowReadback = makeBuffer(VkDeviceSize(flowW) * VkDeviceSize(flowH) * 8u,
+                s.flowReadback = makeBuffer(VkDeviceSize(flowImgW) * VkDeviceSize(flowImgH) * 8u,
                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
             }
             compactInTileMem = compactInTileMem || s.compactImg.inTileHeap;
@@ -3192,7 +3220,7 @@ struct ApexRenderer final : AsyncVk {
                  : (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)")));
         std::fprintf(stderr,
             "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
-            "baseTier=%d pushKHR=%d subgrp=%u(ok=%d,req=%u) qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d(inline=%d) flowCatchup=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
+            "baseTier=%d pushKHR=%d subgrp=%u(ok=%d,req=%u) qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d(inline=%d) flowCatchup=%d flow8x8=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
             caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
             grid1W, grid1H, grid2W, grid2H,
@@ -3200,7 +3228,7 @@ struct ApexRenderer final : AsyncVk {
             caps.high_priority_active ? "HIGH" : "MEDIUM",
             int(baseTier), int(caps.push_descriptor_khr), caps.subgroup_size, int(caps.proxy_subgroup_ok), caps.proxy_required_subgroup_size,
             int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
-            int(flowStepsActive), int(cfg.inline_gpu_flow_step), int(flowCatchupActive),
+            int(flowStepsActive), int(cfg.inline_gpu_flow_step), int(flowCatchupActive), int(flowCatchup8x8Pipe != VK_NULL_HANDLE),
             int(cfg.enable_framewarp && warpPipe != VK_NULL_HANDLE),
             hexen::vk_input::mode_name(cfg.dx12_input_mode),
             inputProducer ? hexen::vk_input::readback_name(inputProducer->readback_path()) : "none",
@@ -3282,6 +3310,7 @@ struct ApexRenderer final : AsyncVk {
             if (ionLiftPipe) vkDestroyPipeline(dev, ionLiftPipe, nullptr);
             if (flowPipe) vkDestroyPipeline(dev, flowPipe, nullptr);
             if (flowCatchupPipe) vkDestroyPipeline(dev, flowCatchupPipe, nullptr);
+            if (flowCatchup8x8Pipe) vkDestroyPipeline(dev, flowCatchup8x8Pipe, nullptr);
             if (drawPipe) vkDestroyPipeline(dev, drawPipe, nullptr);
             if (warpPipe) vkDestroyPipeline(dev, warpPipe, nullptr);
             if (proxyPipeLayout) vkDestroyPipelineLayout(dev, proxyPipeLayout, nullptr);
@@ -4629,9 +4658,9 @@ struct ApexRenderer final : AsyncVk {
         Frame df = pendingFrame;
         df.left = s.originX;
         df.top = s.originY;
-        lastDrawnFrame = df;
         lastVerifyWasFill = false;
         recordDrawInto(s.drawCmd, drawSlot, s, swapImages[imgIdx], df, includeProxy, hostGridsUpdated);
+        lastDrawnFrame = df;
 
         VkSemaphoreSubmitInfo waits[4]{};
         uint32_t wc = 0;
@@ -5143,8 +5172,8 @@ struct ApexRenderer final : AsyncVk {
             if (s.flowReadbackRan && s.flowReadback.mapped) {
                 invalidateHostReads(s.flowReadback);
                 v.rgba16f = static_cast<const uint16_t*>(s.flowReadback.mapped);
-                v.flow_w = int(flowW);
-                v.flow_h = int(flowH);
+                v.flow_w = int(s.flowReadbackW ? s.flowReadbackW : flowW);
+                v.flow_h = int(s.flowReadbackH ? s.flowReadbackH : flowH);
             }
             if (s.umaProxy.mapped) {
                 invalidateHostReads(s.umaProxy);
@@ -5641,6 +5670,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.catchup_max_step_age_ms = trial.catchupMaxStepAgeMs;
     cfg.inline_gpu_flow_step = trial.inlineGpuFlowStep;
     cfg.flow_step_guided = trial.flowStepGuided;
+    cfg.vk_flow_8x8 = trial.vkFlow8x8;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

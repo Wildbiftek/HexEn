@@ -352,9 +352,11 @@ public:
                     const int px0 = tx * kTileSize;
                     float fx = disp_x, fy = disp_y;
                     if (has_gpu_flow) {
-                        // flowImg is 16x16 tiles; two 8x8 tiles share one 16x16 flow texel.
-                        const int ftx = std::min(flow_w - 1, px0 / 16);
-                        const int fty = std::min(flow_h - 1, py0 / 16);
+                        // flowImg is either 16x16 tiles (r38/r39) or 8x8 tiles (r40 Step 3).
+                        // cols == w / 8, so flow_w >= cols unambiguously selects 8x8 lookup.
+                        const int flow_ts = (flow_w >= cols) ? 8 : 16;
+                        const int ftx = std::min(flow_w - 1, px0 / flow_ts);
+                        const int fty = std::min(flow_h - 1, py0 / flow_ts);
                         const uint16_t* fp = gpu_flow_rgba16f + (size_t(fty) * size_t(flow_w) + size_t(ftx)) * 4u;
                         const float gdx = detail::fp16_to_f32(fp[0]);
                         const float gdy = detail::fp16_to_f32(fp[1]);

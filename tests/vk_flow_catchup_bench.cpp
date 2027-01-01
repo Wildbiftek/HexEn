@@ -31,6 +31,7 @@
 #include "vk_flow_steps.hpp"
 #include "vkApexFlow.hpp"
 #include "vkApexFlowCatchup.hpp"
+#include "vkApexFlowCatchup8x8.hpp"
 #include "flow_shader_cpu_ref.hpp"
 
 namespace {
@@ -373,22 +374,27 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
         vk.fn.destroyShaderModule(vk.dev, mod, nullptr);
     };
 
-    VkDescriptorSetLayout baseDsl{}, cuDsl{};
-    VkPipelineLayout basePl{}, cuPl{};
-    VkPipeline basePipe{}, cuPipe{};
+    VkDescriptorSetLayout baseDsl{}, cuDsl{}, cu8Dsl{};
+    VkPipelineLayout basePl{}, cuPl{}, cu8Pl{};
+    VkPipeline basePipe{}, cuPipe{}, cu8Pipe{};
     mk_flow_pipe(4, vkApexFlow_spv, sizeof(vkApexFlow_spv), baseDsl, basePl, basePipe);
     mk_flow_pipe(8, vkApexFlowCatchup_spv, sizeof(vkApexFlowCatchup_spv), cuDsl, cuPl, cuPipe);
+    mk_flow_pipe(8, vkApexFlowCatchup8x8_spv, sizeof(vkApexFlowCatchup8x8_spv), cu8Dsl, cu8Pl, cu8Pipe);
 
+    const uint32_t fw8 = uint32_t((w + 7) / 8), fh8 = uint32_t((h + 7) / 8);
     const VkDeviceSize gridBytes = VkDeviceSize(w) * VkDeviceSize(h) * 8u;
     const VkDeviceSize flowBytes = VkDeviceSize(fw) * VkDeviceSize(fh) * 8u;
+    const VkDeviceSize flow8Bytes = VkDeviceSize(fw8) * VkDeviceSize(fh8) * 8u;
     Buf stg0 = mk_buf(vk, gridBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buf stg1 = mk_buf(vk, gridBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buf stg2 = mk_buf(vk, gridBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buf flowRb = mk_buf(vk, flowBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Buf flow8Rb = mk_buf(vk, flow8Bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     Buf statsBuf = mk_buf(vk, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Img guideImg = mk_img(vk, uint32_t(w), uint32_t(h), VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     Img compactImg = mk_img(vk, uint32_t(w), uint32_t(h), VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     Img flowImg = mk_img(vk, fw, fh, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Img flow8Img = mk_img(vk, fw8, fh8, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
     VkCommandBuffer cmd = VK_NULL_HANDLE, cmd2 = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vk.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
@@ -776,6 +782,224 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
         run_parity("r39_still_dx0",  1, 0, true,  false);
         run_parity("r39_hard_cut",   1, 8, true,  true);
 
+        // r40 Step 3: 8x8 flow field Adreno SPIR-V bit-exact parity + GPU execution time check
+        auto run_parity_8x8 = [&](const char* label, int nsteps, int step_dx, bool hard_cut) {
+            fs.reset_history();
+            for (int k = 0; k <= nsteps; ++k) {
+                fill_scene(static_cast<__fp16*>(chain_stgs[k]->p), w, h,
+                           base_x + k * step_dx, base_y, obj_w, obj_h, hard_cut && (k == nsteps));
+            }
+            vk_check(vk.pResetCommandBuffer(cmd, 0), "p8Rst");
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vk_check(vk.pBeginCommandBuffer(cmd, &bi), "p8Beg");
+            uint32_t slots[4]{0, 0, 0, 0};
+            for (int k = 0; k <= nsteps; ++k) {
+                auto rec = fs.record_from_uma_buffer(cmd, chain_stgs[k]->b, uint32_t(w), 0);
+                if (k > 0) slots[nsteps - k] = rec.step_slot;
+            }
+            upload_img(cmd, chain_stgs[0]->b, guideImg.im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            upload_img(cmd, chain_stgs[nsteps]->b, compactImg.im, VK_IMAGE_LAYOUT_GENERAL);
+            VkImageMemoryBarrier2 fb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, flow8Img.im, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            VkDependencyInfo fdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &fb};
+            vk.fn.cmdPipelineBarrier2(cmd, &fdep);
+
+            FramePC pc{};
+            pc.width = w; pc.height = h; pc.outWidth = w; pc.outHeight = h;
+            pc.action = 7; pc.hdr = 0; pc.white = 1.0f; pc.gridW = w; pc.gridH = h; pc.regional = 5;
+            pc.pad[0] = 0x200000;
+            pc.pad[1] = nsteps;
+            VkDescriptorImageInfo cmpI{VK_NULL_HANDLE, compactImg.iv, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo guiI{VK_NULL_HANDLE, guideImg.iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo flw8I{VK_NULL_HANDLE, flow8Img.iv, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo stI{statsBuf.b, 0, 16};
+            VkDescriptorBufferInfo sbs[4];
+            for (int k = 0; k < 4; ++k) sbs[k] = {fs.tile_buffer(slots[std::min(k, nsteps - 1)]), 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet ws[8]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flw8I},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stI},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[0]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[1]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[2]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbs[3]},
+            };
+            vk.fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cu8Pipe);
+            vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cu8Pl, 0, 8, ws);
+            vk.fn.cmdPushConstants(cmd, cu8Pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vk.fn.cmdDispatch(cmd, (fw8 + 7u) / 8u, (fh8 + 7u) / 8u, 1u);
+
+            VkImageMemoryBarrier2 rb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, flow8Img.im, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            fdep.pImageMemoryBarriers = &rb;
+            vk.fn.cmdPipelineBarrier2(cmd, &fdep);
+            VkBufferImageCopy bic{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {fw8, fh8, 1}};
+            vk.pCmdCopyImageToBuffer(cmd, flow8Img.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, flow8Rb.b, 1, &bic);
+            vk_check(vk.pEndCommandBuffer(cmd), "p8End");
+            vk_check(vk.pResetFences(vk.dev, 1, &fence), "p8RstF");
+            VkCommandBufferSubmitInfo cbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0};
+            VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbs, 0, nullptr};
+            vk_check(vk.pQueueSubmit2(vk.queue, 1, &sub, fence), "p8Sub");
+            vk_check(vk.pWaitForFences(vk.dev, 1, &fence, VK_TRUE, 2000000000ull), "p8Wait");
+
+            std::vector<float> g_rgb(size_t(w) * h * 3u), g_a(size_t(w) * h), c_rgb(size_t(w) * h * 3u);
+            const auto* gp = static_cast<const __fp16*>(chain_stgs[0]->p);
+            const auto* cp = static_cast<const __fp16*>(chain_stgs[nsteps]->p);
+            for (size_t i = 0; i < size_t(w) * h; ++i) {
+                g_rgb[i * 3 + 0] = float(gp[i * 4 + 0]); g_rgb[i * 3 + 1] = float(gp[i * 4 + 1]);
+                g_rgb[i * 3 + 2] = float(gp[i * 4 + 2]); g_a[i] = float(gp[i * 4 + 3]);
+                c_rgb[i * 3 + 0] = float(cp[i * 4 + 0]); c_rgb[i * 3 + 1] = float(cp[i * 4 + 1]);
+                c_rgb[i * 3 + 2] = float(cp[i * 4 + 2]);
+            }
+            const uint32_t* host_tiles[4]{nullptr, nullptr, nullptr, nullptr};
+            for (int k = 0; k < nsteps; ++k) host_tiles[k] = fs.read_tiles(slots[k]);
+            hexen::flow_cpu_ref::FlowCpuConfig fcfg8{};
+            fcfg8.step_guided = true; fcfg8.tile_size = 8; fcfg8.sample_spacing = 3;
+            std::vector<uint16_t> cpu_flow; int cfw = 0, cfh = 0;
+            hexen::flow_cpu_ref::run_vk_flow_shader_cpu(
+                c_rgb.data(), g_rgb.data(), g_a.data(), w, h, 0.0f, 0.0f,
+                nsteps, host_tiles, fcfg8, cpu_flow, cfw, cfh);
+            const auto* gpu_fp = static_cast<const __fp16*>(flow8Rb.p);
+            int exact = 0, total = int(fw8 * fh8), mism = 0;
+            for (int i = 0; i < total; ++i) {
+                const float gx = float(gpu_fp[i * 4 + 0]), gy = float(gpu_fp[i * 4 + 1]);
+                __fp16 cx_h{}, cy_h{};
+                std::memcpy(&cx_h, &cpu_flow[size_t(i) * 4 + 0], 2);
+                std::memcpy(&cy_h, &cpu_flow[size_t(i) * 4 + 1], 2);
+                if (gx == float(cx_h) && gy == float(cy_h)) ++exact; else ++mism;
+            }
+            const double pct = 100.0 * double(exact) / double(total);
+            std::printf("  SHADER PARITY %-18s | exact=%d/%d (%.2f%%) mism=%d\n", label, exact, total, pct, mism);
+            if (pct < 99.0) all_passed = false;
+        };
+
+        run_parity_8x8("r40_8x8_1step_dx8",  1, 8, false);
+        run_parity_8x8("r40_8x8_2step_dx16", 2, 8, false);
+        run_parity_8x8("r40_8x8_4step_dx32", 4, 8, false);
+        run_parity_8x8("r40_8x8_still_dx0",  1, 0, false);
+        run_parity_8x8("r40_8x8_hard_cut",   1, 8, true);
+
+        // Quick 8x8 vs 16x16 guided GPU timing on realistic full-screen moving scene (always runs!)
+        {
+            fs.reset_history();
+            fill_scene(static_cast<__fp16*>(stg0.p), w, h, base_x, base_y, obj_w, obj_h, false);
+            fill_scene(static_cast<__fp16*>(stg1.p), w, h, base_x + 8, base_y, obj_w, obj_h, false);
+            vk_check(vk.pResetCommandBuffer(cmd, 0), "t8PrepRst");
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vk_check(vk.pBeginCommandBuffer(cmd, &bi), "t8PrepBeg");
+            fs.record_from_uma_buffer(cmd, stg0.b, uint32_t(w), 0);
+            auto r1 = fs.record_from_uma_buffer(cmd, stg1.b, uint32_t(w), 0);
+            upload_img(cmd, stg0.b, guideImg.im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            upload_img(cmd, stg1.b, compactImg.im, VK_IMAGE_LAYOUT_GENERAL);
+            VkImageMemoryBarrier2 fbs[2]{
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                 flowImg.im, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                 flow8Img.im, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+            };
+            VkDependencyInfo fdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 2, fbs};
+            vk.fn.cmdPipelineBarrier2(cmd, &fdep);
+            vk_check(vk.pEndCommandBuffer(cmd), "t8PrepEnd");
+            vk_check(vk.pResetFences(vk.dev, 1, &fence), "t8PrepRstF");
+            VkCommandBufferSubmitInfo cbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0};
+            VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbs, 0, nullptr};
+            vk_check(vk.pQueueSubmit2(vk.queue, 1, &sub, fence), "t8PrepSub");
+            vk_check(vk.pWaitForFences(vk.dev, 1, &fence, VK_TRUE, 2000000000ull), "t8PrepWait");
+
+            auto bench_guided = [&](bool use8x8) -> std::pair<double, double> {
+                std::vector<double> ms;
+                FramePC pc{};
+                pc.width = w; pc.height = h; pc.outWidth = w; pc.outHeight = h;
+                pc.action = 7; pc.hdr = 0; pc.white = 1.0f; pc.gridW = w; pc.gridH = h; pc.regional = 5;
+                pc.pad[0] = 0x200000; pc.pad[1] = 1;
+                VkDescriptorImageInfo cmpI{VK_NULL_HANDLE, compactImg.iv, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo guiI{VK_NULL_HANDLE, guideImg.iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                VkDescriptorImageInfo flwI{VK_NULL_HANDLE, use8x8 ? flow8Img.iv : flowImg.iv, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorBufferInfo stI{statsBuf.b, 0, 16};
+                VkDescriptorBufferInfo sb0{fs.tile_buffer(r1.step_slot), 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet ws[8]{
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cmpI},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &guiI},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &flwI},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stI},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sb0},
+                };
+                const uint32_t gx = ((use8x8 ? fw8 : fw) + 7u) / 8u;
+                const uint32_t gy = ((use8x8 ? fh8 : fh) + 7u) / 8u;
+                const int n_iters = quick ? 60 : 120;
+                for (int it = 0; it < n_iters; ++it) {
+                    vk_check(vk.pResetCommandBuffer(cmd, 0), "t8r");
+                    vk_check(vk.pBeginCommandBuffer(cmd, &bi), "t8b");
+                    vk.pCmdResetQueryPool(cmd, qpool, 0, 2);
+                    vk.fn.cmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, qpool, 0);
+                    vk.fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, use8x8 ? cu8Pipe : cuPipe);
+                    vk.fn.cmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, use8x8 ? cu8Pl : cuPl, 0, 8, ws);
+                    vk.fn.cmdPushConstants(cmd, use8x8 ? cu8Pl : cuPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                    vk.fn.cmdDispatch(cmd, gx, gy, 1u);
+                    vk.fn.cmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, qpool, 1);
+                    vk_check(vk.pEndCommandBuffer(cmd), "t8e");
+                    vk_check(vk.pResetFences(vk.dev, 1, &fence), "t8rf");
+                    vk_check(vk.pQueueSubmit2(vk.queue, 1, &sub, fence), "t8s");
+                    vk_check(vk.pWaitForFences(vk.dev, 1, &fence, VK_TRUE, 2000000000ull), "t8w");
+                    if (it >= 15) {
+                        uint64_t ts[2]{};
+                        vk_check(vk.pGetQueryPoolResults(vk.dev, qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "t8ts");
+                        ms.push_back(double((ts[1] - ts[0]) & vk.ts_mask) * vk.tick_ms);
+                    }
+                }
+                return {percentile(ms, 0.50), percentile(ms, 0.95)};
+            };
+            auto [g16_50, g16_95] = bench_guided(false);
+            auto [g8_50,  g8_95]  = bench_guided(true);
+            std::printf("  GUIDED FLOW GPU %dx%d (obj pan)  | 16x16 p50=%.4fms p95=%.4fms | 8x8 p50=%.4fms p95=%.4fms (budget <= 0.1580ms)\n",
+                        w, h, g16_50, g16_95, g8_50, g8_95);
+
+            // Also benchmark 100% full-screen textured pan (worst-case active guided tiles, zero isStill shortcuts!)
+            auto fill_full_pan = [&](__fp16* dst, int shift_x) {
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const float u = float(x - shift_x), v = float(y);
+                        const float r = std::clamp(0.45f + 0.30f * std::sin(u * 0.17f + v * 0.05f) + 0.15f * std::cos(u * 0.31f), 0.05f, 0.95f);
+                        const float g = std::clamp(0.45f + 0.28f * std::cos(v * 0.19f - u * 0.07f) + 0.15f * std::sin((u + v) * 0.23f), 0.05f, 0.95f);
+                        const float b = std::clamp(0.45f + 0.26f * std::sin((u - v) * 0.13f) + 0.14f * std::cos(v * 0.29f), 0.05f, 0.95f);
+                        const size_t i = (size_t(y) * size_t(w) + size_t(x)) * 4u;
+                        dst[i + 0] = __fp16(r); dst[i + 1] = __fp16(g); dst[i + 2] = __fp16(b); dst[i + 3] = __fp16(1.0f);
+                    }
+                }
+            };
+            fs.reset_history();
+            fill_full_pan(static_cast<__fp16*>(stg0.p), 0);
+            fill_full_pan(static_cast<__fp16*>(stg1.p), 8);
+            vk_check(vk.pResetCommandBuffer(cmd, 0), "t8FpRst");
+            vk_check(vk.pBeginCommandBuffer(cmd, &bi), "t8FpBeg");
+            fs.record_from_uma_buffer(cmd, stg0.b, uint32_t(w), 0);
+            r1 = fs.record_from_uma_buffer(cmd, stg1.b, uint32_t(w), 0);
+            upload_img(cmd, stg0.b, guideImg.im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            upload_img(cmd, stg1.b, compactImg.im, VK_IMAGE_LAYOUT_GENERAL);
+            vk_check(vk.pEndCommandBuffer(cmd), "t8FpEnd");
+            vk_check(vk.pResetFences(vk.dev, 1, &fence), "t8FpRstF");
+            vk_check(vk.pQueueSubmit2(vk.queue, 1, &sub, fence), "t8FpSub");
+            vk_check(vk.pWaitForFences(vk.dev, 1, &fence, VK_TRUE, 2000000000ull), "t8FpWait");
+            auto [fp16_50, fp16_95] = bench_guided(false);
+            auto [fp8_50,  fp8_95]  = bench_guided(true);
+            std::printf("  GUIDED FLOW GPU %dx%d (full pan) | 16x16 p50=%.4fms p95=%.4fms | 8x8 p50=%.4fms p95=%.4fms (budget <= 0.1580ms)\n",
+                        w, h, fp16_50, fp16_95, fp8_50, fp8_95);
+        }
+
         rm_buf(vk, stg4); rm_buf(vk, stg3);
     }
 
@@ -926,14 +1150,17 @@ void run_grid_bench(VkCtx& vk, int w, int h, bool quick) {
 
     vk.pDestroyQueryPool(vk.dev, qpool, nullptr);
     vk.pDestroyFence(vk.dev, fence, nullptr);
-    rm_img(vk, flowImg); rm_img(vk, compactImg); rm_img(vk, guideImg);
-    rm_buf(vk, statsBuf); rm_buf(vk, flowRb); rm_buf(vk, stg2); rm_buf(vk, stg1); rm_buf(vk, stg0);
+    rm_img(vk, flow8Img); rm_img(vk, flowImg); rm_img(vk, compactImg); rm_img(vk, guideImg);
+    rm_buf(vk, statsBuf); rm_buf(vk, flow8Rb); rm_buf(vk, flowRb); rm_buf(vk, stg2); rm_buf(vk, stg1); rm_buf(vk, stg0);
     vk.fn.destroyPipeline(vk.dev, basePipe, nullptr);
     vk.fn.destroyPipeline(vk.dev, cuPipe, nullptr);
+    vk.fn.destroyPipeline(vk.dev, cu8Pipe, nullptr);
     vk.fn.destroyPipelineLayout(vk.dev, basePl, nullptr);
     vk.fn.destroyPipelineLayout(vk.dev, cuPl, nullptr);
+    vk.fn.destroyPipelineLayout(vk.dev, cu8Pl, nullptr);
     vk.fn.destroyDescriptorSetLayout(vk.dev, baseDsl, nullptr);
     vk.fn.destroyDescriptorSetLayout(vk.dev, cuDsl, nullptr);
+    vk.fn.destroyDescriptorSetLayout(vk.dev, cu8Dsl, nullptr);
 
     if (!all_passed || total_still_diffs > 0 || total_hud_diffs > 0 || cut_diffs > 0) {
         throw std::runtime_error("Step 5 catch-up verification failed pass gate");

@@ -66,10 +66,19 @@ void main() {
     barrier();
 
     ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
-    bool activeTile = (tile.x * 16 < pc.grid2.x && tile.y * 16 < pc.grid2.y);
+#ifdef APEX_FLOW_8X8
+    const int kTileSize = 8;
+    const int kTileHalf = 4;
+    const int kSampleStep = 3;
+#else
+    const int kTileSize = 16;
+    const int kTileHalf = 8;
+    const int kSampleStep = 6;
+#endif
+    bool activeTile = (tile.x * kTileSize < pc.grid2.x && tile.y * kTileSize < pc.grid2.y);
 
     if (activeTile) {
-        ivec2 center = min(tile * 16 + 8, pc.grid2 - 7);
+        ivec2 center = min(tile * kTileSize + kTileHalf, pc.grid2 - (kSampleStep + 1));
         ivec2 prior = ivec2(round(pc.displacement));
         int yOff = ((pc.reserved & 2) != 0) ? 0 : pc.grid1.y;
 
@@ -77,7 +86,7 @@ void main() {
         f16vec3 nowP[9];
         ivec2 samplePos[9];
         [[unroll]] for (int j = 0; j < 9; ++j) {
-            ivec2 p = clamp(center + ivec2(j % 3 - 1, j / 3 - 1) * 6, ivec2(0), pc.grid2 - 1);
+            ivec2 p = clamp(center + ivec2(j % 3 - 1, j / 3 - 1) * kSampleStep, ivec2(0), pc.grid2 - 1);
             samplePos[j] = p;
             nowP[j] = f16vec3(imageLoad(compactImg, ivec2(p.x, p.y + yOff)).rgb);
         }
@@ -126,6 +135,12 @@ void main() {
             ivec2 pos = center;
             stepOk = true;
 
+#ifdef APEX_FLOW_8X8
+            // Step 0 (8x8 mode): 1:1 with the 8x8 short-step grid (zero sub-tile straddling!).
+            ivec2 st0 = clamp(tile, ivec2(0), ivec2(stepCols - 1, stepRows - 1));
+            uint bestP0 = stepTiles0[st0.y * stepCols + st0.x];
+            uint bestC0 = (((bestP0 >> 16u) & 1u) != 0u) ? ((bestP0 >> 17u) & 0x7FFFu) : 0xFFFFFFFFu;
+#else
             // Step 0: pick the lowest-cost accepted 8x8 step among the 4 sub-tiles covering this 16x16 tile.
             // r40 Step 2: if any valid 8x8 sub-tile measured (0,0), flag subHasZero so a straddling 16x16
             // block does not drag a stationary HUD/object sub-tile along with a moving background.
@@ -144,6 +159,7 @@ void main() {
                     }
                 }
             }
+#endif
             if (bestC0 == 0xFFFFFFFFu) {
                 stepOk = false;
             } else {

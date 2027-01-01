@@ -58,6 +58,7 @@ struct AsyncVk {
         double catchupMaxStepAgeMs = 100.0; // r38 Step 2: Reject CPU steps older than this at draw time
         bool inlineGpuFlowStep = true;  // r38 Step 3A: Record GPU short-step inside drawCmd (0 extra batches/semaphores; default ON, --no-vk-inline-gpu-step opt-out)
         bool flowStepGuided = true;     // r39 Track 2: Direct Step-Guided Flow (+-1 around verified GPU stepDelta; default ON, --no-flow-step-guided opt-out)
+        bool vkFlow8x8 = false;         // r40 Step 3: 8x8 Vulkan flow field (--vk-flow-8x8 opt-in until live PASS)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
