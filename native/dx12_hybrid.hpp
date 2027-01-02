@@ -277,6 +277,7 @@ struct Dx12Hybrid {
         bool armed_has_source_to_pickup = false;
         double armed_source_to_pickup_ms = 0.0;
         hexen::late_apex::DrawMetaTag armed_meta{};
+        std::array<double, 4> recent_s2g{{-1.0, -1.0, -1.0, -1.0}};
         hexen::late_apex::ShadowTracker* late_apex_shadow = nullptr;
         UINT last_submitted_slot = 0;
         bool has_last_submitted = false;
@@ -385,7 +386,9 @@ struct Dx12Hybrid {
             const bool hs = pending[i].has_step;
             const bool hf = pending[i].has_flow;
             const bool hr = pending[i].has_recon;
-            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu, armed_meta,
+            auto latched_meta = armed_meta;
+            latched_meta.last4_s2g_ms = recent_s2g;
+            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu, latched_meta,
                           armed_has_source_to_pickup, armed_source_to_pickup_ms};
             armed_capture_ms = 0.0;
             armed_has_source_to_pickup = false;
@@ -426,6 +429,12 @@ struct Dx12Hybrid {
             }
             push_ring(gpu_ms_samples, gpu_write_idx, gpu_ms);
             push_ring(wait_ms_samples, wait_write_idx, wait_ms);
+            if (cal_ok) {
+                recent_s2g[3] = recent_s2g[2];
+                recent_s2g[2] = recent_s2g[1];
+                recent_s2g[1] = recent_s2g[0];
+                recent_s2g[0] = wait_ms;
+            }
             double flow_ms = 0.0, recon_ms = 0.0;
             if (p.has_step && ticks[base + 2u] >= ticks[base + 1u]) {
                 const double sm = double(ticks[base + 2u] - ticks[base + 1u]) * inv;

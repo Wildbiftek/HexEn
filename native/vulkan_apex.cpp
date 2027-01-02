@@ -218,6 +218,10 @@ struct ApexRenderer final : AsyncVk {
     VkSemaphore proxyDoneSem = VK_NULL_HANDLE;
     VkSemaphore stepDoneSem = VK_NULL_HANDLE;
     VkSemaphore drawDoneSem = VK_NULL_HANDLE;
+    VkSemaphore captureMarkerSem = VK_NULL_HANDLE;
+    HANDLE captureMarkerEvent = nullptr;
+    std::atomic<uint64_t> captureMarkerSeq{0};
+    std::atomic<uint64_t> captureMarkerCompleted{0};
     uint64_t captureSeq = 0;
     uint64_t proxySeq = 0;
     uint64_t stepSeq = 0;
@@ -346,6 +350,12 @@ struct ApexRenderer final : AsyncVk {
     bool drawObsQuit = false;
     std::mutex drawHostCompleteMu;
     std::unordered_map<uint64_t, double> drawHostCompleteMap;
+    std::thread markerObsThread;
+    std::mutex markerObsMu;
+    std::condition_variable markerObsCv;
+    uint64_t markerObsPendingSeq = 0;
+    bool markerObsQuit = false;
+    std::array<double, 4> recentRetiredS2g{{-1.0, -1.0, -1.0, -1.0}};
     static constexpr uint32_t kSlotQueries = 14u;
     static constexpr uint32_t kFillQBase = kSlotQueries * 3u;
     uint64_t autoOnTransitions = 0;
@@ -1628,9 +1638,13 @@ struct ApexRenderer final : AsyncVk {
                         {
                             std::lock_guard<std::mutex> lk(drawSlackMu);
                             if (retiredDrawSlackSamples.size() < 64u) {
-                                retiredDrawSlackSamples.push_back({timing.queue_wait_ms, s.drawLaWaitMs});
+                                retiredDrawSlackSamples.push_back({timing.queue_wait_ms, s.drawLaWaitMs, timing.gpu_exec_ms});
                             }
                         }
+                        recentRetiredS2g[3] = recentRetiredS2g[2];
+                        recentRetiredS2g[2] = recentRetiredS2g[1];
+                        recentRetiredS2g[1] = recentRetiredS2g[0];
+                        recentRetiredS2g[0] = timing.queue_wait_ms;
                         if (s.drawPresentQpc > 0 && s.drawSubmitWallMs > 0.0 && frameStageSplit.size() < 16384u) {
                             const double capWall = (s.drawCaptureWallMs > 0.0) ? s.drawCaptureWallMs : s.captureWallMs;
                             if (capWall > 0.0) {
@@ -2866,6 +2880,35 @@ struct ApexRenderer final : AsyncVk {
                 });
             }
         }
+        if (cfg.late_apex_marker) {
+            VkSemaphoreTypeCreateInfo mst{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+            VkSemaphoreCreateInfo msci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &mst};
+            if (vkCreateSemaphore(dev, &msci, nullptr, &captureMarkerSem) == VK_SUCCESS) {
+                captureMarkerEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (captureMarkerEvent) {
+                    markerObsThread = std::thread([this]() {
+                        uint64_t lastWaited = 0;
+                        for (;;) {
+                            uint64_t target = 0;
+                            {
+                                std::unique_lock<std::mutex> lk(markerObsMu);
+                                markerObsCv.wait(lk, [&]() { return markerObsQuit || markerObsPendingSeq > lastWaited; });
+                                if (markerObsQuit) return;
+                                target = markerObsPendingSeq;
+                            }
+                            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &captureMarkerSem, &target};
+                            if (vkWaitSemaphores(dev, &wi, 250000000ull) == VK_SUCCESS) {
+                                captureMarkerCompleted.store(target, std::memory_order_release);
+                                if (captureMarkerSeq.load(std::memory_order_acquire) == target) {
+                                    SetEvent(captureMarkerEvent);
+                                }
+                            }
+                            lastWaited = target;
+                        }
+                    });
+                }
+            }
+        }
 
         // 6. Create Swapchain (FIFO_LATEST_READY_KHR if supported, UBWC compression enabled,
         //    and VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT so the overlay NEVER triggers DXGI fullscreen
@@ -3480,6 +3523,15 @@ struct ApexRenderer final : AsyncVk {
             drawObsCv.notify_all();
             drawObsThread.join();
         }
+        if (markerObsThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(markerObsMu);
+                markerObsQuit = true;
+            }
+            markerObsCv.notify_all();
+            markerObsThread.join();
+        }
+        if (captureMarkerEvent) CloseHandle(captureMarkerEvent);
         if (obsWakeEvent) CloseHandle(obsWakeEvent);
         if (dx12ObsWakeEvent) CloseHandle(dx12ObsWakeEvent);
         inputProducer.reset();
@@ -3525,6 +3577,7 @@ struct ApexRenderer final : AsyncVk {
             if (proxyDoneSem) vkDestroySemaphore(dev, proxyDoneSem, nullptr);
             if (stepDoneSem) vkDestroySemaphore(dev, stepDoneSem, nullptr);
             if (drawDoneSem) vkDestroySemaphore(dev, drawDoneSem, nullptr);
+            if (captureMarkerSem) vkDestroySemaphore(dev, captureMarkerSem, nullptr);
             if (proxyPipe) vkDestroyPipeline(dev, proxyPipe, nullptr);
             if (ionLiftPipe) vkDestroyPipeline(dev, ionLiftPipe, nullptr);
             if (flowPipe) vkDestroyPipeline(dev, flowPipe, nullptr);
@@ -5190,6 +5243,8 @@ struct ApexRenderer final : AsyncVk {
         s.drawWatchTicket = drawTicket;
         s.drawMeta = armedDrawMeta;
         if (s.drawMeta.draw_seq == 0) s.drawMeta.draw_seq = s.drawSubmitSeq;
+        s.drawMeta.last4_s2g_ms = recentRetiredS2g;
+        s.drawMeta.la_wait_ms = s.drawLaWaitMs;
         armedDrawMeta = {};
         const double tSubCall0 = nowMs();
         const double thisRecordCmdMs = std::max(0.0, tSubCall0 - ts0);
@@ -5900,6 +5955,32 @@ struct ApexRenderer final : AsyncVk {
         return n;
     }
 
+    uint64_t submit_capture_marker() override {
+        if (!dev || !gfxQueue || !captureMarkerSem || !captureMarkerEvent) return 0;
+        const uint64_t seq = captureMarkerSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        ResetEvent(captureMarkerEvent);
+        VkSemaphoreSubmitInfo sig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                  captureMarkerSem, seq, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0};
+        VkSubmitInfo2 sub{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        sub.signalSemaphoreInfoCount = 1;
+        sub.pSignalSemaphoreInfos = &sig;
+        if (vkQueueSubmit2(gfxQueue, 1, &sub, VK_NULL_HANDLE) != VK_SUCCESS) return 0;
+        {
+            std::lock_guard<std::mutex> lk(markerObsMu);
+            markerObsPendingSeq = seq;
+        }
+        markerObsCv.notify_one();
+        return seq;
+    }
+
+    HANDLE capture_marker_event() const override {
+        return captureMarkerEvent;
+    }
+
+    bool capture_marker_retired(uint64_t seq) const override {
+        return seq > 0 && captureMarkerCompleted.load(std::memory_order_acquire) >= seq;
+    }
+
     std::string queue_families_summary() const override { return queueFamiliesSummary; }
     std::string late_apex_caps_summary() const override { return lateApexCapsSummary; }
     void set_late_apex_shadow(hexen::late_apex::ShadowTracker* tracker) override { lateApexShadow = tracker; }
@@ -6189,6 +6270,7 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.draw_pace_mode = trial.vkDrawPaceMode;
     cfg.draw_complete_watch = trial.vkDrawCompleteWatch;
     cfg.overlap_select_dx12_wait = trial.vkOverlapSelectDx12;
+    cfg.late_apex_marker = trial.vkLateApexMarker;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

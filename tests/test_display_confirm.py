@@ -990,6 +990,35 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertIsNone(extra2["picture_delay_p95_ms"])
         self.assertAlmostEqual(extra2["capture_to_on_screen_mean_ms"], 22.0, places=2)
 
+    def test_r43_step2a_short_queue_predictor_analyzer(self):
+        from scripts import r43_late_apex_analysis as laa
+
+        # Synthetic 2-cluster Clair Obscur shadow trace with alternating short (<10ms) / long (~28ms)
+        # queues so alternation predictor achieves AUC ~ 1.0 and GPU-latch catches 60% of frames!
+        rows = []
+        for i in range(40):
+            is_short = (i % 2 == 0)
+            s2g = 6.0 if is_short else 28.0
+            prev1 = 28.0 if is_short else 6.0
+            prev2 = 6.0 if is_short else 28.0
+            c2s = 4.0
+            own_rel = 20.0
+            own_bgs = (c2s + s2g) - own_rel  # -10.0 on short, +12.0 on long
+            rows.append([c2s, s2g, 1.8, own_rel, own_bgs, prev1, prev2, prev1, prev2, 40.0 if is_short else 33.3, 0.0])
+
+        res = laa.analyze_shadow_rows(rows)
+        self.assertEqual(res["n"], 40)
+        self.assertAlmostEqual(res["short_queue_pct"], 50.0, places=1)
+        self.assertAlmostEqual(res["predictors"]["prev_s2g_1_high_alternation"]["roc_auc"], 1.0, places=3)
+        self.assertAlmostEqual(res["predictors"]["prev_game_present_gap_high"]["roc_auc"], 1.0, places=3)
+        self.assertAlmostEqual(res["gpu_latch"]["pct_0ms"], 50.0, places=1)
+        self.assertAlmostEqual(res["gpu_latch"]["pct_2ms"], 50.0, places=1)
+        self.assertAlmostEqual(res["gpu_latch"]["pct_4ms"], 50.0, places=1)
+        # Budget 16 ms catches 100% of frames (need=16ms <= 16), adding 10 ms on short & 0 ms on long -> 5.0 ms mean lb!
+        b16 = [b for b in res["budget_sweep"] if b["budget_ms"] == 16.0][0]
+        self.assertAlmostEqual(b16["own_catch_pct"], 100.0, places=1)
+        self.assertAlmostEqual(b16["lower_bound_added_delay_ms"], 5.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

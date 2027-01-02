@@ -49,6 +49,11 @@ struct PolicyConfig {
     uint32_t recal_burst_frames = 12;      // Unwaited frames after dry-floor or backoff recalibration
     double min_absorption_ratio = 0.15;    // Waiting W ms must shrink raw s2g by >= 15% of W (Possibility-1 proof)
     double max_waited_drop_rate = 0.12;    // Back off if > 12% of waited frames are followed by WGC frame drops
+    // r43 Step 2e (opt-in --vk-late-apex-net-guard): compare mean whole-path
+    // (la_wait + submit_to_gpu + gpu_exec) on waited vs unwaited draws; back off when
+    // net added picture delay exceeds max_net_cost_ms (3.0 ms).
+    bool use_whole_path_net_guard = false;
+    double max_net_cost_ms = 3.0;
     bool auto_backoff = true;
     uint32_t backoff_window = 60;
     double backoff_min_hit_rate = 0.25;
@@ -89,12 +94,19 @@ struct PolicyStats {
     uint64_t skips_wsi_paced = 0;         // Skipped because swapchain fifo_wait2 pace_before_capture is active
     uint64_t backoff_trips = 0;
     uint64_t absorption_backoffs = 0;     // Backoffs caused by Possibility-1 absorption failure
+    uint64_t net_cost_backoffs = 0;       // r43 Step 2e: backoffs caused by whole-path mean net cost > 3 ms
     uint64_t drop_backoffs = 0;           // Backoffs caused by WGC drop rate > 12% on waited frames
     uint64_t own_frame_catches = 0;
+    uint64_t marker_submits = 0;          // r43 Step 2c: capture-time graphics-queue markers submitted
+    uint64_t marker_early_exits = 0;      // r43 Step 2c: waited frames cut short when GPU reached marker
+    uint64_t marker_near_finish_holds = 0;// r43 Step 2c: marker retired with NPU due <= 2 ms (brief hold)
     double wait_ms_total = 0.0;
     double queue_wait_ema_ms = 0.0;       // Reported ground-truth unwaited s2g anchor (ms)
     double unwaited_s2g_p50_ms = 0.0;
     double waited_s2g_p50_ms = 0.0;
+    double unwaited_total_mean_ms = 0.0;  // r43 Step 2e: mean(s2g + gpu_exec) on unwaited frames
+    double waited_total_mean_ms = 0.0;    // r43 Step 2e: mean(la_wait + s2g + gpu_exec) on waited frames
+    double last_net_cost_ms = 0.0;        // waited_total_mean_ms - unwaited_total_mean_ms
     double cadence_ema_ms = 0.0;          // Reported drop-adjusted median game cadence (ms)
 
     double hit_rate_pct() const noexcept {
@@ -119,6 +131,8 @@ public:
         unwaited_s2g_.clear();
         waited_s2g_.clear();
         waited_la_.clear();
+        unwaited_total_.clear();
+        waited_total_.clear();
         cadence_ring_.clear();
         waited_since_probe_ = 0;
         recal_frames_left_ = 0;
@@ -132,15 +146,18 @@ public:
         backoff_base_s2g_ms_ = 0.0;
     }
 
-    // Feed EVERY retired Vulkan draw's exact slot-matched (submit->GPU wait, CPU late-apex wait).
+    // Feed EVERY retired Vulkan draw's exact slot-matched (submit->GPU wait, CPU late-apex wait, GPU exec).
     // Strictly separates unwaited ground-truth draws from waited draws so positive feedback is impossible!
-    void observe_retired_draw(double queue_wait_ms, double la_wait_ms, double now_ms) noexcept {
+    void observe_retired_draw(double queue_wait_ms, double la_wait_ms, double now_ms, double gpu_exec_ms = 0.0) noexcept {
         if (!(queue_wait_ms >= 0.0 && queue_wait_ms < 250.0)) return;
+        const double valid_gpu = (gpu_exec_ms >= 0.0 && gpu_exec_ms < 250.0) ? gpu_exec_ms : 0.0;
         if (la_wait_ms < 0.5) {
             unwaited_s2g_.push(queue_wait_ms);
+            unwaited_total_.push(queue_wait_ms + valid_gpu);
             dry_streak_ = 0;
             const double uw_p50 = unwaited_s2g_.quantile(0.50);
             stats_.unwaited_s2g_p50_ms = uw_p50;
+            stats_.unwaited_total_mean_ms = unwaited_total_.mean();
             stats_.queue_wait_ema_ms = unwaited_anchor_ms();
             // Early wake-up from backoff ONLY if GPU queue deepens sharply (>= +8 ms) into deep-queue territory.
             if (backoff_until_ms_ > 0.0 && now_ms < backoff_until_ms_ &&
@@ -152,7 +169,7 @@ public:
             }
             return;
         }
-        // Waited draw: check dry-floor fast transition AND accumulate Possibility-1 absorption window.
+        // Waited draw: check dry-floor fast transition AND accumulate Possibility-1 / whole-path guard window.
         if (queue_wait_ms < 2.0) {
             if (++dry_streak_ >= 8u && recal_frames_left_ == 0u) {
                 recal_frames_left_ = cfg_.recal_burst_frames;
@@ -165,24 +182,41 @@ public:
         if (la_wait_ms >= 2.0) {
             waited_s2g_.push(queue_wait_ms);
             waited_la_.push(la_wait_ms);
+            waited_total_.push(la_wait_ms + queue_wait_ms + valid_gpu);
             stats_.waited_s2g_p50_ms = waited_s2g_.quantile(0.50);
+            stats_.waited_total_mean_ms = waited_total_.mean();
+            if (unwaited_total_.count >= 12u) {
+                stats_.last_net_cost_ms = stats_.waited_total_mean_ms - unwaited_total_.mean();
+            }
             if (cfg_.auto_backoff && waited_s2g_.full() && unwaited_s2g_.count >= 12u) {
                 const double uw_ref = unwaited_anchor_ms();
                 const double w_s2g_med = waited_s2g_.quantile(0.50);
                 const double w_la_med = waited_la_.quantile(0.50);
                 const double absorbed = uw_ref - w_s2g_med;
-                if (w_la_med >= 2.5 && absorbed < cfg_.min_absorption_ratio * w_la_med) {
+                const double net_cost = waited_total_.mean() - unwaited_total_.mean();
+                stats_.last_net_cost_ms = net_cost;
+                bool trip_net = cfg_.use_whole_path_net_guard && (unwaited_total_.count >= 16u) &&
+                                (net_cost > cfg_.max_net_cost_ms);
+                bool trip_abs = (!cfg_.use_whole_path_net_guard) &&
+                                (w_la_med >= 2.5 && absorbed < cfg_.min_absorption_ratio * w_la_med);
+                if (trip_net || trip_abs) {
                     backoff_until_ms_ = now_ms + cfg_.backoff_duration_ms;
                     backoff_base_s2g_ms_ = uw_ref;
-                    ++stats_.absorption_backoffs;
+                    if (trip_net) ++stats_.net_cost_backoffs;
+                    if (trip_abs) ++stats_.absorption_backoffs;
                     ++stats_.backoff_trips;
                     recal_frames_left_ = cfg_.recal_burst_frames;
                 }
                 waited_s2g_.clear();
                 waited_la_.clear();
+                waited_total_.clear();
             }
         }
     }
+
+    void note_marker_submit() noexcept { ++stats_.marker_submits; }
+    void note_marker_early_exit() noexcept { ++stats_.marker_early_exits; }
+    void note_marker_near_finish_hold() noexcept { ++stats_.marker_near_finish_holds; }
 
     PolicyDecision decide(const PolicyInputs& in) noexcept {
         PolicyDecision d{};
@@ -344,6 +378,12 @@ private:
             const size_t idx = std::min(count - 1u, size_t(std::floor(q * double(count - 1u) + 0.5)));
             return tmp[idx];
         }
+        double mean() const noexcept {
+            if (count == 0) return 0.0;
+            double sum = 0.0;
+            for (size_t i = 0; i < count; ++i) sum += data[i];
+            return sum / double(count);
+        }
         // Trimmed mean (drop 1 min & 1 max when count >= 5): immune to single outlier spikes AND
         // avoids 120 Hz vsync-quantization snapping (e.g. {33.33, 41.67} ms snapping to 33.33 ms).
         double trimmed_mean() const noexcept {
@@ -372,6 +412,8 @@ private:
     Ring<31> unwaited_s2g_{};
     Ring<32> waited_s2g_{};
     Ring<32> waited_la_{};
+    Ring<32> unwaited_total_{};
+    Ring<32> waited_total_{};
     Ring<15> cadence_ring_{};
     uint32_t waited_since_probe_ = 0;
     uint32_t recal_frames_left_ = 0;

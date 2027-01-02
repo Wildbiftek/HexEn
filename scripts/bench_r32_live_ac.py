@@ -1292,6 +1292,57 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             ], blocks=n_blocks),
         ))
 
+    if "r43_step2a_shadow" in want:
+        plan.append((
+            "r43_step2a_shadow",
+            f"r43 Step 2a Late Apex Shadow Dry Run (per-frame short-queue + GPU-latch forensics, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r43_sh_vk_uni", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow", "--vk-draw-complete-watch"], False),
+                ("r43_sh_vk_fov", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "shadow", "--vk-draw-complete-watch"], True),
+                ("r43_sh_dx12_uni", "async", "dx12", "1x_640", ["--late-apex-shadow", "--dx12-draw-timers"], False),
+                ("r43_sh_dx12_fov", "async", "dx12", "1x_640", ["--foveate", "step", "--late-apex-shadow", "--dx12-draw-timers"], True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r43_step2b_sweep_uni" in want:
+        plan.append((
+            "r43_step2b_sweep_uni",
+            f"r43 Step 2b Budget Sweep 1x_640 Uniform (off, 8, 12, 16, 28 ms, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r43_swu_off", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"], False),
+                ("r43_swu_8", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "8"], False),
+                ("r43_swu_12", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "12"], False),
+                ("r43_swu_16", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "16"], False),
+                ("r43_swu_28", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "28"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r43_step2b_sweep_fov" in want:
+        plan.append((
+            "r43_step2b_sweep_fov",
+            f"r43 Step 2b Budget Sweep 1x_512 Foveated (off, 8, 12, 16, 28 ms, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r43_swf_off", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "shadow"], True),
+                ("r43_swf_8", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "8"], True),
+                ("r43_swf_12", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "12"], True),
+                ("r43_swf_16", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "16"], True),
+                ("r43_swf_28", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred", "--vk-late-apex-budget-ms", "28"], True),
+            ], blocks=n_blocks),
+        ))
+
+    if "r43_step2c_marker" in want:
+        plan.append((
+            "r43_step2c_marker",
+            f"r43 Step 2c/2e Capture Marker & Whole-Path Net Guard A/B (1x_512 Fov + 1x_640 Uni, {n_blocks} blocks)",
+            mirrored_schedule([
+                ("r43_mk_fov_off", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "shadow"], True),
+                ("r43_mk_fov_def", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred"], True),
+                ("r43_mk_fov_mrk", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-late-apex", "deferred", "--vk-late-apex-marker", "--vk-late-apex-net-guard"], True),
+                ("r43_mk_uni_off", "async", "vulkan", "1x_640", ["--vk-late-apex", "shadow"], False),
+                ("r43_mk_uni_mrk", "async", "vulkan", "1x_640", ["--vk-late-apex", "deferred", "--vk-late-apex-marker", "--vk-late-apex-net-guard"], False),
+            ], blocks=n_blocks),
+        ))
+
     if "r36_kcd2_gap" in want:
         plan.append((
             "r36_kcd2_gap_640",
@@ -2280,6 +2331,7 @@ def main() -> int:
                              "r38_dx12_node1", "r38_dx12_n1_motion", "r38_dx12_n1_orbit",
                              "r41_all", "r41_shadow", "r41_late_apex", "r41_late_apex_fov", "r41_late_apex_mme", "r41_late_apex_mme_fov",
                              "r42_all", "r42_step1_uni", "r42_step1_fov", "r42_step4_uni", "r42_step4_fov", "r42_step5a_pure_vk", "r42_step5b_dx12_8x8",
+                             "r43_step2a_shadow", "r43_step2b_sweep_uni", "r43_step2b_sweep_fov", "r43_step2c_marker",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
@@ -2371,7 +2423,7 @@ def main() -> int:
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if args.camera_macro != "off":
             return cam_cfg
-        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512", "r42_step1_uni_640", "r42_step1_fov_512", "r42_step4_uni_640", "r42_step4_fov_512", "r42_step5a_pure_vk"):
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512", "r42_step1_uni_640", "r42_step1_fov_512", "r42_step4_uni_640", "r42_step4_fov_512", "r42_step5a_pure_vk", "r43_step2a_shadow", "r43_step2b_sweep_uni", "r43_step2b_sweep_fov", "r43_step2c_marker"):
             return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640", "r41_late_apex_mme640", "r41_late_apex_mme_fov512", "r42_step5b_dx12_8x8"):

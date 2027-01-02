@@ -3556,6 +3556,10 @@ struct OverlayState {
     std::atomic<bool> vk_overlap_select_dx12{false}; // r42 Step 4: opt-in CPU select() before dx12_wait (default OFF; --vk-overlap-select-dx12)
     std::atomic<int> vk_late_apex_mode{2};           // r41: 0=off, 1=shadow, 2=deferred (DEFAULT ON; --no-vk-late-apex to opt out)
     std::atomic<double> vk_late_apex_budget_ms{28.0}; // r41 Step 2d: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
+    std::atomic<bool> vk_late_apex_marker{false};     // r43 Step 2c: opt-in capture-time graphics-queue timeline marker (default OFF)
+    std::atomic<bool> vk_late_apex_net_guard{false};  // r43 Step 2e: opt-in whole-path mean net-cost (>3 ms) guard (default OFF)
+    std::atomic<double> vk_late_apex_net_cost_ms{3.0};// r43 Step 2e: max net added whole-path ms before backoff
+    std::atomic<uint32_t> vk_late_apex_probe_burst{0};// r43 Step 2e: 0=auto (4 default / 12 with net-guard), else explicit burst size
     std::atomic<uint64_t> vk_pace_before_wait_bonus_ms{0}; // r36 Track 2: extra Async DX12 draw wait when pace_before retired WSI wait
     std::atomic<int> vk_tier2_gate{0};         // r36 Step 3 test override: 0=auto (42/34 FPS), 1=nogate (0/0 FPS), 2=block
     std::atomic<bool> vk_no_npu{false};        // r36 Step 4 diagnostic: Vulkan overlay presenting with NPU work off
@@ -9080,19 +9084,55 @@ struct SessionTelemetry {
                 {"skips_wsi_paced", vk_late_apex_policy_stats.skips_wsi_paced},
                 {"backoff_trips", vk_late_apex_policy_stats.backoff_trips},
                 {"absorption_backoffs", vk_late_apex_policy_stats.absorption_backoffs},
+                {"net_cost_backoffs", vk_late_apex_policy_stats.net_cost_backoffs},
                 {"drop_backoffs", vk_late_apex_policy_stats.drop_backoffs},
+                {"marker_submits", vk_late_apex_policy_stats.marker_submits},
+                {"marker_early_exits", vk_late_apex_policy_stats.marker_early_exits},
+                {"marker_near_finish_holds", vk_late_apex_policy_stats.marker_near_finish_holds},
                 {"queue_wait_ema_ms", vk_late_apex_policy_stats.queue_wait_ema_ms},
                 {"unwaited_s2g_p50_ms", vk_late_apex_policy_stats.unwaited_s2g_p50_ms},
                 {"waited_s2g_p50_ms", vk_late_apex_policy_stats.waited_s2g_p50_ms},
+                {"unwaited_total_mean_ms", vk_late_apex_policy_stats.unwaited_total_mean_ms},
+                {"waited_total_mean_ms", vk_late_apex_policy_stats.waited_total_mean_ms},
+                {"last_net_cost_ms", vk_late_apex_policy_stats.last_net_cost_ms},
                 {"cadence_ema_ms", vk_late_apex_policy_stats.cadence_ema_ms},
             }},
             {"late_apex_shadow", [&]() -> Json {
                 const auto la = late_apex_shadow.summarize();
                 if (!la.enabled) return Json{{"enabled", false}};
+                Json pf_rows = Json::array();
+                auto r3_opt = [](double v) -> Json {
+                    return (v < -0.5) ? Json(nullptr) : Json(std::round(v * 1000.0) * 0.001);
+                };
+                for (const auto& pr : late_apex_shadow.per_frame_rows()) {
+                    pf_rows.push_back({
+                        std::round(pr.cap_to_submit_ms * 1000.0) * 0.001,
+                        std::round(pr.submit_to_gpu_ms * 1000.0) * 0.001,
+                        std::round(pr.gpu_exec_ms * 1000.0) * 0.001,
+                        r3_opt(pr.own_result_ready_rel_ms),
+                        (pr.own_ready_before_gpu_start_ms > -1e8)
+                            ? Json(std::round(pr.own_ready_before_gpu_start_ms * 1000.0) * 0.001)
+                            : Json(nullptr),
+                        r3_opt(pr.last4_s2g_ms[0]),
+                        r3_opt(pr.last4_s2g_ms[1]),
+                        r3_opt(pr.last4_s2g_ms[2]),
+                        r3_opt(pr.last4_s2g_ms[3]),
+                        r3_opt(pr.prev_game_present_gap_ms),
+                        std::round(pr.la_wait_ms * 1000.0) * 0.001,
+                    });
+                }
                 return Json{
                     {"enabled", true},
                     {"draws_total", la.draws_total},
                     {"draws_with_gpu_ts", la.draws_with_gpu_ts},
+                    {"short_queue_draws_under_10ms", la.short_queue_draws_under_10ms},
+                    {"short_queue_under_10ms_pct", la.short_queue_under_10ms_pct},
+                    {"gpu_latch_own_0ms", la.gpu_latch_own_0ms},
+                    {"gpu_latch_own_2ms", la.gpu_latch_own_2ms},
+                    {"gpu_latch_own_4ms", la.gpu_latch_own_4ms},
+                    {"gpu_latch_own_0ms_pct", la.gpu_latch_own_0ms_pct},
+                    {"gpu_latch_own_2ms_pct", la.gpu_latch_own_2ms_pct},
+                    {"gpu_latch_own_4ms_pct", la.gpu_latch_own_4ms_pct},
                     {"draws_with_newer_oracle", la.draws_with_newer_oracle},
                     {"draws_with_newer_feasible", la.draws_with_newer_feasible},
                     {"draws_with_own_frame_oracle", la.draws_with_own_frame_oracle},
@@ -9139,6 +9179,13 @@ struct SessionTelemetry {
                     {"normal_draw_queue_wait_p50_ms", la.normal_draw_queue_wait_p50_ms},
                     {"inter_submit_gap_p50_ms", la.inter_submit_gap_p50_ms},
                     {"prev_end_to_gpu_start_p50_ms", la.prev_end_to_gpu_start_p50_ms},
+                    {"per_frame_rows", {
+                        {"columns", {"cap_to_submit_ms", "submit_to_gpu_ms", "gpu_exec_ms",
+                                     "own_result_ready_rel_ms", "own_ready_before_gpu_start_ms",
+                                     "prev_s2g_1", "prev_s2g_2", "prev_s2g_3", "prev_s2g_4",
+                                     "prev_game_present_gap_ms", "la_wait_ms"}},
+                        {"rows", std::move(pf_rows)},
+                    }},
                 };
             }()},
             {"vk_present_pacing", {
@@ -11366,6 +11413,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 hexen::late_apex::LateApexPolicy vk_late_apex_policy;
                 double vk_la_prev_cap_ms = 0.0;
                 uint64_t vk_la_dropped_accum = 0;
+                double last_shadow_game_src_ms = 0.0;
+                double cur_game_present_gap_ms = -1.0;
                 hexen::vk_contention::FlowShedHold vk_shed_hold;
                 double vk_cont_prev_src_ms = 0.0;
                 uint64_t vk_cont_dropped_accum = 0;
@@ -13469,6 +13518,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     int cw = cur_w;
                     int ch = cur_h;
                     double t_frame0 = overlap_promoted ? copy_at : now_ms();
+                    {
+                        const double cur_gsrc = (captured_source_ms > 0.0) ? captured_source_ms : t_frame0;
+                        if (last_shadow_game_src_ms > 0.0 && cur_gsrc > last_shadow_game_src_ms &&
+                            (cur_gsrc - last_shadow_game_src_ms) < 500.0) {
+                            cur_game_present_gap_ms = cur_gsrc - last_shadow_game_src_ms;
+                        } else {
+                            cur_game_present_gap_ms = -1.0;
+                        }
+                        last_shadow_game_src_ms = cur_gsrc;
+                    }
                     const uint64_t sync_id = overlap_promoted
                         ? cur_ticket.source_id
                         : ((matched_route || st.sync_trace || st.sync_mode.load(std::memory_order_relaxed))
@@ -14146,6 +14205,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_draw_complete_watch.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkOverlapSelectDx12 =
                                             st.vk_overlap_select_dx12.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkLateApexMarker =
+                                            (!want_vk_sync) && st.vk_late_apex_marker.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -14168,6 +14229,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 lcfg.mode = static_cast<hexen::late_apex::Mode>(
                                                     st.vk_late_apex_mode.load(std::memory_order_relaxed));
                                                 lcfg.max_budget_ms = st.vk_late_apex_budget_ms.load(std::memory_order_relaxed);
+                                                lcfg.use_whole_path_net_guard =
+                                                    st.vk_late_apex_net_guard.load(std::memory_order_relaxed);
+                                                lcfg.max_net_cost_ms =
+                                                    st.vk_late_apex_net_cost_ms.load(std::memory_order_relaxed);
+                                                const uint32_t pb_ovr =
+                                                    st.vk_late_apex_probe_burst.load(std::memory_order_relaxed);
+                                                if (pb_ovr > 0u) lcfg.probe_burst_frames = pb_ovr;
+                                                else if (lcfg.use_whole_path_net_guard) lcfg.probe_burst_frames = 12u;
                                                 vk_late_apex_policy.configure(lcfg);
                                                 vk_la_prev_cap_ms = 0.0;
                                                 vk_la_dropped_accum = 0;
@@ -16473,7 +16542,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                 dx12->draw_timers->set_next_draw_meta({
                                                     0ull, 0ull, t_frame0,
                                                     pipe.disp_seq, pipe.disp_capture_ms,
-                                                    pipe.disp_out_gidx, gen, fhash
+                                                    pipe.disp_out_gidx, gen, fhash,
+                                                    cur_game_present_gap_ms
                                                 });
                                             }
                                         }
@@ -16562,6 +16632,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 #endif
                                 const bool vk_no_npu_cur = st.vk_no_npu.load(std::memory_order_relaxed);
                                 const bool detached=bool(pickup) || vk_no_npu_cur;
+                                uint64_t la_marker_seq = 0;
+                                if (!vk_is_sync && st.vk_late_apex_marker.load(std::memory_order_relaxed) &&
+                                    static_cast<hexen::late_apex::Mode>(
+                                        st.vk_late_apex_mode.load(std::memory_order_relaxed)) == hexen::late_apex::Mode::Deferred) {
+                                    la_marker_seq = vk->submit_capture_marker();
+                                    if (la_marker_seq > 0) vk_late_apex_policy.note_marker_submit();
+                                }
                                 AsyncVk::Select select;
                                 if(late_select) select=[&]() {
                                     if(gen!=st.target_generation.load() || !st.should_capture || !st.enabled ||
@@ -16580,7 +16657,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         const size_t n_dss = vk->drain_draw_slack_samples(dss, 16);
                                         for (size_t di = 0; di < n_dss; ++di) {
                                             vk_late_apex_policy.observe_retired_draw(
-                                                dss[di].queue_wait_ms, dss[di].la_wait_ms, started);
+                                                dss[di].queue_wait_ms, dss[di].la_wait_ms, started, dss[di].gpu_exec_ms);
                                         }
                                         hexen::late_apex::PolicyInputs pin{};
                                         pin.now_ms = started;
@@ -16623,7 +16700,26 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             if (!already_own) {
                                                 const double tw0 = now_ms();
                                                 const DWORD wait_dw = DWORD(std::max<int>(1, int(std::ceil(dec.wait_budget_ms))));
-                                                WaitForSingleObject(pipe.ready_event, wait_dw);
+                                                HANDLE marker_ev = (la_marker_seq > 0) ? vk->capture_marker_event() : nullptr;
+                                                if (marker_ev) {
+                                                    HANDLE wh[2] = {pipe.ready_event, marker_ev};
+                                                    const DWORD wr = WaitForMultipleObjects(2, wh, FALSE, wait_dw);
+                                                    if (wr == WAIT_OBJECT_0 + 1) {
+                                                        // GPU reached our capture marker! Only hold briefly if NPU is due <= 2 ms.
+                                                        const double t_mk = now_ms();
+                                                        const double npu_rem = (pin.npu_ema_ms + 2.5) - std::max(0.0, t_mk - pin.npu_start_ms);
+                                                        const double budget_left = dec.wait_budget_ms - (t_mk - tw0);
+                                                        if (npu_rem <= 2.0 && budget_left >= 0.5) {
+                                                            vk_late_apex_policy.note_marker_near_finish_hold();
+                                                            const DWORD extra_dw = DWORD(std::max<int>(1, int(std::ceil(std::min(budget_left, 2.5)))));
+                                                            WaitForSingleObject(pipe.ready_event, extra_dw);
+                                                        } else {
+                                                            vk_late_apex_policy.note_marker_early_exit();
+                                                        }
+                                                    }
+                                                } else {
+                                                    WaitForSingleObject(pipe.ready_event, wait_dw);
+                                                }
                                                 la_wait_ms = std::max(0.0, now_ms() - tw0);
                                                 la_waited = true;
                                             }
@@ -16652,7 +16748,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk->set_next_draw_meta({
                                             0ull, 0ull, t_frame0,
                                             pipe.disp_seq, pipe.disp_capture_ms,
-                                            pipe.disp_out_gidx, gen, fhash
+                                            pipe.disp_out_gidx, gen, fhash,
+                                            cur_game_present_gap_ms
                                         });
                                     }
                                     if(st.vk_lane==3) vk->routing.observe(selection_at,
@@ -16688,7 +16785,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk->set_next_draw_meta({
                                             0ull, 0ull, t_frame0,
                                             pipe.disp_seq, pipe.disp_capture_ms,
-                                            pipe.disp_out_gidx, gen, fhash
+                                            pipe.disp_out_gidx, gen, fhash,
+                                            cur_game_present_gap_ms
                                         });
                                     }
                                 }
@@ -26587,6 +26685,10 @@ int wmain(int argc, wchar_t** argv) {
     bool vk_overlap_select_dx12 = false;
     hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Deferred;
     double vk_late_apex_budget_ms = 28.0;
+    bool vk_late_apex_marker = false;
+    bool vk_late_apex_net_guard = false;
+    double vk_late_apex_net_cost_ms = 3.0;
+    uint32_t vk_late_apex_probe_burst = 0;
     uint64_t vk_pace_before_wait_bonus_ms = 0;
     int vk_tier2_gate = 0;
     bool vk_no_npu = false;
@@ -27068,6 +27170,21 @@ int wmain(int argc, wchar_t** argv) {
                     arg == L"--vk-late-apex-budget-ms" ? need() : std::wstring(arg.substr(25))));
                 if (!(bms >= 0.0 && bms <= 35.0)) throw std::runtime_error("Expected --vk-late-apex-budget-ms 0..35");
                 vk_late_apex_budget_ms = bms;
+            }
+            else if (arg == L"--vk-late-apex-marker") vk_late_apex_marker = true;
+            else if (arg == L"--no-vk-late-apex-marker") vk_late_apex_marker = false;
+            else if (arg == L"--vk-late-apex-net-guard") vk_late_apex_net_guard = true;
+            else if (arg == L"--no-vk-late-apex-net-guard") vk_late_apex_net_guard = false;
+            else if (arg == L"--vk-late-apex-net-cost-ms" || arg.rfind(L"--vk-late-apex-net-cost-ms=", 0) == 0) {
+                const double nms = std::stod(utf8_from_wide(
+                    arg == L"--vk-late-apex-net-cost-ms" ? need() : std::wstring(arg.substr(27))));
+                if (!(nms >= 0.5 && nms <= 20.0)) throw std::runtime_error("Expected --vk-late-apex-net-cost-ms 0.5..20");
+                vk_late_apex_net_cost_ms = nms;
+            }
+            else if (arg == L"--vk-late-apex-probe-burst" || arg.rfind(L"--vk-late-apex-probe-burst=", 0) == 0) {
+                const int pb = std::stoi(arg == L"--vk-late-apex-probe-burst" ? need() : std::wstring(arg.substr(27)));
+                if (pb < 0 || pb > 32) throw std::runtime_error("Expected --vk-late-apex-probe-burst 0..32");
+                vk_late_apex_probe_burst = uint32_t(pb);
             }
             else if (arg == L"--vk-pace-before-wait-bonus" || arg.rfind(L"--vk-pace-before-wait-bonus=", 0) == 0) {
                 const int bms = std::stoi(arg == L"--vk-pace-before-wait-bonus" ? need() : std::wstring(arg.substr(28)));
@@ -28224,6 +28341,10 @@ int wmain(int argc, wchar_t** argv) {
         st.vk_overlap_select_dx12.store(vk_overlap_select_dx12);
     st.vk_late_apex_mode.store(int(vk_late_apex_mode));
     st.vk_late_apex_budget_ms.store(vk_late_apex_budget_ms);
+    st.vk_late_apex_marker.store(vk_late_apex_marker);
+    st.vk_late_apex_net_guard.store(vk_late_apex_net_guard);
+    st.vk_late_apex_net_cost_ms.store(vk_late_apex_net_cost_ms);
+    st.vk_late_apex_probe_burst.store(vk_late_apex_probe_burst);
         st.vk_pace_before_wait_bonus_ms.store(vk_pace_before_wait_bonus_ms);
         st.vk_tier2_gate.store(vk_tier2_gate);
         st.vk_no_npu.store(vk_no_npu);

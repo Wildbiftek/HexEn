@@ -240,6 +240,55 @@ int main() {
         std::printf("[PASS] Hit-rate backoff + post-cooldown unwaited recalibration passed\n");
     }
 
+    // 8. r43 Step 2e: Whole-path mean net-cost guard (wait + s2g + gpu_exec) + bimodal probe stability
+    {
+        LateApexPolicy p;
+        PolicyConfig cfg{};
+        cfg.mode = Mode::Deferred;
+        cfg.use_whole_path_net_guard = true;
+        cfg.max_net_cost_ms = 3.0;
+        cfg.probe_burst_frames = 12;
+        p.configure(cfg);
+
+        // Seed bimodal Clair Obscur unwaited distribution: 36% short (s2g=8 ms, gpu=2 ms -> total 10 ms),
+        // 64% long (s2g=30 ms, gpu=6 ms -> total 36 ms). Mean unwaited whole-path = 26.6 ms.
+        for (int i = 0; i < 32; ++i) {
+            const bool is_short = (i % 3 == 0);
+            p.observe_retired_draw(is_short ? 8.0 : 30.0, 0.0, double(i) * 40.0, is_short ? 2.0 : 6.0);
+        }
+        const double uw_mean = p.stats().unwaited_total_mean_ms;
+        CHECK(uw_mean > 24.0 && uw_mean < 30.0, "expected bimodal unwaited mean ~27 ms (got %.2f)", uw_mean);
+
+        // Case A: Good absorption (net added picture delay = +1.8 ms <= 3.0 ms) -> MUST NOT trip!
+        double t = 2000.0;
+        for (int i = 0; i < 32; ++i) {
+            const bool is_short = (i % 3 == 0);
+            const double la_w = is_short ? 5.0 : 14.0;
+            const double s2g_w = is_short ? 5.0 : 16.0;
+            const double gpu_w = 2.0; // preemption avoided!
+            p.observe_retired_draw(s2g_w, la_w, t, gpu_w);
+            t += 40.0;
+        }
+        CHECK(p.stats().net_cost_backoffs == 0 && p.stats().backoff_trips == 0,
+              "whole-path net guard must NOT trip when net_cost <= 3.0 ms (got %.2f ms, bo=%llu)",
+              p.stats().last_net_cost_ms, (unsigned long long)p.stats().net_cost_backoffs);
+
+        // Case B: Poor absorption on short-queue frames (unfiltered 14 ms wait adds +5.5 ms net > 3.0 ms) -> MUST trip!
+        for (int i = 0; i < 32; ++i) {
+            const bool is_short = (i % 3 == 0);
+            const double la_w = 14.0;
+            const double s2g_w = is_short ? 8.0 : 21.0;
+            const double gpu_w = 2.5;
+            p.observe_retired_draw(s2g_w, la_w, t, gpu_w);
+            t += 40.0;
+        }
+        CHECK(p.stats().net_cost_backoffs == 1 && p.stats().backoff_trips == 1,
+              "whole-path net guard MUST trip when net_cost > 3.0 ms (got %.2f ms, bo=%llu)",
+              p.stats().last_net_cost_ms, (unsigned long long)p.stats().net_cost_backoffs);
+        std::printf("[PASS] r43 Step 2e whole-path mean net-cost guard (uw=%.2f, net=%.2f ms, bo=1) passed\n",
+                    uw_mean, p.stats().last_net_cost_ms);
+    }
+
     std::printf("[late_apex_policy_test] ALL TESTS PASSED\n");
     return 0;
 }

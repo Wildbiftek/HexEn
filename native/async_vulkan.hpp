@@ -65,6 +65,7 @@ struct AsyncVk {
         int vkDrawPaceMode = 0;         // r40 Step 4b: 0=off, 1=fence, 2=late_depth1, 3=both (--vk-draw-pace)
         bool vkDrawCompleteWatch = false; // r42 Step 1a: Dedicated thread watches drawDoneSem per frame (default OFF)
         bool vkOverlapSelectDx12 = false; // r42 Step 4: Opt-in CPU select() before dx12_wait (default OFF; regressed KCD II fov age95 & Clair uni gap99)
+        bool vkLateApexMarker = false;    // r43 Step 2c: Opt-in graphics-queue timeline marker at capture (default OFF)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -302,11 +303,16 @@ struct AsyncVk {
     struct DrawSlackSample {
         double queue_wait_ms = -1.0;
         double la_wait_ms = 0.0;
+        double gpu_exec_ms = 0.0;
     };
     virtual double last_draw_queue_wait_ms() const { return -1.0; }
     virtual double last_draw_total_slack_ms() const { return -1.0; }
     virtual void set_next_draw_la_wait_ms(double /*wait_ms*/) {}
     virtual size_t drain_draw_slack_samples(DrawSlackSample* /*out*/, size_t /*cap*/) { return 0; }
+    // r43 Step 2c: Opt-in capture-time graphics-queue timeline marker (no-op when disabled).
+    virtual uint64_t submit_capture_marker() { return 0; }
+    virtual HANDLE capture_marker_event() const { return nullptr; }
+    virtual bool capture_marker_retired(uint64_t /*seq*/) const { return false; }
     virtual bool draw_timing_calibrated() const { return false; }
     virtual std::string queue_families_summary() const { return ""; }
     virtual std::string late_apex_caps_summary() const { return ""; }

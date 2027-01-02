@@ -61,10 +61,26 @@ struct DrawMetaTag {
     uint64_t source_capture_seq = 0;
     double source_capture_ms = 0.0;
     uint64_t selected_corr_gen = 0;
-    double selected_corr_source_ms = 0.0;
+    double selected_corr_source_ms = 0;
     int out_gidx = -1;
     uint64_t history_gen = 0;
     uint64_t fovea_hash = 0;
+    // r43 Step 2a short-queue predictor inputs captured at submit time (-1.0 if unavailable):
+    double prev_game_present_gap_ms = -1.0;
+    std::array<double, 4> last4_s2g_ms{{-1.0, -1.0, -1.0, -1.0}};
+    double la_wait_ms = 0.0;
+};
+
+struct PerFrameShadowRow {
+    double cap_to_submit_ms = 0.0;
+    double submit_to_gpu_ms = -1.0;
+    double gpu_exec_ms = -1.0;
+    double own_result_ready_rel_ms = -1.0;      // npu_done_ms - source_capture_ms (-1 if unseen/incompat)
+    double own_ready_before_gpu_start_ms = -1e9;// gpu_start_ms - npu_done_ms (positive => GPU latch eligible!)
+    std::array<double, 4> last4_s2g_ms{{-1.0, -1.0, -1.0, -1.0}};
+    double prev_game_present_gap_ms = -1.0;
+    double la_wait_ms = 0.0;
+    bool gpu_ts_valid = false;
 };
 
 struct DrawCompleteEvent {
@@ -137,6 +153,16 @@ struct ShadowSummary {
     double normal_draw_queue_wait_p50_ms = 0.0;
     double inter_submit_gap_p50_ms = 0.0;
     double prev_end_to_gpu_start_p50_ms = 0.0;
+
+    // r43 Step 2a: Short-queue (<10 ms) & counterfactual GPU-side late-latch rates
+    uint64_t short_queue_draws_under_10ms = 0;
+    double short_queue_under_10ms_pct = 0.0;
+    uint64_t gpu_latch_own_0ms = 0;
+    uint64_t gpu_latch_own_2ms = 0;
+    uint64_t gpu_latch_own_4ms = 0;
+    double gpu_latch_own_0ms_pct = 0.0;
+    double gpu_latch_own_2ms_pct = 0.0;
+    double gpu_latch_own_4ms_pct = 0.0;
 };
 
 class ShadowTracker {
@@ -211,6 +237,34 @@ public:
         s.gpu_exec_ms      = s.gpu_ts_valid ? std::max(0.0, ev.gpu_end_ms - ev.gpu_start_ms) : -1.0;
         s.flow_gpu_ms      = std::max(0.0, ev.flow_gpu_ms);
         s.recon_gpu_ms     = std::max(0.0, ev.recon_gpu_ms);
+        s.cap_to_submit_ms = (ev.meta.source_capture_ms > 0.0 && ev.cpu_submit_ms >= ev.meta.source_capture_ms)
+            ? (ev.cpu_submit_ms - ev.meta.source_capture_ms) : 0.0;
+        s.last4_s2g_ms     = ev.meta.last4_s2g_ms;
+        s.prev_game_present_gap_ms = ev.meta.prev_game_present_gap_ms;
+        s.la_wait_ms       = ev.meta.la_wait_ms;
+
+        // Locate this frame's OWN compatible correction (whether it finished before OR after gpu_start_ms)
+        // for Step 2a own-result-ready timing and counterfactual GPU-latch shares (0/2/4 ms margins).
+        if (ev.meta.source_capture_ms > 0.0) {
+            for (auto it = corr_ring_.rbegin(); it != corr_ring_.rend(); ++it) {
+                if (it->out_gidx != ev.meta.out_gidx ||
+                    it->history_gen != ev.meta.history_gen ||
+                    it->fovea_hash != ev.meta.fovea_hash) {
+                    continue;
+                }
+                if (std::fabs(it->source_capture_ms - ev.meta.source_capture_ms) <= kOwnFrameTolMs) {
+                    if (it->npu_done_ms >= ev.meta.source_capture_ms - 1.0 &&
+                        it->npu_done_ms - ev.meta.source_capture_ms < 500.0) {
+                        s.own_result_ready_rel_ms = std::max(0.0, it->npu_done_ms - ev.meta.source_capture_ms);
+                        if (s.gpu_ts_valid) {
+                            s.own_ready_before_gpu_start_ms = ev.gpu_start_ms - it->npu_done_ms;
+                            s.has_own_ready_margin = true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
         if (has_prev_draw_ && ev.cpu_submit_ms >= last_cpu_submit_ms_) {
             const double isg = ev.cpu_submit_ms - last_cpu_submit_ms_;
@@ -346,6 +400,12 @@ public:
 
             ++out.draws_with_gpu_ts;
             sub_to_gpu.push_back(d.submit_to_gpu_ms);
+            if (d.submit_to_gpu_ms < 10.0) ++out.short_queue_draws_under_10ms;
+            if (d.has_own_ready_margin) {
+                if (d.own_ready_before_gpu_start_ms >= 0.0) ++out.gpu_latch_own_0ms;
+                if (d.own_ready_before_gpu_start_ms >= 2.0) ++out.gpu_latch_own_2ms;
+                if (d.own_ready_before_gpu_start_ms >= 4.0) ++out.gpu_latch_own_4ms;
+            }
             gpu_exec.push_back(d.gpu_exec_ms);
             if (d.recon_gpu_ms > 0.0) recon_all.push_back(d.recon_gpu_ms);
             if (d.prev_end_to_gpu_start_ms > -49.0) prev_gap_all.push_back(d.prev_end_to_gpu_start_ms);
@@ -399,6 +459,10 @@ public:
             out.recoverable_feasible_mean_all_ms = recov_feas_sum / double(out.draws_with_gpu_ts);
             out.long_draw_pct = double(out.long_draws_over_10ms) * inv;
             out.recon_preempted_pct = double(out.recon_preempted_count) * inv;
+            out.short_queue_under_10ms_pct = double(out.short_queue_draws_under_10ms) * inv;
+            out.gpu_latch_own_0ms_pct = double(out.gpu_latch_own_0ms) * inv;
+            out.gpu_latch_own_2ms_pct = double(out.gpu_latch_own_2ms) * inv;
+            out.gpu_latch_own_4ms_pct = double(out.gpu_latch_own_4ms) * inv;
         }
 
         out.base_age_p50_ms = pct(base_ages, 0.50);
@@ -428,6 +492,29 @@ public:
         return out;
     }
 
+    // Export per-frame Step 2a shadow rows lazily at session write (zero hot-path cost).
+    std::vector<PerFrameShadowRow> per_frame_rows() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<PerFrameShadowRow> out;
+        if (!enabled_) return out;
+        out.reserve(draws_.size());
+        for (const auto& d : draws_) {
+            if (!d.gpu_ts_valid) continue;
+            PerFrameShadowRow r{};
+            r.cap_to_submit_ms = d.cap_to_submit_ms;
+            r.submit_to_gpu_ms = d.submit_to_gpu_ms;
+            r.gpu_exec_ms = d.gpu_exec_ms;
+            r.own_result_ready_rel_ms = d.own_result_ready_rel_ms;
+            r.own_ready_before_gpu_start_ms = d.has_own_ready_margin ? d.own_ready_before_gpu_start_ms : -1e9;
+            r.last4_s2g_ms = d.last4_s2g_ms;
+            r.prev_game_present_gap_ms = d.prev_game_present_gap_ms;
+            r.la_wait_ms = d.la_wait_ms;
+            r.gpu_ts_valid = true;
+            out.push_back(r);
+        }
+        return out;
+    }
+
 private:
     struct DrawSample {
         bool gpu_ts_valid = false;
@@ -436,6 +523,7 @@ private:
         bool hit_feasible = false;
         bool own_frame_oracle = false;
         bool own_frame_feasible = false;
+        bool has_own_ready_margin = false;
         uint32_t rejected_incompatible = 0;
         uint32_t rejected_future_frame = 0;
         uint32_t avoided_steps_oracle = 0;
@@ -445,10 +533,16 @@ private:
         double feasible_age_ms = 0.0;
         double recoverable_oracle_ms = 0.0;
         double recoverable_feasible_ms = 0.0;
+        double cap_to_submit_ms = 0.0;
         double submit_to_gpu_ms = -1.0;
         double gpu_exec_ms = -1.0;
         double flow_gpu_ms = 0.0;
         double recon_gpu_ms = 0.0;
+        double own_result_ready_rel_ms = -1.0;
+        double own_ready_before_gpu_start_ms = -1e9;
+        std::array<double, 4> last4_s2g_ms{{-1.0, -1.0, -1.0, -1.0}};
+        double prev_game_present_gap_ms = -1.0;
+        double la_wait_ms = 0.0;
         double inter_submit_gap_ms = -1.0;
         double prev_end_to_gpu_start_ms = -100.0;
     };

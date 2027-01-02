@@ -146,6 +146,46 @@ int main() {
                     (unsigned long long)s.corrections_superseded_unused, s.unused_inference_pct);
     }
 
+    // 5. r43 Step 2a: Per-frame short-queue predictor rows + GPU-latch 0/2/4 ms shares
+    {
+        ShadowTracker tr;
+        tr.reset(true);
+        // Frame 1: long queue (s2g=28 ms), own correction finishes at +20 ms (gpu_start at +32 ms -> +12 ms margin -> 0/2/4 all hit)
+        tr.record_npu_completion({10, 10, 100.0, 120.0, 0, 1, h_std});
+        DrawCompleteEvent ev1{};
+        ev1.meta = {10, 10, 100.0, 9, 60.0, 0, 1, h_std, 40.0, {27.0, 26.0, 8.0, 29.0}, 0.0};
+        ev1.cpu_submit_ms = 104.0; ev1.gpu_start_ms = 132.0; ev1.gpu_end_ms = 133.5; ev1.gpu_ts_valid = true;
+        tr.record_draw_complete(ev1);
+
+        // Frame 2: short queue (s2g=6 ms < 10 ms), own correction finishes at +20 ms (gpu_start at +10 ms -> -10 ms margin -> misses GPU latch)
+        tr.record_npu_completion({11, 11, 140.0, 160.0, 0, 1, h_std});
+        DrawCompleteEvent ev2{};
+        ev2.meta = {11, 11, 140.0, 10, 100.0, 0, 1, h_std, 40.0, {28.0, 27.0, 26.0, 8.0}, 0.0};
+        ev2.cpu_submit_ms = 144.0; ev2.gpu_start_ms = 150.0; ev2.gpu_end_ms = 151.5; ev2.gpu_ts_valid = true;
+        tr.record_draw_complete(ev2);
+
+        // Frame 3: medium queue (s2g=19 ms), own correction finishes at +20 ms (gpu_start at +23 ms -> +3 ms margin -> 0 & 2 hit, 4 misses)
+        tr.record_npu_completion({12, 12, 180.0, 200.0, 0, 1, h_std});
+        DrawCompleteEvent ev3{};
+        ev3.meta = {12, 12, 180.0, 11, 140.0, 0, 1, h_std, 38.0, {6.0, 28.0, 27.0, 26.0}, 0.0};
+        ev3.cpu_submit_ms = 184.0; ev3.gpu_start_ms = 203.0; ev3.gpu_end_ms = 204.5; ev3.gpu_ts_valid = true;
+        tr.record_draw_complete(ev3);
+
+        const auto s = tr.summarize();
+        const auto rows = tr.per_frame_rows();
+        CHECK(rows.size() == 3, "expected 3 per_frame_rows, got %zu", rows.size());
+        CHECK(s.short_queue_draws_under_10ms == 1, "expected 1 short queue draw (<10 ms)");
+        CHECK(s.gpu_latch_own_0ms == 2 && s.gpu_latch_own_2ms == 2 && s.gpu_latch_own_4ms == 1,
+              "expected GPU-latch counts 2/2/1, got %llu/%llu/%llu",
+              (unsigned long long)s.gpu_latch_own_0ms, (unsigned long long)s.gpu_latch_own_2ms, (unsigned long long)s.gpu_latch_own_4ms);
+        CHECK(std::fabs(rows[0].own_result_ready_rel_ms - 20.0) < 0.01 &&
+              std::fabs(rows[0].own_ready_before_gpu_start_ms - 12.0) < 0.01 &&
+              std::fabs(rows[2].last4_s2g_ms[0] - 6.0) < 0.01 &&
+              std::fabs(rows[2].prev_game_present_gap_ms - 38.0) < 0.01,
+              "per_frame_rows fields mismatch");
+        std::printf("[PASS] r43 Step 2a per-frame shadow rows + GPU-latch 0/2/4 ms shares verified\n");
+    }
+
     std::printf("[late_apex_telemetry_test] ALL TESTS PASSED\n");
     return 0;
 }
