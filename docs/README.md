@@ -1,6 +1,6 @@
 # HexEn field guide
 
-**[r42 Speed Trap](R42_RELEASE.md)** ([validation report](R42_VALIDATION_AND_FINDINGS.md), [r43 swapchain-bypass plan](R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md)) is the latest release, proving **Hypothesis B** (Qualcomm's Windows `vkQueuePresentKHR` WSI tax: `+8.6–8.8 ms` *KCD II*, `+3.6–3.7 ms` *Clair Obscur*, reproduced on a 0-shader minimal probe after `0.10–0.14 ms` `drawDoneSem`), fixing Pure Vulkan's *Clair Obscur* foveated inversion (`13.1 → 20.97/s`, `+5.95/s`), confirming DX12 `8×8` flow (`3/3` picture IMPROVED, `0` regressions), sweeping **`7/7 PRIMARY IMPROVED`** vs DX12 in *Clair Obscur* `1x_512`, and passing `808/808` idle-GPU repo tests + `10/10` HW suites + `6/6` `--verify-*`. **[r41 Late Apex](R41_RELEASE.md)** ([validation report](R41_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r42 history.
+**[r43 Clear Air](R43_RELEASE.md)** ([validation report](R43_VALIDATION_AND_FINDINGS.md), [Windows swapchain-bypass record](R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md)) is the latest release, shipping **zero-copy Windows DXGI Flip-Model presentation (`--vk-win-presenter dxgi`, Default ON on Windows)** for Vulkan 1.4 Apex (cutting picture delay `-8.82 / -8.60 ms` and lifting game FPS `+1.91 / +1.94` in *KCD II* with `0` regressions vs DX12 in Foveated, and cutting picture delay `-4.46 / -4.32 ms` in *Clair Obscur*, `99.5%` Independent Flip, full Adreno HDR FP16 + SDR RGBA8 UBWC), adding mandatory source-to-on-screen picture delay to the release gate, auditing Late Apex to set up r44's GPU-side late latch (`53.9–56.7%` qualifying), and passing `811/811` idle-GPU repo tests + `--verify-vk-selfcheck`. **[r42 Speed Trap](R42_RELEASE.md)** ([validation report](R42_VALIDATION_AND_FINDINGS.md)) is the previous release. See the full [CHANGELOG](CHANGELOG.md) for r15–r43 history.
 
 [Install and play](../QUICKSTART.md) · [Build or publish](../BUILD_AND_PUBLISHING.md) · [Contribute](../CONTRIBUTING.md)
 
@@ -9,7 +9,9 @@ For trails or shimmer, start with [motion and history](NEURAL_HISTORY.md).
 For stalls, compare [the game, correction and display clocks](GAME_PACING.md).
 A lower NPU time alone cannot predict what the display will show.
 
-## Recent releases & validation (r30–r42)
+## Recent releases & validation (r30–r43)
+
+- [r43 · Clear Air release notes](R43_RELEASE.md), [two-game 6-block validation, Late Apex forensics & DXGI presenter report](R43_VALIDATION_AND_FINDINGS.md), & [Windows swapchain-bypass record](R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md)
 
 - [r42 · Speed Trap release notes](R42_RELEASE.md), [two-game forensics & Pure Vulkan validation](R42_VALIDATION_AND_FINDINGS.md), & [r43 Windows Vulkan swapchain-bypass plan](R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md)
 - [r41 · Late Apex release notes](R41_RELEASE.md) & [two-game live AC validation & Late-Apex scheduling report](R41_VALIDATION_AND_FINDINGS.md)

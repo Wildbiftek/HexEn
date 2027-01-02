@@ -23,35 +23,35 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**[RELEASE r42 · SPEED TRAP](docs/R42_RELEASE.md)**
+**[RELEASE r43 · CLEAR AIR](docs/R43_RELEASE.md)**
 
-*Post-Draw Vulkan WSI Forensics (`--vk-draw-complete-watch`, `vk_c2s_breakdown`, `vk_minimal_present_probe`) Proving Hypothesis B (`+8.6 ms` KCD II / `+3.6 ms` UE5 WSI Present Tax After `0.10–0.14 ms` `drawDoneSem`), Pure Vulkan Foveated Throughput Fix (`13.1 → 20.97/s`, `+5.95/s`), Vulkan `7/7 PRIMARY IMPROVED` Over DX12 in UE5 `1x_512`, DX12 `8×8` `3/3` Picture Gate Confirmation, and the r43 Windows Vulkan Swapchain-Bypass Blueprint.*
+*Zero-Copy Windows DXGI Flip-Model Presenter for Vulkan (`--vk-win-presenter dxgi`, Default ON on Windows — Slashing Picture Delay `-8.82 ms` KCD II Uniform / `-8.60 ms` KCD II Foveated / `-4.46 ms` Clair Foveated, `+1.9` Game FPS in KCD II, `99.5%` Independent Flip, Full Adreno HDR+SDR UBWC), True Source-to-On-Screen Picture Delay Mandatory in the Release Gate, Late Apex Forensics Setting Up r44's GPU-Side Late Latch (`53.9–56.7%` Qualifying), and `811/811` Idle-GPU Verification.*
 
 ```text
-  // HEXEN GRAND PRIX R42 · SPEED TRAP   [FROZEN ab62804 | 84/84 LIVE AC ARMS VALID | 0 FAULTS]
+  // HEXEN GRAND PRIX R43 · CLEAR AIR     [NATIVE 69ba51d + DEFAULT 89c0c12 | 72/72 6-BLK VALID]
   ─────────────────────────────────────────────────────────────────────────────────────────────
-   SPEED TRAP [HYP B ] ████████████  drawDoneSem 0.10-0.14ms | WSI TAX +8.6ms KCD2 / +3.6ms UE5
-   PURE VK    [UE5   ] ████████████  FOV FRESH 13.1 -> 20.97/s (+5.95/s) | BEATS UNI ON FPS/J
-   VS DX12    [UE5   ] ████████████  7/7 PRIMARY IMPROVED (+1.30 FPS | -29.0/-30.8ms cAge | -0.02J)
-   DX12 8x8   [UE5   ] ████████████  3/3 PICTURE IMPROVED (-3.95pp MOV | -0.06pp STL) | 0 REG
-   IDLE GATE  [FULL  ] ████████████  808/808 REPO TESTS | 10/10 HW SUITES | 6/6 VERIFY PASS
+   CLEAR AIR  [KCD2  ] ████████████  PIC DELAY -8.82ms UNI / -8.60ms FOV | +1.9 FPS | 9/9 PASS
+   CLEAR AIR  [UE5   ] ████████████  PIC DELAY -4.46ms FOV / -4.32ms UNI | cAge95 -17ms | 0 REG
+   ZERO-COPY  [DXGI  ] ████████████  VULKAN -> DXGI FLIP_DISCARD | 99.5% IFLIP | FULL UBWC HDR+SDR
+   TRUE GATE  [PIC   ] ████████████  SOURCE -> ON-SCREEN PICTURE DELAY NOW MANDATORY IN GATE
+   IDLE GATE  [FULL  ] ████████████  811/811 REPO TESTS | SELFCHECK 0.0 HDR+SDR | 0 FAULTS
   ─────────────────────────────────────────────────────────────────────────────────────────────
-   Auto -> DX12 Overlap (8x8 ON) | Vulkan: Late Apex ON + Pure-VK lead fix + r43 bypass blueprint
-   New opt-in diagnostics: --vk-draw-complete-watch | vk_c2s_breakdown | vk_minimal_present_probe
+   Auto -> DX12 Overlap (8x8 ON) | Windows Vulkan: --vk-win-presenter dxgi DEFAULT ON!
+   Opt-out: --vk-win-presenter vkswapchain / --no-vk-win-presenter (Android/Linux 100% native)
 ```
 
-**r41 taught Vulkan to brake late for the apex. r42 sets radar speed traps at every sector of the track — catching Qualcomm's Windows `vkQueuePresentKHR` WSI tax red-handed past the finish line, unlocking Pure Vulkan's foveated throughput for Android/Linux, and locking in DX12 `8×8` flow across both engines.**
+**r42 caught Qualcomm's Windows `vkQueuePresentKHR` WSI tax in the speed trap. r43 pulls out of dirty air and onto the clean racing line — bypassing `VkSwapchainKHR` on Windows to render Vulkan 1.4 Apex straight into zero-copy DXGI Flip-Model scanout buffers at 99.5% Independent Flip, slashing picture delay by up to 8.8 ms and handing *Kingdom Come: Deliverance II* nearly +2 extra game FPS for free.**
 
-In **r42 · Speed Trap**, we instrumented every stage from capture to scanout across **84 live AC arms (`84/84 VALID`, `0` faults, `0` backoffs)** plus a zero-shader minimal clear+present probe (`21` offline + live cases), frozen on `ab62804`, while keeping **`Auto → DX12 Overlap`** as the Windows default:
+In **r43 · Clear Air**, we put true `source_to_on_screen` picture delay directly into our mandatory release gate, ran a full Adreno X2-90 Windows presenter bakeoff across offline & live games, and promoted **zero-copy `--vk-win-presenter dxgi` to default ON on Windows** (`72/72` clean 6-block live AC arms on frozen `69ba51d` + default flip `89c0c12`), while keeping **`Auto → DX12 Overlap`** as the Windows default and Android/Linux 100% native `VkSwapchainKHR`:
 
-- **Post-Draw WSI Speed Trap & r43 Swapchain-Bypass Blueprint (`241a1e8`, `1054768`):**
-  Dedicated `drawDoneSem` host watching (`--vk-draw-complete-watch`), `acquire_wait_gpu_ms` timestamps (`0.00 ms`), and `tests/vk_minimal_present_probe.cpp` ruled out hidden draw/tile work (`0.10–0.14 ms`) and proved **Hypothesis B**: Qualcomm's Windows `vkQueuePresentKHR` WSI submits graphics-queue work that waits behind the game for **`+8.6–8.8 ms` (`21–23% > 10 ms`)** in *KCD II* and **`+3.6–3.7 ms` (`5.5–7.5% > 10 ms`)** in *Clair Obscur* (vs DX12's `0.23–0.40 ms`). Authored [R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md](docs/R43_WINDOWS_VULKAN_SWAPCHAIN_BYPASS_PLAN.md) to eliminate this Windows-only tax via zero-copy `IPresentationManager` / opaque DXGI Flip-Model interop while keeping Android/Linux native `VkSwapchainKHR`.
-- **Pure Vulkan Foveated Inversion Solved (`6748cb8`) & Vulkan `7/7` UE5 Sweep (`ab62804`):**
-  Calibrating `LateApexPolicy`'s Pure Vulkan (`--vk-dx12-input off`) proxy lead lifted `1x_512` foveated from `13.1/s` (r40) / `15.03/s` (`nola`) to **`20.97/s` (`+5.95/s [+3.22, +8.67]` IMPROVED)**, beating Pure Vulkan Uniform on game FPS, `age_p95`, `gap_p99`, and `J/disp`. Shipped Vulkan (`ab62804`) sweeps **`7/7 PRIMARY IMPROVED`** vs DX12 Overlap in *Clair Obscur* `1x_512` (`+1.30` FPS, `+1.13/s` fresh, `-29.0 / -30.8 ms` cAge50/95, `-1.56 ms` gap95, `-0.021` J/disp) and leads game FPS in all 4 modes across both games (honestly rejecting opt-in `--vk-overlap-select-dx12` as default after two-game A/B testing).
-- **DX12 `8×8` Repeat Gate Confirmed & Full Idle-GPU Gate (`573acd8`):**
-  Repeated *Clair Obscur* DX12 `8×8` vs `16×16` (`var_speed`): **`PICTURE GATE: PASS (3/3 IMPROVED)`** (`bad_all -2.41 pp`, `bad_moving -3.95 pp`, `bad_still -0.062 pp`), `0` regressions, r40's `+1.5 pp` long-gap concern gone (`+0.11 pp`). Passed **`808/808`** idle-GPU repo tests (`skipped=17`), **`10/10`** standalone C++/Adreno suites, **`6/6`** `--verify-*` parity checks, and `verify_project_health`. Full report & sanitized JSONs: [R42_VALIDATION_AND_FINDINGS.md](docs/R42_VALIDATION_AND_FINDINGS.md), [Clair Obscur](docs/benchmarks/r42_clair_summary.json), [KCD II](docs/benchmarks/r42_kcd2_summary.json).
+- **Zero-Copy Vulkan → DXGI `FLIP_DISCARD` Presenter (`69ba51d`, Default ON `89c0c12`):**
+  Imports 3 opaque DXGI backbuffers (`R16G16B16A16_FLOAT` HDR & UBWC-safe `R8G8B8A8_UNORM` SDR — avoiding Adreno's `B8G8R8A8_UNORM` external-import UBWC black bug) via `VK_KHR_external_memory_win32`, renders directly into scanout with zero copies & zero `Presentation.h` SDK dependencies, and synchronizes via shared `ID3D12Fence` → `presentQueue->Wait` + `Present1(1, 0)` with native depth-2 latency pacing (`--vk-win-presenter vkswapchain` / `--no-vk-win-presenter` opt-outs; auto-fallback on `--vk-framewarp`). Across 6 mirrored blocks vs `vkswapchain`: ***KCD II* passes 9/9 in both modes** (`pic -8.82 / -8.60 ms`, `cAge95 -11.4 / -13.3 ms`, **`+1.91 / +1.94` game FPS**, **`0` regressions vs DX12 Overlap in Foveated** while beating DX12 on FPS `+2.31`, disp FPS `+1.55`, fresh/s `+3.13/s`, and J/disp `-0.046`!) and ***Clair Obscur* cuts `pic` `-4.46 ms` Fov (`9/9 PASS`, beats DX12 `7/9`) / `-4.32 ms` Uni (`0` regressions, `cAge95 -17.4 ms`)**.
+- **True Picture Delay Gate & Late Apex Forensics (`1390d72`, `74b9f38`):**
+  Added signed `source_to_pickup_ms` on both Vulkan & DX12 and enforced `picture_delay_mean_ms ≤ 3.0 ms` / `p95 ≤ 5.0 ms` in `scripts/bench_stats.py`, re-scoring published r41/r42 runs. Audited short-queue predictors (`AUC ≤ 0.66`), budget sweeps (`off/8/12/16/28 ms`), and a capture-time queue marker (rejected: `83–84%` early exit, `gap95 +5.1/+10.5 ms`), keeping r42 Late Apex defaults unchanged and quantifying **GPU-side late latch** eligibility at **`53.9–56.7%`** (`0 ms` CPU wait) in *Clair Obscur* for r44.
+- **Full Idle-GPU & Robustness Gate (`e089af2`, `89c0c12`):**
+  Passed **`811/811`** idle-GPU repo tests (`skipped=17`), `--verify-vk-selfcheck` (`dxgi_win_presenter_check.passed=true`, HDR/SDR `0.0` err), live Alt+Tab + `WDA_EXCLUDEFROMCAPTURE` + 3× live window resize (`0` faults), `3/3` default-ON/opt-out/Framewarp smoke checks, and `verify_project_health`. Full report & sanitized JSONs: [R43_VALIDATION_AND_FINDINGS.md](docs/R43_VALIDATION_AND_FINDINGS.md), [KCD II](docs/benchmarks/r43_kcd2_summary.json), [Clair Obscur](docs/benchmarks/r43_clair_summary.json), [Step 3 Probe](docs/benchmarks/r43_step3_presenter_probe_summary.json).
 
-**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r41 Late Apex](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20270101-r41)
+**[DOWNLOAD LATEST · WINDOWS ARM64](https://github.com/Wildbiftek/HexEn/releases/latest)** · [Previous release · r42 Speed Trap](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20270101-r42)
 
 **[Framewarp Auto](QUICKSTART.md#framewarp-auto)** starts on for eligible HDR and SDR
 windows on the tested X2-90 setup, and is also available standalone without

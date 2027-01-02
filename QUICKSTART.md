@@ -4,9 +4,9 @@
 
 # HexEn player manual
 
-**Upgrading to [r38 Direct Drive](docs/R38_RELEASE.md) from [r37 Downforce](docs/R37_RELEASE.md) or any r14+ build?** Extract the portable ZIP into a fresh
-folder and copy your existing `models` folder across — **no weight reconversion required**. Fresh Snapdragon X2 installs start on **Preset B · 1× 640**, **Async**, **Output Auto → DX12 Overlap** (now with Node-1 async compute short-step motion `--dx12-inline-gpu-step` and early proxy pickup `--dx12-early-pickup` ON by default), and **[Framewarp Auto](#framewarp-auto)**
-(both HDR and 8-bit SDR), with double-clickable **`HexEn.exe`** in the portable root (glowing emerald status rings + tray corner dot when active), DX12 & Vulkan box-area foveation (`--dx12-foveate-area` / `--foveate-area`), and on Windows Vulkan: inline `drawCmd` QCOM GPU short-step motion (`--vk-inline-gpu-step`), adaptive O(1) `pace-before-capture`, and `--vk-dx12-input auto` (`--vk-dx12-input off` for Pure Vulkan). No Vulkan SDK is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
+**Upgrading to [r43 Clear Air](docs/R43_RELEASE.md) from [r42 Speed Trap](docs/R42_RELEASE.md) or any r14+ build?** Extract the portable ZIP into a fresh
+folder and copy your existing `models` folder across — **no weight reconversion required**. Fresh Snapdragon X2 installs start on **Preset B · 1× 640**, **Async**, **Output Auto → DX12 Overlap** (with `8×8` still-safe guided flow `--dx12-flow-8x8`, Node-1 async compute short-step motion `--dx12-inline-gpu-step`, and early proxy pickup `--dx12-early-pickup` ON by default), and **[Framewarp Auto](#framewarp-auto)**
+(both HDR and 8-bit SDR), with double-clickable **`HexEn.exe`** in the portable root (glowing emerald status rings + tray corner dot when active), DX12 & Vulkan box-area foveation (`--dx12-foveate-area` / `--foveate-area`), and on Windows Vulkan: **zero-copy DXGI Flip-Model presentation (`--vk-win-presenter dxgi`, Default ON; `--vk-win-presenter vkswapchain` / `--no-vk-win-presenter` opt-outs)**, Late Apex deferred latch (`--vk-late-apex deferred`), inline `drawCmd` QCOM GPU short-step motion (`--vk-inline-gpu-step`) with `8×8` guided flow (`--vk-flow-8x8`), adaptive O(1) `pace-before-capture`, and `--vk-dx12-input auto` (`--vk-dx12-input off` for Pure Vulkan). No Vulkan SDK is needed to play. [Motion warp](docs/R16_LATENCY.md) is an offline demo.
 The [r25 Adreno framewarp lab](docs/R25_FRAMEWARP.md) now runs **Shadow** and
 **Fill** in the live Vulkan test player. Its [variable-cadence modes](docs/R25_FRAMEWARP.md#variable-cadence)
 use the last two source intervals and the display clock. Try them on generated HDR motion from a source checkout. The [regional matching comparison](docs/R25_FRAMEWARP.md#predicting-field-demand-and-comparing-identical-frames) tests two matchers on the same frames. These tests require a source checkout and Vulkan toolchain. [Adaptive motion, box filtering and bounded Catmull–Rom](docs/R25_FRAMEWARP.md#adaptive-spatial-matching-and-hdr-reconstruction) are developer trials. The Vulkan trials are separate from DX12 Framewarp Auto.
@@ -26,7 +26,7 @@ use the last two source intervals and the display clock. Try them on generated H
 **Frame generation without weights.** [Start standalone](#standalone-frame-generation)
 for a whole display or a single window. The portable launcher runs directly without Python or QAIRT in native standalone mode.
 
-**Moving your models?** Exit HexEn with **Ctrl+Alt+F12**. Extract [r38 Direct Drive](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261231-r38) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
+**Moving your models?** Exit HexEn with **Ctrl+Alt+F12**. Extract [r43 Clear Air](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20270102-r43) into a fresh writable folder. Copy your existing bundles into its `models` directory. Keep the old folder until the new one starts. No conversion is required for these changes.
 
 **First lap.** Use **`HexEn.exe`** or **HexEn.cmd** for immediate enhancement, or **HexEn-Tray.cmd** to start paused. Start with a borderless game and lock onto its window. Fresh Snapdragon X2 setups default to **Output Auto** (**DX12 Overlap** on eligible windows, **Compatible** otherwise), **Preset B · 1× 640**, **Async**, and **Framewarp Auto**.
 
@@ -41,7 +41,7 @@ for a whole display or a single window. The portable launcher runs directly with
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261231-r38-direct-drive-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20270102-r43-clear-air-win-arm64.zip
 ```
 
 Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The portable executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes the prebuilt native executables (`HexEn.exe` plus `bin\`) and needs no C++ compiler.
