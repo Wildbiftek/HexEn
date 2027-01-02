@@ -1292,6 +1292,28 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, list[tuple[str,
             ], blocks=n_blocks),
         ))
 
+    if "r43_step4_uni" in want:
+        plan.append((
+            "r43_step4_uni",
+            f"r43 Step 4 Windows Presenter Gate — Uniform 1x_640: vkswapchain vs --vk-win-presenter dxgi vs DX12 ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r43_s4u_vk_sc", "async", "vulkan", "1x_640", ["--vk-draw-complete-watch"], False),
+                ("r43_s4u_vk_dxgi", "async", "vulkan", "1x_640", ["--vk-win-presenter", "dxgi", "--vk-draw-complete-watch"], False),
+                ("r43_s4u_dx12", "async", "dx12", "1x_640", ["--dx12-draw-timers"], False),
+            ], blocks=n_blocks),
+        ))
+
+    if "r43_step4_fov" in want:
+        plan.append((
+            "r43_step4_fov",
+            f"r43 Step 4 Windows Presenter Gate — Foveated 1x_512: vkswapchain vs --vk-win-presenter dxgi vs DX12 ({n_blocks} blocks)",
+            mirrored_schedule([
+                ("r43_s4f_vk_sc", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-draw-complete-watch"], True),
+                ("r43_s4f_vk_dxgi", "async", "vulkan", "1x_640", ["--foveate", "step", "--vk-win-presenter", "dxgi", "--vk-draw-complete-watch"], True),
+                ("r43_s4f_dx12", "async", "dx12", "1x_640", ["--foveate", "step", "--dx12-draw-timers"], True),
+            ], blocks=n_blocks),
+        ))
+
     if "r43_step2a_shadow" in want:
         plan.append((
             "r43_step2a_shadow",
@@ -2332,6 +2354,7 @@ def main() -> int:
                              "r41_all", "r41_shadow", "r41_late_apex", "r41_late_apex_fov", "r41_late_apex_mme", "r41_late_apex_mme_fov",
                              "r42_all", "r42_step1_uni", "r42_step1_fov", "r42_step4_uni", "r42_step4_fov", "r42_step5a_pure_vk", "r42_step5b_dx12_8x8",
                              "r43_step2a_shadow", "r43_step2b_sweep_uni", "r43_step2b_sweep_fov", "r43_step2c_marker",
+                             "r43_step4_uni", "r43_step4_fov",
                              "step1", "step1_60fps", "step4", "step5", "vk_wsi", "vk_wsi_sync",
                              "aa_async", "aa_sync", "r33_dx12in_async", "r33_dx12in_sync",
                              "r34_vs_dx12_async", "r34_vs_dx12_sync",
@@ -2423,7 +2446,7 @@ def main() -> int:
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if args.camera_macro != "off":
             return cam_cfg
-        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512", "r42_step1_uni_640", "r42_step1_fov_512", "r42_step4_uni_640", "r42_step4_fov_512", "r42_step5a_pure_vk", "r43_step2a_shadow", "r43_step2b_sweep_uni", "r43_step2b_sweep_fov", "r43_step2c_marker"):
+        if pid in ("r38_step2_orbit_640", "r38_step3a_inline_640", "r38_step4_draws_orbit_640", "r38_step7b_orbit_640", "r38_dx12_orbit_640", "r38_dx12_n1_orbit_640", "r41_shadow_640", "r41_late_apex_640", "r41_late_apex_fov512", "r42_step1_uni_640", "r42_step1_fov_512", "r42_step4_uni_640", "r42_step4_fov_512", "r42_step5a_pure_vk", "r43_step2a_shadow", "r43_step2b_sweep_uni", "r43_step2b_sweep_fov", "r43_step2c_marker", "r43_step4_uni", "r43_step4_fov"):
             return cm.CameraMacroConfig(mode="orbit", dx=args.camera_macro_dx, hz=args.camera_macro_hz,
                                         sweep_half_s=args.camera_macro_sweep_half_s)
         if pid in ("r38_step2_var_640", "r38_step7a_motion_640", "r38_dx12_motion_640", "r38_dx12_n1_motion_640", "r41_late_apex_mme640", "r41_late_apex_mme_fov512", "r42_step5b_dx12_8x8"):

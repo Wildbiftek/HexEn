@@ -82,6 +82,15 @@ struct Caps {
     bool cooperative_matrix = false;
 };
 
+enum class WinPresenter : int {
+    VkSwapchain = 0, // Default everywhere (Android, Linux, and Windows default)
+    Dxgi = 1,        // Windows-only (#ifdef _WIN32): zero-copy DXGI Flip-Model swapchain + DComp
+};
+
+inline const char* win_presenter_name(WinPresenter p) {
+    return (p == WinPresenter::Dxgi) ? "dxgi" : "vkswapchain";
+}
+
 struct Config {
     bool hdr = true;                // true = R16G16B16A16_SFLOAT scRGB, false = B8G8R8A8_UNORM SDR
     bool use_qcom_box = true;       // Single-pass hardware TP textureBoxFilterQCOM area proxy
@@ -128,6 +137,7 @@ struct Config {
     bool draw_complete_watch = false;      // r42 Step 1a: Dedicated thread watches drawDoneSem per frame (default OFF)
     bool overlap_select_dx12_wait = false; // r42 Step 4: Opt-in CPU select() before dx12_wait (default OFF; --vk-overlap-select-dx12 opt-in)
     bool late_apex_marker = false;         // r43 Step 2c: Opt-in capture-time graphics-queue timeline marker (default OFF)
+    WinPresenter win_presenter = WinPresenter::VkSwapchain; // r43 Step 4: Windows-only presenter (default vkswapchain)
 };
 
 // Pure-Vulkan 1.4 console-grade AsyncVk factory (HDR FP16 + SDR BGRA8, 1x & 2x grids).

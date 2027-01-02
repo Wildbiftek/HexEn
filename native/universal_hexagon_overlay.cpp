@@ -3557,6 +3557,7 @@ struct OverlayState {
     std::atomic<int> vk_late_apex_mode{2};           // r41: 0=off, 1=shadow, 2=deferred (DEFAULT ON; --no-vk-late-apex to opt out)
     std::atomic<double> vk_late_apex_budget_ms{28.0}; // r41 Step 2d: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
     std::atomic<bool> vk_late_apex_marker{false};     // r43 Step 2c: opt-in capture-time graphics-queue timeline marker (default OFF)
+    std::atomic<int> vk_win_presenter{0};             // r43 Step 4: Windows-only presenter (0=vkswapchain default, 1=dxgi)
     std::atomic<bool> vk_late_apex_net_guard{false};  // r43 Step 2e: opt-in whole-path mean net-cost (>3 ms) guard (default OFF)
     std::atomic<double> vk_late_apex_net_cost_ms{3.0};// r43 Step 2e: max net added whole-path ms before backoff
     std::atomic<uint32_t> vk_late_apex_probe_burst{0};// r43 Step 2e: 0=auto (4 default / 12 with net-guard), else explicit burst size
@@ -8220,6 +8221,7 @@ struct SessionTelemetry {
     uint64_t vk_dx12_adaptive_wait_decays = 0;
     double vk_dx12_adaptive_wait_svc_p95_ms = 0.0;
     std::string vk_actual_present_mode;
+    std::string vk_win_presenter_active;
     std::string vk_queue_families;
     std::string vk_late_apex_caps;
     hexen::late_apex::ShadowTracker late_apex_shadow;
@@ -8558,6 +8560,7 @@ struct SessionTelemetry {
         vk_c2s_breakdown = {};
         vk_dx12_input_stats = {};
         vk_dx12_input_active = false;
+        vk_win_presenter_active.clear();
         vk_cont_stats = {};
         vk_gate_fps_samples.clear();
         vk_gate_fps_dropped_adjusted = 0;
@@ -9021,6 +9024,8 @@ struct SessionTelemetry {
                 {"gpu_ms_p50", vk_dx12_input_stats.gpu_ms_p50},
                 {"gpu_ms_p95", vk_dx12_input_stats.gpu_ms_p95},
             }},
+            {"vk_win_presenter_requested", st.vk_win_presenter.load(std::memory_order_relaxed) == 1 ? "dxgi" : "vkswapchain"},
+            {"vk_win_presenter_active", vk_win_presenter_active.empty() ? "vkswapchain" : vk_win_presenter_active},
             {"vk_present_mode", [&]() -> const char* {
                 const int m = st.sync_mode.load(std::memory_order_relaxed)
                     ? st.vk_sync_present_mode.load(std::memory_order_relaxed)
@@ -14207,6 +14212,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                             st.vk_overlap_select_dx12.load(std::memory_order_relaxed);
                                         vk_trial_cfg.vkLateApexMarker =
                                             (!want_vk_sync) && st.vk_late_apex_marker.load(std::memory_order_relaxed);
+                                        vk_trial_cfg.vkWinPresenter =
+                                            st.vk_win_presenter.load(std::memory_order_relaxed);
                                         vk_slip.reset();
                                         {
                                             hexen::vk_contention::Config ccfg{};
@@ -14253,6 +14260,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         st.set_vk_active_present_mode(vk ? vk->active_present_mode_name() : "");
                                         if (vk && sess_enabled) {
                                             sess_tel.vk_actual_present_mode = vk->active_present_mode_name();
+                                            sess_tel.vk_win_presenter_active = vk->win_presenter_name();
                                             sess_tel.vk_queue_families = vk->queue_families_summary();
                                             sess_tel.vk_late_apex_caps = vk->late_apex_caps_summary();
                                             if (sess_tel.late_apex_shadow.enabled()) {
@@ -25966,7 +25974,8 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
              "D3D11CreateDevice(vk_selfcheck)");
 
     auto probe_identity = [&](const hexen::vk_apex::Config& cfg, hexen::vk_apex::Caps* out_caps,
-                              double& max_err, uint32_t& nonfin) {
+                              double& max_err, uint32_t& nonfin, HWND target_hw = nullptr,
+                              std::string* out_win_presenter = nullptr) {
         constexpr int W = 640, H = 360, GW = 384, GH = 224;
         D3D11_TEXTURE2D_DESC td{};
         td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
@@ -25997,7 +26006,8 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
         D3D11_SUBRESOURCE_DATA sd{init.data(), UINT(W * bpp), 0};
         ComPtr<ID3D11Texture2D> tex;
         hr_check(d3d11->CreateTexture2D(&td, &sd, &tex), "CreateTexture2D(vk_selfcheck)");
-        auto vk = hexen::vk_apex::make_vulkan_apex(hw, d3d11.Get(), W, H, 0, 0, GW, GH, cfg, /*verify=*/true, 2, nullptr, nullptr, {}, out_caps);
+        auto vk = hexen::vk_apex::make_vulkan_apex(target_hw ? target_hw : hw, d3d11.Get(), W, H, 0, 0, GW, GH, cfg, /*verify=*/true, 2, nullptr, nullptr, {}, out_caps);
+        if (out_win_presenter) *out_win_presenter = vk->win_presenter_name();
         std::vector<uint16_t> zero_grid(size_t(GW) * size_t(GH) * 4u, 0);
         AsyncVk::Frame f{};
         f.width = W; f.height = H; f.outWidth = W; f.outHeight = H;
@@ -26050,6 +26060,29 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
     deg_cfg.use_host_image_copy = false;
     deg_cfg.skip_ready_sem = false;
     probe_identity(deg_cfg, nullptr, entry.degraded_max_err, entry.nonfinite);
+
+    // r43 Step 4: Verify --vk-win-presenter dxgi on BOTH HDR FP16 and SDR RGBA8 (UBWC) plus Framewarp fallback!
+    double dxgi_hdr_err = 999.0, dxgi_sdr_err = 999.0, dxgi_fw_err = 999.0;
+    std::string dxgi_hdr_pres, dxgi_sdr_pres, dxgi_fw_pres;
+    {
+        HWND hw_dxgi = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            oc.lpszClassName, L"HexEnVkDxgiCheck", WS_POPUP,
+            0, 0, 640, 360, nullptr, nullptr, oc.hInstance, nullptr);
+        if (hw_dxgi) {
+            hexen::vk_apex::Config dcfg = hdr_cfg;
+            dcfg.win_presenter = hexen::vk_apex::WinPresenter::Dxgi;
+            probe_identity(dcfg, nullptr, dxgi_hdr_err, entry.nonfinite, hw_dxgi, &dxgi_hdr_pres);
+            dcfg.hdr = false;
+            probe_identity(dcfg, nullptr, dxgi_sdr_err, entry.nonfinite, hw_dxgi, &dxgi_sdr_pres);
+            DestroyWindow(hw_dxgi);
+        }
+        // Verify Framewarp + dxgi cleanly falls back to vkswapchain!
+        hexen::vk_apex::Config fw_cfg = hdr_cfg;
+        fw_cfg.win_presenter = hexen::vk_apex::WinPresenter::Dxgi;
+        fw_cfg.enable_framewarp = true;
+        probe_identity(fw_cfg, nullptr, dxgi_fw_err, entry.nonfinite, hw, &dxgi_fw_pres);
+    }
 
     entry.device_name = caps.device_name;
     auto& ir = entry.ion_report;
@@ -26289,6 +26322,16 @@ int run_verify_vk_selfcheck(const fs::path& hexagon_dir, const fs::path& out_jso
         {"sdr_max_err", res.sdr_max_err},
         {"degraded_max_err", res.degraded_max_err},
         {"nonfinite", res.nonfinite},
+        {"dxgi_win_presenter_check", {
+            {"hdr_presenter", dxgi_hdr_pres},
+            {"hdr_max_err", dxgi_hdr_err},
+            {"sdr_presenter", dxgi_sdr_pres},
+            {"sdr_max_err", dxgi_sdr_err},
+            {"framewarp_fallback_presenter", dxgi_fw_pres},
+            {"passed", (dxgi_hdr_pres == "dxgi" && dxgi_hdr_err <= 0.002 &&
+                        dxgi_sdr_pres == "dxgi" && dxgi_sdr_err <= 0.005 &&
+                        dxgi_fw_pres == "vkswapchain")},
+        }},
         {"caps", caps_json},
     };
     if (!out_json.empty()) {
@@ -26686,6 +26729,7 @@ int wmain(int argc, wchar_t** argv) {
     hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Deferred;
     double vk_late_apex_budget_ms = 28.0;
     bool vk_late_apex_marker = false;
+    int vk_win_presenter = 0; // 0=vkswapchain (default), 1=dxgi (Windows-only)
     bool vk_late_apex_net_guard = false;
     double vk_late_apex_net_cost_ms = 3.0;
     uint32_t vk_late_apex_probe_burst = 0;
@@ -27061,6 +27105,13 @@ int wmain(int argc, wchar_t** argv) {
                 else throw std::runtime_error("Expected --vk-present-mode fifo_latest|fifo|fifo_wait2|fifo_wait1");
                 vk_async_present_mode = vk_present_mode;
                 vk_sync_present_mode = vk_present_mode;
+            }
+            else if (arg == L"--vk-win-presenter" || arg.rfind(L"--vk-win-presenter=", 0) == 0) {
+                const std::string v = to_lower_ascii(utf8_from_wide(
+                    arg == L"--vk-win-presenter" ? need() : std::wstring(arg.substr(19))));
+                if (v == "vkswapchain" || v == "swapchain" || v == "off") vk_win_presenter = 0;
+                else if (v == "dxgi") vk_win_presenter = 1;
+                else throw std::runtime_error("Expected --vk-win-presenter vkswapchain|dxgi");
             }
             else if (arg == L"--vk-async-present-mode" || arg.rfind(L"--vk-async-present-mode=", 0) == 0) {
                 const std::string v = to_lower_ascii(utf8_from_wide(
@@ -28342,6 +28393,12 @@ int wmain(int argc, wchar_t** argv) {
     st.vk_late_apex_mode.store(int(vk_late_apex_mode));
     st.vk_late_apex_budget_ms.store(vk_late_apex_budget_ms);
     st.vk_late_apex_marker.store(vk_late_apex_marker);
+    if (vk_win_presenter == 1 && vk_framewarp) {
+        std::fprintf(stderr, "[overlay] --vk-win-presenter dxgi is incompatible with --vk-framewarp; disabling --vk-framewarp\n");
+        vk_framewarp = false;
+        st.vk_framewarp.store(false);
+    }
+    st.vk_win_presenter.store(vk_win_presenter);
     st.vk_late_apex_net_guard.store(vk_late_apex_net_guard);
     st.vk_late_apex_net_cost_ms.store(vk_late_apex_net_cost_ms);
     st.vk_late_apex_probe_burst.store(vk_late_apex_probe_burst);

@@ -28,6 +28,7 @@
 #include "vk_input_producer.hpp"
 #ifdef _WIN32
 #include "vk_dx12_input_producer.hpp"
+#include <dcomp.h>
 #endif
 #include <dxgi1_4.h>
 #include <d3d11_4.h>
@@ -167,6 +168,250 @@ struct ApexRenderer final : AsyncVk {
         bool initialized = false;
     };
     std::vector<SwapImage> swapImages;
+
+#ifdef _WIN32
+    // r43 Step 4: Windows-only zero-copy DXGI Flip-Model presenter (opt-in --vk-win-presenter dxgi).
+    // Renders directly into imported DXGI FLIP_DISCARD backbuffers (R16G16B16A16_SFLOAT HDR or
+    // R8G8B8A8_UNORM SDR — both preserve Adreno UBWC!), synchronizing via shared ID3D12Fence ->
+    // ID3D12CommandQueue::Wait + IDXGISwapChain3::Present1(1, 0) with zero GPU command lists on
+    // the DXGI present queue and native GetFrameLatencyWaitableObject() depth-2 pacing.
+    struct DxgiWinPresenter {
+        bool active = false;
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<ID3D12CommandQueue> presentQueue;
+        ComPtr<IDXGISwapChain3> sc3;
+        ComPtr<IDCompositionDevice> dcompDev;
+        ComPtr<IDCompositionTarget> dcompTarget;
+        ComPtr<IDCompositionVisual> dcompVisual;
+        ComPtr<ID3D12Fence> presentFence;
+        HANDLE waitObj = nullptr;
+        std::vector<ComPtr<ID3D12Resource>> backBuffers;
+        std::vector<VkDeviceMemory> importedMems;
+        VkSemaphore presentSem = VK_NULL_HANDLE;
+        uint64_t presentSeq = 0;
+        bool waitConsumedForFrame = false;
+    } dxgiWin;
+
+    void destroyDxgiPresenter() {
+        if (dev) {
+            for (auto& si : swapImages) {
+                if (si.view) { vkDestroyImageView(dev, si.view, nullptr); si.view = VK_NULL_HANDLE; }
+                if (dxgiWin.active || !dxgiWin.importedMems.empty()) {
+                    if (si.image) { vkDestroyImage(dev, si.image, nullptr); si.image = VK_NULL_HANDLE; }
+                }
+                if (si.renderFinished) { vkDestroySemaphore(dev, si.renderFinished, nullptr); si.renderFinished = VK_NULL_HANDLE; }
+            }
+            for (auto m : dxgiWin.importedMems) {
+                if (m) vkFreeMemory(dev, m, nullptr);
+            }
+            if (dxgiWin.presentSem) {
+                vkDestroySemaphore(dev, dxgiWin.presentSem, nullptr);
+                dxgiWin.presentSem = VK_NULL_HANDLE;
+            }
+        }
+        dxgiWin.importedMems.clear();
+        swapImages.clear();
+        dxgiWin.backBuffers.clear();
+        if (dxgiWin.waitObj) { CloseHandle(dxgiWin.waitObj); dxgiWin.waitObj = nullptr; }
+        if (dxgiWin.dcompVisual) dxgiWin.dcompVisual->SetContent(nullptr);
+        if (dxgiWin.dcompTarget) dxgiWin.dcompTarget->SetRoot(nullptr);
+        if (dxgiWin.dcompDev) dxgiWin.dcompDev->Commit();
+        dxgiWin.dcompVisual.Reset();
+        dxgiWin.dcompTarget.Reset();
+        dxgiWin.dcompDev.Reset();
+        dxgiWin.sc3.Reset();
+        dxgiWin.presentFence.Reset();
+        dxgiWin.presentQueue.Reset();
+        dxgiWin.factory.Reset();
+        dxgiWin.presentSeq = 0;
+        dxgiWin.waitConsumedForFrame = false;
+        dxgiWin.active = false;
+    }
+
+    bool tryInitDxgiPresenter(HWND hwnd, ID3D11Device* d3d11) {
+        if (cfg.win_presenter != WinPresenter::Dxgi) return false;
+        if (cfg.enable_framewarp) {
+            std::fprintf(stderr, "[vk-apex] --vk-win-presenter dxgi is incompatible with --vk-framewarp; falling back to vkswapchain\n");
+            return false;
+        }
+        if (!d3d12Dev || !d3d11 || !hwnd) {
+            std::fprintf(stderr, "[vk-apex] --vk-win-presenter dxgi missing D3D12/D3D11/HWND; falling back to vkswapchain\n");
+            return false;
+        }
+        try {
+            hr_check(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiWin.factory)), "CreateDXGIFactory1(dxgiWin)");
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            hr_check(d3d12Dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&dxgiWin.presentQueue)), "CreateCommandQueue(dxgiWin)");
+
+            // Adreno X2-90 UBWC contract: HDR R16G16B16A16_FLOAT (41,836,544 B) and SDR R8G8B8A8_UNORM
+            // (20,918,272 B) both preserve full UBWC across external Vulkan import. Never use BGRA8 here!
+            const DXGI_FORMAT dFmt = cfg.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+            const VkFormat vFmt = cfg.hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+            const UINT nBuf = 3u;
+            const bool wantWaitable = (cfg.present_wait_depth > 0);
+
+            DXGI_SWAP_CHAIN_DESC1 scd{};
+            scd.Width = width;
+            scd.Height = height;
+            scd.Format = dFmt;
+            scd.SampleDesc.Count = 1;
+            scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            scd.BufferCount = nBuf;
+            scd.Scaling = DXGI_SCALING_STRETCH;
+            scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            if (wantWaitable) scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+            ComPtr<IDXGISwapChain1> sc1;
+            hr_check(dxgiWin.factory->CreateSwapChainForComposition(
+                         dxgiWin.presentQueue.Get(), &scd, nullptr, &sc1),
+                     "CreateSwapChainForComposition(dxgiWin)");
+            hr_check(sc1.As(&dxgiWin.sc3), "IDXGISwapChain3(dxgiWin)");
+            if (cfg.hdr) {
+                UINT csSup = 0;
+                if (FAILED(dxgiWin.sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &csSup)) ||
+                    (csSup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0 ||
+                    FAILED(dxgiWin.sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
+                    throw std::runtime_error("DXGI HDR G10_NONE_P709 color space unsupported");
+                }
+            }
+            if (wantWaitable) {
+                const UINT depth = UINT(std::clamp(cfg.present_wait_depth, 1, 2));
+                hr_check(dxgiWin.sc3->SetMaximumFrameLatency(depth), "SetMaximumFrameLatency(dxgiWin)");
+                dxgiWin.waitObj = dxgiWin.sc3->GetFrameLatencyWaitableObject();
+                if (!dxgiWin.waitObj) throw std::runtime_error("GetFrameLatencyWaitableObject returned null");
+            }
+
+            ComPtr<IDXGIDevice> d11Dxgi;
+            hr_check(d3d11->QueryInterface(IID_PPV_ARGS(&d11Dxgi)), "IDXGIDevice(dxgiWin)");
+            hr_check(DCompositionCreateDevice(d11Dxgi.Get(), IID_PPV_ARGS(&dxgiWin.dcompDev)), "DCompositionCreateDevice(dxgiWin)");
+            hr_check(dxgiWin.dcompDev->CreateTargetForHwnd(hwnd, TRUE, &dxgiWin.dcompTarget), "CreateTargetForHwnd(dxgiWin)");
+            hr_check(dxgiWin.dcompDev->CreateVisual(&dxgiWin.dcompVisual), "CreateVisual(dxgiWin)");
+            hr_check(dxgiWin.dcompVisual->SetContent(sc1.Get()), "SetContent(dxgiWin)");
+            hr_check(dxgiWin.dcompTarget->SetRoot(dxgiWin.dcompVisual.Get()), "SetRoot(dxgiWin)");
+            hr_check(dxgiWin.dcompDev->Commit(), "DComp Commit(dxgiWin)");
+
+            // Shared timeline fence: Vulkan signals presentSem -> D3D12 presentQueue->Wait -> Present1
+            hr_check(d3d12Dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&dxgiWin.presentFence)), "CreateFence(dxgiWin)");
+            NtHandle fenceNt;
+            hr_check(d3d12Dev->CreateSharedHandle(dxgiWin.presentFence.Get(), nullptr, GENERIC_ALL, nullptr, &fenceNt.value),
+                     "CreateSharedHandle(dxgiWin fence)");
+            VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+            VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci};
+            vk_check(vkCreateSemaphore(dev, &smci, nullptr, &dxgiWin.presentSem), "vkCreateSemaphore(dxgiWin)");
+            VkImportSemaphoreWin32HandleInfoKHR isi{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR};
+            isi.semaphore = dxgiWin.presentSem;
+            isi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+            isi.handle = fenceNt.value;
+            vk_check(vkImportSemaphoreWin32HandleKHR(dev, &isi), "vkImportSemaphoreWin32HandleKHR(dxgiWin)");
+
+            // Import all 3 DXGI backbuffers zero-copy into Vulkan as COLOR_ATTACHMENT (+ TRANSFER_SRC in verifyMode)
+            dxgiWin.backBuffers.resize(nBuf);
+            dxgiWin.importedMems.resize(nBuf, VK_NULL_HANDLE);
+            swapImages.resize(nBuf);
+            for (UINT i = 0; i < nBuf; ++i) {
+                hr_check(dxgiWin.sc3->GetBuffer(i, IID_PPV_ARGS(&dxgiWin.backBuffers[i])), "GetBuffer(dxgiWin)");
+                NtHandle bbNt;
+                hr_check(d3d12Dev->CreateSharedHandle(dxgiWin.backBuffers[i].Get(), nullptr, GENERIC_ALL, nullptr, &bbNt.value),
+                         "CreateSharedHandle(dxgiWin bb)");
+                VkMemoryWin32HandlePropertiesKHR hprops{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+                vk_check(vkGetMemoryWin32HandlePropertiesKHR(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT, bbNt.value, &hprops),
+                         "vkGetMemoryWin32HandlePropertiesKHR(dxgiWin)");
+                VkExternalMemoryImageCreateInfo emi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+                emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+                VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi};
+                ici.imageType = VK_IMAGE_TYPE_2D;
+                ici.format = vFmt;
+                ici.extent = {width, height, 1};
+                ici.mipLevels = 1;
+                ici.arrayLayers = 1;
+                ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (verifyMode ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+                ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                vk_check(vkCreateImage(dev, &ici, nullptr, &swapImages[i].image), "vkCreateImage(dxgiWin)");
+
+                VkMemoryRequirements req{};
+                vkGetImageMemoryRequirements(dev, swapImages[i].image, &req);
+                const uint32_t mt = findMemType(req.memoryTypeBits & hprops.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (mt == UINT32_MAX) throw std::runtime_error("no device-local memory type for DXGI backbuffer import");
+                VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+                dai.image = swapImages[i].image;
+                VkImportMemoryWin32HandleInfoKHR imi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dai};
+                imi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+                imi.handle = bbNt.value;
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imi};
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = mt;
+                vk_check(vkAllocateMemory(dev, &mai, nullptr, &dxgiWin.importedMems[i]), "vkAllocateMemory(dxgiWin)");
+                vk_check(vkBindImageMemory(dev, swapImages[i].image, dxgiWin.importedMems[i], 0), "vkBindImageMemory(dxgiWin)");
+
+                VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                ivci.image = swapImages[i].image;
+                ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                ivci.format = vFmt;
+                ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vk_check(vkCreateImageView(dev, &ivci, nullptr, &swapImages[i].view), "vkCreateImageView(dxgiWin)");
+            }
+
+            swapFmt = vFmt;
+            activePresentMode = VK_PRESENT_MODE_FIFO_KHR;
+            presentId = 0;
+            lastRealPresentId = 0;
+            prevRealPresentId = 0;
+            lastWaitPresentId = 0;
+            lastPacedWaitId = 0;
+            lastBeforeCaptureWaitMs = 0.0;
+            dxgiWin.presentSeq = 0;
+            dxgiWin.waitConsumedForFrame = false;
+            dxgiWin.active = true;
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[vk-apex] --vk-win-presenter dxgi unavailable (%s); falling back to vkswapchain\n", e.what());
+            destroyDxgiPresenter();
+            swapFmt = cfg.hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
+            return false;
+        }
+    }
+
+    bool waitDxgiLatencySliced(bool& didWait, bool& aborted, double& outWaitMs) {
+        didWait = false;
+        aborted = false;
+        outWaitMs = 0.0;
+        if (!dxgiWin.active || !dxgiWin.waitObj || dxgiWin.waitConsumedForFrame) return true;
+        const double tw0 = nowMs();
+        constexpr double kBudgetMs = 250.0;
+        DWORD wr = WAIT_TIMEOUT;
+        for (;;) {
+            if (stopRequested && stopRequested()) {
+                aborted = true;
+                return false;
+            }
+            const double rem = kBudgetMs - (nowMs() - tw0);
+            const DWORD slice = (rem <= 0.0) ? 0u : DWORD(std::min<double>(10.0, std::ceil(rem)));
+            wr = WaitForSingleObject(dxgiWin.waitObj, slice);
+            didWait = true;
+            if (wr == WAIT_OBJECT_0 || wr != WAIT_TIMEOUT) break;
+            if ((nowMs() - tw0) >= kBudgetMs) break;
+        }
+        if (didWait) {
+            ++presentWaitCalls;
+            if (wr == WAIT_OBJECT_0) {
+                dxgiWin.waitConsumedForFrame = true;
+            } else {
+                ++presentWaitTimeouts;
+            }
+            outWaitMs = std::max(0.0, nowMs() - tw0);
+            pushRingSample(presentWaitSamples, presentWaitWriteIdx, outWaitMs);
+            if (outWaitMs > presentWaitMaxMs) presentWaitMaxMs = outWaitMs;
+            if (outWaitMs > 5.0) ++presentWaitOver5Ms;
+            if (outWaitMs > 40.0) ++presentWaitOver40Ms;
+        }
+        return wr == WAIT_OBJECT_0 || wr == WAIT_TIMEOUT;
+    }
+#endif
 
     VkCommandPool gfxPool = VK_NULL_HANDLE;
     VkCommandPool computePool = VK_NULL_HANDLE;
@@ -2206,12 +2451,21 @@ struct ApexRenderer final : AsyncVk {
 
         // Transition swapchain image -> GENERAL (or COLOR_ATTACHMENT_OPTIMAL) via Sync2
         VkImageMemoryBarrier2 scPre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        scPre.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+#ifdef _WIN32
+        const bool isDxgiWin = dxgiWin.active;
+#else
+        const bool isDxgiWin = false;
+#endif
+        scPre.srcStageMask = isDxgiWin ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         scPre.srcAccessMask = VK_ACCESS_2_NONE;
         scPre.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         scPre.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         scPre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         scPre.newLayout = caps.unified_image_layouts ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (isDxgiWin) {
+            scPre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            scPre.dstQueueFamilyIndex = gfxFamily;
+        }
         scPre.image = target.image;
         scPre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkDependencyInfo preDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -2288,9 +2542,13 @@ struct ApexRenderer final : AsyncVk {
             VkImageMemoryBarrier2 postRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             postRead.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
             postRead.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-            postRead.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            postRead.dstStageMask = isDxgiWin ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
             postRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            postRead.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            postRead.newLayout = isDxgiWin ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            if (isDxgiWin) {
+                postRead.srcQueueFamilyIndex = gfxFamily;
+                postRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            }
             postRead.image = target.image;
             postRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             rd.pImageMemoryBarriers = &postRead;
@@ -2299,9 +2557,13 @@ struct ApexRenderer final : AsyncVk {
             VkImageMemoryBarrier2 scPost{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             scPost.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
             scPost.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-            scPost.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            scPost.dstStageMask = isDxgiWin ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
             scPost.oldLayout = scPre.newLayout;
-            scPost.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            scPost.newLayout = isDxgiWin ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            if (isDxgiWin) {
+                scPost.srcQueueFamilyIndex = gfxFamily;
+                scPost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            }
             scPost.image = target.image;
             scPost.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VkDependencyInfo postDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -2910,9 +3172,7 @@ struct ApexRenderer final : AsyncVk {
             }
         }
 
-        // 6. Create Swapchain (FIFO_LATEST_READY_KHR if supported, UBWC compression enabled,
-        //    and VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT so the overlay NEVER triggers DXGI fullscreen
-        //    takeover that kicks games like Resident Evil 3 out of fullscreen into windowed mode!)
+        // 6. Create Swapchain — Windows opt-in DXGI Flip-Model presenter (r43 Step 4) OR native VkSwapchainKHR.
         {
             RECT client{};
             if (!GetClientRect(hwnd, &client) || client.right != int(width) || client.bottom != int(height)) {
@@ -2926,6 +3186,11 @@ struct ApexRenderer final : AsyncVk {
                 }
             }
         }
+        bool winPresenterInitialized = false;
+#ifdef _WIN32
+        winPresenterInitialized = tryInitDxgiPresenter(hwnd, d3d11);
+#endif
+        if (!winPresenterInitialized) {
         VkSurfaceCapabilitiesKHR surfCaps{};
         const bool haveSurfCaps =
             (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &surfCaps) == VK_SUCCESS);
@@ -3004,6 +3269,7 @@ struct ApexRenderer final : AsyncVk {
             VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             vk_check(vkCreateSemaphore(dev, &smci, nullptr, &swapImages[i].renderFinished), "vkCreateSemaphore(sc)");
         }
+        } // end !winPresenterInitialized
 
         // Query live Adreno Dynamic Rendering tile size (telemetry!)
         if (caps.qcom_tile_properties && pGetDynamicRenderingTilePropertiesQCOM && !swapImages.empty()) {
@@ -3478,12 +3744,14 @@ struct ApexRenderer final : AsyncVk {
                  ? (cfg.present_wait_depth == 1 ? "FIFO(fence=1)" : "FIFO(fence=2)")
                  : (cfg.present_wait_depth == 1 ? "FIFO(wait=1)" : "FIFO(wait=2)")));
         std::fprintf(stderr,
-            "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s | prio=%s | "
+            "[vk-apex] Vulkan %s ready: %s | %s %ux%u | grid %ux%u+%ux%u | present=%s(%s) | prio=%s | "
             "baseTier=%d pushKHR=%d subgrp=%u(ok=%d,req=%u) qcomBox=%d(max=%ux%u,fovArea=%d) flowSteps=%d(inline=%d) flowCatchup=%d flow8x8=%d framewarp=%d dx12In=%s(%s) tileHeap=%s(%.1fMiB,compact=%d,flow=%d,tile=%ux%u) hostCopy=%d uil=%d skipSem=%d\n",
             baseTier ? "1.3-base" : "1.4",
-            caps.device_name.c_str(), cfg.hdr ? "HDR-FP16" : "SDR-BGRA8", width, height,
+            caps.device_name.c_str(),
+            cfg.hdr ? "HDR-FP16" : (swapFmt == VK_FORMAT_R8G8B8A8_UNORM ? "SDR-RGBA8" : "SDR-BGRA8"),
+            width, height,
             grid1W, grid1H, grid2W, grid2H,
-            presentLabel,
+            presentLabel, win_presenter_name(),
             caps.high_priority_active ? "HIGH" : "MEDIUM",
             int(baseTier), int(caps.push_descriptor_khr), caps.subgroup_size, int(caps.proxy_subgroup_ok), caps.proxy_required_subgroup_size,
             int(useBox), caps.qcom_max_box_w, caps.qcom_max_box_h, int(cfg.foveate_area),
@@ -3568,11 +3836,18 @@ struct ApexRenderer final : AsyncVk {
                 destroyImage(ci.editImg);
             }
             corrRing.reset();
-            for (auto& si : swapImages) {
-                if (si.view) vkDestroyImageView(dev, si.view, nullptr);
-                if (si.renderFinished) vkDestroySemaphore(dev, si.renderFinished, nullptr);
+#ifdef _WIN32
+            if (dxgiWin.active) {
+                destroyDxgiPresenter();
+            } else
+#endif
+            {
+                for (auto& si : swapImages) {
+                    if (si.view) vkDestroyImageView(dev, si.view, nullptr);
+                    if (si.renderFinished) vkDestroySemaphore(dev, si.renderFinished, nullptr);
+                }
+                if (swapchain) vkDestroySwapchainKHR(dev, swapchain, nullptr);
             }
-            if (swapchain) vkDestroySwapchainKHR(dev, swapchain, nullptr);
             if (captureSem) vkDestroySemaphore(dev, captureSem, nullptr);
             if (proxyDoneSem) vkDestroySemaphore(dev, proxyDoneSem, nullptr);
             if (stepDoneSem) vkDestroySemaphore(dev, stepDoneSem, nullptr);
@@ -3760,7 +4035,27 @@ struct ApexRenderer final : AsyncVk {
         }
         if (cfg.pace_before_capture &&
             activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR &&
-            cfg.present_wait_depth > 0 && dev && swapchain) {
+            cfg.present_wait_depth > 0 && dev && (swapchain
+#ifdef _WIN32
+            || dxgiWin.active
+#endif
+            )) {
+#ifdef _WIN32
+            if (dxgiWin.active) {
+                if (dxgiWin.waitObj && !dxgiWin.waitConsumedForFrame) {
+                    bool didWait = false;
+                    bool aborted = false;
+                    double waitMs = 0.0;
+                    waitDxgiLatencySliced(didWait, aborted, waitMs);
+                    if (aborted) return true;
+                    if (didWait) {
+                        lastBeforeCaptureWaitMs = waitMs;
+                        ++paceBeforeCaptureWaits;
+                    }
+                }
+                return true;
+            }
+#endif
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
             const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
             if (waitId > 0u && waitId > lastPacedWaitId) {
@@ -4852,6 +5147,30 @@ struct ApexRenderer final : AsyncVk {
         // semantics exact whether fills are active or not.
         // r35 Step 5: If beforeCapture() ALREADY waited on this exact waitId, never wait again!
         if (activePresentMode != VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && cfg.present_wait_depth > 0) {
+#ifdef _WIN32
+            if (dxgiWin.active) {
+                if (dxgiWin.waitObj) {
+                    if (dxgiWin.waitConsumedForFrame) {
+                        ++paceBeforeCaptureSkippedInPresent;
+                        skippedWaitFromBeforeCapture = true;
+                        thisPresentWaitMs = lastBeforeCaptureWaitMs;
+                        lastPresentWaits.present_wait_ms = thisPresentWaitMs;
+                        lastBeforeCaptureWaitMs = 0.0;
+                    } else {
+                        bool didWait = false;
+                        bool aborted = false;
+                        waitDxgiLatencySliced(didWait, aborted, thisPresentWaitMs);
+                        if (didWait) {
+                            didPresentWait = true;
+                            thisInPresentWaitMs = thisPresentWaitMs;
+                            lastPresentWaits.present_wait_ms = thisPresentWaitMs;
+                        }
+                        if (aborted) return abortPresent();
+                    }
+                }
+            } else
+#endif
+            {
             const uint64_t depth = uint64_t(cfg.present_wait_depth);
             const uint64_t waitId = (depth == 1u) ? lastRealPresentId : prevRealPresentId;
             if (waitId > 0u) {
@@ -4881,6 +5200,7 @@ struct ApexRenderer final : AsyncVk {
                         return abortPresent();
                     }
                 }
+            }
             }
         }
         if (injectFault && injectFault(4)) {
@@ -4978,7 +5298,15 @@ struct ApexRenderer final : AsyncVk {
 
         uint32_t imgIdx = 0;
         const double tacq0 = nowMs();
-        VkResult acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
+        VkResult acq = VK_SUCCESS;
+#ifdef _WIN32
+        if (dxgiWin.active) {
+            imgIdx = uint32_t(dxgiWin.sc3->GetCurrentBackBufferIndex());
+        } else
+#endif
+        {
+            acq = vkAcquireNextImageKHR(dev, swapchain, 250000000, s.imageAvail, VK_NULL_HANDLE, &imgIdx);
+        }
         thisAcquireMs = std::max(0.0, nowMs() - tacq0);
         pushRingSample(presentAcquireSamples, presentAcquireWriteIdx, thisAcquireMs);
         if (thisAcquireMs > presentAcquireMaxMs) presentAcquireMaxMs = thisAcquireMs;
@@ -5116,7 +5444,14 @@ struct ApexRenderer final : AsyncVk {
 
         VkSemaphoreSubmitInfo waits[4]{};
         uint32_t wc = 0;
-        waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s.imageAvail, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+#ifdef _WIN32
+        const bool isDxgiPresent = dxgiWin.active;
+#else
+        const bool isDxgiPresent = false;
+#endif
+        if (!isDxgiPresent) {
+            waits[wc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s.imageAvail, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+        }
         if (includeProxy) {
             bool waitCap = true;
             if (cfg.skip_ready_sem) {
@@ -5167,8 +5502,18 @@ struct ApexRenderer final : AsyncVk {
 
         VkSemaphoreSubmitInfo sigs[3]{};
         uint32_t sc = 0;
-        sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, swapImages[imgIdx].renderFinished, 0,
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+#ifdef _WIN32
+        uint64_t dxgiTicket = 0;
+        if (dxgiWin.active) {
+            dxgiTicket = ++dxgiWin.presentSeq;
+            sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, dxgiWin.presentSem, dxgiTicket,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+        } else
+#endif
+        {
+            sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, swapImages[imgIdx].renderFinished, 0,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+        }
         if (includeProxy) {
             sigs[sc++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, proxyDoneSem, s.proxyTicket,
                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
@@ -5301,6 +5646,39 @@ struct ApexRenderer final : AsyncVk {
         ++presentId;
         prevRealPresentId = lastRealPresentId;
         lastRealPresentId = presentId;
+#ifdef _WIN32
+        if (dxgiWin.active) {
+            const HRESULT whr = dxgiWin.presentQueue->Wait(dxgiWin.presentFence.Get(), dxgiTicket);
+            if (FAILED(whr)) {
+                hasPendingDraw = false;
+                pendingDrawSlot = -1;
+                throw std::runtime_error("DXGI presentQueue->Wait failed (device lost)");
+            }
+            {
+                LARGE_INTEGER pq{};
+                QueryPerformanceCounter(&pq);
+                lastPresentStartQpc.store(pq.QuadPart, std::memory_order_relaxed);
+                lastPresentStartWallMs.store(double(pq.QuadPart) * qpcMs, std::memory_order_relaxed);
+                s.drawPresentQpc = pq.QuadPart;
+            }
+            const double tpc0 = nowMs();
+            DXGI_PRESENT_PARAMETERS dpp{};
+            const HRESULT phr = dxgiWin.sc3->Present1(1, 0, &dpp);
+            pushRingSample(presentCallSamples, presentCallWriteIdx, nowMs() - tpc0);
+            if (SUCCEEDED(phr)) {
+                dxgiWin.waitConsumedForFrame = false;
+            }
+            prevDrawnSlot = lastDrawnSlot;
+            lastDrawnSlot = drawSlot;
+            ++realPresentsCompleted;
+            hasPendingDraw = false;
+            pendingDrawSlot = -1;
+            if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+                throw std::runtime_error("DXGI Present1 failed (VK_ERROR_DEVICE_LOST)");
+            }
+            return SUCCEEDED(phr);
+        }
+#endif
         VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
         VkPresentIdKHR pid1{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -5340,6 +5718,14 @@ struct ApexRenderer final : AsyncVk {
         if (lastVerifyWasFill) harvestFillTimestamps();
         invalidateHostReads(verifyReadback);
         std::memcpy(verifyHostBuf.data(), verifyReadback.mapped, verifyHostBuf.size());
+#ifdef _WIN32
+        if (!cfg.hdr && dxgiWin.active && swapFmt == VK_FORMAT_R8G8B8A8_UNORM) {
+            // Self-check compares against BGRA8 reference bytes; DXGI presenter uses RGBA8 to preserve UBWC.
+            for (size_t i = 0; i + 3 < verifyHostBuf.size(); i += 4) {
+                std::swap(verifyHostBuf[i + 0], verifyHostBuf[i + 2]);
+            }
+        }
+#endif
         return verifyHostBuf.data();
     }
 
@@ -5699,6 +6085,9 @@ struct ApexRenderer final : AsyncVk {
     }
 
     bool present_fill(const WarpFill& fill, double* out_fill_gpu_ms) override {
+#ifdef _WIN32
+        if (dxgiWin.active) return false;
+#endif
         if (!framewarp_active() || curSlot < 0 || curSlot >= 3 || (fill.warp_mask & 0x8000u) == 0u) return false;
         auto& s = slots[curSlot];
         // Never overlap an unretired real frame or an unretired prior fill!
@@ -5995,6 +6384,13 @@ struct ApexRenderer final : AsyncVk {
     }
 
     const char* active_present_mode_name() const override {
+#ifdef _WIN32
+        if (dxgiWin.active) {
+            if (cfg.present_wait_depth == 0) return "fifo";
+            if (cfg.present_wait_depth == 1) return "fifo_wait1";
+            return "fifo_wait2";
+        }
+#endif
         if (activePresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) return "fifo_latest";
         if (cfg.present_wait_depth == 0) return "fifo";
         const bool fenceFallback = !caps.present_wait2 && !caps.present_wait;
@@ -6003,6 +6399,13 @@ struct ApexRenderer final : AsyncVk {
         }
         if (cfg.present_wait_depth == 1) return "fifo_wait1";
         return "fifo_wait2";
+    }
+
+    const char* win_presenter_name() const override {
+#ifdef _WIN32
+        if (dxgiWin.active) return "dxgi";
+#endif
+        return "vkswapchain";
     }
 
     PresentPacingStats present_pacing_stats() const override {
@@ -6271,6 +6674,9 @@ std::unique_ptr<AsyncVk> make_async_vk(
     cfg.draw_complete_watch = trial.vkDrawCompleteWatch;
     cfg.overlap_select_dx12_wait = trial.vkOverlapSelectDx12;
     cfg.late_apex_marker = trial.vkLateApexMarker;
+    cfg.win_presenter = (trial.vkWinPresenter == 1)
+        ? hexen::vk_apex::WinPresenter::Dxgi
+        : hexen::vk_apex::WinPresenter::VkSwapchain;
     return hexen::vk_apex::make_vulkan_apex(hwnd, dev, w, h, g1w, g1h, g2w, g2h, cfg, verify, lane, clocks, direct, trial);
 }
 #endif

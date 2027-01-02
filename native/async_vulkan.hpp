@@ -66,6 +66,7 @@ struct AsyncVk {
         bool vkDrawCompleteWatch = false; // r42 Step 1a: Dedicated thread watches drawDoneSem per frame (default OFF)
         bool vkOverlapSelectDx12 = false; // r42 Step 4: Opt-in CPU select() before dx12_wait (default OFF; regressed KCD II fov age95 & Clair uni gap99)
         bool vkLateApexMarker = false;    // r43 Step 2c: Opt-in graphics-queue timeline marker at capture (default OFF)
+        int vkWinPresenter = 0;           // r43 Step 4: Windows-only presenter (0=vkswapchain default, 1=dxgi)
     } trial;
     float inputWhite=1;
     double sourceTime=0;
@@ -321,6 +322,7 @@ struct AsyncVk {
     virtual hexen::late_apex::RingLedger corr_ring_ledger() const { return {}; }
     virtual void poll_completed_timestamps() {}
     virtual const char* active_present_mode_name() const { return "unknown"; }
+    virtual const char* win_presenter_name() const { return "vkswapchain"; }
     static std::string present_mode_label(const std::string& m) {
         if (m == "fifo_latest") return "FIFO_LATEST_READY";
         if (m == "fifo")        return "FIFO (wait=0)";
