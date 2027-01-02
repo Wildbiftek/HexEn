@@ -868,7 +868,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_base_tier_check.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
@@ -897,7 +897,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_dx12_input_bench.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=120)
 
@@ -929,7 +929,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_foveate_area_bench.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=120)
 
@@ -956,7 +956,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_framewarp_replay.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=120)
 
@@ -998,7 +998,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_draw_timing_check.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
@@ -1027,7 +1027,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_inline_step_check.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
@@ -1072,7 +1072,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_dx12_async_late_check.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=120)
 
@@ -1101,7 +1101,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_dx12_auto_check.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=90)
 
@@ -1130,7 +1130,7 @@ class PipelineTests(unittest.TestCase):
             subprocess.run([*common, "-c", "native/vulkan_apex.cpp", "-o", vk_obj],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([*common, "-static", "tests/vk_present_pacing_check.cpp", vk_obj, "-o", exe,
-                            "-ld3d11", "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-lole32", "-luuid"],
+                            "-ld3d11", "-ld3d12", "-ldxgi", "-ldcomp", "-luser32", "-lgdi32", "-lole32", "-luuid"],
                            cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
             subprocess.run([exe], cwd=folder, check=True, timeout=60)
 
