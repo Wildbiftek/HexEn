@@ -379,6 +379,11 @@ struct AsyncVk {
         double acquire_wait_gpu_ms = -1.0;
         double recon_after_acq_ms = -1.0;
         double draw_end_to_host_complete_ms = -1.0;
+        // r43 Step 1a: signed (t_frame0 - captured_source_ms) in ms; has_source_to_pickup
+        // marks validity so negative vblank-lead offsets are preserved and t_frame0 cancels
+        // cleanly when computing source_to_on_screen_ms = source_to_pickup_ms + cap_to_on_screen_ms.
+        bool has_source_to_pickup = false;
+        double source_to_pickup_ms = 0.0;
     };
     struct C2SStageStat {
         double mean_ms = 0.0;
@@ -403,7 +408,7 @@ struct AsyncVk {
     virtual uint64_t pace_before_capture_wait_count() const { return 0; }
     virtual void seed_pacing_samples_for_test(size_t /*count*/) {}
     virtual LastPresentWaitTimes last_present_wait_times() const { return {}; }
-    virtual void set_frame_capture_wall_ms(double /*wall_ms*/) {}
+    virtual void set_frame_capture_wall_ms(double /*wall_ms*/, bool /*has_source_to_pickup*/ = false, double /*source_to_pickup_ms*/ = 0.0) {}
     virtual std::vector<FrameStageSplitSample> frame_stage_split_samples() { return {}; }
     virtual void set_pace_before_capture(bool /*enable*/) {}
     virtual bool pace_before_capture_active() const { return false; }

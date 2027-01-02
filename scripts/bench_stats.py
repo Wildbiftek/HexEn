@@ -36,11 +36,15 @@ def t_crit_95(df: int) -> float:
 
 
 # Pre-declared primary metrics per mode (chosen BEFORE any A/B evaluation).
+# r43 Step 1b: picture_delay_mean_ms (<= +3 ms) and picture_delay_p95_ms (<= +5 ms),
+# measured from captured_source_ms -> on screen, are mandatory primary metrics in async & sync.
 PRIMARY_METRICS: dict[str, tuple[str, ...]] = {
     "async": (
         "fresh_s",
         "confirmed_age_p95_ms",
         "age_p95_ms",
+        "picture_delay_mean_ms",
+        "picture_delay_p95_ms",
         "gap_p95_ms",
         "confirmed_displayed_fps",
         "game_fps",
@@ -50,6 +54,8 @@ PRIMARY_METRICS: dict[str, tuple[str, ...]] = {
         "fresh_s",
         "confirmed_age_p95_ms",
         "age_p95_ms",
+        "picture_delay_mean_ms",
+        "picture_delay_p95_ms",
         "gap_p95_ms",
         "confirmed_displayed_fps",
         "game_fps",
@@ -83,6 +89,14 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "age_p95_ms": False,
     "confirmed_age_p50_ms": False,
     "confirmed_age_p95_ms": False,
+    "picture_delay_mean_ms": False,
+    "picture_delay_p50_ms": False,
+    "picture_delay_p95_ms": False,
+    "source_to_pickup_mean_ms": False,
+    "source_to_pickup_p50_ms": False,
+    "source_to_pickup_p95_ms": False,
+    "capture_to_on_screen_mean_ms": False,
+    "capture_to_on_screen_p95_ms": False,
     "real_confirmed_age_p95_ms": False,
     "real_ptd_p95_ms": False,
     "gap_p95_ms": False,
@@ -122,6 +136,10 @@ ALLOWED_LOSS_SPEC: dict[str, tuple[str, float]] = {
     "gap_p95_ms": ("abs", 3.0),
     "age_p95_ms": ("abs", 5.0),
     "confirmed_age_p95_ms": ("abs", 5.0),
+    "picture_delay_mean_ms": ("abs", 3.0),
+    "picture_delay_p95_ms": ("abs", 5.0),
+    "capture_to_on_screen_mean_ms": ("abs", 3.0),
+    "capture_to_on_screen_p95_ms": ("abs", 5.0),
     "real_confirmed_age_p95_ms": ("abs", 5.0),
     "joules_per_confirmed_display": ("pct", 0.03),
     "joules_per_fresh": ("pct", 0.03),

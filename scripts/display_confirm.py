@@ -371,13 +371,14 @@ def parse_presentmon_csv(
     joined_age_dist["total_session_presents"] = join_total
     joined_age_dist["match_rate_pct"] = join_match_rate
 
-    # r40 Step 4a + r42 Step 1a/1c/1d: Per-frame QPC join of
+    # r40 Step 4a + r42 Step 1a/1c/1d + r43 Step 1a: Per-frame QPC join of
     # [present_qpc, cap_to_submit, submit_to_gpu_start, gpu_start_to_end, submit_to_present,
-    #  opt: submit_to_host_complete, acquire_wait_gpu, recon_after_acq, draw_end_to_host_complete]
+    #  opt: submit_to_host_complete, acquire_wait_gpu, recon_after_acq, draw_end_to_host_complete,
+    #  opt: source_to_pickup_ms (signed t_frame0 - captured_source_ms, null if unavailable)]
     # against PresentMon render_present_ms (GPU complete) and until_displayed_ms (on screen).
     stage_split_summary: dict[str, Any] | None = None
     if stage_split_rows:
-        parsed_sp: list[tuple[int, float, float, float, float, float | None, float | None, float | None]] = []
+        parsed_sp: list[tuple[int, float, float, float, float, float | None, float | None, float | None, float | None]] = []
         for sp_item in stage_split_rows:
             if not isinstance(sp_item, (list, tuple)) or len(sp_item) < 5:
                 continue
@@ -390,19 +391,28 @@ def parse_presentmon_csv(
                 s2hc = float(sp_item[5]) if len(sp_item) >= 6 and sp_item[5] is not None else -1.0
                 acqw = float(sp_item[6]) if len(sp_item) >= 7 and sp_item[6] is not None else -1.0
                 raca = float(sp_item[7]) if len(sp_item) >= 8 and sp_item[7] is not None else -1.0
+                s2pick_raw = float(sp_item[9]) if len(sp_item) >= 10 and sp_item[9] is not None else None
             except (TypeError, ValueError):
                 continue
             if pq <= 0 or not all(math.isfinite(x) for x in (c2s, s2g, g2e, s2p)):
                 continue
             if qpc_window is not None and not (lo <= pq <= hi):
                 continue
+            s2pick = (
+                s2pick_raw
+                if (s2pick_raw is not None and math.isfinite(s2pick_raw) and -500.0 <= s2pick_raw <= 5000.0)
+                else None
+            )
             parsed_sp.append((
                 pq, c2s, s2g, g2e, s2p,
                 s2hc if (math.isfinite(s2hc) and s2hc >= 0.0) else None,
                 acqw if (math.isfinite(acqw) and acqw >= 0.0) else None,
                 raca if (math.isfinite(raca) and raca >= 0.0) else None,
+                s2pick,
             ))
         parsed_sp.sort(key=lambda x: x[0])
+        sp_s2pick: list[float] = []
+        sp_s2o: list[float] = []
         sp_c2s: list[float] = []
         sp_s2g: list[float] = []
         sp_g2e: list[float] = []
@@ -419,7 +429,7 @@ def parse_presentmon_csv(
         tol_ticks = int(round((join_tolerance_ms * 0.001) * freq))
         ev_idx = 0
         n_ev = len(events)
-        for pq, c2s, s2g, g2e, s2p, s2hc, acqw, raca in parsed_sp:
+        for pq, c2s, s2g, g2e, s2p, s2hc, acqw, raca, s2pick in parsed_sp:
             while ev_idx < n_ev and events[ev_idx]["tick"] < pq - tol_ticks:
                 ev_idx += 1
             best_i = -1
@@ -449,6 +459,11 @@ def parse_presentmon_csv(
             sp_e2o.append(gpu_end_to_on_screen)
             sp_c2o.append(cap_to_on_screen)
             sp_p2o.append(ud)
+            if s2pick is not None:
+                sp_s2pick.append(s2pick)
+                src_to_on_screen = s2pick + cap_to_on_screen
+                if src_to_on_screen >= 0.0:
+                    sp_s2o.append(src_to_on_screen)
             if s2hc is not None:
                 sp_e2hc.append(s2hc - gpu_end_rel)
             rp = ev.get("render_present_ms")
@@ -467,6 +482,8 @@ def parse_presentmon_csv(
             "total_rows": len(parsed_sp),
             "matched_n": sp_matched,
             "match_rate_pct": round(100.0 * sp_matched / max(1, len(parsed_sp)), 2) if parsed_sp else 0.0,
+            "source_to_pickup_ms": _dist(sp_s2pick),
+            "source_to_on_screen_ms": _dist(sp_s2o),
             "capture_to_submit_ms": _dist(sp_c2s),
             "submit_to_gpu_start_ms": _dist(sp_s2g),
             "gpu_start_to_end_ms": _dist(sp_g2e),
@@ -694,6 +711,41 @@ def enrich_energy_and_display_age(
             out["pm_gap_p99_ms"] = round(float(disp_gap["p99"]), 2)
         if pm_summary.get("display_gap_long_share_pct") is not None:
             out["pm_long_gap_share_pct"] = float(pm_summary["display_gap_long_share_pct"])
+
+        # r43 Step 1a: True picture delay from captured_source_ms -> on screen (plus pre-pickup stage).
+        # Never silently substitute capture_to_on_screen_ms (pickup-based) for picture_delay_*!
+        sp = pm_summary.get("stage_split") or {}
+        if sp and float(sp.get("match_rate_pct") or 0.0) >= 70.0:
+            s2p_d = sp.get("source_to_pickup_ms") or {}
+            if int(s2p_d.get("n") or 0) >= 10 and s2p_d.get("mean") is not None:
+                out["source_to_pickup_mean_ms"] = round(float(s2p_d["mean"]), 2)
+                if s2p_d.get("p50") is not None:
+                    out["source_to_pickup_p50_ms"] = round(float(s2p_d["p50"]), 2)
+                if s2p_d.get("p95") is not None:
+                    out["source_to_pickup_p95_ms"] = round(float(s2p_d["p95"]), 2)
+            s2o_d = sp.get("source_to_on_screen_ms") or {}
+            if (
+                int(s2o_d.get("n") or 0) >= 10
+                and s2o_d.get("mean") is not None
+                and s2o_d.get("p95") is not None
+            ):
+                out["picture_delay_mean_ms"] = round(float(s2o_d["mean"]), 2)
+                out["picture_delay_p95_ms"] = round(float(s2o_d["p95"]), 2)
+                if s2o_d.get("p50") is not None:
+                    out["picture_delay_p50_ms"] = round(float(s2o_d["p50"]), 2)
+                out["picture_delay_method"] = "source_to_on_screen"
+            else:
+                out["picture_delay_mean_ms"] = None
+                out["picture_delay_p95_ms"] = None
+                out["picture_delay_method"] = "unavailable"
+            c2o_d = sp.get("capture_to_on_screen_ms") or {}
+            if (
+                int(c2o_d.get("n") or 0) >= 10
+                and c2o_d.get("mean") is not None
+                and c2o_d.get("p95") is not None
+            ):
+                out["capture_to_on_screen_mean_ms"] = round(float(c2o_d["mean"]), 2)
+                out["capture_to_on_screen_p95_ms"] = round(float(c2o_d["p95"]), 2)
     return out
 
 

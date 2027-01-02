@@ -133,6 +133,19 @@ Although running `select()` before `dx12_wait` eliminated `dx12_wait` (`2.64→0
 | ***KCD II* Uni `1x_640`** | Vulkan | **`43.75`** | `43.24` | `33.60` | `83.8 / 130.1 ms` | `40.6 / 59.3 ms` | `1.220` | `gFPS +0.27` ahead (r40 `-2.99` deficit gone); **`cAge95 +12.7 ms`, `gap99 +16.2 ms` `REGRESSED` (100% Hypothesis B WSI tax)** |
 | ***KCD II* Uni `1x_640`** | DX12 | `43.48` | `44.36` | `34.28` | **`81.3 / 117.5 ms`** | **`39.7 / 43.0 ms`** | `1.213` | — |
 
+### 5.1 r43 Step 1c Picture-Delay Re-Score (Starts at Pickup `t_frame0`, Pre-Pickup Waits Excluded)
+
+Re-scoring committed r42 arms (`ff4a52d`, `N=4`) on `capture_to_on_screen_ms` (starts at pickup `t_frame0`, **not** `captured_source_ms` — DX12 comparisons are therefore provisional until r43 Step 1a measures pre-pickup `source_to_pickup_ms` on both backends):
+
+| Game & Comparison (`ff4a52d`, `N=4`, starts at pickup `t_frame0`) | Arm A mean / p95 | Arm B mean / p95 | `B − A` mean (95% CI) | `B − A` p95 (95% CI) | Pickup-to-Screen Verdict |
+|---|---:|---:|---|---|---|
+| ***Clair* Fov `1x_512`:** `vk_ser` vs `dx12` | `34.46 / 74.14 ms` | `47.30 / 82.17 ms` | **`+12.83 [+9.97, +15.69] ms`** | **`+8.03 [+7.24, +8.82] ms`** | **REGRESSED** (provisional) |
+| ***Clair* Uni `1x_640`:** `vk_ser` vs `dx12` | `34.16 / 73.91 ms` | `50.09 / 85.83 ms` | **`+15.93 [+14.55, +17.31] ms`** | **`+11.92 [+8.87, +14.97] ms`** | **REGRESSED** (provisional) |
+| ***KCD II* Fov `1x_512`:** `vk_ser` vs `dx12` | `29.17 / 58.52 ms` | `38.74 / 80.69 ms` | **`+9.57 [+8.26, +10.88] ms`** | **`+22.17 [+20.74, +23.61] ms`** | **REGRESSED** (provisional) |
+| ***KCD II* Uni `1x_640`:** `vk_ser` vs `dx12` | `31.13 / 64.24 ms` | `41.78 / 82.05 ms` | **`+10.65 [+10.11, +11.19] ms`** | **`+17.81 [+14.71, +20.91] ms`** | **REGRESSED** (provisional) |
+| ***Clair* Pure VK `1x_512`:** `pvk_fov` vs `pvk_fov_nola` | `39.39 / 81.56 ms` | `50.99 / 87.79 ms` | **`+11.60 [+9.93, +13.27] ms`** | **`+6.22 [+1.88, +10.56] ms`** | **REGRESSED** (~20% absorbed) |
+| ***Clair* DX12 `8×8` vs `16×16`** | `34.40 / 74.30 ms` | `34.94 / 74.12 ms` | `+0.54 [-0.52, +1.60] ms` | `-0.17 [-0.85, +0.50] ms` | NO MEANINGFUL LOSS |
+
 ---
 
 ## 6. Reviewer LEADs Audited
@@ -142,7 +155,7 @@ Although running `select()` before `dx12_wait` eliminated `dx12_wait` (`2.64→0
 | **Step 1 Hyp A** (hidden tile work after draw-end stamp) | **REJECTED** | `gpu_end → host_complete = 0.08–0.16 ms` (`0.0–0.1% > 10 ms`) across offline & both live games. |
 | **Step 1 Hyp B** (driver's own `vkQueuePresentKHR` graphics work queues behind game) | **CONFIRMED** | `host_complete → PM GPU = +8.6–8.8 ms` (`21–23% > 10 ms`) in *KCD II*, `+3.6–3.7 ms` (`5.5–7.5%`) in *Clair Obscur*, and `+1.4–5.1 ms` on 0-shader minimal probe. |
 | **Step 1c `acquireSem` wait** counted as draw time | **REJECTED** | `acquire_wait_gpu_ms = 0.00 ms` (`0.0% > 10 ms`) everywhere; `> 10 ms` draws are real mid-renderpass preemptions on both APIs. |
-| **Step 2/3 post-submit GPU late latch** | **SUPERSEDED / NOT NEEDED** | r41's spec-valid CPU `--vk-late-apex deferred` already captures `98.8–99.7%` of own-frame completions (`-28 to -34 ms` `cAge50`) without violating Vulkan 1.4 §7.9 host→GPU post-submit visibility rules. |
+| **Step 2/3 post-submit GPU late latch** | **DEFERRED / REVISIT IF NEEDED IN r43** | r41's spec-valid CPU `--vk-late-apex deferred` captured `98.8–99.7%` of own-frame completions (`-28 to -34 ms` `cAge50`), but r42's gate did not measure picture delay (`capture_to_on_screen_ms` rose `+4.18 / +8.97 / +11.60 ms`); r43 Step 2 evaluates short-queue filtering and reports GPU-latch counterfactual counts if a mode cannot pass `<= +3 ms`. |
 | **Step 4 `dx12_wait` causes `-2.99 FPS` *KCD II* deficit** | **PARTIALLY WRONG** | `dx12_wait` (`2.6–3.0 ms`) was indeed serial before `select_wait` (`2.4–5.3 ms`), **but** overlapping them regressed `age_p95` (*KCD II* Fov) and `gap_p99` (*Clair* Uni); meanwhile r41's `CorrectionRing` + Late Apex had already eliminated r40's `-2.99 FPS` deficit (Vulkan `ser` now leads DX12 on game FPS in all 4 modes). |
 | **Step 5c DX12 graphics lane `step_count = 0`** | **CONFIRMED** | `native/dx12_hybrid.hpp:2403–2449`, `step_draws = 0`, `2.1–3.2×` slower unguided `8×8` pass (`0.15–0.42 ms`). |
 

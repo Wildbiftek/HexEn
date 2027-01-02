@@ -1978,6 +1978,8 @@ def run_arm(
             f" | PM disp={_fmt(pm_summary.get('displayed_fps'))}fps "
             f"drop={_fmt(pm_summary.get('superseded_dropped'))} "
             f"cAge95={_fmt(row.get('confirmed_age_p95_ms'), '', 'ms')} "
+            f"pic={_fmt(row.get('picture_delay_mean_ms'), '.1f')}/{_fmt(row.get('picture_delay_p95_ms'), '.1f')}ms"
+            f"(s2p={_fmt(row.get('source_to_pickup_mean_ms'), '+.1f')}) "
             f"J/disp={_fmt(row.get('joules_per_confirmed_display'))}"
         )
     cam_str = ""

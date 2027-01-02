@@ -255,6 +255,8 @@ struct Dx12Hybrid {
             double submit_to_gpu_start_ms = 0.0;
             double gpu_start_to_end_ms = 0.0;
             double submit_to_present_ms = 0.0;
+            bool has_source_to_pickup = false;
+            double source_to_pickup_ms = 0.0;
         };
         struct PendingSlot {
             bool armed = false;
@@ -268,8 +270,12 @@ struct Dx12Hybrid {
             UINT64 cal_gpu = 0;
             UINT64 cal_cpu = 0;
             hexen::late_apex::DrawMetaTag meta{};
+            bool has_source_to_pickup = false;
+            double source_to_pickup_ms = 0.0;
         } pending[slots]{};
         double armed_capture_ms = 0.0;
+        bool armed_has_source_to_pickup = false;
+        double armed_source_to_pickup_ms = 0.0;
         hexen::late_apex::DrawMetaTag armed_meta{};
         hexen::late_apex::ShadowTracker* late_apex_shadow = nullptr;
         UINT last_submitted_slot = 0;
@@ -305,7 +311,11 @@ struct Dx12Hybrid {
             recon_ms_samples.reserve(2048);
             stage_splits.reserve(2048);
         }
-        void set_capture_ms(double ms) { armed_capture_ms = ms; }
+        void set_capture_ms(double ms, bool has_s2p = false, double s2p_ms = 0.0) {
+            armed_capture_ms = ms;
+            armed_has_source_to_pickup = has_s2p;
+            armed_source_to_pickup_ms = has_s2p ? s2p_ms : 0.0;
+        }
         void set_late_apex_shadow(hexen::late_apex::ShadowTracker* tr) { late_apex_shadow = tr; }
         void set_next_draw_meta(const hexen::late_apex::DrawMetaTag& m) { armed_meta = m; }
         void set_last_present_qpc(int64_t pq) {
@@ -375,8 +385,11 @@ struct Dx12Hybrid {
             const bool hs = pending[i].has_step;
             const bool hf = pending[i].has_flow;
             const bool hr = pending[i].has_recon;
-            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu, armed_meta};
+            pending[i] = {true, hs, hf, hr, fence_val, submit_ms, armed_capture_ms, 0, cal_gpu, cal_cpu, armed_meta,
+                          armed_has_source_to_pickup, armed_source_to_pickup_ms};
             armed_capture_ms = 0.0;
+            armed_has_source_to_pickup = false;
+            armed_source_to_pickup_ms = 0.0;
             armed_meta = {};
             last_submitted_slot = i;
             has_last_submitted = true;
@@ -406,7 +419,8 @@ struct Dx12Hybrid {
                     const double cap_to_sub = std::max(0.0, p.submit_ms - p.capture_ms);
                     const double sub_to_pres = double(p.present_qpc) * qpc_to_ms - p.submit_ms;
                     if (cap_to_sub < 500.0 && sub_to_pres >= -5.0 && sub_to_pres < 500.0) {
-                        stage_splits.push_back({p.present_qpc, cap_to_sub, wait_ms, gpu_ms, sub_to_pres});
+                        stage_splits.push_back({p.present_qpc, cap_to_sub, wait_ms, gpu_ms, sub_to_pres,
+                                                p.has_source_to_pickup, p.source_to_pickup_ms});
                     }
                 }
             }

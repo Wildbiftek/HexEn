@@ -44,11 +44,11 @@ All `vk_def` ("shipped") arms on `9aabe30` ran **without** passing `--vk-late-ap
 | **`mme640` (`var_speed`): `vk_def`** | 6 | 25.21 | 25.99 | 23.13 | **34.6 / 70.0 ms** | **61.0 / 124.3 ms** | 52.7 / 63.2 ms (2.8%) | **2.06 ms** | **1.827** | **`2.41† / 15.40* / 0.010%`** | **`92.9%` / `2,533` / `1` bo** |
 
 **Paired 95% CI Verdicts (*Clair Obscur*, `9aabe30`):**
-- **`1x_512` Foveated (`r41_fov_vk_def` vs `r41_fov_vk_off`, `N=6`) — `PRIMARY GATE: PASS` (7/7 primary, ZERO regressions including non-primary):**
+- **`1x_512` Foveated (`--foveate step`, `r41_fov_vk_def` vs `r41_fov_vk_off`, `N=6`) — `PRIMARY GATE: PASS` under r41's 7-metric gate (ZERO regressions on r41 metrics; see Section 2.3 for r43 picture-delay re-score):**
   - `game_fps`: **`+0.18 [+0.01, +0.36]` IMPROVED** · `confirmed_displayed_fps`: **`+0.20 [+0.06, +0.34]` IMPROVED**
   - `age_p50_ms`: **`−23.00 [−23.23, −22.77]` IMPROVED** · `age_p95_ms`: **`−8.91 [−12.76, −5.08]` IMPROVED**
   - `confirmed_age_p50_ms`: **`−34.44 [−37.27, −31.61]` IMPROVED** · `confirmed_age_p95_ms`: **`−32.22 [−40.53, −23.90]` IMPROVED**
-  - `real_ptd_p95_ms`: **`−13.85 [−16.95, −10.75]` IMPROVED** · `npu_pickup_p50_ms`: **`−0.07 [−0.11, −0.04]` IMPROVED**
+  - `real_ptd_p95_ms`: **`−13.85 [−16.95, −10.75]` IMPROVED** *(r43 audit note: `real_ptd_p95` shrinks partly because the wait moved before `Present`, NOT because the picture arrived sooner — pickup-to-screen mean rose `+4.18 ms [+2.75, +5.62]`)* · `npu_pickup_p50_ms`: **`−0.07 [−0.11, −0.04]` IMPROVED**
   - `fresh_s` (`+0.13 [-0.22, +0.48]`), `gap_p95_ms` (`−0.17 [-2.55, +2.21]`), `joules_per_confirmed_display` (`−0.01 [-0.02, +0.01]`): **NO MEANINGFUL LOSS**.
 - **`1x_512` Foveated (`r41_fov_vk_def` vs `r41_fov_dx12`, `N=6`) — `PRIMARY GATE: PASS` (beats DX12 Overlap across the board):**
   - `game_fps`: **`+1.22 [+1.13, +1.31]` IMPROVED** · `fresh_s`: **`+1.12 [+1.07, +1.17]` IMPROVED**
@@ -57,9 +57,9 @@ All `vk_def` ("shipped") arms on `9aabe30` ran **without** passing `--vk-late-ap
   - `gap_p95_ms` (`−0.66 [-1.54, +0.23]`), `confirmed_displayed_fps` (`+0.17 [-0.03, +0.37]`): **NO MEANINGFUL LOSS**. (Non-primary `npu_w +0.07 W` because Vulkan runs `+1.12/s` more fresh NPU inferences while lowering total SoC power.)
 - **`mme_fov512` (`var_speed`, `N=6`):** All 7 speed/latency/energy primary metrics PASS (`age_p95 −12.26 ms`, `cAge50 −33.71 ms`, **`cAge95 −30.03 ms → 87.69 ms`**); **`mme_bad_pct` `−5.54 [−6.75, −4.33] pp` IMPROVED (−84%)**, `mme_bad_still_pct` `−0.01 [-0.03, +0.02]` **NO MEANINGFUL LOSS (`0.00%`)**, `mme_gave_up_pct` PASS.
   - *\*Transparent disclosure on `mme_bad_moving_pct` (`INCONCLUSIVE` in both `mme_fov512` and `mme640`):* Because Late Apex catches Frame `N`'s own zero-age correction on `95–99%` of frames, `zero_cost(corr_src, drawn) == 0` for those frames, collapsing `mme_moving_share_pct` from `~66% → 2–4%`. With only ~2–4 missed frames per 30 s arm left in the moving-tile denominator, `mme_bad_moving_pct` exhibits high variance (`+6.22 [-4.07, +16.51]`) and is reported honestly as `INCONCLUSIVE` rather than altering the evaluator.
-- **Optional Uniform `1x_640` (`r41_vk_def` vs `r41_vk_off`, `N=6`, disclosed trade-offs):**
-  - **Improved:** `age_p50 −16.57 ms`, **`confirmed_age_p50 −33.16 ms`**, **`confirmed_age_p95 −14.88 [−25.66, −4.11] ms`**, `real_ptd_p95 −11.61 ms`, `recon_p95 45.72 → 1.61 ms`, `0` backoffs (`98.0%` hit rate). `game_fps` (`+0.07`), `disp_fps` (`+0.06`), `J/disp` (`−0.01`) **NO MEANINGFUL LOSS**.
-  - **Primary REGRESSED / INCONCLUSIVE (disclosed):** `fresh_s −0.50 [−0.94, −0.06]` (limit `0.72`), `gap_p95_ms +2.53 [+0.98, +4.08]` (limit `3.00`), `age_p95 −1.08 [-10.19, +8.03]` (`INCONCLUSIVE`). Non-primary: `joules_per_fresh`, `npu_pickup_p95_ms`, `vk_dx12_service_p50/p95_ms`, `acquire_p95_ms`. Against DX12 Overlap (`1x_640`), `r41_vk_def` still leads `game_fps (+0.89)`, `fresh_s (+1.65/s)`, `age_p50/p95 (−15.5/−18.9 ms)`, `cAge50 (−27.1 ms)`, `soc_w (−0.51 W)`, `gpu_w (−0.34 W)`, and `J/fresh (−0.18)`.
+- **Out-of-the-Box Uniform `1x_640` (default when `--foveate` is omitted; `r41_vk_def` vs `r41_vk_off`, `N=6`, did NOT pass full gate):**
+  - **Improved:** `age_p50 −16.57 ms`, **`confirmed_age_p50 −33.16 ms`**, **`confirmed_age_p95 −14.88 [−25.66, −4.11] ms`**, `real_ptd_p95 −11.61 ms` *(moved wait pre-`Present`; pickup-to-screen mean rose `+8.97 ms`)*, `recon_p95 45.72 → 1.61 ms`, `0` backoffs (`98.0%` hit rate). `game_fps` (`+0.07`), `disp_fps` (`+0.06`), `J/disp` (`−0.01`) **NO MEANINGFUL LOSS**.
+  - **Primary REGRESSED / INCONCLUSIVE (disclosed):** `fresh_s −0.50 [−0.94, −0.06]` (limit `0.72` — **REGRESSED**), `gap_p95_ms +2.53 [+0.98, +4.08]` (limit `3.00`, `INCONCLUSIVE`), `age_p95 −1.08 [-10.19, +8.03]` (**`INCONCLUSIVE`**), and under r43's pickup-to-screen re-score `capture_to_on_screen_mean +8.97 [+7.14, +10.79] ms` & `p95 +5.34 [+3.70, +6.99] ms` (**`REGRESSED`**). Non-primary: `joules_per_fresh`, `npu_pickup_p95_ms`, `vk_dx12_service_p50/p95_ms`, `acquire_p95_ms`. Against DX12 Overlap (`1x_640`), `r41_vk_def` still leads `game_fps (+0.89)`, `fresh_s (+1.65/s)`, `age_p50/p95 (−15.5/−18.9 ms)`, `cAge50 (−27.1 ms)`, `soc_w (−0.51 W)`, `gpu_w (−0.34 W)`, and `J/fresh (−0.18)`.
   - **`mme640` (`N=4` paired due to `b5/b6` EMI power-sampler dropout on `vk_off`):** `mme_bad_pct −6.75 [−8.74, −4.77] pp` IMPROVED (`9.47 → 2.41%`† paired median / `3.97%` all-6 median), `mme_bad_still_pct −0.09 [−0.12, −0.06] pp` IMPROVED (`0.11 → 0.01%`), `cAge50 −26.82 ms` IMPROVED, `recon_p95 52.21 → 2.06 ms`; `fresh_s / age_p95 / cAge95 / gap_p95` `INCONCLUSIVE` at `N=4`.
 
 ---
@@ -81,6 +81,22 @@ All `vk_def` ("shipped") arms on `9aabe30` ran **without** passing `--vk-late-ap
 - **How `LateApexPolicy` behaved on `9aabe30` in *KCD II*:** Across `15,582` shipped-default frames (`r41_final_kcd2`), it stood down automatically on **`97.2%` of frames** (`13,289` `skips_wsi_paced` + `1,224` `skips_light_gpu` + `333` `skips_eta_too_far`), achieving an `85.0%` hit rate (`368/433`) on brief pre-WSI windows with only `1` clean backoff across 12 arms.
 - **Lighter-load *KCD II* stand-down telemetry check (`50–53 FPS`, `7aa22f1`, `2×30 s`):** Stood down on **`99.2%` of frames** (`uw_s2g = 3.93–5.87 ms`; `22` wait attempts across `2,752` frames, `1` clean absorption backoff; flagged telemetry-only due to EMI power-sampler dropout during a thermal swing).
 - **Why `Auto → DX12 Overlap` stays the Windows default:** While r41 Vulkan Late Apex now decisively beats DX12 Overlap in heavy UE5 *Clair Obscur* on every single primary metric (`+1.22` game FPS, `+1.12/s` fresh, `−23.4 ms` cAge95, `−0.34 W`), DX12 Overlap still leads CryEngine *KCD II* on `cAge95` (`106.0 vs 117.8 ms`) and `gap99` (`42.7 vs 58.4 ms`). Users can toggle Vulkan live under **System → Graphics backend → Vulkan** (`--presentation vulkan`).
+
+### 2.3 r43 Step 1c Picture-Delay Re-Score (Starts at Pickup `t_frame0`, Pre-Pickup Waits Excluded)
+
+Re-scoring the committed r41 arms on their recorded `capture_to_on_screen_ms` (pickup `t_frame0` → on screen; does **not** include pre-pickup wait before `drain_latest()`) under r43's `<= +3.0 ms` mean / `<= +5.0 ms` p95 picture-delay limits clarifies three points from r41:
+1. **Partial wait absorption in *Clair Obscur*:** Late Apex absorbed roughly **~68–70%** of its wait on `1x_512` foveated (`+4.18 ms` net picture delay out of `~13.1 ms` wait) and **~55%** on `1x_640` uniform (`+8.97 ms` net out of `~20.1 ms` wait) — NOT 100% unavoidable queue time.
+2. **`real_ptd_p95` is not glass-to-glass latency:** `real_ptd_p95` fell (`−13.85 / −11.61 ms`) partly because waiting moved ahead of `Present`, while pickup-to-screen mean rose `+4.18 / +8.97 ms`.
+3. **Default configuration clarification:** Foveated NR is **OFF** by default (`--async-1x-foveate` applies only when `--foveate` is enabled). Out-of-the-box runs without `--foveate` run uniform `1x_640`, where Late Apex did not pass the full gate.
+
+| Game & Phase (`N=6`, starts at pickup `t_frame0`) | Baseline (`vk_off`) mean / p95 | Candidate (`vk_def`) mean / p95 | `vk_def − vk_off` mean (95% CI) | `vk_def − vk_off` p95 (95% CI) | Pickup-to-Screen Verdict |
+|---|---:|---:|---|---|---|
+| ***Clair* `1x_640` Uni (`9aabe30`)** | `42.65 / 83.54 ms` | `51.61 / 88.88 ms` | **`+8.97 [+7.14, +10.79] ms`** | **`+5.34 [+3.70, +6.99] ms`** | **REGRESSED (mean & p95)** |
+| ***Clair* `1x_512` Fov (`9aabe30`)** | `42.74 / 84.38 ms` | `46.92 / 83.00 ms` | **`+4.18 [+2.75, +5.62] ms`** | `-1.38 [-4.08, +1.32] ms` | **REGRESSED (mean)** |
+| ***Clair* `mme640` (`N=4`)** | `45.32 / 86.41 ms` | `54.01 / 92.78 ms` | **`+8.01 [+4.30, +11.73] ms`** | `+5.99 [-3.96, +15.94] ms` | **REGRESSED (mean)** / INCONC |
+| ***Clair* `mme_fov512` (`N=6`)** | `41.34 / 81.19 ms` | `47.38 / 82.45 ms` | **`+6.04 [+2.55, +9.53] ms`** | `+1.27 [-3.72, +6.26] ms` | **REGRESSED (mean)** / INCONC |
+| ***KCD II* `1x_512` Fov (`9aabe30`)** | `39.03 / 80.79 ms` | `39.02 / 80.07 ms` | `-0.02 [-0.70, +0.66] ms` | `-0.72 [-1.83, +0.39] ms` | NO MEANINGFUL LOSS |
+| ***KCD II* `1x_640` Uni (`7aa22f1`)** | `43.59 / 85.51 ms` | `43.84 / 85.88 ms` | `+0.24 [-1.34, +1.83] ms` | `+0.37 [-2.59, +3.34] ms` | NO MEANINGFUL LOSS |
 
 ---
 

@@ -540,14 +540,16 @@ class DisplayConfirmTests(unittest.TestCase):
 
         # 1. Picture-matching gate: improving speed while clearly worsening bad_moving_pct MUST NOT pass!
         base_rows = [
-            {"block": i + 1, "fresh_s": 25.0, "age_p95_ms": 80.0, "confirmed_age_p95_ms": 110.0, "gap_p95_ms": 50.0,
+            {"block": i + 1, "fresh_s": 25.0, "age_p95_ms": 80.0, "confirmed_age_p95_ms": 110.0,
+             "picture_delay_mean_ms": 40.0, "picture_delay_p95_ms": 62.0, "gap_p95_ms": 50.0,
              "game_fps": 35.0, "confirmed_displayed_fps": 35.0, "joules_per_confirmed_display": 1.4,
              "mme_bad_pct": 6.0 + 0.05 * (i % 2), "mme_bad_moving_pct": 9.0 + 0.1 * (i % 2),
              "mme_bad_still_pct": 0.15 + 0.01 * (i % 2), "validity": {"status": "VALID"}}
             for i in range(6)
         ]
         cand_rows = [
-            {"block": i + 1, "fresh_s": 30.0, "age_p95_ms": 65.0, "confirmed_age_p95_ms": 95.0, "gap_p95_ms": 42.0,
+            {"block": i + 1, "fresh_s": 30.0, "age_p95_ms": 65.0, "confirmed_age_p95_ms": 95.0,
+             "picture_delay_mean_ms": 38.0, "picture_delay_p95_ms": 59.0, "gap_p95_ms": 42.0,
              "game_fps": 42.0, "confirmed_displayed_fps": 42.0, "joules_per_confirmed_display": 1.2,
              "mme_bad_pct": 11.0 + 0.05 * (i % 2), "mme_bad_moving_pct": 16.5 + 0.1 * (i % 2),
              "mme_bad_still_pct": 0.15 + 0.01 * (i % 2), "validity": {"status": "VALID"}}
@@ -929,6 +931,64 @@ class DisplayConfirmTests(unittest.TestCase):
         self.assertAlmostEqual(sp_b["gpu_end_to_host_complete_ms"]["mean"], 0.2, places=2)
         self.assertAlmostEqual(sp_b["host_complete_to_pm_gpu_ms"]["mean"], 6.0, places=2)
         self.assertAlmostEqual(sp_b["gpu_end_to_pm_gpu_ms"]["mean"], 6.2, places=2)
+
+    def test_r43_step1a_source_to_pickup_and_picture_delay(self):
+        freq = 10_000_000
+        pid = 9003
+        base_qpc = 500 * freq
+        pm_rows = []
+        split_rows = []
+        # 12 frames with signed source_to_pickup_ms alternating -2.0 ms (WGC vblank lead) and +14.0 ms (pre-capture wait)
+        # c2s=3.0, s2g=4.0, g2e=2.0, s2p=0.2, ud=18.8 -> cap_to_on_screen = 3.0 + 0.2 + 18.8 = 22.0 ms
+        # source_to_on_screen = 20.0 ms (even) and 36.0 ms (odd) -> mean = 28.0 ms, p95 = 36.0 ms!
+        for i in range(12):
+            t = base_qpc + int(round(i * 0.033 * freq))
+            s2pick = -2.0 if (i % 2 == 0) else 14.0
+            pm_rows.append((pid, freq, t, 1, 33.0 if i else "", 18.8, 0, 8, 6.0, 0.2))
+            split_rows.append([t, 3.0, 4.0, 2.0, 0.2, 6.2, 0.1, 1.5, 0.2, s2pick])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pm_s2p.csv"
+            _write_csv(p, pm_rows)
+            res = dc.parse_presentmon_csv(
+                p,
+                pid=pid,
+                qpc_window=(base_qpc - freq, base_qpc + 2 * freq),
+                qpc_frequency=freq,
+                expected_duration_s=0.40,
+                expected_real_presents=12,
+                stage_split_rows=split_rows,
+            )
+        sp = res["stage_split"]
+        self.assertEqual(sp["source_to_pickup_ms"]["n"], 12)
+        self.assertAlmostEqual(sp["source_to_pickup_ms"]["mean"], 6.0, places=2)
+        self.assertAlmostEqual(sp["source_to_pickup_ms"]["p95"], 14.0, places=2)
+        self.assertAlmostEqual(sp["capture_to_on_screen_ms"]["mean"], 22.0, places=2)
+        self.assertEqual(sp["source_to_on_screen_ms"]["n"], 12)
+        self.assertAlmostEqual(sp["source_to_on_screen_ms"]["mean"], 28.0, places=2)
+        self.assertAlmostEqual(sp["source_to_on_screen_ms"]["p95"], 36.0, places=2)
+
+        extra = dc.enrich_energy_and_display_age({"soc_w": 24.0, "fresh_s": 30.0}, res)
+        self.assertEqual(extra["picture_delay_method"], "source_to_on_screen")
+        self.assertAlmostEqual(extra["source_to_pickup_mean_ms"], 6.0, places=2)
+        self.assertAlmostEqual(extra["picture_delay_mean_ms"], 28.0, places=2)
+        self.assertAlmostEqual(extra["picture_delay_p95_ms"], 36.0, places=2)
+        self.assertAlmostEqual(extra["capture_to_on_screen_mean_ms"], 22.0, places=2)
+
+        # Legacy 9-column rows (no source_to_pickup_ms) MUST NOT fabricate picture_delay_mean_ms!
+        legacy_rows = [r[:9] for r in split_rows]
+        with tempfile.TemporaryDirectory() as td:
+            p2 = Path(td) / "pm_legacy.csv"
+            _write_csv(p2, pm_rows)
+            res2 = dc.parse_presentmon_csv(
+                p2, pid=pid, qpc_window=(base_qpc - freq, base_qpc + 2 * freq),
+                qpc_frequency=freq, expected_duration_s=0.40, expected_real_presents=12,
+                stage_split_rows=legacy_rows,
+            )
+        extra2 = dc.enrich_energy_and_display_age({"soc_w": 24.0, "fresh_s": 30.0}, res2)
+        self.assertEqual(extra2["picture_delay_method"], "unavailable")
+        self.assertIsNone(extra2["picture_delay_mean_ms"])
+        self.assertIsNone(extra2["picture_delay_p95_ms"])
+        self.assertAlmostEqual(extra2["capture_to_on_screen_mean_ms"], 22.0, places=2)
 
 
 if __name__ == "__main__":

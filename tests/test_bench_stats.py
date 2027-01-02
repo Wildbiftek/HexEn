@@ -18,6 +18,8 @@ def _make_full_rows(
     fresh_s: float = 30.0,
     confirmed_age_p95_ms: float = 110.0,
     age_p95_ms: float = 70.0,
+    picture_delay_mean_ms: float | None = 38.0,
+    picture_delay_p95_ms: float | None = 62.0,
     gap_p95_ms: float = 42.0,
     confirmed_displayed_fps: float = 45.0,
     game_fps: float = 45.0,
@@ -42,6 +44,10 @@ def _make_full_rows(
             "joules_per_confirmed_display": joules_per_confirmed_display + s * 0.01,
             "validity": {"status": "VALID" if valid else "FAILED"},
         }
+        if picture_delay_mean_ms is not None:
+            row["picture_delay_mean_ms"] = picture_delay_mean_ms + s
+        if picture_delay_p95_ms is not None:
+            row["picture_delay_p95_ms"] = picture_delay_p95_ms + s
         if mme_bad_pct is not None:
             row["mme_bad_pct"] = mme_bad_pct + s
         if mme_bad_moving_pct is not None:
@@ -169,8 +175,8 @@ class TestBenchStatsPromotionGate(unittest.TestCase):
         for r in base + cand:
             del r["confirmed_age_p95_ms"]
         comp = bs.paired_comparison(base, cand, mode="async", experiment_type="speed")
-        self.assertEqual(comp["primary_required"], 7)
-        self.assertEqual(comp["primary_measured"], 6)
+        self.assertEqual(comp["primary_required"], 9)
+        self.assertEqual(comp["primary_measured"], 8)
         self.assertEqual(comp["primary_missing"], ["confirmed_age_p95_ms"])
         self.assertEqual(comp["metrics"]["confirmed_age_p95_ms"]["verdict"], "INVALID")
         self.assertFalse(comp["all_primary_passed"])
@@ -198,6 +204,46 @@ class TestBenchStatsPromotionGate(unittest.TestCase):
             base[:4], cand[:4], mode="async", require_picture=True, enforce_min_blocks=True
         )
         self.assertFalse(comp4_strict["all_primary_passed"])
+
+    def test_r43_picture_delay_primary_gate_async_and_sync(self):
+        # Step 1b: picture_delay_mean_ms (limit +3.0 ms) and picture_delay_p95_ms (limit +5.0 ms)
+        # are mandatory primary metrics for both async and sync.
+        for mode in ("async", "sync"):
+            self.assertIn("picture_delay_mean_ms", bs.PRIMARY_METRICS[mode])
+            self.assertIn("picture_delay_p95_ms", bs.PRIMARY_METRICS[mode])
+
+            base = _make_full_rows(picture_delay_mean_ms=35.0, picture_delay_p95_ms=55.0)
+
+            # 1. Within limits (+2.4 ms mean <= 3.0, +4.2 ms p95 <= 5.0) -> NO MEANINGFUL LOSS -> PASS
+            cand_ok = _make_full_rows(picture_delay_mean_ms=37.4, picture_delay_p95_ms=59.2)
+            c_ok = bs.paired_comparison(base, cand_ok, mode=mode, experiment_type="speed")
+            self.assertEqual(c_ok["metrics"]["picture_delay_mean_ms"]["verdict"], "NO MEANINGFUL LOSS")
+            self.assertEqual(c_ok["metrics"]["picture_delay_p95_ms"]["verdict"], "NO MEANINGFUL LOSS")
+            self.assertTrue(c_ok["all_primary_passed"])
+
+            # 2. Mean worsens by +3.6 ms (> 3.0 ms) -> REGRESSED -> FAIL
+            cand_mean_bad = _make_full_rows(picture_delay_mean_ms=38.6, picture_delay_p95_ms=56.0)
+            c_mb = bs.paired_comparison(base, cand_mean_bad, mode=mode, experiment_type="speed")
+            self.assertEqual(c_mb["metrics"]["picture_delay_mean_ms"]["verdict"], "REGRESSED")
+            self.assertIn("picture_delay_mean_ms", c_mb["regressions"])
+            self.assertFalse(c_mb["all_primary_passed"])
+
+            # 3. p95 worsens by +6.0 ms (> 5.0 ms) -> REGRESSED -> FAIL
+            cand_p95_bad = _make_full_rows(picture_delay_mean_ms=36.0, picture_delay_p95_ms=61.0)
+            c_pb = bs.paired_comparison(base, cand_p95_bad, mode=mode, experiment_type="speed")
+            self.assertEqual(c_pb["metrics"]["picture_delay_p95_ms"]["verdict"], "REGRESSED")
+            self.assertIn("picture_delay_p95_ms", c_pb["regressions"])
+            self.assertFalse(c_pb["all_primary_passed"])
+
+            # 4. Missing picture delay -> INVALID -> blocks promotion (never shrinks denominator!)
+            base_miss = _make_full_rows(picture_delay_mean_ms=None, picture_delay_p95_ms=None)
+            cand_miss = _make_full_rows(picture_delay_mean_ms=None, picture_delay_p95_ms=None)
+            c_miss = bs.paired_comparison(base_miss, cand_miss, mode=mode, experiment_type="speed")
+            self.assertEqual(c_miss["metrics"]["picture_delay_mean_ms"]["verdict"], "INVALID")
+            self.assertEqual(c_miss["metrics"]["picture_delay_p95_ms"]["verdict"], "INVALID")
+            self.assertIn("picture_delay_mean_ms", c_miss["primary_missing"])
+            self.assertIn("picture_delay_p95_ms", c_miss["primary_missing"])
+            self.assertFalse(c_miss["all_primary_passed"])
 
 
 if __name__ == "__main__":

@@ -472,6 +472,8 @@ struct ApexRenderer final : AsyncVk {
         double drawSubmitWallMs = 0.0;
         uint64_t drawSubmitHostTick = 0;
         double drawCaptureWallMs = 0.0;
+        bool drawHasSourceToPickup = false;
+        double drawSourceToPickupMs = 0.0;
         double drawLaWaitMs = 0.0;
         int64_t drawPresentQpc = 0;
         uint64_t drawWatchTicket = 0;
@@ -572,6 +574,8 @@ struct ApexRenderer final : AsyncVk {
     uint64_t dx12WaitOver40Ms = 0;
     std::vector<double> presentWaitSamples;
     double armedFrameCaptureWallMs = 0.0;
+    bool armedHasSourceToPickup = false;
+    double armedSourceToPickupMs = 0.0;
     double armedDrawLaWaitMs = 0.0;
     std::atomic<double> lastDrawTotalSlackMs{-1.0};
     std::mutex drawSlackMu;
@@ -1653,6 +1657,8 @@ struct ApexRenderer final : AsyncVk {
                                     sp.acquire_wait_gpu_ms = preAcqWaitMs;
                                     sp.recon_after_acq_ms = reconAfterAcqMs;
                                     sp.draw_end_to_host_complete_ms = endToHost;
+                                    sp.has_source_to_pickup = s.drawHasSourceToPickup;
+                                    sp.source_to_pickup_ms = s.drawSourceToPickupMs;
                                     frameStageSplit.push_back(sp);
                                     frameStageTickets.push_back(s.drawWatchTicket);
                                 }
@@ -1696,6 +1702,8 @@ struct ApexRenderer final : AsyncVk {
         s.drawSubmitHostTick = 0ull;
         s.drawSubmitWallMs = 0.0;
         s.drawCaptureWallMs = 0.0;
+        s.drawHasSourceToPickup = false;
+        s.drawSourceToPickupMs = 0.0;
         s.drawLaWaitMs = 0.0;
         s.drawPresentQpc = 0;
         s.drawWatchTicket = 0;
@@ -4683,7 +4691,11 @@ struct ApexRenderer final : AsyncVk {
         auto& s = slots[drawSlot];
         const double tPresEntry = nowMs();
         s.drawCaptureWallMs = (armedFrameCaptureWallMs > 0.0) ? armedFrameCaptureWallMs : s.captureWallMs;
+        s.drawHasSourceToPickup = armedHasSourceToPickup;
+        s.drawSourceToPickupMs = armedSourceToPickupMs;
         armedFrameCaptureWallMs = 0.0;
+        armedHasSourceToPickup = false;
+        armedSourceToPickupMs = 0.0;
         const double thisCapToEntryMs = (s.drawCaptureWallMs > 0.0) ? std::max(0.0, tPresEntry - s.drawCaptureWallMs) : 0.0;
         s.drawPresentQpc = 0;
         lastPresentWaits = {};
@@ -6002,8 +6014,10 @@ struct ApexRenderer final : AsyncVk {
         return lastPresentWaits;
     }
 
-    void set_frame_capture_wall_ms(double wall_ms) override {
+    void set_frame_capture_wall_ms(double wall_ms, bool has_s2p = false, double s2p_ms = 0.0) override {
         armedFrameCaptureWallMs = wall_ms;
+        armedHasSourceToPickup = has_s2p;
+        armedSourceToPickupMs = has_s2p ? s2p_ms : 0.0;
     }
 
     std::vector<FrameStageSplitSample> frame_stage_split_samples() override {

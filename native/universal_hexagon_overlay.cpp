@@ -9245,14 +9245,18 @@ struct SessionTelemetry {
                         r3(sp.acquire_wait_gpu_ms),
                         r3(sp.recon_after_acq_ms),
                         (sp.submit_to_host_complete_ms >= 0.0)
-                            ? (std::round(sp.draw_end_to_host_complete_ms * 1000.0) * 0.001) : -1.0
+                            ? (std::round(sp.draw_end_to_host_complete_ms * 1000.0) * 0.001) : -1.0,
+                        sp.has_source_to_pickup
+                            ? Json(std::round(sp.source_to_pickup_ms * 1000.0) * 0.001)
+                            : Json(nullptr)
                     });
                 }
                 return Json{
                     {"columns", {"present_qpc", "cap_to_submit_ms", "submit_to_gpu_start_ms",
                                  "gpu_start_to_end_ms", "submit_to_present_ms",
                                  "submit_to_host_complete_ms", "acquire_wait_gpu_ms",
-                                 "recon_after_acq_ms", "draw_end_to_host_complete_ms"}},
+                                 "recon_after_acq_ms", "draw_end_to_host_complete_ms",
+                                 "source_to_pickup_ms"}},
                     {"rows", std::move(rows)},
                 };
             }()},
@@ -11276,11 +11280,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 sess_tel.frame_stage_split.clear();
                                 sess_tel.frame_stage_split.reserve(dx12->draw_timers->stage_splits.size());
                                 for (const auto& sp : dx12->draw_timers->stage_splits) {
-                                    sess_tel.frame_stage_split.push_back({
-                                        sp.present_qpc, sp.cap_to_submit_ms,
-                                        sp.submit_to_gpu_start_ms, sp.gpu_start_to_end_ms,
-                                        sp.submit_to_present_ms
-                                    });
+                                    AsyncVk::FrameStageSplitSample out_sp{};
+                                    out_sp.present_qpc = sp.present_qpc;
+                                    out_sp.cap_to_submit_ms = sp.cap_to_submit_ms;
+                                    out_sp.submit_to_gpu_start_ms = sp.submit_to_gpu_start_ms;
+                                    out_sp.gpu_start_to_end_ms = sp.gpu_start_to_end_ms;
+                                    out_sp.submit_to_present_ms = sp.submit_to_present_ms;
+                                    out_sp.has_source_to_pickup = sp.has_source_to_pickup;
+                                    out_sp.source_to_pickup_ms = sp.source_to_pickup_ms;
+                                    sess_tel.frame_stage_split.push_back(out_sp);
                                 }
                             }
                         } catch (...) {}
@@ -16449,7 +16457,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         vk->render(input,nullptr,nullptr,0);
                                     } else {
                                         if (sess_enabled && dx12 && dx12->draw_timers) {
-                                            dx12->draw_timers->set_capture_ms(t_frame0);
+                                            const bool has_s2p = (captured_source_ms > 0.0 &&
+                                                                  std::fabs(t_frame0 - captured_source_ms) <= 10000.0);
+                                            const double s2p_ms = has_s2p ? (t_frame0 - captured_source_ms) : 0.0;
+                                            dx12->draw_timers->set_capture_ms(t_frame0, has_s2p, s2p_ms);
                                             if (sess_tel.late_apex_shadow.enabled()) {
                                                 const float wn = (st.hdr_white_nits_override > 0.0f)
                                                     ? st.hdr_white_nits_override
@@ -16661,7 +16672,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 if(st.vk_smooth) sess_tel.hybrid.vk_pacing.trim=st.vk_trim;
                                 vk->sourceTime=captured_source_ms;
                                 if (sess_enabled) {
-                                    vk->set_frame_capture_wall_ms(t_frame0);
+                                    const bool has_s2p = (captured_source_ms > 0.0 &&
+                                                          std::fabs(t_frame0 - captured_source_ms) <= 10000.0);
+                                    const double s2p_ms = has_s2p ? (t_frame0 - captured_source_ms) : 0.0;
+                                    vk->set_frame_capture_wall_ms(t_frame0, has_s2p, s2p_ms);
                                     if (sess_tel.late_apex_shadow.enabled()) {
                                         const float wn = (st.hdr_white_nits_override > 0.0f)
                                             ? st.hdr_white_nits_override
@@ -18351,6 +18365,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             dx12->ring[dx12->pending].base.Get();
 #endif
                         gpu->legacy_hud = pv.legacy_hud;
+                        if (sess_enabled) {
+                            const bool sync_has_s2p = (captured_source_ms > 0.0 &&
+                                                       std::fabs(t_frame0 - captured_source_ms) <= 10000.0);
+                            const double sync_s2p_ms = sync_has_s2p ? (t_frame0 - captured_source_ms) : 0.0;
+                            if (dx12 && dx12->draw_timers) {
+                                dx12->draw_timers->set_capture_ms(t_frame0, sync_has_s2p, sync_s2p_ms);
+                            }
+                            if (vk) {
+                                vk->set_frame_capture_wall_ms(t_frame0, sync_has_s2p, sync_s2p_ms);
+                            }
+                        }
                         gpu->draw_matched_slot(swapchain.Get(), cur_ticket, boost*strength/255.f, hud_guard_cur, !sync_npu_passthrough,
                                                nullptr, st.surface_lock.load(std::memory_order_relaxed), !st.sync_verify,
                                                split_x, split_mode_cur, xray_mode_cur);
@@ -18434,6 +18459,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (sess_enabled) {
                             QueryPerformanceCounter(&sync_pres_qpc_li);
                             sync_pres_start_ms = now_ms();
+                            if (gpu_frame && dx12 && dx12->draw_timers) {
+                                dx12->draw_timers->set_last_present_qpc(sync_pres_qpc_li.QuadPart);
+                            }
                         }
                         phr=swapchain->Present1((recording || flip_now) ? 0u : cadence_sync_interval, 0, &present_params);
                     }
