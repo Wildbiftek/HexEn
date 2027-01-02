@@ -3557,7 +3557,11 @@ struct OverlayState {
     std::atomic<int> vk_late_apex_mode{2};           // r41: 0=off, 1=shadow, 2=deferred (DEFAULT ON; --no-vk-late-apex to opt out)
     std::atomic<double> vk_late_apex_budget_ms{28.0}; // r41 Step 2d: hard upper cap on deferred pre-submit wait (--vk-late-apex-budget-ms)
     std::atomic<bool> vk_late_apex_marker{false};     // r43 Step 2c: opt-in capture-time graphics-queue timeline marker (default OFF)
-    std::atomic<int> vk_win_presenter{0};             // r43 Step 4: Windows-only presenter (0=vkswapchain default, 1=dxgi)
+#ifdef _WIN32
+    std::atomic<int> vk_win_presenter{1};             // r43: Windows-only presenter (1=dxgi default on Windows, 0=vkswapchain)
+#else
+    std::atomic<int> vk_win_presenter{0};             // Non-Windows always uses VkSwapchainKHR
+#endif
     std::atomic<bool> vk_late_apex_net_guard{false};  // r43 Step 2e: opt-in whole-path mean net-cost (>3 ms) guard (default OFF)
     std::atomic<double> vk_late_apex_net_cost_ms{3.0};// r43 Step 2e: max net added whole-path ms before backoff
     std::atomic<uint32_t> vk_late_apex_probe_burst{0};// r43 Step 2e: 0=auto (4 default / 12 with net-guard), else explicit burst size
@@ -26729,7 +26733,12 @@ int wmain(int argc, wchar_t** argv) {
     hexen::late_apex::Mode vk_late_apex_mode = hexen::late_apex::Mode::Deferred;
     double vk_late_apex_budget_ms = 28.0;
     bool vk_late_apex_marker = false;
-    int vk_win_presenter = 0; // 0=vkswapchain (default), 1=dxgi (Windows-only)
+#ifdef _WIN32
+    int vk_win_presenter = 1; // 1=dxgi (Windows default in r43), 0=vkswapchain
+#else
+    int vk_win_presenter = 0; // Non-Windows always uses VkSwapchainKHR
+#endif
+    bool vk_win_presenter_explicit = false;
     bool vk_late_apex_net_guard = false;
     double vk_late_apex_net_cost_ms = 3.0;
     uint32_t vk_late_apex_probe_burst = 0;
@@ -27112,6 +27121,11 @@ int wmain(int argc, wchar_t** argv) {
                 if (v == "vkswapchain" || v == "swapchain" || v == "off") vk_win_presenter = 0;
                 else if (v == "dxgi") vk_win_presenter = 1;
                 else throw std::runtime_error("Expected --vk-win-presenter vkswapchain|dxgi");
+                vk_win_presenter_explicit = true;
+            }
+            else if (arg == L"--no-vk-win-presenter") {
+                vk_win_presenter = 0;
+                vk_win_presenter_explicit = true;
             }
             else if (arg == L"--vk-async-present-mode" || arg.rfind(L"--vk-async-present-mode=", 0) == 0) {
                 const std::string v = to_lower_ascii(utf8_from_wide(
@@ -28394,9 +28408,14 @@ int wmain(int argc, wchar_t** argv) {
     st.vk_late_apex_budget_ms.store(vk_late_apex_budget_ms);
     st.vk_late_apex_marker.store(vk_late_apex_marker);
     if (vk_win_presenter == 1 && vk_framewarp) {
-        std::fprintf(stderr, "[overlay] --vk-win-presenter dxgi is incompatible with --vk-framewarp; disabling --vk-framewarp\n");
-        vk_framewarp = false;
-        st.vk_framewarp.store(false);
+        if (vk_win_presenter_explicit) {
+            std::fprintf(stderr, "[overlay] --vk-win-presenter dxgi is incompatible with --vk-framewarp; disabling --vk-framewarp\n");
+            vk_framewarp = false;
+            st.vk_framewarp.store(false);
+        } else {
+            std::fprintf(stderr, "[overlay] --vk-framewarp active; using --vk-win-presenter vkswapchain\n");
+            vk_win_presenter = 0;
+        }
     }
     st.vk_win_presenter.store(vk_win_presenter);
     st.vk_late_apex_net_guard.store(vk_late_apex_net_guard);
